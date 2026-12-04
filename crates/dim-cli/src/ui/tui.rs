@@ -70,7 +70,7 @@ use crate::ui::theme::{Palette, Theme, detect};
 use crate::ui::theme_panel::ThemePanel;
 use crate::ui::timeline_panel::{TimelineAction, TimelinePanel};
 use crate::ui::title::WindowTitle;
-use crate::ui::transcript::block::{Block, Tone, group_rows, opens_group, project_row};
+use crate::ui::transcript::block::{Block, Tone, group_rows, opens_group, plan_links, project_row};
 use crate::ui::transcript::blocks::{
     SHELL_PREVIEW_LINES, boundary_line, gutter_text, live_thinking, render_block, render_shell,
     thinking_body_rows, thinking_elapsed_rows, thinking_open_rows, thinking_tail_rows, width_of,
@@ -324,6 +324,7 @@ fn run_terminal(
     app.startup_session = surroundings.resume;
     app.terminal_clipboard =
         terminal.clipboard_protocol() && crate::clipboard::terminal::native_unreachable();
+    app.host.send(Command::LoginStatus(DIM_OAUTH_ID.into()));
     app.theme_context = Some(ThemeContext {
         mode: detected.mode,
         appearance: detected.appearance,
@@ -458,6 +459,7 @@ fn run_terminal(
                 app.retained_uploads = std::mem::take(&mut old.retained_uploads);
                 app.restore_retained_upload();
                 old.host.shutdown();
+                app.host.send(Command::LoginStatus(DIM_OAUTH_ID.into()));
                 app.reflow_requested = true;
                 leader_full = None;
                 if full.is_some() {
@@ -3629,11 +3631,33 @@ impl App {
                 }
             }
             Update::Login(account) => {
-                let signed_in = matches!(account, Ok(Some(_)));
-                self.signed_in = signed_in;
                 if let Ok(account) = &account {
-                    self.account_issuer = account.as_ref().map(|account| account.issuer.clone());
+                    self.signed_in = account.is_some();
+                    let issuer = account.as_ref().map(|account| account.issuer.clone());
+                    if self.account_issuer != issuer {
+                        self.account_issuer = issuer;
+                        let mut reflow = false;
+                        for block in &mut self.history {
+                            if let Block::Error {
+                                details: Some(details),
+                                plan_links: cached_links,
+                                ..
+                            } = block
+                                && let Some(plan) = details.plan_recovery
+                            {
+                                let links = plan_links(plan, self.account_issuer.as_deref());
+                                if *cached_links != links {
+                                    *cached_links = links;
+                                    reflow = true;
+                                }
+                            }
+                        }
+                        if reflow {
+                            self.request_reflow();
+                        }
+                    }
                 }
+                let signed_in = matches!(account, Ok(Some(_)));
                 let dim = match &mut self.prompt {
                     Some(Prompt::Login(view)) => {
                         view.set_account(account);
@@ -7892,9 +7916,13 @@ impl App {
                         Some(Prompt::Sessions(prompt)) => {
                             Some(prompt.render(list_width, budget, p))
                         }
-                        Some(Prompt::Tasks(prompt)) => {
-                            Some(prompt.render(list_width, budget, p, &self.markdown))
-                        }
+                        Some(Prompt::Tasks(prompt)) => Some(prompt.render(
+                            list_width,
+                            budget,
+                            p,
+                            &self.markdown,
+                            self.account_issuer.as_deref(),
+                        )),
                         Some(Prompt::Lines(prompt)) => {
                             Some(prompt.render(list_width, budget, p, &self.markdown))
                         }
@@ -7950,9 +7978,13 @@ impl App {
             _ if command_entry => self.composer.palette_panel(outer, panel_rows, p),
             Some(Prompt::Devices(panel)) => Some(panel.render(outer, panel_rows, p)),
             Some(Prompt::Sessions(prompt)) => Some(prompt.render(outer, panel_rows, p)),
-            Some(Prompt::Tasks(prompt)) => {
-                Some(prompt.render(outer, panel_rows, p, &self.markdown))
-            }
+            Some(Prompt::Tasks(prompt)) => Some(prompt.render(
+                outer,
+                panel_rows,
+                p,
+                &self.markdown,
+                self.account_issuer.as_deref(),
+            )),
             Some(Prompt::Lines(prompt)) => {
                 Some(prompt.render(outer, panel_rows, p, &self.markdown))
             }
@@ -29219,6 +29251,75 @@ mod tests {
             "upstream 503",
         ] {
             assert!(expanded.contains(line), "{line:?} missing: {expanded}");
+        }
+    }
+
+    #[test]
+    fn member_plan_links_use_the_known_account_after_a_read_error() {
+        use crate::model::view::{
+            FailureDetail, MemberConversationState, MemberTarget, PlanRecovery, TaskKind,
+        };
+        let mut error = (*message(false)).clone();
+        error.kind = RowKind::Error;
+        error.text = "Your plan has expired.".into();
+        error.failure = Some(FailureDetail {
+            plan_recovery: Some(PlanRecovery::Expired),
+            kind: dim_agent_types::ModelFailureKind::QuotaExhausted,
+            status: Some(402),
+            provider_code: None,
+            request_id: None,
+            attempts: 1,
+            waited_ms: 0,
+            retry_after_ms: None,
+            cause: Vec::new(),
+        });
+        let error = std::sync::Arc::new(error);
+        for fullscreen in [false, true] {
+            let mut drawn = attached();
+            drawn.app.fullscreen = fullscreen;
+            show(&mut drawn, Vec::new());
+            drawn
+                .app
+                .apply(Update::Login(Ok(Some(crate::model::session::Account {
+                    issuer: "https://enterprise.example.test".into(),
+                    subject: "test".into(),
+                    email: None,
+                    name: None,
+                }))));
+            drawn
+                .app
+                .apply(Update::Login(Err("Account read timed out".into())));
+            let mut task = background_task("member-task", "Member");
+            task.kind = TaskKind::Member(MemberTarget::Session("member".into()));
+            let mut panel = TasksPanel::new(drawn.app.snapshot.as_ref().unwrap(), None);
+            panel.open_card(task);
+            panel.member(
+                "member",
+                Box::new(ViewSnapshot {
+                    session_id: "member".into(),
+                    rows: vec![error.clone()],
+                    ..Default::default()
+                }),
+                MemberConversationState::Live,
+                None,
+            );
+            drawn.app.prompt = Some(Prompt::Tasks(panel));
+            let frame = drawn.app.frame(drawn.size);
+            let rows = if fullscreen {
+                drawn.app.rows(1, drawn.size.0 as usize)
+            } else {
+                frame.live
+            };
+            let rendered = rows.join("\n");
+            assert!(
+                rendered
+                    .contains("\x1b]8;;https://enterprise.example.test/console/subscription\x1b\\"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("\x1b]8;;https://enterprise.example.test/console/pricing\x1b\\"),
+                "{rendered}"
+            );
         }
     }
 

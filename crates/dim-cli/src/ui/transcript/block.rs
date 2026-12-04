@@ -211,7 +211,7 @@ pub fn project_row(
     }
 }
 
-fn plan_links(plan: PlanRecovery, issuer: Option<&str>) -> Vec<(&'static str, String)> {
+pub(crate) fn plan_links(plan: PlanRecovery, issuer: Option<&str>) -> Vec<(&'static str, String)> {
     let entries: &[(&str, &str, &str)] = match plan {
         PlanRecovery::Exhausted => &[
             (

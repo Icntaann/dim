@@ -341,8 +341,11 @@ The TUI resolves each page from its HTTP(S) override (`DIMCODE_ACCOUNT_PLAN_URL`
 or `DIMCODE_ACCOUNT_PRICING_URL`), then the signed-in issuer from the existing
 [`account.status` face](../../crates/dim-oauth/docs/runtime-contract.md), then
 the entry's default account directory. Relay response URLs and account usage do not
-select the action or destination. CLI line mode and `exec` keep the kind-based
-failure line for this action.
+select the action or destination. The account read does not hold up Home,
+resuming a Session, or input. If the issuer arrives after the transcript was
+drawn, the TUI refreshes its plan links; a read error keeps the last known issuer.
+The member transcript uses the same destination rules. Web, CLI line mode and
+`exec` keep the kind-based failure line for this action.
 
 While a request waits to retry, the TUI's working line and the Web's working
 indicator read `Retrying 3/8 in 4 s · <meaning>: <reason> · <stop>`, counting
