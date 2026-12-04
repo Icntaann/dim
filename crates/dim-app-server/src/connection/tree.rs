@@ -1613,6 +1613,7 @@ async fn display_transcript(
                 "step/tool-completed",
                 "step/tool-result",
                 "step/model-output-end",
+                "turn/start",
                 "turn/end",
                 "exec/started",
                 "exec/ended",
