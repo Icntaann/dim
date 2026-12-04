@@ -17,7 +17,7 @@ import { retryAnnouncement, retrySeconds, retryStatus } from "../failures"
 import type { TimelineFailure, TimelineRow } from "../projection"
 import { useChatStore, type HistoryReadFailure } from "../stores/chat"
 import { useConnectionStore } from "../stores/connection"
-import ErrorReportDialog from "../features/chat/ErrorReportDialog.vue"
+import type { ErrorReportTarget } from "../features/chat/ErrorReportHost.vue"
 import type { ModelRetryProgress } from "../rpc/protocol"
 import { useToastStore } from "../stores/toast"
 import { WebErrorBoundary, WebTimelineRow, WebUserMessageRail, createLabels } from "./components"
@@ -39,7 +39,7 @@ const props = defineProps<{
   empty?: string
   variant?: "main" | "panel"
 }>()
-const emit = defineEmits<{ earlier: []; quote: [text: string]; branch: [text: string, cut: number]; openLine: [branchId: string] }>()
+const emit = defineEmits<{ earlier: []; quote: [text: string]; branch: [text: string, cut: number]; openLine: [branchId: string]; reportError: [target: ErrorReportTarget] }>()
 const { t } = useI18n()
 
 const FOLLOW_THRESHOLD_PX = 96
@@ -80,11 +80,9 @@ const canReport = computed(() => {
   const view = props.sessionId === undefined ? undefined : chat.views[props.sessionId]
   return connection.phase === "connected" && view?.status === "ready" && reportMethods.every(method => view.methods.includes(method))
 })
-const selected = shallowRef<{ failure: TimelineFailure | HistoryReadFailure; description: string }>()
 function report(failure: TimelineFailure | HistoryReadFailure, description: string): void {
-  if (canReport.value) selected.value = { failure, description }
+  if (canReport.value) emit("reportError", { failure, description })
 }
-watch([() => props.sessionId, () => props.branchId], () => { selected.value = undefined }, { flush: "sync" })
 
 const labels = computed(() => createLabels())
 const toast = useToastStore()
@@ -541,7 +539,6 @@ onBeforeUnmount(() => {
       @pointerdown.prevent
       @click="quoteSelection"
     >{{ t("message.quote") }}</UButton>
-    <ErrorReportDialog v-if="selected && sessionId" :session-id="sessionId" :branch-id="branchId" :failure="selected.failure" :description="selected.description" @close="selected = undefined" />
     <ConfirmDialog ref="forkConfirm" />
   </div>
 </template>

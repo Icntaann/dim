@@ -4,6 +4,7 @@ import { createPinia, setActivePinia, type Pinia } from "pinia"
 import { createMemoryHistory, createRouter, type Router } from "vue-router"
 import type { ChatUiHost } from "@dimcode/chat-ui"
 import type { WebChatActions } from "./web-host"
+import ErrorReportHost, { type ErrorReportTarget } from "../features/chat/ErrorReportHost.vue"
 import { i18n } from "../i18n"
 import { Projection } from "../projection"
 import type { ApprovalRequest, ModelRetryProgress, PendingQuestion, SessionEvent } from "../rpc/protocol"
@@ -98,8 +99,16 @@ function mountWith(rows: Projection["rows"], options: { features?: readonly stri
   document.body.append(container)
   const pinia = stores(options.features, options.view)
   const router = testRouter()
+  const reportHost = ref<InstanceType<typeof ErrorReportHost>>()
   const app = createApp({
-    render: () => h(WebChatTimeline, { sessionId: "s-1", branchId: "main", rows, running: false, quotable: true, ...options.props }),
+    render: () => {
+      const sessionId = (options.props?.sessionId as string | undefined) ?? "s-1"
+      const branchId = (options.props?.branchId as string | undefined) ?? "main"
+      return [
+        h(WebChatTimeline, { sessionId, branchId, rows, running: false, quotable: true, ...options.props, onReportError: (target: ErrorReportTarget) => reportHost.value?.open(target) }),
+        h(ErrorReportHost, { ref: reportHost, sessionId, branchId }),
+      ]
+    },
   })
   app.use(pinia).use(router).use(i18n).component("UIcon", UIcon).component("UButton", UButton).component("UModal", UModal)
   app.mount(container)

@@ -12,7 +12,7 @@ import { RpcError } from "../../rpc/client"
 import { readAck, readGeneratedReport, readLocalReportPlan, readPreparedReport } from "../../rpc/read"
 import { useConnectionStore } from "../../stores/connection"
 import type { TimelineFailure } from "../../projection"
-import type { HistoryReadFailure } from "../../stores/chat"
+import { useChatStore, type HistoryReadFailure } from "../../stores/chat"
 
 const props = defineProps<{
   sessionId: string
@@ -23,7 +23,9 @@ const props = defineProps<{
 const emit = defineEmits<{ close: [] }>()
 const { t } = useI18n()
 const connection = useConnectionStore()
+const chat = useChatStore()
 const { sessionId, branchId, failure } = props
+const canRefresh = computed(() => connection.phase === "connected" && chat.views[sessionId]?.status === "ready")
 const plan = shallowRef<ReturnType<typeof readLocalReportPlan>>()
 const result = shallowRef<ReturnType<typeof readGeneratedReport>>()
 const files = computed(() => result.value?.files ?? plan.value?.files)
@@ -122,7 +124,7 @@ onBeforeUnmount(() => {
     <template #footer>
       <UButton color="neutral" variant="ghost" @click="emit('close')">{{ t('common.close') }}</UButton>
       <a v-if="result && download" :href="download" :download="result.filename" class="underline">{{ t('report.download') }}</a>
-      <UButton v-else-if="error" :disabled="busy || connection.phase !== 'connected'" @click="preview">{{ t('report.refresh') }}</UButton>
+      <UButton v-else-if="error" :disabled="busy || !canRefresh" @click="preview">{{ t('report.refresh') }}</UButton>
       <UButton v-else :disabled="busy || !plan" @click="generate">{{ t('report.generate') }}</UButton>
     </template>
   </UModal>
