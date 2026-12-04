@@ -16,7 +16,7 @@ CREATE TABLE timeline_branches (
     session_id TEXT NOT NULL REFERENCES agent_sessions ON DELETE CASCADE,
     branch_id TEXT NOT NULL,
     parent TEXT, branch_point BIGINT, create_anchor BIGINT,
-    title TEXT,
+    title BYTEA,
     sequence BIGINT NOT NULL DEFAULT 0 CHECK (sequence >= 0),
     PRIMARY KEY (session_id, branch_id),
     FOREIGN KEY (session_id, parent) REFERENCES timeline_branches DEFERRABLE INITIALLY DEFERRED,

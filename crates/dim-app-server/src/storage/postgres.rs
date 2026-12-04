@@ -46,6 +46,62 @@ pub(crate) fn db_error(error: tokio_postgres::Error) -> AgentError {
     })
 }
 
+/// Fills every child's directory title from its stored `branch/create` while a
+/// format 1 store opens, inside the caller's startup transaction.
+async fn backfill_branch_titles(tx: &tokio_postgres::Transaction<'_>) -> Result<u64> {
+    let rows = tx
+        .query(
+            "SELECT b.session_id,b.branch_id,p.body FROM timeline_branches b
+             LEFT JOIN timeline_events e ON e.session_id=b.session_id AND e.branch_id=b.parent
+                 AND e.sequence=b.create_anchor AND e.kind='branch/create'
+             LEFT JOIN timeline_payloads p ON p.session_id=e.session_id AND p.branch_id=e.branch_id
+                 AND p.sequence=e.sequence
+             WHERE b.branch_id<>'main'
+             ORDER BY b.session_id,b.branch_id",
+            &[],
+        )
+        .await
+        .map_err(db_error)?;
+    let children: i64 = tx
+        .query_one(
+            "SELECT count(*) FROM timeline_branches WHERE branch_id<>'main'",
+            &[],
+        )
+        .await
+        .map_err(db_error)?
+        .get(0);
+    if rows.len() as i64 != children {
+        return Err(AgentError::Storage(
+            "PostgreSQL branch directory has a child without its branch/create fact".into(),
+        ));
+    }
+    for row in rows {
+        let session: String = row.get(0);
+        let branch: String = row.get(1);
+        let Some(body) = row.get::<_, Option<&[u8]>>(2) else {
+            return Err(AgentError::Storage(
+                "PostgreSQL branch directory has a child without its branch/create fact".into(),
+            ));
+        };
+        let kind: EventKind = serde_json::from_slice(body).map_err(|error| {
+            AgentError::Storage(format!("invalid stored Timeline JSON: {error}"))
+        })?;
+        let EventKind::BranchCreate(data) = kind else {
+            return Err(AgentError::Storage(
+                "PostgreSQL branch/create payload is not a creation".into(),
+            ));
+        };
+        let title = dim_agent_types::branch_title(data.title.as_deref(), &data.prompt).into_bytes();
+        tx.execute(
+            "UPDATE timeline_branches SET title=$3 WHERE session_id=$1 AND branch_id=$2",
+            &[&session, &branch, &title],
+        )
+        .await
+        .map_err(db_error)?;
+    }
+    Ok(children as u64)
+}
+
 impl PostgresStorage {
     pub async fn open(url: &str) -> Result<Arc<Self>> {
         let mut config: tokio_postgres::Config = url.parse().map_err(|_| {
@@ -99,56 +155,13 @@ impl PostgresStorage {
             let version = row.try_get::<_, i32>(0).map_err(db_error)?;
             if version == 1 {
                 tx.batch_execute(
-                    "ALTER TABLE timeline_branches ADD COLUMN title TEXT;
+                    "ALTER TABLE timeline_branches ADD COLUMN title BYTEA;
                      ALTER TABLE timeline_branches ADD CONSTRAINT timeline_branches_title
                          CHECK (branch_id <> 'main' OR title IS NULL)",
                 )
                 .await
                 .map_err(db_error)?;
-                let rows = tx
-                    .query(
-                        "SELECT b.session_id,b.branch_id,p.body FROM timeline_branches b
-                         JOIN timeline_events e ON e.session_id=b.session_id AND e.branch_id=b.parent AND e.sequence=b.create_anchor
-                         JOIN timeline_payloads p ON p.session_id=e.session_id AND p.branch_id=e.branch_id AND p.sequence=e.sequence
-                         WHERE b.branch_id<>'main' AND e.kind='branch/create'",
-                        &[],
-                    )
-                    .await
-                    .map_err(db_error)?;
-                let children: i64 = tx
-                    .query_one(
-                        "SELECT count(*) FROM timeline_branches WHERE branch_id<>'main'",
-                        &[],
-                    )
-                    .await
-                    .map_err(db_error)?
-                    .get(0);
-                if rows.len() as i64 != children {
-                    return Err(AgentError::Storage(
-                        "PostgreSQL branch directory has a child without its branch/create fact"
-                            .into(),
-                    ));
-                }
-                for row in rows {
-                    let session: String = row.get(0);
-                    let branch: String = row.get(1);
-                    let body: &[u8] = row.get(2);
-                    let kind: EventKind = serde_json::from_slice(body).map_err(|error| {
-                        AgentError::Storage(format!("invalid stored Timeline JSON: {error}"))
-                    })?;
-                    let EventKind::BranchCreate(data) = kind else {
-                        return Err(AgentError::Storage(
-                            "PostgreSQL branch/create payload is not a creation".into(),
-                        ));
-                    };
-                    let title = dim_agent_types::branch_title(data.title.as_deref(), &data.prompt);
-                    tx.execute(
-                        "UPDATE timeline_branches SET title=$3 WHERE session_id=$1 AND branch_id=$2",
-                        &[&session, &branch, &title],
-                    )
-                    .await
-                    .map_err(db_error)?;
-                }
+                backfill_branch_titles(&tx).await?;
                 tx.execute(
                     "UPDATE dim_store_format SET version=$1 WHERE singleton",
                     &[&FORMAT],

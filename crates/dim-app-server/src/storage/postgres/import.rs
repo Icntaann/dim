@@ -209,7 +209,14 @@ async fn copy_timeline(
                 "Imported branch directory disagrees with the source history",
             ));
         }
-        let title: Option<String> = target.get(4);
+        let title: Option<String> = target
+            .get::<_, Option<&[u8]>>(4)
+            .map(|bytes| {
+                std::str::from_utf8(bytes)
+                    .map(str::to_owned)
+                    .map_err(|_| error("PostgreSQL branch title is not valid UTF-8"))
+            })
+            .transpose()?;
         if title.is_some() != branch.info.parent.is_some()
             || branch
                 .info
