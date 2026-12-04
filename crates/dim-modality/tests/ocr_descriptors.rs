@@ -85,10 +85,8 @@ async fn launch(home: &std::path::Path) -> RunningServer {
         ..Default::default()
     };
     use std::os::unix::fs::DirBuilderExt;
-    let socket_dir = std::path::PathBuf::from("/tmp").join(format!(
-        "dim-modality-descriptors-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let socket_dir = std::path::PathBuf::from("/tmp")
+        .join(format!("dim-modality-descriptors-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
