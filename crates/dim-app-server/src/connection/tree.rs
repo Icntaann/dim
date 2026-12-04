@@ -294,6 +294,7 @@ impl Connection {
         ))
     }
 
+    #[tracing::instrument(parent = None, target = "dim_app_server::startup_timing", level = "trace", name = "session.history", skip_all)]
     pub(super) async fn history(
         &self,
         rpc: &RpcService,
