@@ -6,12 +6,13 @@ use crate::storage::{
 };
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, BranchDirectoryState, StoredEvent, TimelineKey,
-    TimelineStoreBinding, testing::MinimalHost,
+    AgentBuilder, AgentConfig, BranchDirectoryState, TimelineStoreBinding, testing::MinimalHost,
 };
+use dim_agent_runtime::{StoredEvent, TimelineKey};
+use dim_agent_types::BranchEndedData;
 use dim_agent_types::{
-    AgentEvent, BranchCreateAt, BranchCreateData, BranchEndedData, BranchSource, EventKind,
-    InputMessageData, RecoverySnapshot,
+    AgentEvent, BranchCreateAt, BranchCreateData, BranchSource, EventKind, InputMessageData,
+    RecoverySnapshot,
 };
 
 async fn publish(store: &SqliteTimelineStore, key: &TimelineKey, kinds: Vec<EventKind>) {
