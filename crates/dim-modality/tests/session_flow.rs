@@ -585,12 +585,10 @@ impl Session {
         }
     }
 
-    fn cleanup(self) {
+    async fn cleanup(self) {
         self.server.shutdown();
-        std::thread::spawn(move || {
-            let _ = self.server.join();
-            std::fs::remove_dir_all(&self.home).unwrap();
-        });
+        self.server.join().await.unwrap();
+        std::fs::remove_dir_all(&self.home).unwrap();
     }
 }
 
@@ -679,7 +677,7 @@ async fn the_tool_declares_no_adapter_schema_and_answers_from_the_owner() {
     let text = tool_text(&session);
     assert!(text.contains("\"revision\""), "{text}");
     assert!(text.contains("image"), "{text}");
-    session.cleanup();
+    session.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -693,7 +691,7 @@ async fn an_installation_without_modality_declares_no_tool() {
             .iter()
             .any(|name| name == "modality")
     );
-    session.cleanup();
+    session.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -772,7 +770,7 @@ async fn submit_status_wait_and_cancel_read_the_task_and_its_result_paths() {
     let transcribe = tool_text(&session);
     assert!(transcribe.contains("transcript.txt"), "{transcribe}");
     assert!(transcribe.contains("hello there"), "{transcribe}");
-    session.cleanup();
+    session.cleanup().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -809,7 +807,7 @@ async fn workspace_write_asks_with_billing_and_video_facts_and_read_only_denies(
     assert!(reason.contains("bills"), "{reason}");
     assert!(reason.contains("cannot be cancelled"), "{reason}");
     session.run(before, 1).await;
-    session.cleanup();
+    session.cleanup().await;
 
     let mut denied = Session::start(PermissionPreset::ReadOnly, &[], true).await;
     denied
@@ -817,7 +815,7 @@ async fn workspace_write_asks_with_billing_and_video_facts_and_read_only_denies(
         .await;
     let text = tool_text(&denied);
     assert!(text.contains("read-only preset"), "{text}");
-    denied.cleanup();
+    denied.cleanup().await;
 
     let mut allowed = Session::start(PermissionPreset::ReadOnly, &["modality"], true).await;
     allowed
@@ -827,7 +825,7 @@ async fn workspace_write_asks_with_billing_and_video_facts_and_read_only_denies(
         tool_text(&allowed).contains("\"revision\""),
         "allowedTools admits the tool"
     );
-    allowed.cleanup();
+    allowed.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -852,7 +850,7 @@ async fn a_local_input_outside_the_facts_is_refused_before_submission() {
         );
     }
     assert!(session.adapter.jobs().is_empty(), "nothing was submitted");
-    session.cleanup();
+    session.cleanup().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -884,7 +882,7 @@ async fn errors_keep_the_owner_codes_and_reasons() {
         unavailable.contains("build"),
         "the three-state reason: {unavailable}"
     );
-    session.cleanup();
+    session.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -937,7 +935,7 @@ async fn a_cancelled_wait_releases_the_call_without_writing_the_record() {
         "the record is untouched: {status}"
     );
     session.adapter.release();
-    session.cleanup();
+    session.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -962,5 +960,5 @@ async fn a_video_remote_cancel_is_reported_as_unsupported() {
     assert!(text.contains("remote_handle: handle-"), "{text}");
     assert!(text.contains("remote_cancel: unsupported"), "{text}");
     session.adapter.release();
-    session.cleanup();
+    session.cleanup().await;
 }
