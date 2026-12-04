@@ -254,8 +254,8 @@ stays on the Timeline, in `step/text` and in the next request byte for byte;
 only the transcript groups it, and the thought's collapsed excerpt is the
 tag's content. A section groups only when the block's first non-whitespace
 bytes are the tag and the projection can see the block's start: a live
-request's start, a turn or model start, or a durable event of another kind
-(thought, tool call, model end) in the loaded history. A page whose first text
+request's start, a turn or model start or end, or a durable event of another
+kind (thought, tool call) in the loaded history. A page whose first text
 begins inside a block — the initial tail, or an earlier read that still misses
 the start — prints the tag like any other byte, because the block may have
 begun above it, and queued inputs, background commands and delegations in the

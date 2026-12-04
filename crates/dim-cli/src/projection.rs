@@ -123,8 +123,8 @@ pub struct Projection {
     /// and collaboration facts are not such boundaries — they appear in the
     /// stream without ending a text block.
     started: HashSet<String>,
-    /// The loaded history showed a turn start: the blocks that follow begin
-    /// inside it, whatever request carries them.
+    /// The loaded history showed a turn or model boundary: the blocks that
+    /// follow begin after it, whatever request carries them.
     turn_started: bool,
     /// The block ends each model request carried so far. The count survives
     /// the rows it ended: it numbers the blocks, and it tells a prepend how
@@ -846,6 +846,7 @@ impl Projection {
             }
             EventContent::ModelEnd(data) => {
                 self.started.insert(data.request_id.clone());
+                self.turn_started = true;
                 let replaced = self.empty_thought(&data.request_id)
                     && match &data.outcome {
                         ModelOutputOutcome::Failed {
@@ -922,6 +923,7 @@ impl Projection {
                 self.turn_started = true;
             }
             EventContent::TurnEnd(data) => {
+                self.turn_started = true;
                 let open: Vec<String> = self.thinking_rows.keys().cloned().collect();
                 for request_id in open {
                     self.close_thinking(&request_id, event.create_at);
@@ -1552,9 +1554,9 @@ impl Projection {
     pub fn prepend(&mut self, mut older: Self) {
         older.name_agents(self.agent_names.clone(), Vec::new());
         self.name_agents(older.agent_names.clone(), Vec::new());
-        // The older page precedes this one: a turn start or a request's own
-        // start it saw began before every row here, so the blocks that follow
-        // begin inside it too.
+        // The older page precedes this one: a turn or model start or end it
+        // saw came before every row here, so the blocks that follow begin
+        // after it too.
         let older_turn_started = older.turn_started;
         self.turn_started |= older.turn_started;
         self.started.extend(older.started.iter().cloned());
@@ -1632,30 +1634,34 @@ impl Projection {
             } else {
                 *continuation == *row_id
             };
-            if collides {
-                continue;
+            // A colliding pair is one block already: the fragments share the
+            // durable id of the block's first event, or both fall back to the
+            // same ordinal. Only the rename work is skipped then; the
+            // surviving row takes the older fragment's start state either
+            // way, so whether the ids happen to collide cannot decide it.
+            if !collides {
+                // Two fragments that each carry the durable id of a different
+                // first event are different blocks when the newer one's page
+                // showed its start; a newer row whose start the page never
+                // showed continues an older block whatever id it streamed under.
+                if *continuation != assistant_row_id(request, 0)
+                    && *row_id != assistant_row_id(request, shift)
+                    && !self.candidates.contains(continuation)
+                    && !self.fragments.contains(continuation)
+                {
+                    continue;
+                }
+                renames.insert(
+                    format!("scan-thought-{continuation}"),
+                    format!("scan-thought-{row_id}"),
+                );
+                renames.insert(continuation.clone(), row_id.clone());
+                provisionals.insert(row_id.clone(), continuation.clone());
+                provisionals.insert(
+                    format!("scan-thought-{row_id}"),
+                    format!("scan-thought-{continuation}"),
+                );
             }
-            // Two fragments that each carry the durable id of a different
-            // first event are different blocks when the newer one's page
-            // showed its start; a newer row whose start the page never
-            // showed continues an older block whatever id it streamed under.
-            if *continuation != assistant_row_id(request, 0)
-                && *row_id != assistant_row_id(request, shift)
-                && !self.candidates.contains(continuation)
-                && !self.fragments.contains(continuation)
-            {
-                continue;
-            }
-            renames.insert(
-                format!("scan-thought-{continuation}"),
-                format!("scan-thought-{row_id}"),
-            );
-            renames.insert(continuation.clone(), row_id.clone());
-            provisionals.insert(row_id.clone(), continuation.clone());
-            provisionals.insert(
-                format!("scan-thought-{row_id}"),
-                format!("scan-thought-{continuation}"),
-            );
             starts.push((
                 row_id.clone(),
                 older.candidates.contains(row_id),
@@ -7914,7 +7920,10 @@ mod tests {
             "the window's first block keeps its bytes literally: {rows:?}"
         );
         assert!(
-            !rows.iter().any(|(kind, ..)| *kind == RowKind::Thinking),
+            !rows
+                .iter()
+                .any(|(kind, _, row_id, _)| *kind == RowKind::Thinking
+                    && row_id == "scan-thought-assistant-a-2"),
             "the mid-block text is not a thought: {rows:?}"
         );
         assert!(
