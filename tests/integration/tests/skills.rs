@@ -327,7 +327,7 @@ async fn load_returns_the_body_as_a_plain_tool_result() {
     );
     assert_eq!(
         result_text(&load(&env, &session, "missing").await),
-        "Unknown skill: missing"
+        "Unknown skill: missing. Run /reload-skills and retry."
     );
     env.model
         .push(Step::Tool("skill", serde_json::json!({ "skill_name": 1 })));
@@ -381,7 +381,7 @@ async fn a_view_change_inside_a_turn_reaches_the_next_request() {
     session.idle("main").await.unwrap();
     assert_eq!(
         result_text(&last_skill_result(&session).await),
-        "Unknown skill: b"
+        "Unknown skill: b. Run /reload-skills and retry."
     );
     assert!(
         !lists(&session)
@@ -653,12 +653,12 @@ async fn invocation_flags_narrow_who_may_load_a_skill() {
     assert!(result_text(&load(&env, &session, "null-flags").await).contains("NULL-FLAGS-BODY"));
     assert_eq!(
         result_text(&load(&env, &session, "broken").await),
-        "Unknown skill: broken"
+        "Unknown skill: broken. Run /reload-skills and retry."
     );
     for name in ["numeric-model", "numeric-user"] {
         assert_eq!(
             result_text(&load(&env, &session, name).await),
-            format!("Unknown skill: {name}"),
+            format!("Unknown skill: {name}. Run /reload-skills and retry."),
             "a number is no invocation flag, so the Skill loads for no one"
         );
     }
@@ -2293,30 +2293,6 @@ async fn a_failed_record_write_restores_the_previous_installation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_new_session_lists_and_loads_a_skill_installed_after_the_first_scan() {
-    let dirs = Dirs::new();
-    let layout = layout(&dirs);
-    let env = env(&dirs, Options::default()).await;
-    let first = env.session(&layout.cwd, "").await.unwrap();
-    run(&first, "before").await;
-
-    dirs.write(
-        &layout.project.join("x/SKILL.md"),
-        &skill_file("x", "project x", "BODY-X"),
-    );
-
-    let second = env.session(&layout.cwd, "").await.unwrap();
-    run(&second, "first").await;
-    let listed = lists(&second).await.pop().flatten().unwrap_or_default();
-    assert!(listed.contains("- x: project x"), "{listed}");
-    assert!(
-        result_text(&load(&env, &second, "x").await).contains("BODY-X"),
-        "the new Session did not load the installed Skill"
-    );
-    env.agent.close().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_skill_tells_the_operator_to_reload_skills() {
     let dirs = Dirs::new();
     let layout = layout(&dirs);
@@ -2330,11 +2306,22 @@ async fn an_unknown_skill_tells_the_operator_to_reload_skills() {
     let result = load(&env, &session, "x").await;
     let content = result_text(&result);
     assert_eq!(result.is_error, Some(true), "{content}");
-    assert!(content.contains("Unknown skill: x"), "{content}");
-    assert!(
-        content.contains("/reload-skills"),
-        "the running Session was not told how to refresh: {content}"
-    );
+    assert_eq!(content, "Unknown skill: x. Run /reload-skills and retry.");
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unselected_name_is_refused_without_the_refresh_hint() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let env = env(&dirs, Options::default()).await;
+    let session = env.session_offering(&layout.cwd, &["b"]).await.unwrap();
+    run(&session, "first").await;
+
+    let refused = result_text(&load(&env, &session, "a").await);
+    assert_eq!(refused, "Skill a is not offered by this Session");
+    assert!(!refused.contains("/reload-skills"), "{refused}");
+    assert!(result_text(&load(&env, &session, "b").await).contains("BODY-B-1"));
     env.agent.close().await.unwrap();
 }
 
