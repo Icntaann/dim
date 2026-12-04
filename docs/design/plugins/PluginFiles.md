@@ -17,7 +17,9 @@ The composition root chooses the root; JS cannot register roots.
 
 No Timeline events. The root is a host value, not a permission. Each operation
 admits against the generation's stop signal; close drains accepted operations
-and waits for them. A failed operation leaves the file unchanged.
+and waits for them. A failed operation leaves the file unchanged. There is no
+per-scope close: a row's drain is its unload, and the generation's drain is its
+plugin close.
 
 ## Operations
 

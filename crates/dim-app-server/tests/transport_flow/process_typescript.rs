@@ -103,7 +103,7 @@ async fn started(client: &mut Client, id: u64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
-async fn node_public_plugin_files_process_storage_and_close_drain() {
+async fn node_public_plugin_files_process_storage_and_caller_cancel() {
     let home = home();
     std::fs::create_dir_all(home.join("public-files")).unwrap();
     let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -168,10 +168,11 @@ async fn node_public_plugin_files_process_storage_and_close_drain() {
         client.rpc("files.failed_stream", json!({})).await["result"],
         json!({"ok":false,"error":"io"})
     );
-    assert_eq!(
-        client.rpc("files.cancel_stream", json!({})).await["result"],
-        json!({"ok":false,"error":"closed"})
-    );
+    let cancel = client.send("files.cancel_stream", json!({})).await;
+    started(&mut client, cancel).await;
+    drop(client);
+    let mut client = Client::new_version(&server, false, 3).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let contents = std::fs::read(work.join("input.bin")).unwrap();
     assert_eq!(contents.len(), 17 * 1024 * 1024);
     for (index, chunk) in contents.chunks(1024 * 1024).enumerate() {
@@ -224,22 +225,7 @@ async fn node_public_plugin_files_process_storage_and_close_drain() {
         .unwrap()
         .unwrap();
     started(&mut client, held).await;
-    let close = client.send("files.close", json!({})).await;
-    assert_eq!(
-        client.rpc("files.read", json!({})).await["result"],
-        json!({"ok":false,"error":"closed"})
-    );
-    {
-        let closed = client.response(close);
-        tokio::pin!(closed);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut closed)
-                .await
-                .is_err()
-        );
-        release.write_all(b"settle").await.unwrap();
-        assert_ok(&closed.await);
-    }
+    release.write_all(b"settle").await.unwrap();
     assert_ok(&client.response(held).await);
     assert_eq!(
         serde_json::from_slice::<Value>(&std::fs::read(stored).unwrap()).unwrap(),
