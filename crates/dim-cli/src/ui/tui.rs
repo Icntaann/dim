@@ -8631,6 +8631,11 @@ impl App {
         {
             label.effort = None;
         }
+        if session_id.is_empty() {
+            self.tool_mode =
+                crate::configure::saved_tool_mode(&self.home).unwrap_or_else(|| "normal".into());
+            self.tool_mode_effective = self.tool_mode.clone();
+        }
         self.session_id = session_id;
         self.planner.reset();
         self.thoughts.clear();
@@ -21923,6 +21928,58 @@ mod tests {
             row(&mut app).contains("Code Mode (unavailable) → Normal"),
             "a refused update leaves the pair as it was"
         );
+    }
+
+    /// Returning Home starts the row from the saved default, not from the
+    /// Session that was just left.
+    #[test]
+    fn returning_home_starts_the_tool_mode_row_from_the_saved_default() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            crate::ui::config::write(home.path(), "tool_mode", "normal".into()),
+            None
+        );
+        let theme = test_theme();
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut app = App::new(
+            Box::new(Recorder(sent.clone())),
+            MarkdownRenderer::new(&theme),
+            theme.palette.clone(),
+            home.path().to_path_buf(),
+            "/work".into(),
+        );
+        app.session_id = "s1".into();
+        app.apply(Update::ToolMode {
+            mode: "shell".into(),
+            effective: "shell".into(),
+            available: vec!["normal".into(), "shell".into()],
+            saved: false,
+        });
+        assert_eq!(app.tool_mode, "shell");
+
+        app.switch_session(String::new(), SwitchKind::New);
+        assert_eq!(
+            app.tool_mode, "normal",
+            "Home starts from the saved default"
+        );
+        assert_eq!(app.tool_mode_effective, "normal");
+
+        app.open_settings(Setting::ToolMode);
+        let row = app
+            .frame((110, 40))
+            .live
+            .into_iter()
+            .find(|row| row.contains("Tool mode"))
+            .unwrap_or_else(|| panic!("no tool mode row"));
+        assert!(
+            row.contains("Normal") && !row.contains("Shell"),
+            "the first Home frame shows the saved default: {row}"
+        );
+        press(&mut app, KeyCode::Enter);
+        match sent.borrow().last() {
+            Some(Command::SetToolMode { mode }) => assert_eq!(mode.as_str(), "codemode"),
+            _ => panic!("the Home switch starts from the saved default"),
+        }
     }
 
     /// `/keys` fills an ordinary terminal, and a followed view draws the end of
