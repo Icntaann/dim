@@ -1517,9 +1517,12 @@ impl Projection {
     pub fn prepend(&mut self, mut older: Self) {
         older.name_agents(self.agent_names.clone(), Vec::new());
         self.name_agents(older.agent_names.clone(), Vec::new());
-        // The older page precedes this one: a turn start it saw began before
-        // every row here, so the blocks that follow begin inside it too.
+        // The older page precedes this one: a turn start or a request's own
+        // start it saw began before every row here, so the blocks that follow
+        // begin inside it too.
+        let older_turn_started = older.turn_started;
         self.turn_started |= older.turn_started;
+        self.started.extend(older.started.iter().cloned());
         // The newer page numbers a request's text blocks from the ends it
         // saw itself, so its rows renumber by the older page's counts; only
         // a block whose continuation crosses the boundary keeps its number.
@@ -1663,23 +1666,6 @@ impl Projection {
                 (key, (request, block + shift))
             })
             .collect();
-        // The page can prove a block this side first saw is no fragment: its
-        // number now counts a block end before it, or the loaded history now
-        // shows the turn start. The older page's own candidates stay put —
-        // one that precedes the turn start is not proven by it.
-        let proven: Vec<String> = self
-            .candidates
-            .iter()
-            .chain(self.fragments.iter())
-            .filter(|row_id| {
-                self.turn_started
-                    || self
-                        .text_rows
-                        .get(*row_id)
-                        .is_some_and(|(_, block)| *block > 0)
-            })
-            .cloned()
-            .collect();
         // A scan-thought row in the older page that has its answer row in
         // the newer one duplicates the newer row's thought; the merged scan
         // rewrites whichever survives, so the older copy only goes. Scan
@@ -1728,12 +1714,41 @@ impl Projection {
         // host's next declaration of an incomplete prefix settles the row,
         // and a page that shows the start can still group it. A row the two
         // sides joined took the older fragment's state in `starts` instead.
-        let arrived: HashSet<&str> = older.rows.iter().map(|row| row.row_id.as_str()).collect();
+        let arrived: HashSet<String> = older.rows.iter().map(|row| row.row_id.clone()).collect();
         for row_id in &older.candidates {
-            if arrived.contains(row_id.as_str()) {
+            if arrived.contains(row_id) {
                 self.candidates.insert(row_id.clone());
             }
         }
+        for row_id in &older.fragments {
+            if arrived.contains(row_id) {
+                self.fragments.insert(row_id.clone());
+            }
+        }
+        // The page can prove a block this side first saw is no fragment: its
+        // number now counts a block end before it, or a start the page
+        // brought precedes the row. A turn start or a request's start in this
+        // page is after the rows the page itself brought, so it proves only
+        // the rows that were already here, and never one the page joined its
+        // own bytes to.
+        let proven: Vec<String> = self
+            .candidates
+            .iter()
+            .chain(self.fragments.iter())
+            .filter(|row_id| {
+                let resident = !arrived.contains(*row_id) && !merged.contains(*row_id);
+                self.text_rows
+                    .get(*row_id)
+                    .is_some_and(|(_, block)| *block > 0)
+                    || resident
+                        && (older_turn_started
+                            || self
+                                .text_rows
+                                .get(*row_id)
+                                .is_some_and(|(request, _)| older.started.contains(request)))
+            })
+            .cloned()
+            .collect();
         // The close the newer page carried belongs to the older page's open
         // row when the block never continued there: the tool use or output
         // end crossed the boundary alone, and the row settles the way it
@@ -6855,6 +6870,99 @@ mod tests {
         })
     }
 
+    /// Event builders that name their turn as well as their request: the
+    /// scrollback fixtures stage two turns, and the shared helpers all speak
+    /// for `t1`.
+    fn turn_start_in(sequence: u64, turn: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "turn",
+            "name": "start",
+            "data": { "turn_id": turn },
+        })
+    }
+
+    fn turn_end_in(sequence: u64, turn: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "turn",
+            "name": "end",
+            "data": { "turn_id": turn, "status": "completed", "reason": "end_turn" },
+        })
+    }
+
+    fn model_start_in(sequence: u64, turn: &str, request: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "model-start",
+            "data": { "turn_id": turn, "request_id": request },
+        })
+    }
+
+    fn text_in(
+        sequence: u64,
+        id: &str,
+        turn: &str,
+        request: &str,
+        delta: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "text",
+            "data": { "turn_id": turn, "request_id": request, "delta": delta },
+        })
+    }
+
+    fn output_end_in(sequence: u64, turn: &str, request: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "model-output-end",
+            "data": { "turn_id": turn, "request_id": request, "status": "completed", "finish_reason": "end_turn" },
+        })
+    }
+
+    /// The rows the branch's whole history shows: every event in one pass,
+    /// through the declaration the host makes at the branch's start.
+    fn ground_rows(events: &[serde_json::Value]) -> Vec<(RowKind, String, String, bool)> {
+        let mut projection = Projection::default();
+        apply(&mut projection, events);
+        projection.whole_history("main");
+        shapes(&projection)
+    }
+
+    /// Every row a partial view drew as a thought must be the same thought in
+    /// the whole history. A row whose start the loaded pages never showed may
+    /// stay literal there; the thought rows alone are bound.
+    fn assert_thoughts_in_whole_history(
+        partial: &[(RowKind, String, String, bool)],
+        whole: &[(RowKind, String, String, bool)],
+        label: &str,
+    ) {
+        let thoughts: Vec<&str> = whole
+            .iter()
+            .filter(|(kind, ..)| *kind == RowKind::Thinking)
+            .map(|(_, text, ..)| text.as_str())
+            .collect();
+        for (kind, text, row_id, _) in partial {
+            if *kind != RowKind::Thinking {
+                continue;
+            }
+            assert!(
+                thoughts.contains(&text.as_str()),
+                "{label}: the partial view drew Thinking {text:?} (row {row_id}) the whole history does not: partial {partial:?}, whole {whole:?}"
+            );
+        }
+    }
+
     /// The rows a projection shows, as a page join has to reproduce them:
     /// kind, text, row id, and whether the row still streams.
     fn shapes(projection: &Projection) -> Vec<(RowKind, String, String, bool)> {
@@ -7005,6 +7113,57 @@ mod tests {
                     output_end(8),
                 ],
             ),
+            (
+                "a turn start after a continuation row",
+                turn_continuation_scrollback(),
+            ),
+            (
+                "a block at the window edge without its start evidence",
+                control_scrollback(),
+            ),
+            (
+                "one turn with several requests",
+                vec![
+                    turn_start(1),
+                    model_start_req(2, "rA"),
+                    text_step(3, "a-1", "rA", "<thinking>a</thinking>answer-a"),
+                    output_end_req(4, "rA"),
+                    model_start_req(5, "rB"),
+                    text_step(6, "b-1", "rB", "<thinking>b</thinking>answer-b"),
+                    output_end_req(7, "rB"),
+                ],
+            ),
+            (
+                "one block split into text events with distinct durable ids",
+                vec![
+                    text_step(2, "a-1", "r1", "<thinking>literal</thin"),
+                    text_step(3, "a-2", "r1", "king> tail"),
+                    output_end(4),
+                ],
+            ),
+            (
+                "a tool use start before the first block",
+                vec![
+                    tool_use_start(1, "c0"),
+                    text_step(2, "a-1", "r1", "<thinking>literal</thinking> tail"),
+                    output_end(3),
+                ],
+            ),
+            (
+                "an unclosed tag the boundary cuts",
+                vec![
+                    text_step(1, "a-1", "r1", "<thinking>never closed"),
+                    output_end(2),
+                ],
+            ),
+            (
+                "a page that brings only the turn start",
+                vec![
+                    turn_start(1),
+                    text_step(2, "a-1", "r1", "<thinking>literal</thinking> tail"),
+                    output_end(3),
+                ],
+            ),
         ]
     }
 
@@ -7047,11 +7206,17 @@ mod tests {
             let mut live = Projection::default();
             apply(&mut live, &events);
             let expected = shapes(&live);
+            let whole = ground_rows(&events);
             let two_page: Vec<Vec<usize>> = (1..events.len()).map(|cut| vec![cut]).collect();
             let three_page = three_way_cuts(events.len());
             for cuts in two_page.into_iter().chain(three_page) {
                 let merged = project_split(&events, &cuts);
                 let rows = shapes(&merged);
+                assert_thoughts_in_whole_history(
+                    &rows,
+                    &whole,
+                    &format!("{name} split at {cuts:?}"),
+                );
                 if matches!(
                     name,
                     "thinking between the blocks" | "a tagged block after a native thought"
@@ -7184,6 +7349,65 @@ mod tests {
                     text_step(5, "r2-t1", "r2", "later answer"),
                 ],
             ),
+            (
+                "a turn start after a continuation row",
+                turn_continuation_scrollback(),
+            ),
+            (
+                "a block at the window edge without its start evidence",
+                control_scrollback(),
+            ),
+            (
+                "one turn with several requests",
+                vec![
+                    turn_start(1),
+                    model_start_req(2, "rA"),
+                    text_step(3, "a-1", "rA", "<thinking>a</thinking>answer-a"),
+                    output_end_req(4, "rA"),
+                    model_start_req(5, "rB"),
+                    text_step(6, "b-1", "rB", "<thinking>b</thinking>answer-b"),
+                    output_end_req(7, "rB"),
+                ],
+            ),
+            (
+                "one block split into text events with distinct durable ids",
+                vec![
+                    text_step(2, "a-1", "r1", "<thinking>literal</thin"),
+                    text_step(3, "a-2", "r1", "king> tail"),
+                    output_end(4),
+                ],
+            ),
+            (
+                "a tool use start before the first block",
+                vec![
+                    tool_use_start(1, "c0"),
+                    text_step(2, "a-1", "r1", "<thinking>literal</thinking> tail"),
+                    output_end(3),
+                ],
+            ),
+            (
+                "an unclosed tag the boundary cuts",
+                vec![
+                    text_step(1, "a-1", "r1", "<thinking>never closed"),
+                    output_end(2),
+                ],
+            ),
+            (
+                "a boundary ahead of a literal tag mention",
+                vec![
+                    text_step(1, "a-1", "r1", "plain lead "),
+                    text_step(2, "a-1", "r1", "<thinking>quoted</thinking> rest"),
+                    output_end(3),
+                ],
+            ),
+            (
+                "a page that brings only the turn start",
+                vec![
+                    turn_start(1),
+                    text_step(2, "a-1", "r1", "<thinking>literal</thinking> tail"),
+                    output_end(3),
+                ],
+            ),
         ]
     }
 
@@ -7222,6 +7446,7 @@ mod tests {
     /// equal the loaded suffix projected in one pass through the same
     /// declaration.
     fn assert_host_paging(name: &str, events: &[serde_json::Value], cuts: &[usize]) {
+        let whole = ground_rows(events);
         let mut pages: Vec<&[serde_json::Value]> = Vec::new();
         let mut start = 0;
         for cut in cuts {
@@ -7233,10 +7458,16 @@ mod tests {
         apply(&mut loaded, pages[pages.len() - 1]);
         let mut start = events.len() - pages[pages.len() - 1].len();
         loaded.missing_history("main");
+        let rows = shapes(&loaded);
         assert_eq!(
-            shapes(&loaded),
+            rows,
             suffix_rows(events, start, false),
             "{name} at {cuts:?}: the newest page's suffix is one pass"
+        );
+        assert_thoughts_in_whole_history(
+            &rows,
+            &whole,
+            &format!("{name} at {cuts:?}: the newest page's suffix"),
         );
         for page in pages[..pages.len() - 1].iter().rev() {
             let mut older = Projection::default();
@@ -7249,12 +7480,149 @@ mod tests {
             } else {
                 loaded.missing_history("main");
             }
+            let rows = shapes(&loaded);
             assert_eq!(
-                shapes(&loaded),
+                rows,
                 suffix_rows(events, start, at_start),
                 "{name} at {cuts:?}, loaded from {start}: the loaded suffix is one pass"
             );
+            assert_thoughts_in_whole_history(
+                &rows,
+                &whole,
+                &format!("{name} at {cuts:?}, loaded from {start}"),
+            );
         }
+    }
+
+    /// The reviewer's continuation scrollback: the seed covers the newer
+    /// turn, the first prepend brings the previous turn's tail (a block-0 text
+    /// whose start is in the missing prefix), and the second brings only
+    /// neutral inputs. The newer page's turn start follows the row, so it
+    /// proves nothing; the branch start joins the missing first text.
+    fn turn_continuation_scrollback() -> Vec<serde_json::Value> {
+        vec![
+            turn_start_in(0, "t0"),
+            model_start_in(1, "t0", "r1"),
+            text_in(2, "e2", "t0", "r1", "x"),
+            queued_input(3, "steer note"),
+            queued_input(4, "more"),
+            text_in(5, "e5", "t0", "r1", "<thinking>bar</thinking>baz"),
+            output_end_in(6, "t0", "r1"),
+            turn_end_in(7, "t0"),
+            turn_start_in(8, "t1"),
+            model_start_in(9, "t1", "r2"),
+            text_in(10, "e10", "t1", "r2", "t1 answer"),
+            turn_end_in(11, "t1"),
+        ]
+    }
+
+    /// The reviewer's control: the merged window begins at a block's first
+    /// text, but the page that brings it holds neither the turn start nor the
+    /// model start that would prove it.
+    fn control_scrollback() -> Vec<serde_json::Value> {
+        vec![
+            turn_start_in(0, "t0"),
+            model_start_in(1, "t0", "r1"),
+            queued_input(2, "steer note"),
+            text_in(3, "e3", "t0", "r1", "<thinking>real</thinking>answer"),
+            output_end_in(4, "t0", "r1"),
+            turn_end_in(5, "t0"),
+            turn_start_in(6, "t1"),
+            model_start_in(7, "t1", "r2"),
+            text_in(8, "e8", "t1", "r2", "t1 answer"),
+            turn_end_in(9, "t1"),
+        ]
+    }
+
+    /// A turn start that follows a continuation row does not prove its block:
+    /// the row stays literal at every prepend, and the branch start joins it
+    /// with the first text the pages were missing.
+    #[test]
+    fn a_turn_start_after_a_row_does_not_prove_its_block() {
+        let events = turn_continuation_scrollback();
+        let mut loaded = Projection::default();
+        apply(&mut loaded, &events[8..]);
+        loaded.missing_history("main");
+        for page in [&events[5..8], &events[3..5]] {
+            let mut older = Projection::default();
+            apply(&mut older, page);
+            loaded.prepend(older);
+            loaded.missing_history("main");
+            let rows = shapes(&loaded);
+            assert!(
+                rows.iter().all(|(kind, ..)| *kind != RowKind::Thinking),
+                "the turn start comes after the row: {rows:?}"
+            );
+            assert!(
+                rows.iter()
+                    .any(|(kind, text, row_id, _)| *kind == RowKind::AssistantMessage
+                        && text == "<thinking>bar</thinking>baz"
+                        && row_id == "assistant-e5"),
+                "the row keeps its literal bytes and the first event's id: {rows:?}"
+            );
+        }
+        let mut oldest = Projection::default();
+        apply(&mut oldest, &events[0..3]);
+        loaded.prepend(oldest);
+        loaded.whole_history("main");
+        let rows = shapes(&loaded);
+        assert_eq!(
+            rows,
+            ground_rows(&events),
+            "the branch start is the whole history: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::AssistantMessage
+                    && text == "x<thinking>bar</thinking>baz"
+                    && row_id == "assistant-e2"),
+            "one literal row under the block's first event: {rows:?}"
+        );
+    }
+
+    /// A block that truly starts at the merged window's edge still has no
+    /// evidence until the page that brings its turn start and model start
+    /// arrives: the row is literal at the first prepend and groups at the
+    /// branch start exactly as one pass does.
+    #[test]
+    fn a_block_start_without_its_evidence_yet_stays_literal() {
+        let events = control_scrollback();
+        let mut loaded = Projection::default();
+        apply(&mut loaded, &events[6..]);
+        loaded.missing_history("main");
+        let mut older = Projection::default();
+        apply(&mut older, &events[3..6]);
+        loaded.prepend(older);
+        loaded.missing_history("main");
+        let rows = shapes(&loaded);
+        assert!(
+            rows.iter().all(|(kind, ..)| *kind != RowKind::Thinking),
+            "no start event is loaded yet: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::AssistantMessage
+                    && text == "<thinking>real</thinking>answer"
+                    && row_id == "assistant-e3"),
+            "the row shows its bytes literally: {rows:?}"
+        );
+        let mut oldest = Projection::default();
+        apply(&mut oldest, &events[0..3]);
+        loaded.prepend(oldest);
+        loaded.whole_history("main");
+        let rows = shapes(&loaded);
+        assert_eq!(
+            rows,
+            ground_rows(&events),
+            "the branch start groups the block: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::Thinking
+                    && text == "real"
+                    && row_id == "scan-thought-assistant-e3"),
+            "the thought keeps the scan id: {rows:?}"
+        );
     }
 
     /// However the host pages the same events, every forward read leaves the
