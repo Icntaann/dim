@@ -339,9 +339,9 @@ pub(crate) async fn import_postgres(database: &Path, pg: &PostgresStorage) -> Re
 pub(in crate::storage) async fn import_locked(path: &Path, pg: &PostgresStorage) -> Result<i64> {
     binding::check_import(path, pg.store_id())?;
     let (db, format) = SqliteStorage::open_read_only(path.to_path_buf())?;
-    if format != STORE_FORMAT {
+    if format != 57 && format != STORE_FORMAT {
         return Err(error(format!(
-            "SQLite format v{format} must be upgraded to v{STORE_FORMAT} before import"
+            "SQLite format v{format} must be upgraded to v57 or v{STORE_FORMAT} before import"
         )));
     }
     let result = transfer(&db, pg, path).await;

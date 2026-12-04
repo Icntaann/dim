@@ -16,7 +16,7 @@ A daemon selects one authoritative store for its Sessions. An installation can k
 | Catalog, titles, grants and file records | Native tables | Rows belong to the same database as the Session. Session file bytes and command output remain with the resource node. A database's persistent identity binds these bytes to their owner before file cleanup runs. |
 | Provider and global configuration | Local settings and provider tables | The daemon continues to use the local SQLite store for these settings. |
 
-An operator selects PostgreSQL by setting `DIM_SESSION_POSTGRES_URL_FILE` to a private file containing a PostgreSQL connection URL. The process reads the connection details from that file. Connection failures must be reported without the URL. The PostgreSQL backend has its own format marker. A database with an unknown format cannot be initialized over existing records. Failure to reach PostgreSQL fails the storage operation, and a restarted Session reads its durable branch position from PostgreSQL.
+An operator selects PostgreSQL by setting `DIM_SESSION_POSTGRES_URL_FILE` to a private file containing a PostgreSQL connection URL. The process reads the connection details from that file. Connection failures must be reported without the URL. The PostgreSQL backend has its own format marker. A database with an unknown format cannot be initialized over existing records. The marker is a format version: opening a format 1 store upgrades it in place to format 2 inside the same startup transaction. Only the marker changes; the store identity and every Session record stay as they are. An older daemon that knows only format 1 refuses a format 2 store at open, before it reads any stored event. Failure to reach PostgreSQL fails the storage operation, and a restarted Session reads its durable branch position from PostgreSQL.
 
 ## Running a daemon
 
@@ -34,15 +34,15 @@ The Agents service accesses Session ownership and launch records through the sel
 
 ## One-time import
 
-Stop the daemon before import. Import uses the existing SQLite store and its Session file directory at the same paths. It reads the original history through the v57 decoder and preserves Session and branch IDs, event IDs, ordering, batch boundaries, directory metadata, ownership, grants and file references. The target transaction admits an empty database, commits the source fingerprint with the imported rows, and can recognize a completed import after a lost response. A conflicting source or a populated unrelated target must be reported before modifying either store. The same local database continues to supply global settings and providers. Keep a pre-import backup for running an older daemon with its original file tree.
+Stop the daemon before import. Import uses the existing SQLite store and its Session file directory at the same paths. It reads the original history through the native decoder and preserves Session and branch IDs, event IDs, ordering, batch boundaries, directory metadata, ownership, grants and file references. The target transaction admits an empty database, commits the source fingerprint with the imported rows, and can recognize a completed import after a lost response. A conflicting source or a populated unrelated target must be reported before modifying either store. The same local database continues to supply global settings and providers. Keep a pre-import backup for running an older daemon with its original file tree.
 
-Run the import with the daemon stopped and the same PostgreSQL URL file as the daemon. Pass the path of the existing SQLite v57 database.
+Run the import with the daemon stopped and the same PostgreSQL URL file as the daemon. Pass the path of the existing SQLite v57 or v58 database.
 
 ```sh
 dimcode app-server --import-postgres --database /path/to/existing.sqlite
 ```
 
-Before the target can commit, the local `.session-store` sidecar records a pending import for that PostgreSQL store identity. Daemon startup refuses a pending import before opening writable storage, with or without PostgreSQL configured. If the import is interrupted, run it again with the original target. A matching receipt completes the local binding. If the retry acquires the target import lock and finds no receipt, it clears the pending state before attempting the transfer again. A failure before the new transfer reaches commit then leaves SQLite available. The SQLite v57 format is unchanged.
+Before the target can commit, the local `.session-store` sidecar records a pending import for that PostgreSQL store identity. Daemon startup refuses a pending import before opening writable storage, with or without PostgreSQL configured. If the import is interrupted, run it again with the original target. A matching receipt completes the local binding. If the retry acquires the target import lock and finds no receipt, it clears the pending state before attempting the transfer again. A failure before the new transfer reaches commit then leaves SQLite available. A v57 source has no branch titles; a v58 source may carry them. Both go through the same read-only import and pending recovery, and the source is never rewritten.
 
 After the command reports the imported Session count, restart the daemon with the same local database and URL file.
 

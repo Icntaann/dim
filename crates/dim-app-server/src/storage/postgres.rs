@@ -22,6 +22,10 @@ mod writer;
 pub use timeline::PostgresTimelineStore;
 pub(crate) use timeline::{append_batch, fork_timeline, insert_root, save_snapshot};
 
+/// The PostgreSQL Session store format this daemon creates and opens. Format 1
+/// stores are upgraded in place on open: only this marker changes.
+const FORMAT: i32 = 2;
+
 pub struct PostgresStorage {
     pool: Pool,
     tls: MakeRustlsConnect,
@@ -90,10 +94,18 @@ impl PostgresStorage {
                 )
                 .await
                 .map_err(db_error)?;
-            if row.try_get::<_, i32>(0).map_err(db_error)? != 1 {
-                return Err(AgentError::Storage(
-                    "unsupported PostgreSQL Session store format".into(),
-                ));
+            let version = row.try_get::<_, i32>(0).map_err(db_error)?;
+            if version == 1 {
+                tx.execute(
+                    "UPDATE dim_store_format SET version=$1 WHERE singleton",
+                    &[&FORMAT],
+                )
+                .await
+                .map_err(db_error)?;
+            } else if version != FORMAT {
+                return Err(AgentError::Storage(format!(
+                    "unsupported PostgreSQL Session store format v{version}; supported formats are 1 (upgraded on open) and {FORMAT}"
+                )));
             }
             row.try_get(1).map_err(db_error)?
         } else {
@@ -119,9 +131,12 @@ impl PostgresStorage {
                 .await
                 .map_err(db_error)?;
             let id = uuid::Uuid::new_v4().to_string();
-            tx.execute("INSERT INTO dim_store_format VALUES (true,1,$1)", &[&id])
-                .await
-                .map_err(db_error)?;
+            tx.execute(
+                "INSERT INTO dim_store_format VALUES (true,$1,$2)",
+                &[&FORMAT, &id],
+            )
+            .await
+            .map_err(db_error)?;
             id
         };
         tx.commit().await.map_err(db_error)?;
