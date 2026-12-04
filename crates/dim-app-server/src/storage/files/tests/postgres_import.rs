@@ -416,6 +416,10 @@ fn input_event() -> EventKind {
 }
 
 fn untitled_create(at: u64, branch: &str, prompt: &str) -> EventKind {
+    create_line(at, branch, prompt, None)
+}
+
+fn create_line(at: u64, branch: &str, prompt: &str, title: Option<&str>) -> EventKind {
     EventKind::BranchCreate(BranchCreateData {
         at: BranchCreateAt::Sequence { sequence: at },
         source: BranchSource::Host {
@@ -423,7 +427,7 @@ fn untitled_create(at: u64, branch: &str, prompt: &str) -> EventKind {
         },
         branch: branch.into(),
         prompt: prompt.into(),
-        title: None,
+        title: title.map(str::to_owned),
     })
 }
 
@@ -732,6 +736,387 @@ async fn a_format_one_line_is_named_by_its_prompt_on_a_cold_restore() {
         .await
         .unwrap();
     drop(upgraded);
+}
+
+/// The directory name of `line`, as a PostgreSQL store read it back.
+fn directory_title(lines: &[dim_agent_runtime::StoredBranch], line: &str) -> Option<String> {
+    lines
+        .iter()
+        .find(|entry| entry.info.id == line)
+        .unwrap_or_else(|| panic!("{line} is missing: {lines:?}"))
+        .info
+        .title
+        .clone()
+}
+
+/// #2550: a branch title is UTF-8 bytes, so an explicit title and a prompt
+/// fallback keep a `U+0000` through the format 1 upgrade, a new creation, both
+/// SQLite source formats and a fork.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
+async fn postgres_keeps_nul_titles_across_upgrade_create_import_and_fork() {
+    let (pg, schema, url) = schema_fixture("nul").await;
+    let main = TimelineKey {
+        session_id: "nul-titles".into(),
+        branch_id: "main".into(),
+    };
+    create_postgres_session(&pg, "nul-titles").await;
+    append_postgres(
+        &pg,
+        &main,
+        vec![
+            input_event(),
+            create_line(1, "nul-title", "prompt", Some("nul\0title")),
+            untitled_create(1, "nul-prompt", "nul\0prompt\nsecond line"),
+        ],
+    )
+    .await;
+    let store_id = pg.store_id().to_owned();
+    pg.client()
+        .await
+        .unwrap()
+        .batch_execute(
+            "ALTER TABLE timeline_branches DROP COLUMN title;
+             UPDATE dim_store_format SET version=1",
+        )
+        .await
+        .unwrap();
+    drop(pg);
+
+    let upgraded = PostgresStorage::open(&url).await.unwrap();
+    assert_eq!(upgraded.store_id(), store_id);
+    let timeline = PostgresTimelineStore::new(upgraded.clone());
+    let lines = timeline.branches("nul-titles").await.unwrap();
+    assert_eq!(
+        directory_title(&lines, "nul-title").as_deref(),
+        Some("nul\0title")
+    );
+    assert_eq!(
+        directory_title(&lines, "nul-prompt").as_deref(),
+        Some("nul\0prompt")
+    );
+    let head = timeline.head(&main).await.unwrap();
+    append_postgres(
+        &upgraded,
+        &main,
+        vec![create_line(
+            head,
+            "nul-create",
+            "prompt",
+            Some("create\0title"),
+        )],
+    )
+    .await;
+    timeline.shutdown().await.unwrap();
+    drop(timeline);
+    drop(upgraded);
+
+    let reopened = PostgresStorage::open(&url).await.unwrap();
+    assert_eq!(reopened.store_id(), store_id);
+    let timeline = PostgresTimelineStore::new(reopened.clone());
+    let at = timeline.head(&main).await.unwrap();
+    let config = serde_json::to_string(&SessionConfig::default()).unwrap();
+    reopened
+        .fork_session("nul-titles", "nul-titles-copy", at, &config)
+        .await
+        .unwrap();
+    let lines = timeline.branches("nul-titles-copy").await.unwrap();
+    for (line, title) in [
+        ("nul-title", "nul\0title"),
+        ("nul-prompt", "nul\0prompt"),
+        ("nul-create", "create\0title"),
+    ] {
+        assert_eq!(directory_title(&lines, line).as_deref(), Some(title));
+    }
+    timeline.shutdown().await.unwrap();
+    drop(timeline);
+    reopened
+        .client()
+        .await
+        .unwrap()
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    drop(reopened);
+
+    let fixture = Fixture::new().await;
+    fixture.session("origin").await;
+    let origin = TimelineKey {
+        session_id: "origin".into(),
+        branch_id: "main".into(),
+    };
+    publish(
+        &fixture.timeline,
+        &origin,
+        vec![
+            input_event(),
+            create_line(1, "nul-title", "prompt", Some("nul\0title")),
+            untitled_create(1, "nul-prompt", "nul\0prompt\nsecond line"),
+        ],
+    )
+    .await;
+    fixture.timeline.close().await.unwrap();
+    fixture.db.close().await.unwrap();
+    let database = fixture.home.join("dimcode.sqlite");
+
+    let (pg58, schema58, _) = schema_fixture("nul58").await;
+    assert_eq!(import_postgres(&database, &pg58).await.unwrap(), 1);
+    let imported = PostgresTimelineStore::new(pg58.clone());
+    let lines = imported.branches("origin").await.unwrap();
+    assert_eq!(
+        directory_title(&lines, "nul-title").as_deref(),
+        Some("nul\0title")
+    );
+    assert_eq!(
+        directory_title(&lines, "nul-prompt").as_deref(),
+        Some("nul\0prompt")
+    );
+    imported.shutdown().await.unwrap();
+    drop(imported);
+    pg58.client()
+        .await
+        .unwrap()
+        .batch_execute(&format!("DROP SCHEMA {schema58} CASCADE"))
+        .await
+        .unwrap();
+    drop(pg58);
+
+    fixture.close().await;
+
+    let fixture = Fixture::new().await;
+    fixture.session("origin").await;
+    let origin = TimelineKey {
+        session_id: "origin".into(),
+        branch_id: "main".into(),
+    };
+    publish(
+        &fixture.timeline,
+        &origin,
+        vec![
+            input_event(),
+            create_line(1, "nul-title", "prompt", Some("nul\0title")),
+            untitled_create(1, "nul-prompt", "nul\0prompt\nsecond line"),
+        ],
+    )
+    .await;
+    fixture.timeline.close().await.unwrap();
+    fixture.db.close().await.unwrap();
+    let database = fixture.home.join("dimcode.sqlite");
+    rewrite_sqlite_format(&database, 57, false);
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute(
+            "UPDATE timeline_branches SET info=json_remove(info,'$.title')",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+    let (pg57, schema57, _) = schema_fixture("nul57").await;
+    assert_eq!(import_postgres(&database, &pg57).await.unwrap(), 1);
+    let imported = PostgresTimelineStore::new(pg57.clone());
+    let lines = imported.branches("origin").await.unwrap();
+    assert_eq!(
+        directory_title(&lines, "nul-title").as_deref(),
+        Some("nul\0title")
+    );
+    assert_eq!(
+        directory_title(&lines, "nul-prompt").as_deref(),
+        Some("nul\0prompt")
+    );
+    imported.shutdown().await.unwrap();
+    drop(imported);
+    pg57.client()
+        .await
+        .unwrap()
+        .batch_execute(&format!("DROP SCHEMA {schema57} CASCADE"))
+        .await
+        .unwrap();
+    drop(pg57);
+    fixture.close().await;
+}
+
+/// #2550: a format 1 store with many ended lines and large prompts upgrades in
+/// bounded batches; a failed backfill leaves the marker at 1, a completed one
+/// publishes it last, and a second open and cold restore read no creation body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
+async fn postgres_backfills_format_one_titles_in_batches_and_a_second_open_skips_them() {
+    const LINES: usize = 130;
+    let (pg, schema, url) = schema_fixture("largeupgrade").await;
+    let main = TimelineKey {
+        session_id: "large".into(),
+        branch_id: "main".into(),
+    };
+    create_postgres_session(&pg, "large").await;
+    let large_prompt = format!("large prompt\n{}", "payload ".repeat(1024));
+    let mut events = vec![input_event()];
+    for index in 0..LINES {
+        let line = format!("line-{index}");
+        events.push(if index % 2 == 0 {
+            create_line(1, &line, "prompt", Some(&format!("line {index}")))
+        } else {
+            untitled_create(1, &line, &large_prompt)
+        });
+        events.push(EventKind::BranchEnded(BranchEndedData {
+            branch: line,
+            end_event: 1,
+            source: BranchSource::Host {
+                operation_id: "session.branch_end".into(),
+            },
+            ancestor: None,
+        }));
+    }
+    append_postgres(&pg, &main, events).await;
+    let store_id = pg.store_id().to_owned();
+    pg.client()
+        .await
+        .unwrap()
+        .batch_execute(
+            "ALTER TABLE timeline_branches DROP COLUMN title;
+             UPDATE dim_store_format SET version=1",
+        )
+        .await
+        .unwrap();
+    drop(pg);
+
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let task = tokio::spawn(connection);
+    let (session, branch, sequence, source, body): (String, String, i64, i16, Vec<u8>) = {
+        let row = client
+            .query_one(
+                "SELECT p.session_id,p.branch_id,p.sequence,p.source,p.body
+                 FROM timeline_payloads p JOIN timeline_events e
+                   ON e.session_id=p.session_id AND e.branch_id=p.branch_id AND e.sequence=p.sequence
+                 WHERE e.kind='branch/create' AND e.session_id='large'
+                 ORDER BY p.sequence OFFSET 64 LIMIT 1",
+                &[],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4))
+    };
+    client
+        .execute(
+            "DELETE FROM timeline_payloads WHERE session_id=$1 AND branch_id=$2 AND sequence=$3 AND source=$4",
+            &[&session, &branch, &sequence, &source],
+        )
+        .await
+        .unwrap();
+
+    let error = PostgresStorage::open(&url)
+        .await
+        .err()
+        .expect("a child without its creation body aborts the upgrade");
+    assert!(error.to_string().contains("without its branch/create fact"));
+    let version: i32 = client
+        .query_one("SELECT version FROM dim_store_format WHERE singleton", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(version, 1, "a failed backfill publishes no marker");
+    let columns: i64 = client
+        .query_one(
+            "SELECT count(*) FROM information_schema.columns
+             WHERE table_schema=current_schema() AND table_name='timeline_branches'
+               AND column_name='title'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(columns, 0, "a failed backfill adds no column");
+    client
+        .execute(
+            "INSERT INTO timeline_payloads(session_id,branch_id,sequence,source,body) VALUES($1,$2,$3,$4,$5)",
+            &[&session, &branch, &sequence, &source, &body],
+        )
+        .await
+        .unwrap();
+    drop(client);
+    task.await.unwrap().unwrap();
+
+    let upgraded = PostgresStorage::open(&url).await.unwrap();
+    assert_eq!(upgraded.store_id(), store_id);
+    let timeline = PostgresTimelineStore::new(upgraded.clone());
+    let lines = timeline.branches("large").await.unwrap();
+    assert_eq!(lines.len(), LINES + 1);
+    for (index, title) in [
+        (0, "line 0".to_string()),
+        (1, "large prompt".to_string()),
+        (64, "line 64".to_string()),
+        (65, "large prompt".to_string()),
+        (LINES - 1, "large prompt".to_string()),
+    ] {
+        assert_eq!(
+            directory_title(&lines, &format!("line-{index}")),
+            Some(title)
+        );
+    }
+    timeline.shutdown().await.unwrap();
+    drop(timeline);
+
+    let client = upgraded.client().await.unwrap();
+    let corrupted = client
+        .execute(
+            "UPDATE timeline_payloads p SET body=convert_to('{}','UTF8')
+             FROM timeline_events e
+             WHERE p.session_id=e.session_id AND p.branch_id=e.branch_id AND p.sequence=e.sequence
+               AND e.kind='branch/create' AND e.session_id='large'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        corrupted as usize, LINES,
+        "every creation body is unreadable"
+    );
+    drop(client);
+    drop(upgraded);
+
+    let reopened = PostgresStorage::open(&url).await.unwrap();
+    assert_eq!(reopened.store_id(), store_id);
+    let timeline = PostgresTimelineStore::new(reopened.clone());
+    let lines = timeline.branches("large").await.unwrap();
+    assert_eq!(lines.len(), LINES + 1);
+    assert_eq!(
+        directory_title(&lines, "line-64").as_deref(),
+        Some("line 64")
+    );
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_agent_capabilities::defaults::mock_hosts(&mut builder);
+    dim_agent_capabilities::defaults::install(&mut builder);
+    builder.timeline_store(TimelineStoreBinding::new(timeline.clone()));
+    let host = MinimalHost::start(&builder).await.unwrap();
+    let session = host
+        .restore_session("large".into(), Default::default())
+        .await
+        .unwrap();
+    let lines = session.directory();
+    for (line, title) in [
+        ("line-0", "line 0"),
+        ("line-1", "large prompt"),
+        ("line-129", "large prompt"),
+    ] {
+        let entry = lines
+            .iter()
+            .find(|entry| entry.info.id == line)
+            .expect("the ended line is in the directory");
+        assert_eq!(entry.state, BranchDirectoryState::Ended);
+        assert_eq!(entry.info.title.as_deref(), Some(title));
+    }
+    host.close().await.unwrap();
+    timeline.shutdown().await.unwrap();
+    drop(timeline);
+    reopened
+        .client()
+        .await
+        .unwrap()
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    drop(reopened);
 }
 
 #[tokio::test]

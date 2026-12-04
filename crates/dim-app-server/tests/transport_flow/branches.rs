@@ -53,6 +53,18 @@ fn row<'a>(rows: &'a [Value], id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("{id} is missing: {rows:?}"))
 }
 
+/// How many failed-creation facts on `main` name `line`.
+fn create_failed_facts(store: &Store, session: &str, line: &str) -> i64 {
+    store
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM timeline_events WHERE session_id=?1 AND branch_id='main' AND kind='branch/create-failed' AND instr(body,?2)>0",
+            [session, line],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 /// The sequence of the line's own `branch/end`, read through its history.
 async fn own_end(client: &mut Client, session: &str, branch: &str) -> u64 {
     let line = client
@@ -1851,10 +1863,102 @@ async fn a_format_57_ended_line_is_named_by_its_prompt_after_upgrade() {
     server.join().await.unwrap();
 }
 
+/// #2550: a v57 directory carries no names, and a restart still names every
+/// line it keeps: an open line, an ended line, and lines a fork copied from
+/// ones open at its cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_format_57_directory_keeps_names_for_open_ended_and_copied_lines() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let open = open_line_with_title(&mut client, &id, "main", "open prompt", "open watch").await;
+    session.idle(&open).await.unwrap();
+    let ended = open_line_with_title(&mut client, &id, "main", "ended prompt", "ended watch").await;
+    session.idle(&ended).await.unwrap();
+    let copied =
+        open_line_with_title(&mut client, &id, "main", "copied prompt", "copied watch").await;
+    session.idle(&copied).await.unwrap();
+    let main_head = session.sequence("main").unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId":id,"branchId":ended}),
+            )
+            .await,
+    );
+    published_head(&session, "main", main_head + 1).await;
+    let at = through(&mut client, &id, "main").await;
+    let forked = client
+        .rpc("session.fork", json!({"sessionId":id,"at":at}))
+        .await;
+    assert_ok(&forked);
+    let fork = forked["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let connection = store.connection();
+    connection
+        .execute_batch(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57));
+             INSERT INTO agent_store_format VALUES (57);",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE timeline_branches SET info=json_remove(info,'$.title')",
+            [],
+        )
+        .unwrap();
+    let named: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM timeline_branches WHERE json_type(info,'$.title') IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(named, 0, "a v57 directory carries no name");
+    drop(connection);
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let rows = directory(&mut client, &id).await;
+    assert_eq!(row(&rows, &open)["title"], "open watch");
+    assert_eq!(row(&rows, &open)["state"], "open");
+    assert_eq!(row(&rows, &ended)["title"], "ended watch");
+    assert_eq!(row(&rows, &ended)["state"], "ended");
+    let rows = directory(&mut client, &fork).await;
+    for (line, title) in [
+        (&open, "open watch"),
+        (&ended, "ended watch"),
+        (&copied, "copied watch"),
+    ] {
+        let line = row(&rows, line);
+        assert_eq!(line["title"], title);
+        assert_eq!(line["state"], "ended");
+    }
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 /// #2550: a directory row written before it carried names is read only for a
-/// line that enters the directory. A creation the parent recorded as failed,
-/// and a child of an inactive line that never opened, keep their rows yet are
-/// dropped without either creation body being read.
+/// line that enters the directory. A creation the parent recorded as failed, a
+/// child of an inactive line that never opened, and an interrupted creation
+/// whose parent is still open keep their rows yet are dropped without their
+/// creation bodies being read; the interrupted creation is settled by one fact
+/// on its parent, before the first restart and after the second.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cold_restore_drops_legacy_rows_without_reading_their_creations() {
     let store = Store::new();
@@ -1891,9 +1995,9 @@ async fn a_cold_restore_drops_legacy_rows_without_reading_their_creations() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // A store written before the directory carried names: no row has one, and
-    // the two creations below lose their opening, so the next restore settles
-    // them without touching their bodies.
+    // A store written before the directory carried names: no row has one, the
+    // two creations below lose their opening, and both bodies are unreadable
+    // before the first restart that settles them.
     let connection = store.connection();
     connection
         .execute_batch(
@@ -1925,6 +2029,18 @@ async fn a_cold_restore_drops_legacy_rows_without_reading_their_creations() {
             .unwrap();
         assert!(opening > 0, "{line} held an opening before");
     }
+    for (parent, line) in [
+        ("main", failed.as_str()),
+        (failed.as_str(), unopened.as_str()),
+    ] {
+        let corrupted = connection
+            .execute(
+                "UPDATE timeline_events SET body='{}' WHERE session_id=?1 AND branch_id=?2 AND kind='branch/create' AND instr(body,?3)>0",
+                [id.as_str(), parent, line],
+            )
+            .unwrap();
+        assert_eq!(corrupted, 1, "{line} loses its creation body");
+    }
     drop(connection);
 
     let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
@@ -1942,21 +2058,11 @@ async fn a_cold_restore_drops_legacy_rows_without_reading_their_creations() {
     drop(agent);
     server.shutdown();
     server.join().await.unwrap();
-
-    let connection = store.connection();
-    for (parent, line) in [
-        ("main", failed.as_str()),
-        (failed.as_str(), unopened.as_str()),
-    ] {
-        let corrupted = connection
-            .execute(
-                "UPDATE timeline_events SET body='{}' WHERE session_id=?1 AND branch_id=?2 AND kind='branch/create' AND instr(body,?3)>0",
-                [id.as_str(), parent, line],
-            )
-            .unwrap();
-        assert_eq!(corrupted, 1, "{line} loses its creation body");
-    }
-    drop(connection);
+    assert_eq!(
+        create_failed_facts(&store, &id, &failed),
+        1,
+        "the interrupted creation is settled once on its parent"
+    );
 
     let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
     let mut client = Client::new_version(&server, false, 3).await;
@@ -1975,4 +2081,9 @@ async fn a_cold_restore_drops_legacy_rows_without_reading_their_creations() {
     drop(agent);
     server.shutdown();
     server.join().await.unwrap();
+    assert_eq!(
+        create_failed_facts(&store, &id, &failed),
+        1,
+        "the second restart writes no second failed-creation fact"
+    );
 }
