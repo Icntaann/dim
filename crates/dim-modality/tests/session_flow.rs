@@ -857,6 +857,39 @@ async fn submit_status_wait_and_cancel_read_the_task_and_its_result_paths() {
     session.cleanup().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transcript_over_the_reply_limit_is_cut_on_a_character_boundary() {
+    let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
+    let text = "字".repeat(11_000);
+    session.adapter.text.lock().unwrap().replace(text.clone());
+    std::fs::write(session.workspace.join("in.mp3"), b"x").unwrap();
+    session
+        .turn(vec![call(
+            "c1",
+            json!({"action":"submit","category":"speech","operation":"transcribe","params":{},
+                "files":[{"name":"in.mp3","mediaType":"audio/mpeg","path":"in.mp3"}]}),
+        )])
+        .await;
+    session
+        .turn(vec![call(
+            "c2",
+            json!({"action":"wait","taskId":tool_task(&session)}),
+        )])
+        .await;
+    let reply = tool_text(&session);
+    let (head, rest) = reply
+        .split_once("text:\n")
+        .and_then(|(_, rest)| rest.split_once("\n[truncated at "))
+        .expect("the reply truncates the text");
+    assert!(head.len() <= 32 * 1024, "at most 32 KiB: {}", head.len());
+    assert!(text.starts_with(head), "the cut left a character whole");
+    assert!(
+        rest.starts_with("32768 bytes; the full text is in "),
+        "{rest}"
+    );
+    session.cleanup().await;
+}
+
 // ---------------------------------------------------------------------------
 // Scenario 3: permission tiers and the read boundary.
 // ---------------------------------------------------------------------------

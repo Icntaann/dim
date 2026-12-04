@@ -421,7 +421,10 @@ impl ModalityTool {
             }
             if let Some(text) = result_text(result.data.as_ref()) {
                 let _ = writeln!(out, "text:");
-                let cut = text.len().min(MAX_REPLY_TEXT_BYTES);
+                let mut cut = text.len().min(MAX_REPLY_TEXT_BYTES);
+                while !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
                 out.push_str(&text[..cut]);
                 if cut < text.len() {
                     match &text_file {
