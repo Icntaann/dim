@@ -10,6 +10,8 @@ export const part = definePlugin({
   provides: {},
   async apply(ctx, config: { gate: { host: string; port: number } }) {
     const files = ctx.use<PluginFiles>('pluginFiles')
+    let pending: Promise<unknown> | undefined
+    ctx.effect(() => pending as Promise<void> | undefined)
     await ctx.use<SessionMethods>('sessionMethods').register(
       'session.files',
       ['read', 'write', 'hold', 'too_large'].map(name => ({
@@ -20,7 +22,7 @@ export const part = definePlugin({
         if (call.method === 'session.files.hold') {
           let started!: () => void
           const connected = new Promise<void>(resolve => { started = resolve })
-          void files.withLock({ name: 'public-files/state.json' }, async () => {
+          pending = files.withLock({ name: 'public-files/state.json' }, async () => {
             const socket = createConnection(config.gate)
             try {
               await once(socket, 'connect')
@@ -41,9 +43,9 @@ export const part = definePlugin({
             return { kind: 'value', value: { ok: true } }
           } catch (error) {
             const failure = error as { name?: string; code?: string; message?: string }
-            process.stderr.write(`TOO_LARGE ${JSON.stringify({ name: failure.name, code: failure.code, message: failure.message })}\n`)
+            const code = ({ InvalidData: 'invalid_data', InvalidPath: 'invalid_path', Io: 'io', Closed: 'closed', Cancelled: 'cancelled' } as Record<string, string>)[failure.code ?? ''] ?? failure.code ?? ''
             return { kind: 'value', value: {
-              ok: false, name: failure.name ?? '', code: failure.code ?? '', message: String(failure.message ?? error),
+              ok: false, name: failure.name ?? '', code, message: String(failure.message ?? error),
             } }
           }
         }

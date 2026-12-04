@@ -16,13 +16,13 @@ export interface PluginFiles {
   /** One page of at most 64 KiB from `offset`, with the file's size and whether
    * the page reaches its end. An absent file answers `data: null`. */
   read(request: { name: string; offset: number; length: number }):
-    Promise<{ data: Uint8Array | null; size: number; eof: boolean }>;
-  /** The whole file, or null when absent; refuses over 8 MiB. */
-  readBytes(request: { name: string }): Promise<Uint8Array | null>;
-  /** Replaces the file with raw bytes, at most 8 MiB, atomically. */
-  replaceBytes(request: { name: string; bytes: Uint8Array }): Promise<void>;
-  /** Pulls chunks from `source` until it answers null. */
-  write(request: { name: string }, source: () => Promise<Uint8Array | null>): Promise<void>;
+    Promise<{ data: string | null; size: number; eof: boolean }>;
+  /** The whole file as base64, or null when absent; refuses over 8 MiB. */
+  readBytes(request: { name: string }): Promise<string | null>;
+  /** Replaces the file with base64 bytes, at most 8 MiB, atomically. */
+  replaceBytes(request: { name: string; bytes: string }): Promise<void>;
+  /** Pulls base64 chunks from `source` until it answers null. */
+  write(request: { name: string }, source: () => Promise<string | null>): Promise<void>;
   /** Creates `name` and its missing parents and answers the absolute path. */
   createDirectory(request: { name: string }): Promise<string>;
   /** One level under `prefix`, sorted by name and named relative to the root. */

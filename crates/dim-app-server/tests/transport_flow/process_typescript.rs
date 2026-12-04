@@ -279,12 +279,12 @@ async fn node_public_plugin_files_session_only_configuration() {
         );
         let refused = client.rpc("session.files.too_large", params.clone()).await;
         assert_eq!(refused["result"]["ok"], false, "{refused}");
-        assert_eq!(refused["result"]["name"], "BindingError", "{refused}");
-        assert_eq!(refused["result"]["code"], "bad-value", "{refused}");
+        assert_eq!(refused["result"]["name"], "PluginFileError", "{refused}");
+        assert_eq!(refused["result"]["code"], "invalid_data", "{refused}");
         assert!(
             refused["result"]["message"]
                 .as_str()
-                .is_some_and(|message| message.contains("16 MiB")),
+                .is_some_and(|message| message.contains("left unchanged")),
             "{refused}"
         );
         assert_eq!(
