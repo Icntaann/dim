@@ -1125,22 +1125,31 @@ Expanded details still show each tool's full path and diff. Scrollback examples:
 ✓ Edited src/main.rs (+12 -3)
 ✓ Edited 2 files (+18 -5) · src/main.rs, src/config.rs
 ✓ Edited 5 files (+42 -16) · src/main.rs, … 4 more
+✓ check the CLI builds · cargo
 ✓ Ran 1 command, edited src/main.rs (+12 -3) · python
 ✓ Ran 2 commands, ran 1 search · python ×2, rg
 ```
 
 Collapsed headers also show shell program names, as defined by the
 [transcript detail settings contract](../../docs/design/cli-commands.md#transcript-detail-settings).
+A single command call with a nonblank `title` leads with the title's first line
+and keeps the program name after it on the collapsed row; its expanded header
+shows the title alone, and the command row below it keeps the real command.
+Several calls, or a batch that mixes a command with other tools, keep the
+aggregate phrase and the program-name list.
 
 Summary keeps the group header and adds one row per call in its original order,
-with the tool name and command, path or primary input. Each call takes at most
+with the tool name and command, path or primary input. A shell call with a
+nonblank `title` names the title's first line instead of the command preview.
+Each call takes at most
 one terminal row, even for a long command. Multiline commands show only the first
 nonblank line followed by `…`; output, diff bodies and script bodies stay hidden
-until expanded. Member summary rows still open their conversations.
+until expanded. Expanded still shows the real command and its output. Member
+summary rows still open their conversations.
 
 ```text
 ✓ Ran 1 command, read 1 file, edited src/main.rs (+12 -3)
-  ✓ Exec · cargo check -p dim-cli
+  ✓ Exec · check the CLI builds
   ✓ Read · docs/INDEX.md
   ✓ Edited src/main.rs (+12 -3)
 ```
