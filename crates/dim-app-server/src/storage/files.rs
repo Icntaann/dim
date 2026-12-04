@@ -384,14 +384,12 @@ impl SessionFiles {
                     .map_err(|failure| error(storage_failure(failure)))?
                     .path,
             );
-            let relative = candidate
-                .strip_prefix(&root_path)
-                .map_err(|_| {
-                    error(format!(
-                        "output directory {} is outside the resource node's roots",
-                        candidate.display()
-                    ))
-                })?;
+            let relative = candidate.strip_prefix(&root_path).map_err(|_| {
+                error(format!(
+                    "output directory {} is outside the resource node's roots",
+                    candidate.display()
+                ))
+            })?;
             if !relative.starts_with(super::COMMAND_OUTPUT_DIRECTORY)
                 || relative == Path::new(super::COMMAND_OUTPUT_DIRECTORY)
             {
@@ -945,7 +943,10 @@ impl Files {
                 return false;
             }
         };
-        let names: Vec<OsString> = entries.into_iter().map(|entry| entry.name.into_os()).collect();
+        let names: Vec<OsString> = entries
+            .into_iter()
+            .map(|entry| entry.name.into_os())
+            .collect();
         let recorded = self.db.recorded_files(names.clone()).await;
         let recorded = match recorded {
             Ok(recorded) => recorded,
