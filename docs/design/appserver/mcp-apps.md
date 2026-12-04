@@ -133,7 +133,10 @@ the call's adopted declaration as optional `mcp: {serverId, toolName}` on `step/
 `step/tool-use`, `step/tool-call`, approval requests, member approval descriptors, model progress
 tools and `session.tool.get`; `toolName` is the server's own name. The identity comes from the last
 `context/configured` at or before the call on the branch chain, so a tool-set rotation after the call
-does not rewrite what it reports. The published name stays the durable identity a `tool/call` fact
+does not rewrite what it reports. A client that labels or classifies a tool prefers `mcp.serverId` and
+`mcp.toolName` when the declaration carries them, and parses the published name only as the fallback
+for a connection that did not declare the feature or a call whose declaration carries incomplete
+metadata. The published name stays the durable identity a `tool/call` fact
 carries, and the mount read keeps taking it.
 
 The reply is a snapshot of the current generation. A tool the entry no longer declares, or one that
@@ -325,7 +328,9 @@ entry's connection as any request on it would.
 ### 4.1 Mount read (`session.mcp.app.widget`)
 
 The request carries no entry: the published name is all a client has when it reads a `tool/call`
-fact, and resolving that name to its entry is this method's job (D3, D4). Either spelling of the same
+fact, and resolving that name to its entry is this method's job (D3, D4). The full published name is
+the mount key: the request carries it whole, in either spelling, and the read resolves it to the entry
+and the server's own tool name. Either spelling of the same
 tool resolves — the current `mcp_<server>_<tool>_h<12 lowercase hex>` and the former opaque
 `mcp_<label>_<digest>` — so a call persisted before the readable minting still mounts.
 
@@ -530,10 +535,12 @@ through this contract is fixed by one binding, and nothing else is reachable.
 - No method is added to a management namespace, so no client needs a new capability check beyond the
   names in `hello.features`.
 - The MCP business documents, entry sources and credential store keep their formats. The published
-  tool name changes: a Session names an MCP tool `mcp_<server>_<tool>_h<12 lowercase hex>`, and the
-  mount read resolves either that spelling or the former opaque one for the same tool, so a view
-  persisted under either name still mounts. A client that classifies a tool by its name must accept
-  both spellings; `hello.features` and the method surface are unchanged.
+  tool name changes: a Session names an MCP tool `mcp_<server>_<tool>_h<12 lowercase hex>`. The full
+  published name is the mount key: the mount read takes it whole, in that spelling or the former
+  opaque one, and resolves it to the same entry and server tool, so a view persisted under either
+  name still mounts. A client that classifies a tool by its name must accept both spellings; a client
+  that declared `session.mcp.identity` reads the structured identity instead (D4). `hello.features`
+  and the method surface are unchanged.
 - No Timeline event is added or changed. In particular the `tool/call` and `tool/result` facts, and the
   shape of a tool result, stay as they are: the tool result's `_meta` is not persisted.
 - No new plugin, part, port or notification; the MCP Session part serves its own data face
