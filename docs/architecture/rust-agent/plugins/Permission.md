@@ -51,10 +51,12 @@ one name at a time; they never lift an explicit deny, a file check or process is
 A rule matches the call's exact tool name, or the legacy minted spelling the registration of that tool is bound
 to: when the registration carries MCP identity metadata, the former opaque spelling is derived from that identity,
 so a rule written before the readable minting governs the same tool. Derivation reads the registration, never the
-name's shape: a lookalike that merely shares the digest answers only to its own rules, and the former opaque
-shape itself never matches by name, so a contribution that merely occupies that spelling answers only to its own
-rules or falls back to the preset. In a composition without a registry, or for a name nothing registered, only
-the exact spelling matches.
+name's shape: a lookalike that merely shares the digest answers only to its own rules. The two directions read the
+shape differently. A grant written in the former opaque shape never matches by name, so a contribution that
+merely occupies that spelling is granted only by its own rules or falls back to the preset. A deny keeps its
+literal name as well: where a stored rule's origin is ambiguous, the compatibility path keeps an existing deny
+effective, in an ordinary Session and in a child Session that kept the rule verbatim. In a composition without a
+registry, or for a name nothing registered, only the exact spelling matches.
 
 The type ignores keys it does not name. Policies written while ADR 017's `fileAccess` and
 `toolApproval` existed still load, with those keys dropped: nothing compares or migrates them, and
@@ -80,8 +82,9 @@ part.
 
 For an unpinned call (`Permission::check`, `decide`, `Approval::admit`), `S:ToolRegistry` is looked up when
 the call is decided: it binds the call's name to the MCP identity whose legacy minted spelling a rule may
-carry (above). Without it the exact spelling alone matches, as it does for a name nothing registered; the
-former opaque shape never matches by name, with or without a registry.
+carry (above). Without it the exact spelling alone matches, as it does for a name nothing registered; a
+grant in the former opaque shape never matches by name, with or without a registry, while a deny still
+matches the literal name.
 The admission of a call the executor has pinned a contribution for takes the legacy spelling
 once from that pinned contribution's metadata instead, and the initial decision, a pending approval's
 re-checks and the retries all use it without consulting the registry again.

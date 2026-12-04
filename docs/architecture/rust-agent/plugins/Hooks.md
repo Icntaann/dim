@@ -125,6 +125,9 @@ are located by call_event_id at actual post-tool points, and aliases come from t
 declaration the call's request bound: its persisted `model/call` carries the request's
 tools and names the `context/configured` revision it was prepared from, so a tool-list
 refresh while the call is in flight keeps the saved matcher of the declaration it bound.
+A Code Mode child call keeps the same request and names a tool the request delegated
+rather than offered, so the delegated declarations `B:ToolBinding` pinned for the
+request join the aliases, read where the result or approval enters the part.
 An event whose source is not a tool call reads the configuration at the triggering
 position. Recovery-settled results start no script.
 Output validation reads only inputs consumed after that output's trigger, followed
@@ -143,6 +146,7 @@ compacted context baseline.
 | --- | --- |
 | `B:Approval` | Answer a `PermissionRequest` decision for the pending admission. |
 | `B:Permission` | Register the `hooks` advisor the admission decision asks (`PreToolUse`). |
+| `B:ToolBinding` | The delegated declarations the call's request pinned, for a Code Mode child call's aliases. |
 | `S:HooksRuntime` | Read sources, build payloads and run the point's handlers. |
 | `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
 | `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.

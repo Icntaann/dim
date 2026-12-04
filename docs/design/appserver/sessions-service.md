@@ -214,9 +214,10 @@ removed override keys are ignored when the policy object is read.
 
 `cap` matches tool spellings exactly — there is no spelling rewrite. A rule saved before the readable minting
 still meets the same registered tool at admission through the legacy alias: the alias reads the registration's own
-identity, never the spelling's shape, so a lookalike that merely shares the digest is not an alias, the legacy
-spelling never matches by name — a contribution that merely occupies it answers only to its own rules or the
-preset — and the rule meets the registration in any Session whose policy carries it, starter or child. When one side carries the legacy
+identity, never the spelling's shape, so a lookalike that merely shares the digest is not an alias, a grant in the
+legacy spelling never matches by name — a contribution that merely occupies it is granted only by its own rules or
+the preset — while an explicit deny keeps its literal name as well, so an ambiguous rule stays an effective deny,
+and the rule meets the registration in any Session whose policy carries it, starter or child. When one side carries the legacy
 spelling and the other the current one, neither spelling intersects; that entry is left out and the child falls
 back to the preset for the tool. Without a starter, `cap` binds the host's Session defaults and matches
 spellings exactly. The effective policy carries the spellings as written, never a translated name.
