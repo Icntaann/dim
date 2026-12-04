@@ -15583,6 +15583,78 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_theme_picker_restores_visible_cursor() {
+        use crate::ui::render::testterm::Emu;
+        use crate::ui::terminal::{MouseEvent, MouseKind};
+        use crate::ui::theme::{Appearance, ColorMode};
+
+        let size = (80, 24);
+        for key in [KeyCode::Enter, KeyCode::Esc] {
+            let mut drawn = Drawn::new(size, None, true);
+            let app = &mut drawn.app;
+            let emu = &mut drawn.emu;
+            app.set_fullscreen(true);
+            app.theme_context = Some(ThemeContext {
+                mode: ColorMode::TrueColor,
+                appearance: Appearance::Dark,
+                background: None,
+                active: "system".into(),
+            });
+            let mut screen = FullScreen::new(size, true);
+            let paint = |app: &mut App, screen: &mut FullScreen, emu: &mut Emu| {
+                if app.take_reflow_request() {
+                    screen.relayout(size.0);
+                }
+                let bytes = screen.render(&app.frame(size), size, &app.palette, app);
+                emu.feed(&bytes);
+                bytes
+            };
+            paint(app, &mut screen, emu);
+            typed(app, "/theme");
+            press(app, KeyCode::Enter);
+            let picker = paint(app, &mut screen, emu);
+            assert!(picker.windows(6).any(|bytes| bytes == b"\x1b[?25l"));
+            press(app, KeyCode::Down);
+            paint(app, &mut screen, emu);
+            assert!(!emu.cursor_visible);
+            press(app, key);
+            let closed = paint(app, &mut screen, emu);
+            assert!(
+                closed.windows(6).any(|bytes| bytes == b"\x1b[?25h") && emu.cursor_visible,
+                "closing the theme picker with {key:?} must show the terminal cursor"
+            );
+            if key == KeyCode::Esc {
+                press(app, KeyCode::Esc);
+                press(app, KeyCode::Esc);
+            }
+            typed(app, "abcdef");
+            paint(app, &mut screen, emu);
+            let row = emu.cy;
+            let line = emu.row(row);
+            let start = line.find("abcdef").unwrap();
+            let column = line[..start].chars().count() + 2;
+            let event = |kind| MouseEvent {
+                kind,
+                column: column as u16,
+                row: row as u16,
+            };
+            screen.mouse(event(MouseKind::Press), app);
+            let MouseOutcome::Composer { cell, area } =
+                screen.mouse(event(MouseKind::Release), app)
+            else {
+                panic!("the draft cell must accept composer clicks");
+            };
+            screen.clear_focus();
+            app.composer.click(cell, area);
+            paint(app, &mut screen, emu);
+            assert_eq!((emu.cursor_visible, emu.cx, emu.cy), (true, column, row));
+            typed(app, "X");
+            paint(app, &mut screen, emu);
+            assert!(emu.row(row).contains("abXcdef"));
+        }
+    }
+
+    #[test]
     fn model_labels_share_highlighting_and_fullscreen_clicks_open_the_picker() {
         use crate::ui::render::panel::strip_escapes;
         use crate::ui::terminal::{MouseEvent, MouseKind};
