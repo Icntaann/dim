@@ -7587,9 +7587,8 @@ fn the_shipped_batch_waits_on_its_own_submissions() {
     )
     .expect("the shipped Skill");
     let script = skill
-        .split("```bash")
-        .skip(1)
-        .filter_map(|block| block.split("```").next())
+        .match_indices("```bash")
+        .filter_map(|(start, marker)| skill[start + marker.len()..].split("```").next())
         .find(|block| block.contains("--no-wait") && block.contains("inputs.tsv"))
         .expect("the batch script");
     let directory = std::env::temp_dir().join(format!("dm-batch-{}", uuid::Uuid::new_v4()));
