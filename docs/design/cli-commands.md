@@ -338,7 +338,7 @@ did not open keeps its own `Esc` behavior. The Web composer follows the same
 levels
 ([Web workspace §4.2](web-workspace.md#42-model-discovery-and-slash-commands)).
 
-A Skill row reads `/skill:<name>` with its description. Only an enabled, unshadowed,
+In the `/` menu, a Skill row reads `/skill:<name>` with its description. Only an enabled, unshadowed,
 user-invocable Skill whose name the token can carry is listed: a name holding a character outside
 `A-Z`, `a-z`, `0-9`, `_`, `-` and `.`, or ending with a full stop, cannot be referenced, so it is
 not listed either. Home reads the launch workspace's catalog on startup and on return
@@ -351,8 +351,22 @@ names only. A draft that begins with `/skill:` is sent as a message and never ru
 a command, and a token may stand mid-sentence as long as it starts the message or
 follows whitespace. Skills come after commands; a Skill leads only when its name
 starts with the query and no command name or alias does, so a name shared with a
-command keeps both rows, the command first. `/` is the only trigger: `@` stays the
-file picker.
+command keeps both rows, the command first.
+
+In scrollback and fullscreen, typing `$` into an empty composer opens a Skills-only
+list with the same eligible entries. Each row shows the Skill's bare name and
+description, without the `/skill:` prefix. Typing after `$` filters by Skill name;
+Up and Down move the selection. Enter or Tab still inserts the `/skill:<name>`
+reference without sending the draft. With no match, Enter leaves the query in the
+draft without sending it. Esc clears a filter first, then closes the unfiltered
+list. A `$` typed in an existing draft is ordinary text.
+`/` still opens the combined command menu, and `@` stays the file picker.
+
+```text
+› $|                     Enter → › /skill:status |
+  > status
+    staged
+```
 
 The draft and the transcript highlight the same `/skill:<name>` reference. Subsequent text is plain:
 
@@ -436,7 +450,7 @@ Commands
   /compact     compact the context of the shown line
   /usage       show the context window usage
   /effort      show or set the reasoning effort
-  $commit      write a commit message for the staged changes
+  /skill:commit  write a commit message for the staged changes
 
 / + Enter          -> start a new session
 /ex + Enter        -> /exit (completion only)
@@ -918,6 +932,18 @@ retry command. The sign-in still succeeds.
 |   Sign out                                         |
 |   Error: Model list refresh failed: Relay timeout  |
 +---------------------- Up/Down move, Enter activate -+
+```
+
+When [`account.usage`](../../crates/dim-oauth/docs/runtime-contract.md#account-billing-and-referrals)
+confirms the Dim plan has expired, `/login` shows `Renew current plan` in
+place of `View plan`. Enter opens the same subscription page for the signed-in
+account. If expiration is not confirmed, the entry stays `View plan`.
+
+```text
+  Open models
+  Refresh model list
+> Renew current plan   [Enter opens the subscription page]
+  Sign out
 ```
 
 ### ChatGPT plan
@@ -2206,7 +2232,7 @@ whole rule as one quoted argument, so global options stay unambiguous.
 | `dimcode account PROVIDER` | Print the described account's non-secret state. |
 | `dimcode logout PROVIDER` | Sign the described account out. |
 | `/connect` | List the Providers `provider.management` reports; a described account opens its sign-in or sign-out step, and any other Provider opens the connection form. |
-| `/report` | Report the current Session, including during a turn or when no error occurred. Save the local report ZIP, see its path, or open a share destination after saving. [Report contract](plugins/Report.md#2-client-interaction). |
+| `/report` | Create a local report for the current Session, including during a turn or when no error occurred. Save the report ZIP, see its path, or open a share destination after saving. [Report contract](plugins/Report.md#2-client-interaction). |
 | `/exit` | Detach and exit from the idle interactive prompt. |
 | `!command` / `!!command` | Call the Session's existing `shell.run` in record/private mode, including during a model turn. |
 | `--permission read-only\|workspace-write\|full-access` | Select the preset of a new or resumed Session for `dimcode`, `tui`, `exec` and `exec resume` ([permission controls](#permission-controls)). |
