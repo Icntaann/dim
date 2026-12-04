@@ -14,7 +14,10 @@ import {
 import BrandMark from "../components/BrandMark.vue"
 import ConfirmDialog from "../components/ConfirmDialog.vue"
 import { retryAnnouncement, retrySeconds, retryStatus } from "../failures"
-import type { TimelineRow } from "../projection"
+import type { TimelineFailure, TimelineRow } from "../projection"
+import { useChatStore, type HistoryReadFailure } from "../stores/chat"
+import { useConnectionStore } from "../stores/connection"
+import ErrorReportDialog from "../features/chat/ErrorReportDialog.vue"
 import type { ModelRetryProgress } from "../rpc/protocol"
 import { useToastStore } from "../stores/toast"
 import { WebErrorBoundary, WebTimelineRow, WebUserMessageRail, createLabels } from "./components"
@@ -27,7 +30,7 @@ const props = defineProps<{
   branchId: string
   earlier?: boolean
   loadingEarlier?: boolean
-  historyError?: string
+  historyError?: HistoryReadFailure
   rows: readonly TimelineRow[]
   running: boolean
   retry?: ModelRetryProgress
@@ -70,6 +73,19 @@ function readTheme(): void {
   isDark.value = root.dataset.theme === "dark" || root.classList.contains("dark")
 }
 
+const chat = useChatStore()
+const connection = useConnectionStore()
+const reportMethods = ["session.report.prepare", "session.report.plan", "session.report.generate", "session.report.cancel"]
+const canReport = computed(() => {
+  const view = props.sessionId === undefined ? undefined : chat.views[props.sessionId]
+  return connection.phase === "connected" && view?.status === "ready" && reportMethods.every(method => view.methods.includes(method))
+})
+const selected = shallowRef<{ failure: TimelineFailure | HistoryReadFailure; description: string }>()
+function report(failure: TimelineFailure | HistoryReadFailure, description: string): void {
+  if (canReport.value) selected.value = { failure, description }
+}
+watch([() => props.sessionId, () => props.branchId], () => { selected.value = undefined }, { flush: "sync" })
+
 const labels = computed(() => createLabels())
 const toast = useToastStore()
 const forkConfirm = ref<InstanceType<typeof ConfirmDialog>>()
@@ -103,6 +119,7 @@ provide(WEB_TIMELINE, {
   isDark,
   labels,
   openLine: branchId => emit("openLine", branchId),
+  canReport, report,
   actions,
   quotable: toRef(props, "quotable"),
   quote: text => emit("quote", text),
@@ -491,7 +508,8 @@ onBeforeUnmount(() => {
             <UIcon name="i-lucide-loader-circle" class="web-chat-earlier-icon animate-spin" aria-hidden="true" />{{ t("timeline.loadingEarlier") }}
           </span>
           <span v-else-if="historyError" class="web-chat-earlier-status" role="alert">
-            <span class="web-chat-earlier-error">{{ historyError }}</span>
+            <span class="web-chat-earlier-error">{{ historyError.message }}</span>
+            <button v-if="canReport" type="button" class="web-chat-earlier-action" @click="report(historyError, historyError.message)">{{ t('report.create') }}</button>
             <button type="button" class="web-chat-earlier-action" @click="loadEarlier">{{ t("timeline.retryEarlier") }}</button>
           </span>
           <button v-else type="button" class="web-chat-earlier-action" @click="loadEarlier">
@@ -523,6 +541,7 @@ onBeforeUnmount(() => {
       @pointerdown.prevent
       @click="quoteSelection"
     >{{ t("message.quote") }}</UButton>
+    <ErrorReportDialog v-if="selected && sessionId" :session-id="sessionId" :branch-id="branchId" :failure="selected.failure" :description="selected.description" @close="selected = undefined" />
     <ConfirmDialog ref="forkConfirm" />
   </div>
 </template>

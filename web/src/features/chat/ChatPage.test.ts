@@ -94,7 +94,7 @@ async function mountPage(defaultBranchId: string, status: "ready" | "failed" = "
     lastTurnEnd: undefined,
     earlier: false,
     loadingEarlier: false,
-    historyError: "",
+    historyError: undefined,
   }
   const router = createRouter({
     history: createMemoryHistory(),
