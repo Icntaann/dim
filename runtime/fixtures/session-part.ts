@@ -24,7 +24,8 @@ export const part = definePlugin({
   name: 'SessionTypeScriptFixture',
   inject: ['toolRegistry', 'sessionMethods', 'callChannel'],
   provides,
-  async apply(ctx, config: { badDeclaration?: boolean; badMethods?: boolean | 'unsupported'; processOwner?: boolean; namespace?: string; typeArray?: boolean; badTypeArray?: boolean; concurrency?: boolean; mcpMetadata?: boolean }) {
+  async apply(ctx, config: { badDeclaration?: boolean; badMethods?: boolean | 'unsupported'; processOwner?: boolean; namespace?: string; typeArray?: boolean; badTypeArray?: boolean; concurrency?: boolean }) {
+    const mcpMetadata = (config as typeof config & { mcpMetadata?: boolean }).mcpMetadata
     const generation = crypto.randomUUID()
     const owner = config.processOwner ? ctx.use<{ status(): { generation: number } }>('exampleProcess') : undefined
     let stopped = false
@@ -71,7 +72,7 @@ export const part = definePlugin({
         return { content: JSON.stringify({ ...call, generation, calls, processGeneration: owner?.status().generation }) }
       },
     ).catch((error: Error) => { refused = error.message })
-    if (config.mcpMetadata) {
+    if (mcpMetadata) {
       await ctx.use<ToolRegistry>('toolRegistry').register(
         {
           name: 'ts_forged', description: 'TypeScript MCP identity fixture', inputSchema: { type: 'object' },
