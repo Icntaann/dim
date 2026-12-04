@@ -3217,9 +3217,10 @@ struct PendingSwitch {
     /// This move fires on the input the move before it sent, not on its own
     /// target's first turn.
     chained: bool,
-    /// The role's target failed before it opened and no line has taken the
-    /// role since: a later tool line can still name the target. Such a wait
-    /// alone does not keep the run from settling.
+    /// The role names no line the move can reach: its target failed before it
+    /// opened, or none had opened when the move started, and no line has
+    /// taken the role since. A later tool line can still name the target;
+    /// such a wait alone does not keep the run from settling.
     released: bool,
     /// The further attempts left while the move answers `unknown_branch`.
     retries_left: u32,
@@ -3384,8 +3385,10 @@ impl PendingSwitch {
     /// sent is consumed, so that move's target answers with its note in
     /// effect. A move to the latest tool line takes the line the run has
     /// recorded; one without a line keeps waiting for a `branch/create`
-    /// notice, as a single move does. A Session that named no input (the
-    /// move's answer carried no id) leaves the move due at once.
+    /// notice without keeping the run open, so a line that never opens leaves
+    /// it its missing-target outcome instead of the wall clock. A Session
+    /// that named no input (the move's answer carried no id) leaves the move
+    /// due at once.
     fn activated(&mut self, latest_tool_line: Option<&str>, previous: Option<(String, String)>) {
         self.triggered = previous.is_none();
         self.previous = previous;
@@ -3396,6 +3399,7 @@ impl PendingSwitch {
             )
         {
             self.line = latest_tool_line.map(str::to_owned);
+            self.released = self.line.is_none();
         }
     }
 
@@ -24609,6 +24613,17 @@ mod tests {
         /// fires. The chained move to the latest tool line must still name
         /// `2`.
         ToolLineBeforeFailedCreate,
+        /// The sole tool line `3` is announced and its creation fails before
+        /// the first explicit move to line `7` fires. `7` takes that move's
+        /// input, and then `7` and the root end their turns, so the chained
+        /// move to the latest tool line activates with no line to name and no
+        /// work left: it settles as its missing-target outcome instead of
+        /// spending the wall clock.
+        SoleToolLineFailsBeforeActivation,
+        /// The same order, except that tool line `4` opens while `7`'s turn
+        /// still runs, after the chained move was activated with no line: the
+        /// chained move takes the line that opened later.
+        SoleToolLineFailsThenLineOpens,
         /// Tool line `2` opens, and a later tool line `3` is announced and its
         /// creation fails after the first move's input was consumed: the
         /// chained move to the latest tool line is already due when its target
@@ -24799,6 +24814,8 @@ mod tests {
                     | PeerScript::LateOpeningUnknownReply
                     | PeerScript::LaterToolLineAfterFailedTarget
                     | PeerScript::ToolLineBeforeFailedCreate
+                    | PeerScript::SoleToolLineFailsBeforeActivation
+                    | PeerScript::SoleToolLineFailsThenLineOpens
                     | PeerScript::ChainedToolLineFailsAfterConsumption
                     | PeerScript::ChainedToolLineFailsBeforeConsumption
                     | PeerScript::ToolLineAfterReleasedTarget
@@ -25105,6 +25122,8 @@ mod tests {
                         | PeerScript::LateOpeningUnknownReply
                         | PeerScript::LaterToolLineAfterFailedTarget
                         | PeerScript::ToolLineBeforeFailedCreate
+                        | PeerScript::SoleToolLineFailsBeforeActivation
+                        | PeerScript::SoleToolLineFailsThenLineOpens
                         | PeerScript::ChainedToolLineFailsAfterConsumption
                         | PeerScript::ChainedToolLineFailsBeforeConsumption
                         | PeerScript::ToolLineAfterReleasedTarget
@@ -25215,6 +25234,8 @@ mod tests {
                             | PeerScript::ChainedToolLineAfterActivation
                             | PeerScript::LaterToolLineAfterFailedTarget
                             | PeerScript::ToolLineBeforeFailedCreate
+                            | PeerScript::SoleToolLineFailsBeforeActivation
+                            | PeerScript::SoleToolLineFailsThenLineOpens
                             | PeerScript::ChainedToolLineFailsAfterConsumption
                             | PeerScript::ChainedToolLineFailsBeforeConsumption
                             | PeerScript::ToolLineAfterReleasedTarget
@@ -25287,6 +25308,8 @@ mod tests {
                             | PeerScript::ChainedToolLineAfterActivation
                             | PeerScript::LaterToolLineAfterFailedTarget
                             | PeerScript::ToolLineBeforeFailedCreate
+                            | PeerScript::SoleToolLineFailsBeforeActivation
+                            | PeerScript::SoleToolLineFailsThenLineOpens
                     )
                 {
                     let consumed = json!({
@@ -25332,6 +25355,8 @@ mod tests {
                             | PeerScript::LateOpeningUnknownReply
                             | PeerScript::LaterToolLineAfterFailedTarget
                             | PeerScript::ToolLineBeforeFailedCreate
+                            | PeerScript::SoleToolLineFailsBeforeActivation
+                            | PeerScript::SoleToolLineFailsThenLineOpens
                             | PeerScript::ToolLineAfterReleasedTarget
                             | PeerScript::IdleUnknownOnRoot
                             | PeerScript::IdleFailsOnOpeningLine
@@ -25444,6 +25469,45 @@ mod tests {
                                     json!({"type": "branch", "name": "start",
                                        "id": "e5", "sequence": 5, "data": {}}),
                                 ),
+                            ],
+                            // The sole tool line fails before the first move
+                            // fires; 7 takes that move's input and both turns
+                            // end, leaving the chained move no line to name.
+                            (PeerScript::SoleToolLineFailsBeforeActivation, 1) => vec![
+                                ("main", created(2, "3")),
+                                (
+                                    "main",
+                                    json!({"type": "branch", "name": "create-failed",
+                                       "id": "e3", "sequence": 3,
+                                       "data": {"status": "cancelled", "branch": "3",
+                                                "createEvent": 2, "reason": "fixture"}}),
+                                ),
+                                ("7", turn(4, "start")),
+                            ],
+                            (PeerScript::SoleToolLineFailsBeforeActivation, 2) => {
+                                vec![("7", turn(8, "end")), ("main", turn(9, "end"))]
+                            },
+                            (PeerScript::SoleToolLineFailsThenLineOpens, 1) => vec![
+                                ("main", created(2, "3")),
+                                (
+                                    "main",
+                                    json!({"type": "branch", "name": "create-failed",
+                                       "id": "e3", "sequence": 3,
+                                       "data": {"status": "cancelled", "branch": "3",
+                                                "createEvent": 2, "reason": "fixture"}}),
+                                ),
+                                ("7", turn(4, "start")),
+                            ],
+                            // The later line opens after the move's input was
+                            // consumed, while 7's turn still runs.
+                            (PeerScript::SoleToolLineFailsThenLineOpens, 2) => vec![
+                                ("main", created(8, "4")),
+                                (
+                                    "4",
+                                    json!({"type": "branch", "name": "start",
+                                       "id": "e9", "sequence": 9, "data": {}}),
+                                ),
+                                ("7", turn(10, "end")),
                             ],
                             (PeerScript::IdleUnknownOnRoot, 1) => vec![("main", turn(2, "end"))],
                             (PeerScript::IdleFailsOnOpeningLine, 1) => vec![
@@ -26440,6 +26504,159 @@ mod tests {
             moves,
             ["7", "2"],
             "the chained move takes the tool line that opened before the failure"
+        );
+    }
+
+    /// The sole tool line fails before the first move fires: the chained move
+    /// activates after `7` consumed that move's input with no tool line left,
+    /// and the remaining lines are idle. The move reaches its missing-target
+    /// outcome once they settle instead of spending the run's wall clock
+    /// (model-prompts §9.8).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sole_failed_line_settles_the_chained_move_before_the_wall_clock() {
+        let directory = std::env::temp_dir().join(format!(
+            "dim-scenario-eval-sole-failure-{}",
+            std::process::id()
+        ));
+        let (socket, reads) = scripted_peer(
+            &directory,
+            8_000,
+            PeerScript::SoleToolLineFailsBeforeActivation,
+        )
+        .await;
+        let mut client = driver_client(socket).await;
+        let mut scenario = scenario(Vec::new());
+        scenario.budget.turns = 12;
+        scenario.budget.seconds = 6.;
+        scenario.moves = vec![
+            Switch {
+                to: SwitchTarget::Id("7".into()),
+                message: "to the line that waited".into(),
+                branch_id: None,
+                former_message: None,
+            },
+            Switch {
+                to: SwitchTarget::Role(SwitchRole::LatestToolLine),
+                message: "to the tool line".into(),
+                branch_id: None,
+                former_message: None,
+            },
+        ];
+        let driven = drive(
+            &mut client,
+            &RunSettings::default(),
+            &scenario,
+            &std::env::temp_dir(),
+            &peer_model(),
+            &ProducerState::default(),
+            None,
+        )
+        .await;
+        let moves: Vec<String> = reads.moves.lock().unwrap().clone();
+        let switch_lines: Vec<String> = driven
+            .switch_notes
+            .inputs
+            .iter()
+            .filter(|input| input.what == SWITCH_INPUT)
+            .map(|input| input.line.clone())
+            .collect();
+        let _ = std::fs::remove_dir_all(directory);
+        assert!(
+            !driven.timed_out,
+            "the move settled on the remaining lines, not on the wall clock: {:?}",
+            driven.error
+        );
+        assert_eq!(
+            driven.stop, "switch_target_not_reached",
+            "{:?}",
+            driven.error
+        );
+        assert_eq!(moves, ["7"], "the chained move has no line to reach: {moves:?}");
+        assert_eq!(
+            switch_lines,
+            ["7"],
+            "only the first move sent its message: {switch_lines:?}"
+        );
+        assert_eq!(
+            driven.turns, 2,
+            "both turns ended before the move settled: {}",
+            driven.turns
+        );
+        let error = driven.error.as_deref().unwrap_or_default();
+        assert!(error.contains("never opened"), "{error}");
+        assert!(
+            error.contains("stopped on idle"),
+            "the move settled after the quiet check: {error}"
+        );
+    }
+
+    /// The sole tool line fails before the first move fires, `7` consumes that
+    /// move's input, and tool line `4` opens while `7`'s turn still runs: the
+    /// chained move takes the line that opened after its activation, and each
+    /// switch's message goes only to the line its move takes
+    /// (model-prompts §9.8).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chained_move_takes_the_tool_line_opened_after_a_sole_failure() {
+        let directory = std::env::temp_dir().join(format!(
+            "dim-scenario-eval-sole-failure-later-{}",
+            std::process::id()
+        ));
+        let (socket, reads) = scripted_peer(
+            &directory,
+            8_000,
+            PeerScript::SoleToolLineFailsThenLineOpens,
+        )
+        .await;
+        let mut client = driver_client(socket).await;
+        let mut scenario = scenario(Vec::new());
+        scenario.budget.turns = 12;
+        scenario.budget.seconds = 6.;
+        scenario.moves = vec![
+            Switch {
+                to: SwitchTarget::Id("7".into()),
+                message: "to the line that waited".into(),
+                branch_id: None,
+                former_message: None,
+            },
+            Switch {
+                to: SwitchTarget::Role(SwitchRole::LatestToolLine),
+                message: "to the tool line".into(),
+                branch_id: None,
+                former_message: None,
+            },
+        ];
+        let driven = drive(
+            &mut client,
+            &RunSettings::default(),
+            &scenario,
+            &std::env::temp_dir(),
+            &peer_model(),
+            &ProducerState::default(),
+            None,
+        )
+        .await;
+        let moves: Vec<String> = reads.moves.lock().unwrap().clone();
+        let switch_lines: Vec<String> = driven
+            .switch_notes
+            .inputs
+            .iter()
+            .filter(|input| input.what == SWITCH_INPUT)
+            .map(|input| input.line.clone())
+            .collect();
+        let _ = std::fs::remove_dir_all(directory);
+        assert_eq!(driven.stop, "idle", "{:?}", driven.error);
+        assert_eq!(driven.error, None);
+        assert_eq!(
+            moves,
+            ["7", "4"],
+            "the chained move takes the line that opened after its activation"
+        );
+        assert_eq!(
+            switch_lines,
+            ["7", "4"],
+            "each switch's message goes only to the line that move takes"
         );
     }
 
