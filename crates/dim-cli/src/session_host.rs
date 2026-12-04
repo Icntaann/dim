@@ -126,6 +126,11 @@ struct AccountStatus {
     generation: AccountGeneration,
     account: Option<Account>,
 }
+
+enum AccountRead {
+    Providers(String),
+    Status(String),
+}
 /// `provider.update`'s answer to what it did with the record's models when
 /// the patch changed its connection.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -369,6 +374,7 @@ struct Worker {
     output_request: Option<(u64, bool)>,
     repository_request: Option<(u64, uuid::Uuid)>,
     catalog_request: Option<(u64, String, bool, SessionsScope, bool)>,
+    account_read: Option<(u64, AccountRead)>,
     account_expiration_request: Option<(u64, Instant, tokio::sync::oneshot::Sender<()>)>,
     expired_account: Option<AccountGeneration>,
     /// When the next snapshot goes out; set by the first unpublished change.
@@ -1004,6 +1010,7 @@ impl Worker {
             output_request: None,
             repository_request: None,
             catalog_request: None,
+            account_read: None,
             account_expiration_request: None,
             expired_account: None,
             publish_at: None,
@@ -2842,11 +2849,7 @@ impl Worker {
                     .await;
             }
             Command::LoginStatus(provider_id) => {
-                let account = self
-                    .account(&provider_id)
-                    .await
-                    .map_err(|error| error.to_string());
-                self.send(Update::Login(account));
+                self.read_account(provider_id).await;
             }
             Command::ChatGptProfiles => self.chatgpt_profiles().await,
             Command::SelectChatGptProfile {
@@ -2910,11 +2913,7 @@ impl Worker {
                     Err(error) => format!("Sign-out failed: {error}"),
                 }));
                 if target.namespace == ACCOUNT_NAMESPACE {
-                    let account = self
-                        .account(&target.provider_id)
-                        .await
-                        .map_err(|error| error.to_string());
-                    self.send(Update::Login(account));
+                    self.read_account(target.provider_id).await;
                 } else {
                     let providers = self.providers().await;
                     self.send(Update::Providers(providers));
@@ -5113,30 +5112,67 @@ impl Worker {
         Ok(())
     }
 
-    /// The signed-in account of a managed provider, or none when signed out.
-    async fn account(&mut self, provider_id: &str) -> crate::Result<Option<Account>> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Provider {
-            provider_id: String,
+    async fn read_account(&mut self, provider_id: String) {
+        self.account_read = None;
+        match self.client.send("account.providers", json!({})).await {
+            Ok(id) => self.account_read = Some((id, AccountRead::Providers(provider_id))),
+            Err(error) => self.send(Update::Login(Err(error.to_string()))),
         }
-        let providers: Vec<Provider> = match self.client.typed("account.providers", json!({})).await
-        {
-            Err(error)
-                if error.downcast_ref::<client::RpcError>().and_then(app_error)
-                    == Some("unknown_method") =>
-            {
-                return Err(PLUGIN_MISSING.into());
+    }
+
+    async fn account_reply(&mut self, read: AccountRead, result: Result<Value, client::RpcError>) {
+        let account = match read {
+            AccountRead::Providers(provider_id) => {
+                let request = async {
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct Provider {
+                        provider_id: String,
+                    }
+                    let value = result.map_err(|error| {
+                        if app_error(&error) == Some("unknown_method") {
+                            PLUGIN_MISSING.to_owned()
+                        } else {
+                            error.to_string()
+                        }
+                    })?;
+                    let providers: Vec<Provider> = serde_json::from_value(value)
+                        .map_err(|_| "Invalid account.providers response".to_owned())?;
+                    if !providers
+                        .iter()
+                        .any(|entry| entry.provider_id == provider_id)
+                    {
+                        return Err(PLUGIN_MISSING.to_owned());
+                    }
+                    let id = self
+                        .client
+                        .send(
+                            "account.status",
+                            crate::login::target(ACCOUNT_NAMESPACE, &provider_id),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok(id)
+                }
+                .await;
+                match request {
+                    Ok(id) => self.account_read = Some((id, AccountRead::Status(provider_id))),
+                    Err(message) => self.send(Update::Login(Err(message))),
+                }
+                return;
             }
-            result => result?,
+            AccountRead::Status(provider_id) => {
+                result.map_err(|error| error.to_string()).and_then(|value| {
+                    let snapshot = serde_json::from_value(value)
+                        .map_err(|_| "Invalid account.status response".to_owned())?;
+                    Ok(self.adopt_account(&provider_id, snapshot))
+                })
+            }
         };
-        if !providers
-            .iter()
-            .any(|provider| provider.provider_id == provider_id)
-        {
-            return Err(PLUGIN_MISSING.into());
-        }
-        let snapshot = self.account_status(provider_id).await?;
+        self.send(Update::Login(account));
+    }
+
+    fn adopt_account(&mut self, provider_id: &str, snapshot: AccountStatus) -> Option<Account> {
         if provider_id == DIM_OAUTH_ID
             && (snapshot.account.is_none()
                 || self
@@ -5146,12 +5182,12 @@ impl Worker {
         {
             self.clear_account_expiration();
         }
-        Ok(snapshot.account.map(|account| Account {
+        snapshot.account.map(|account| Account {
             issuer: account.issuer,
             subject: crate::sanitize::safe(&account.subject),
             email: account.email.as_deref().map(crate::sanitize::safe),
             name: account.name.as_deref().map(crate::sanitize::safe),
-        }))
+        })
     }
 
     async fn account_status(&mut self, provider_id: &str) -> crate::Result<AccountStatus> {
@@ -5506,6 +5542,15 @@ impl Worker {
         id: u64,
         result: Result<serde_json::Value, client::RpcError>,
     ) -> crate::Result<()> {
+        if self
+            .account_read
+            .as_ref()
+            .is_some_and(|(request, _)| *request == id)
+        {
+            let (_, read) = self.account_read.take().unwrap();
+            self.account_reply(read, result).await;
+            return Ok(());
+        }
         if self.loop_request == Some(id) {
             self.loop_request = None;
             if !self.loop_stale {
