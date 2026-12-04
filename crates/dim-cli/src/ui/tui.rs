@@ -27188,9 +27188,13 @@ mod tests {
                 panic!("expected report panel")
             };
             let screen = report.render(110, 20, &app.palette).join("\n");
-            assert!(screen.contains(t("Error diagnostics only; no session text is available.")));
+            assert!(screen.contains(t(
+                "This report contains error diagnostics only; session text is unavailable."
+            )));
             assert!(!screen.contains(t("[ ] Include conversation")));
-            assert!(!screen.contains(t("Check the preview for sensitive text before sharing.")));
+            assert!(!screen.contains(t(
+                "Review the ZIP before sharing; it may contain sensitive text."
+            )));
             for _ in 0..6 {
                 press(&mut app, KeyCode::Down);
             }
@@ -27205,6 +27209,7 @@ mod tests {
                 reply: Reply::Failed {
                     message: "Generation cancelled".into(),
                     draft_missing: false,
+                    draft_expired: false,
                 },
             });
             press(&mut app, KeyCode::Esc);
@@ -27232,9 +27237,9 @@ mod tests {
                 panic!("expected report panel")
             };
             let screen = report.render(90, 20, &app.palette).join("\n");
-            assert!(screen.contains(t("Report this session")));
+            assert!(screen.contains(t("Create a session report")));
             assert!(screen.contains(t("Evidence · No recent session activity")));
-            assert!(screen.contains(t("Redact [x]")));
+            assert!(screen.contains(t("[x] Redact")));
             for (width, budget) in [(110, 20), (36, 20)] {
                 let screen = report.render(width, budget, &app.palette);
                 assert!(screen.len() <= budget);
@@ -27253,9 +27258,9 @@ mod tests {
                     })
                     .collect();
                 for notice in [
-                    "Diagnostics only; no conversation.",
+                    "Only diagnostics are included. No chat text.",
                     "[ ] Include conversation",
-                    "Generate/save never uploads. Share manually after saving.",
+                    "Nothing is uploaded. The ZIP stays on this computer until you share it.",
                 ] {
                     let notice: String = t(notice).chars().filter(|c| !c.is_whitespace()).collect();
                     assert!(
@@ -27289,6 +27294,7 @@ mod tests {
                 reply: Reply::Failed {
                     message: "Generation cancelled".into(),
                     draft_missing: false,
+                    draft_expired: false,
                 },
             });
             press(&mut app, KeyCode::Esc);
@@ -27368,8 +27374,8 @@ mod tests {
             panic!("expected report panel")
         };
         let notice = report.render(110, 20, &app.palette).join("\n");
-        assert!(notice.contains(t("Redact [ ]")));
-        assert!(notice.contains(t("Diagnostics only; no conversation.")));
+        assert!(notice.contains(t("[ ] Redact")));
+        assert!(notice.contains(t("Only diagnostics are included. No chat text.")));
         assert!(notice.contains(t("[ ] Include conversation")));
         app.apply(Update::ReportReply {
             panel,
@@ -27426,6 +27432,7 @@ mod tests {
             reply: Reply::Failed {
                 message: "Generation cancelled".into(),
                 draft_missing: false,
+                draft_expired: false,
             },
         });
         press(&mut app, KeyCode::Enter);
@@ -27446,8 +27453,33 @@ mod tests {
             reply: Reply::Failed {
                 message: "Report not found".into(),
                 draft_missing: true,
+                draft_expired: true,
             },
         });
+        let Some(Prompt::Report(report)) = &app.prompt else {
+            panic!("expected report panel")
+        };
+        let screen = report.render(110, 30, &app.palette).join("\n");
+        assert!(
+            screen.contains(t("The report preview expired. Prepare it again.")),
+            "{screen}"
+        );
+        assert!(screen.contains("Report not found"), "{screen}");
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        let Some(Prompt::Report(report)) = &app.prompt else {
+            panic!("expected report panel")
+        };
+        assert!(
+            report
+                .render(110, 30, &app.palette)
+                .join("\n")
+                .contains("Report not found"),
+            "email without a preview keeps the failure reason"
+        );
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
         app.apply(Update::Switched {
             session_id: "s2".into(),
             kind: SwitchKind::Resumed,
@@ -27476,6 +27508,125 @@ mod tests {
             })) if draft.report_id == "r2"
                 && draft.session.as_deref() == Some("s1")
                 && instructions == "omit timeline"
+        ));
+    }
+
+    #[test]
+    fn report_first_prepare_failure_keeps_its_reason_without_calling_it_expired() {
+        use crate::report::Reply;
+
+        let (mut app, _sent, _home) = asked();
+        app.session_id = "s1".into();
+        let panel = open_test_report(&mut app);
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Failed {
+                message: "Session is unavailable".into(),
+                draft_missing: true,
+                draft_expired: false,
+            },
+        });
+        let Some(Prompt::Report(report)) = &app.prompt else {
+            panic!("expected report panel")
+        };
+        let screen = report.render(110, 30, &app.palette).join("\n");
+        assert!(
+            !screen.contains(t("The report preview expired. Prepare it again.")),
+            "{screen}"
+        );
+        assert!(screen.contains("Session is unavailable"), "{screen}");
+    }
+
+    #[test]
+    fn report_failure_with_a_draft_keeps_the_error_without_calling_it_expired() {
+        use crate::report::Reply;
+
+        let (mut app, _sent, _home) = asked();
+        app.session_id = "s1".into();
+        let panel = open_test_report(&mut app);
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Prepared(Some("s1".into()), prepared_report("r1", "p1")),
+        });
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Failed {
+                message: "Session closed".into(),
+                draft_missing: true,
+                draft_expired: false,
+            },
+        });
+        let Some(Prompt::Report(report)) = &app.prompt else {
+            panic!("expected report panel")
+        };
+        let screen = report.render(110, 30, &app.palette).join("\n");
+        assert!(
+            !screen.contains(t("The report preview expired. Prepare it again.")),
+            "{screen}"
+        );
+        assert!(screen.contains("Session closed"), "{screen}");
+    }
+
+    #[test]
+    fn space_toggles_the_focused_report_choice() {
+        use crate::report::{Action, Reply, Request};
+
+        let (mut app, sent, _home) = asked();
+        app.session_id = "s1".into();
+        let panel = open_test_report(&mut app);
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Prepared(Some("s1".into()), prepared_report("r1", "p1")),
+        });
+        press(&mut app, KeyCode::Down);
+        let Some(Prompt::Report(report)) = &app.prompt else {
+            panic!("expected report panel")
+        };
+        let screen = report.render(110, 20, &app.palette).join("\n");
+        assert!(screen.contains(t(
+            "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close"
+        )));
+        assert!(
+            screen.contains(t(
+                "Mail purpose · email text only; it does not change the ZIP"
+            )),
+            "{screen}"
+        );
+        press(&mut app, KeyCode::Char(' '));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::Report(Request {
+                action: Action::Plan { redact: false, .. },
+                ..
+            }))
+        ));
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Plan(prepared_report("r1", "p2").plan),
+        });
+        press(&mut app, KeyCode::Char(' '));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::Report(Request {
+                action: Action::Plan { redact: true, .. },
+                ..
+            }))
+        ));
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Plan(prepared_report("r1", "p3").plan),
+        });
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::Report(Request {
+                action: Action::Plan {
+                    include_conversation: true,
+                    ..
+                },
+                ..
+            }))
         ));
     }
 
@@ -27545,6 +27696,7 @@ mod tests {
                 reply: Reply::Failed {
                     message: "offline".into(),
                     draft_missing: false,
+                    draft_expired: false,
                 },
             });
             press(&mut app, KeyCode::Enter);
@@ -27630,7 +27782,7 @@ mod tests {
                 }))
             ));
             let screen = render(&app, 90, 20);
-            assert!(screen.contains(t("Diagnostics only; no conversation.")));
+            assert!(screen.contains(t("Only diagnostics are included. No chat text.")));
             assert!(!screen.contains("redacted-excerpt-marker"));
         }
     }
@@ -27684,7 +27836,7 @@ mod tests {
                 let screen = report.render(100, 20, &app.palette).join("\n");
                 assert!(
                     screen.contains(t("(o) Investigation only"))
-                        && screen.contains(t("( ) Team-internal regression of this ZIP only"))
+                        && screen.contains(t("( ) Allow team-internal regression testing"))
                         && screen.contains(t("Open email draft"))
                 );
                 if outcome == "match" {
@@ -27732,6 +27884,7 @@ mod tests {
                         Reply::Failed {
                             message: "offline".into(),
                             draft_missing: false,
+                            draft_expired: false,
                         },
                         |_| panic!("failed generation opened mail"),
                     );
@@ -27770,9 +27923,7 @@ mod tests {
                 assert!(mail.starts_with("mailto:feedback@arcships.ai?subject=Dim%20report&body="));
                 assert!(mail.contains(&format!("%0D%0ASHA-256%3A%20{digest}")));
                 assert_eq!(
-                    mail.contains(
-                        "team-internal%20regression%20evaluation%20of%20this%20ZIP%20only"
-                    ),
+                    mail.contains("team-internal%20regression%20testing%20of%20this%20ZIP%20only"),
                     regression
                 );
                 assert_eq!(
@@ -27782,7 +27933,7 @@ mod tests {
                     regression
                 );
                 assert_eq!(
-                    mail.contains("no%20evaluation%20authorization"),
+                    mail.contains("no%20regression-testing%20authorization"),
                     !regression
                 );
                 for forbidden in [
