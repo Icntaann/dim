@@ -4187,9 +4187,10 @@ async fn a_legacy_spelling_squatter_keeps_its_own_deny_decision() {
     save_docs_mcp(&mut client, &url).await;
     let policy = json!({"preset":"workspace-write","disallowedTools":[legacy]});
 
-    // The saved legacy deny still decides the registration it was written
-    // for; the squatter that literally occupies the spelling is not denied
-    // by it and falls back to its own decision.
+    // The saved legacy deny decides the registration it was written for, and
+    // keeps its literal name too: where the rule's origin is ambiguous the
+    // compatibility path keeps the deny effective, so the squatter that
+    // occupies the spelling is denied instead of falling back to the preset.
     let ordinary = client_session_with(
         &mut client,
         &agent,
@@ -4205,7 +4206,7 @@ async fn a_legacy_spelling_squatter_keeps_its_own_deny_decision() {
     ));
     assert!(matches!(
         decide(&ordinary, &legacy).await,
-        Decision::Ask { .. }
+        Decision::Deny { .. }
     ));
 
     let starter = client_session(&mut client, &agent, policy).await;
@@ -4237,7 +4238,49 @@ async fn a_legacy_spelling_squatter_keeps_its_own_deny_decision() {
     assert_eq!(minted(&child).await, minted_name);
     assert!(matches!(
         decide(&child, &legacy).await,
-        Decision::Ask { .. }
+        Decision::Deny { .. }
+    ));
+
+    // Under full access the preset would allow both calls, so a squatter that
+    // falls through to it would be admitted here: the explicit deny still
+    // decides, in the ordinary Session and in the child that kept the rule.
+    let policy = json!({"preset":"full-access","disallowedTools":[legacy]});
+    let ordinary = client_session_with(
+        &mut client,
+        &agent,
+        policy.clone(),
+        ordinary_cwd.clone(),
+        vec![json!("confirm")],
+    )
+    .await;
+    assert_eq!(minted(&ordinary).await, minted_name);
+    assert!(matches!(
+        decide(&ordinary, &minted_name).await,
+        Decision::Deny { .. }
+    ));
+    assert!(matches!(
+        decide(&ordinary, &legacy).await,
+        Decision::Deny { .. }
+    ));
+    let starter = client_session(&mut client, &agent, policy).await;
+    assert_eq!(minted(&starter).await, minted_name);
+    let at = json!({"sessionId":starter.id(),"branchId":"main"});
+    let expected = json!({"preset":"full-access","allowedTools":[],"disallowedTools":[legacy]});
+    let reply = sessions
+        .ok("launch", json!({"cwd":child_cwd,"starter":at}))
+        .await;
+    assert_launched(&mut client, &agent, &reply, expected).await;
+    let child = agent
+        .get_session(reply["sessionId"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(minted(&child).await, minted_name);
+    assert!(matches!(
+        decide(&child, &minted_name).await,
+        Decision::Deny { .. }
+    ));
+    assert!(matches!(
+        decide(&child, &legacy).await,
+        Decision::Deny { .. }
     ));
     server.shutdown();
     server.join().await.unwrap();
