@@ -8,8 +8,8 @@ Issue: [#2585](https://github.com/arcships/dim/issues/2585). Delivery status bel
 A foreign conversation cannot become native history today except through [Migration](Migration.md),
 whose writer is private to its own task engine and source. SessionImport turns that writer into a
 contract: a source-agnostic module that receives a canonical transcript as data and produces the
-Session's facts. Parsing stays with the importer; writing, provenance, refusals and idempotency live
-here once.
+Session's facts. Parsing stays with the importer. The extraction centralizes fact synthesis,
+provenance and refusals. The online design adds identity and receipt handling once §7 is available.
 
 ## 1. Layer, and why not a plugin face
 
@@ -22,22 +22,20 @@ provides:
 - the writer needs the store, which a plugin does not own.
 
 So the part that writes imported history must itself be an owner. What a plugin *can* do is call the
-face with data, which is exactly what the second adapter does.
+face with data, as proposed for the second adapter.
 
 ## 2. Use and scope
 
-| Caller | Uses | Why |
-| --- | --- | --- |
-| [Migration](Migration.md) | the conversion only | Its legacy reader keeps the SQLite parsing, settings, providers, accounts, scheduler, task engine, ledger and terminal; it hands each Session's records to the module |
-| Source importers (any language) | `preview`, `apply` | Parse one foreign format into the transcript; the first foreign adapter is OpenWebUI |
-| CLI | both, through the importer | One command per export file |
+The extraction gives [Migration](Migration.md) the transcript contract, fact synthesis including
+paired tools and the continuation baseline, per-source provenance and refusals. Migration keeps
+its legacy parsing, settings, providers, accounts, scheduler, task engine, ledger and terminal.
+The service face is mounted in test hosts for `preview` and `apply` validation (§7).
 
-Owned here: the transcript contract, fact synthesis including tool pairing and the context baseline,
-per-source provenance, refusals, and identity/digest outcomes.
-
-Not owned here: reading a source format, source discovery, import UI, task records, credential
-handling, any model call, approval or usage measurement — and, until [#2455](https://github.com/arcships/dim/issues/2455)
-is accepted, the publish step itself (§7).
+In the target design, source importers call `preview` and `apply` with a canonical transcript.
+OpenWebUI is the planned first foreign adapter. The CLI reaches the same methods through the
+importer, with one command per export file. SessionImport will define identity and digest outcomes
+(§6), and SessionStore will own atomic publication and receipt persistence (§7). Source parsing,
+discovery, UI, task records, credentials, and historical execution stay with their respective owners.
 
 Not a Capability: it folds no branch state and rebuilds nothing.
 
@@ -103,16 +101,19 @@ the Session, facts, provenance and receipt together.
 
 ## 6. Identity, receipts and conflicts
 
-`source` + `sourceId` is the identity. The transcript's digest is the content: a repeat with the same
-identity and digest answers `already_imported` and writes nothing; the same identity with a different
-digest answers `conflict` and writes nothing. Receipts are private persisted data in the existing
+In the online design, `source` + `sourceId` identifies the import and the digest identifies its
+content. A repeat with the same identity and digest answers `already_imported` without writing.
+The same identity with a different digest answers `conflict` without writing. Receipts are private
+persisted data in the existing
 generic document store, as Migration's are, and they survive the deletion of the Session they name: a
 retry after the user deleted the target answers `Deleted` and does not resurrect it.
 
 ## 7. Who publishes the Session
 
 The offline writer Migration uses takes an exclusive lease on `dimcode.sqlite.lock`, so a running
-daemon cannot share it. Two callers therefore stay distinct:
+daemon cannot share it. Offline publication is available through Migration. Online publication is
+future work, so a valid `apply` returns `publish_unavailable`. The extraction computes no transcript
+digest and records no import receipt.
 
 - **Offline (Migration today).** The module converts and the caller's leased store publishes, as
   Migration does now.
@@ -148,16 +149,25 @@ no historical tool runs.
 
 ## 9. Verification
 
-- Migration on the module: the existing flow tests pass unchanged, and a golden check compares the
-  event sequence, source times, batches and tags against the values the old writer produced; dynamic
-  ids are checked for referential integrity, not equality.
-- The two call-id fixtures: reuse after a settled result is accepted and every result keeps the turn
-  that issued it; a second call while the first is open is refused as `DuplicateCallId` on records
-  `{i}`, by `preview` and `apply` alike, with no Session and no completion receipt.
-- A foreign fixture with tool results imports into a Session listed in the default catalog, and one
-  submitted sentence produces a first model request in which every role, content and pair appears
-  exactly once, with no historical tool dispatch.
-- Idempotency: a second `apply` answers `already_imported`; a mutated transcript answers `conflict`.
+The extraction has the following checks.
+
+- Migration flow tests compare the event sequence, source times, batches and tags with the old
+  writer. The characterization checks that dynamic IDs still refer to the correct facts.
+- Call IDs can be reused after settlement. Each result keeps the turn that issued its call. An ID
+  reused while the first call is open is refused as `DuplicateCallId` by preview and fact synthesis.
+- The host dispatch flow checks both mixed `inContext` directions through `preview` and `apply`,
+  including reuse of a settled call ID. Both operations report the same refused record and kind.
+  Fully included pairs appear in the continuation context and fully archived pairs stay in history.
+  Valid `apply` requests reach `publish_unavailable`.
+- The `foreign_import_face` flow checks TypeScript and Python lookup of the fixture-mounted face
+  and the same `preview` reply in both runtimes. CI runs it in the existing Python plugin step
+  when Node checks are selected and `DIM_CI_PYTHON_PLUGINS` is enabled. A local run needs
+  `DIM_TEST_NODE`, `DIM_TEST_JS_RUNTIME` and `DIM_TEST_PYTHON`.
+
+Once online publication is available, import a foreign fixture with tool results and verify it
+appears in the default catalog. Submit one sentence and verify that the first model request carries
+each role, message and pair once and dispatches no historical tools. Repeat `apply` to verify
+`already_imported`, then change the transcript under the same identity to verify `conflict`.
 
 ## 10. Rejected alternatives
 
@@ -174,7 +184,8 @@ seam.
 
 - §1 and ADR 002 D1–D3. The process service owns the transcript contract. Migration depends on that
   core converter and retains its own lease, ledger and transaction. Session and branch parts gain
-  no dependency. There is one process row and no wiring module.
+  no dependency. The extraction defines a process part and mounts it in test hosts. Production
+  registration belongs to the online design.
 - §4.1–4.3. Conversion requests no state change from a running branch. Historical `input/applied`
   and `input/consumed` keep their original handover. No `before` handler participates.
 - §4.4–4.7. Existing readers consume ordinary native events and the committed effective-context
@@ -182,8 +193,9 @@ seam.
   converter reads only its input data.
 - §4.8–4.9. Publication remains with the store owner. Only history needed to read and continue the
   conversation enters the timeline. Process configuration and UI status stay with their owners.
-- ADR 002 D4–D5. The process row carries no business configuration. JSON defines the transcript,
-  preview and refusal data. Rust, TypeScript and Python callers use the same service by name.
+- ADR 002 D4–D5. The process part carries no business configuration. JSON defines the transcript,
+  preview and refusal data. The test hosts exercise the same `sessionImport` name from Rust,
+  TypeScript and Python.
 - Ablation. One conversion computes both the facts and their record refusals. It replaces the
   separate tool-pair scan in preview. The second-adapter condition in §10 still applies.
 
