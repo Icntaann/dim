@@ -1961,6 +1961,10 @@ async fn a_get_caught_by_its_lines_end_reads_the_committed_goal() {
         json!("finish the line work"),
         "a lineEnded lookup answers the committed Goal"
     );
-    assert_eq!(read["goal"]["status"]["kind"], json!("active"));
+    assert_eq!(
+        read["goal"]["status"]["kind"],
+        json!("paused"),
+        "a read with no live owner applies the load mapping"
+    );
     env.close().await;
 }

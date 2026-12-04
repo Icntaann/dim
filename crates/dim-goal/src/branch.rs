@@ -145,6 +145,7 @@ where
 }
 
 pub struct GoalBranch {
+    instance: rutis::host::InstanceId,
     dispatcher: Key<Dispatcher>,
     timeline: Key<Timeline>,
     tree: Key<TimelineTree>,
@@ -159,6 +160,7 @@ pub struct GoalBranch {
 impl GoalBranch {
     pub fn new(names: &Names<'_>, texts: Arc<GoalTexts>) -> rutis::Result<Self> {
         Ok(Self {
+            instance: names.instance(dim_agent_runtime::BRANCH_GROUP)?,
             dispatcher: names.key()?,
             timeline: names.key()?,
             tree: names.key()?,
@@ -308,7 +310,7 @@ impl DynPlugin for GoalBranch {
             // The face in the instance this copy runs in: the exposer serves a
             // service type there as its name, which a `lineCall` reaches.
             ctx.provide_at(
-                rutis::host::Key::<GoalLine>::of().instance(rutis::host::CtxHost::instance(ctx)),
+                rutis::host::Key::<GoalLine>::of().instance(self.instance),
                 Arc::new(GoalLine { owner }),
             )?;
             Ok(Effect::Done)
