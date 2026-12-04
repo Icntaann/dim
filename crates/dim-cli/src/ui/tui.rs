@@ -2221,6 +2221,7 @@ impl App {
 
     fn command_entry_open(&self) -> bool {
         (self.composer.skill_draft
+            || self.composer.palette_open()
             || (self.composer.shell().is_none() && self.composer.text().starts_with('/')))
             && self.decision_allows_commands()
     }
