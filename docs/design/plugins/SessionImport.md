@@ -76,10 +76,12 @@ A session-wide provenance or compaction fact above that limit rejects the transc
 
 A source that predates this contract already writes names other readers may depend on: Migration
 opens its history with `migration/imported`, tags facts `migration:legacy-import` and
-`legacy-message:{id}`, and records its baseline under strategy `migration`. Those names are part of
-its existing output, so the transcript carries them: `Provenance { event, data, tag, recordTag,
-strategy, label }`. A new source leaves the field out and gets `import/imported`, `import:{source}`,
-`import-record`, and `strategy`/`label` equal to its source name.
+`legacy-message:{id}`, and records its baseline under strategy `migration`, with
+`legacy-effective-context` as the compaction diagnostics source. The transcript carries these
+names in `Provenance { event, data, tag, recordTag, strategy, contextSource?, label }`.
+If `contextSource` is absent, the diagnostics use the transcript's `source`. A transcript with
+no `provenance` gets `import/imported`, `import:{source}`, `import-record`, and `strategy` and
+`label` equal to its source name.
 
 ## 5. The face
 
@@ -139,7 +141,8 @@ and query see nothing special:
 {provenance}                        // §4
 input/message (append) + input/applied + input/consumed     per user record
 step/text | step/thinking, model/content, model/output-end  per assistant record
-step/tool-use-start, step/tool-use, step/tool-result        per tool record, paired by call id
+step/tool-use-start, step/tool-use                         per tool call in an assistant record
+step/tool-result                                           per tool result, paired by call id
 context/compact + context/compaction-start + context/compaction   once, over the records
 ```
 
@@ -152,7 +155,10 @@ no historical tool runs.
 The extraction has the following checks.
 
 - Migration flow tests compare the event sequence, source times, batches and tags with the old
-  writer. The characterization checks that dynamic IDs still refer to the correct facts.
+  writer. The characterization checks that dynamic IDs still refer to the correct facts and that
+  compaction diagnostics preserve `legacy-effective-context`.
+- A JSON round trip through the face preserves the compaction diagnostics source. When
+  `contextSource` is omitted, the Rust conversion uses the transcript's `source`.
 - Call IDs can be reused after settlement. Each result keeps the turn that issued its call. An ID
   reused while the first call is open is refused as `DuplicateCallId` by preview and fact synthesis.
 - The host dispatch flow checks both mixed `inContext` directions through `preview` and `apply`,

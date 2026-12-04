@@ -2,7 +2,7 @@ use dim_agent_types::{
     ContextCompactionResult, EventKind, MessageContent, MessagePart, ToolContent,
 };
 use dim_import::face::SessionImport;
-use dim_import::{ImportedSession, Record, Role, TRANSCRIPT_VERSION, facts};
+use dim_import::{ImportedSession, Record, Role, SessionPlan, TRANSCRIPT_VERSION, facts, facts_at};
 use rutis::host::CtxHost;
 use rutis_bridge::session::{HostDispatch, Value as BridgeValue, decode_value, host_key, settle};
 
@@ -46,6 +46,67 @@ async fn the_host_dispatch_previews_a_transcript_by_name() {
     assert_eq!(document["session"]["source"], "openwebui");
     assert_eq!(document["session"]["records"].as_array().unwrap().len(), 1);
     assert!(document["refusals"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn compaction_source_is_carried_by_the_transcript_across_entry_points() {
+    let root = rutis::Ctx::root().unwrap();
+    root.plugin(SessionImport).await.unwrap();
+    let face = root
+        .get_at::<dyn HostDispatch>(&host_key("sessionImport"))
+        .unwrap();
+    let mut input = serde_json::to_value(transcript()).unwrap();
+    input["source"] = serde_json::json!("migration");
+    input["provenance"] = serde_json::json!({
+        "event": "migration/imported",
+        "data": {
+            "version": 1,
+            "source": "legacy-session",
+            "sourceSessionId": "chat-1",
+            "meaning": "Imported history; historical execution is not resumed"
+        },
+        "tag": "migration:legacy-import",
+        "recordTag": "legacy-message",
+        "strategy": "migration",
+        "contextSource": "legacy-effective-context",
+        "label": "legacy"
+    });
+
+    for expected in ["legacy-effective-context", "migration"] {
+        let session: ImportedSession = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&session).unwrap(), input);
+        let args = || BridgeValue::List(vec![input.clone().into()]);
+        let plan: SessionPlan = decode_value(
+            settle(face.invoke("preview", args()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan.session, session);
+        assert!(plan.refusals.is_empty());
+        let error = settle(face.invoke("apply", args()).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(error.data().unwrap()["code"], "publish_unavailable");
+
+        let now = 1_700_000_001_000;
+        let timed = facts_at(&session, now).unwrap();
+        assert_eq!(timed.last().unwrap().event.create_at, now);
+        for converted in [timed, facts(&plan.session).unwrap()] {
+            let EventKind::ContextCompaction(compaction) = &converted.last().unwrap().event.kind
+            else {
+                panic!("expected context compaction");
+            };
+            let ContextCompactionResult::Completed { diagnostics, .. } = &compaction.outcome else {
+                panic!("expected completed compaction");
+            };
+            assert_eq!(diagnostics.strategy.details["source"], expected);
+        }
+        input["provenance"]
+            .as_object_mut()
+            .unwrap()
+            .remove("contextSource");
+    }
 }
 
 #[tokio::test]

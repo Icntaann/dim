@@ -62,6 +62,9 @@ pub struct Provenance {
     pub record_tag: String,
     /// The compaction strategy the imported context baseline is recorded under.
     pub strategy: String,
+    /// The source named in compaction diagnostics. Defaults to the transcript's `source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_source: Option<String>,
     /// How the baseline sentence names the source, as in "Imported history from {label} Session".
     pub label: String,
 }
@@ -80,6 +83,7 @@ impl Provenance {
             tag: format!("import:{source}"),
             record_tag: "import-record".into(),
             strategy: source.to_owned(),
+            context_source: None,
             label: source.to_owned(),
         }
     }
@@ -208,16 +212,11 @@ pub struct Fact {
 /// The sequence is the one Migration produces today: provenance, then each record's facts, then one
 /// compaction over the imported records. Turn boundaries are not part of it.
 pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
-    facts_at(session, unix_millis(), &session.source)
+    facts_at(session, unix_millis())
 }
 
-/// Convert at the time the source adapter used for undated records. Existing sources may
-/// have a distinct persisted name for their effective context in compaction diagnostics.
-pub fn facts_at(
-    session: &ImportedSession,
-    now: u64,
-    context_source: &str,
-) -> Result<Vec<Fact>, ImportError> {
+/// Convert at the time the source adapter used for undated records.
+pub fn facts_at(session: &ImportedSession, now: u64) -> Result<Vec<Fact>, ImportError> {
     if session.version != TRANSCRIPT_VERSION {
         return Err(ImportError::UnsupportedVersion {
             found: session.version,
@@ -533,6 +532,7 @@ pub fn facts_at(
                     .unwrap_or_else(|| MessageContent::Parts(record.parts.clone())),
             }),
     );
+    let context_source = marking.context_source.as_deref().unwrap_or(&session.source);
     let details = [
         ("source".into(), json!(context_source)),
         ("tokenEstimateUnavailable".into(), json!(true)),

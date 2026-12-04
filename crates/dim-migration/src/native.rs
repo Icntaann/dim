@@ -652,6 +652,7 @@ fn legacy_transcript(data: &SessionData, now: u64) -> Result<dim_import::Importe
             tag: "migration:legacy-import".into(),
             record_tag: "legacy-message".into(),
             strategy: "migration".into(),
+            context_source: Some("legacy-effective-context".into()),
             label: "legacy".into(),
         }),
         records,
@@ -661,31 +662,30 @@ fn legacy_transcript(data: &SessionData, now: u64) -> Result<dim_import::Importe
 pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
     let now = dim_agent_runtime::core::unix_millis();
     let transcript = legacy_transcript(data, now)?;
-    let facts =
-        dim_import::facts_at(&transcript, now, "legacy-effective-context").map_err(|error| {
-            use dim_import::{ImportError, RefusalKind};
-            let oversized = || {
-                Error::Object(
-                    "Converted history record exceeds the native 8 MiB migration limit; \
+    let facts = dim_import::facts_at(&transcript, now).map_err(|error| {
+        use dim_import::{ImportError, RefusalKind};
+        let oversized = || {
+            Error::Object(
+                "Converted history record exceeds the native 8 MiB migration limit; \
                      Session retained in source"
-                        .into(),
-                )
-            };
-            match &error {
-                ImportError::OversizedHistory => oversized(),
-                ImportError::Refused { refusals }
-                    if refusals
-                        .iter()
-                        .any(|refusal| refusal.kind == RefusalKind::OversizedRecord) =>
-                {
-                    oversized()
-                }
-                ImportError::Refused { .. } => {
-                    Error::Deferred(format!("{error:?}; Session retained in source"))
-                }
-                _ => Error::Object(format!("{error:?}")),
+                    .into(),
+            )
+        };
+        match &error {
+            ImportError::OversizedHistory => oversized(),
+            ImportError::Refused { refusals }
+                if refusals
+                    .iter()
+                    .any(|refusal| refusal.kind == RefusalKind::OversizedRecord) =>
+            {
+                oversized()
             }
-        })?;
+            ImportError::Refused { .. } => {
+                Error::Deferred(format!("{error:?}; Session retained in source"))
+            }
+            _ => Error::Object(format!("{error:?}")),
+        }
+    })?;
     Ok(facts
         .into_iter()
         .map(|fact| StoredEvent {
