@@ -426,8 +426,8 @@ export type ToolMetadata = JsonObject & {
   author?: string;
   docsUrl?: string;
   sourcePluginId?: string;
-  mcpServerId?: string;
-  mcpOriginalToolName?: string;
+  mcpServerId?: never;
+  mcpOriginalToolName?: never;
 };
 export interface ToolDefinition {
   name: string;

@@ -136,6 +136,7 @@ toolHost.execute(call: ToolCall, caller: ToolExecutionContext, cancelled: () => 
 | 挂载列表列出的工具没有部件注册 | 该工具不进入声明，记录一次 `tool.attach` 进程日志 span；有部件注册后从下一个请求起声明；Session 照常创建，ToolRegistry 与 Loop 正常工作 |
 | 工具名不满足语法、为宿主工具名或已被注册 | `register` 返回错误：`invalid tool name <name>`、`tool <name> is a host tool`、`<name> is registered already` |
 | 其他语言的声明不是有效的 `ToolDefinition` 或缺少 `risk` | `register` 被拒绝：`invalid tool declaration: …`、`tool <name> must declare its risk` |
+| 注册的声明带 `metadata.mcpServerId` 或 `metadata.mcpOriginalToolName`（含只填其一、空串） | `register` 返回 `InvalidInput` 并点名该字段；不静默剥除。MCP 身份只由宿主的 MCP 会话写入 |
 | 来源名不满足工具名语法 | `register_source` 返回错误：`tool source name <name> must match [A-Za-z0-9_-]{1,64}` |
 | 挂载列表（`SessionConfig.tools`）含重复名称 | Session 构建失败：`duplicate tool <name>` |
 

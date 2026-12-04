@@ -345,7 +345,9 @@ impl ToolRegistry {
     /// `ctx`, until that part unloads. It is offered from the next read when
     /// the Session has no mount list or its list names it (#364); Permission
     /// still admits each call. The name must follow the tool name grammar,
-    /// and neither a host tool nor another registration may have it.
+    /// and neither a host tool nor another registration may have it. A
+    /// declaration may not declare the MCP identity fields: the host's MCP
+    /// session writes those on the tools it contributes.
     pub fn register(&self, ctx: &Ctx, tool: ToolContribution) -> Result<(), Error> {
         let name = tool.definition.name.clone();
         if !valid_tool_name(&name) {
@@ -353,6 +355,21 @@ impl ToolRegistry {
         }
         if self.is_host(&name) {
             return Err(invalid(format!("tool {name} is a host tool")));
+        }
+        if let Some(metadata) = tool.definition.metadata.as_ref() {
+            let mut declared = Vec::new();
+            if metadata.mcp_server_id.is_some() {
+                declared.push("mcpServerId");
+            }
+            if metadata.mcp_original_tool_name.is_some() {
+                declared.push("mcpOriginalToolName");
+            }
+            if !declared.is_empty() {
+                return Err(invalid(format!(
+                    "tool {name} declares {}; MCP identity is supplied by the host's MCP session",
+                    declared.join(" and ")
+                )));
+            }
         }
         self.tools.register(ctx, name, Arc::new(tool)).map(|_| ())
     }
@@ -1165,6 +1182,7 @@ impl DynPlugin for ToolRegistryPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rutis::host::ErrorKind;
 
     struct Noop;
 
@@ -1337,6 +1355,102 @@ mod tests {
             input: JsonObject::new(),
         };
         assert_eq!(Noop.concurrency(&call), ToolConcurrency::Exclusive);
+    }
+
+    fn contribution(name: &str, metadata: Option<ToolMetadata>) -> ToolContribution {
+        let mut definition = definition(name, "test", json!({"type": "object"}));
+        definition.metadata = metadata;
+        ToolContribution {
+            definition,
+            handler: Arc::new(Noop),
+        }
+    }
+
+    fn invalid_input(error: Error) -> String {
+        let kind = error.into_kind();
+        let ErrorKind::PluginFailed(source) = kind else {
+            panic!("a refused registration is not an InvalidInput: {kind:?}");
+        };
+        match *source
+            .downcast::<AgentError>()
+            .expect("the registry's own error")
+        {
+            AgentError::InvalidInput(message) => message,
+            other => panic!("a refused registration is not an InvalidInput: {other}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_registration_that_declares_mcp_identity_is_refused() {
+        let root = Ctx::root().unwrap();
+        let registry = registry(None, vec![]);
+        for (name, declared, metadata) in [
+            (
+                "forged_server",
+                &["mcpServerId"][..],
+                ToolMetadata {
+                    mcp_server_id: Some("docs".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "forged_original",
+                &["mcpOriginalToolName"][..],
+                ToolMetadata {
+                    mcp_original_tool_name: Some("lookup/item".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "forged_both",
+                &["mcpServerId", "mcpOriginalToolName"][..],
+                ToolMetadata {
+                    mcp_server_id: Some("docs".into()),
+                    mcp_original_tool_name: Some("lookup/item".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "forged_empty",
+                &["mcpServerId", "mcpOriginalToolName"][..],
+                ToolMetadata {
+                    mcp_server_id: Some(String::new()),
+                    mcp_original_tool_name: Some(String::new()),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let message = invalid_input(
+                registry
+                    .register(&root, contribution(name, Some(metadata)))
+                    .unwrap_err(),
+            );
+            for field in declared {
+                assert!(
+                    message.contains(field),
+                    "the refusal names {field}: {message}"
+                );
+            }
+            let declarations = registry.definitions();
+            assert!(
+                declarations.iter().all(|tool| tool.name != name),
+                "{name} is registered: {declarations:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_registration_without_mcp_identity_is_registered() {
+        let root = Ctx::root().unwrap();
+        let registry = registry(None, vec![]);
+        registry
+            .register(&root, contribution("plain", None))
+            .unwrap();
+        let declarations = registry.definitions();
+        assert!(
+            declarations.iter().any(|tool| tool.name == "plain"),
+            "{declarations:?}"
+        );
     }
 
     #[test]
