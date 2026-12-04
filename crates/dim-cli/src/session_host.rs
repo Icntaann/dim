@@ -517,6 +517,7 @@ async fn prepare_draft(
     session: &str,
     parts: &mut [DraftPart],
     remote: bool,
+    source_references: bool,
 ) -> crate::Result<()> {
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -524,17 +525,13 @@ async fn prepare_draft(
         session_id: &'a str,
         text: &'a str,
     }
-    #[derive(Deserialize)]
-    struct Stored {
-        path: String,
-    }
     let mut pastes = 0;
     for part in parts {
         match part {
             DraftPart::Text(_) => {}
             DraftPart::Paste(text) => {
                 pastes += 1;
-                let stored: Stored = client
+                let stored: dim_agent_types::native_files::ImportedFile = client
                     .typed(
                         "attachment.put",
                         serde_json::to_value(Put {
@@ -549,10 +546,17 @@ async fn prepare_draft(
                     stored.path,
                     text.lines().count()
                 );
-                *part = if remote {
-                    DraftPart::Block(dim_agent_types::ContentBlock::Text { text })
-                } else {
-                    DraftPart::Text(text)
+                let block = stored.into_content(
+                    text,
+                    "paste.txt".into(),
+                    Some("text/plain".into()),
+                    source_references,
+                );
+                *part = match block {
+                    dim_agent_types::ContentBlock::Text { text } if !remote => {
+                        DraftPart::Text(text)
+                    }
+                    block => DraftPart::Block(block),
                 };
             }
             DraftPart::File {
@@ -560,9 +564,15 @@ async fn prepare_draft(
                 label,
                 target_image,
             } => {
-                let block =
-                    crate::attachments::resolve_file(client, session, path, label, *target_image)
-                        .await?;
+                let block = crate::attachments::resolve_file(
+                    client,
+                    session,
+                    path,
+                    label,
+                    *target_image,
+                    source_references,
+                )
+                .await?;
                 *part = DraftPart::Block(block);
             }
             DraftPart::Block(block) => {
@@ -706,6 +716,7 @@ async fn run(
                     let line = worker.focus.clone();
                     let config = worker.client.connection_config().clone();
                     let instance = worker.client.instance_id().to_owned();
+                    let source_references = worker.methods.contains("session.sources");
                     preparation.spawn(async move {
                         let prepare = async {
                             if !parts.iter().any(DraftPart::needs_preparation) {
@@ -715,7 +726,9 @@ async fn run(
                             if client.instance_id() != instance {
                                 return Err("Target changed during attachment preparation".into());
                             }
-                            prepare_draft(&mut client, &session, &mut parts, true).await
+                            prepare_draft(
+                                &mut client, &session, &mut parts, true, source_references,
+                            ).await
                         };
                         let result = tokio::select! {
                             result = prepare => result,
@@ -1713,6 +1726,7 @@ impl Worker {
             &self.session_id,
             &mut parts,
             self.options.endpoint.is_some(),
+            self.methods.contains("session.sources"),
         )
         .await
         {
@@ -3203,7 +3217,7 @@ impl Worker {
                     }
                     return Ok(());
                 }
-                let Some(user) = self.shown().held_input(&input_id).cloned() else {
+                let Some((sequence, user)) = self.shown().held_input(&input_id) else {
                     return Ok(());
                 };
                 let mut params = json!({
@@ -3212,8 +3226,13 @@ impl Worker {
                     "inputId": input_id,
                 });
                 if action == "steer" {
-                    params["steer"] = json!(user);
+                    if self.methods.contains("session.sources") {
+                        params["steerSequence"] = json!(sequence);
+                    } else {
+                        params["steer"] = json!(user);
+                    }
                 }
+                let recalled = (action == "withdraw").then(|| user.clone());
                 #[derive(Deserialize)]
                 struct Withdrawn {
                     status: String,
@@ -3229,15 +3248,15 @@ impl Worker {
                     self.retired_inputs
                         .insert(input_id, withdrawn.status == "notHeld");
                 }
-                match result {
-                    Ok(withdrawn) if withdrawn.status == "notHeld" => {
+                match (result, recalled) {
+                    (Ok(withdrawn), _) if withdrawn.status == "notHeld" => {
                         self.send(Update::Notice(QUEUE_LEFT.into()))
                     }
-                    Ok(withdrawn) if withdrawn.status == "deleted" && action == "withdraw" => {
+                    (Ok(withdrawn), Some(user)) if withdrawn.status == "deleted" => {
                         self.send(Update::Withdrawn(user));
                     }
-                    Ok(_) => {}
-                    Err(error) => self.send(Update::Notice(error.to_string())),
+                    (Ok(_), _) => {}
+                    (Err(error), _) => self.send(Update::Notice(error.to_string())),
                 }
             }
         }

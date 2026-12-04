@@ -4080,10 +4080,8 @@ impl App {
                     let text: String = parts
                         .iter()
                         .filter_map(|p| match p {
-                            DraftPart::Text(text)
-                            | DraftPart::Block(dim_agent_types::ContentBlock::Text { text }) => {
-                                Some(text.as_str())
-                            }
+                            DraftPart::Text(text) => Some(text.as_str()),
+                            DraftPart::Block(block) => block.text(),
                             _ => None,
                         })
                         .collect();

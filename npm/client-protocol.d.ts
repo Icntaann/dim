@@ -123,17 +123,21 @@ export type UserInput = { content: Array<Record<string, unknown>> }
 /** A stored image content block. */
 export type ImageBlock = { type: "image"; source: { type: "file"; mediaType: string; fileId: string } }
 
-/** One run of a message's own content: the operator's text, or a stored image, in the order it was written. */
-export type OperatorBlock = { type: "text"; text: string } | ImageBlock
+/** The text shown for a stored attachment and its durable Session file reference. */
+export type AttachmentBlock = { type: "attachment"; text: string; fileId: string; name: string; mediaType?: string; bytes: number }
+
+/** A user message's own content in the order it was written. */
+export type OperatorBlock = { type: "text"; text: string } | ImageBlock | AttachmentBlock
 
 /** A stored image a withdrawn message carried, and the offset it keeps its place at in the draft. */
 export type RestoredImage = { at: number; image: ImageBlock }
+export type RestoredBlock = RestoredImage | { at: number; attachment: AttachmentBlock }
 
 /**
  * Local files and pasted text held until the message is accepted, plus the
- * stored images a withdrawn queue message carried, which are sent unchanged.
+ * stored files a withdrawn queue message carried, which retain their identities.
  */
-export type DraftAttachments = { images: File[]; pastes: string[]; restored?: RestoredImage[]; onProgress?: (percent: number) => void }
+export type DraftAttachments = { images: File[]; pastes: string[]; restored?: RestoredBlock[]; onProgress?: (percent: number) => void }
 
 /** `session.submit.mode`: held for the next turn, or steered into the running one. */
 export type SubmitMode = "queue" | "steer"
@@ -161,7 +165,10 @@ export type ToolMode = "normal" | "codemode" | "shell"
 export type ToolModeState = { mode: ToolMode; effective: ToolMode }
 
 /** A message the server holds in the queue of a running branch: the operator's own blocks in order, one line of them, its Skills and its stored images. */
-export type QueuedInput = { id: string; text: string; skills?: string[]; hooks?: number; content: OperatorBlock[]; user: UserInput }
+export type QueuedInput = { id: string; sequence: number; text: string; skills?: string[]; hooks?: number; content: OperatorBlock[]; user: UserInput }
+
+/** Replacement for `session.input.withdraw`: provide new content or reuse the original input at its branch sequence. */
+export type WithdrawSteer = { steer: UserInput; steerSequence?: never } | { steerSequence: number; steer?: never }
 
 /**
  * `session.input.withdraw`: the queued input was removed, or the server had already adopted it.

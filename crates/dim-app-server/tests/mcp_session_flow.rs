@@ -2852,7 +2852,7 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
             ran = events.iter().any(|event| {
                 matches!(&event.kind, EventKind::ToolResult(data)
                     if matches!(&data.results[0].result.content, ToolContent::Blocks(blocks)
-                        if blocks.iter().any(|block| matches!(block, ContentBlock::Image { .. }))))
+                        if blocks.iter().any(|block| matches!(block, ToolContentBlock::Image { .. }))))
             });
             if ran {
                 break;
@@ -2867,7 +2867,7 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
         assert_eq!(result.is_error, Some(false));
         assert_eq!(result.structured_content, Some(JsonObject::from_iter([("capture".into(), json!("complete"))])));
         let ToolContent::Blocks(blocks) = &result.content else { panic!("expected image tool blocks") };
-        assert!(matches!(&blocks[..], [ContentBlock::Text {text}, ContentBlock::Text {text: omitted}, ContentBlock::Image {source}, ContentBlock::Text {text: structured}]
+        assert!(matches!(&blocks[..], [ToolContentBlock::Text {text}, ToolContentBlock::Text {text: omitted}, ToolContentBlock::Image {source}, ToolContentBlock::Text {text: structured}]
             if text == "screenshot captured" && omitted == "[Image omitted: the image cannot be sent to this model.]" && source.source_type == ImageSourceType::File && structured == r#"{"capture":"complete"}"#), "{blocks:?}");
         let bodies = requests.lock().unwrap().clone();
         let next = bodies
@@ -3002,7 +3002,7 @@ async fn a_view_mounts_its_document_and_calls_the_entry_it_came_from() {
         .unwrap();
     assert_eq!(
         chart_call.content,
-        ToolContent::Blocks(vec![ContentBlock::Text {
+        ToolContent::Blocks(vec![ToolContentBlock::Text {
             text: "chart-ok".into()
         }])
     );

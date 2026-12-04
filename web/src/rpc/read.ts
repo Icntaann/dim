@@ -393,9 +393,10 @@ export function readFileCandidates(value: unknown): FileCandidate[] {
   })
 }
 
-/** `attachment.put`: the stored text's path, which the message names. */
-export function readAttachmentPath(value: unknown): string {
-  return str(obj(value, "attachment.put"), "path", "attachment.put")
+/** The file reference returned by the Web Session upload endpoint. */
+export function readUploadedFile(value: unknown): { path: string; fileId: string; bytes: number } {
+  const file = obj(value, "upload")
+  return { path: str(file, "path", "upload"), fileId: str(file, "attachmentId", "upload"), bytes: num(file, "bytes", "upload") }
 }
 
 /** The `outcome` of a `session.model.update` that only changes preferences. */
@@ -561,6 +562,14 @@ function operatorContent(blocks: unknown, at: string): { content: OperatorBlock[
       if (image !== undefined) content.push(image)
       return
     }
+    if (block.type === "attachment") {
+      const location = `${at}[${index}]`
+      const text = str(block, "text", location)
+      const mediaType = optStr(block, "mediaType", location)
+      content.push({ type: "attachment", text, fileId: str(block, "fileId", location), name: str(block, "name", location), ...(mediaType === undefined ? {} : { mediaType }), bytes: num(block, "bytes", location) })
+      runs.push(text)
+      return
+    }
     if (block.type !== "text" || typeof block.text !== "string") return
     const element = runtimeElement(index, block.text)
     if (element === "dim-skill") {
@@ -583,7 +592,7 @@ function operatorContent(blocks: unknown, at: string): { content: OperatorBlock[
 function textOf(blocks: unknown, at: string): string {
   return arr(blocks, at).flatMap((item, index) => {
     const block = obj(item, `${at}[${index}]`)
-    return block.type === "text" ? [str(block, "text", `${at}[${index}]`)] : []
+    return block.type === "text" || block.type === "attachment" ? [str(block, "text", `${at}[${index}]`)] : []
   }).join("\n")
 }
 
@@ -1111,7 +1120,7 @@ export function readPendingInputs(value: unknown): InputPage {
     if (row.user === null) return []
     const user = readUserInput(obj(row.user, `${rowAt}.user`), `${rowAt}.user`)
     const { content, text, skills, hooks } = operatorContent(user.content, `${rowAt}.user.content`)
-    return [{ id: str(row, "inputId", rowAt), text, skills, ...(hooks === 0 ? {} : { hooks }), content, user }]
+    return [{ id: str(row, "inputId", rowAt), sequence: num(row, "sequence", rowAt), text, skills, ...(hooks === 0 ? {} : { hooks }), content, user }]
   })
   return { branchId: str(source, "branchId", at), through: num(source, "through", at), inputs, next: source.next }
 }

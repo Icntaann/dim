@@ -492,6 +492,21 @@ impl TimelineTree {
             .ok_or_else(|| AgentError::UnknownBranch(id.clone()))?;
         Ok(entry)
     }
+    /// The live dispatcher's cutoff, or the fixed head of an ended line.
+    pub fn dispatched_head(&self, id: &str) -> Result<u64> {
+        let state = self.state.lock().unwrap();
+        if let Some(ended) = state.ended.get(id) {
+            return Ok(ended.head);
+        }
+        state
+            .nodes
+            .get(id)
+            .and_then(|node| match &*node.ready.borrow() {
+                Some(Ok(branch)) => Some(branch.dispatch_watch().borrow().sequence),
+                _ => None,
+            })
+            .ok_or_else(|| AgentError::UnknownBranch(id.into()))
+    }
     /// Ends the line `id` with `source`; only the target is checked. A tool
     /// end's `final_message` rides on the line's `branch/end`, and the parent
     /// receives it once the end is admitted (design §10).

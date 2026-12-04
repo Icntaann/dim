@@ -123,6 +123,17 @@ impl Connection {
                     RpcError::reloading()
                 }
             };
+            SessionFiles::validate_uploads(
+                rpc.ctx.get::<SessionFiles>().as_deref(),
+                &params.session_id,
+                &user.content,
+                &rpc.unloading,
+            )
+            .await
+            .map_err(|error| match error {
+                AgentError::Cancelled(_) => interrupted(),
+                error => RpcError::from(error),
+            })?;
             let mut images = Vec::with_capacity(count);
             for block in &user.content {
                 if let ContentBlock::Image { source } = block {

@@ -836,11 +836,12 @@ impl Projection {
             .filter(|input| input.mode != InputMode::Steer && input.has_raw_blocks == Some(false))
     }
 
-    /// The content of a held operator message for user queue actions.
-    pub fn held_input(&self, input_id: &str) -> Option<&UserInput> {
-        self.user_queue()
-            .find(|input| input.input_id == input_id && !input.applied)
-            .and_then(|input| input.user.as_ref())
+    /// The original event sequence and content of a held operator message.
+    pub fn held_input(&self, input_id: &str) -> Option<(u64, &UserInput)> {
+        let input = self
+            .user_queue()
+            .find(|input| input.input_id == input_id && !input.applied)?;
+        Some((input.sequence, input.user.as_ref()?))
     }
 
     pub fn add_approval(
@@ -2414,13 +2415,10 @@ const SKILL_BLOCK: &str = "<dim-skill name=\"";
 /// The text of `blocks` verbatim, one block per line. For the model's own
 /// text — a tool result, a provider message — where a marker is part of what
 /// it said (`<dim-hooks …>` in a tool result stays as written).
-fn text_of(blocks: &[ContentBlock]) -> String {
+fn text_of(blocks: &[dim_agent_types::ToolContentBlock]) -> String {
     blocks
         .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            ContentBlock::Image { .. } => None,
-        })
+        .filter_map(dim_agent_types::ToolContentBlock::text)
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -2436,12 +2434,9 @@ pub(crate) fn user_text(blocks: &[ContentBlock]) -> String {
         .enumerate()
         .filter(|(index, block)| match block {
             ContentBlock::Text { text } => !markup::runtime_context(*index, text),
-            ContentBlock::Image { .. } => true,
+            _ => true,
         })
-        .filter_map(|(_, block)| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            ContentBlock::Image { .. } => None,
-        })
+        .filter_map(|(_, block)| block.text())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -2496,7 +2491,7 @@ pub(crate) fn context_lines(blocks: &[ContentBlock]) -> Vec<String> {
                     None
                 }
             }
-            ContentBlock::Image { .. } => None,
+            _ => None,
         })
         .collect()
 }
@@ -2535,7 +2530,7 @@ pub(crate) fn hook_follow_up_label(lines: usize) -> String {
 fn recallable(blocks: &[ContentBlock]) -> bool {
     blocks.iter().enumerate().all(|(index, block)| match block {
         ContentBlock::Text { text } => index == 0 || markup::runtime_context(index, text),
-        ContentBlock::Image { .. } => false,
+        _ => false,
     })
 }
 
@@ -2565,7 +2560,9 @@ fn user_display(blocks: &[ContentBlock]) -> Option<String> {
     for (index, block) in blocks.iter().enumerate() {
         match block {
             ContentBlock::Text { text } if markup::runtime_context(index, text) => {}
-            ContentBlock::Text { text } => lines.push(text.clone()),
+            ContentBlock::Text { text } | ContentBlock::Attachment { text, .. } => {
+                lines.push(text.clone())
+            }
             ContentBlock::Image { .. } => {
                 images += 1;
                 lines.push(crate::images::marker(images, ""));
@@ -3732,7 +3729,7 @@ mod tests {
         assert_eq!(live.snapshot().queued[0].text, "Compare\nwith");
         assert_eq!(live.snapshot().queued[0].display.as_deref(), Some(expected));
         assert_eq!(
-            serde_json::to_value(live.held_input("mixed-images").unwrap()).unwrap(),
+            serde_json::to_value(live.held_input("mixed-images").unwrap().1).unwrap(),
             mixed["data"]["user"],
             "display markers preserve the original queued image blocks"
         );
