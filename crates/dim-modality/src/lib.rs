@@ -1510,21 +1510,26 @@ impl DynPlugin for ModalityPlugin {
                             }
                             "modality.task.submit" => {
                                 let request: TaskSubmit = params(value)?;
-                                reply(tasks.submit(request, cancelled_when(stopping)).await?)
+                                reply(
+                                    tasks
+                                        .submit(&context, request, cancelled_when(stopping))
+                                        .await?,
+                                )
                             }
                             "modality.task.status" => {
                                 let request: TaskStatus = params(value)?;
-                                reply(tasks.status(request).await?)
+                                reply(tasks.status(&context, request).await?)
                             }
                             "modality.task.list" => {
                                 let request: TaskList = params(value)?;
-                                reply(tasks.list(request).await?)
+                                reply(tasks.list(&context, Some(request)).await?)
                             }
                             "modality.task.wait" => {
                                 let request: TaskWait = params(value)?;
                                 reply(
                                     engine::wait_with_progress(
                                         &tasks,
+                                        &engine::Caller::Process,
                                         request,
                                         &stopping,
                                         Some(&progress),
@@ -1534,14 +1539,24 @@ impl DynPlugin for ModalityPlugin {
                             }
                             "modality.task.cancel" => {
                                 let request: TaskCancel = params(value)?;
-                                reply(tasks.cancel(request, cancelled_when(stopping)).await?)
+                                reply(
+                                    tasks
+                                        .cancel(&context, request, cancelled_when(stopping))
+                                        .await?,
+                                )
                             }
-                            "modality.task.export" => {
-                                reply(tasks.export(params::<engine::TaskExport>(value)?).await?)
-                            }
+                            "modality.task.export" => reply(
+                                tasks
+                                    .export(&context, params::<engine::TaskExport>(value)?)
+                                    .await?,
+                            ),
                             "modality.task.result" => {
                                 let request: TaskResultQuery = params(value)?;
-                                reply(tasks.result(request, cancelled_when(stopping)).await?)
+                                reply(
+                                    tasks
+                                        .result(&context, request, cancelled_when(stopping))
+                                        .await?,
+                                )
                             }
                             "modality.realtime.open" => {
                                 let request: realtime::RealtimeOpen = params(value)?;

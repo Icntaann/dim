@@ -55,7 +55,7 @@ test('packed plugin service types compile the author guide and enforce the publi
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SettingsResult, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, SessionMetadata, SessionMetadataResult, AuxiliaryModel, AuxiliaryReply, FileScope, FileResult, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
+import type { Settings, SettingsResult, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, SessionMetadata, SessionMetadataResult, AuxiliaryModel, AuxiliaryReply, FileScope, FileResult, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply, ModalityTasks } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
 import type { ConfigureUpdate, InitialPromptConfiguration } from 'dimcode/branch-services.js';
 declare const initial: InitialPromptConfiguration;
@@ -188,6 +188,14 @@ const titled: Promise<SessionMetadataResult<{ revision: number }>> = metadata.se
   sessionId: at.sessionId, expectedRevision: 0, title: { text: 'Notebook', source: 'manual' } });
 void titled;
 void metadata.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: null });
+declare const modality: ModalityTasks;
+void modality.list();
+void modality.list({ state: 'running', limit: 5 });
+void modality.status({ task_id: 'mt_1' });
+const capabilitySnapshot: Promise<unknown> = modality.capabilities(() => Promise.resolve());
+void capabilitySnapshot;
+// @ts-expect-error a call that can wait takes the caller's cancellation function.
+void modality.wait({ task_id: 'mt_1' });
 const titleReply: Promise<AuxiliaryReply> = auxiliary.complete({
   model: { providerId: 'provider', modelId: 'title' },
   request: { messages: [{ role: 'user', content: 'hello' }], maxOutputTokens: 32 },

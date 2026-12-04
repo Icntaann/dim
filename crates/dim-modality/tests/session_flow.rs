@@ -9,6 +9,7 @@ use dim_agent_capabilities::host::{
     HostFuture, ModalityConnection, ModelChunk, ModelConnection, ModelDriver, ModelStopReason,
     ModelStream,
 };
+use dim_agent_capabilities::session_grants::SessionGrantsHost;
 use dim_agent_capabilities::{defaults, host::ToolDriver};
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, Names, SessionConfig};
 use dim_agent_types::grant::GrantMode;
@@ -31,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use tokio::net::{TcpStream, UnixStream};
 use tokio_util::sync::CancellationToken;
 
 const PROVIDER: &str = "018ec73f-0000-7000-8000-0000000000cc";
@@ -127,6 +128,16 @@ impl ModelDriver for Script {
 // ---------------------------------------------------------------------------
 // A fixture adapter: image generation, transcription and video generation.
 // ---------------------------------------------------------------------------
+/// A valid 1x1 PNG, so the Web import path (which prepares an image) accepts
+/// what the fixture adapter writes.
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc, 0xcf, 0xc0, 0x50,
+    0x0f, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xa9, 0x8c, 0x21, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
 #[derive(Default)]
 struct FixtureAdapter {
     jobs: Mutex<Vec<Job>>,
@@ -227,7 +238,7 @@ impl ModalityAdapter for FixtureAdapter {
                 None => (
                     "image-1.png".to_owned(),
                     "image/png".to_owned(),
-                    b"fixture image".to_vec(),
+                    PNG.to_vec(),
                     None,
                 ),
             };
@@ -289,43 +300,84 @@ impl Plugin for FixturePlugin {
 }
 
 // ---------------------------------------------------------------------------
-// A test file-access fact source: the workspace, and nothing else.
+// A test file-access fact source: the workspace, and the Session's grants.
 // ---------------------------------------------------------------------------
-struct WorkspaceFacts(PathBuf);
+#[derive(Default)]
+struct WorkspaceFacts {
+    workspace: PathBuf,
+    grants: Mutex<Option<Arc<SessionGrantsHost>>>,
+    /// A file to replace, and its replacement: the next `facts` call that
+    /// names it swaps them before answering, so a test can replace an input
+    /// between the authorization and the open without timing.
+    swap: Mutex<Option<(PathBuf, PathBuf)>>,
+}
+impl WorkspaceFacts {
+    fn new(workspace: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            workspace,
+            grants: Mutex::new(None),
+            swap: Mutex::new(None),
+        })
+    }
+    fn replace_on_next_check(&self, path: PathBuf, replacement: PathBuf) {
+        *self.swap.lock().unwrap() = Some((path, replacement));
+    }
+}
 impl ReadFileAccessFacts for WorkspaceFacts {
     fn facts(
         &self,
         _: &str,
-        _: FileAccess,
+        access: FileAccess,
         path: &Path,
-        _: GrantMode,
-        _: CancellationToken,
+        mode: GrantMode,
+        cancel: CancellationToken,
     ) -> HostFuture<'_, FileFacts> {
-        let workspace = self.0.clone();
+        let workspace = self.workspace.clone();
         let path = path.to_owned();
+        let swap = {
+            let mut swap = self.swap.lock().unwrap();
+            swap.take_if(|(from, _)| from == &path)
+        };
+        let grants = self.grants.lock().unwrap().clone();
         Box::pin(async move {
+            if let Some((_, replacement)) = swap {
+                std::fs::rename(replacement, &path).map_err(|error| {
+                    dim_agent_capabilities::host::HostError::failed(error.to_string())
+                })?;
+            }
+            let granted = match grants {
+                Some(host) => host.0.grants(cancel).await?.iter().any(|grant| match mode {
+                    GrantMode::Write => {
+                        access == FileAccess::WorkspaceReadWrite && grant.matches(&path, mode)
+                    }
+                    GrantMode::Read => grant.matches(&path, mode),
+                }),
+                None => false,
+            };
             Ok(FileFacts {
                 workspace: path.starts_with(&workspace),
                 system: false,
                 owned: false,
-                grant: false,
+                grant: granted,
                 discovery_error: None,
             })
         })
     }
     fn workspace_roots(&self, _: &Path, _: CancellationToken) -> HostFuture<'_, Vec<PathBuf>> {
-        Box::pin(async { Ok(vec![self.0.clone()]) })
+        Box::pin(async { Ok(vec![self.workspace.clone()]) })
     }
 }
 
 struct FactsPart {
     service: Key<FileAccessFacts>,
-    facts: Arc<dyn ReadFileAccessFacts>,
+    grants: Key<SessionGrantsHost>,
+    facts: Arc<WorkspaceFacts>,
 }
 impl FactsPart {
-    fn new(names: &Names<'_>, facts: Arc<dyn ReadFileAccessFacts>) -> rutis::Result<Self> {
+    fn new(names: &Names<'_>, facts: Arc<WorkspaceFacts>) -> rutis::Result<Self> {
         Ok(Self {
             service: names.key()?,
+            grants: names.key()?,
             facts,
         })
     }
@@ -335,10 +387,11 @@ impl DynPlugin for FactsPart {
         "SessionFlowFacts"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![]
+        vec![self.grants.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
+            *self.facts.grants.lock().unwrap() = Some(ctx.require_at(&self.grants)?);
             ctx.provide_at(
                 self.service.clone(),
                 Arc::new(FileAccessFacts(self.facts.clone())),
@@ -521,6 +574,7 @@ struct Session {
     client: Client,
     model: Arc<Script>,
     adapter: Arc<FixtureAdapter>,
+    facts: Arc<WorkspaceFacts>,
     face: Arc<Mutex<Option<Ctx>>>,
     home: PathBuf,
     workspace: PathBuf,
@@ -528,6 +582,21 @@ struct Session {
 }
 impl Session {
     async fn start(preset: PermissionPreset, allowed: &[&str], install: bool) -> Self {
+        Self::start_inner(preset, allowed, install, false).await
+    }
+
+    /// A Session server with the authenticated Web entry served beside the
+    /// Unix socket.
+    async fn start_web(preset: PermissionPreset, allowed: &[&str]) -> Self {
+        Self::start_inner(preset, allowed, true, true).await
+    }
+
+    async fn start_inner(
+        preset: PermissionPreset,
+        allowed: &[&str],
+        install: bool,
+        web: bool,
+    ) -> Self {
         let home = PathBuf::from("/tmp").join(format!("dm-session-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(home.join("work")).unwrap();
         let home = home.canonicalize().unwrap();
@@ -538,6 +607,7 @@ impl Session {
             product_home: Some(home.clone()),
             target_home: Some(home.join("native")),
             unix_path: Some(home.join("native/daemon.sock")),
+            web_assets: web.then(frontend_fixture),
             session_defaults: SessionConfig {
                 tools: None,
                 permission_policy: PermissionPolicy {
@@ -549,7 +619,7 @@ impl Session {
             },
             ..Default::default()
         };
-        let facts = Arc::new(WorkspaceFacts(workspace.clone()));
+        let facts = WorkspaceFacts::new(workspace.clone());
         let fixture = adapter.clone();
         let face = Arc::new(Mutex::new(None));
         let probe = face.clone();
@@ -568,14 +638,17 @@ impl Session {
             Arc::new(MockTools) as Arc<dyn ToolDriver>,
         );
         dim_app_server::collaboration::install(&mut builder);
+        dim_app_server::session_grants::install(&mut builder);
         if install {
             dim_modality::install_with(&mut builder, Default::default());
         }
-        builder.require_feature(
-            Feature::new("SessionFlowFacts").session("SessionFlowFacts", move |names| {
-                Ok(Box::new(FactsPart::new(names, facts.clone())?) as Box<dyn DynPlugin>)
-            }),
-        );
+        let facts_part = facts.clone();
+        builder.require_feature(Feature::new("SessionFlowFacts").session(
+            "SessionFlowFacts",
+            move |names| {
+                Ok(Box::new(FactsPart::new(names, facts_part.clone())?) as Box<dyn DynPlugin>)
+            },
+        ));
         builder.plugin(move |_| Ok(Box::new(FixturePlugin(fixture.clone()))));
         builder.plugin(move |_| Ok(Box::new(FaceProbe(probe.clone()))));
         let server = serve(builder, config).await.unwrap();
@@ -591,6 +664,7 @@ impl Session {
             client,
             model,
             adapter,
+            facts,
             face,
             home,
             workspace,
@@ -598,14 +672,36 @@ impl Session {
         }
     }
 
-    /// Submits one ordinary input and answers approval requests as they come;
-    /// returns once the model has answered `turns` requests after `before`.
-    async fn run(&mut self, before: usize, target: usize) -> Value {
+    /// Creates one more Session of this server with `preset` and `allowed`,
+    /// and attaches it.
+    async fn create(&mut self, preset: PermissionPreset, allowed: &[&str]) -> String {
+        let created = self
+            .client
+            .rpc(
+                "session.create",
+                json!({"cwd":self.workspace,
+                    "permissionPolicy":{"preset":preset,"allowedTools":allowed}}),
+            )
+            .await;
+        assert!(created.get("error").is_none(), "{created}");
+        let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        let attached = self
+            .client
+            .rpc("session.attach", json!({"sessionId":id}))
+            .await;
+        assert!(attached.get("error").is_none(), "{attached}");
+        id
+    }
+
+    /// Submits one ordinary input on Session `id` and answers approval
+    /// requests as they come; returns once the model has answered `turns`
+    /// requests after `before`.
+    async fn run_for(&mut self, id: &str, before: usize, target: usize) -> Value {
         let submitted = self
             .client
             .rpc(
                 "session.submit",
-                json!({"sessionId":self.id,"branchId":"main","text":"go"}),
+                json!({"sessionId":id,"branchId":"main","text":"go"}),
             )
             .await;
         assert!(submitted.get("error").is_none(), "{submitted}");
@@ -624,7 +720,7 @@ impl Session {
                     .client
                     .rpc(
                         "approval.respond",
-                        json!({"sessionId":self.id,"branchId":"main",
+                        json!({"sessionId":id,"branchId":"main",
                             "requestId":approval["params"]["requestId"],"decision":"allow"}),
                     )
                     .await;
@@ -635,10 +731,7 @@ impl Session {
             if self.model.count() >= before + target {
                 let idle = self
                     .client
-                    .rpc(
-                        "session.idle",
-                        json!({"sessionId":self.id,"branchId":"main"}),
-                    )
+                    .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
                     .await;
                 if idle.get("error").is_none() {
                     return idle;
@@ -658,15 +751,26 @@ impl Session {
         }
     }
 
-    /// One turn whose model answers `calls`, then text.
-    async fn turn(&mut self, calls: Vec<ToolCall>) {
+    async fn run(&mut self, before: usize, target: usize) -> Value {
+        let id = self.id.clone();
+        self.run_for(&id, before, target).await
+    }
+
+    /// One turn of Session `id` whose model answers `calls`, then text.
+    async fn turn_for(&mut self, id: &str, calls: Vec<ToolCall>) {
         let before = self.model.count();
         if calls.is_empty() {
-            self.run(before, 1).await;
+            self.run_for(id, before, 1).await;
         } else {
             self.model.push(calls);
-            self.run(before, 2).await;
+            self.run_for(id, before, 2).await;
         }
+    }
+
+    /// One turn whose model answers `calls`, then text.
+    async fn turn(&mut self, calls: Vec<ToolCall>) {
+        let id = self.id.clone();
+        self.turn_for(&id, calls).await;
     }
 
     async fn cleanup(self) {
@@ -684,13 +788,8 @@ fn call(id: &str, input: Value) -> ToolCall {
     }
 }
 
-fn tool_text(session: &Session) -> String {
-    let content = session
-        .model
-        .tool_results()
-        .last()
-        .cloned()
-        .expect("a tool result");
+fn last_tool_text(model: &Script) -> String {
+    let content = model.tool_results().last().cloned().expect("a tool result");
     match content {
         MessageContent::Text(text) => text,
         MessageContent::Parts(parts) => {
@@ -713,6 +812,10 @@ fn tool_text(session: &Session) -> String {
                 .expect("a text tool result")
         }
     }
+}
+
+fn tool_text(session: &Session) -> String {
+    last_tool_text(&session.model)
 }
 
 fn tool_task(session: &Session) -> String {
@@ -999,7 +1102,7 @@ fn never() -> BridgeValue {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_build_unavailable_operation_keeps_the_owner_code_on_the_data_face() {
-    let session = Session::start(PermissionPreset::FullAccess, &[], true).await;
+    let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
     let ctx = session
         .face
         .lock()
@@ -1026,19 +1129,19 @@ async fn a_build_unavailable_operation_keeps_the_owner_code_on_the_data_face() {
         })
         .map(|operation| operation["reasons"].as_array().unwrap().clone())
         .expect("music.generate is in the snapshot");
-    let reply = face
-        .invoke(
-            "submit",
-            BridgeValue::List(vec![
-                json!({"category":"music","operation":"generate","params":{}}).into(),
-                never(),
-            ]),
+    // A task call names its caller through the calling row's context; the
+    // management method reaches the same owner and keeps its code as data.
+    let refused = session
+        .client
+        .rpc(
+            "modality.task.submit",
+            json!({"category":"music","operation":"generate","params":{}}),
         )
-        .expect("submit is a face method");
-    let error = settle(reply)
-        .await
-        .expect_err("the build does not implement music.generate");
-    assert_eq!(error.code(), Some("modality_unavailable"), "{error}");
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "modality_unavailable",
+        "{refused}"
+    );
     let mut expected = "music.generate is unavailable.".to_owned();
     for reason in &reasons {
         expected.push('\n');
@@ -1046,11 +1149,7 @@ async fn a_build_unavailable_operation_keeps_the_owner_code_on_the_data_face() {
         expected.push_str(": ");
         expected.push_str(reason["detail"].as_str().unwrap());
     }
-    assert_eq!(
-        error.data(),
-        Some(json!({"code":"modality_unavailable","message":expected})),
-        "{error}"
-    );
+    assert_eq!(refused["error"]["message"], expected, "{refused}");
     drop(face);
     session.cleanup().await;
 }
@@ -1166,5 +1265,648 @@ async fn a_video_remote_cancel_is_reported_as_unsupported() {
     assert!(text.contains("remote_handle: handle-"), "{text}");
     assert!(text.contains("remote_cancel: unsupported"), "{text}");
     session.adapter.release();
+    session.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 5: another Session, a file grant, a branch and a reconnect (Q1).
+// ---------------------------------------------------------------------------
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_session_reads_waits_and_cancels_only_its_own_tasks() {
+    let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
+    session.adapter.hold();
+    session
+        .turn(vec![call(
+            "c1",
+            json!({"action":"submit","category":"image","operation":"generate","params":{"prompt":"a boat"}}),
+        )])
+        .await;
+    let task_id = tool_task(&session);
+    // A restricted caller: the tool is admitted, the task is not its own.
+    let other = session
+        .create(PermissionPreset::ReadOnly, &["modality"])
+        .await;
+    for (id, input) in [
+        ("s1", json!({"action":"status","taskId":task_id})),
+        (
+            "w1",
+            json!({"action":"wait","taskId":task_id,"timeoutMs":0}),
+        ),
+        ("x1", json!({"action":"cancel","taskId":task_id})),
+    ] {
+        session.turn_for(&other, vec![call(id, input)]).await;
+        let text = tool_text(&session);
+        assert!(
+            text.starts_with("not_found: "),
+            "another Session reads nothing: {text}"
+        );
+    }
+    let management = session
+        .client
+        .rpc("modality.task.status", json!({"task_id":task_id}))
+        .await;
+    assert_eq!(
+        management["result"]["task"]["task_id"], task_id,
+        "the management plane still reads it: {management}"
+    );
+    // The submitting Session's branch shares the Session's tasks.
+    session.model.push(vec![call(
+        "b1",
+        json!({"action":"status","taskId":task_id}),
+    )]);
+    let branch = session
+        .client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":session.id,"parentBranchId":"main","at":0,"prompt":"read the task"}),
+        )
+        .await;
+    assert!(branch.get("error").is_none(), "{branch}");
+    let event = session.client.event("tool-result", "b1").await;
+    let result = call_result(&event, "b1");
+    let text = result["result"]["content"].as_str().unwrap_or_default();
+    assert!(
+        text.contains(&format!("task_id: {task_id}")),
+        "a branch of the same Session reads it: {text}"
+    );
+    // Reconnecting changes nothing: the caller is the Session, not the client.
+    session.client = Client::connect(&session.server).await;
+    let attached = session
+        .client
+        .rpc("session.attach", json!({"sessionId":other}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    session
+        .turn_for(
+            &other,
+            vec![call("s2", json!({"action":"status","taskId":task_id}))],
+        )
+        .await;
+    assert!(tool_text(&session).starts_with("not_found: "));
+    session.adapter.release();
+    session.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_grant_admits_another_sessions_task() {
+    let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
+    session.adapter.hold();
+    session
+        .turn(vec![call(
+            "c1",
+            json!({"action":"submit","category":"image","operation":"generate","params":{"prompt":"a boat"}}),
+        )])
+        .await;
+    let task_id = tool_task(&session);
+    let other = session
+        .create(PermissionPreset::WorkspaceWrite, &["modality"])
+        .await;
+    let directory = format!("{}/modality/tasks/{task_id}", session.home.display());
+    let added = session
+        .client
+        .rpc(
+            "session.grants.add",
+            json!({"sessionId":other,"path":directory,"kind":"dir","mode":"read"}),
+        )
+        .await;
+    assert!(added.get("error").is_none(), "{added}");
+    for (id, input) in [
+        ("s1", json!({"action":"status","taskId":task_id})),
+        (
+            "w1",
+            json!({"action":"wait","taskId":task_id,"timeoutMs":0}),
+        ),
+    ] {
+        session.turn_for(&other, vec![call(id, input)]).await;
+        let text = tool_text(&session);
+        assert!(
+            text.contains(&format!("task_id: {task_id}")),
+            "a read grant admits the task: {text}"
+        );
+    }
+    session
+        .turn_for(
+            &other,
+            vec![call("x1", json!({"action":"cancel","taskId":task_id}))],
+        )
+        .await;
+    assert!(
+        tool_text(&session).starts_with("not_found: "),
+        "a read grant does not cancel"
+    );
+    let added = session
+        .client
+        .rpc(
+            "session.grants.add",
+            json!({"sessionId":other,"path":directory,"kind":"dir","mode":"write"}),
+        )
+        .await;
+    assert!(added.get("error").is_none(), "{added}");
+    session
+        .turn_for(
+            &other,
+            vec![call("x2", json!({"action":"cancel","taskId":task_id}))],
+        )
+        .await;
+    let text = tool_text(&session);
+    assert!(
+        text.contains("state: cancelled"),
+        "a write grant cancels: {text}"
+    );
+    session.adapter.release();
+    session.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_task_ids_deduplicate_within_one_session_only() {
+    let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
+    session
+        .turn(vec![call(
+            "c1",
+            json!({"action":"submit","category":"image","operation":"generate","params":{"prompt":"one"},"clientTaskId":"shared"}),
+        )])
+        .await;
+    let first = tool_task(&session);
+    session
+        .turn(vec![call(
+            "c2",
+            json!({"action":"submit","category":"image","operation":"generate","params":{"prompt":"one"},"clientTaskId":"shared"}),
+        )])
+        .await;
+    assert_eq!(
+        tool_task(&session),
+        first,
+        "the same Session answers its own key with the task it made"
+    );
+    let other = session.create(PermissionPreset::FullAccess, &[]).await;
+    session
+        .turn_for(
+            &other,
+            vec![call(
+                "c3",
+                json!({"action":"submit","category":"image","operation":"generate","params":{"prompt":"two"},"clientTaskId":"shared"}),
+            )],
+        )
+        .await;
+    let second = tool_task(&session);
+    assert_ne!(second, first, "another Session makes its own task");
+    let jobs = session.adapter.jobs();
+    assert!(
+        jobs.iter()
+            .any(|job| job.task_id == first && job.params["prompt"] == "one"),
+        "the first task keeps its parameters: {jobs:?}"
+    );
+    assert!(
+        jobs.iter()
+            .any(|job| job.task_id == second && job.params["prompt"] == "two"),
+        "the second task has its own parameters: {jobs:?}"
+    );
+    session.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_record_is_format_two_and_a_management_record_stays_format_one() {
+    let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
+    session
+        .turn(vec![call(
+            "c1",
+            json!({"action":"submit","category":"image","operation":"generate","params":{"prompt":"session"}}),
+        )])
+        .await;
+    let session_task = tool_task(&session);
+    let text = stored_record(&session.home, &session_task);
+    assert!(
+        text.starts_with("{\"version\":2,\"task_id\":\"mt_"),
+        "a Session record is format 2: {text}"
+    );
+    assert!(
+        text.contains(&format!("\"session_id\":\"{}\"", session.id)),
+        "it carries the submitting Session: {text}"
+    );
+    let management = session
+        .client
+        .rpc(
+            "modality.task.submit",
+            json!({"category":"image","operation":"generate","params":{"prompt":"management"}}),
+        )
+        .await;
+    let management_task = management["result"]["task"]["task_id"]
+        .as_str()
+        .expect("the management submit answers a task")
+        .to_owned();
+    let text = stored_record(&session.home, &management_task);
+    assert!(
+        text.starts_with("{\"version\":1,\"task_id\":\"mt_"),
+        "a management record keeps format 1: {text}"
+    );
+    assert!(
+        !text.contains("\"session_id\""),
+        "and omits the Session, byte for byte: {text}"
+    );
+    session.cleanup().await;
+}
+
+/// The record text inside the plugin-file envelope (`modality_flow`'s shape).
+fn stored_record(home: &Path, task_id: &str) -> String {
+    let path = home.join(format!("modality/tasks/{task_id}/task.json"));
+    let envelope: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(envelope["version"], 1, "the file envelope");
+    envelope["text"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_input_replaced_between_authorization_and_open_is_refused() {
+    let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
+    let path = session.workspace.join("in.mp3");
+    std::fs::write(&path, b"original").unwrap();
+    let replacement = session.workspace.join("replacement.mp3");
+    std::fs::write(&replacement, b"replacement").unwrap();
+    // The fact source replaces the file while the authorization is being
+    // answered: the open that follows is the one that must refuse it.
+    session.facts.replace_on_next_check(path, replacement);
+    session
+        .turn(vec![call(
+            "c1",
+            json!({"action":"submit","category":"speech","operation":"transcribe","params":{},
+                "files":[{"name":"in.mp3","mediaType":"audio/mpeg","path":"in.mp3"}]}),
+        )])
+        .await;
+    let text = tool_text(&session);
+    assert!(
+        text.contains("changed while it was being authorized"),
+        "the replaced input is refused: {text}"
+    );
+    assert!(session.adapter.jobs().is_empty(), "nothing was submitted");
+    session.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reloaded_owner_serves_the_open_session() {
+    let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
+    session
+        .turn(vec![call(
+            "c1",
+            json!({"action":"submit","category":"image","operation":"generate","params":{"prompt":"before"}}),
+        )])
+        .await;
+    let before = tool_task(&session);
+    session
+        .turn(vec![call(
+            "c2",
+            json!({"action":"wait","taskId":before,"timeoutMs":60000}),
+        )])
+        .await;
+    assert!(tool_text(&session).contains("state: succeeded"));
+    session
+        .server
+        .restart("Modality")
+        .await
+        .expect("Modality reloads");
+    // The open Session reads the recovered task from the live owner.
+    session
+        .turn(vec![call("c3", json!({"action":"status","taskId":before}))])
+        .await;
+    assert!(
+        tool_text(&session).contains(&format!("task_id: {before}")),
+        "the reloaded owner serves the recovered task"
+    );
+    // And a submission made after the reload reaches that owner: the
+    // management plane, which reads the live generation, finds it.
+    session
+        .turn(vec![call(
+            "c4",
+            json!({"action":"submit","category":"image","operation":"generate","params":{"prompt":"after"}}),
+        )])
+        .await;
+    let after = tool_task(&session);
+    assert_ne!(after, before);
+    let status = session
+        .client
+        .rpc("modality.task.status", json!({"task_id":after}))
+        .await;
+    assert_eq!(
+        status["result"]["task"]["task_id"], after,
+        "the live owner has every acknowledged submission: {status}"
+    );
+    session.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 6: a shell-free Web Session retrieves the result (Q2).
+// ---------------------------------------------------------------------------
+/// A frontend directory as `scripts/stage-web.mjs` lays it out.
+fn frontend_fixture() -> PathBuf {
+    let assets = std::env::temp_dir().join(format!("dm-web-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(assets.join("assets")).unwrap();
+    std::fs::write(
+        assets.join("index.html"),
+        "<!doctype html><title>Dim</title>",
+    )
+    .unwrap();
+    std::fs::write(assets.join("assets/app-1.js"), "export {}").unwrap();
+    std::fs::write(
+        assets.join("dimcode-web.json"),
+        r#"{"version":"0.0.1","protocolVersion":4,"sourceCommit":"x"}"#,
+    )
+    .unwrap();
+    assets
+}
+
+/// One HTTP/1.1 exchange on a fresh connection: status, head, body bytes.
+async fn http_bytes(address: &str, request: String) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).await.unwrap();
+    let split = bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("a response head");
+    let head = String::from_utf8_lossy(&bytes[..split]).into_owned();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, head, bytes[split + 4..].to_vec())
+}
+
+fn post_with_cookie(address: &str, path: &str, origin: &str, cookie: &str, body: &str) -> String {
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// The body of a chunked response.
+fn dechunk(mut body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(end) = body.windows(2).position(|window| window == b"\r\n") {
+        let size = std::str::from_utf8(&body[..end]).unwrap();
+        let size = usize::from_str_radix(size.split(';').next().unwrap().trim(), 16).unwrap();
+        body = &body[end + 2..];
+        if size == 0 {
+            break;
+        }
+        out.extend_from_slice(&body[..size]);
+        body = &body[size + 2..];
+    }
+    out
+}
+
+fn get_with_cookie(address: &str, path: &str, cookie: &str) -> String {
+    format!(
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+    )
+}
+
+/// The Web entry's authenticated WebSocket, as a browser holds it.
+struct WebClient {
+    stream: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    id: u64,
+    notices: Vec<Value>,
+}
+impl WebClient {
+    async fn connect(address: &str, cookie: &str) -> Self {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://{address}/ws").into_client_request().unwrap();
+        let headers = request.headers_mut();
+        headers.insert(
+            "Origin",
+            tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
+                "http://{address}"
+            ))
+            .unwrap(),
+        );
+        headers.insert(
+            "Cookie",
+            tokio_tungstenite::tungstenite::http::HeaderValue::from_str(cookie).unwrap(),
+        );
+        let (stream, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let mut this = Self {
+            stream,
+            id: 0,
+            notices: Vec::new(),
+        };
+        let hello = this
+            .rpc("hello", json!({"protocolVersion":4,"clientKind":"web"}))
+            .await;
+        assert_eq!(hello["result"]["protocolVersion"], 4, "{hello}");
+        this
+    }
+    async fn next(&mut self) -> Value {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        loop {
+            match self.stream.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    return serde_json::from_str(text.as_str()).unwrap();
+                }
+                Some(Ok(Message::Binary(bytes))) => return serde_json::from_slice(&bytes).unwrap(),
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                Some(Ok(Message::Close(frame))) => panic!("the web socket closed: {frame:?}"),
+                Some(Err(error)) => panic!("{error}"),
+                None => panic!("the web socket ended"),
+            }
+        }
+    }
+    async fn rpc(&mut self, method: &str, params: Value) -> Value {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        self.id += 1;
+        let id = self.id;
+        let text = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string();
+        self.stream.send(Message::Text(text.into())).await.unwrap();
+        loop {
+            let value = self.next().await;
+            if value["id"] == json!(id) {
+                return value;
+            }
+            self.notices.push(value);
+        }
+    }
+}
+
+/// One turn of Web Session `session_id`: the model answers `calls`, then text.
+async fn web_turn(web: &mut WebClient, model: &Script, session_id: &str, calls: Vec<ToolCall>) {
+    let before = model.count();
+    model.push(calls);
+    let submitted = web
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session_id,"branchId":"main","text":"go"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if model.count() >= before + 2 {
+            let idle = web
+                .rpc(
+                    "session.idle",
+                    json!({"sessionId":session_id,"branchId":"main"}),
+                )
+                .await;
+            if idle.get("error").is_none() {
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the turn did not end"
+        );
+        let value = web.next().await;
+        web.notices.push(value);
+    }
+}
+
+/// The structured task results of `session_id`'s history.
+async fn history_structured(web: &mut WebClient, session_id: &str) -> Vec<Value> {
+    let history = web
+        .rpc(
+            "session.history",
+            json!({"sessionId":session_id,"branchId":"main","after":0,"limit":200}),
+        )
+        .await;
+    assert!(history.get("error").is_none(), "{history}");
+    history["result"]["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|event| event["type"] == "step" && event["name"] == "tool-result")
+        .flat_map(|event| {
+            event["data"]["results"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter_map(|result| result["result"]["structuredContent"].as_object().cloned())
+        .map(Value::Object)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shell_free_web_session_retrieves_the_result_after_reconnect() {
+    let mut session = Session::start_web(PermissionPreset::FullAccess, &[]).await;
+    let opened = session.client.rpc("web.open", json!({"port":0})).await;
+    let opened = opened["result"].clone();
+    let address = opened["address"].as_str().unwrap().to_owned();
+    let url = opened["url"].as_str().unwrap();
+    let bootstrap = url.split_once("#bootstrap=").unwrap().1.to_owned();
+    let origin = format!("http://{address}");
+    let (status, head, _) = http_bytes(
+        &address,
+        post_with_cookie(
+            &address,
+            "/api/auth/exchange",
+            &origin,
+            "",
+            &json!({"token":bootstrap}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, 204, "{head}");
+    let cookie = head
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let mut web = WebClient::connect(&address, &cookie).await;
+    let created = web
+        .rpc("session.create", json!({"cwd":session.workspace}))
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let attached = web.rpc("session.attach", json!({"sessionId":id})).await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    // The Session has no shell tool: the scripted model sees only `modality`.
+    web_turn(
+        &mut web,
+        &session.model,
+        &id,
+        vec![call(
+            "c1",
+            json!({"action":"submit","category":"image","operation":"generate","params":{"prompt":"a boat"}}),
+        )],
+    )
+    .await;
+    let names = session.model.tool_names();
+    assert!(
+        names.iter().any(|name| name == "modality") && !names.iter().any(|name| name == "exec"),
+        "a shell-free Session declares the tool: {names:?}"
+    );
+    let task_id = tool_task(&session);
+    web_turn(
+        &mut web,
+        &session.model,
+        &id,
+        vec![call(
+            "c2",
+            json!({"action":"wait","taskId":task_id,"timeoutMs":60000}),
+        )],
+    )
+    .await;
+    let structured = history_structured(&mut web, &id).await;
+    let last = structured
+        .last()
+        .expect("the wait writes structured content");
+    let task = last["taskId"].as_str().unwrap();
+    assert_eq!(task, task_id);
+    assert_eq!(last["state"], "succeeded", "{last}");
+    let file = last["files"]
+        .as_array()
+        .and_then(|files| files.first())
+        .expect("the result names its file");
+    let name = file["name"].as_str().unwrap().to_owned();
+    assert_eq!(file["mediaType"], "image/png");
+    // Reconnect: a new WebSocket reads the same {task id, file name} from the
+    // committed history.
+    drop(web);
+    let mut web = WebClient::connect(&address, &cookie).await;
+    let attached = web.rpc("session.attach", json!({"sessionId":id})).await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let structured = history_structured(&mut web, &id).await;
+    let last = structured.last().expect("the history keeps the result");
+    assert_eq!(last["taskId"], task_id);
+    // The existing Web entry imports the result into the Session and serves
+    // the same bytes back.
+    let (status, head, body) = http_bytes(
+        &address,
+        post_with_cookie(
+            &address,
+            &format!("/api/sessions/{id}/modality-results"),
+            &origin,
+            &cookie,
+            &json!({"task_id":task_id,"name":name}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{head} {}", String::from_utf8_lossy(&body));
+    let imported: Value = serde_json::from_slice(&body).unwrap();
+    let attachment = imported["attachmentId"].as_str().unwrap();
+    let (status, head, body) = http_bytes(
+        &address,
+        get_with_cookie(
+            &address,
+            &format!("/api/sessions/{id}/files/{attachment}"),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{head}");
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        dechunk(&body)
+    } else {
+        body
+    };
+    assert_eq!(body, PNG, "the client reads the bytes the task wrote");
+    let daemon = session
+        .home
+        .join(format!("modality/tasks/{task_id}/result/{name}"));
+    assert_eq!(std::fs::read(&daemon).unwrap(), PNG);
     session.cleanup().await;
 }

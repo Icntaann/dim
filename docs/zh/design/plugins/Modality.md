@@ -220,7 +220,7 @@ sequenceDiagram
 
 ## 5. 上下文映射
 
-模型可见的只有 Session 工具的那次调用及其文本结果（A.3.1）；Modality 本身不提供提示词来源或输入，也不写 Timeline 事实。结果以工具结果中的文本与真实路径到达模型，模型从不看到任务记录、默认值、进度或诊断。因此压缩、子分支和非交互 Session 不受影响。
+Session 工具（A.3.1）让模型以一次普通工具调用及其结果看到任务。结果的文本给出任务 id、状态、执行器、每个结果文件的名称、媒体类型、大小与真实路径，以及有上限的转写或 OCR 文本；`structuredContent` 为 `{ taskId, state, files: [{ name, mediaType, bytes }] }`，供不解析文本的客户端使用。二者都不是 Session source，也不复制任何东西：结果文件只有在客户端导入后才成为 Session 文件（[Session sources](../appserver/session-sources.md#committed-representation-and-compatibility)）。上下文中不出现图像块，模型也看不到别的 Session 的记录、进度或诊断；可用性与默认值只经工具的 `capabilities` 回复到达模型。因此压缩、子分支和非交互 Session 不受影响。
 
 ## 6. 接口（摘要）
 
@@ -390,17 +390,23 @@ helper 以目标的描述调用（A.2.1）：描述中的 `executable` 与 `args
 
 ### A.3 方法
 
-命名空间 `modality`，注册到进程的 `managementMethods`（声明与 `call` 遵循[方法](../contracts/session-boundary.md)契约），每个方法都是管理方法。`modalityTasks`（进程，无 key）是数据面：`submit`、`status`、`list`、`wait`、`cancel`、`export` 与 `result` 沿用下方 `modality.task.*` 方法的请求与回复，`capabilities` 在使用时回答 `modality.capabilities` 的同一快照（A.3.2）。经路由的 `wait` 不带进度接收器；管理方法每次调用的接收器仍归它自己。实时使用绑定连接的通知（[方法](../contracts/session-boundary.md)）。
+命名空间 `modality`，注册到进程的 `managementMethods`（声明与 `call` 遵循[方法](../contracts/session-boundary.md)契约），每个方法都是管理方法。`modalityTasks`（进程，无 key）是数据面：`submit`、`status`、`list`、`wait`、`cancel`、`export` 与 `result` 沿用下方 `modality.task.*` 方法的请求与回复，`capabilities` 在使用时回答 `modality.capabilities` 的同一快照（A.3.2）。任务方法取调用行的上下文：Session 调用方只看到自己提交的任务，进程调用方看到全部任务（A.3.2）。经路由的 `wait` 不带进度接收器；管理方法每次调用的接收器仍归它自己。实时使用绑定连接的通知（[方法](../contracts/session-boundary.md)）。
 
 #### A.3.1 Session 侧
 
-Session 部分注册一个工具 `modality`，使用 `toolRegistry`，`source: extension`，`risk: network`。它的声明列出五个动作，`params` 是开放对象；声明中从不列类别、适配器 schema 或候选模型，因为可用性由 owner 在调用时回答（`capabilities`）。`submit` 把每个本地路径按 Session 工作目录解析、定型（含符号链接），并在调用 `modalityTasks.submit` 之前询问 Session 的 `fileAccessFacts` 读边界，因此工作区、系统根、Session 自有文件与授权之外的路径会被拒绝，什么也不发出。回复是文本：任务 id、状态、操作、执行器、`remote_handle`、`remote_cancel`、`export` 给出的每个结果文件真实路径，以及转写或 OCR 文本（超出部分以文件路径指明）。Session 收不到图像内容块，也不发生文件复制。进程插件未装载的 Session 不声明该工具。
+Session 部分注册一个工具 `modality`，使用 `toolRegistry`，`source: extension`，`risk: network`。它的声明列出五个动作，`params` 是开放对象；声明中从不列类别、适配器 schema 或候选模型，因为可用性由 owner 在调用时回答（`capabilities`）。它每次调用都重新解析 `modalityTasks`，因此进程 owner 重载后由活的一代服务，owner 缺席时回答 `service_reloading`；进程 owner 是可选的，启动时没有它的 Session 不声明该工具。
+
+调用以所属 Session 的身份生效。`submit` 把该 Session 记入任务（A.4）；`status`、`wait`、`cancel` 与 `export` 对别的 Session 提交的任务回答 `not_found`，除非本 Session 对任务目录持有文件授权：read 授权放行 `status` 与 `wait`，write 授权还放行 `cancel`（附录 D）。进程调用方——管理方法与 Web 入口——看到全部任务。
+
+`submit` 把每个本地路径按 Session 工作目录解析，并询问 Session 的 `fileAccessFacts` 读边界，因此工作区、系统根、Session 自有文件与授权之外的路径会被拒绝，什么也不发出。随后它从根开始逐级打开已授权的文件（每一级都不跟随链接），把打开句柄的身份与询问边界时的文件身份比较，再把该句柄交给 owner：读边界与打开之间被替换的文件会被拒绝，owner 导入的正是被授权的字节，而不再按路径重开。进程 `node_path` 通道导入的本地输入从其父目录起做同样的不跟随链接打开；作为文件本身给出的符号链接会被拒绝。
+
+回复是文本：任务 id、状态、操作、执行器、`remote_handle`、`remote_cancel`、`export` 给出的每个结果文件真实路径，以及转写或 OCR 文本（超出部分以文件路径指明）；`structuredContent` 携带同一身份与文件名。Session 收不到图像内容块，也不发生文件复制。非 `full-access` 下读取结果路径属于工作区外读取，需要审批，因此无 shell 客户端经 Web 入口按任务 id 与文件名取回结果（附录 D）；配对的远端客户端没有结果下载路由。
 
 分支部分向 `permission` 注册一个 `AdviseTool`。只有当调用是 `modality`、风险为 `network` 且 Permission 自己已经要询问时，它才以计费与视频不可取消的理由回答 `Ask`；其他档位不变，因此 `full-access` 直接放行、`read-only` 拒绝，`allowedTools: ["modality"]` 则放行。
 
 #### A.3.2 `modalityTasks` 方法
 
-数据面以无参数调用提供 `capabilities()`，并以下方 `modality.task.*` 行的请求与回复提供 `submit`、`status`、`list`、`wait`、`cancel`、`export` 与 `result`；`export` 取 `{ task_id, name }`，回答结果文件的真实路径而不复制。可能等待的方法接收调用方的取消函数，取消后以 `operation_interrupted` 结束且不改动记录。错误是内部标记的 `ModalityTasksError`，其变体名就是 owner 的码；数据面方法回答它们能产生的子集，类型本身列出 owner 产生的全部码（`invalid_input`、`invalid_params`、`not_found`、`unavailable`、`modality_unavailable`、`modality_unknown_operation`、`modality_invalid_selection`、`modality_conflict`、`model_unavailable`、`default_unavailable`、`no_default_model`、`provider_error`、`realtime_limit`、`storage_error`、`operation_interrupted`、`service_reloading`、`modality_failed`），集合之外的码回退为 `modality_failed`；Rust 读取方与 wire 收到相同的码与消息。
+数据面以 `capabilities(cancelled)`（无请求）以及 `submit`、`status`、`list`、`wait`、`cancel`、`export` 与 `result` 提供下方 `modality.task.*` 行的请求与回复；`export` 取 `{ task_id, name }`，回答结果文件的真实路径而不复制。`list` 可省略请求，即列出默认的一页。可能等待的方法把调用方的取消函数作为最后一个参数（声明要求它），取消后以 `operation_interrupted` 结束且不改动记录。任务方法取调用行的上下文并应用上面的访问规则：Session 只看到自己提交的任务，进程调用方看到全部任务，未获授权的任务一律 `not_found`；正在卸载的一代收到调用时回答 `service_reloading`，不读写旧槽位。错误是内部标记的 `ModalityTasksError`，其变体名就是 owner 的码；数据面方法回答它们能产生的子集，类型本身列出 owner 产生的全部码（`invalid_input`、`invalid_params`、`not_found`、`unavailable`、`modality_unavailable`、`modality_unknown_operation`、`modality_invalid_selection`、`modality_conflict`、`model_unavailable`、`default_unavailable`、`no_default_model`、`provider_error`、`realtime_limit`、`storage_error`、`operation_interrupted`、`service_reloading`、`modality_failed`），集合之外的码回退为 `modality_failed`；Rust 读取方与 wire 收到相同的码与消息。
 
 `modalityTargets` 数据面（进程，无 key）提供一个异步方法
 `resolve({ category, operation, model? })`。回复为
@@ -477,17 +483,18 @@ wire 参数形状错误为 `invalid_params`，未知类别或操作为 `modality
 
 边界校验：每次提交的内联输入合计至多 8 MiB，更大的输入使用 `node_path`——控制节点上已存在普通文件的绝对路径，最后一个组件不得是链接（更早的链接会被解析）；读取前先将其长度与 100 MiB 提交预算的剩余量比较，记录的是规范路径，执行方在该路径读取，Modality 从不复制；每次提交的输入文件合计至多 100 MiB（A5）。媒体类型遵循 A.1 的输入列：图像操作接受 `image/*`，视频操作接受 `image/*` 与 `video/*`，`speech.transcribe` 接受 `audio/*`，`asset` 接受 `image/*`；输入不指名文件的操作拒绝文件。每个文件名是单个组件、合法的 pluginFiles 名称，且在提交内互不相同。`node` 对提供方类别以 `invalid_input` 拒绝，对宿主类别则指明执行节点，即控制节点（A15）。参数在提交时按适配器的 `params_schema` 校验；非法参数以 `invalid_input` 失败且不写入任何内容。可用性检查先于模型解析：本构建无法运行的操作会带着 `modality.capabilities` 中该操作的原因失败，见附录 C，因此缺失适配器不会被报成缺失模型。模型选择：显式 `model`；否则操作默认值；否则自动解析；否则 `no_default_model`。不可选的显式模型以 `model_unavailable` 失败，不可用的默认值以 `default_unavailable` 失败，解析出的模型没有可用适配器服务时以 `unavailable` 失败；都不回退到其他模型。解析出的模型固定在记录中。`image.understand` 与每个 `realtime.*` 操作都不是任务：为它们提交会以 `modality_unknown_operation` 失败。`ocr.recognize` 是宿主任务（§3.2）：只接受一个输入文件，`image/*` 或 `application/pdf`，接受 `params.outputMode` `"text"`（默认）或 `"layout"`，不校验适配器 schema。其选项是本宿主提供的宿主目标（A.2.1），其默认值是 `modality.ocr`；既非 `local/apple-vision` 也非 `local/pp-ocr` 的显式模型以 `model_unavailable` 失败，本宿主无法运行的宿主目标使 `submit` 以 `unavailable` 失败并带该操作的 `platform` 或 `runtime` 原因。指明控制节点以外节点的任务以 `node_unavailable` 失败。每个类别至多 4 个运行中任务；其余按提交顺序保持 `queued`（A6）。
 
-### A.4 任务记录（`pluginFiles`（扩展），格式版本 1）
+### A.4 任务记录（`pluginFiles`（扩展），格式版本 1 与 2）
 
 | 字段 | 类型 |
 | --- | --- |
-| `version` | `1` |
+| `version` | `1`，Session 提交为 `2` |
 | `task_id` | `mt_<uuid>` |
 | `client_task_id` | 字符串或 null |
+| `session_id` | 提交的 Session（仅格式 2；格式 1 省略） |
 | `revision` | 整数，每次写入递增 |
 | `category`、`operation` | A.1 中的标识符 |
 | `executor` | `{ kind: "provider", provider, adapter }`，其中 `provider` 为 `{providerId, modelId}`；或 `{ kind: "host", node, target, confined }`，其中 `node` 为请求的节点或 null，`target` 为 `{providerId, modelId}`，`confined` 是 HostPlatform 为 helper 这次运行报告的隔离结果，`true` 或 `false`（A14）；没有记录结果时为 null：helper 没有启动，或者它的运行没有产生结果就结束了，例如在超时时被终止 |
-| `params` | 已校验的对象；输入文件替换为 `{ name, media_type, bytes, sha256 }`（存放在 `input/` 下）或 `{ name, media_type, bytes, sha256, node_path }`（规范路径，就地读取） |
+| `params` | 已校验的对象；输入文件替换为 `{ name, media_type, bytes, sha256 }`；每个被接受的输入（内联字节或 `node_path`）都存在 `input/` 下（旧记录可能仍保留原外部来源的 `node_path`） |
 | `state` | `queued`、`running`、`succeeded`、`failed`、`cancelled`、`interrupted` |
 | `remote_handle` | 字符串或 null；在报告 `running` 进度之前写入 |
 | `progress` | `{ fraction?, message? }` 或 null；每秒至多写入一次（A10） |
@@ -500,7 +507,7 @@ wire 参数形状错误为 `invalid_params`，未知类别或操作为 `modality
 
 记录与结果文件使用 `pluginFiles`（扩展）：每插件根目录、UTF-8 与二进制原子替换、锁、格式版本。保留：每次 `apply` 时以及每次终态写入之后，早于 30 天或超出最新 200 个的终态任务连同文件删除，最旧的先删（A2）；非终态任务从不删除。
 
-记录是 `modality/tasks/<task_id>/task.json`，采用宿主的版本 1 文本信封。每次写入都持有该文件的锁并比较 `revision`：第一个终态写入获胜，较晚的终态结果连同它写出的结果文件一起丢弃。`params` 以 `files` 数组携带输入文件的元数据；内联文件存放在 `input/` 下，调用方的 `node_path` 只记录路径并就地读取。`files` 键是保留的：调用方的 `params.files` 以 `invalid_input` 拒绝；记录总是携带已校验的元数据，提交没有文件时为空数组。`wait` 把适配器返回的文件从任务的工作目录流式写入 `result/<name>`，同时计算 `bytes` 与 `sha256`，随后删除工作目录。
+记录是 `modality/tasks/<task_id>/task.json`，采用宿主的版本 1 文本信封。记录本身是格式 1 或 2：管理面提交写格式 1，与以前逐字节一致；Session 提交写格式 2，多出 `session_id` 指明提交的 Session。读取方同时接受两者；格式 1 带 `session_id`、格式 2 不带 `session_id` 都是无效记录。每次写入都持有该文件的锁并比较 `revision`：第一个终态写入获胜，较晚的终态结果连同它写出的结果文件一起丢弃。`params` 以 `files` 数组携带输入文件的元数据；每个被接受的输入（内联字节或 `node_path`）都存在 `input/` 下，并记录保存的字节数与 SHA-256。`files` 键是保留的：调用方的 `params.files` 以 `invalid_input` 拒绝；记录总是携带已校验的元数据，提交没有文件时为空数组。`wait` 把适配器返回的文件从任务的工作目录流式写入 `result/<name>`，同时计算 `bytes` 与 `sha256`，随后删除工作目录。
 
 ### A.5 CLI
 
@@ -595,14 +602,16 @@ wire 参数形状错误为 `invalid_params`，未知类别或操作为 `modality
 8. 适配器重载与移除：Modality 从不随适配器重载。适配器在每次调用时先于被调模型的提供方 key、再于家族名解析，因此重载或移除适配器插件只影响该适配器服务的操作；卸载中断的运行中调用使其任务 `interrupted`。该模型已无任何适配器副本且已配置的默认值指向它时，`modality.capabilities` 报告“no adapter for the configured model”，其他操作保持可用。
 9. 在控制节点上运行 OCR。`local/apple-vision` 在 Apple Silicon 上出现，其他平台以 `platform` 原因缺席，其提交以 `unavailable` 失败；任务经受限 spawn 运行 fixture Apple Vision helper 并发布其产物，取消会杀死它，指明其他节点的任务以 `node_unavailable` 失败。`local/pp-ocr` 用一个 fixture 插件演练，其进程行提供 `ocrHelper`，helper 是桩——从不加载引擎或任何下载文件：(a) 在场：目标与 `local/apple-vision` 并列列出，任务带着描述的 read 路径经受限 spawn 运行桩，其产物与 `data.pages` 被发布；(b) 缺席：fixture 插件未安装时目标不被列出，Apple Vision 仍可用，指名 `local/pp-ocr` 的提交以 `unavailable` 失败并带其 `runtime` 原因；(b2) 旧契约：`describe` 报告其他 `contract` 的 fixture 插件使目标不可用并带“the PP-OCR plugin needs an update”，提交以 `unavailable` 失败；(c) 提供方在任务读到描述之后、桩 helper 启动之前被移除：移除后取得的快照只列出 Apple Vision，下一次指名 `local/pp-ocr` 的提交失败，而已接纳的任务仍从旧副本成功完成；fixture 的描述指名一个位于插件目录之外的测试自带 gate 可执行文件，它向工作目录写入就绪标记并等待 go 标记，然后才从插件目录 exec 桩 helper，流程测试在就绪标记处移除 fixture 插件，之后再写 go 标记，因此移除正落在这个窗口内；第二个变体在就绪标记处更新 fixture 插件，任务仍用旧副本完成；gate 与桩都是 `crates/dim-modality/tests/` 下的测试代码，不新增生产钩子；桩在启动时读取其插件目录中的一个文件，因此在该窗口内被删除的副本会使任务失败；(d) helper 失败：类型化拒绝变成任务的错误码，意外退出变成任务的 `executor_error`，工作目录被删除；(e) 描述指名的目录在 spawn 之前被测试删除：spawn 拒绝该已消失的路径，任务结算为 `executor_error`，其工作目录被删除；(f) 停滞的行：fixture 的 `describe` 永不回答，图像提交完成且不读取它，而快照仍在上界内应答，不列出插件目标，`local/apple-vision` 保持原样；(g) 取消：在启动时 `describe` 仍挂起时被取消的 `local/pp-ocr` 任务结算为 `cancelled`，该读取被丢弃。
 10. 实时：会话以 `{ connectionId, transport }` 打开，把文本、音频与控制帧转发给适配器，并且只向发起连接发送提供方事件；它在 `close`、发起连接结束、提供方结束、`direct` 连接的 `expires_at` 到期、空闲上限与卸载时结束，各有自己的 `ended` 原因；超过上限的帧以 `invalid_input` 拒绝且会话保持打开；第五个会话以 `realtime_limit` 失败；其他连接的 `send` 与 `close` 为 `not_found`；没有声明的模型在适配器被调用之前使 `open` 失败；每个 `realtime.*` 提交都是 `modality_unknown_operation`。
-11. 任何 Session 中都不出现 Timeline 事件、工具声明或输入。
+11. `modality` 工具的结果携带任务 id、状态、执行器、每个结果文件的名称、媒体类型、大小与真实路径，以及有上限的转写或 OCR 文本，`structuredContent` 为 `{ taskId, state, files: [{ name, mediaType, bytes }] }`；Session 收不到图像块，也不发生文件复制；未装载 `dim-modality` 的 Session 不声明该工具。
 12. 修改 `modality` 设置文档（操作默认值、上限）在下次使用时生效，无需重载 Modality。
 13. 禁用或删除默认模型、其 Provider 或其适配器会使 `default.available` 为 false 并带原因；对任务操作，提交以 `default_unavailable` 失败；清除默认值恢复自动解析；没有其他操作被禁用。
 14. 两次使用同一 revision 的 `configure`：第二次以 `modality_conflict` 失败且不写入；重新读取看到第一个写入者的值。
 15. 没有显式模型和已持久化的默认值时，按 §3.4 自动解析。选中可用选项后，`effective` 给出该模型，`source` 为 `"automatic"`。
-16. Web 入口准入：经认证的 loopback Web 入口可调用 `modality.capabilities` 与 `modality.configure`；裸与未认证的 WebSocket 不能；`modality.task.*` 与实时方法不被准入；声明与分发一致。
+16. Web 入口准入：经认证的 loopback Web 入口可调用 `modality.capabilities`、`modality.configure` 与 `modality.task.status/list/wait/cancel/result`；`modality.task.submit`、`modality.task.export` 与实时方法不作为 RPC 准入；裸与未认证的 WebSocket 都不能调用；声明与分发一致。经认证的客户端以 `{ task_id, name }` 经 `POST /api/sessions/{id}/modality-results` 把结果导入 Session，并从 `GET /api/sessions/{id}/files/{attachmentId}` 读回同一批字节。
 17. Web 渲染：宽与紧凑布局显示所有者选项、自动生效模型与不可用原因；理解行说明该设置用于 `image_understand`，而非对话模型。冲突保留已输入的草稿并提供重新加载；在 Web 会话中所做的 Provider 或模型变更会刷新页面；回复不带凭据。
 18. `image.understand` 经 `modality.capabilities`/`modality.configure` 解析并显示默认值。fixture [图像理解流程](../../../design/plugins/ImageUnderstanding.md#9-acceptance)使用已配置的默认值，清除它即恢复自动解析，不可用的默认值从不回退。
+19. 经 Session 工具的任务访问：两个 Session（含受限的一个）只读取、等待与取消自己提交的任务（否则 `not_found`，重连后也一样）；同一 Session 的子线共享其任务；管理方法与 Web 入口可访问全部任务；对 `modality/tasks/<task_id>` 的 `session.grants.add` read 授权放行 `status` 与 `wait`，write 授权还放行 `cancel`；按 `client_task_id` 的去重不跨 Session；Session 提交写记录格式 2 并带 `session_id`，管理面提交保持格式 1 且不含该键。
+20. Session 工具跟随其 owner：`Modality` 重载后，开着的 Session 从活的一代读取已恢复的任务与每个已确认的提交；在读边界检查与打开之间被替换的输入文件会被拒绝，什么也不提交。随包分发的 Skill 批处理循环等待自己提交的 id 及其目标目录，而不是共享的排队列表。
 
 ## 附录 E. 假设
 

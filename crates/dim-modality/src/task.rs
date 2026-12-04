@@ -1,5 +1,5 @@
-//! Task records and files in `pluginFiles` (Modality §2, A.4, format version
-//! 1).
+//! Task records and files in `pluginFiles` (Modality §2, A.4, format versions
+//! 1 and 2).
 //!
 //! Everything lives under the Modality root: `modality/tasks/<task_id>/task.json`
 //! is the record, `input/` holds the inline inputs, `result/` the result files
@@ -15,8 +15,15 @@ use sha2::{Digest as _, Sha256};
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex};
 
-/// The record format this build reads and writes (A.4).
+/// The record format a management submission writes (A.4): the fields
+/// `origin/main` wrote, byte for byte.
 pub const FORMAT_VERSION: u32 = 1;
+/// The record format a Session submission writes (A.4, [#2242]): format 1 plus
+/// the submitting `session_id`, so a reloaded owner can answer who submitted
+/// the task.
+///
+/// [#2242]: https://github.com/arcships/dim/issues/2242
+pub const SESSION_FORMAT_VERSION: u32 = 2;
 /// Every task directory, relative to the plugin files root.
 pub const TASKS_DIR: &str = "modality/tasks";
 /// The cache directory host targets read and write, relative to the plugin
@@ -145,13 +152,17 @@ pub struct TaskError {
     pub message: String,
 }
 
-/// One task record (A.4), format version 1.
+/// One task record (A.4), format version 1 or 2.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRecord {
     pub version: u32,
     pub task_id: String,
     pub client_task_id: Option<String>,
+    /// The Session that submitted the task (format 2); a management submission
+    /// omits it, so its record keeps format 1 byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// The revision of this write; every write increments it (A.4).
     pub revision: u64,
     pub category: String,
@@ -176,7 +187,7 @@ pub struct TaskRecord {
 pub enum StoreError {
     /// The file store refused the operation.
     Files(PluginFileError),
-    /// The stored text is not a version 1 task record of this shape.
+    /// The stored text is not a task record this build reads.
     Invalid(String),
 }
 impl From<PluginFileError> for StoreError {
@@ -214,8 +225,18 @@ pub enum Write {
     Discarded(Option<TaskRecord>),
 }
 
-fn parse(text: &str) -> Result<TaskRecord, serde_json::Error> {
-    serde_json::from_str(text)
+fn parse(text: &str) -> Result<TaskRecord, String> {
+    let record: TaskRecord = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    match record.version {
+        FORMAT_VERSION if record.session_id.is_some() => {
+            Err("format 1 task record carries a session id".into())
+        }
+        SESSION_FORMAT_VERSION if record.session_id.is_none() => {
+            Err("format 2 task record carries no session id".into())
+        }
+        FORMAT_VERSION | SESSION_FORMAT_VERSION => Ok(record),
+        version => Err(format!("unsupported task record format {version}")),
+    }
 }
 
 /// Reads a task record, or `None` when it does not exist. The file's lock is
@@ -226,7 +247,7 @@ pub async fn load(files: &FileScope, task_id: &str) -> Result<Option<TaskRecord>
             (None, text.map(parse).transpose())
         })
         .await?;
-    parsed.map_err(|error| StoreError::Invalid(error.to_string()))
+    parsed.map_err(StoreError::Invalid)
 }
 
 /// Writes the first revision of a new record. The file must not exist yet.
@@ -281,11 +302,11 @@ pub async fn write(
             record.revision = expected + 1;
             match serde_json::to_string(&record) {
                 Ok(text) => (Some(text), Ok(Write::Written(record))),
-                Err(error) => (None, Err(error)),
+                Err(error) => (None, Err(error.to_string())),
             }
         })
         .await?;
-    outcome.map_err(|error| StoreError::Invalid(error.to_string()))
+    outcome.map_err(StoreError::Invalid)
 }
 
 /// Writes an inline input file of `task_id`.

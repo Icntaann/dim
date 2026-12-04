@@ -516,7 +516,14 @@ impl Drop for RunningServer {
 /// Process plugins whose reload keeps Session state consistent: reloaded
 /// Session capabilities follow the capability reload protocol; `ServerControl`
 /// is owned by `RunningServer`.
-pub const RESTARTABLE: [&str; 5] = ["Rpc", "Connection", "Transport", "Agents", "Mcp"];
+pub const RESTARTABLE: [&str; 6] = [
+    "Rpc",
+    "Connection",
+    "Transport",
+    "Agents",
+    "Mcp",
+    "Modality",
+];
 
 /// The process loader and its rows.
 struct Processes {

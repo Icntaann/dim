@@ -4,10 +4,12 @@
 //! billing and the non-cancellable video job in the approval prompt.
 //!
 //! Modality owns the task; this part owns no modality state. It records what a
-//! call did only as the tool call and its text result, which the Loop writes.
+//! call did only as the tool call and its result, which the Loop writes.
 //!
 //! [#2242]: https://github.com/arcships/dim/issues/2242
-use crate::engine::{ModalityTasksError, TaskExport};
+use crate::engine::{
+    AdmittedInput, Caller, ModalityTasksError, TaskExport, open_verified, same_file,
+};
 use crate::task::TaskState;
 use crate::{ModalityTasks, TaskSubmit};
 use dim_agent_capabilities::file_access::{FileAccessFacts, FileFacts};
@@ -77,11 +79,11 @@ impl DynPlugin for ModalitySessionPlugin {
             // The process plugin is optional (Modality §4): without it this
             // Session declares no modality tool and otherwise behaves as
             // before.
-            let Some(tasks) = ctx.get_at(&self.tasks) else {
+            if ctx.get_at(&self.tasks).is_none() {
                 return Ok(Effect::Done);
-            };
+            }
             let handler = Arc::new(ModalityTool {
-                tasks,
+                tasks: self.tasks.clone(),
                 scope: ctx.require_at(&self.scope)?,
                 facts: self.facts.clone(),
                 ctx: ctx.clone(),
@@ -101,7 +103,7 @@ impl DynPlugin for ModalitySessionPlugin {
 fn tool_definition() -> dim_agent_types::ToolDefinition {
     let mut tool = definition(
         TOOL,
-        "Submit and read Modality tasks: image generate, edit and enhance; video; speech synthesis and transcription; OCR; music, audio, asset and motion where this build serves them. `capabilities` answers what this build serves now, with the reason each unavailable operation gives. `submit` starts one task and returns its id; `params` is the operation's own parameter object, validated by the Modality owner, so read the capability text first. `status` reads a record; `wait` waits for it to end or for `timeoutMs`; `cancel` stops it where the provider allows. The provider bills each generation, and a submitted video job cannot be cancelled by the provider. Results stay in Modality's files: the reply gives their paths for the read tool, which views images, and keeps transcripts and OCR text; pixels are not attached.",
+        "Submit and read Modality tasks: image generate, edit and enhance; video; speech synthesis and transcription; OCR; music, audio, asset and motion where this build serves them. `capabilities` answers what this build serves now, with the reason each unavailable operation gives. `submit` starts one task and returns its id; `params` is the operation's own parameter object, validated by the Modality owner, so read the capability text first. `status` reads a record; `wait` waits for it to end or for `timeoutMs`; `cancel` stops it where the provider allows. The provider bills each generation, and a submitted video job cannot be cancelled by the provider. Results stay in Modality's files: the reply names each result file with its media type, size and path for the read tool, which views images, and keeps transcripts and OCR text; pixels are not attached. Outside full-access, reading a result path asks for approval; a client without a shell retrieves results by task id and file name.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -217,7 +219,7 @@ struct FileInput {
 }
 
 struct ModalityTool {
-    tasks: Arc<ModalityTasks>,
+    tasks: Key<ModalityTasks>,
     scope: Arc<SessionScope>,
     facts: Key<FileAccessFacts>,
     ctx: Ctx,
@@ -238,9 +240,16 @@ impl ToolHandler for ModalityTool {
                 Ok(input) => input,
                 Err(error) => return Ok(ToolResult::error(format!("invalid input: {error}"))),
             };
+            // The owner is resolved per call: a reload replaces the process
+            // service, and this Session keeps serving the live one (#2242).
+            let Some(tasks) = self.ctx.get_at(&self.tasks) else {
+                return Ok(task_error(ModalityTasksError::ServiceReloading {
+                    message: "the Modality owner is not loaded; the task methods are available once it is active".into(),
+                }));
+            };
             let cancelled = cancelled_when(&cancel);
             match input.action {
-                Action::Capabilities => match self.tasks.capabilities(cancelled).await {
+                Action::Capabilities => match tasks.capabilities(cancelled).await {
                     Ok(snapshot) => Ok(ToolResult::text(
                         serde_json::to_string_pretty(&snapshot).unwrap_or_else(|error| {
                             format!("The snapshot cannot be written: {error}")
@@ -248,21 +257,59 @@ impl ToolHandler for ModalityTool {
                     )),
                     Err(error) => Ok(task_error(error)),
                 },
-                Action::Submit => self.submit(input, &cancel, cancelled).await,
-                Action::Status => match self.tasks.status(status(&input)).await {
-                    Ok(reply) => self.describe(reply).await,
-                    Err(error) => Ok(task_error(error)),
-                },
-                Action::Wait => match self.tasks.wait(wait(&input), cancelled).await {
-                    Ok(reply) => self.describe(reply).await,
-                    Err(error) => Ok(task_error(error)),
-                },
-                Action::Cancel => {
-                    match self.tasks.cancel(cancel_request(&input), cancelled).await {
-                        Ok(reply) => self.describe(reply).await,
-                        Err(error) => Ok(task_error(error)),
+                Action::Submit => self.submit(&tasks, input, &cancel, cancelled).await,
+                Action::Status => match input.task_id.clone() {
+                    Some(task_id) => {
+                        let caller = self
+                            .caller(&tasks, &task_id, GrantMode::Read, &cancel)
+                            .await;
+                        match tasks
+                            .status_as(caller.clone(), crate::TaskStatus { task_id })
+                            .await
+                        {
+                            Ok(reply) => self.describe(&tasks, &caller, reply).await,
+                            Err(error) => Ok(task_error(error)),
+                        }
                     }
-                }
+                    None => Ok(missing_task_id(input.action)),
+                },
+                Action::Wait => match input.task_id.clone() {
+                    Some(task_id) => {
+                        let caller = self
+                            .caller(&tasks, &task_id, GrantMode::Read, &cancel)
+                            .await;
+                        match tasks
+                            .wait_as(
+                                caller.clone(),
+                                crate::TaskWait {
+                                    task_id,
+                                    timeout_ms: input.timeout_ms,
+                                },
+                                cancelled,
+                            )
+                            .await
+                        {
+                            Ok(reply) => self.describe(&tasks, &caller, reply).await,
+                            Err(error) => Ok(task_error(error)),
+                        }
+                    }
+                    None => Ok(missing_task_id(input.action)),
+                },
+                Action::Cancel => match input.task_id.clone() {
+                    Some(task_id) => {
+                        let caller = self
+                            .caller(&tasks, &task_id, GrantMode::Write, &cancel)
+                            .await;
+                        match tasks
+                            .cancel_as(caller.clone(), crate::TaskCancel { task_id }, cancelled)
+                            .await
+                        {
+                            Ok(reply) => self.describe(&tasks, &caller, reply).await,
+                            Err(error) => Ok(task_error(error)),
+                        }
+                    }
+                    None => Ok(missing_task_id(input.action)),
+                },
             }
         })
     }
@@ -271,6 +318,7 @@ impl ToolHandler for ModalityTool {
 impl ModalityTool {
     async fn submit(
         &self,
+        tasks: &ModalityTasks,
         input: Input,
         cancel: &CancellationToken,
         cancelled: CancelledFn,
@@ -289,26 +337,72 @@ impl ModalityTool {
             category,
             operation,
             params: input.params.unwrap_or_else(|| json!({})),
-            files,
+            files: Vec::new(),
             model: input.model,
             node: input.node,
             client_task_id: input.client_task_id,
         };
-        match self.tasks.submit(request, cancelled).await {
-            Ok(reply) => self.describe(reply).await,
+        let caller = Caller::Session(self.scope.session_id().clone());
+        match tasks
+            .submit_as(caller.clone(), request, files, cancelled)
+            .await
+        {
+            Ok(reply) => self.describe(tasks, &caller, reply).await,
             Err(error) => Ok(task_error(error)),
         }
+    }
+
+    /// The caller for one task: this Session, or `Granted` when its file facts
+    /// admit the task directory for `mode` (Modality A.3, #2242).
+    async fn caller(
+        &self,
+        tasks: &ModalityTasks,
+        task_id: &str,
+        mode: GrantMode,
+        cancel: &CancellationToken,
+    ) -> Caller {
+        let granted = async {
+            let Some(directory) = tasks.task_directory(task_id).await else {
+                return false;
+            };
+            let Some(facts) = self.ctx.get_at(&self.facts) else {
+                return false;
+            };
+            let (access, mode) = match mode {
+                GrantMode::Read => (FileAccess::ReadOnly, GrantMode::Read),
+                GrantMode::Write => (FileAccess::WorkspaceReadWrite, GrantMode::Write),
+            };
+            facts
+                .0
+                .facts(
+                    &self.scope.session_id(),
+                    access,
+                    &directory,
+                    mode,
+                    cancel.clone(),
+                )
+                .await
+                .is_ok_and(|facts| facts.grant)
+        }
+        .await;
+        if granted {
+            return Caller::Granted;
+        }
+        Caller::Session(self.scope.session_id().clone())
     }
 
     /// One local input: its path is settled against the Session's working
     /// directory and must fall inside the Session's file-access facts, so a
     /// file outside the authorized roots (a symlink out included) is refused
-    /// before anything leaves this process (ADR 014).
+    /// before anything leaves this process (ADR 014). The open is the one the
+    /// authorization was decided on: the identity taken before the facts are
+    /// asked for is compared with the opened handle, so a file replaced in
+    /// between is refused instead of imported.
     async fn input_file(
         &self,
         file: &FileInput,
         cancel: &CancellationToken,
-    ) -> Result<crate::TaskInput, String> {
+    ) -> Result<AdmittedInput, String> {
         let cwd = PathBuf::from(
             &self
                 .scope
@@ -324,6 +418,9 @@ impl ModalityTool {
             cwd.join(path)
         };
         let path = tokio::fs::canonicalize(&path)
+            .await
+            .map_err(|error| format!("{} cannot be read: {error}", file.path))?;
+        let before = tokio::fs::metadata(&path)
             .await
             .map_err(|error| format!("{} cannot be read: {error}", file.path))?;
         let Some(facts) = self.ctx.get_at(&self.facts) else {
@@ -344,23 +441,36 @@ impl ModalityTool {
             .await
             .map_err(|error| format!("File access could not be read: {error}"))?;
         refuse_outside(&path, &file.path, &facts)?;
-        Ok(crate::TaskInput {
+        let opened = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || open_verified(&path))
+                .await
+                .map_err(|error| format!("{} cannot be read: {error}", file.path))?
+                .map_err(|error| format!("{} cannot be read: {error}", file.path))?
+        };
+        let unchanged = same_file(&opened, &before)
+            .map_err(|error| format!("{} cannot be read: {error}", file.path))?;
+        if !unchanged {
+            return Err(format!(
+                "{} changed while it was being authorized; submit again",
+                file.path
+            ));
+        }
+        Ok(AdmittedInput {
             name: file.name.clone(),
             media_type: file.media_type.clone(),
-            data_base64: None,
-            node_path: Some(
-                path.to_str()
-                    .ok_or_else(|| format!("{} is not UTF-8", file.path))?
-                    .to_owned(),
-            ),
+            file: opened,
         })
     }
 
     /// One task record as the model reads it: identity, state, executor,
     /// remote facts, the result files' real paths and the transcription or
-    /// OCR text.
+    /// OCR text. The same identity and file list go to `structuredContent`,
+    /// which a client reads without parsing the text and without a shell.
     async fn describe(
         &self,
+        tasks: &ModalityTasks,
+        caller: &Caller,
         reply: crate::TaskReply,
     ) -> Result<ToolResult, dim_agent_capabilities::host::HostError> {
         let record = reply.task;
@@ -397,14 +507,17 @@ impl ModalityTool {
             let _ = writeln!(out, "error: {}: {}", error.code, error.message);
         }
         let mut text_file = None;
+        let mut files = Vec::new();
         if let Some(result) = &record.result {
             for file in &result.files {
-                let path = match self
-                    .tasks
-                    .export(TaskExport {
-                        task_id: record.task_id.clone(),
-                        name: file.name.clone(),
-                    })
+                let path = match tasks
+                    .export_as(
+                        caller.clone(),
+                        TaskExport {
+                            task_id: record.task_id.clone(),
+                            name: file.name.clone(),
+                        },
+                    )
                     .await
                 {
                     Ok(source) => source.path,
@@ -413,6 +526,11 @@ impl ModalityTool {
                 if file.media_type.starts_with("text/") {
                     text_file.get_or_insert(path.clone());
                 }
+                files.push(json!({
+                    "name": file.name,
+                    "mediaType": file.media_type,
+                    "bytes": file.bytes,
+                }));
                 let _ = writeln!(
                     out,
                     "file: {} {} {} bytes {path}",
@@ -442,26 +560,33 @@ impl ModalityTool {
                 out.push('\n');
             }
         }
-        Ok(ToolResult::text(out))
+        let mut tool_result = ToolResult::text(out);
+        tool_result.structured_content = json!({
+            "taskId": record.task_id,
+            "state": state_name(record.state),
+            "files": files,
+        })
+        .as_object()
+        .cloned();
+        Ok(tool_result)
     }
 }
 
-fn status(input: &Input) -> crate::TaskStatus {
-    crate::TaskStatus {
-        task_id: input.task_id.clone().unwrap_or_default(),
-    }
+/// A missing task id is invalid input, not an unknown task.
+fn missing_task_id(action: Action) -> ToolResult {
+    ToolResult::error(format!(
+        "invalid_input: {} needs taskId",
+        action_name(action)
+    ))
 }
 
-fn wait(input: &Input) -> crate::TaskWait {
-    crate::TaskWait {
-        task_id: input.task_id.clone().unwrap_or_default(),
-        timeout_ms: input.timeout_ms,
-    }
-}
-
-fn cancel_request(input: &Input) -> crate::TaskCancel {
-    crate::TaskCancel {
-        task_id: input.task_id.clone().unwrap_or_default(),
+fn action_name(action: Action) -> &'static str {
+    match action {
+        Action::Capabilities => "capabilities",
+        Action::Submit => "submit",
+        Action::Status => "status",
+        Action::Wait => "wait",
+        Action::Cancel => "cancel",
     }
 }
 

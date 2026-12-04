@@ -145,9 +145,13 @@ export interface ModalityCategory {
 /** The one shape `capabilities` and `modality.capabilities` answer. */
 export interface ModalitySnapshot { revision: string; categories: ModalityCategory[] }
 export type ModalityTaskState = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
-/** A task record (format version 1): Modality's own, with every write's `revision`. */
+/**
+ * A task record (format 1 or 2): Modality's own, with every write's `revision`.
+ * A Session submission writes format 2 and names that Session; a management
+ * submission writes format 1 and omits `session_id`.
+ */
 export interface ModalityTaskRecord {
-  version: number; task_id: string; client_task_id?: string | null; revision: number;
+  version: number; task_id: string; client_task_id?: string | null; session_id?: string | null; revision: number;
   category: string; operation: string;
   executor: { kind: 'provider'; provider: ModelId; adapter: string } |
     { kind: 'host'; node?: string | null; target: { providerId: string; modelId: string }; confined?: boolean | null };
@@ -168,22 +172,24 @@ export interface ModalityTasksError extends Error {
 }
 /** Process service `modalityTasks`: the task operations, owned by Modality, and the
  * availability snapshot. A submission takes input files as their absolute paths and
- * never copies a result; `wait` reaches a terminal record or its timeout. */
+ * never copies a result; `wait` reaches a terminal record or its timeout. A task
+ * belongs to the Session that submitted it; `list` may omit its request, and a
+ * method that can wait takes the caller's cancellation function. */
 export interface ModalityTasks {
-  capabilities(cancelled?: () => Promise<void>): Promise<ModalitySnapshot>;
+  capabilities(cancelled: () => Promise<void>): Promise<ModalitySnapshot>;
   submit(request: {
     category: string; operation: string; params?: JsonObject;
     files?: { name: string; media_type: string; data_base64?: string | null; node_path?: string | null }[];
     model?: ModelId | null; node?: string | null; client_task_id?: string | null;
-  }, cancelled?: () => Promise<void>): Promise<{ task: ModalityTaskRecord }>;
+  }, cancelled: () => Promise<void>): Promise<{ task: ModalityTaskRecord }>;
   status(request: { task_id: string }): Promise<{ task: ModalityTaskRecord }>;
   list(request?: { state?: string | null; category?: string | null; limit?: number | null; after?: string | null }):
     Promise<{ tasks: ModalityTaskRecord[]; next?: string | null }>;
-  wait(request: { task_id: string; timeout_ms?: number | null }, cancelled?: () => Promise<void>):
+  wait(request: { task_id: string; timeout_ms?: number | null }, cancelled: () => Promise<void>):
     Promise<{ task: ModalityTaskRecord }>;
-  cancel(request: { task_id: string }, cancelled?: () => Promise<void>): Promise<{ task: ModalityTaskRecord }>;
+  cancel(request: { task_id: string }, cancelled: () => Promise<void>): Promise<{ task: ModalityTaskRecord }>;
   export(request: { task_id: string; name: string }): Promise<ModalityTaskFileSource>;
-  result(request: { task_id: string; name: string; offset?: number; length: number }, cancelled?: () => Promise<void>):
+  result(request: { task_id: string; name: string; offset?: number; length: number }, cancelled: () => Promise<void>):
     Promise<{ data_base64: string; eof: boolean }>;
 }
 
