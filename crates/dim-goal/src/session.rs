@@ -4,7 +4,7 @@
 //! reads Goal's state to admit a change. `get` queries the committed Goal fields
 //! independently of the transcript window.
 
-use crate::branch::{Change, Changes};
+use crate::branch::Change;
 use crate::text::{self, OBJECTIVE_LIMIT, SUMMARY_LIMIT};
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
@@ -13,7 +13,7 @@ use dim_agent_capabilities::{
     timeline_tree::TimelineTree,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
-use dim_agent_runtime::{Names, SessionScope, TimelineKey};
+use dim_agent_runtime::{AgentError, LineCall, Names, RouteError, SessionScope};
 use dim_agent_types::{ToolCall, ToolDefinition, ToolResult, ToolSource};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -27,18 +27,16 @@ pub struct GoalSession {
     methods: Key<SessionMethods>,
     guide: Key<GuideEntries>,
     identity: Key<SessionScope>,
-    changes: Changes,
 }
 
 impl GoalSession {
-    pub fn new(names: &Names<'_>, changes: Changes) -> rutis::Result<Self> {
+    pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             tree: names.key()?,
             tools: names.key()?,
             methods: names.key()?,
             guide: names.key()?,
             identity: names.key()?,
-            changes,
         })
     }
 }
@@ -86,16 +84,11 @@ impl DynPlugin for GoalSession {
                         file_changes: None,
                     },
                     handler: Arc::new(GoalUpdate {
-                        changes: self.changes.clone(),
                         identity: identity.clone(),
                     }),
                 },
             )?;
-            let owner = Arc::new(Owner {
-                tree,
-                identity,
-                changes: self.changes.clone(),
-            });
+            let owner = Arc::new(Owner { tree, identity });
             methods.register(
                 ctx,
                 "session.goal",
@@ -115,30 +108,9 @@ impl DynPlugin for GoalSession {
                     Box::pin(async move {
                         if method == "session.goal.get" {
                             let id = owner.branch_of(&params)?;
+                            let read = read_goal(&owner.tree, &owner.identity, id, &cancel);
                             return tokio::select! {
-                                result = async {
-                                    match owner.tree.line(id.clone()) {
-                                        // A line that ended keeps no live owner: its
-                                        // committed Goal is read from history.
-                                        Ok(entry)
-                                            if entry.state
-                                                != dim_agent_runtime::BranchDirectoryState::Open =>
-                                        {
-                                            crate::read::current(&owner.tree, &id, &cancel).await
-                                        }
-                                        Ok(_) => {
-                                            let key = TimelineKey {
-                                                session_id: owner.identity.session_id().clone(),
-                                                branch_id: id,
-                                            };
-                                            owner.changes.current(&key).await
-                                        }
-                                        Err(dim_agent_runtime::AgentError::UnknownBranch(_)) => {
-                                            crate::read::current(&owner.tree, &id, &cancel).await
-                                        }
-                                        Err(error) => Err(error),
-                                    }
-                                } => reply(result?),
+                                result = read => reply(result?),
                                 _ = cancel.cancelled() => Err(RpcError::interrupted()),
                             };
                         }
@@ -154,7 +126,6 @@ impl DynPlugin for GoalSession {
 struct Owner {
     tree: Arc<TimelineTree>,
     identity: Arc<SessionScope>,
-    changes: Changes,
 }
 
 impl Owner {
@@ -226,19 +197,62 @@ impl Owner {
         // The branch is checked through the tree first, so a missing or ended
         // branch answers as it does to every other write.
         self.tree.line(branch.clone()).map_err(RpcError::from)?;
-        let sequence = self
-            .changes
-            .change(
-                &TimelineKey {
-                    session_id: self.identity.session_id().clone(),
-                    branch_id: branch,
-                },
-                change,
-            )
+        let written = serde_json::to_value(&change).expect("a change is data");
+        let read = goal_line(&self.identity, &branch, "change", vec![written])
             .await
             .map_err(RpcError::from)?;
+        let sequence = serde_json::from_value::<u64>(read.unwrap_or_default())
+            .map_err(|error| RpcError::wire(-32603, error.to_string()))?;
         reply(json!({ "sequence": sequence }))
     }
+}
+
+/// What `session.goal.get` answers for `id`: the face of a line that is open,
+/// and the committed Goal of one that ended or is gone. A line the call read
+/// as open, whose end commits before its routed lookup, answers the same.
+async fn read_goal(
+    tree: &Arc<TimelineTree>,
+    identity: &Arc<SessionScope>,
+    id: String,
+    cancel: &CancellationToken,
+) -> Result<dim_agent_types::GoalRead, AgentError> {
+    match tree.line(id.clone()) {
+        // A line that ended keeps no live owner: its committed Goal is read
+        // from history.
+        Ok(entry) if entry.state != dim_agent_runtime::BranchDirectoryState::Open => {
+            crate::read::current(tree, &id, cancel).await
+        }
+        Ok(_) => match goal_line(identity, &id, "read", vec![]).await {
+            Err(AgentError::BranchEnded(_)) => crate::read::current(tree, &id, cancel).await,
+            result => result.and_then(|read| {
+                serde_json::from_value::<dim_agent_types::GoalRead>(read.unwrap_or_default())
+                    .map_err(|error| AgentError::fault("goalLine", error.to_string()))
+            }),
+        },
+        Err(AgentError::UnknownBranch(_)) => crate::read::current(tree, &id, cancel).await,
+        Err(error) => Err(error),
+    }
+}
+
+/// One operation of `goalLine`, the branch part's data face (ADR 027): the
+/// routed call reaches the face the branch's instance serves, and the reply
+/// reads back as the operation's data. A face the line does not serve answers
+/// as the reloading generation it replaces.
+async fn goal_line(
+    scope: &SessionScope,
+    branch: &str,
+    method: &str,
+    args: Vec<Value>,
+) -> Result<Option<Value>, AgentError> {
+    scope
+        .line_call(LineCall::new(branch, "goalLine", method, args))
+        .await
+        .map_err(|error| match error {
+            RouteError::NoService { service } if service == "goalLine" => {
+                AgentError::Reloading("Goal".into())
+            }
+            error => AgentError::from(error),
+        })
 }
 
 /// The branch a change names: what the call's `branchId` holds, or none when
@@ -262,7 +276,6 @@ fn text_value(value: Option<&Value>, limit: usize) -> Option<String> {
 /// for the (record, trigger) batch on the calling branch, and confirm the
 /// write.
 struct GoalUpdate {
-    changes: Changes,
     identity: Arc<SessionScope>,
 }
 
@@ -286,17 +299,8 @@ impl ToolHandler for GoalUpdate {
                 completed: status == "completed",
                 summary,
             };
-            match self
-                .changes
-                .change(
-                    &TimelineKey {
-                        session_id: self.identity.session_id().clone(),
-                        branch_id: context.branch_id,
-                    },
-                    change,
-                )
-                .await
-            {
+            let written = serde_json::to_value(&change).expect("a change is data");
+            match goal_line(&self.identity, &context.branch_id, "change", vec![written]).await {
                 Ok(_) => Ok(ToolResult::text(format!("goal_update recorded: {status}."))),
                 Err(error) => Ok(ToolResult::error(error.to_string())),
             }

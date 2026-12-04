@@ -12,10 +12,10 @@ Goal 属于一条分支。Session 部件注册命令和工具，branch 部件拥
 
 | 部件 | 依赖和职责 |
 | --- | --- |
-| GoalSession | TimelineTree、ToolRegistry、SessionMethods、GuideEntries、SessionIdentity；注册 goal_update、session.goal 和模型 guide。入口按 Session 与 branch 身份路由本插件拥有的 branch 处理句柄，不持有分支业务状态。 |
+| GoalSession | TimelineTree、ToolRegistry、SessionMethods、GuideEntries、SessionScope；注册 goal_update、session.goal 和模型 guide。入口校验参数后经 sessionScope 的 lineCall 路由到本线的 goalLine 数据面，不持有分支业务状态。 |
 | GoalBranch | Dispatcher、Timeline、BranchLifecycle、SessionLifecycle、TimelineTree、Settings；拥有状态、决定、业务事件和自己的任务。 |
 
-分支内写业务状态用声明的 timeline；普通 continuation 和评估分支操作沿用原输入/TimelineTree 服务。没有新公共分支服务、Store 依赖或恢复协调模块。部件在 apply 注册清理及服务，实际消费和任务遵守 activated/closing；关闭完成必要终态后才移除服务。
+分支内写业务状态用声明的 timeline；普通 continuation 和评估分支操作沿用原输入/TimelineTree 服务。goalLine 是本插件自有的分支数据面（#2033），只为 Session 部件和 goal_update 工具经 lineCall 服务：它不产生公开 TypeScript 声明，npm/branch-services.d.ts 不变。没有 Store 依赖或恢复协调模块。部件在 apply 注册清理及服务，实际消费和任务遵守 activated/closing；关闭完成必要终态后才移除服务。
 
 maxContinuations 仍是 Settings 的 goal 源中的可选业务字段，范围 1..=1000，缺失表示无限额。每次决定通过 Settings 读取；不增加默认限额、缓存或重载配置机制。
 
@@ -272,4 +272,4 @@ active 协议文本与 guide 的变更必须用产品请求验证：重载后普
 
 ## Appendix G. Rust binding
 
-沿用 GoalSession/GoalBranch、原 Changes 身份路由、TypedPlugin、ctx.effect、TaskTracker、CancellationToken、Settings、Dispatcher::consume 和现有 TimelineQuery。一个 Goal 业务状态定义用于生产与读取；text.rs 负责唯一模型文本转换。append_batch 构造的内部输入在 Goal 边界校验并赋予 submission ID，不新增通用写入包装或数据库能力。具体文件拆分不构成新增需求。
+沿用 GoalSession/GoalBranch、goalLine 数据面路由（#[rutis::service]，[ADR 027](../../adr/027-cross-scope-access-by-id.md)）、TypedPlugin、ctx.effect、TaskTracker、CancellationToken、Settings、Dispatcher::consume 和现有 TimelineQuery。一个 Goal 业务状态定义用于生产与读取；text.rs 负责唯一模型文本转换。append_batch 构造的内部输入在 Goal 边界校验并赋予 submission ID，不新增通用写入包装或数据库能力。具体文件拆分不构成新增需求。

@@ -9,7 +9,7 @@ use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::{
     AgentError, BoxFuture, BranchLifecycle, BranchOptions, Dispatcher, Names, QueryComparison,
     QueryFilter, QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage, QueryPick,
-    QuerySelect, QuerySpec, QueryValue, SessionLifecycle, Timeline, TimelineKey, TimelineQuery,
+    QuerySelect, QuerySpec, QueryValue, SessionLifecycle, Timeline, TimelineQuery,
     TimelineQueryDirection, TimelineQueryScope,
 };
 use dim_agent_types::{
@@ -19,11 +19,11 @@ use dim_agent_types::{
 use dim_app_server::settings::{Settings, SettingsScope};
 use rutis::Ctx;
 use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     num::NonZeroU64,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::watch;
@@ -41,9 +41,13 @@ const CLOSING_GRACE: Duration = Duration::from_millis(250);
 
 /// One change Goal's callers ask for (D3). The branch part writes its trigger
 /// and the record that states it as one atomic batch, so the first model
-/// request a change drives already carries its record (R5).
-#[derive(Clone)]
-pub(crate) enum Change {
+/// request a change drives already carries its record (R5). As `goalLine`'s
+/// `change` argument it is data: the Session part's validated command crosses
+/// the face unchanged (ADR 027). Each variant's `op` names the command the
+/// `session.goal` method of the same name writes.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum Change {
     Set {
         objective: String,
         judge: text::Judge,
@@ -79,56 +83,26 @@ impl Change {
     }
 }
 
-/// The loaded branch Owners, by Session and branch identity. The process plugin hands the same
-/// table to its Session part and its branch parts, so a `session.goal.*` call
-/// or the `goal_update` tool reaches the branch's Owner, which composes the
-/// record, without a service (ADR 002 D3).
-#[derive(Clone, Default)]
-pub(crate) struct Changes {
-    owners: Arc<Mutex<BTreeMap<TimelineKey, Weak<Owner>>>>,
+/// Goal's branch data face (ADR 027): the Session part and the `goal_update`
+/// tool reach the branch's Owner only through these operations, by `lineCall`,
+/// never through a Rust handle. The face is the plugin's own: its name never
+/// leaves the catalog, so `npm/branch-services.d.ts` declares none of it
+/// (#2033).
+pub struct GoalLine {
+    owner: Arc<Owner>,
 }
 
-impl Changes {
-    pub(crate) async fn current(&self, key: &TimelineKey) -> Result<GoalRead, AgentError> {
-        let owner = self
-            .owners
-            .lock()
-            .unwrap()
-            .get(key)
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| AgentError::Reloading("Goal".into()))?;
-        owner.current().await
+#[rutis::service]
+impl GoalLine {
+    /// The branch's current Goal, read from the fold after it caught up with
+    /// the committed head: what `session.goal.get` answers for a live line.
+    pub async fn read(&self) -> Result<GoalRead, AgentError> {
+        self.owner.current().await
     }
-    /// Writes `change` on `branch` through its Owner and returns the
-    /// trigger's sequence.
-    pub(crate) async fn change(
-        &self,
-        key: &TimelineKey,
-        change: Change,
-    ) -> Result<u64, AgentError> {
-        let owner = self
-            .owners
-            .lock()
-            .unwrap()
-            .get(key)
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| AgentError::Reloading("Goal".into()))?;
-        owner.change(change).await
-    }
-    /// Registers `owner` for its branch; the returned handle withdraws it.
-    fn register(&self, key: TimelineKey, owner: &Arc<Owner>) -> Weak<Owner> {
-        let weak = Arc::downgrade(owner);
-        self.owners.lock().unwrap().insert(key, weak.clone());
-        weak
-    }
-    fn withdraw(&self, key: &TimelineKey, owner: &Weak<Owner>) {
-        let mut owners = self.owners.lock().unwrap();
-        if owners
-            .get(key)
-            .is_some_and(|entry| Weak::ptr_eq(entry, owner))
-        {
-            owners.remove(key);
-        }
+    /// Writes `change` as the atomic batch of its record and trigger and
+    /// answers the trigger's sequence.
+    pub async fn change(&self, change: Change) -> Result<u64, AgentError> {
+        self.owner.change(change).await
     }
 }
 
@@ -180,11 +154,10 @@ pub struct GoalBranch {
     phase: Key<BranchLifecycle>,
     session: Key<SessionLifecycle>,
     texts: Arc<GoalTexts>,
-    changes: Changes,
 }
 
 impl GoalBranch {
-    pub fn new(names: &Names<'_>, texts: Arc<GoalTexts>, changes: Changes) -> rutis::Result<Self> {
+    pub fn new(names: &Names<'_>, texts: Arc<GoalTexts>) -> rutis::Result<Self> {
         Ok(Self {
             dispatcher: names.key()?,
             timeline: names.key()?,
@@ -195,7 +168,6 @@ impl GoalBranch {
             phase: names.key()?,
             session: names.key()?,
             texts,
-            changes,
         })
     }
 }
@@ -253,13 +225,7 @@ impl DynPlugin for GoalBranch {
                 state: Mutex::new(State::default()),
                 write: tokio::sync::Mutex::new(()),
             });
-            let key = TimelineKey {
-                session_id: lifecycle.session_id().clone(),
-                branch_id: lifecycle.branch_id().clone(),
-            };
-            let registered = self.changes.register(key.clone(), &owner);
             let cleanup = owner.clone();
-            let changes = self.changes.clone();
             ctx.effect(move || async move {
                 cleanup.stop.cancel();
                 cleanup.work.close();
@@ -267,7 +233,6 @@ impl DynPlugin for GoalBranch {
                 cleanup.tasks.close();
                 cleanup.tasks.wait().await;
                 cleanup.pause_closing().await?;
-                changes.withdraw(&key, &registered);
                 Ok(())
             })?;
             let closing = owner.clone();
@@ -340,6 +305,12 @@ impl DynPlugin for GoalBranch {
             // The rebuild has returned and every fact it held is folded, so a
             // change can compose from the complete fold (R6.2).
             owner.ready.send_replace(true);
+            // The face in the instance this copy runs in: the exposer serves a
+            // service type there as its name, which a `lineCall` reaches.
+            ctx.provide_at(
+                rutis::host::Key::<GoalLine>::of().instance(rutis::host::CtxHost::instance(ctx)),
+                Arc::new(GoalLine { owner }),
+            )?;
             Ok(Effect::Done)
         })
     }
