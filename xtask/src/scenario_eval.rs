@@ -8449,10 +8449,9 @@ async fn drive(
                         if event["type"] == "branch"
                             && event["name"] == "create"
                             && let Some(branch) = event["data"]["branch"].as_str()
+                            && branches.insert(branch.to_owned())
                         {
-                            if branches.insert(branch.to_owned()) {
-                                phases.insert(branch.to_owned(), LinePhase::Creating);
-                            }
+                            phases.insert(branch.to_owned(), LinePhase::Creating);
                         }
                         if event["type"] == "branch" && event["name"] == "start" {
                             // The line opened: it is a line of the Session now,
