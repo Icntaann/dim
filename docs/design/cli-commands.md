@@ -31,7 +31,12 @@ Collapsed tool groups retain their existing header and member cards. The header
 appends the first program name of each shell call, without arguments, executable
 paths, script bodies or output. Names stay in first-call order, with repetitions
 counted (`python ×2, rg`), including shell calls classified as reads or searches.
-The header remains one terminal row. Scrollback tool headers and their child
+A group whose only call is a command card with a nonblank `title` leads with that
+title's first line and keeps the program name after it (`✓ Run CLI tests ·
+cargo`); its expanded header shows the title alone (`✓ Run CLI tests`). A group
+of several calls, or a batch that mixes a command with other tools, keeps the
+aggregate phrase and the program-name list. The
+header remains one terminal row. Scrollback tool headers and their child
 rows show no disclosure arrows in any detail mode; compaction rows follow the
 same rule. Their details remain controlled by `/tools` and Settings, not by
 clicking individual rows. Fullscreen retains its interactive disclosures,
@@ -39,15 +44,38 @@ including when a header is truncated.
 Returning to scrollback restores compaction bodies to the tool-detail preference.
 Other tools retain their existing header summaries. Summary
 adds one row per call, in call order, naming its tool and input target or command,
-without output, diffs or script bodies. Each row truncates to one terminal row;
+without output, diffs or script bodies. A shell call with a nonblank `title`
+shows the title's first line instead of the command preview. Each row truncates
+to one terminal row;
 a multiline command shows its first nonblank line followed by `…`. Expanded
-retains the full tool details. These are the scrollback forms; fullscreen uses
+retains the full tool details, and its command rows keep the real command. These
+are the scrollback forms; fullscreen uses
 the same preference as a default for independently expandable nodes.
 
 ```text
 Scrollback                         Fullscreen
 ✓ Ran 1 command · du                ▸ ✓ Ran 1 command
 ✓ Context compacted                ✓ Context compacted ▸
+```
+
+A single titled command card:
+
+```text
+Scrollback, collapsed
+✓ Run CLI tests · cargo
+
+Scrollback, expanded
+✓ Run CLI tests
+  $ cargo test -p dim-cli --lib
+      ...test output...
+
+Fullscreen, collapsed
+▸ ✓ Run CLI tests
+
+Fullscreen, expanded
+▾ ✓ Run CLI tests
+  ▾ $ cargo test -p dim-cli --lib
+      ...test output...
 ```
 
 In fullscreen, collapsed closes the batch; summary opens its call list with
