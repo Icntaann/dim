@@ -153,6 +153,7 @@ enum Rewrite {
     None,
     Business(BranchCreateAt, String),
     Identity(String),
+    Title(String),
 }
 #[derive(Default)]
 struct Probe {
@@ -319,6 +320,7 @@ impl DynPlugin for ProbePlugin {
                             data.prompt = prompt.clone();
                         }
                         Rewrite::Identity(id) => data.branch = id.clone(),
+                        Rewrite::Title(title) => data.title = Some(title.clone()),
                     }
                     Ok(event)
                 },
@@ -3261,6 +3263,69 @@ async fn close_releases_an_unconsumed_create_without_waiting_for_dispatch() {
         BranchCreateFailedData::Cancelled { reason, .. }
             if reason == "branch creation cancelled"
     ));
+    soon(agent.close()).await.unwrap();
+}
+
+/// #2550: a `before` may rewrite a creation's title. The fact and the
+/// directory carry the final value, and a final title that names no single
+/// line is refused before either exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewritten_title_is_validated_before_the_fact_and_names_the_line() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap().len();
+    *probe.rewrite.lock().unwrap() = Rewrite::Title("a\nb".into());
+    let refused = session.branch("main".into(), 0, options("candidate")).await;
+    match refused {
+        Err(AgentError::InvalidInput(message)) => assert_eq!(
+            message,
+            "branch title must be a single non-empty line of at most 120 characters"
+        ),
+        other => panic!("a two-line rewritten title was not refused: {other:?}"),
+    }
+    let after = branch_events(&session, "main", ..).await.unwrap();
+    assert_eq!(
+        after.len(),
+        events,
+        "a refused rewritten title writes no fact: {after:#?}"
+    );
+    assert!(
+        session
+            .branches()
+            .iter()
+            .all(|info| info.parent.as_deref() != Some("main")),
+        "a refused rewritten title reserves no line"
+    );
+    *probe.rewrite.lock().unwrap() = Rewrite::Title("ci watch".into());
+    let child = soon(session.branch("main".into(), 0, options("candidate")))
+        .await
+        .unwrap();
+    let create = create_event(&branch_events(&session, "main", ..).await.unwrap());
+    assert!(
+        matches!(&create.kind, EventKind::BranchCreate(data) if data.title.as_deref() == Some("ci watch")),
+        "the fact carries the rewritten title: {create:#?}"
+    );
+    let info = session
+        .branches()
+        .into_iter()
+        .find(|info| info.id == child)
+        .expect("the created line's directory record");
+    assert_eq!(info.title.as_deref(), Some("ci watch"));
+    let local = branch_events(&session, &child, ..).await.unwrap();
+    let opening = local
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::InputMessage(_)))
+        .expect("the line's first input");
+    assert!(
+        matches!(&opening.kind, EventKind::InputMessage(data) if matches!(
+            data.user.as_ref().map(|user| user.content.as_slice()),
+            Some([ContentBlock::Text { text }]) if text == "candidate"
+        )),
+        "the line opens with the caller's prompt, not the title: {opening:#?}"
+    );
     soon(agent.close()).await.unwrap();
 }
 

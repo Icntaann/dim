@@ -2747,14 +2747,6 @@ impl TimelineTree {
         open: Option<ToolOpen>,
     ) -> BoxFuture<'_, Result<Branch>> {
         Box::pin(async move {
-            if let Some(title) = options.title.as_deref()
-                && !dim_agent_types::is_valid_branch_title(title)
-            {
-                return Err(AgentError::InvalidInput(format!(
-                    "branch title must be a single non-empty line of at most {} characters",
-                    dim_agent_types::BRANCH_TITLE_LIMIT
-                )));
-            }
             if self.state.lock().unwrap().ended.contains_key(&parent) {
                 return Err(AgentError::BranchEnded(parent.clone()));
             }
@@ -2805,6 +2797,16 @@ impl TimelineTree {
                     let EventKind::BranchCreate(final_data) = &event.kind else {
                         unreachable!("before preserves kind")
                     };
+                    // A registered `before` may rewrite the creation, so the
+                    // fact carries the title checked here, not the caller's.
+                    if let Some(title) = final_data.title.as_deref()
+                        && !dim_agent_types::is_valid_branch_title(title)
+                    {
+                        return Err(AgentError::InvalidInput(format!(
+                            "branch title must be a single non-empty line of at most {} characters",
+                            dim_agent_types::BRANCH_TITLE_LIMIT
+                        )));
+                    }
                     let branch_point = match final_data.at {
                         BranchCreateAt::Create {} => event.sequence,
                         BranchCreateAt::Sequence { sequence } if sequence < event.sequence => {
