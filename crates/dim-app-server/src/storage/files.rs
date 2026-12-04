@@ -137,7 +137,6 @@ pub(super) fn valid_name(name: &str) -> bool {
 }
 
 /// Written once, read-only: a guard against `write` and `edit`, not isolation.
-#[cfg(unix)]
 fn session_exists(connection: &Connection, session_id: &str) -> rusqlite::Result<bool> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE session_id = ?1)",

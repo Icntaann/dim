@@ -502,7 +502,7 @@ pub async fn write_result_from(
             length: dim_app_server::plugin_files::PAGE_BYTES,
         })
         .await?;
-    let Some(_) = first.data else {
+    let Some(data) = first.data else {
         return Err(StoreError::Invalid("the result source is missing".into()));
     };
     if cap.is_some_and(|cap| first.size > cap) {
@@ -510,6 +510,15 @@ pub async fn write_result_from(
             "the result source exceeds its size limit".into(),
         ));
     }
+    let whole = if first.size <= dim_app_server::plugin_files::PAGE_BYTES || first.eof {
+        Some(
+            data.decode()
+                .map_err(|error| PluginFileError::Io(error.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let whole = Arc::new(Mutex::new(whole));
     let digest = Digest::default();
     let counted = digest.clone();
     let files_ref = files.clone();
@@ -526,7 +535,16 @@ pub async fn write_result_from(
                 let page = page.clone();
                 let digest = counted.clone();
                 let files_ref = files_ref.clone();
+                let whole = whole.clone();
                 Box::pin(async move {
+                    if let Some(bytes) = whole.lock().unwrap().take() {
+                        if bytes.is_empty() {
+                            return Ok(None);
+                        }
+                        digest.update(&bytes);
+                        *page.lock().unwrap() = bytes.len() as u64;
+                        return Ok(Some(Bytes::new(&bytes)));
+                    }
                     let at = *page.lock().unwrap();
                     let reply = files_ref
                         .read(dim_app_server::plugin_files::Read {
