@@ -2041,6 +2041,22 @@ impl TimelineTree {
         };
         Ok(dim_agent_types::branch_title(title, prompt))
     }
+    /// Names a directory row written before rows carried names, at one of the
+    /// points a restore keeps the line: open, ended, or closed as a copied
+    /// line. A row the restore drops never reaches this call, so its creation
+    /// body stays unread.
+    async fn ensure_title(&self, info: &mut TimelineInfo) -> Result<()> {
+        if info.title.is_none()
+            && let Some(parent) = info.parent.clone()
+        {
+            let at = info
+                .create_anchor
+                .expect("validated child creation position");
+            info.title = Some(self.recorded_title(&parent, at).await?);
+            self.step_finished().await;
+        }
+        Ok(())
+    }
     /// The stored head of an ended line, `None` for an open, ending or unknown
     /// one.
     fn ended_head(&self, id: &str) -> Option<u64> {
@@ -3332,12 +3348,6 @@ impl TimelineLifecycle for TimelineTree {
                     .expect("ordered branch directory")
                     .clone();
                 let mut next: TimelineInfo = stored.info.into();
-                let creation = next.parent.clone().map(|parent| {
-                    let at = next
-                        .create_anchor
-                        .expect("validated child creation position");
-                    (parent, at)
-                });
                 let terminal = if let Some(parent) = &next.parent {
                     let head = self.head(parent).unwrap_or(0);
                     let terminal = self.child_terminal(parent, &next.id, head).await?;
@@ -3347,11 +3357,7 @@ impl TimelineLifecycle for TimelineTree {
                     None
                 };
                 if let Some(ChildTerminal::Ended(end_event)) = terminal {
-                    if next.title.is_none() {
-                        let (parent, at) = creation.clone().expect("ended child creation");
-                        next.title = Some(self.recorded_title(&parent, at).await?);
-                        self.step_finished().await;
-                    }
+                    self.ensure_title(&mut next).await?;
                     self.state.lock().unwrap().ended.insert(
                         next.id.clone(),
                         EndedLine {
@@ -3376,13 +3382,7 @@ impl TimelineLifecycle for TimelineTree {
                             self.lifecycle(&next.id, stored.sequence).await?;
                         self.step_finished().await;
                         if opening.is_some() {
-                            if next.title.is_none() {
-                                let at = next
-                                    .create_anchor
-                                    .expect("validated child creation position");
-                                next.title = Some(self.recorded_title(&parent, at).await?);
-                                self.step_finished().await;
-                            }
+                            self.ensure_title(&mut next).await?;
                             self.state.lock().unwrap().ended.insert(
                                 next.id.clone(),
                                 EndedLine {
@@ -3396,12 +3396,6 @@ impl TimelineLifecycle for TimelineTree {
                     remaining.remove(&next.id);
                     inactive.insert(next.id);
                     continue;
-                }
-                if next.title.is_none()
-                    && let Some((parent, at)) = creation
-                {
-                    next.title = Some(self.recorded_title(&parent, at).await?);
-                    self.step_finished().await;
                 }
                 let own_end = if next.parent.is_some() {
                     let ended = self.lifecycle(&next.id, stored.sequence).await?;
@@ -3417,6 +3411,7 @@ impl TimelineLifecycle for TimelineTree {
                     None
                 };
                 if let Some((end_event, data)) = own_end {
+                    self.ensure_title(&mut next).await?;
                     self.complete_stored_ends(&next, &mut remaining).await?;
                     self.step_finished().await;
                     if let (Some(message), Some(parent)) =
@@ -3462,6 +3457,7 @@ impl TimelineLifecycle for TimelineTree {
                                 .zip(forked)
                                 .is_some_and(|(anchor, forked)| anchor < forked);
                         if open_at_cut {
+                            self.ensure_title(&mut next).await?;
                             let ended = self.end_copied(&next, stored.sequence).await?;
                             self.step_finished().await;
                             self.state
@@ -3488,6 +3484,7 @@ impl TimelineLifecycle for TimelineTree {
                         continue;
                     }
                 }
+                self.ensure_title(&mut next).await?;
                 if let Some(parent) = &next.parent {
                     next.source = self
                         .creation_source(
