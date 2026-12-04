@@ -115,10 +115,7 @@ fn processes_naming(home: &Home) -> String {
         }
     };
     let listing = String::from_utf8_lossy(&output.stdout);
-    let naming: Vec<&str> = listing
-        .lines()
-        .filter(|line| line.contains(path))
-        .collect();
+    let naming: Vec<&str> = listing.lines().filter(|line| line.contains(path)).collect();
     if naming.is_empty() {
         format!("no process names {path}")
     } else {
