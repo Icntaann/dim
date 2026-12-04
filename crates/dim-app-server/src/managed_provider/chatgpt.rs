@@ -337,14 +337,24 @@ impl ChatGpt {
             let bytes = Arc::new(Mutex::new(Some(bytes)));
             return self
                 .files
-                .write(
-                    dim_agent_capabilities::file_storage::WriteRequest {
+                .update(
+                    UpdateRequest {
                         path,
-                        permissions: dim_agent_capabilities::file_storage::Permissions::Private,
+                        claim_id: None,
                     },
-                    move || {
+                    move |current| {
                         let bytes = bytes.clone();
-                        Box::pin(async move { Ok(bytes.lock().unwrap().take().map(Bytes::new)) })
+                        Box::pin(async move {
+                            if current.is_some() {
+                                return Err(
+                                    dim_agent_capabilities::file_storage::FileError::rejected(
+                                        "exists",
+                                        "the ChatGPT account was initialized concurrently",
+                                    ),
+                                );
+                            }
+                            Ok(bytes.lock().unwrap().take().map(Bytes::new))
+                        })
                     },
                 )
                 .await
@@ -488,8 +498,11 @@ impl ChatGpt {
             Some(store) => store,
             None => {
                 let store = Store::new();
-                self.commit(None, &store).await?;
-                store
+                match self.commit(None, &store).await {
+                    Ok(()) => store,
+                    Err(ManagedError::StorageError) => self.read(cancel).await?.unwrap_or(store),
+                    Err(error) => return Err(error),
+                }
             }
         };
         let expected = Some(store.revision());

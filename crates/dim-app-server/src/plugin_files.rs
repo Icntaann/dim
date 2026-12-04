@@ -99,7 +99,8 @@ pub struct PluginFileEntry {
 }
 
 /// Why a file operation did not run or did not commit.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize)]
+#[serde(tag = "code", content = "message", rename_all = "snake_case")]
 pub enum PluginFileError {
     #[error("the file store is closed")]
     Closed,
@@ -149,7 +150,8 @@ fn file_error(error: FileError) -> PluginFileError {
     match error {
         FileError::Closed { .. } => PluginFileError::Closed,
         FileError::Cancelled { .. } => PluginFileError::Cancelled,
-        FileError::Invalid { .. } | FileError::MissingParent { .. } => PluginFileError::InvalidPath,
+        FileError::Invalid { .. } => PluginFileError::InvalidPath,
+        FileError::MissingParent { message } => PluginFileError::Io(message),
         FileError::TooLarge { .. } => PluginFileError::InvalidData,
         FileError::Rejected { reason, .. } if reason == "invalid_data" => {
             PluginFileError::InvalidData

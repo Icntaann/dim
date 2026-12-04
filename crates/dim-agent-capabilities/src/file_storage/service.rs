@@ -308,6 +308,7 @@ impl From<FileStorageError> for FileError {
     fn from(error: FileStorageError) -> Self {
         match error {
             FileStorageError::InvalidPath(message) => Self::invalid(message),
+            FileStorageError::MissingParent(message) => Self::MissingParent { message },
             FileStorageError::Closed => Self::Closed {
                 message: "file storage is closed".into(),
             },
@@ -440,6 +441,8 @@ impl FileStorage {
         F: FnMut() -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
     {
         let owner = self.owner()?;
+        #[cfg(not(unix))]
+        let read_only = matches!(mode, ReplacementMode::ReadOnly);
         let permissions = match mode {
             ReplacementMode::Native(permissions) => {
                 permissions.or(super::native::permissions(&held.parent, &held.name)?)
@@ -482,6 +485,12 @@ impl FileStorage {
             let committing = committing.try_clone()?;
             tokio::task::spawn_blocking(move || {
                 if let Some(permissions) = permissions {
+                    temp.set_permissions(permissions)?;
+                }
+                #[cfg(not(unix))]
+                if read_only {
+                    let mut permissions = temp.metadata()?.permissions();
+                    permissions.set_readonly(true);
                     temp.set_permissions(permissions)?;
                 }
                 temp.sync_all()?;
@@ -556,7 +565,7 @@ impl FileStorage {
     /// Registers the host's absolute directory as a root and answers its
     /// append-only index.
     pub async fn add_root(&self, request: AddRoot) -> Result<AddedRoot, FileError> {
-        let cancel = CancellationToken::new();
+        let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
         let root = self.register_root(request.path.into(), &cancel).await?;
         Ok(AddedRoot { root })
@@ -575,7 +584,7 @@ impl FileStorage {
 
     /// What exists at `path`, without following links.
     pub async fn stat(&self, request: PathRequest) -> Result<Stat, FileError> {
-        let cancel = CancellationToken::new();
+        let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
         let path = self.resolve(Path::new(&request.path))?;
         let relative = path.relative.clone();
@@ -614,7 +623,7 @@ impl FileStorage {
     /// `offset` and `length` are both given. `offset == size` is an empty
     /// last page; `offset > size` is `invalid`.
     pub async fn read(&self, request: ReadRequest) -> Result<ReadReply, FileError> {
-        let cancel = CancellationToken::new();
+        let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
         let path = self.resolve(Path::new(&request.path))?;
         let relative = path.relative.clone();
@@ -689,7 +698,7 @@ impl FileStorage {
     where
         F: Fn() -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
     {
-        let cancel = CancellationToken::new();
+        let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
         let path = self.resolve(Path::new(&request.path))?;
         let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
@@ -703,7 +712,7 @@ impl FileStorage {
 
     /// Copies a host regular file into `path`, atomically.
     pub async fn import(&self, request: ImportRequest) -> Result<Written, FileError> {
-        let cancel = CancellationToken::new();
+        let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
         let path = self.resolve(Path::new(&request.path))?;
         let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
@@ -726,7 +735,7 @@ impl FileStorage {
     where
         F: Fn(Option<Bytes>) -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
     {
-        let cancel = CancellationToken::new();
+        let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
         let path = self.resolve(Path::new(&request.path))?;
         match request.claim_id {
@@ -775,7 +784,7 @@ impl FileStorage {
 
     /// Creates `path` and every missing parent beneath its root.
     pub async fn create_directory(&self, request: PathRequest) -> Result<(), FileError> {
-        let cancel = CancellationToken::new();
+        let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
         let path = self.resolve(Path::new(&request.path))?;
         self.create_directories(&path, &cancel).await?;
@@ -784,7 +793,7 @@ impl FileStorage {
 
     /// Lists a directory, sorted by name, without this module's resources.
     pub async fn list(&self, request: PathRequest) -> Result<Listing, FileError> {
-        let cancel = CancellationToken::new();
+        let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
         let path = self.resolve(Path::new(&request.path))?;
         let entries = self.list_path(&path, &cancel).await?;
@@ -803,7 +812,7 @@ impl FileStorage {
     /// cancellation ends the wait with `cancelled`. An absent entry counts as
     /// removed.
     pub async fn remove(&self, request: RemoveTarget) -> Result<(), FileError> {
-        let cancel = CancellationToken::new();
+        let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
         let path = match request {
             RemoveTarget::Path { path } => self.resolve(Path::new(&path))?,
@@ -825,7 +834,7 @@ impl FileStorage {
 
     /// Holds the published `auth.json.lock` marker for the calling row.
     pub async fn claim(&self, caller: &Ctx, request: ClaimRequest) -> Result<Claimed, FileError> {
-        let cancel = CancellationToken::new();
+        let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
         let path = self.resolve(Path::new(&request.path))?;
         let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;

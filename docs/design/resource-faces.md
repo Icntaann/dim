@@ -393,7 +393,7 @@ grant, and tool approval still follows the preset
 
 ### 4.6 Session files and exec output
 
-`sessionFiles.put` uses `createDirectory` and `replace` with `permissions: "privateReadOnly"` to
+`sessionFiles.put` uses `createDirectory` and `write` with `permissions: "privateReadOnly"` to
 store the file on the resource node. It returns a node path and owns the rows under the
 [Session-file contract](appserver/session-files.md#31-on-disk). Command output stays on the node
 and is read through the branch's `backgroundExec.output` / `backgroundExec.outputPage`.
@@ -402,12 +402,14 @@ and is read through the branch's `backgroundExec.output` / `backgroundExec.outpu
 
 | Code | When |
 | --- | --- |
-| `node_unavailable` | The provider is not connected. Only this call fails |
-| `invalid` | A relative path, an unbounded request, an id the provider does not hold |
-| `not_found` | A storage operation on a missing path where one is required |
-| `too_large` | A bounded read whose file exceeds `limit`; no partial bytes |
-| `locked` | A write or claim whose key is held by another call; the retry policy is the caller's |
+| `invalid` | A relative path, a malformed request, or an unauthorized root |
+| `missing_parent` | A parent directory the operation needs is absent |
+| `too_large` | A bounded read or update exceeds its limit; no partial bytes |
+| `rejected` | A callback failed; `reason` carries its code |
+| `io` | The host filesystem refused the operation |
+| `unsynced` | The change is visible but its durability was not confirmed |
 | `cancelled` | The call was cancelled before it changed anything |
+| `closed` | The file storage generation is closing |
 
 Operation refusals are not in this table: they arrive as the tool result's own `isError` with the
 code the operation already uses, so one code vocabulary serves the local and the remote path.

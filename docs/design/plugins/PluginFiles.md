@@ -4,7 +4,7 @@ Owner: [plugin_files.rs](../../../crates/dim-app-server/src/plugin_files.rs).
 
 Provides the process-scoped `pluginFiles` data face: one versioned text-record
 format and raw byte files under the host-selected plugin root. It owns the
-`{version, text}` envelope, the 8 MiB whole-buffer and 16 MiB text-frame limits
+`{version, text}` envelope, the 8 MiB whole-buffer and whole-record limits
 and the fixed error codes. Locks, generations and durability belong to
 [FileStorage](../architecture/rust-agent/plugins/FileStorage.md).
 

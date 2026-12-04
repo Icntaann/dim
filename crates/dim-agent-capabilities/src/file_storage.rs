@@ -106,6 +106,8 @@ pub(crate) type Result<T> = std::result::Result<T, FileStorageError>;
 pub(crate) enum FileStorageError {
     #[error("invalid storage path: {0}")]
     InvalidPath(&'static str),
+    #[error("a parent directory is absent: {0}")]
+    MissingParent(String),
     #[error("file storage is closed")]
     Closed,
     #[error("file operation cancelled before commit")]
@@ -623,7 +625,13 @@ impl FileStorage {
         let (parent, name) = tokio::task::spawn_blocking(move || -> Result<(File, OsString)> {
             owner.check(&cancel)?;
             let (root, _) = owner.root_handle(root)?;
-            Ok(native::parent(root, &relative)?)
+            native::parent(root, &relative).map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    FileStorageError::MissingParent(error.to_string())
+                } else {
+                    FileStorageError::Io(error)
+                }
+            })
         })
         .await??;
         Ok((operation, parent, name))

@@ -2567,6 +2567,16 @@ export type WithLockChange = {
   value: import('./plugin.js').BridgeJsonValue
 }
 
+/** Why a file operation did not run or did not commit. */
+export type PluginFileError =
+  | { code: "closed" }
+  | { code: "cancelled" }
+  | { code: "invalid_path" }
+  | /** The file cannot be used by this operation and is left unchanged: not a version 1 text envelope for a text transaction, or larger than [`MAX_WHOLE_FILE_BYTES`] for a whole-buffer operation. */ { code: "invalid_data" }
+  | /** The change callback failed with `reason`; the file is unchanged. */ { code: "rejected"; message: { reason: string; message: string } }
+  | /** The change was applied and visible, but its durability could not be confirmed. */ { code: "unsynced"; message: string }
+  | { code: "io"; message: string }
+
 export type Read = {
   name: string
   offset: number | bigint
@@ -2751,7 +2761,7 @@ export type McpErrorThrown = RustError<"McpError", "Settings" | "InvalidId" | "U
 export type OutputPageErrorThrown = RustError<"OutputPageError", "read" | "unknown" | "unavailable" | "closed" | "invalidLimit", OutputPageError>
 
 /** What a method returning `Err(PluginFileError)` throws. */
-export type PluginFileErrorThrown = RustError<"PluginFileError", "Closed" | "Cancelled" | "InvalidPath" | "InvalidData" | "Rejected" | "Unsynced" | "Io", undefined>
+export type PluginFileErrorThrown = RustError<"PluginFileError", "closed" | "cancelled" | "invalid_path" | "invalid_data" | "rejected" | "unsynced" | "io", PluginFileError>
 
 /** What a method returning `Err(ReservedMethodsError)` throws. */
 export type ReservedMethodsErrorThrown = RustError<"ReservedMethodsError", "reserved", ReservedMethodsError>
