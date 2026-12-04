@@ -567,7 +567,7 @@ WorkspaceTools 不变。
 
 **分支目录。** `session.branches {sessionId}`（v3，按与 `session.history` 相同的准入规则，在 `hello.features` 里与其他会话方法一起列出）为每条线回答一条记录：它的身份（`branchId`，有的话还有 `parentBranchId`、`branchPoint` 和 `createEvent`）、按 `TimelineInfo.source` 给出的 `source`、`state`（`open`、`ending` 或 `ended`）、`head`，处于结束中或已结束的线还有 `endEvent`。`main` 排第一，其余按 `branchId` 顺序。回复不分页：它随线的数量增长，而线的数量由 Session 自己的使用决定，不随历史增长。答案归 `TimelineTree`（`directory()`）；`branches()` 列出尚未结束的线（`open` 和 `ending`），供持有活动线的调用方使用。
 
-目录读取不访问历史，显示字段为空或省略；每行带 `title`，即线的名字：`branch/create` 记录的 title，没有时取目的的第一行（最多 120 个字符），根的行为空。事件用同样的名字，但不加宽它的 data：`branch/create` 把 `title` 记进存储的 data；v2 连接的事件投影随其余冻结编码一起丢掉它，v3 和 v4 则把它作为事件信封顶层的可选 `title` 送出。这些客户端用拒绝未知字段的类型解码事件 `data`，所以 title 不能进 `data`；信封上的成员是可加的，不认识它的客户端会忽略它。`session.branch_create` 的回复在线的身份旁带这个可选 `title`，冻结的 v2 回复不带。客户端只在 `hello.features` 宣告 `session.branch_create.title` 时发送该成员：请求类型拒绝未知字段，看不到这个特性的客户端省略它，守护进程按 `prompt` 的第一行为线命名。`session.branch.get {sessionId, branchId}`（v3，在 `hello.features` 单独声明）读取一条线的目录记录和显示详情：`title` 与目录行一致，`purpose` 为创建提示的首行；`end` 为可用的 `BranchEndData`。`cutMessages` 只是可选的兼容字段，不计算。main 的 `title`、`purpose` 为空，没有可读结束事实时 `end` 为空。该读取只读指定的创建与结束事实；未知分支和读取失败在本次详情调用中报错，不阻断目录列举，不写事实，也不重新打开结束的线。CLI 在选中一条线时才读取详情。
+目录读取不访问历史，显示字段为空或省略；每行带 `title`，即线的名字：`branch/create` 记录的 title，没有时取目的的第一行（最多 120 个字符）；名字随目录行在创建事务里落盘，根的行为空。早于目录行带名字的旧行没有名字，恢复时按目录行给出的位置从它的创建事实命名，只读 title 与目的，读取失败报存储错误。事件用同样的名字，但不加宽它的 data：`branch/create` 把 `title` 记进存储的 data；v2 连接的事件投影随其余冻结编码一起丢掉它，v3 和 v4 则把它作为事件信封顶层的可选 `title` 送出。这些客户端用拒绝未知字段的类型解码事件 `data`，所以 title 不能进 `data`；信封上的成员是可加的，不认识它的客户端会忽略它。`session.branch_create` 的回复在线的身份旁带这个可选 `title`，冻结的 v2 回复不带。客户端只在 `hello.features` 宣告 `session.branch_create.title` 时发送该成员：请求类型拒绝未知字段，看不到这个特性的客户端省略它，守护进程按 `prompt` 的第一行为线命名。`session.branch.get {sessionId, branchId}`（v3，在 `hello.features` 单独声明）读取一条线的目录记录和显示详情：`title` 与目录行一致，`purpose` 为创建提示的首行；`end` 为可用的 `BranchEndData`。`cutMessages` 只是可选的兼容字段，不计算。main 的 `title`、`purpose` 为空，没有可读结束事实时 `end` 为空。该读取只读指定的创建与结束事实；未知分支和读取失败在本次详情调用中报错，不阻断目录列举，不写事实，也不重新打开结束的线。CLI 在选中一条线时才读取详情。
 
 `session.model.get {sessionId, branchId, through?}`（v3，与其他 Session 方法一起列在 `hello.features`，准入与 `session.attach` 相同）读取一条线在它自己截止位上的已采纳配置：`{branchId, through, configuration: {model: {providerId, modelId}, catalogProviderId?, capabilitySnapshot?, modelPreferences?} | null}`。返回的 `through` 永远是所请求这条线自己的已提交截止位，绝不是祖先某次采纳的序号，所以客户端只应用这条线上 `sequence > through` 的 `Configuration` 事件，刷新时不传 `through` 再调一次。打开的线先等 Dispatcher 追平已提交的头，所以刚提交的采纳也会包含在内，不会被漏掉；返回的 `through` 是它作答时那个状态的截止位：owner 还停在捕获的头时就是那个头，owner 已经应用了更晚的 source 事件时就是最后那条已应用 source 事件的序号，所以按返回的 `through` 去读，读到的永远是返回的那份配置。作用域正在关闭的线按它已发布的头作答，不再经过 owner：发布还没完成的事实对任何读取都不可见，这条线也不越过它作答；关闭期间这次读取不回放 source，也不写恢复检查点。已结束的线按它固定的头经祖先链读取，不会被重新打开；传入 `through` 时按同一规则读那个截止位，超过这条线头的值按未来序号拒绝。不存在的线报错。旧服务器不宣告这个方法：客户端只对根线继续用 attach 回复（attach 回复里的 model 字段描述的始终是根线，即使它的 `defaultBranch` 指向另一条线），绝不把根线的配置当成另一条线的。
 
@@ -757,7 +757,7 @@ Goal 流程，放在 `crates/dim-goal/tests` 的流程测试中（§7.4）：
 
 14. `TimelineTree.end` 结束守卫允许的任一条未结束的线，不管是谁调用。例如插件部件以 `host` 来源结束一条工具线，开它的那条线就收到结束通知。它拒绝根、默认分支、默认分支的祖先、还在打开的线和已结束的线，什么也不写。
 15. 结束一条有子分支的插件线时，先结束子分支（带 `ancestor`，复制 `source`），再结束这条线。结束任何后代就是默认分支的线时，在写任何东西之前就被拒绝。
-16. `TimelineTree.directory` 和 `info` 对新建和恢复的子分支返回 `source`，对根不返回。已结束的目录条目只在显示详情时读取来源。存储的目录行逐字节不变。
+16. `TimelineTree.directory` 和 `info` 对新建和恢复的子分支返回 `source`，对根不返回。已结束的目录条目只在显示详情时读取来源。存储的目录行在创建事务里带上该行的可选名字，其余不变；早于该改动的行保持原字节。
 
 分支目录：
 

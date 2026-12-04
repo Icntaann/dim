@@ -683,7 +683,7 @@ the root's model for a line. A reply that
 carries no `defaultBranch` names the root, because a server without the field cannot move the default branch, so
 its record is the Session's one model and every client keeps using it.
 
-The directory read performs no history I/O. Its display fields are null or absent. Each row carries `title`, the line's name: the title its `branch/create` recorded, else the first line of its purpose (at most 120 characters); the root's row carries none.
+The directory read performs no history I/O. Its display fields are null or absent. Each row carries `title`, the line's name: the title its `branch/create` recorded, else the first line of its purpose (at most 120 characters); the name is stored with the row in the creation transaction, and the root's row carries none. A row written before the directory carried names has none, and a restore names such a line from its creation at the position the row gives, reading only the title and the purpose and reporting a read failure as a storage error.
 The event carries the same name without widening its data: `branch/create` records `title` in its stored data, a v2 connection's event projection drops it with the rest of that frozen encoding, and v3 and v4 carry it as the optional top-level `title` of the event envelope. Those clients decode the event `data` with a type that refuses unknown fields, so the title cannot join `data`; the envelope member is additive, and a client that does not know it ignores it. `session.branch_create`'s reply carries the optional `title` beside the line's identity and omits it on the frozen v2 reply. A client sends `title` on `session.branch_create` only when `hello.features` names `session.branch_create.title`: the request type refuses unknown fields, so a client that does not see the feature omits the member and the daemon names the line by the first line of `prompt`.
 `session.branch.get {sessionId, branchId}` (v3, separately listed in
 `hello.features`) reads one line's directory record and display fields:
@@ -883,7 +883,7 @@ Line end and sources:
 
 14. `TimelineTree.end` ends any open line the end guards allow, whoever calls it, for example a plugin part with a `host` source on a tool line, which gives the opener the ended notice. It refuses the root, the current default branch, an ancestor of the default branch, an unknown line, a line that is still opening and an ended line, and writes nothing.
 15. Ending a plugin line that has a child ends the child first, with `ancestor` set and `source` copied, then the line. Ending any line whose descendant is the default branch is refused before anything is written.
-16. `TimelineTree.directory` and `info` return `source` for a new child and for a restored active one, and none for the root. Ended directory entries load their source only in display detail. The stored directory rows are byte-for-byte unchanged.
+16. `TimelineTree.directory` and `info` return `source` for a new child and for a restored active one, and none for the root. Ended directory entries load their source only in display detail. A stored directory row gains the line's optional name in the creation transaction and is otherwise unchanged; a row written before that keeps its bytes.
 
 The branch directory:
 
