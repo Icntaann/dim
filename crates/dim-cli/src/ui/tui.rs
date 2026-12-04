@@ -27613,6 +27613,7 @@ mod tests {
                 reply: Reply::Failed {
                     message: "Generation cancelled".into(),
                     draft_missing: false,
+                    draft_expired: false,
                 },
             });
             press(&mut app, KeyCode::Esc);
@@ -27697,6 +27698,7 @@ mod tests {
                 reply: Reply::Failed {
                     message: "Generation cancelled".into(),
                     draft_missing: false,
+                    draft_expired: false,
                 },
             });
             press(&mut app, KeyCode::Esc);
@@ -27834,6 +27836,7 @@ mod tests {
             reply: Reply::Failed {
                 message: "Generation cancelled".into(),
                 draft_missing: false,
+                draft_expired: false,
             },
         });
         press(&mut app, KeyCode::Enter);
@@ -27854,6 +27857,7 @@ mod tests {
             reply: Reply::Failed {
                 message: "Report not found".into(),
                 draft_missing: true,
+                draft_expired: true,
             },
         });
         let Some(Prompt::Report(report)) = &app.prompt else {
@@ -27909,6 +27913,62 @@ mod tests {
                 && draft.session.as_deref() == Some("s1")
                 && instructions == "omit timeline"
         ));
+    }
+
+    #[test]
+    fn report_first_prepare_failure_keeps_its_reason_without_calling_it_expired() {
+        use crate::report::Reply;
+
+        let (mut app, _sent, _home) = asked();
+        app.session_id = "s1".into();
+        let panel = open_test_report(&mut app);
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Failed {
+                message: "Session is unavailable".into(),
+                draft_missing: true,
+                draft_expired: false,
+            },
+        });
+        let Some(Prompt::Report(report)) = &app.prompt else {
+            panic!("expected report panel")
+        };
+        let screen = report.render(110, 30, &app.palette).join("\n");
+        assert!(
+            !screen.contains(t("The report preview expired. Prepare it again.")),
+            "{screen}"
+        );
+        assert!(screen.contains("Session is unavailable"), "{screen}");
+    }
+
+    #[test]
+    fn report_failure_with_a_draft_keeps_the_error_without_calling_it_expired() {
+        use crate::report::Reply;
+
+        let (mut app, _sent, _home) = asked();
+        app.session_id = "s1".into();
+        let panel = open_test_report(&mut app);
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Prepared(Some("s1".into()), prepared_report("r1", "p1")),
+        });
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Failed {
+                message: "Session closed".into(),
+                draft_missing: true,
+                draft_expired: false,
+            },
+        });
+        let Some(Prompt::Report(report)) = &app.prompt else {
+            panic!("expected report panel")
+        };
+        let screen = report.render(110, 30, &app.palette).join("\n");
+        assert!(
+            !screen.contains(t("The report preview expired. Prepare it again.")),
+            "{screen}"
+        );
+        assert!(screen.contains("Session closed"), "{screen}");
     }
 
     #[test]
@@ -28040,6 +28100,7 @@ mod tests {
                 reply: Reply::Failed {
                     message: "offline".into(),
                     draft_missing: false,
+                    draft_expired: false,
                 },
             });
             press(&mut app, KeyCode::Enter);
@@ -28227,6 +28288,7 @@ mod tests {
                         Reply::Failed {
                             message: "offline".into(),
                             draft_missing: false,
+                            draft_expired: false,
                         },
                         |_| panic!("failed generation opened mail"),
                     );

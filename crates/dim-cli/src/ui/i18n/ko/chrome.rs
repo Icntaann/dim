@@ -909,8 +909,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Email is for investigating this report only, not regression testing." => {
             "이 이메일은 이 보고서 조사용이며 회귀 테스트용이 아닙니다."
         }
-        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers or published." => {
-            "이 ZIP은 팀 내부 회귀 테스트에 사용할 수 있습니다. 외부 제공자에게 제공하거나 공개하지 않습니다."
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "이 ZIP은 팀 내부 회귀 테스트에 사용할 수 있습니다. 외부 제공자에게 제공하거나 학습에 사용하거나 공개하지 않습니다."
         }
         "Open email draft" => "이메일 초안 열기",
         "Email details" => "이메일 세부 정보",

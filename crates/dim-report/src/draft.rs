@@ -1,5 +1,5 @@
 use crate::{
-    evidence::{ErrorReference, Snapshot},
+    evidence::{ErrorReference, Snapshot, valid_client_label},
     render::{self, InstructionsStatus, Reviewed},
 };
 use dim_agent_capabilities::{
@@ -231,7 +231,7 @@ impl Reports {
             client_version,
         } = params(value)?;
         if let Some(label) = &client_version
-            && (label.is_empty() || label.len() > INPUT_LIMIT)
+            && !valid_client_label(label)
         {
             return Err(RpcError::invalid("Invalid client version"));
         }

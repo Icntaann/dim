@@ -406,6 +406,18 @@ async fn a_report_names_the_daemons_build_and_a_client_of_another_one() {
         json!("0.0.0-alpha.1-source+ffffffff")
     );
 
+    let rejected = owner
+        .rpc(
+            "report.prepare",
+            json!({"error":{"kind":"observed","observed":{
+                "operation":"session_read","code":null,"observedAt":"2026-11-10T00:00:00Z",
+                "clientVersion":"bad\nlabel"
+            }}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(app_error(&rejected), Some("invalid_params"));
+
     drop(owner);
     server.shutdown();
     server.join().await.unwrap();
@@ -478,6 +490,18 @@ async fn a_session_report_names_a_client_of_another_build() {
         diagnostics["evidence"]["process"]["clientVersion"],
         json!(other)
     );
+
+    let long = "a".repeat(129);
+    for invalid in ["bad label", "bad\nlabel", "**markdown**", long.as_str()] {
+        let rejected = owner
+            .rpc(
+                "session.report.prepare",
+                json!({"sessionId":id, "clientVersion":invalid}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(app_error(&rejected), Some("invalid_params"), "{invalid:?}");
+    }
 
     drop(owner);
     server.shutdown();

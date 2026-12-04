@@ -73,8 +73,8 @@ impl ErrorReference {
                 (observed, branch_id, timeline)
             }
         };
-        if observed.client_version.is_empty() {
-            return Err(RpcError::invalid("Client version is required"));
+        if !valid_client_label(&observed.client_version) {
+            return Err(RpcError::invalid("Invalid client version"));
         }
         let client_version = Some(observed.client_version.clone());
         let default_model = match tree {
@@ -101,6 +101,14 @@ pub(super) struct Observed {
     #[serde(with = "dim_agent_capabilities::timestamp")]
     observed_at: Timestamp,
     client_version: String,
+}
+
+pub(super) fn valid_client_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 128
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]

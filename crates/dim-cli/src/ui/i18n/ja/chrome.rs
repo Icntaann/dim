@@ -933,8 +933,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Email is for investigating this report only, not regression testing." => {
             "このメールはこのレポートの調査専用で、回帰テストには使用しません。"
         }
-        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers or published." => {
-            "この ZIP はチーム内部の回帰テストに使用できます。外部プロバイダーに渡したり、公開したりしません。"
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "この ZIP はチーム内部の回帰テストに使用できます。外部プロバイダーへの提供、トレーニングへの使用、公開は行いません。"
         }
         "Open email draft" => "メールの下書きを開く",
         "Email details" => "メールの詳細",

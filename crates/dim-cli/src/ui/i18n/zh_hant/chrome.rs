@@ -867,8 +867,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Email is for investigating this report only, not regression testing." => {
             "這封郵件只用於排查本報告的問題，不用於迴歸測試。"
         }
-        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers or published." => {
-            "本 ZIP 可用於團隊內部迴歸測試；不會交給外部模型供應商或公開。"
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "本 ZIP 可用於團隊內部迴歸測試；不會交給外部模型供應商，也不會用於訓練或公開。"
         }
         "Open email draft" => "開啟郵件草稿",
         "Email details" => "郵件資訊",

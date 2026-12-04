@@ -101,6 +101,7 @@ pub enum Reply {
     Failed {
         message: String,
         draft_missing: bool,
+        draft_expired: bool,
     },
 }
 

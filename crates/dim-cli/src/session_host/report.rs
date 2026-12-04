@@ -125,7 +125,7 @@ impl Worker {
             .await
         {
             Ok(prepared) => Ok(Reply::Prepared(Some(session), prepared)),
-            Err(error) if older_server_lacks_client_version(&error) => self
+            Err(error) if rejected_prepare_params(&error) => self
                 .client
                 .typed(method, json!({"sessionId": session}))
                 .await
@@ -137,22 +137,26 @@ impl Worker {
     pub(super) fn report_reply(&self, panel: u64, result: crate::Result<Reply>) {
         self.send(Update::ReportReply {
             panel,
-            reply: result.unwrap_or_else(|error| Reply::Failed {
-                draft_missing: session_admission_failed(&error)
-                    || matches!(
-                        dim_client::app_error(&error),
-                        Some("report_not_found" | "unknown_method" | "service_unavailable")
-                    ),
-                message: error.to_string(),
+            reply: result.unwrap_or_else(|error| {
+                let code = dim_client::app_error(&error);
+                Reply::Failed {
+                    draft_missing: session_admission_failed(&error)
+                        || matches!(
+                            code,
+                            Some("report_not_found" | "unknown_method" | "service_unavailable")
+                        ),
+                    draft_expired: matches!(code, Some("report_not_found")),
+                    message: error.to_string(),
+                }
             }),
         });
     }
 }
 
-fn older_server_lacks_client_version(error: &crate::Error) -> bool {
+fn rejected_prepare_params(error: &crate::Error) -> bool {
     error
         .downcast_ref::<dim_client::RpcError>()
-        .is_some_and(|error| error.code == -32602 && error.message.contains("clientVersion"))
+        .is_some_and(|error| error.code == -32602)
 }
 
 fn report_call(draft: &Draft, suffix: &str, mut params: Value) -> (String, Value) {
@@ -247,7 +251,7 @@ mod tests {
             );
             let rejected = exchange(
                 "session.report.prepare",
-                json!({"error":{"code":-32602,"message":"unknown field `clientVersion`"}}),
+                json!({"error":{"code":-32602,"message":"Invalid request parameters"}}),
             )
             .await;
             assert_eq!(rejected["sessionId"], "shown");

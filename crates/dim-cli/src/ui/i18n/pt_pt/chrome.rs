@@ -979,8 +979,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Email is for investigating this report only, not regression testing." => {
             "O e-mail serve apenas para investigar este relatório, não para testes de regressão."
         }
-        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers or published." => {
-            "Este ZIP pode ser usado para testes de regressão internos da equipa. Não será partilhado com fornecedores externos nem publicado."
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "Este ZIP pode ser usado para testes de regressão internos da equipa. Não será partilhado com fornecedores externos, usado para treino nem publicado."
         }
         "Open email draft" => "Abrir rascunho de e-mail",
         "Email details" => "Detalhes do e-mail",

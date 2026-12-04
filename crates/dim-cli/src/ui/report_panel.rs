@@ -60,6 +60,7 @@ pub struct Panel {
     plan: Option<Plan>,
     busy: Option<Busy>,
     note: String,
+    expired: bool,
     redact: bool,
     include_conversation: bool,
     editing: bool,
@@ -95,6 +96,7 @@ impl Panel {
             plan: None,
             busy: Some(Busy::Prepare),
             note: String::new(),
+            expired: false,
             redact: true,
             include_conversation: false,
             editing: false,
@@ -125,6 +127,7 @@ impl Panel {
         self.note.clear();
         match reply {
             Reply::Prepared(session, prepared) => {
+                self.expired = false;
                 self.model = prepared.default_model;
                 self.draft = Some(Draft {
                     session,
@@ -137,6 +140,7 @@ impl Panel {
                 self.accept_plan(prepared.plan);
             }
             Reply::Plan(plan) => {
+                self.expired = false;
                 if let Some(draft) = &mut self.draft {
                     draft.plan_id.clone_from(&plan.plan_id);
                 }
@@ -144,6 +148,7 @@ impl Panel {
             }
             Reply::Generated(report) => {
                 self.draft = None;
+                self.expired = false;
                 let planned = self.planned_files.take();
                 self.files_match = planned.is_some() && planned.as_ref() == report.files.as_ref();
                 if planned.is_some() && !self.files_match {
@@ -160,9 +165,13 @@ impl Panel {
             Reply::Failed {
                 message,
                 draft_missing,
+                draft_expired,
             } => {
                 if draft_missing {
+                    self.expired = draft_expired && self.draft.is_some();
                     self.draft = None;
+                } else {
+                    self.expired = false;
                 }
                 self.clear_plan();
                 self.note = crate::sanitize::safe_line(&message);
@@ -174,6 +183,7 @@ impl Panel {
     pub fn disconnected(&mut self, message: &str) {
         self.target = None;
         self.draft = None;
+        self.expired = false;
         self.busy = None;
         self.editing = false;
         if self.generated.is_none() {
@@ -203,6 +213,7 @@ impl Panel {
             None => (Busy::Prepare, Action::Prepare(self.target.clone()?)),
         };
         self.busy = Some(busy);
+        self.expired = false;
         self.clear_plan();
         self.note.clear();
         self.scroll.set(0);
@@ -751,7 +762,7 @@ impl Panel {
                 t("Email unavailable without matching plan and ZIP previews.")
             } else if matches!(self.scope, MailScope::InternalRegression) {
                 t(
-                    "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers or published.",
+                    "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published.",
                 )
             } else {
                 t("Email is for investigating this report only, not regression testing.")
@@ -765,7 +776,7 @@ impl Panel {
         } else {
             let mut body = match &self.target {
                 Some(Target::Session(_)) if !self.include_conversation => {
-                    if self.draft.is_none() && self.busy.is_none() {
+                    if self.expired && self.busy.is_none() {
                         format!(
                             "{}\n{}\n",
                             t("The report preview expired. Prepare it again."),
@@ -784,7 +795,7 @@ impl Panel {
                             "Conversation included; redaction does not remove all sensitive text.",
                         ),
                         Some(_) => t("Conversation included without redaction."),
-                        None if self.draft.is_none() && self.busy.is_none() => {
+                        None if self.expired && self.busy.is_none() => {
                             t("The report preview expired. Prepare it again.")
                         }
                         None => t("Conversation requested; check the updated preview."),
@@ -795,17 +806,22 @@ impl Panel {
                     )
                 }
                 Some(Target::Error(_)) => {
-                    format!(
-                        "{}\n",
-                        t(
-                            "This report contains error diagnostics only; session text is unavailable."
+                    let text = t(
+                        "This report contains error diagnostics only; session text is unavailable.",
+                    );
+                    if self.expired && self.busy.is_none() {
+                        format!(
+                            "{}\n{text}\n",
+                            t("The report preview expired. Prepare it again.")
                         )
-                    )
+                    } else {
+                        format!("{text}\n")
+                    }
                 }
                 None => String::new(),
             };
             if matches!(self.scope, MailScope::InternalRegression) {
-                body.push_str(t("This ZIP may be used for team-internal regression testing. It will not be shared with external model providers or published."));
+                body.push_str(t("This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published."));
                 body.push('\n');
             }
             body.push_str(t(
