@@ -25486,7 +25486,7 @@ mod tests {
                             ],
                             (PeerScript::SoleToolLineFailsBeforeActivation, 2) => {
                                 vec![("7", turn(8, "end")), ("main", turn(9, "end"))]
-                            },
+                            }
                             (PeerScript::SoleToolLineFailsThenLineOpens, 1) => vec![
                                 ("main", created(2, "3")),
                                 (
@@ -26572,7 +26572,11 @@ mod tests {
             "{:?}",
             driven.error
         );
-        assert_eq!(moves, ["7"], "the chained move has no line to reach: {moves:?}");
+        assert_eq!(
+            moves,
+            ["7"],
+            "the chained move has no line to reach: {moves:?}"
+        );
         assert_eq!(
             switch_lines,
             ["7"],
