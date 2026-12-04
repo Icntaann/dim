@@ -266,6 +266,91 @@ async function checkDeviceDraftDestination(terminal, devicesOverDraft) {
 
 const scenarios = [
   {
+    name: 'copy_last_assistant_markdown',
+    area: 'terminal-modes',
+    title: 'Copy exact Markdown from the shown line in scrollback and fullscreen',
+    async run(tui) {
+      const source = '  # Heading\n\n- [link](https://example.org)  \n\n```js\n  const x = "λ";\n```\n';
+      const partial = 'Streaming the new answer';
+      const finished = `${partial} slowly to completion.\n`;
+      let release;
+      await tui.setup({respond: async (request) => {
+        if (!request.tools?.length) return {text: 'Fixture'};
+        if (lastMessage(request).role === 'tool') return {text: finished, chunkSize: 5, chunkDelayMs: 300};
+        if (userText(request).includes('Write the source')) {
+          await new Promise((resolve) => { release = resolve; });
+          return {
+            thinking: 'Private reasoning', text: source, chunkSize: 1, chunkDelayMs: 5,
+            toolCalls: [{name: 'exec', arguments: {command: 'echo fixture-tool-output'}}],
+          };
+        }
+        return {text: 'Side answer'};
+      }});
+      const clipboard = path.join(tui.root, 'clipboard');
+      const fakeBin = path.join(tui.root, 'bin');
+      fs.mkdirSync(fakeBin);
+      fs.writeFileSync(path.join(fakeBin, 'pbcopy'), '#!/bin/sh\n[ ! -f "$CLIPBOARD.fail" ] && cat > "$CLIPBOARD"\n', {mode: 0o755});
+      for (const fullscreen of [false, true]) {
+        // Both writers stay in the fixture: a file-backed pbcopy and tmux
+        // with set-clipboard off and no attached outer terminal.
+        const native = process.platform === 'darwin' && !fullscreen;
+        const env = {CLIPBOARD: clipboard, PATH: `${fakeBin}:${process.env.PATH}`, SSH_TTY: native ? '' : '/fixture/tty'};
+        const terminal = await tui.launch(fullscreen ? ['--fullscreen'] : [], {env, waitForComposer: true});
+        const submit = (text) => { terminal.send(text); terminal.key('Enter'); };
+        const copy = async (expected) => {
+          fs.writeFileSync(clipboard, 'original');
+          const at = terminal.raw().length;
+          submit('/copy');
+          if (native) {
+            await waitUntil(() => fs.readFileSync(clipboard, 'utf8') === expected, {describe: 'exact source in fake pbcopy'});
+            await terminal.waitFor('Copied the last assistant message as Markdown.');
+          } else {
+            const bytes = `\x1bPtmux;\x1b\x1b]52;c;${Buffer.from(expected).toString('base64')}\x07\x1b\\`;
+            await waitUntil(() => terminal.raw().slice(at).includes(bytes), {describe: 'exact source in a new terminal request'});
+            await terminal.waitFor('Copy request sent to terminal.');
+          }
+        };
+        release = undefined;
+        fs.writeFileSync(clipboard, 'original');
+        submit('Write the source');
+        await waitUntil(() => release, {describe: 'first turn waiting for the model'});
+        const emptyAt = terminal.raw().length;
+        submit('/copy');
+        await terminal.waitFor('No assistant message to copy.');
+        assert.equal(fs.readFileSync(clipboard, 'utf8'), 'original');
+        assert(!terminal.raw().slice(emptyAt).includes('\x1b]52;c;'));
+        release();
+        await terminal.waitFor('Permission required');
+        terminal.key('y');
+        await terminal.waitFor('Streaming the');
+        await copy(source);
+        await terminal.waitFor('to completion.');
+        if (native) {
+          fs.writeFileSync(`${clipboard}.fail`, '');
+          submit('/copy');
+          await terminal.waitFor('Could not copy: clipboard unavailable.');
+          fs.unlinkSync(`${clipboard}.fail`);
+        }
+        submit('/branch Copy side');
+        await terminal.waitFor('Copy side');
+        submit('/lines');
+        await terminal.waitFor('Enter show');
+        await terminal.waitFor('Copy side');
+        terminal.key('Home', 'Down', 'Enter');
+        await terminal.waitFor(/⑂.*Copy side/);
+        submit('Answer on the side');
+        await terminal.waitFor('Side answer');
+        await copy('Side answer');
+        submit('/lines');
+        await terminal.waitFor('Enter show');
+        terminal.key('Home', 'Enter');
+        await terminal.waitForAbsent('Enter show');
+        await copy(finished);
+        await exitWith(terminal);
+      }
+    },
+  },
+  {
     name: 'earlier_reveals_resumed_history_in_both_modes',
     area: 'terminal-modes',
     title: 'Redraw native scrollback oldest first and reveal the preceding page at the fullscreen join',
@@ -2565,7 +2650,7 @@ const scenarios = [
       terminal.key('Enter');
       await terminal.waitFor('Permission required');
       terminal.key('a');
-      await terminal.waitFor('Ran 1 command');
+      await terminal.waitFor('✓ Fixture background work · sleep');
       await terminal.waitFor('◐ 1 task');
 
       terminal.send('/tasks');

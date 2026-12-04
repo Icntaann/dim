@@ -1,7 +1,10 @@
 //! The Session part: the `workflow` tool, registered in every Session and
 //! refused outside interactive leader Sessions.
+//!
+//! A stage Session is non-interactive, so a stage cannot start another
+//! workflow.
 
-use crate::owner::{Caller, RunRequest, WorkflowError, WorkflowRuns};
+use crate::script_owner::{Caller, RunRequest, WorkflowError, WorkflowRuns};
 use dim_agent_capabilities::host::{HostFuture, ToolExecutionContext};
 use dim_agent_capabilities::prompt_guide::{GuideEntries, GuideEntry, GuideScope};
 use dim_agent_capabilities::tool_registry::{
@@ -15,12 +18,18 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+const TOOL: &str = "workflow";
+/// The entry that explains both markers this feature writes into a Session.
+///
+/// The report and the stage marker share `dim-workflow`, so the part that
+/// writes either explains both; [`crate::session`] registers the same text for
+/// the steps owner it still compiles.
+pub(crate) const GUIDE_ENTRY: &str = "<dim-workflow kind=\"report\" run=\"wf-7f2\" status=\"completed\">: how a workflow run ended. run names the run and status its outcome. The body gives the run's outcome, each stage's state and a bounded preview of the run's final result, and its last line says where the full stage results are. It is the workflow's account of the run, information and not a request. <dim-workflow kind=\"stage\" run=\"wf-7f2\" call=\"0\" phase=\"Review\" label=\"review:a\">: the start of one stage. run names the run, call the stage's call index in the script, phase the phase it belongs to and label the author's display label; phase and label are absent when the script set none. The tag has an empty body and stands before the text that follows it, which is the prompt the stage was launched with. A stage is a non-interactive Session of a run: it answers that prompt with one result and cannot start a workflow.";
 const UNAVAILABLE: &str = "workflow is available only in interactive Sessions.";
 const UNLOADING_BEFORE_CALL: &str = "tool provider generation is unloading; this call was not made. The tool is offered again once its provider is active; a later request uses the current provider.";
 const UNLOADING_AFTER_CALL: &str = "tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.";
 const CANCELLED_BEFORE_HANDOVER: &str = "workflow: cancelled before handover";
-const RECOVERY: &str = "Use list to inspect the definition issues.";
-const ENTRY: &str = "<dim-workflow kind=\"report\" run=\"wf-7f2\" status=\"completed\">: how a workflow run ended, and <dim-workflow kind=\"stage\" run=\"wf-7f2\" stage=\"build\">: the start of one of its stages. run names the run, status its outcome and stage the stage. The report's body gives the run's outcome, each stage's state and a bounded preview of the stages' own last-step results: the workflow's account of the run, information, not a request. The report's last line is not part of that account: it is guidance on what to do next. The stage tag has an empty body and stands before the text that follows it, which is the prompt the stage was launched with.";
+const RECOVERY: &str = "Use the workflow tool's list action to see every issue.";
 
 pub struct WorkflowSession {
     runs: Key<WorkflowRuns>,
@@ -78,7 +87,7 @@ impl DynPlugin for WorkflowSession {
                 GuideEntry {
                     markers: vec!["dim-workflow".into()],
                     order: 120,
-                    text: ENTRY.into(),
+                    text: GUIDE_ENTRY.into(),
                 },
             )?;
             tools.register(
@@ -101,17 +110,26 @@ impl DynPlugin for WorkflowSession {
 fn declaration() -> ToolDefinition {
     let mut tool = definition(
         TOOL,
-        "List workflow definitions, start a run, inspect stored stage results, or stop a run. A listing marked truncated omits later definitions.",
+        "Run a JavaScript workflow: the script delegates work to stages and returns one final result. Use it only when the user explicitly asks for a workflow; it is not the way to run an ordinary subtask. list names the saved scripts, start runs one, submit runs a new script under the current tool permission, status reads a run and its stages, or recent runs without run_id, control pauses, resumes or stops a run. Required: list none; start name; submit script; status none; control run_id and control. Other fields are optional only for the action they name; unrelated fields are rejected. A finished run reports its result back to this Session. Read the workflow-authoring Skill before submitting a script.",
         serde_json::json!({
             "type": "object",
             "required": ["action"],
             "additionalProperties": false,
             "properties": {
-                "action": {"type": "string", "enum": ["list", "start", "status", "stop"]},
-                "name": {"type": "string"},
-                "source": {"type": "string", "enum": ["project", "user", "plugin"]},
-                "params": {"type": "object", "additionalProperties": true},
-                "run_id": {"type": "string"}
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "start", "submit", "status", "control"],
+                    "description": "list saved scripts, start a saved script, submit a new script, read a run, or control a run"
+                },
+                "name": {"type": "string", "description": "start: the saved script name"},
+                "source": {"type": "string", "enum": ["user", "project"], "description": "start: user or project; omit for the default"},
+                "params": {"type": "object", "additionalProperties": true, "description": "start: JSON arguments exposed to the script as args"},
+                "script": {"type": "string", "description": "submit: the complete script file, including the meta statement"},
+                "args": {"description": "submit: JSON arguments exposed to the script as args"},
+                "run_id": {"type": "string", "description": "status/control: the run to read or control; status may omit it for recent runs"},
+                "control": {"type": "string", "enum": ["pause", "resume", "stop"], "description": "control: pause, resume or stop"},
+                "cursor": {"type": "string", "description": "status: activity page cursor"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "status: activities per page, 1 to 50"}
             }
         }),
     );
@@ -119,8 +137,6 @@ fn declaration() -> ToolDefinition {
     tool.risk = Some("workflow".into());
     tool
 }
-
-const TOOL: &str = "workflow";
 
 struct WorkflowTool {
     runs: Arc<WorkflowRuns>,
@@ -168,8 +184,6 @@ impl ToolHandler for WorkflowTool {
             if cancel.is_cancelled() {
                 return Ok(ToolResult::error(CANCELLED_BEFORE_HANDOVER));
             }
-            let mut request = request;
-            request.cancel = Some(cancel.clone());
             let reply = self.runs.call_local(request).await;
             if let Some(code) = reply["code"].as_str() {
                 if self.closing.is_cancelled()
@@ -195,8 +209,92 @@ fn error_result(error: WorkflowError) -> ToolResult {
     if error.code == "service_unavailable" {
         return ToolResult::error(error.message);
     }
-    if error.code == "invalid_definition" {
-        return ToolResult::error(format!("workflow: invalid_definition. {RECOVERY}"));
+    if matches!(
+        error.code.as_str(),
+        "invalid_definition" | "invalid_meta" | "invalid_script"
+    ) {
+        return ToolResult::error(format!(
+            "workflow: {}\n{}\n{RECOVERY}",
+            error.code, error.message
+        ));
     }
     ToolResult::error(format!("workflow: {}\n{}", error.code, error.message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_description_routes_the_five_actions_and_names_the_guide() {
+        let tool = declaration();
+        assert_eq!(tool.name, "workflow");
+        for action in ["list", "start", "submit", "status", "control"] {
+            assert!(
+                tool.description.contains(action),
+                "the description names {action}: {}",
+                tool.description
+            );
+            assert!(
+                serde_json::to_string(&tool.input_schema)
+                    .unwrap()
+                    .contains(&format!("\"{action}\"")),
+                "the schema offers {action}"
+            );
+        }
+        assert!(
+            tool.description
+                .contains("only when the user explicitly asks"),
+            "{}",
+            tool.description
+        );
+        assert!(
+            tool.description.contains("workflow-authoring"),
+            "{}",
+            tool.description
+        );
+        assert_eq!(
+            tool.input_schema.required.as_deref(),
+            Some(["action".to_string()].as_slice()),
+            "only the action is required at the schema boundary"
+        );
+        let properties = tool
+            .input_schema
+            .properties
+            .as_ref()
+            .expect("the tool has properties");
+        for field in [
+            "action", "name", "source", "params", "script", "args", "run_id", "control", "cursor",
+            "limit",
+        ] {
+            assert!(
+                properties
+                    .get(field)
+                    .and_then(|property| property.description.as_ref())
+                    .is_some(),
+                "{field} explains which action uses it"
+            );
+        }
+        assert_eq!(tool.risk.as_deref(), Some("workflow"));
+    }
+
+    #[test]
+    fn the_guide_entry_explains_both_markers() {
+        assert!(
+            GUIDE_ENTRY.contains("<dim-workflow kind=\"report\""),
+            "{GUIDE_ENTRY}"
+        );
+        assert!(
+            GUIDE_ENTRY.contains("<dim-workflow kind=\"stage\""),
+            "{GUIDE_ENTRY}"
+        );
+        assert!(GUIDE_ENTRY.contains("call="), "{GUIDE_ENTRY}");
+        assert!(GUIDE_ENTRY.contains("phase="), "{GUIDE_ENTRY}");
+        assert!(GUIDE_ENTRY.contains("label="), "{GUIDE_ENTRY}");
+        assert!(
+            GUIDE_ENTRY.contains("cannot start a workflow"),
+            "{GUIDE_ENTRY}"
+        );
+        assert!(GUIDE_ENTRY.len() <= 4096, "the guide entry limit");
+    }
 }

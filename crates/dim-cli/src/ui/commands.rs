@@ -205,6 +205,12 @@ pub const COMMANDS: &[Command] = &[
         Needs::Session,
     ),
     slash("export", "export this conversation", &[], Needs::Session),
+    slash(
+        "copy",
+        "copy the last assistant message as Markdown",
+        &[],
+        Needs::Session,
+    ),
     slash("earlier", "load earlier conversation", &[], Needs::Session),
     slash(
         "goal",

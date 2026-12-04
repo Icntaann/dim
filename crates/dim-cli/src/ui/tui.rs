@@ -509,12 +509,13 @@ fn run_terminal(
         if app.revealing() {
             dirty = true;
         }
-        for request in std::mem::take(&mut app.terminal_requests) {
-            if terminal.write(&request).is_err() {
-                let code = terminal.lost();
-                app.host.shutdown();
-                return code;
-            }
+        if app
+            .write_terminal_requests(|bytes| terminal.write(bytes))
+            .is_err()
+        {
+            let code = terminal.lost();
+            app.host.shutdown();
+            return code;
         }
         if write_notifications(&mut app.notifications, &notify_terminal, |bytes| {
             terminal.write(bytes)
@@ -1034,6 +1035,11 @@ struct PendingResize {
     size: (u16, u16),
     first: Instant,
     last: Instant,
+}
+
+enum TerminalRequest {
+    ReadClipboard(Vec<u8>),
+    Copy(String),
 }
 
 enum Outcome {
@@ -1671,7 +1677,7 @@ struct App {
     /// Clipboard reads started, numbering their request ids.
     clipboard_reads: u64,
     /// Requests owed to the terminal, written by the event loop.
-    terminal_requests: Vec<Vec<u8>>,
+    terminal_requests: Vec<TerminalRequest>,
     /// Finished `!!` runs owed to the transcript.
     shell_runs: Vec<ShellRun>,
     /// The output detail currently registered with the session worker.
@@ -3062,6 +3068,9 @@ impl App {
                 }
                 self.submit_send_now(pending.line, pending.session);
             }
+            Update::CopyToTerminal(text) => {
+                self.terminal_requests.push(TerminalRequest::Copy(text))
+            }
             Update::Exported { format, path } => self.notices.push(tf(
                 "Exported {format}: {path}",
                 &[
@@ -4071,10 +4080,8 @@ impl App {
                     let text: String = parts
                         .iter()
                         .filter_map(|p| match p {
-                            DraftPart::Text(text)
-                            | DraftPart::Block(dim_agent_types::ContentBlock::Text { text }) => {
-                                Some(text.as_str())
-                            }
+                            DraftPart::Text(text) => Some(text.as_str()),
+                            DraftPart::Block(block) => block.text(),
                             _ => None,
                         })
                         .collect();
@@ -4278,7 +4285,9 @@ impl App {
                 };
                 match read.feed(reply, Instant::now()) {
                     Step::Pending => {}
-                    Step::Send(request) => self.terminal_requests.push(request),
+                    Step::Send(request) => self
+                        .terminal_requests
+                        .push(TerminalRequest::ReadClipboard(request)),
                     Step::Done(source) => {
                         self.clipboard = None;
                         self.paste_clipboard(source);
@@ -4913,6 +4922,26 @@ impl App {
         self.notice = None;
     }
 
+    fn write_terminal_requests(
+        &mut self,
+        mut write: impl FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        for request in std::mem::take(&mut self.terminal_requests) {
+            match request {
+                TerminalRequest::ReadClipboard(bytes) => write(&bytes)?,
+                TerminalRequest::Copy(text) => {
+                    let bytes = crate::clipboard::osc52(&text, crate::ui::terminal::in_tmux());
+                    self.set_notice(t(if write(&bytes).is_ok() {
+                        "Copy request sent to terminal."
+                    } else {
+                        "Could not copy: clipboard unavailable."
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Ctrl+V: reads the native clipboard off the interface thread, or asks
     /// the terminal for its clipboard when the native one is out of reach.
     fn read_clipboard(&mut self) {
@@ -4935,7 +4964,8 @@ impl App {
                 Instant::now(),
             );
             self.clipboard = Some(ClipboardRead::Terminal(read));
-            self.terminal_requests.push(request);
+            self.terminal_requests
+                .push(TerminalRequest::ReadClipboard(request));
             self.set_notice(t("Reading clipboard…"));
             return;
         }
@@ -5433,14 +5463,16 @@ impl App {
                 session_id,
                 projection_id,
             }),
-            Effect::StopWorkflow {
+            Effect::WorkflowControl {
                 session_id,
                 projection_id,
                 run_id,
-            } => self.host.send(Command::StopWorkflow {
+                action,
+            } => self.host.send(Command::WorkflowControl {
                 session_id,
                 projection_id,
                 run_id,
+                action,
             }),
             Effect::LanguagePreview(locale) => {
                 i18n::set(locale.unwrap_or_else(i18n::system_locale));
@@ -6833,6 +6865,17 @@ impl App {
                     line: self.target_line(),
                     session: self.target_session(),
                 });
+                Outcome::Continue
+            }
+            "copy" => {
+                if args.trim().is_empty() {
+                    self.host.send(Command::Copy {
+                        line: self.target_line(),
+                        session: self.target_session(),
+                    });
+                } else {
+                    self.set_notice(t("Usage: /copy"));
+                }
                 Outcome::Continue
             }
             "earlier" => {
@@ -12880,6 +12923,37 @@ mod tests {
             ended: Some((1, crate::model::view::TurnEnd::Completed)),
             ..ViewSnapshot::default()
         })));
+    }
+
+    #[test]
+    fn a_refused_terminal_copy_shows_the_failure_and_keeps_the_session_open() {
+        let mut drawn = Drawn::new((100, 30), None, true);
+        shown_at_rest(&mut drawn);
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        drawn.app.host = Box::new(Recorder(sent.clone()));
+        for ch in "/copy".chars() {
+            drawn.key(KeyCode::Char(ch));
+        }
+        drawn.key(KeyCode::Enter);
+        assert!(
+            matches!(sent.borrow().last(), Some(Command::Copy { line, session: Origin::Session(id) }) if line == "main" && id == "s1")
+        );
+        drawn.app.apply(Update::CopyToTerminal("# Source\n".into()));
+        drawn
+            .app
+            .write_terminal_requests(|_| Err(std::io::ErrorKind::BrokenPipe.into()))
+            .unwrap();
+        drawn.draw();
+        assert!(
+            drawn
+                .transcript()
+                .contains("Could not copy: clipboard unavailable.")
+        );
+        assert!(
+            !drawn
+                .transcript()
+                .contains("Copy request sent to terminal.")
+        );
     }
 
     /// A fork opens its Session only after the host attaches it. Until then
