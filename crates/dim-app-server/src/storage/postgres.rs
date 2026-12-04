@@ -47,21 +47,82 @@ pub(crate) fn db_error(error: tokio_postgres::Error) -> AgentError {
 }
 
 /// Fills every child's directory title from its stored `branch/create` while a
-/// format 1 store opens, inside the caller's startup transaction.
+/// format 1 store opens, inside the caller's startup transaction. Bodies are
+/// read a page at a time and written back as arrays, so the upgrade spends
+/// bounded memory and one round trip per page instead of one per child.
 async fn backfill_branch_titles(tx: &tokio_postgres::Transaction<'_>) -> Result<u64> {
-    let rows = tx
-        .query(
-            "SELECT b.session_id,b.branch_id,p.body FROM timeline_branches b
-             LEFT JOIN timeline_events e ON e.session_id=b.session_id AND e.branch_id=b.parent
-                 AND e.sequence=b.create_anchor AND e.kind='branch/create'
-             LEFT JOIN timeline_payloads p ON p.session_id=e.session_id AND p.branch_id=e.branch_id
-                 AND p.sequence=e.sequence
-             WHERE b.branch_id<>'main'
-             ORDER BY b.session_id,b.branch_id",
-            &[],
-        )
-        .await
+    const PAGE: usize = 64;
+    const FIRST_PAGE: &str = "SELECT b.session_id,b.branch_id,p.body FROM timeline_branches b
+         LEFT JOIN timeline_events e ON e.session_id=b.session_id AND e.branch_id=b.parent
+             AND e.sequence=b.create_anchor AND e.kind='branch/create'
+         LEFT JOIN timeline_payloads p ON p.session_id=e.session_id AND p.branch_id=e.branch_id
+             AND p.sequence=e.sequence
+         WHERE b.branch_id<>'main'
+         ORDER BY b.session_id,b.branch_id
+         LIMIT 64";
+    const NEXT_PAGE: &str = "SELECT b.session_id,b.branch_id,p.body FROM timeline_branches b
+         LEFT JOIN timeline_events e ON e.session_id=b.session_id AND e.branch_id=b.parent
+             AND e.sequence=b.create_anchor AND e.kind='branch/create'
+         LEFT JOIN timeline_payloads p ON p.session_id=e.session_id AND p.branch_id=e.branch_id
+             AND p.sequence=e.sequence
+         WHERE b.branch_id<>'main' AND (b.session_id,b.branch_id)>($1,$2)
+         ORDER BY b.session_id,b.branch_id
+         LIMIT 64";
+    const WRITE_PAGE: &str = "UPDATE timeline_branches AS b SET title=u.title
+         FROM UNNEST($1::text[],$2::text[],$3::bytea[]) AS u(session_id,branch_id,title)
+         WHERE b.session_id=u.session_id AND b.branch_id=u.branch_id";
+    let mut cursor: Option<(String, String)> = None;
+    let mut written = 0u64;
+    loop {
+        let rows = match &cursor {
+            None => tx.query(FIRST_PAGE, &[]).await,
+            Some((session, branch)) => tx.query(NEXT_PAGE, &[session, branch]).await,
+        }
         .map_err(db_error)?;
+        let page = rows.len();
+        let mut sessions = Vec::with_capacity(page);
+        let mut branches = Vec::with_capacity(page);
+        let mut titles = Vec::with_capacity(page);
+        for row in rows {
+            let session: String = row.get(0);
+            let branch: String = row.get(1);
+            let body: Option<&[u8]> = row.get(2);
+            let Some(body) = body else {
+                return Err(AgentError::Storage(
+                    "PostgreSQL branch directory has a child without its branch/create fact".into(),
+                ));
+            };
+            let kind: EventKind = serde_json::from_slice(body).map_err(|error| {
+                AgentError::Storage(format!("invalid stored Timeline JSON: {error}"))
+            })?;
+            let EventKind::BranchCreate(data) = kind else {
+                return Err(AgentError::Storage(
+                    "PostgreSQL branch/create payload is not a creation".into(),
+                ));
+            };
+            cursor = Some((session.clone(), branch.clone()));
+            sessions.push(session);
+            branches.push(branch);
+            titles.push(
+                dim_agent_types::branch_title(data.title.as_deref(), &data.prompt).into_bytes(),
+            );
+        }
+        if page > 0 {
+            let updated = tx
+                .execute(WRITE_PAGE, &[&sessions, &branches, &titles])
+                .await
+                .map_err(db_error)?;
+            if updated as usize != page {
+                return Err(AgentError::Storage(
+                    "PostgreSQL branch title backfill missed its directory rows".into(),
+                ));
+            }
+            written += updated;
+        }
+        if page < PAGE {
+            break;
+        }
+    }
     let children: i64 = tx
         .query_one(
             "SELECT count(*) FROM timeline_branches WHERE branch_id<>'main'",
@@ -70,36 +131,12 @@ async fn backfill_branch_titles(tx: &tokio_postgres::Transaction<'_>) -> Result<
         .await
         .map_err(db_error)?
         .get(0);
-    if rows.len() as i64 != children {
+    if children as u64 != written {
         return Err(AgentError::Storage(
             "PostgreSQL branch directory has a child without its branch/create fact".into(),
         ));
     }
-    for row in rows {
-        let session: String = row.get(0);
-        let branch: String = row.get(1);
-        let Some(body) = row.get::<_, Option<&[u8]>>(2) else {
-            return Err(AgentError::Storage(
-                "PostgreSQL branch directory has a child without its branch/create fact".into(),
-            ));
-        };
-        let kind: EventKind = serde_json::from_slice(body).map_err(|error| {
-            AgentError::Storage(format!("invalid stored Timeline JSON: {error}"))
-        })?;
-        let EventKind::BranchCreate(data) = kind else {
-            return Err(AgentError::Storage(
-                "PostgreSQL branch/create payload is not a creation".into(),
-            ));
-        };
-        let title = dim_agent_types::branch_title(data.title.as_deref(), &data.prompt).into_bytes();
-        tx.execute(
-            "UPDATE timeline_branches SET title=$3 WHERE session_id=$1 AND branch_id=$2",
-            &[&session, &branch, &title],
-        )
-        .await
-        .map_err(db_error)?;
-    }
-    Ok(children as u64)
+    Ok(written)
 }
 
 impl PostgresStorage {
