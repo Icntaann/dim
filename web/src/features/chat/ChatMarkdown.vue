@@ -48,19 +48,21 @@ onBeforeUnmount(() => observer?.disconnect())
 /**
  * A click copies: a workspace path, because it is not a page the browser can open,
  * or the inline code and LaTeX source markdown-copy recognises. Selecting text
- * ends with a click too, so a selection leaves the click alone.
+ * ends with a click too, so a selection leaves both targets alone — a link whose
+ * text is inline code reaches this handler with both, and the guard covers each.
+ * Navigating away stays prevented either way.
  */
 async function onMarkdownClick(event: MouseEvent): Promise<void> {
   const target = event.target
   if (!(target instanceof Element)) return
   const anchor = target.closest("a[href]")
   const path = anchor === null ? undefined : markdownLinkPath(anchor.getAttribute("href") ?? "")
+  if (path !== undefined) event.preventDefault()
+  if (window.getSelection()?.isCollapsed === false) return
   if (path !== undefined) {
-    event.preventDefault()
     await copy(path, t("chat.pathCopied"))
     return
   }
-  if (window.getSelection()?.isCollapsed === false) return
   const text = copyTextForClick(target)
   if (text === undefined) return
   await copy(text, t("chat.copied"))

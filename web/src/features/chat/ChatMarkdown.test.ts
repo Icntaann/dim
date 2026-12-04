@@ -98,6 +98,14 @@ describe("ChatMarkdown click to copy", () => {
     expect(copyText, "a path has no page to open, so the click copies it").toHaveBeenCalledWith("docs/packages/cli/README.md")
   })
 
+  it("copies neither target when a link's inline code ends a selection", async () => {
+    const { container, toast } = await mount('<p><a href="docs/README.md"><code class="inline-code">readme</code></a></p>')
+    vi.spyOn(window, "getSelection").mockReturnValue({ isCollapsed: false } as Selection)
+    await click(element(container, "code.inline-code"))
+    expect(copyText, "the path branch must not overtake the selection guard").not.toHaveBeenCalled()
+    expect(toast.toasts, "and says nothing").toEqual([])
+  })
+
   it("reports a failed clipboard write instead of a confirmation", async () => {
     const { container, toast } = await mount('<p><code class="inline-code">npm test</code></p>')
     vi.mocked(copyText).mockRejectedValueOnce(new Error("denied"))
