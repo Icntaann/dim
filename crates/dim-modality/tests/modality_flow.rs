@@ -159,11 +159,11 @@ async fn launch_with(
     let socket_dir = std::path::PathBuf::from("/tmp")
         .join(format!("dim-modality-test-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new()
-        .recursive(true)
         .mode(0o700)
         .create(&socket_dir)
         .unwrap();
-    config.unix_path = Some(socket_dir.join("server.sock"));
+    let socket_dir = CleanupDir(socket_dir);
+    config.unix_path = Some(socket_dir.0.join("server.sock"));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
         dim_agent_runtime::MemoryTimelineStore::default(),
@@ -176,7 +176,7 @@ async fn launch_with(
     extra(&mut builder);
     let server = serve(builder, config).await.unwrap();
     tokio::spawn(async move {
-        let _socket_dir = CleanupDir(socket_dir);
+        let _socket_dir = socket_dir;
         std::future::pending::<()>().await;
     });
     server
@@ -846,7 +846,7 @@ const PROVIDER: &str = "018ec73f-0000-7000-8000-0000000000aa";
 
 fn home(prefix: &str) -> std::path::PathBuf {
     let home = std::path::PathBuf::from("/tmp").join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir(&home).unwrap();
     let cleanup = CleanupDir(home.clone());
     tokio::spawn(async move {
         let _cleanup = cleanup;

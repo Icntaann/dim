@@ -167,7 +167,7 @@ fn work_dir(name: &str) -> PathBuf {
         "dim-modality-aimux-{name}-{}",
         uuid::Uuid::new_v4()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
     let cleanup = CleanupDir(dir.clone());
     tokio::spawn(async move {
         let _cleanup = cleanup;
