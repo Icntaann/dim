@@ -519,6 +519,7 @@ mod tests {
             "timeline",
             "queue",
             "export",
+            "copy",
             "earlier",
             "goal",
             "loop",

@@ -119,6 +119,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Nachrichten in der Warteschlange steuern oder löschen"
         }
         "export this conversation" => "dieses Gespräch exportieren",
+        "copy the last assistant message as Markdown" => {
+            "letzte Assistentenantwort als Markdown kopieren"
+        }
+        "No assistant message to copy." => "Keine Assistentenantwort zum Kopieren vorhanden.",
+        "Copied the last assistant message as Markdown." => {
+            "Letzte Assistentenantwort als Markdown kopiert."
+        }
+        "Copy request sent to terminal." => "Kopieranfrage an das Terminal gesendet.",
+        "Could not copy: clipboard unavailable." => {
+            "Kopieren fehlgeschlagen: Zwischenablage nicht verfügbar."
+        }
+        "Usage: /copy" => "Verwendung: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "Die Ansicht hat vor /copy gewechselt. Es wurde nichts kopiert."
+        }
         "That message has already left the queue." => {
             "Diese Nachricht ist nicht mehr in der Warteschlange."
         }
@@ -1107,6 +1122,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "Normal",
         "Code Mode" => "Code-Modus",
         "Shell" => "Shell",
+        "Paused" => "Pausiert",
+        "Pausing" => "Wird pausiert",
+        "Resuming" => "Wird fortgesetzt",
+        "Activities" => "Aktivitäten",
+        "Only the first page of activities is shown" => {
+            "Nur die erste Seite der Aktivitäten wird angezeigt"
+        }
+        "Final result" => "Endergebnis",
+        "The preview is cut; the run archive holds the whole result" => {
+            "Die Vorschau ist gekürzt; das Laufarchiv enthält das ganze Ergebnis"
+        }
+        "No result yet" => "Noch kein Ergebnis",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p pausieren · r fortsetzen · x Workflow stoppen · Esc zurück"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p pausieren · r fortsetzen · x Workflow stoppen · Esc schließen"
+        }
         _ => return None,
     })
 }

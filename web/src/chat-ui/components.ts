@@ -249,21 +249,26 @@ const WebInlineSummary = defineComponent({
   props: { trace: { type: Object as PropType<TimelineToolTrace>, required: true } },
   setup(props, { attrs }) {
     const context = useWebTimeline()
-    return () => h(ToolCallInlineSummary as Component, {
-      ...attrs,
-      trace: {
-        rawToolName: props.trace.rawToolName,
-        rendererId: props.trace.rendererId,
-        labelText: props.trace.toolLabelText ?? toolTranslate(props.trace.toolLabelKey),
-        parameterText: parameterText(props.trace.primaryParameter),
-        parameterTitle: props.trace.primaryParameter?.title ?? null,
-      },
-      labels: context.labels.value.inline,
-      icons: inlineIcons,
-      ...tooltip,
-      providerIconComponent: Empty,
-      faviconComponent: Empty,
-    })
+    return () => {
+      const parameter = props.trace.primaryParameter
+      const displayTitle = props.trace.rendererId === "command" ? parameter?.title ?? null : null
+      return h(ToolCallInlineSummary as Component, {
+        ...attrs,
+        trace: {
+          rawToolName: props.trace.rawToolName,
+          rendererId: props.trace.rendererId,
+          labelText: props.trace.toolLabelText ?? toolTranslate(props.trace.toolLabelKey),
+          parameterText: parameterText(parameter),
+          parameterTitle: parameter?.title ?? null,
+          displayTitle,
+        },
+        labels: context.labels.value.inline,
+        icons: inlineIcons,
+        ...tooltip,
+        providerIconComponent: Empty,
+        faviconComponent: Empty,
+      })
+    }
   },
 })
 

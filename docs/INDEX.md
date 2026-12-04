@@ -100,6 +100,9 @@ This index is navigation. Delivery status lives in issues, not here.
 - [CLI background command output](design/background-task-output.md) (#324)
 - [Commands and members in the background-task list](design/background-task-list.md) (#324)
 - [Workflows in the CLI task view](design/workflow-task-view.md) (#264)
+- [Workflow: script-only decision](design/research/workflow-script-only-decision.md)（中文，已接受）：删除 steps、v1/v2 兼容和 DSL；script 直接执行 + 快照 + activity journal
+- [Workflow script module design](design/research/workflow-script-module-design.md)（中文，设计草案）：脚本管理、运行、运行档案三块模块，技术选型、取舍和持久化文件结构
+- [Workflow script implementation contract](design/research/workflow-script-implementation-contract.md)（中文，设计草案）：工具和管理接口、脚本格式、运行协议、文件写入与崩溃恢复、控制、下游、提示词、审批和删除 steps 计划
 - [App Server and public provider bridge](../crates/dim-app-server/README.md)
 - [TypeScript plugin authoring and named-service types](typescript-plugin-authoring.md)
 - [Upgrading to rutis 0.19.3](design/rutis-0.19-upgrade.md): host, runtimes, leaf and TypeScript plugins in one step, runtimes as connection rows, the leaf as a session（[中文](zh/design/rutis-0.19-upgrade.md)）
