@@ -711,7 +711,10 @@ export type ImageSource = {
   url?: string | null
 }
 
-export type ContentBlock = { type: "text"; text: string } | { type: "image"; source: ImageSource }
+export type ContentBlock =
+  | { type: "text"; text: string }
+  | /** A user-visible attachment reference whose display text is preserved. */ { type: "attachment"; text: string; fileId: string; name: string; mediaType?: string | null; bytes: number | bigint }
+  | { type: "image"; source: ImageSource }
 
 export type UserInput = {
   content: ContentBlock[]
@@ -786,6 +789,17 @@ export type WithdrawalOutcome = {
   warnings?: SubmitWarning[]
 } & Withdrawal
 
+/** What one `inputQueue.pending` call asks. */
+export type PendingRequest = {
+  inputId: string
+  publishedCutoff?: number | bigint | null
+}
+
+/** Whether the queue still held the input at the cutoff. */
+export type PendingReply = {
+  pending: boolean
+}
+
 /**
  * Consumes `input/message` and decides by its mode when Loop may consume
  * it, writing `input/applied` with the mode then: steer and append inputs
@@ -806,6 +820,15 @@ export interface InputQueue {
    * @throws {AgentErrorThrown}
    */
   withdraw(command: InputWithdrawData): Promise<WithdrawalOutcome>
+  /**
+   * Whether `input_id` is still pending: held by this queue and neither
+   * consumed nor deleted (session-access §2). An id this queue does not
+   * hold is not pending. The answer is this queue's state at
+   * `publishedCutoff`, or at the published head this call captures, after
+   * dispatch has consumed through that head.
+   * @throws {AgentErrorThrown}
+   */
+  pending(request: PendingRequest): Promise<PendingReply>
 }
 
 /** The operator-input entry that asks the submit checks (Hooks A.6.2). */
@@ -1485,6 +1508,11 @@ export interface TimelineTree {
    * @throws {AgentErrorThrown}
    */
   line(id: string): Promise<BranchDirectoryEntry>
+  /**
+   * The live dispatcher's cutoff, or the fixed head of an ended line.
+   * @throws {AgentErrorThrown}
+   */
+  dispatchedHead(id: string): Promise<number | bigint>
   /**
    * Ends the line `id` with `source`; only the target is checked. A tool
    * end's `final_message` rides on the line's `branch/end`, and the parent
@@ -2284,7 +2312,10 @@ export type McpWidgetResult = {
   app?: import('./plugin.js').BridgeJsonObject | null
 }
 
-export type ToolContent = string | ContentBlock[]
+/** A text or image block returned by a tool to the model. */
+export type ToolContentBlock = { type: "text"; text: string } | { type: "image"; source: ImageSource }
+
+export type ToolContent = string | ToolContentBlock[]
 
 /**
  * A view's tool result (MCP Apps §4.2), `_meta` included. It is the reply to
@@ -2328,69 +2359,6 @@ export interface McpSession {
    * @throws {McpAppErrorThrown}
    */
   call(server: string, tool: string, arguments: import('./plugin.js').BridgeJsonObject): Promise<McpAppCallResult>
-}
-
-export type WorkflowRoot = { project: string } | { package: string }
-
-export type WorkflowReadRequest = {
-  root: WorkflowRoot
-  path: string
-}
-
-export type WorkflowFilesError =
-  | { code: "invalid_path"; message: string }
-  | { code: "closed"; message: string }
-  | { code: "cancelled"; message: string }
-  | { code: "locked"; message: string }
-  | { code: "unsupported"; message: string }
-  | { code: "unsynced"; message: string }
-  | { code: "io"; message: string }
-  | { code: "not_found"; message: string }
-  | { code: "invalid_data"; message: string }
-
-export type WorkflowDirectoryRequest = {
-  root: WorkflowRoot
-}
-
-/** What a directory entry is, without following links. */
-export type EntryKind =
-  | "file"
-  | "directory"
-  | /** A symbolic link, reparse point or special file. Storage operations never follow it. */ "other"
-
-export type WorkflowFileEntry = {
-  name: string
-  kind: EntryKind
-}
-
-export type WorkflowReplaceRequest = {
-  root: WorkflowRoot
-  path: string
-  bytes: Uint8Array
-}
-
-/** Generated access to authorized project definitions and the calling row's packages. */
-export interface WorkflowFiles {
-  /**
-   * Reads raw bytes from one .yaml basename; no S10 envelope or text conversion.
-   * @throws {WorkflowFilesErrorThrown}
-   */
-  read(request: WorkflowReadRequest): Promise<Uint8Array>
-  /**
-   * Lists the fixed definition directory; non-UTF-8 names fail without aliases.
-   * @throws {WorkflowFilesErrorThrown}
-   */
-  list(request: WorkflowDirectoryRequest): Promise<WorkflowFileEntry[]>
-  /**
-   * Atomically replaces a project definition. Package selectors return invalid_path.
-   * @throws {WorkflowFilesErrorThrown}
-   */
-  replace(request: WorkflowReplaceRequest): Promise<void>
-  /**
-   * Ensures only the project's .dimcode and .dimcode/workflows directories.
-   * @throws {WorkflowFilesErrorThrown}
-   */
-  createDirectory(request: WorkflowDirectoryRequest): Promise<void>
 }
 
 /**
@@ -2447,7 +2415,7 @@ export interface UiResources {
 }
 
 /** What a method returning `Err(AgentError)` throws. */
-export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
+export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
 
 /** What a method returning `Err(ApprovalRespondError)` throws. */
 export type ApprovalRespondErrorThrown = RustError<"ApprovalRespondError", "Unknown" | "Cancelled" | "Closed", undefined>
@@ -2509,9 +2477,6 @@ export type WaitCallErrorThrown = RustError<"WaitCallError", "AlreadyWaiting" | 
 /** What a method returning `Err(WaitError)` throws. */
 export type WaitErrorThrown = RustError<"WaitError", "read" | "unknown" | "closed" | "timeout", WaitError>
 
-/** What a method returning `Err(WorkflowFilesError)` throws. */
-export type WorkflowFilesErrorThrown = RustError<"WorkflowFilesError", "invalid_path" | "closed" | "cancelled" | "locked" | "unsupported" | "unsynced" | "io" | "not_found" | "invalid_data", WorkflowFilesError>
-
 /** What a method returning `Err(WorktreeAssociationError)` throws. */
 export type WorktreeAssociationErrorThrown = RustError<"WorktreeAssociationError", "failed", WorktreeAssociationError>
 
@@ -2554,7 +2519,6 @@ export interface Services {
   collaborationDirectory: CollaborationDirectory
   processActivity: ProcessActivity
   mcpSession: McpSession
-  workflowFiles: WorkflowFiles
   listenAddresses: ListenAddresses
   uiResources: UiResources
 }

@@ -3,7 +3,7 @@ mod pending;
 mod recovery;
 
 use crate::{
-    host::HostFuture,
+    host::{HostFuture, SessionFiles},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     timeline_tree::TimelineTree,
 };
@@ -206,6 +206,22 @@ impl QueueState {
         vec![Decision::Apply(entry.id.clone(), mode)]
     }
 }
+/// What one `inputQueue.pending` call asks.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PendingRequest {
+    pub input_id: String,
+    #[serde(default)]
+    pub published_cutoff: Option<u64>,
+}
+
+/// Whether the queue still held the input at the cutoff.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingReply {
+    pub pending: bool,
+}
+
 /// Consumes `input/message` and decides by its mode when Loop may consume
 /// it, writing `input/applied` with the mode then: steer and append inputs
 /// at once; a queue input when no turn runs or is about to start,
@@ -220,6 +236,7 @@ pub struct InputQueue {
     observable: Arc<StateCell<InputSnapshot>>,
     pending_snapshot: Mutex<Option<(u64, usize)>>,
     timeline: Arc<Timeline>,
+    dispatcher: Arc<Dispatcher>,
     /// Answers to `input/withdraw` commands by their sequence, until the
     /// withdrawal that wrote each one collects it.
     answers: Mutex<HashMap<u64, Option<(u64, WithdrawalAnswer)>>>,
@@ -269,13 +286,21 @@ impl InputQueue {
             }
         }
     }
-    fn on_event(&self, event: Arc<AgentEvent>) -> Result<()> {
+    async fn on_event(&self, mut event: AgentEvent) -> Result<()> {
         if matches!(
             event.kind,
             EventKind::InputApplied(_) | EventKind::InputDeleted(_)
         ) {
             self.publish_ready(&mut self.pending_snapshot.lock().unwrap());
             return Ok(());
+        }
+        if let EventKind::InputWithdraw(InputWithdrawData {
+            steer: Some(candidate),
+            ..
+        }) = &mut event.kind
+        {
+            self.restore_candidate(&event.id, event.sequence, candidate)
+                .await?;
         }
         let mut state = self.state.lock().unwrap();
         let decisions = state.step(&event);
@@ -291,16 +316,61 @@ impl InputQueue {
     }
     /// Whether `input_id` is still pending: held by this queue and neither
     /// consumed nor deleted (session-access §2). An id this queue does not
-    /// hold is not pending. The answer is this queue's state at the published
-    /// head, so a caller that asks after a write sees what it wrote.
-    #[service(skip)]
-    pub fn pending(&self, input_id: &str) -> bool {
-        self.state
+    /// hold is not pending. The answer is this queue's state at
+    /// `publishedCutoff`, or at the published head this call captures, after
+    /// dispatch has consumed through that head.
+    pub async fn pending(&self, request: PendingRequest) -> Result<PendingReply> {
+        if request.input_id.is_empty() {
+            return Err(AgentError::InvalidInput("inputId must not be empty".into()));
+        }
+        let through = request
+            .published_cutoff
+            .unwrap_or_else(|| self.timeline.sequence());
+        self.wait_dispatched(through).await?;
+        let pending = self
+            .state
             .lock()
             .unwrap()
             .entries
             .iter()
-            .any(|entry| entry.id == input_id)
+            .any(|entry| entry.id == request.input_id);
+        Ok(PendingReply { pending })
+    }
+
+    /// Waits until dispatch consumed through `through`; a close or failure
+    /// answers what dispatch reached, as the holder's own read does.
+    async fn wait_dispatched(&self, through: u64) -> Result<()> {
+        let mut dispatch = self.dispatcher.watch();
+        let short = || {
+            self.dispatcher
+                .failure()
+                .or_else(|| self.timeline.failure())
+                .unwrap_or_else(|| AgentError::Closed("InputQueue".into()))
+        };
+        loop {
+            if let Some(error) = self.dispatcher.failure() {
+                return Err(error);
+            }
+            if self.dispatcher.sequence() >= through {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = self.lifecycle.cancelled() => {
+                    return match self.dispatcher.sequence() >= through {
+                        true => Ok(()),
+                        false => Err(self.dispatcher.failure().or_else(|| self.timeline.failure()).unwrap_or_else(|| AgentError::Closed("InputQueue".into()))),
+                    };
+                }
+                result = dispatch.changed() => {
+                    if result.is_err() {
+                        return match self.dispatcher.sequence() >= through {
+                            true => Ok(()),
+                            false => Err(short()),
+                        };
+                    }
+                }
+            }
+        }
     }
 
     /// Withdraws an input by its `input_id` and replies with this queue's
@@ -455,6 +525,7 @@ impl DynPlugin for InputQueuePlugin {
                 pending_snapshot: Mutex::new(None),
                 scope,
                 timeline,
+                dispatcher: dispatcher.clone(),
                 answers: Mutex::new(HashMap::new()),
                 answered: tokio::sync::Notify::new(),
                 lifecycle: ctx.cancellation_token(),
@@ -485,7 +556,7 @@ impl DynPlugin for InputQueuePlugin {
                     }),
                     Arc::new(move |event| {
                         let owner = owner.clone();
-                        Box::pin(async move { owner.on_event(Arc::new(event)) })
+                        Box::pin(async move { owner.on_event(event).await })
                     }),
                 )
                 .await?;
@@ -730,6 +801,8 @@ struct WithdrawParams {
     /// Replacement content adopted only when withdrawal is accepted.
     #[serde(default)]
     steer: Option<UserInput>,
+    #[serde(default, deserialize_with = "crate::host::optional_non_null")]
+    steer_sequence: Option<u64>,
 }
 
 /// Serves `session.input.withdraw` for every branch of its Session through
@@ -740,6 +813,7 @@ pub struct InputMethodsPlugin {
     scope: Key<SessionScope>,
     methods: Key<SessionMethods>,
     checks: Key<SubmitChecks>,
+    files: Option<Key<SessionFiles>>,
 }
 impl InputMethodsPlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
@@ -749,6 +823,10 @@ impl InputMethodsPlugin {
             scope: names.key()?,
             methods: names.key()?,
             checks: names.key()?,
+            files: names
+                .registered::<SessionFiles>()
+                .then(|| names.key())
+                .transpose()?,
         })
     }
 }
@@ -764,6 +842,7 @@ impl DynPlugin for InputMethodsPlugin {
             let tree = ctx.require_at(&self.tree)?;
             let scope = ctx.require_at(&self.scope)?;
             let methods = ctx.require_at(&self.methods)?;
+            let files = self.files.as_ref().and_then(|key| ctx.get_at(key));
             let checks = Arc::new(SubmitChecks::default());
             ctx.provide_at(self.checks.clone(), checks.clone())?;
             // The check-only face a branch resolves by name, over this
@@ -789,18 +868,29 @@ impl DynPlugin for InputMethodsPlugin {
                     let MethodCall { method, params: value, .. } = call;
                     let tree = tree.clone();
                     let scope = scope.clone();
+                    let files = files.clone();
                     Box::pin(async move {
                         if method == "session.input.pending" {
                             return pending::read(&tree, value, &cancel).await;
                         }
                         let p: WithdrawParams = params(value)?;
-                        let command = InputWithdrawData {
-                            input_id: p.input_id.clone(),
-                            reason: p.reason.clone(),
-                            steer: None,
+                        let user = match (p.steer, p.steer_sequence) {
+                            (Some(_), Some(_)) => return Err(RpcError::invalid("steer and steerSequence are mutually exclusive")),
+                            (None, Some(sequence)) => Some(tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+                                result = pending::original_user(
+                                    &tree, &p.branch_id, &p.input_id, sequence,
+                                ) => result?,
+                            }),
+                            (user, None) => user,
                         };
-                        let _ = command;
-                        let steer = p.steer.map(|user| InputMessageData {
+                        if let Some(user) = &user {
+                            SessionFiles::validate_uploads(
+                                files.as_deref(), &scope.session_id(), &user.content, &cancel,
+                            ).await?;
+                        }
+                        let steer = user.map(|user| InputMessageData {
                             user: Some(user),
                             mode: Some(InputMode::Steer),
                             ..Default::default()

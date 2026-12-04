@@ -117,6 +117,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "+{count} mais · {hint}",
         "steer or delete queued messages" => "orientar com mensagens em fila ou eliminá-las",
         "export this conversation" => "exportar esta conversa",
+        "copy the last assistant message as Markdown" => {
+            "copiar a última mensagem do assistente em Markdown"
+        }
+        "No assistant message to copy." => "Não há mensagens do assistente para copiar.",
+        "Copied the last assistant message as Markdown." => {
+            "A última mensagem do assistente foi copiada em Markdown."
+        }
+        "Copy request sent to terminal." => "Pedido de cópia enviado ao terminal.",
+        "Could not copy: clipboard unavailable." => {
+            "Não foi possível copiar: a área de transferência está indisponível."
+        }
+        "Usage: /copy" => "Utilização: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "A vista mudou antes de executar /copy. Nada foi copiado."
+        }
         "That message has already left the queue." => "Essa mensagem já saiu da fila.",
         "Exported {format}: {path}" => "Exportado em {format}: {path}",
         // tui.rs
@@ -221,6 +236,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "rename this session" => "renomear esta sessão",
         "Renamed to {title}" => "Renomeada para {title}",
         "The Session is now untitled." => "A sessão está agora sem título.",
+        "The report preview expired. Prepare it again." => {
+            "A pré-visualização do relatório expirou. Prepare novamente."
+        }
         "This daemon does not support renaming Sessions" => {
             "Este daemon não suporta renomear sessões"
         }
@@ -867,8 +885,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Draft a GitHub issue" => "Criar rascunho de issue no GitHub",
         "Email the ZIP to {email}" => "Enviar o ZIP por e-mail para {email}",
         "Enter apply · Esc back" => "Enter aplicar · Esc voltar",
-        "Error diagnostics only; no session text is available." => {
-            "Apenas diagnóstico de erro; não há texto de sessão disponível."
+        "This report contains error diagnostics only; session text is unavailable." => {
+            "Este relatório contém apenas diagnóstico de erro; o texto da sessão não está disponível."
         }
         "Esc back · x stop agent · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc voltar · x parar agente · ↑↓ PgUp PgDn deslocar · Home/End saltar"
@@ -883,16 +901,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline read failed" => "Provas · Falha ao ler a cronologia",
         "Evidence · Timeline unavailable" => "Provas · Cronologia indisponível",
         "Generate report" => "Gerar relatório",
-        "Generate/save never uploads. Share manually after saving." => {
-            "Gerar e guardar nunca enviam nada. Partilhe manualmente depois de guardar."
+        "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
+            "Nada é enviado. O ZIP fica neste computador até o partilhares."
         }
         "Generating report…" => "A gerar relatório…",
         "Give feedback on Discord" => "Dar feedback no Discord",
         "Input" => "Entrada",
         "Invalid report ZIP" => "ZIP de relatório inválido",
-        "Local generation makes zero model requests." => {
-            "A geração local não faz nenhum pedido ao modelo."
-        }
+        "Local generation does not call a model." => "A geração local não chama um modelo.",
         "Model · Generate locally" => "Modelo · Gerar localmente",
         "New" => "Novo",
         "No content changes." => "Sem alterações de conteúdo.",
@@ -914,15 +930,15 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Read-only: you can watch this agent or stop it." => {
             "Apenas leitura: pode acompanhar este agente ou pará-lo."
         }
-        "Redact [ ]" => "Ocultar [ ]",
-        "Redact [x]" => "Ocultar [x]",
+        "[x] Redact" => "[x] Ocultar",
+        "[ ] Redact" => "[ ] Ocultar",
         "Redact is off. The ZIP may contain sensitive text from recent messages." => {
             "Ocultar está desligado. O ZIP pode conter texto sensível de mensagens recentes."
         }
         "Refresh report plan" => "Atualizar o plano do relatório",
         "Report ready" => "Relatório pronto",
-        "Report this error" => "Reportar este erro",
-        "Report this session" => "Reportar esta sessão",
+        "Create an error report" => "Criar um relatório de erro",
+        "Create a session report" => "Criar um relatório da sessão",
         "Resetting {field}; the old text is kept in {path}" => {
             "A repor {field}; o texto antigo é mantido em {path}"
         }
@@ -931,7 +947,76 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Running…" => "Em execução…",
         "Save ZIP" => "Guardar ZIP",
         "Saved ZIP" => "ZIP guardado",
-        "Session model" => "Modelo da sessão",
+        "Only diagnostics are included. No chat text." => {
+            "Apenas diagnóstico incluído. Sem texto de conversa."
+        }
+        "This report has no chat text." => "Este relatório não inclui texto de conversa.",
+        "Conversation included; redaction does not remove all sensitive text." => {
+            "Conversa incluída; Ocultar não remove todo o texto sensível."
+        }
+        "Conversation included without redaction." => "Conversa incluída sem Ocultar.",
+        "Conversation requested; check the updated preview." => {
+            "Conversa pedida; verifique a pré-visualização atualizada."
+        }
+        "Report plan included conversation without permission." => {
+            "O plano do relatório incluiu conversa sem autorização."
+        }
+        "[ ] Include conversation" => "[ ] Incluir conversa",
+        "[x] Include conversation" => "[x] Incluir conversa",
+        "Review the ZIP before sharing; it may contain sensitive text." => {
+            "Reveja o ZIP antes de o partilhar; pode conter texto sensível."
+        }
+        "Preview ZIP files" => "Pré-visualizar ficheiros do ZIP",
+        "Preview pending" => "Pré-visualização pendente",
+        "Preview unavailable" => "Pré-visualização indisponível",
+        "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn deslocar · Esc voltar",
+        "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
+            "PgUp/PgDn detalhes · ↑↓ mover · Enter selecionar · Esc fechar"
+        }
+        "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
+            "PgUp/PgDn detalhes · ↑↓ mover · Enter/Espaço selecionar · Esc fechar"
+        }
+        "Generated files differ from the plan preview. Email is unavailable." => {
+            "Os ficheiros gerados diferem da pré-visualização do plano. O e-mail não está disponível."
+        }
+        "Email unavailable without matching plan and ZIP previews." => {
+            "O e-mail não está disponível sem pré-visualizações correspondentes do plano e do ZIP."
+        }
+        "(o) Investigation only" => "(o) Apenas investigação",
+        "( ) Investigation only" => "( ) Apenas investigação",
+        "(o) Allow team-internal regression testing" => {
+            "(o) Permitir testes de regressão internos da equipa"
+        }
+        "( ) Allow team-internal regression testing" => {
+            "( ) Permitir testes de regressão internos da equipa"
+        }
+        "Preview report files" => "Pré-visualizar ficheiros do relatório",
+        "Email is for investigating this report only, not regression testing." => {
+            "O e-mail serve apenas para investigar este relatório, não para testes de regressão."
+        }
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "Este ZIP pode ser usado para testes de regressão internos da equipa. Não será partilhado com fornecedores externos, usado para treino nem publicado."
+        }
+        "Open email draft" => "Abrir rascunho de e-mail",
+        "Email details" => "Detalhes do e-mail",
+        "To: {email}" => "Para: {email}",
+        "Subject: {subject}" => "Assunto: {subject}",
+        "Attach the saved ZIP manually. If no draft opens, use these details. Nothing was sent." => {
+            "Anexe o ZIP guardado manualmente. Se nenhum rascunho abrir, use estes detalhes. Nada foi enviado."
+        }
+        "Could not launch email. Compose manually and attach the saved ZIP." => {
+            "Não foi possível abrir o e-mail. Escreva a mensagem manualmente e anexe o ZIP guardado."
+        }
+        "Compose manually and attach the saved ZIP. Nothing was sent." => {
+            "Escreva a mensagem manualmente e anexe o ZIP guardado. Nada foi enviado."
+        }
+        "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
+            "O ZIP guardado está ausente, ilegível ou foi alterado. Guarde uma nova cópia."
+        }
+        "Current model" => "Modelo atual",
+        "Mail purpose · email text only; it does not change the ZIP" => {
+            "Finalidade do e-mail · apenas o texto do e-mail; não altera o ZIP"
+        }
         "Skills instructions" => "Instruções de competências",
         "Some options were unsupported." => "Algumas opções não são suportadas.",
         "Tab also picks tool headers · Enter/Space toggle the focused tool" => {
@@ -952,7 +1037,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "agent result" => "resultado do agente",
         "built-in" => "integrado",
         "custom" => "personalizado",
-        "report the current session" => "reportar a sessão atual",
+        "create a local report for this session" => "criar um relatório local desta sessão",
         "skills replaces the marker and call shape; the skill tool and list stay · r reset" => {
             "skills substitui o marcador e a forma de chamada; a ferramenta skill e a lista mantêm-se · r repor"
         }
@@ -1033,7 +1118,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y allow · a always · n reject · ←→/Tab move · Enter confirm" => {
             "y permitir · a sempre · n recusar · ←→/Tab mover · Enter confirmar"
         }
-        "{count} in background · /tasks" => "{count} em segundo plano · /tasks",
+        "1 subagent" => "1 subagente",
+        "{count} subagents" => "{count} subagentes",
+        "1 loop" => "1 ciclo",
+        "{count} loops" => "{count} ciclos",
+        "Loops unavailable" => "Ciclos indisponíveis",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}: {error} O seu texto é mantido em {path}"
         }
@@ -1044,6 +1133,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "Normal",
         "Code Mode" => "Modo código",
         "Shell" => "Shell",
+        "Paused" => "Em pausa",
+        "Pausing" => "A colocar em pausa",
+        "Resuming" => "A retomar",
+        "Activities" => "Atividades",
+        "Only the first page of activities is shown" => {
+            "Apenas a primeira página de atividades é mostrada"
+        }
+        "Final result" => "Resultado final",
+        "The preview is cut; the run archive holds the whole result" => {
+            "A pré-visualização está cortada; o arquivo da execução guarda o resultado completo"
+        }
+        "No result yet" => "Ainda sem resultado",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p pausar · r retomar · x parar fluxo · Esc voltar"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p pausar · r retomar · x parar fluxo · Esc fechar"
+        }
         _ => return None,
     })
 }

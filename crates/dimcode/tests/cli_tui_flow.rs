@@ -710,7 +710,15 @@ fn interactive_paste_cancellation_drains_the_put_and_reuses_its_confirmed_path()
     let (release, drain) = std::sync::mpsc::channel();
     let expected = text.clone();
     let daemon = home.daemon(move |wire| {
-        wire.start(false);
+        wire.hello(&["session.methods"]);
+        wire.created();
+        wire.attached();
+        let methods = wire.read("session.methods");
+        assert_eq!(methods["params"], json!({"sessionId":"session"}));
+        wire.reply(
+            &methods,
+            json!({"methods":[{"name":"session.sources", "mutating":false}]}),
+        );
         let put = wire.read("attachment.put");
         assert_eq!(put["params"]["text"], expected);
         accepted.send(()).unwrap();
@@ -721,8 +729,10 @@ fn interactive_paste_cancellation_drains_the_put_and_reuses_its_confirmed_path()
         );
         let submit = wire.read("session.submit");
         assert_eq!(
-            submit["params"]["text"],
-            "[Pasted text: /files/drained.txt (1100 lines)]"
+            submit["params"]["user"]["content"],
+            json!([{"type":"attachment", "fileId":"drained", "name":"paste.txt",
+                "mediaType":"text/plain", "bytes":expected.len(),
+                "text":"[Pasted text: /files/drained.txt (1100 lines)]"}])
         );
         wire.reply(&submit, json!({"event":{}}));
         let idle = wire.read("session.idle");
@@ -2675,6 +2685,14 @@ fn tui_pasted_images_and_long_text_submit_as_user_content() {
         wire.reply(&hello,json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.input.pending.blockPresence","session.methods","provider.list"]}));
         let attach = wire.read("session.attach");
         wire.reply(&attach, attach_record(&attach));
+        let methods = wire.read("session.methods");
+        assert_eq!(methods["params"], json!({"sessionId":"session"}));
+        wire.reply(&methods, json!({"methods":[
+            {"name":"session.sources", "mutating":false},
+            {"name":"session.input.pending", "mutating":false},
+            {"name":"session.exec.pending", "mutating":false},
+            {"name":"session.turn.get", "mutating":false}
+        ]}));
         let history = wire.read("session.history");
         wire.reply(&history,json!({"events":[],"through":8,"nextAfter":8,"done":true}));
         wire.no_context();
@@ -2690,7 +2708,9 @@ fn tui_pasted_images_and_long_text_submit_as_user_content() {
         assert_eq!(submit["params"]["user"]["content"], json!([
             {"type":"text","text":"look "},
             {"type":"image","source":source},
-            {"type":"text","text":" [Pasted text: /files/paste.txt (1 lines)]"},
+            {"type":"text","text":" "},
+            {"type":"attachment","fileId":"stored","name":"paste.txt","bytes":16*1024+1,
+             "mediaType":"text/plain","text":"[Pasted text: /files/paste.txt (1 lines)]"},
         ]));
         wire.reply(&submit, json!({"event":{}}));
         wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"image-input","sequence":9,"create_at":1,"type":"input","name":"message","data":{"user":submit["params"]["user"],"mode":"queue"}}}));
@@ -5332,8 +5352,8 @@ fn tui_queue_recall_refuses_attachments_and_steering_preserves_all_content() {
             let providers = wire.read("account.providers");
             wire.reply(&providers, json!([]));
             let steer = wire.read("session.input.withdraw");
-            assert_eq!(steer["params"]["inputId"], "mixed");
-            assert_eq!(steer["params"]["steer"], expected);
+            assert_eq!(steer["params"], json!({"sessionId":"session","branchId":"main",
+                "inputId":"mixed","steer":expected}));
             wire.reply(&steer, json!({"status":"deleted","sequence":9}));
             wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"deleted","sequence":9,"create_at":1,"type":"input","name":"deleted","data":{"input_id":"mixed"}}}));
             wire.hold();
@@ -5381,11 +5401,16 @@ fn tui_queue_recall_refuses_attachments_and_steering_preserves_all_content() {
 fn tui_queue_shows_held_messages_and_steers_or_withdraws_them() {
     let home = Home::queued();
     let daemon = home.daemon(|wire| {
-        wire.2 = true;
-        let hello = wire.read("hello");
-        wire.reply(&hello,json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.methods","session.input.pending.blockPresence","provider.list"]}));
+        wire.hello(&["session.methods"]);
         let attach = wire.read("session.attach");
         wire.reply(&attach, attach_record(&attach));
+        let methods = wire.read("session.methods");
+        wire.reply(&methods, json!({"methods":[
+            {"name":"session.sources","mutating":false},
+            {"name":"session.input.pending","mutating":false},
+            {"name":"session.turn.get","mutating":false}
+        ]}));
+        wire.2 = true;
         let history = wire.read("session.history");
         wire.reply(&history,json!({"events":[],"through":8,"nextAfter":8,"done":true}));
         wire.no_context();
@@ -5405,12 +5430,11 @@ fn tui_queue_shows_held_messages_and_steers_or_withdraws_them() {
         let second = wire.read("session.submit");
         assert_eq!(second["params"]["text"], "second");
         wire.reply(&second, json!({"event":{}}));
+        wire.notice("session.event", json!({"sessionId":"session","branchId":"child","event":{"id":"child-input","sequence":13,"create_at":1,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"child-only queue"}]},"mode":"queue"}}}));
         wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"in-2","sequence":13,"create_at":1,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"second"}]},"mode":"queue"}}}));
         let steer = wire.read("session.input.withdraw");
-        assert_eq!(steer["params"]["sessionId"], "session");
-        assert_eq!(steer["params"]["branchId"], "main");
-        assert_eq!(steer["params"]["inputId"], "in-2");
-        assert_eq!(steer["params"]["steer"], json!({"content":[{"type":"text","text":"second"}]}));
+        assert_eq!(steer["params"], json!({"sessionId":"session","branchId":"main",
+            "inputId":"in-2","steerSequence":13}));
         wire.reply(&steer, json!({"status":"deleted","sequence":14,"steer":{"inputId":"in-3","sequence":15}}));
         wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"del-2","sequence":14,"create_at":1,"type":"input","name":"deleted","data":{"input_id":"in-2"}}}));
         wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"in-3","sequence":15,"create_at":1,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"second"}]},"mode":"steer"}}}));
@@ -5420,8 +5444,7 @@ fn tui_queue_shows_held_messages_and_steers_or_withdraws_them() {
         wire.reply(&third, json!({"event":{}}));
         wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"in-4","sequence":17,"create_at":1,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"third"}]},"mode":"queue"}}}));
         let withdraw = wire.read("session.input.withdraw");
-        assert_eq!(withdraw["params"]["inputId"], "in-4");
-        assert!(withdraw["params"].get("steer").is_none());
+        assert_eq!(withdraw["params"], json!({"sessionId":"session","branchId":"main","inputId":"in-4"}));
         wire.reply(&withdraw, json!({"status":"deleted","sequence":18}));
         wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"del-4","sequence":18,"create_at":1,"type":"input","name":"deleted","data":{"input_id":"in-4"}}}));
         let mut line = String::new();
@@ -5460,7 +5483,8 @@ fn tui_queue_shows_held_messages_and_steers_or_withdraws_them() {
     assert!(plain.contains("┃ second"), "{plain}");
     assert!(!plain.contains("┃ third"), "{plain}");
     assert!(
-        !plain.contains("child-only answer")
+        !plain.contains("child-only queue")
+            && !plain.contains("child-only answer")
             && !plain.contains("child-only reasoning")
             && !plain.contains("Thinking…")
             && !plain.contains("thinking…"),
@@ -5739,7 +5763,7 @@ fn tui_command_output_refreshes_one_read_and_preserves_its_branch_and_terminal_r
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.until("test / model");
     terminal.write(b"go\r");
-    terminal.until("1 in background");
+    terminal.until("◐ 1 task");
     terminal.write(b"/tasks\r");
     terminal.until("Background tasks");
     terminal.until("cargo cx build");
@@ -5832,7 +5856,7 @@ fn tui_command_output_errors_stop_refresh_and_reopening_retries() {
         let mut terminal = Terminal::resume_tui(home.command());
         terminal.until("test / model");
         terminal.write(b"go\r");
-        terminal.until("1 in background");
+        terminal.until("◐ 1 task");
         terminal.write(b"/tasks\r");
         terminal.until("command with unavailable output");
         terminal.write(b"\r");
