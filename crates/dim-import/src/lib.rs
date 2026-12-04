@@ -15,6 +15,9 @@ use dim_agent_types::{
     ToolResult as NativeToolResult, ToolResultData, ToolUseData, ToolUseStartData, UserInput,
 };
 use serde::{Deserialize, Serialize};
+
+pub mod face;
+pub use face::{FaceError, SessionImport};
 use serde_json::json;
 use std::collections::BTreeMap;
 

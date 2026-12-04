@@ -1405,8 +1405,11 @@ name = "dim-import"
 version = "0.1.0-alpha.30"
 dependencies = [
  "dim-agent-types",
+ "rutis",
+ "rutis-bridge",
  "serde",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 
