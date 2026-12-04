@@ -387,23 +387,16 @@ impl DynPlugin for RegisteredTool {
     }
 }
 
-/// The handler of the test's MCP-style `lookup` tool: success, or an error
-/// result when the input asks for one, so a test reaches both result points.
+/// The handler of the test's MCP-style `lookup` tool.
 struct Lookup;
 impl ToolHandler for Lookup {
     fn execute(
         &self,
-        call: ToolCall,
+        _: ToolCall,
         _: ToolExecutionContext,
         _: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
-        Box::pin(async move {
-            if call.input.get("fail").and_then(serde_json::Value::as_bool) == Some(true) {
-                Ok(ToolResult::error("lookup failed"))
-            } else {
-                Ok(ToolResult::text("looked up"))
-            }
-        })
+        Box::pin(async move { Ok(ToolResult::text("looked up")) })
     }
 }
 
@@ -4633,6 +4626,20 @@ fn denying(path: &Path) -> String {
     )
 }
 
+/// A `PermissionRequest` handler that appends `ran` and answers allow, except
+/// for a call whose input carries `marker`, which it denies: one group then
+/// reaches both result points without changing a shared fixture.
+fn allowing_unless(path: &Path, marker: &str) -> String {
+    format!(
+        "printf 'ran\\n' >> {path}; if grep -q '{marker}' -; then printf '%s' '{deny}'; else printf '%s' '{allow}'; fi",
+        path = path.display(),
+        marker = marker,
+        allow = r#"{"hookSpecificOutput":{"decision":{"behavior":"allow"}}}"#,
+        deny =
+            r#"{"hookSpecificOutput":{"decision":{"behavior":"deny","message":"lookup denied"}}}"#,
+    )
+}
+
 /// G.2: a Session with no MCP server adopts no tool part, and the built-in
 /// alias still selects `exec` at `PermissionRequest`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5101,7 +5108,7 @@ async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
     };
     env.sources.set(document(serde_json::json!({
         "PreToolUse": [marked(&former, marking(&pre, "pre"))],
-        "PermissionRequest": [marked(&former, allowing(&permission))],
+        "PermissionRequest": [marked(&former, allowing_unless(&permission, "deny-me"))],
         "PostToolUse": [marked(&former, marking(&post, "post"))],
         "PostToolUseFailure": [marked(&former, marking(&failure, "failure"))],
     })));
@@ -5142,10 +5149,10 @@ async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
         "the failing squatter call settled as its own error result"
     );
 
-    // The registration the rule was written for keeps every point: its success
-    // result reaches PostToolUse and its failure result PostToolUseFailure.
+    // The registration the rule was written for keeps every point: its allowed
+    // call reaches PostToolUse and its denied call reaches PostToolUseFailure.
     turn(&session, "tool:lookup {}").await;
-    turn(&session, "tool:lookup {\"fail\":true}").await;
+    turn(&session, "tool:lookup {\"query\":\"deny-me\"}").await;
     wait_file(
         &failure,
         "the registration the rule was written for stopped matching at PostToolUseFailure",
