@@ -912,7 +912,19 @@ impl Worker {
     }
 
     async fn read_tool_mode(&mut self) {
-        if self.session_id.is_empty() || !self.client.supports(&["session.tool_mode"]) {
+        if self.session_id.is_empty() {
+            let mode = configure::saved_tool_mode(&self.options.home)
+                .unwrap_or_else(|| "normal".to_owned());
+            let available = self.tool_modes();
+            self.send(Update::ToolMode {
+                effective: mode.clone(),
+                mode,
+                available,
+                saved: false,
+            });
+            return;
+        }
+        if !self.client.supports(&["session.tool_mode"]) {
             return;
         }
         let params = json!({"sessionId": self.session_id});
@@ -2388,7 +2400,15 @@ impl Worker {
             }
             Command::ReadToolMode => self.read_tool_mode().await,
             Command::SetToolMode { mode } => {
-                if !self.session_id.is_empty() && self.client.supports(&["session.tool_mode"]) {
+                if self.session_id.is_empty() {
+                    let available = self.tool_modes();
+                    self.send(Update::ToolMode {
+                        effective: mode.clone(),
+                        mode,
+                        available,
+                        saved: true,
+                    });
+                } else if self.client.supports(&["session.tool_mode"]) {
                     let params = json!({"sessionId": self.session_id, "mode": mode});
                     match self
                         .client
@@ -7887,5 +7907,72 @@ mod tests {
             Some(json!(["/repo/app"]))
         );
         assert_eq!(scope_cwd("/repo/app", &SessionsScope::All), None);
+    }
+
+    /// Home reads the mode the client saved for new Sessions, not a Session's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_home_tool_mode_read_reports_the_saved_choice() {
+        let features: Vec<&str> = TEST_FEATURES
+            .iter()
+            .copied()
+            .chain(["session.tool_mode.codemode"])
+            .collect();
+        let (mut worker, updates, _sent) = test_worker(&features).await;
+        assert_eq!(
+            crate::ui::config::write(&worker.options.home, "tool_mode", "codemode".into()),
+            None
+        );
+        worker
+            .command(Command::ReadToolMode)
+            .await
+            .expect("the command is handled");
+        match updates.recv().expect("an update") {
+            Update::ToolMode {
+                mode,
+                effective,
+                available,
+                saved,
+            } => {
+                assert_eq!(mode, "codemode");
+                assert_eq!(effective, "codemode");
+                assert_eq!(available, vec!["normal".to_owned(), "codemode".to_owned()]);
+                assert!(!saved, "a read does not rewrite the client's memory");
+            }
+            _ => panic!("the tool mode is reported"),
+        }
+    }
+
+    /// Home has no Session to write: the host echoes the choice so the client
+    /// can remember it for the next Session, and sends no `session.tool_mode`
+    /// request.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_home_tool_mode_choice_is_echoed_without_a_session() {
+        let (mut worker, updates, sent) = test_worker(&TEST_FEATURES).await;
+        worker
+            .command(Command::SetToolMode {
+                mode: "shell".into(),
+            })
+            .await
+            .expect("the command is handled");
+        match updates.recv().expect("an update") {
+            Update::ToolMode {
+                mode,
+                effective,
+                available,
+                saved,
+            } => {
+                assert_eq!(mode, "shell");
+                assert_eq!(effective, "shell");
+                assert_eq!(available, vec!["normal".to_owned()]);
+                assert!(saved, "the client writes its remembered mode");
+            }
+            _ => panic!("the tool mode is echoed"),
+        }
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "no Session means no session.tool_mode request"
+        );
     }
 }
