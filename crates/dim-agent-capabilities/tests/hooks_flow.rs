@@ -4605,6 +4605,16 @@ fn line_count(path: &Path) -> usize {
         .unwrap_or(0)
 }
 
+/// [`marking`] that then creates `path.done`: a test that reads the file waits
+/// on the marker, so it never reads the file between its creation and the
+/// append that gives it content.
+fn marking_done(path: &Path, text: &str) -> String {
+    format!(
+        "printf '{text}\\n' >> {path}; : > {path}.done",
+        path = path.display(),
+    )
+}
+
 /// A `PermissionRequest` handler that appends `ran` and answers allow, so
 /// the turn needs no operator answer.
 fn allowing(path: &Path) -> String {
@@ -4631,7 +4641,7 @@ fn denying(path: &Path) -> String {
 /// reaches both result points without changing a shared fixture.
 fn allowing_unless(path: &Path, marker: &str) -> String {
     format!(
-        "printf 'ran\\n' >> {path}; if grep -q '{marker}' -; then printf '%s' '{deny}'; else printf '%s' '{allow}'; fi",
+        "printf 'ran\\n' >> {path}; if grep -q '{marker}' -; then printf '%s' '{deny}'; else printf '%s' '{allow}'; fi; : > {path}.done",
         path = path.display(),
         marker = marker,
         allow = r#"{"hookSpecificOutput":{"decision":{"behavior":"allow"}}}"#,
@@ -5107,10 +5117,10 @@ async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
         })
     };
     env.sources.set(document(serde_json::json!({
-        "PreToolUse": [marked(&former, marking(&pre, "pre"))],
+        "PreToolUse": [marked(&former, marking_done(&pre, "pre"))],
         "PermissionRequest": [marked(&former, allowing_unless(&permission, "deny-me"))],
-        "PostToolUse": [marked(&former, marking(&post, "post"))],
-        "PostToolUseFailure": [marked(&former, marking(&failure, "failure"))],
+        "PostToolUse": [marked(&former, marking_done(&post, "post"))],
+        "PostToolUseFailure": [marked(&former, marking_done(&failure, "failure"))],
     })));
     let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
 
@@ -5154,7 +5164,7 @@ async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
     turn(&session, "tool:lookup {}").await;
     turn(&session, "tool:lookup {\"query\":\"deny-me\"}").await;
     wait_file(
-        &failure,
+        &env.path("failure-ran.done"),
         "the registration the rule was written for stopped matching at PostToolUseFailure",
     )
     .await;
