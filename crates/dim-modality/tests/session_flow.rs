@@ -10,7 +10,7 @@ use dim_agent_capabilities::host::{
     ModelStream,
 };
 use dim_agent_capabilities::{defaults, host::ToolDriver};
-use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, SessionConfig};
+use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, Names, SessionConfig};
 use dim_agent_types::grant::GrantMode;
 use dim_agent_types::{
     CatalogCapabilities, FileAccess, MessageContent, MessagePart, ModelId, ModelRequest,
@@ -27,7 +27,6 @@ use rutis::Plugin;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -136,7 +135,6 @@ struct FixtureAdapter {
     text: Mutex<Option<String>>,
     /// Held `wait` calls stay pending until this fires.
     hold: Mutex<Option<CancellationToken>>,
-    waits: AtomicUsize,
 }
 impl FixtureAdapter {
     fn jobs(&self) -> Vec<Job> {
@@ -149,9 +147,6 @@ impl FixtureAdapter {
         if let Some(hold) = self.hold.lock().unwrap().take() {
             hold.cancel();
         }
-    }
-    fn waits(&self) -> usize {
-        self.waits.load(Ordering::SeqCst)
     }
     fn job(&self, task_id: &str) -> Option<Job> {
         self.jobs
@@ -204,7 +199,6 @@ impl ModalityAdapter for FixtureAdapter {
         _: dim_modality::ProgressSink,
         cancel: CancellationToken,
     ) -> AdapterFuture<'_, AdapterOutput> {
-        self.waits.fetch_add(1, Ordering::SeqCst);
         let hold = self.hold.lock().unwrap().clone();
         let text = self.text.lock().unwrap().clone();
         let job = self.job(task_id);
@@ -318,7 +312,18 @@ impl ReadFileAccessFacts for WorkspaceFacts {
     }
 }
 
-struct FactsPart(Arc<dyn ReadFileAccessFacts>);
+struct FactsPart {
+    service: Key<FileAccessFacts>,
+    facts: Arc<dyn ReadFileAccessFacts>,
+}
+impl FactsPart {
+    fn new(names: &Names<'_>, facts: Arc<dyn ReadFileAccessFacts>) -> rutis::Result<Self> {
+        Ok(Self {
+            service: names.key()?,
+            facts,
+        })
+    }
+}
 impl DynPlugin for FactsPart {
     fn name(&self) -> &str {
         "SessionFlowFacts"
@@ -329,8 +334,8 @@ impl DynPlugin for FactsPart {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             ctx.provide_at(
-                Key::<FileAccessFacts>::of().instance(CtxHost::instance(ctx)),
-                Arc::new(FileAccessFacts(self.0.clone())),
+                self.service.clone(),
+                Arc::new(FileAccessFacts(self.facts.clone())),
             )?;
             Ok(Effect::Done)
         })
@@ -476,7 +481,7 @@ impl Session {
         }
         builder.require_feature(Feature::new("SessionFlowFacts").session(
             "SessionFlowFacts",
-            move |_| Ok(Box::new(FactsPart(facts.clone())) as Box<dyn DynPlugin>),
+            move |names| Ok(Box::new(FactsPart::new(names, facts.clone())?) as Box<dyn DynPlugin>),
         ));
         builder.plugin(move |_| Ok(Box::new(FixturePlugin(fixture.clone()))));
         let server = serve(builder, config).await.unwrap();
@@ -584,14 +589,6 @@ fn call(id: &str, input: Value) -> ToolCall {
         id: id.into(),
         name: "modality".into(),
         input: input.as_object().unwrap().clone(),
-    }
-}
-
-async fn until(what: &str, mut check: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while !check() {
-        assert!(tokio::time::Instant::now() < deadline, "deadline: {what}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -787,7 +784,7 @@ async fn workspace_write_asks_with_billing_and_video_facts_and_read_only_denies(
     }
     let approval = session.client.approval().unwrap().clone();
     let reason = approval["params"]["reason"].as_str().unwrap();
-    assert!(reason.contains("billed"), "{reason}");
+    assert!(reason.contains("bills"), "{reason}");
     assert!(reason.contains("cannot be cancelled"), "{reason}");
     session.run(before, 1).await;
     session.cleanup();
