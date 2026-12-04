@@ -303,8 +303,9 @@ export class Projection {
         this.discardedThoughts.delete(content.requestId)
         if (content.error !== undefined) {
           const failure = content.failure
-          const text = content.presentation !== undefined
-            ? presentationLine(content.presentation, content.error)
+          const presentation = content.presentation
+          const text = presentation !== undefined && !(presentation.source === "dim_oauth_relay" && presentation.action === "view_plan")
+            ? presentationLine(presentation, content.error)
             : failure !== undefined ? failureLine(failure, incomplete) : content.error
           this.push({ kind: "error", key: `error-${event.sequence}`, text, ...(failure === undefined ? {} : { details: failure }) })
           this.shownFailure = content.error
