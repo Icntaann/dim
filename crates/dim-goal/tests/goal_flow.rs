@@ -4,6 +4,7 @@
 //! product profile's agent loop drives the turns these inputs queue.
 use crate::support;
 
+use dim_agent_runtime::SessionLines;
 use dim_agent_types::{EventKind, InputMode};
 use serde_json::json;
 use support::*;
