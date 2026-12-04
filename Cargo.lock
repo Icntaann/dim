@@ -1422,6 +1422,7 @@ dependencies = [
  "dim-agent-types",
  "dim-app-server",
  "dim-client",
+ "dim-import",
  "dim-oauth",
  "jiff",
  "reqwest 0.12.28",

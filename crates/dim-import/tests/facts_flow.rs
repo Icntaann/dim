@@ -1,5 +1,61 @@
-use dim_agent_types::{EventKind, InputMode};
-use dim_import::{ImportedSession, Part, Record, Role as ImportedRole, TRANSCRIPT_VERSION, facts};
+use dim_agent_types::{EventKind, InputMode, MessagePart, ToolContent};
+use dim_import::{ImportedSession, Record, Role, TRANSCRIPT_VERSION, facts};
+
+fn text(value: &str) -> MessagePart {
+    MessagePart::Text {
+        provider_metadata: None,
+        text: value.into(),
+        start_time: None,
+        end_time: None,
+    }
+}
+
+fn thinking(value: &str) -> MessagePart {
+    MessagePart::Thinking {
+        provider_metadata: None,
+        thinking: value.into(),
+        start_time: None,
+        end_time: None,
+    }
+}
+
+fn call(id: &str, name: &str, input: serde_json::Value) -> MessagePart {
+    MessagePart::ToolUse {
+        provider_metadata: None,
+        id: id.into(),
+        name: name.into(),
+        input: input.as_object().cloned().unwrap_or_default(),
+        start_time: None,
+    }
+}
+
+fn result(call_id: &str, content: &str) -> MessagePart {
+    MessagePart::ToolResult {
+        tool_use_id: call_id.into(),
+        content: ToolContent::Text(content.into()),
+        structured_content: None,
+        is_error: Some(false),
+    }
+}
+
+fn record(role: Role, at: u64, source_id: &str, parts: Vec<MessagePart>) -> Record {
+    Record {
+        role,
+        at,
+        source_id: source_id.into(),
+        in_context: true,
+        parts,
+        content: None,
+    }
+}
+
+fn events(session: &ImportedSession) -> Vec<dim_agent_types::AgentEvent> {
+    facts(session)
+        .unwrap()
+        .into_iter()
+        .map(|fact| fact.event)
+        .collect()
+}
 
 fn transcript() -> ImportedSession {
     ImportedSession {
@@ -10,35 +66,17 @@ fn transcript() -> ImportedSession {
         title: Some("Imported chat".into()),
         model: None,
         records: vec![
-            Record {
-                role: ImportedRole::User,
-                at: 1_700_000_000_000,
-                source_id: "m1".into(),
-                parts: vec![Part::Text("hello".into())],
-            },
-            Record {
-                role: ImportedRole::Assistant,
-                at: 1_700_000_001_000,
-                source_id: "m2".into(),
-                parts: vec![Part::Text("hi".into())],
-            },
+            record(Role::User, 1_700_000_000_000, "m1", vec![text("hello")]),
+            record(Role::Assistant, 1_700_000_001_000, "m2", vec![text("hi")]),
         ],
     }
 }
 
 #[test]
 fn a_two_record_transcript_becomes_the_imported_history_sequence() {
-    let events = facts(&transcript()).unwrap();
+    let events = events(&transcript());
 
-    let kinds: Vec<&str> = events
-        .iter()
-        .map(|event| event.kind.key())
-        .map(|name| match name {
-            "extension" => "import/imported",
-            other => other,
-        })
-        .collect();
-
+    let kinds: Vec<&str> = events.iter().map(|event| event.kind.key()).collect();
     assert_eq!(
         kinds,
         vec![
@@ -61,7 +99,7 @@ fn a_two_record_transcript_becomes_the_imported_history_sequence() {
 
 #[test]
 fn each_record_keeps_its_own_timestamp_and_identity() {
-    let events = facts(&transcript()).unwrap();
+    let events = events(&transcript());
 
     let user = &events[1];
     assert_eq!(user.create_at, 1_700_000_000_000);
@@ -83,14 +121,12 @@ fn each_record_keeps_its_own_timestamp_and_identity() {
     let EventKind::ModelContent(content) = &message.kind else {
         panic!("expected model content, got {:?}", message.kind);
     };
-    assert!(
-        matches!(&content.content[0], dim_agent_types::MessagePart::Text { text, .. } if text == "hi")
-    );
+    assert!(matches!(&content.content[0], MessagePart::Text { text, .. } if text == "hi"));
 }
 
 #[test]
 fn provenance_names_the_source_and_the_transcript_version() {
-    let events = facts(&transcript()).unwrap();
+    let events = events(&transcript());
 
     let EventKind::Extension(provenance) = &events[0].kind else {
         panic!("expected the provenance event, got {:?}", events[0].kind);
@@ -104,7 +140,7 @@ fn provenance_names_the_source_and_the_transcript_version() {
 
 #[test]
 fn record_facts_carry_the_import_record_tag() {
-    let events = facts(&transcript()).unwrap();
+    let events = events(&transcript());
 
     let tags = events[1].tags.as_ref().unwrap();
     assert!(tags.iter().any(|tag| tag == "import:openwebui"), "{tags:?}");
@@ -123,8 +159,22 @@ fn record_facts_carry_the_import_record_tag() {
 }
 
 #[test]
+fn a_record_outside_the_context_is_tagged_as_excluded() {
+    let mut transcript = transcript();
+    transcript.records[1].in_context = false;
+
+    let events = events(&transcript);
+
+    let tags = events[4].tags.as_ref().unwrap();
+    assert!(
+        tags.iter().any(|tag| tag == "import:context-excluded"),
+        "{tags:?}"
+    );
+}
+
+#[test]
 fn the_compaction_baseline_names_the_source() {
-    let events = facts(&transcript()).unwrap();
+    let events = events(&transcript());
 
     let start = &events[8];
     let EventKind::ContextCompactionStart(start) = &start.kind else {
@@ -138,39 +188,26 @@ fn the_compaction_baseline_names_the_source() {
 fn a_tool_call_and_its_result_pair_up_in_order() {
     let mut transcript = transcript();
     transcript.records = vec![
-        Record {
-            role: ImportedRole::User,
-            at: 1_700_000_000_000,
-            source_id: "m1".into(),
-            parts: vec![Part::Text("read a".into())],
-        },
-        Record {
-            role: ImportedRole::Assistant,
-            at: 1_700_000_001_000,
-            source_id: "m2".into(),
-            parts: vec![
-                Part::Thinking("hmm".into()),
-                Part::Text("let me look".into()),
-                Part::ToolCall(dim_import::ToolCall {
-                    id: "call-1".into(),
-                    name: "read".into(),
-                    input: serde_json::json!({"path": "a"}),
-                }),
+        record(Role::User, 1_700_000_000_000, "m1", vec![text("read a")]),
+        record(
+            Role::Assistant,
+            1_700_000_001_000,
+            "m2",
+            vec![
+                thinking("hmm"),
+                text("let me look"),
+                call("call-1", "read", serde_json::json!({"path": "a"})),
             ],
-        },
-        Record {
-            role: ImportedRole::Tool,
-            at: 1_700_000_002_000,
-            source_id: "m3".into(),
-            parts: vec![Part::ToolResult(dim_import::ToolResult {
-                call_id: "call-1".into(),
-                content: "file a".into(),
-                is_error: false,
-            })],
-        },
+        ),
+        record(
+            Role::Tool,
+            1_700_000_002_000,
+            "m3",
+            vec![result("call-1", "file a")],
+        ),
     ];
 
-    let events = facts(&transcript).unwrap();
+    let events = events(&transcript);
     let kinds: Vec<&str> = events.iter().map(|event| event.kind.key()).collect();
     assert_eq!(
         kinds,
@@ -196,11 +233,9 @@ fn a_tool_call_and_its_result_pair_up_in_order() {
         panic!("expected model content, got {:?}", events[8].kind);
     };
     assert!(
-        matches!(&content.content[0], dim_agent_types::MessagePart::Thinking { thinking, .. } if thinking == "hmm")
+        matches!(&content.content[0], MessagePart::Thinking { thinking, .. } if thinking == "hmm")
     );
-    assert!(
-        matches!(&content.content[2], dim_agent_types::MessagePart::ToolUse { id, .. } if id == "call-1")
-    );
+    assert!(matches!(&content.content[2], MessagePart::ToolUse { id, .. } if id == "call-1"));
 
     let EventKind::ModelOutputEnd(end) = &events[9].kind else {
         panic!("expected model output end, got {:?}", events[9].kind);
@@ -223,16 +258,12 @@ fn a_tool_call_and_its_result_pair_up_in_order() {
 #[test]
 fn a_tool_call_without_its_result_is_unfinished() {
     let mut transcript = transcript();
-    transcript.records.push(Record {
-        role: ImportedRole::Assistant,
-        at: 1_700_000_002_000,
-        source_id: "m3".into(),
-        parts: vec![Part::ToolCall(dim_import::ToolCall {
-            id: "call-1".into(),
-            name: "read".into(),
-            input: serde_json::json!({}),
-        })],
-    });
+    transcript.records.push(record(
+        Role::Assistant,
+        1_700_000_002_000,
+        "m3",
+        vec![call("call-1", "read", serde_json::json!({}))],
+    ));
 
     assert_eq!(
         facts(&transcript),
@@ -243,16 +274,12 @@ fn a_tool_call_without_its_result_is_unfinished() {
 #[test]
 fn a_transcript_with_a_refused_record_produces_no_facts() {
     let mut transcript = transcript();
-    transcript.records.push(Record {
-        role: ImportedRole::Tool,
-        at: 1_700_000_002_000,
-        source_id: "m3".into(),
-        parts: vec![Part::ToolResult(dim_import::ToolResult {
-            call_id: "missing".into(),
-            content: "x".into(),
-            is_error: false,
-        })],
-    });
+    transcript.records.push(record(
+        Role::Tool,
+        1_700_000_002_000,
+        "m3",
+        vec![result("missing", "x")],
+    ));
 
     let Err(error) = facts(&transcript) else {
         panic!("expected a refusal");

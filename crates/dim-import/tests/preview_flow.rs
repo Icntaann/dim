@@ -1,9 +1,48 @@
+use dim_agent_types::{MessagePart, ToolContent};
 use dim_import::{
-    ImportError, ImportedSession, Part, Record, Refusal, RefusalKind, Role, TRANSCRIPT_VERSION,
-    ToolCall, ToolResult, preview,
+    ImportError, ImportedSession, Record, Refusal, RefusalKind, Role, TRANSCRIPT_VERSION, preview,
 };
 
-fn session(records: Vec<Record>) -> ImportedSession {
+pub fn text(value: &str) -> MessagePart {
+    MessagePart::Text {
+        provider_metadata: None,
+        text: value.into(),
+        start_time: None,
+        end_time: None,
+    }
+}
+
+pub fn call(id: &str, name: &str, input: serde_json::Value) -> MessagePart {
+    MessagePart::ToolUse {
+        provider_metadata: None,
+        id: id.into(),
+        name: name.into(),
+        input: input.as_object().cloned().unwrap_or_default(),
+        start_time: None,
+    }
+}
+
+pub fn result(call_id: &str, content: &str) -> MessagePart {
+    MessagePart::ToolResult {
+        tool_use_id: call_id.into(),
+        content: ToolContent::Text(content.into()),
+        structured_content: None,
+        is_error: Some(false),
+    }
+}
+
+pub fn record(role: Role, source_id: &str, parts: Vec<MessagePart>) -> Record {
+    Record {
+        role,
+        at: 1_700_000_000_000,
+        source_id: source_id.into(),
+        in_context: true,
+        parts,
+        content: None,
+    }
+}
+
+pub fn session(records: Vec<Record>) -> ImportedSession {
     ImportedSession {
         version: TRANSCRIPT_VERSION,
         source: "openwebui".into(),
@@ -15,24 +54,11 @@ fn session(records: Vec<Record>) -> ImportedSession {
     }
 }
 
-fn record(role: Role, source_id: &str, parts: Vec<Part>) -> Record {
-    Record {
-        role,
-        at: 1_700_000_000_000,
-        source_id: source_id.into(),
-        parts,
-    }
-}
-
 #[test]
 fn a_transcript_previews_its_records_in_order() {
     let plan = preview(&session(vec![
-        record(Role::User, "m1", vec![Part::Text("hello".into())]),
-        record(
-            Role::Assistant,
-            "m2",
-            vec![Part::Text("hi".into()), Part::Thinking("hmm".into())],
-        ),
+        record(Role::User, "m1", vec![text("hello")]),
+        record(Role::Assistant, "m2", vec![text("hi")]),
     ]))
     .unwrap();
 
@@ -49,21 +75,9 @@ fn a_tool_result_without_its_call_is_refused() {
         record(
             Role::Assistant,
             "m1",
-            vec![Part::ToolCall(ToolCall {
-                id: "call-1".into(),
-                name: "read".into(),
-                input: serde_json::json!({"path": "a"}),
-            })],
+            vec![call("call-1", "read", serde_json::json!({}))],
         ),
-        record(
-            Role::Tool,
-            "m2",
-            vec![Part::ToolResult(ToolResult {
-                call_id: "call-2".into(),
-                content: "done".into(),
-                is_error: false,
-            })],
-        ),
+        record(Role::Tool, "m2", vec![result("call-2", "done")]),
     ]))
     .unwrap();
 
@@ -78,16 +92,17 @@ fn a_tool_result_without_its_call_is_refused() {
 
 #[test]
 fn a_call_id_used_twice_is_refused() {
-    let call = || {
-        Part::ToolCall(ToolCall {
-            id: "call-1".into(),
-            name: "read".into(),
-            input: serde_json::json!({}),
-        })
-    };
     let plan = preview(&session(vec![
-        record(Role::Assistant, "m1", vec![call()]),
-        record(Role::Assistant, "m2", vec![call()]),
+        record(
+            Role::Assistant,
+            "m1",
+            vec![call("call-1", "read", serde_json::json!({}))],
+        ),
+        record(
+            Role::Assistant,
+            "m2",
+            vec![call("call-1", "read", serde_json::json!({}))],
+        ),
     ]))
     .unwrap();
 

@@ -5,22 +5,26 @@
 //! contains, which records it refuses, and — through the plugin face — the write itself.
 //! Design: `docs/design/plugins/SessionImport.md`.
 
-use serde::{Deserialize, Serialize};
-
 use dim_agent_types::{
     AgentEvent, CompactionDiagnosticsRecord, CompactionReason, CompactionStrategyRecord,
     CompactionTrigger, ContentBlock, ContextCompactData, ContextCompactionData,
     ContextCompactionResult, ContextCompactionStartData, EventKind, ExtensionEvent, FinishReason,
-    InputAppliedData, InputConsumedData, InputMessageData, InputMode, Message, MessagePart,
-    ModelContentData, ModelOutputEndData, ModelOutputOutcome, Role as NativeRole, TextData,
-    ThinkingData, ToolCall as NativeToolCall, ToolCallResult, ToolResult as NativeToolResult,
-    ToolResultData, ToolUseData, ToolUseStartData, UserInput,
+    InputAppliedData, InputConsumedData, InputMessageData, InputMode, Message, MessageContent,
+    MessagePart, ModelContentData, ModelOutputEndData, ModelOutputOutcome, Role as NativeRole,
+    TextData, ThinkingData, ToolCall as NativeToolCall, ToolCallResult,
+    ToolResult as NativeToolResult, ToolResultData, ToolUseData, ToolUseStartData, UserInput,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 
 /// The transcript format this crate accepts.
 pub const TRANSCRIPT_VERSION: u32 = 1;
+
+/// A record belongs to the Session's context unless the caller says otherwise.
+fn in_context_default() -> bool {
+    true
+}
 
 /// One conversation a caller wants written as a native Session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,14 +41,21 @@ pub struct ImportedSession {
     pub records: Vec<Record>,
 }
 
-/// One original message.
+/// One original message, in the parts the native format stores.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Record {
     pub role: Role,
     pub at: u64,
     pub source_id: String,
-    pub parts: Vec<Part>,
+    /// Whether the imported effective context keeps this record.
+    #[serde(default = "in_context_default")]
+    pub in_context: bool,
+    pub parts: Vec<MessagePart>,
+    /// The record's original message content, when the source had one. The imported context
+    /// baseline keeps it verbatim; a source that only produces parts leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<MessageContent>,
 }
 
 /// The speaker a record belongs to.
@@ -56,32 +67,15 @@ pub enum Role {
     Tool,
 }
 
-/// One piece of a record.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Part {
-    Text(String),
-    Thinking(String),
-    ToolCall(ToolCall),
-    ToolResult(ToolResult),
-}
-
-/// A historical tool call.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    pub input: serde_json::Value,
-}
-
-/// The result of a historical tool call, paired with it by `call_id`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ToolResult {
-    pub call_id: String,
-    pub content: String,
-    pub is_error: bool,
+impl Role {
+    /// The native role this record's facts carry.
+    const fn native(self) -> NativeRole {
+        match self {
+            Self::User => NativeRole::User,
+            Self::Assistant => NativeRole::Assistant,
+            Self::Tool => NativeRole::ToolResult,
+        }
+    }
 }
 
 /// What a transcript would become, before anything is written.
@@ -130,7 +124,7 @@ pub enum ImportError {
     Refused {
         records: Vec<usize>,
     },
-    /// This record holds a part the native history cannot represent yet.
+    /// This record holds a part the native history cannot represent.
     Unrepresentable {
         record: usize,
     },
@@ -162,25 +156,28 @@ pub fn preview(session: &ImportedSession) -> Result<SessionPlan, ImportError> {
     for (index, record) in session.records.iter().enumerate() {
         for part in &record.parts {
             match part {
-                Part::ToolCall(call) => {
-                    if calls.contains(&call.id.as_str()) {
+                MessagePart::ToolUse { id, .. } => {
+                    if calls.contains(&id.as_str()) {
                         refusals.push(Refusal {
                             record: index,
                             kind: RefusalKind::DuplicateCallId,
                         });
                     } else {
-                        calls.push(&call.id);
+                        calls.push(id);
                     }
                 }
-                Part::ToolResult(result) => {
-                    if !calls.contains(&result.call_id.as_str()) {
+                MessagePart::ToolResult { tool_use_id, .. } => {
+                    if let Some(position) = calls.iter().position(|call| *call == tool_use_id) {
+                        // A result closes its call, so the same id may be issued again later.
+                        calls.remove(position);
+                    } else {
                         refusals.push(Refusal {
                             record: index,
                             kind: RefusalKind::UnpairedToolResult,
                         });
                     }
                 }
-                Part::Text(_) | Part::Thinking(_) => {}
+                _ => {}
             }
         }
     }
@@ -195,11 +192,19 @@ pub fn preview(session: &ImportedSession) -> Result<SessionPlan, ImportError> {
     })
 }
 
+/// One native fact and the batch it commits in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fact {
+    pub event: AgentEvent,
+    /// The sequence of the last fact in this fact's atomic batch.
+    pub batch_end: u64,
+}
+
 /// The native facts a transcript becomes, in order, with nothing written yet.
 ///
 /// The sequence is the one Migration produces today: provenance, then each record's facts, then one
 /// compaction over the imported records. Turn boundaries are not part of it.
-pub fn facts(session: &ImportedSession) -> Result<Vec<AgentEvent>, ImportError> {
+pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
     let plan = preview(session)?;
     if !plan.refusals.is_empty() {
         return Err(ImportError::Refused {
@@ -230,8 +235,14 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<AgentEvent>, ImportError> 
     );
 
     for (index, record) in plan.records.iter().enumerate() {
-        let record_tag = format!("import-record:{}", record.source_id);
-        let tags = vec![source_tag.clone(), record_tag];
+        let first = events.len();
+        let mut tags = vec![
+            source_tag.clone(),
+            format!("import-record:{}", record.source_id),
+        ];
+        if !record.in_context {
+            tags.push("import:context-excluded".into());
+        }
         let at = record.at;
         let request = format!("import:{}", record.source_id);
         match record.role {
@@ -239,7 +250,12 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<AgentEvent>, ImportError> 
                 let mut content = Vec::new();
                 for part in &record.parts {
                     match part {
-                        Part::Text(text) => content.push(ContentBlock::Text { text: text.clone() }),
+                        MessagePart::Text { text, .. } => {
+                            content.push(ContentBlock::Text { text: text.clone() })
+                        }
+                        MessagePart::Image { source } => content.push(ContentBlock::Image {
+                            source: source.clone(),
+                        }),
                         _ => return Err(ImportError::Unrepresentable { record: index }),
                     }
                 }
@@ -274,7 +290,7 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<AgentEvent>, ImportError> 
                 let mut called = false;
                 for part in &record.parts {
                     match part {
-                        Part::Text(text) => {
+                        MessagePart::Text { text, .. } => {
                             push(
                                 &mut events,
                                 EventKind::Text(TextData {
@@ -285,14 +301,8 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<AgentEvent>, ImportError> 
                                 at,
                                 tags.clone(),
                             );
-                            parts.push(MessagePart::Text {
-                                provider_metadata: None,
-                                text: text.clone(),
-                                start_time: None,
-                                end_time: None,
-                            });
                         }
-                        Part::Thinking(thinking) => {
+                        MessagePart::Thinking { thinking, .. } => {
                             push(
                                 &mut events,
                                 EventKind::Thinking(ThinkingData {
@@ -303,24 +313,19 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<AgentEvent>, ImportError> 
                                 at,
                                 tags.clone(),
                             );
-                            parts.push(MessagePart::Thinking {
-                                provider_metadata: None,
-                                thinking: thinking.clone(),
-                                start_time: None,
-                                end_time: None,
-                            });
                         }
-                        Part::ToolCall(call) => {
+                        MessagePart::ToolUse {
+                            id, name, input, ..
+                        } => {
                             called = true;
-                            pending.insert(call.id.clone(), (request.clone(), index));
-                            let input = call.input.as_object().cloned().unwrap_or_default();
+                            pending.insert(id.clone(), (request.clone(), index));
                             push(
                                 &mut events,
                                 EventKind::ToolUseStart(ToolUseStartData {
                                     turn_id: request.clone(),
                                     request_id: request.clone(),
-                                    call_id: call.id.clone(),
-                                    name: call.name.clone(),
+                                    call_id: id.clone(),
+                                    name: name.clone(),
                                 }),
                                 at,
                                 tags.clone(),
@@ -331,26 +336,18 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<AgentEvent>, ImportError> 
                                     turn_id: request.clone(),
                                     request_id: request.clone(),
                                     call: NativeToolCall {
-                                        id: call.id.clone(),
-                                        name: call.name.clone(),
+                                        id: id.clone(),
+                                        name: name.clone(),
                                         input: input.clone(),
                                     },
                                 }),
                                 at,
                                 tags.clone(),
                             );
-                            parts.push(MessagePart::ToolUse {
-                                provider_metadata: None,
-                                id: call.id.clone(),
-                                name: call.name.clone(),
-                                input,
-                                start_time: None,
-                            });
                         }
-                        Part::ToolResult(_) => {
-                            return Err(ImportError::Unrepresentable { record: index });
-                        }
+                        _ => return Err(ImportError::Unrepresentable { record: index }),
                     }
+                    parts.push(part.clone());
                 }
                 push(
                     &mut events,
@@ -381,10 +378,16 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<AgentEvent>, ImportError> 
             }
             Role::Tool => {
                 for part in &record.parts {
-                    let Part::ToolResult(result) = part else {
+                    let MessagePart::ToolResult {
+                        tool_use_id,
+                        content,
+                        structured_content,
+                        is_error,
+                    } = part
+                    else {
                         return Err(ImportError::Unrepresentable { record: index });
                     };
-                    let Some((turn, _)) = pending.remove(&result.call_id) else {
+                    let Some((turn, _)) = pending.remove(tool_use_id) else {
                         return Err(ImportError::Unrepresentable { record: index });
                     };
                     push(
@@ -394,11 +397,11 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<AgentEvent>, ImportError> 
                             request_id: turn,
                             call_event_id: None,
                             results: vec![ToolCallResult {
-                                call_id: result.call_id.clone(),
+                                call_id: tool_use_id.clone(),
                                 result: NativeToolResult {
-                                    content: result.content.clone().into(),
-                                    structured_content: None,
-                                    is_error: Some(result.is_error),
+                                    content: content.clone(),
+                                    structured_content: structured_content.clone(),
+                                    is_error: *is_error,
                                     blob_refs: None,
                                     background_task: None,
                                     context_messages: None,
@@ -412,6 +415,7 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<AgentEvent>, ImportError> 
                 }
             }
         }
+        close_batch(&mut events, first);
     }
 
     if let Some((_, (_, record))) = pending.iter().next() {
@@ -445,30 +449,23 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<AgentEvent>, ImportError> 
         session.source, session.source_id
     );
     let mut replacement = vec![Message::text(NativeRole::User, marker)];
-    replacement.extend(plan.records.iter().filter_map(|record| {
-        let text: Vec<&String> = record
-            .parts
+    replacement.extend(
+        plan.records
             .iter()
-            .filter_map(|part| match part {
-                Part::Text(text) => Some(text),
-                _ => None,
-            })
-            .collect();
-        (!text.is_empty()).then(|| {
-            Message::text(
-                match record.role {
-                    Role::User => NativeRole::User,
-                    _ => NativeRole::Assistant,
-                },
-                text.into_iter().cloned().collect::<Vec<_>>().join("\n"),
-            )
-        })
-    }));
+            .filter(|record| record.in_context)
+            .map(|record| Message {
+                role: record.role.native(),
+                content: record
+                    .content
+                    .clone()
+                    .unwrap_or_else(|| MessageContent::Parts(record.parts.clone())),
+            }),
+    );
     let details = json!({"source": session.source, "tokenEstimateUnavailable": true})
         .as_object()
         .cloned()
         .unwrap_or_default();
-    push(
+    push_with_id(
         &mut events,
         EventKind::ContextCompaction(ContextCompactionData {
             turn_id: None,
@@ -505,26 +502,47 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<AgentEvent>, ImportError> 
         }),
         now,
         vec![source_tag],
+        Some(cut),
     );
     Ok(events)
 }
 
-fn push(
-    events: &mut Vec<AgentEvent>,
+fn push(events: &mut Vec<Fact>, kind: EventKind, create_at: u64, tags: Vec<String>) -> String {
+    push_with_id(events, kind, create_at, tags, None)
+}
+
+/// A fact whose id the caller fixes, because another fact refers to it.
+fn push_with_id(
+    events: &mut Vec<Fact>,
     kind: EventKind,
     create_at: u64,
     tags: Vec<String>,
+    id: Option<String>,
 ) -> String {
-    let id = uuid::Uuid::now_v7().to_string();
-    events.push(AgentEvent {
-        id: id.clone(),
-        sequence: events.len() as u64 + 1,
-        create_at,
-        tags: Some(tags),
-        parent_call_id: None,
-        kind,
+    let id = id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+    let sequence = events.len() as u64 + 1;
+    events.push(Fact {
+        event: AgentEvent {
+            id: id.clone(),
+            sequence,
+            create_at,
+            tags: Some(tags),
+            parent_call_id: None,
+            kind,
+        },
+        batch_end: sequence,
     });
     id
+}
+
+/// The facts a record produced commit together, as one atomic batch.
+fn close_batch(events: &mut [Fact], first: usize) {
+    let Some(last) = events[first..].last().map(|fact| fact.event.sequence) else {
+        return;
+    };
+    for fact in &mut events[first..] {
+        fact.batch_end = last;
+    }
 }
 
 fn unix_millis() -> u64 {
