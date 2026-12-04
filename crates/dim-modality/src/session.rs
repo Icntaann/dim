@@ -8,9 +8,11 @@
 //!
 //! [#2242]: https://github.com/arcships/dim/issues/2242
 use crate::engine::{
-    AdmittedInput, Caller, ModalityTasksError, TaskExport, cancel_as, export_as, open_verified,
-    same_file, status_as, submit_as, task_directory, wait_as,
+    AdmittedInput, Caller, ModalityTasksError, TaskExport, cancel_as, export_as, status_as,
+    submit_as, task_directory, wait_as,
 };
+#[cfg(unix)]
+use crate::engine::{open_verified, same_file};
 use crate::task::TaskState;
 use crate::{ModalityTasks, TaskSubmit};
 use dim_agent_capabilities::file_access::{FileAccessFacts, FileFacts};
@@ -394,10 +396,12 @@ impl ModalityTool {
     /// One local input: its path is settled against the Session's working
     /// directory and must fall inside the Session's file-access facts, so a
     /// file outside the authorized roots (a symlink out included) is refused
-    /// before anything leaves this process (ADR 014). The open is the one the
-    /// authorization was decided on: the identity taken before the facts are
-    /// asked for is compared with the opened handle, so a file replaced in
-    /// between is refused instead of imported.
+    /// before anything leaves this process (ADR 014). Where the platform can
+    /// compare the opened handle's identity with the file the facts were asked
+    /// about, the open is the one the authorization was decided on, so a file
+    /// replaced in between is refused instead of imported; a platform without
+    /// that comparison refuses the input after the facts answer (Modality
+    /// A.3.1).
     async fn input_file(
         &self,
         file: &FileInput,
@@ -441,26 +445,7 @@ impl ModalityTool {
             .await
             .map_err(|error| format!("File access could not be read: {error}"))?;
         refuse_outside(&path, &file.path, &facts)?;
-        let opened = {
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || open_verified(&path))
-                .await
-                .map_err(|error| format!("{} cannot be read: {error}", file.path))?
-                .map_err(|error| format!("{} cannot be read: {error}", file.path))?
-        };
-        let unchanged = same_file(&opened, &before)
-            .map_err(|error| format!("{} cannot be read: {error}", file.path))?;
-        if !unchanged {
-            return Err(format!(
-                "{} changed while it was being authorized; submit again",
-                file.path
-            ));
-        }
-        Ok(AdmittedInput {
-            name: file.name.clone(),
-            media_type: file.media_type.clone(),
-            file: opened,
-        })
+        admit_authorized(path, file, before).await
     }
 
     /// One task record as the model reads it: identity, state, executor,
@@ -569,6 +554,49 @@ impl ModalityTool {
         .as_object()
         .cloned();
         Ok(tool_result)
+    }
+}
+
+/// The admission after the read boundary answered: the file the boundary
+/// admitted is the file opened, on a platform whose opened handle carries an
+/// identity to compare. Windows has no stable way to compare that identity, so
+/// a Session file input is refused there before anything is opened or sent
+/// (Modality A.3.1).
+async fn admit_authorized(
+    path: PathBuf,
+    file: &FileInput,
+    before: std::fs::Metadata,
+) -> Result<AdmittedInput, String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (path, before);
+        return Err(format!(
+            "invalid_input: {} cannot be submitted as a Session file input on this platform: it cannot verify that the opened file is the one the Session authorized; submit without files or use the Modality CLI",
+            file.path
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let opened = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || open_verified(&path))
+                .await
+                .map_err(|error| format!("{} cannot be read: {error}", file.path))?
+                .map_err(|error| format!("{} cannot be read: {error}", file.path))?
+        };
+        let unchanged = same_file(&opened, &before)
+            .map_err(|error| format!("{} cannot be read: {error}", file.path))?;
+        if !unchanged {
+            return Err(format!(
+                "{} changed while it was being authorized; submit again",
+                file.path
+            ));
+        }
+        Ok(AdmittedInput {
+            name: file.name.clone(),
+            media_type: file.media_type.clone(),
+            file: opened,
+        })
     }
 }
 
@@ -702,5 +730,38 @@ impl AdviseTool for ModalityAdvice {
                 ),
             })
         })
+    }
+}
+
+#[cfg(all(test, not(unix)))]
+mod platform_tests {
+    use super::{FileInput, admit_authorized};
+
+    #[tokio::test]
+    async fn an_authorized_session_file_input_is_refused_on_a_platform_without_the_handle_check() {
+        let directory = std::env::temp_dir().join(format!("dm-input-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("in.png");
+        std::fs::write(&path, b"png").unwrap();
+        let file = FileInput {
+            name: "in.png".into(),
+            media_type: "image/png".into(),
+            path: path.to_string_lossy().into_owned(),
+        };
+        let before = std::fs::metadata(&path).unwrap();
+        let refusal = admit_authorized(path, &file, before)
+            .await
+            .err()
+            .expect("the platform cannot admit a Session file input");
+        assert!(
+            refusal.starts_with("invalid_input: "),
+            "the owner's existing code: {refusal}"
+        );
+        assert!(
+            refusal
+                .contains("cannot verify that the opened file is the one the Session authorized"),
+            "{refusal}"
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

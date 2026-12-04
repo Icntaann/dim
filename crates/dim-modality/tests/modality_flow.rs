@@ -7638,7 +7638,7 @@ exit 4
         bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let run = std::process::Command::new("sh")
+    let run = std::process::Command::new("bash")
         .arg("-c")
         .arg(script)
         .current_dir(&directory)

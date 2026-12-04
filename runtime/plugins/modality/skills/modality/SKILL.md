@@ -93,7 +93,8 @@ Modality's own files. Without a shell, a Web client imports the result into the 
 and file name (`modality-results`); a paired remote client has no download route, so it submits,
 reads the state and the text, and waits. Input files must be inside the Session's file access; a
 path outside it, including a symbolic link that leaves it, is refused before anything is
-submitted.
+submitted. On Windows this tool refuses file inputs because it cannot verify that the opened file
+is the one the Session authorized; use the `dimcode` CLI there.
 
 ## Costs
 

@@ -398,7 +398,7 @@ Session 部分注册一个工具 `modality`，使用 `toolRegistry`，`source: e
 
 调用以所属 Session 的身份生效。`submit` 把该 Session 记入任务（A.4）；`status`、`wait`、`cancel` 与 `export` 对别的 Session 提交的任务回答 `not_found`，除非本 Session 对任务目录持有文件授权：read 授权放行 `status` 与 `wait`，write 授权还放行 `cancel`（附录 D）。进程调用方——管理方法与 Web 入口——看到全部任务。
 
-`submit` 把每个本地路径按 Session 工作目录解析，并询问 Session 的 `fileAccessFacts` 读边界，因此工作区、系统根、Session 自有文件与授权之外的路径会被拒绝，什么也不发出。随后它从根开始逐级打开已授权的文件（每一级都不跟随链接），把打开句柄的身份与询问边界时的文件身份比较，再把该句柄交给 owner：读边界与打开之间被替换的文件会被拒绝，owner 导入的正是被授权的字节，而不再按路径重开。进程 `node_path` 通道导入的本地输入从其父目录起做同样的不跟随链接打开；作为文件本身给出的符号链接会被拒绝。
+`submit` 把每个本地路径按 Session 工作目录解析，并询问 Session 的 `fileAccessFacts` 读边界，因此工作区、系统根、Session 自有文件与授权之外的路径会被拒绝，什么也不发出。随后它从根开始逐级打开已授权的文件（每一级都不跟随链接），把打开句柄的身份与询问边界时的文件身份比较，再把该句柄交给 owner：读边界与打开之间被替换的文件会被拒绝，owner 导入的正是被授权的字节，而不再按路径重开。进程 `node_path` 通道导入的本地输入从其父目录起做同样的不跟随链接打开；作为文件本身给出的符号链接会被拒绝。在 Windows 上，由于无法把打开句柄的身份与读取边界受理的文件比较，Session 文件输入在边界答复之后、任何打开或发送之前以 `invalid_input` 拒绝；`dimcode` CLI 经 `node_path` 提交同样的文件。
 
 回复是文本：任务 id、状态、操作、执行器、`remote_handle`、`remote_cancel`、`export` 给出的每个结果文件真实路径，以及转写或 OCR 文本（超出部分以文件路径指明）；`structuredContent` 携带同一身份与文件名。Session 收不到图像内容块，也不发生文件复制。非 `full-access` 下读取结果路径属于工作区外读取，需要审批，因此无 shell 客户端经 Web 入口按任务 id 与文件名取回结果（附录 D）；配对的远端客户端没有结果下载路由。
 
@@ -406,7 +406,7 @@ Session 部分注册一个工具 `modality`，使用 `toolRegistry`，`source: e
 
 #### A.3.2 `modalityTasks` 方法
 
-数据面以 `capabilities(cancelled)`（无请求）以及 `submit`、`status`、`list`、`wait`、`cancel`、`export` 与 `result` 提供下方 `modality.task.*` 行的请求与回复；`export` 取 `{ task_id, name }`，回答结果文件的真实路径而不复制。`list` 可省略请求，即列出默认的一页。可能等待的方法把调用方的取消函数作为最后一个参数（声明要求它），取消后以 `operation_interrupted` 结束且不改动记录。任务方法取调用行的上下文并应用上面的访问规则：Session 只看到自己提交的任务，进程调用方看到全部任务，未获授权的任务一律 `not_found`；正在卸载的一代收到调用时回答 `service_reloading`，不读写旧槽位。错误是内部标记的 `ModalityTasksError`，其变体名就是 owner 的码；数据面方法回答它们能产生的子集，类型本身列出 owner 产生的全部码（`invalid_input`、`invalid_params`、`not_found`、`unavailable`、`modality_unavailable`、`modality_unknown_operation`、`modality_invalid_selection`、`modality_conflict`、`model_unavailable`、`default_unavailable`、`no_default_model`、`provider_error`、`realtime_limit`、`storage_error`、`operation_interrupted`、`service_reloading`、`modality_failed`），集合之外的码回退为 `modality_failed`；Rust 读取方与 wire 收到相同的码与消息。
+数据面以 `capabilities(cancelled)`（无请求）以及 `submit`、`status`、`list`、`wait`、`cancel`、`export` 与 `result` 提供下方 `modality.task.*` 行的请求与回复；`export` 取 `{ task_id, name }`，回答结果文件的真实路径而不复制。`list` 可省略请求，即列出默认的一页。`capabilities`、`submit`、`wait`、`cancel` 与 `result` 把调用方的取消函数作为最后一个参数（声明要求它），`status`、`list` 与 `export` 没有。取消后的 `capabilities`、`wait`，以及尚未写出记录的 `submit`，以 `operation_interrupted` 结束；被取消的 `wait` 只释放等待、不改记录，owner 已受理的提交继续存在。被取消的 `result` 停止读取并关闭读句柄。`cancel` 不同：owner 受理请求后，即使调用方不再等待，任务也会落定，因为终态写入不依赖回复送达调用方，调用方可能收不到回复。任务方法取调用行的上下文并应用上面的访问规则：Session 只看到自己提交的任务，进程调用方看到全部任务，未获授权的任务一律 `not_found`；正在卸载的一代收到调用时回答 `service_reloading`，不读写旧槽位。错误是内部标记的 `ModalityTasksError`，其变体名就是 owner 的码；数据面方法回答它们能产生的子集，类型本身列出 owner 产生的全部码（`invalid_input`、`invalid_params`、`not_found`、`unavailable`、`modality_unavailable`、`modality_unknown_operation`、`modality_invalid_selection`、`modality_conflict`、`model_unavailable`、`default_unavailable`、`no_default_model`、`provider_error`、`realtime_limit`、`storage_error`、`operation_interrupted`、`service_reloading`、`modality_failed`），集合之外的码回退为 `modality_failed`；Rust 读取方与 wire 收到相同的码与消息。
 
 `modalityTargets` 数据面（进程，无 key）提供一个异步方法
 `resolve({ category, operation, model? })`。回复为

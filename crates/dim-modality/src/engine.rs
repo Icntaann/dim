@@ -2157,7 +2157,9 @@ pub(crate) fn open_leaf(parent: &Path, leaf: &std::ffi::OsStr) -> std::io::Resul
 }
 
 /// Opens a settled path: its parent, then its leaf, without following a link
-/// in either.
+/// in either. A Session input uses this where the opened handle's identity can
+/// be compared with the one the read boundary admitted.
+#[cfg(unix)]
 pub(crate) fn open_verified(path: &Path) -> std::io::Result<std::fs::File> {
     let parent = path.parent().unwrap_or(Path::new("/"));
     let leaf = path.file_name().ok_or_else(|| {
@@ -2205,10 +2207,6 @@ pub(crate) fn same_file(
     use std::os::unix::fs::MetadataExt;
     let opened = file.metadata()?;
     Ok((opened.dev(), opened.ino()) == (metadata.dev(), metadata.ino()))
-}
-#[cfg(not(unix))]
-pub(crate) fn same_file(_: &std::fs::File, _: &std::fs::Metadata) -> std::io::Result<bool> {
-    Ok(true)
 }
 
 impl Shared {
