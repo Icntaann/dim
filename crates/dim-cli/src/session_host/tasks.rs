@@ -983,6 +983,34 @@ mod tests {
         })
     }
 
+    /// The start of a turn, as the daemon sends it.
+    fn turn_start(sequence: u64) -> serde_json::Value {
+        json!({
+            "sequence": sequence, "create_at": 2000,
+            "type": "turn", "name": "start",
+            "data": {"turn_id": "t2"}
+        })
+    }
+
+    /// The start of `request`'s model output, as the daemon sends it.
+    fn model_start(sequence: u64, request: &str) -> serde_json::Value {
+        json!({
+            "sequence": sequence, "create_at": 2000,
+            "type": "step", "name": "model-start",
+            "data": {"turn_id": "t2", "request_id": request}
+        })
+    }
+
+    /// The first half of `request`'s call to `call`, before its arguments
+    /// are complete.
+    fn tool_use_start(sequence: u64, request: &str, call: &str) -> serde_json::Value {
+        json!({
+            "sequence": sequence, "create_at": 2000,
+            "type": "step", "name": "tool-use-start",
+            "data": {"turn_id": "t2", "request_id": request, "call_id": call, "name": "echo"}
+        })
+    }
+
     /// The same event, decoded as the live stream decodes it.
     fn event(sequence: u64, request: &str, delta: &str) -> Event {
         serde_json::from_value(text(sequence, request, delta)).expect("a text event")
@@ -2199,6 +2227,161 @@ mod tests {
                 "{first}/{second}: the newer request stays: {rows:?}"
             );
         }
+    }
+
+    /// A mid-turn window has no turn start of its own. The earlier page that
+    /// brings it proves the turn began before the live request, so the live
+    /// text groups its tag even when no model start reaches this side; a live
+    /// request whose own model start arrives keeps grouping it.
+    #[tokio::test]
+    async fn a_live_request_after_an_earlier_page_groups_its_tag() {
+        use crate::model::view::RowKind;
+
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.focus = DEFAULT_BRANCH_ID.into();
+        worker.discover_branch(DEFAULT_BRANCH_ID);
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            transcript_page(
+                vec![text_with_id(50, "text-w", "rW", "window answer")],
+                50,
+                false,
+            ),
+        )
+        .await;
+        worker.task_history.get_mut(DEFAULT_BRANCH_ID).unwrap().done = true;
+        read_earlier_pages(
+            &mut worker,
+            vec![
+                transcript_page(vec![turn_start(40)], 40, false),
+                transcript_page(vec![], 39, false),
+                transcript_page(vec![], 38, false),
+                transcript_page(vec![], 37, false),
+            ],
+        )
+        .await;
+
+        worker.apply(DEFAULT_BRANCH_ID, tell(model_start(60, "rL")));
+        worker.apply(
+            DEFAULT_BRANCH_ID,
+            tell(text_with_id(
+                61,
+                "text-live",
+                "rL",
+                "<thinking>secret</thinking>answer",
+            )),
+        );
+        let rows = worker.projection.snapshot().rows;
+        let live: Vec<(RowKind, String)> = rows
+            .iter()
+            .filter(|row| row.text == "secret" || row.text == "answer")
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        assert_eq!(
+            live,
+            vec![
+                (RowKind::Thinking, "secret".to_owned()),
+                (RowKind::StreamingAssistant, "answer".to_owned()),
+            ],
+            "a live request with its model start groups its tag: {rows:?}"
+        );
+
+        worker.apply(
+            DEFAULT_BRANCH_ID,
+            tell(text_with_id(
+                62,
+                "text-live-2",
+                "rM",
+                "<thinking>second</thinking>reply",
+            )),
+        );
+        let rows = worker.projection.snapshot().rows;
+        let live: Vec<(RowKind, String)> = rows
+            .iter()
+            .filter(|row| row.text == "second" || row.text == "reply")
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        assert_eq!(
+            live,
+            vec![
+                (RowKind::Thinking, "second".to_owned()),
+                (RowKind::StreamingAssistant, "reply".to_owned()),
+            ],
+            "the loaded turn start groups a request without a model start: {rows:?}"
+        );
+    }
+
+    /// A window that opens after a tool use starts the request's second block
+    /// at block zero. The earlier page's tool use start proves a block ended
+    /// before it, so the tag block groups the way the same events project in
+    /// one pass; the block start the window never showed stays literal.
+    #[tokio::test]
+    async fn a_page_that_brings_the_tool_use_start_groups_the_block_it_cut() {
+        use crate::model::view::RowKind;
+
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.focus = DEFAULT_BRANCH_ID.into();
+        worker.discover_branch(DEFAULT_BRANCH_ID);
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            transcript_page(
+                vec![
+                    text_with_id(50, "text-tag", "rA", "<thinking>literal</thinking> tail"),
+                    output_end(51, "rA"),
+                    text_with_id(52, "text-b", "rB", "later answer"),
+                ],
+                50,
+                false,
+            ),
+        )
+        .await;
+        worker.task_history.get_mut(DEFAULT_BRANCH_ID).unwrap().done = true;
+        read_earlier_pages(
+            &mut worker,
+            vec![
+                transcript_page(
+                    vec![
+                        text_with_id(40, "text-head", "rA", "示例："),
+                        tool_use_start(41, "rA", "c1"),
+                    ],
+                    40,
+                    false,
+                ),
+                transcript_page(vec![], 39, false),
+                transcript_page(vec![], 38, false),
+                transcript_page(vec![], 37, false),
+            ],
+        )
+        .await;
+        let rows = worker.projection.snapshot().rows;
+        let tagged: Vec<(RowKind, String)> = rows
+            .iter()
+            .filter(|row| row.text.contains("literal") || row.text.contains(" tail"))
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        assert_eq!(
+            tagged,
+            vec![
+                (RowKind::Thinking, "literal".to_owned()),
+                (RowKind::AssistantMessage, " tail".to_owned()),
+            ],
+            "the tool use start proves the tag block began after it: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.kind == RowKind::AssistantMessage && row.text == "示例："),
+            "the block the window cut keeps its literal start: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.text == "later answer"),
+            "the newer request stays: {rows:?}"
+        );
     }
 
     /// A creation that fails while the line's first window is in flight

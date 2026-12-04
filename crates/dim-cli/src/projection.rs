@@ -344,7 +344,17 @@ impl Projection {
         if self.incomplete.remove(branch) {
             self.resolve_cuts();
         }
+        let proven: Vec<String> = self
+            .candidates
+            .iter()
+            .chain(self.fragments.iter())
+            .cloned()
+            .collect();
         self.candidates.clear();
+        self.fragments.clear();
+        for row_id in proven {
+            self.rescan(&row_id);
+        }
     }
 
     /// Fills the count of a cut that waited for the parent history an earlier
@@ -1507,6 +1517,9 @@ impl Projection {
     pub fn prepend(&mut self, mut older: Self) {
         older.name_agents(self.agent_names.clone(), Vec::new());
         self.name_agents(older.agent_names.clone(), Vec::new());
+        // The older page precedes this one: a turn start it saw began before
+        // every row here, so the blocks that follow begin inside it too.
+        self.turn_started |= older.turn_started;
         // The newer page numbers a request's text blocks from the ends it
         // saw itself, so its rows renumber by the older page's counts; only
         // a block whose continuation crosses the boundary keeps its number.
@@ -1649,6 +1662,23 @@ impl Projection {
                 let key = renames.get(&row_id).cloned().unwrap_or(row_id);
                 (key, (request, block + shift))
             })
+            .collect();
+        // The page can prove a block this side first saw is no fragment: its
+        // number now counts a block end before it, or the loaded history now
+        // shows the turn start. The older page's own candidates stay put —
+        // one that precedes the turn start is not proven by it.
+        let proven: Vec<String> = self
+            .candidates
+            .iter()
+            .chain(self.fragments.iter())
+            .filter(|row_id| {
+                self.turn_started
+                    || self
+                        .text_rows
+                        .get(*row_id)
+                        .is_some_and(|(_, block)| *block > 0)
+            })
+            .cloned()
             .collect();
         // A scan-thought row in the older page that has its answer row in
         // the newer one duplicates the newer row's thought; the merged scan
@@ -1796,6 +1826,11 @@ impl Projection {
                 self.row(index).kind = RowKind::AssistantMessage;
                 self.settle_scan(&row_id);
             }
+        }
+        for row_id in proven {
+            self.candidates.remove(&row_id);
+            self.fragments.remove(&row_id);
+            self.rescan(&row_id);
         }
         for (request, count) in older.text_closes {
             *self.text_closes.entry(request).or_default() += count;
@@ -2456,6 +2491,42 @@ impl Projection {
         state.scanner.flush();
         self.apply_scan(row_id, false, true);
         self.scan_rows.remove(row_id);
+    }
+
+    /// Scans a row again as one block: a page that brought its start or a
+    /// block end before it proves the bytes it showed literally are the
+    /// block's own from its first text. A leading tag groups now, exactly as
+    /// the same events project in one pass.
+    fn rescan(&mut self, row_id: &str) {
+        let Some(index) = self.row_index(row_id) else {
+            return;
+        };
+        let raw = self
+            .scan_rows
+            .get(row_id)
+            .map(|state| state.raw.clone())
+            .unwrap_or_else(|| self.rows[index].text.clone());
+        let mut scanner = Scanner::default();
+        scanner.advance(raw.as_bytes());
+        if scanner.split(false).state == ScanState::Literal {
+            return;
+        }
+        let streaming = self.rows[index].streaming;
+        self.scan_rows.insert(
+            row_id.to_owned(),
+            RowScan {
+                raw,
+                scanner,
+                shown_answer: 0,
+                shown_thought: 0,
+                excerpt: thinking::Excerpt::default(),
+            },
+        );
+        if streaming {
+            self.apply_scan(row_id, false, true);
+        } else {
+            self.settle_scan(row_id);
+        }
     }
 
     /// The scan a row ends with: the row settles, and a scan that never
@@ -3300,6 +3371,16 @@ mod tests {
             "type": "step",
             "name": "model-start",
             "data": { "turn_id": "t1", "request_id": "r1" },
+        })
+    }
+
+    fn model_start_req(sequence: u64, request: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "model-start",
+            "data": { "turn_id": "t1", "request_id": request },
         })
     }
 
@@ -7038,6 +7119,69 @@ mod tests {
                     step_with_id(4, "text-3", "text", "king>literal</thinking> tail"),
                     output_end(5),
                     text_step(6, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+            (
+                "a request whose model start the page brings before its text",
+                vec![
+                    turn_start(1),
+                    model_start_req(2, "rA"),
+                    text_step(3, "a-1", "rA", "示例："),
+                    text_step(4, "a-2", "rA", "<thinking>literal</thinking> tail"),
+                    output_end_req(5, "rA"),
+                    model_start_req(6, "rB"),
+                    text_step(7, "b-1", "rB", "later answer"),
+                    output_end_req(8, "rB"),
+                ],
+            ),
+            (
+                "a window that opens inside a request",
+                vec![
+                    text_step(2, "b-1", "rA", "lead "),
+                    text_step(3, "b-2", "rA", "<thinking>literal</thinking> tail"),
+                    text_step(4, "b-3", "rA", " more"),
+                    output_end_req(5, "rA"),
+                    text_step(6, "b-4", "rB", "later answer"),
+                ],
+            ),
+            (
+                "a tool use start outside the window",
+                vec![
+                    step_with_id(1, "text-0", "text", "示例："),
+                    tool_use_start(2, "c1"),
+                    step_with_id(3, "text-1", "text", "<thinking>literal</thinking> tail"),
+                    output_end(4),
+                    text_step(5, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+            (
+                "a continuation whose block start stays outside the window",
+                vec![
+                    step_with_id(2, "text-1", "text", "示例："),
+                    step_with_id(3, "text-2", "text", "<thinking>literal</thinking> tail"),
+                    step_with_id(4, "text-2", "text", " more"),
+                    output_end(5),
+                    text_step(6, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+            (
+                "a tool use start outside the window with one durable id",
+                vec![
+                    step_with_id(1, "text-0", "text", "示例："),
+                    tool_use_start(2, "c1"),
+                    step_with_id(3, "text-1", "text", "<thinking>literal</thin"),
+                    step_with_id(4, "text-1", "text", "king> tail"),
+                    output_end(5),
+                    text_step(6, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+            (
+                "a page boundary inside the open tag with one durable id",
+                vec![
+                    step_with_id(2, "text-0", "text", "<thin"),
+                    step_with_id(3, "text-0", "text", "king>literal</thinking> tail"),
+                    output_end(4),
+                    text_step(5, "r2-t1", "r2", "later answer"),
                 ],
             ),
         ]
