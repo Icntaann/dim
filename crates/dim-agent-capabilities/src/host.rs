@@ -825,8 +825,8 @@ impl From<HostError> for ModelPortError {
     }
 }
 
-/// The `resolve` request of `modelSelectionHost`: the model the caller names,
-/// if any, and the directory a project's configuration is read from.
+/// The `resolve` request of `modelSelectionHost` carries an optional explicit
+/// model, a project directory, and a reasoning effort for the selected model.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelSelectionRequest {

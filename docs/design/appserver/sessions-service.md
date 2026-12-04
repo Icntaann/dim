@@ -238,7 +238,7 @@ Workflow run, reads `sessionPermissions.permissionDefaults` and passes that poli
 | Protocol version | `PROTOCOL_VERSION` (3): written to the record, and registered with `insert_version` after creation, as `session.create` and Collaboration do. Rpc serves a loaded Session only once its version is registered, and current clients list it. Creation and registration run in one task, so they finish together even if the caller stops waiting |
 | Record | Prepared creation (`AgentIndex::create_session`): project authorization, then the owned record, as for `session.create` |
 
-`reasoningEffort` applies to the model selected by the ordinary launch order: explicit request, Agent profile, then the workspace/global catalog rules. Provider validates it against the selected model's capabilities and configures the request. An unsupported effort is refused without trying another model. Omission uses catalog defaults. Saved chat preferences do not participate. An effort override requires a catalog-backed launch.
+`reasoningEffort` applies to the model selected by the ordinary launch order: explicit request, Agent profile, then the workspace/global catalog rules. Provider validates it against the selected model's capabilities and configures the request. An unsupported effort is refused without trying another model. Omission uses catalog defaults. Saved chat preferences do not participate. An effort override requires a catalog-backed launch. A direct `sessions.launch` with an explicit `model` and no `reasoningEffort` can still use the supplied model IDs on a host without a catalog.
 
 `validateLaunchModel({cwd, agent?, model?, reasoningEffort?})` runs this same Agent and model resolution as a cancellable read. It requires a catalog-backed host and returns `{ok: true, value: null}` when the request is valid. It does not create a Session, change preferences, or reserve a launch id. It checks model selection only. The launch still resolves against live state and applies its ordinary permission cap. Invalid working directories, unselectable models and unsupported effort use `rejected`. Missing Agents use `agent_unknown`, reloads use `reloading`, and operational failures use `failed`. Launches without an explicit effort keep their existing model-selection error behavior. An explicitly selected model that becomes unavailable before launch fails before Session creation.
 
@@ -974,6 +974,7 @@ pub struct LaunchRequest {
     pub agent: Option<String>,
     pub cwd: String,
     pub model: Option<ModelId>,
+    pub reasoning_effort: Option<String>,
     pub policy: Option<PermissionPolicy>,
     pub starter: Option<SessionRef>,
 }

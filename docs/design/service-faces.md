@@ -364,7 +364,7 @@ promptSuggestionSettingsHost.read({}) -> {enabled, maxChars}
   -> error {code: failed, message}
 providerService.selectableModels({}) -> {models: [ModelCapabilitySnapshot]}
 providerService.selectableForModality({}) -> {models: [ModalityModelSnapshot]}
-providerService.resolve({explicit?: ModelId, cwd?}) -> ModelSelection
+providerService.resolve({explicit?: ModelId, cwd?, reasoningEffort?: string}) -> ModelSelection
   -> error {code: cancelled | owner_closed | invalid_request | model_unavailable | failed, message}
 ```
 

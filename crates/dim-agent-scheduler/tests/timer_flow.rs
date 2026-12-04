@@ -2,7 +2,7 @@
 //! instant arrives, and then the job is disabled.
 use dim_agent_capabilities::{defaults, history::HistoryRenderer, host::*};
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
-use dim_agent_scheduler::install;
+use dim_agent_scheduler::{SchedulerTexts, install_with_testing, testing};
 use dim_agent_types::*;
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use dim_client::{Client, ConnectionConfig, Server};
@@ -82,8 +82,9 @@ async fn select_model(client: &mut Client) {
             json!({"providerId": PROVIDER, "displayName": "Fixture",
                 "connection": {"driverKind": "openai-compatible", "baseUrl": "http://localhost/v1",
                     "auth": {"type": "anonymous"}},
-                "models": [entry("fixture", &["low", "medium"]), entry("pinned", &["low", "high"]),
-                    entry("retired", &["low", "high"])], "enabled": true}),
+                "models": [entry("fixture", &["low", "medium"]), entry("profile", &["low", "medium"]),
+                    entry("pinned", &["low", "high"]), entry("retired", &["low", "high"])],
+                "enabled": true}),
         )
         .await
         .unwrap();
@@ -102,7 +103,16 @@ async fn start(home: &Path, model: &Arc<Script>) -> (RunningServer, Client) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
     defaults::mock_hosts_with_model(&mut builder, HistoryRenderer::default(), model.clone());
-    install(&mut builder);
+    install_with_testing(
+        &mut builder,
+        SchedulerTexts::default(),
+        testing::TestingOptions {
+            holds: Arc::new(testing::Holds::default()),
+            clock: testing::clock(home),
+            signals: testing::signals(home),
+        },
+    )
+    .unwrap();
     let server = serve(
         builder,
         ServerConfig {
@@ -235,7 +245,7 @@ async fn scheduled_launches_adopt_pinned_choices_and_reject_unavailable_models()
     client
         .rpc(
             "provider.preferences.update",
-            json!({"providerId": PROVIDER, "expectedVersion": 1, "modelId": "fixture",
+            json!({"providerId": PROVIDER, "expectedVersion": 1, "modelId": "profile",
                 "patch": {"reasoningEffort": {"action": "set", "value": "medium"}}}),
         )
         .await
@@ -245,7 +255,7 @@ async fn scheduled_launches_adopt_pinned_choices_and_reject_unavailable_models()
             "agent.create",
             json!({"profile": {"name": "Fixture agent", "description": "Scheduler fixture",
                 "systemPrompt": "Respond briefly.", "tools": [],
-                "model": {"providerId": PROVIDER, "modelId": "fixture"}}}),
+                "model": {"providerId": PROVIDER, "modelId": "profile"}}}),
         )
         .await
         .unwrap();
@@ -261,12 +271,20 @@ async fn scheduled_launches_adopt_pinned_choices_and_reject_unavailable_models()
     pinned["reasoning_effort"] = json!("high");
     let mut effort_only = base.clone();
     effort_only["reasoning_effort"] = json!("medium");
-    let at = instant_in(10);
+    let clock = testing::clock(home.path());
+    let at = (clock.now() + jiff::SignedDuration::from_secs(3600))
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    let due = at.parse().unwrap();
     let mut ids = Vec::new();
     for (name, target) in [
         ("pinned", pinned.clone()),
-        ("defaults", base.clone()),
+        ("profile", base.clone()),
         ("effort", effort_only.clone()),
+        (
+            "catalog",
+            json!({"kind": "launch", "cwd": home.path(), "max_run_minutes": 60}),
+        ),
         ("retired", with_model("retired")),
     ] {
         let saved = client
@@ -353,16 +371,19 @@ async fn scheduled_launches_adopt_pinned_choices_and_reject_unavailable_models()
     client
         .rpc(
             "provider.models.set_enabled",
-            json!({"providerId": PROVIDER, "expectedVersion": 2, "modelIds": ["fixture", "pinned"]}),
+            json!({"providerId": PROVIDER, "expectedVersion": 2,
+                "modelIds": ["fixture", "profile", "pinned"]}),
         )
         .await
         .unwrap();
-    for id in &ids[..3] {
+    clock.advance_to(due);
+    for id in &ids[..4] {
         let run = settled(&mut client, id).await;
         assert_eq!(run["window"], at, "{run}");
         assert_eq!(run["state"], "delivered", "{run}");
     }
-    let refusal = settled(&mut client, &ids[3]).await;
+    let refusal = settled(&mut client, &ids[4]).await;
+    assert_eq!(refusal["window"], at, "{refusal}");
     assert_eq!(refusal["state"], "failed", "{refusal}");
     assert_eq!(refusal["detail"], "failed", "{refusal}");
     assert!(refusal.get("session_id").is_none(), "{refusal}");
@@ -373,17 +394,17 @@ async fn scheduled_launches_adopt_pinned_choices_and_reject_unavailable_models()
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(sessions, 3);
+    assert_eq!(sessions, 4);
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            if model.requests.lock().unwrap().len() >= 3 {
+            if model.requests.lock().unwrap().len() >= 4 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("all three launched Sessions invoke the provider");
+    .expect("all four launched Sessions invoke the provider");
     {
         let requests = model.requests.lock().unwrap();
         let mut selections = requests
@@ -405,8 +426,9 @@ async fn scheduled_launches_adopt_pinned_choices_and_reject_unavailable_models()
             selections,
             [
                 ("fixture", "low".into()),
-                ("fixture", "medium".into()),
-                ("pinned", "high".into())
+                ("pinned", "high".into()),
+                ("profile", "low".into()),
+                ("profile", "medium".into()),
             ]
         );
     }
@@ -418,7 +440,7 @@ async fn scheduled_launches_adopt_pinned_choices_and_reject_unavailable_models()
         assert_eq!(cleared["job"]["target"], base);
     }
     client
-        .rpc("schedule.delete", json!({"job_id": ids[3]}))
+        .rpc("schedule.delete", json!({"job_id": ids[4]}))
         .await
         .unwrap();
     let document: Value = serde_json::from_str(&stored(&db).1).unwrap();

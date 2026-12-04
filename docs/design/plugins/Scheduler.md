@@ -424,7 +424,7 @@ The Scheduler process row registers one source in its `apply`
 | `source` | `schedule` |
 | `userFile` | `schedule.json`; the native profile uses Settings' existing `user/schedule` row instead |
 | `projectFile` | Absent: user scope only, no project scope or merge |
-| Document root | Object with `jobs` (array, default `[]`); job fields and constraints are A.1/A.4 |
+| Document root | Object with `jobs` (array, default `[]`) and `format_version: 2` exactly when any launch target has an override (§2.3). Job fields and constraints are A.1/A.4 |
 | Legacy fields | A stored job may also carry `mode`, `session_id`, `cwd`, `model`, `agent_id`, `policy`, `policy_cap` and `max_run_minutes`; they are read and mapped by §2.3 and preserved by writes, and no save writes one (§2.3). `max_concurrent_runs` (integer, minimum 1, default 4) remains readable and is preserved by job writes solely for stored-document compatibility; it does not affect delivery. No user-configurable concurrency field or `userOnly` declaration is required. |
 
 Settings applies these defaults and validates external documents once at its boundary. An invalid
@@ -664,7 +664,7 @@ Namespace `schedule`, registered with `managementMethods`: its declarations list
 
 | Method | Parameters | Result |
 | --- | --- | --- |
-| `schedule.list` | `{}` | `{jobs, launch_model_overrides: true}`. Jobs include `next_window` and the last delivery. The flag advertises support even with an empty list. Older replies omit it |
+| `schedule.list` | `{}` | `{jobs, launch_model_overrides: true}`. Jobs include `next_window` and the last delivery. The flag advertises the target fields even with an empty list. Older replies omit it. Saving either override requires a catalog-backed host and returns `schedule_invalid` without one (§2.1) |
 | `schedule.save` | `{job, revision?}` | The saved job in the normalised record shape; a new job needs `name`, `schedule`, `prompt` and `target`, an update keeps the stored target when `target` is omitted; optional `revision` checks `Job.revision`, while the internal write also uses the Settings document CAS; either conflict → `schedule_conflict`. A save clears `disabled_reason`. |
 | `schedule.delete` | `{job_id}` | Removes the job from Settings; retires its terminal deliveries and its launch-owned Sessions under A.7. A launch Session already running keeps running to its stop time (A14); a legacy `reuse` job's launched Session goes with the job, and a Session the job only reused is never deleted. |
 | `schedule.set_enabled` | `{job_id, enabled}` | Pause/resume. Enabling clears `disabled_reason`. |

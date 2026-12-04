@@ -549,6 +549,7 @@ pub struct LaunchRequest {
     pub agent: Option<String>,            // absent: Agents' default profile
     pub cwd: String,
     pub model: Option<ModelId>,           // takes precedence over the profile's model
+    pub reasoning_effort: Option<String>,
     // no source field: callers withdraw by input id (§9.3)
     pub policy: Option<PermissionPolicy>,
     pub starter: Option<SessionRef>,
