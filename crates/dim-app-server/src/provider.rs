@@ -30,9 +30,7 @@ pub use legacy::{
     LegacySelection, LegacySnapshot, convert_legacy_provider, convert_legacy_selection,
     legacy_omitted_fields, read_legacy_source,
 };
-pub use models::{
-    ModelUpdateReply, PreferencesPatch, PreferencesUpdateReply, VersionReply,
-};
+pub use models::{ModelUpdateReply, PreferencesPatch, PreferencesUpdateReply, VersionReply};
 use secrets::StaticCredential;
 pub use secrets::{ProviderSecret, ProviderSecretHost, ResolveProviderSecret};
 pub use startup::{AutoCompactWindowElevation, StartupInput, StartupSelection};
@@ -286,7 +284,7 @@ pub enum StoredSelectionError {
     },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProviderRecord {
     kind: ManagedRecordKind,
@@ -305,7 +303,7 @@ struct ProviderRecord {
     version: u32,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum ManagedRecordKind {
     Managed,
@@ -608,6 +606,15 @@ impl ProviderRecord {
             .collect()
     }
 
+    pub(super) fn model(&self, bundled: &BundledCatalog, model_id: &str) -> Option<ProviderModel> {
+        let model = self
+            .effective_models(bundled)
+            .into_iter()
+            .find(|model| model.entry.model_id == model_id)?;
+        let name = model.entry.display_name.clone();
+        Some(project_model(model, name))
+    }
+
     fn catalog(&self, bundled: &BundledCatalog) -> ProviderCatalog {
         #[cfg(feature = "testing")]
         read_work::catalog_projection();
@@ -616,30 +623,7 @@ impl ProviderRecord {
         let models = effective
             .into_iter()
             .zip(names)
-            .map(|(model, name)| {
-                let (unavailable_reason, modality_unavailable_reason) =
-                    catalog_reasons(&model.unavailable);
-                ProviderModel {
-                    id: model.entry.model_id,
-                    name,
-                    endpoint: Some(model.source.protocol),
-                    config: ModelConfig {
-                        max_tokens: model.entry.capabilities.declared().map(|capabilities| {
-                            output_allowance(
-                                capabilities.context_window,
-                                capabilities.max_output_tokens,
-                            ) as f64
-                        }),
-                        ..Default::default()
-                    },
-                    capabilities: model.entry.capabilities,
-                    missing_limits: model.missing_limits,
-                    unavailable_reason,
-                    modality_unavailable_reason,
-                    zdr: model.source.zdr,
-                    metadata: model.entry.metadata,
-                }
-            })
+            .map(|(model, name)| project_model(model, name))
             .collect();
         ProviderCatalog {
             account: Some(self.account.clone()),
@@ -647,6 +631,27 @@ impl ProviderRecord {
             disabled_model_ids: self.disabled_model_ids.clone(),
             models,
         }
+    }
+}
+
+fn project_model(model: EffectiveModel<'_>, name: String) -> ProviderModel {
+    let (unavailable_reason, modality_unavailable_reason) = catalog_reasons(&model.unavailable);
+    ProviderModel {
+        id: model.entry.model_id,
+        name,
+        endpoint: Some(model.source.protocol),
+        config: ModelConfig {
+            max_tokens: model.entry.capabilities.declared().map(|capabilities| {
+                output_allowance(capabilities.context_window, capabilities.max_output_tokens) as f64
+            }),
+            ..Default::default()
+        },
+        capabilities: model.entry.capabilities,
+        missing_limits: model.missing_limits,
+        unavailable_reason,
+        modality_unavailable_reason,
+        zdr: model.source.zdr,
+        metadata: model.entry.metadata,
     }
 }
 

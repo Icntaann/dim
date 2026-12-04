@@ -6,8 +6,8 @@ use dim_app_server::{
     provider::{ProviderPlugin, ProviderService, read_work},
     storage::SqliteStoragePlugin,
 };
-use rutis::host::{CtxHost, FiberState};
 use rutis::Ctx;
+use rutis::host::{CtxHost, FiberState};
 use rutis_loader::resolve::Build;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -81,7 +81,6 @@ async fn rpc(
 
 /// A summary reply returns the committed version without building the catalog
 /// or management view it would discard; a full reply still builds its catalog.
-#[tokio::test]
 async fn summary_model_and_preference_replies_build_no_discarded_projection() {
     let cancel = CancellationToken::new();
     let home = temp_home("provider-summary-reply");
@@ -154,7 +153,10 @@ async fn summary_model_and_preference_replies_build_no_discarded_projection() {
         &cancel,
     )
     .await;
-    assert!(reply["models"].is_array(), "the full reply keeps the catalog");
+    assert!(
+        reply["models"].is_array(),
+        "the full reply keeps the catalog"
+    );
     assert_eq!(
         read_work::catalog_projections(),
         1,
@@ -164,4 +166,115 @@ async fn summary_model_and_preference_replies_build_no_discarded_projection() {
     drop(provider);
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
+}
+
+async fn assert_known_target_decodes(
+    size: usize,
+    operations: &[(&str, Value, usize)],
+    cancel: &CancellationToken,
+    home: &Path,
+) {
+    let id = format!("00000000-0000-4000-8000-{:012}", size);
+    let (root, provider) = provider_root(home).await;
+    let config = dim_app_server::provider::CreateProvider {
+        provider_id: id.clone(),
+        display_name: format!("Scoped {size}"),
+        connection: dim_app_server::provider::ConnectionInput {
+            driver_kind: "openai-compatible".into(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            auth: dim_app_server::provider::StaticAuth::Anonymous,
+            network: None,
+            headers: None,
+            credential: None,
+        },
+        models: (0..size)
+            .map(|index| {
+                model(
+                    &format!("model-{index:04}"),
+                    &format!("Distinct {index:04}"),
+                )
+            })
+            .collect(),
+        enabled: true,
+        glued_prefix: None,
+    };
+    provider.create(config, cancel).await.unwrap();
+    let methods = root
+        .get::<dim_app_server::methods::ManagementMethods>()
+        .unwrap();
+    for (index, (method, params, expected)) in operations.iter().enumerate() {
+        read_work::reset_counters();
+        let reply = rpc(&methods, method, params.clone(), cancel).await;
+        assert_eq!(
+            reply["version"].as_u64().unwrap() as usize,
+            index + 2,
+            "{size} models: {method} commits the next version"
+        );
+        let decoded = read_work::stored_payloads() + read_work::source_payloads();
+        assert_eq!(
+            decoded, *expected,
+            "{size} models: {method} decoded {decoded} payloads"
+        );
+        assert_eq!(
+            (
+                read_work::catalog_projections(),
+                read_work::management_projections()
+            ),
+            (0, 0),
+            "{size} models: {method} built a projection its summary reply discards"
+        );
+    }
+    drop(provider);
+    root.shutdown().await.unwrap();
+}
+
+/// At one and 4096 models, a known-target summary write decodes only the
+/// target's own descriptor rows: its default row when it has one and its
+/// override when it has one.
+async fn summary_writes_decode_only_the_target_at_one_and_4096_models() {
+    let cancel = CancellationToken::new();
+    for size in [1, 4096] {
+        let home = temp_home(&format!("provider-scoped-decode-{size}"));
+        let id = format!("00000000-0000-4000-8000-{:012}", size);
+        let operations = vec![
+            (
+                "provider.models.edit",
+                json!({"providerId":id,"expectedVersion":1,"modelId":"model-0000",
+                    "edit":{"displayName":"Renamed 0000"},"reply":"summary"}),
+                1,
+            ),
+            (
+                "provider.preferences.update",
+                json!({"providerId":id,"expectedVersion":2,"modelId":"model-0000",
+                    "patch":{"reasoningEffort":{"action":"clear"}},"reply":"summary"}),
+                2,
+            ),
+            (
+                "provider.models.create",
+                json!({"providerId":id,"expectedVersion":3,
+                    "model":model("added","Added"),"reply":"summary"}),
+                0,
+            ),
+            (
+                "provider.models.delete",
+                json!({"providerId":id,"expectedVersion":4,
+                    "modelId":"added","reply":"summary"}),
+                1,
+            ),
+            (
+                "provider.models.reset",
+                json!({"providerId":id,"expectedVersion":5,
+                    "modelId":"model-0000","reply":"summary"}),
+                2,
+            ),
+        ];
+        assert_known_target_decodes(size, &operations, &cancel, &home).await;
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn summary_writes_scope_their_replies_and_payloads() {
+    summary_model_and_preference_replies_build_no_discarded_projection().await;
+    summary_writes_decode_only_the_target_at_one_and_4096_models().await;
 }
