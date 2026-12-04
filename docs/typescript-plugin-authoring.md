@@ -324,8 +324,8 @@ See the [process binding](design/process-typescript.md) for validation and lifet
 
 Use `pluginFiles` for durable process-owned state rather than constructing a path
 under the application home or importing native SQLite internals. The host chooses
-the storage root. Paths passed to a scope are relative; namespace them by your
-plugin's stable identity.
+the storage root. Paths are relative; namespace them by your plugin's stable
+identity.
 
 The embedding host must supply an authorized product root and create the
 `notebook/` parent directory before enabling this example. Without a product root,
@@ -342,26 +342,27 @@ export default definePlugin({
   inject: ['pluginFiles'],
   provides: { notebook: { read: 'async', replace: 'async' } },
   async apply(ctx) {
-    const files = await ctx.use<PluginFiles>('pluginFiles').open();
-    ctx.effect(() => files.close());
+    const files = ctx.use<PluginFiles>('pluginFiles');
     ctx.provide('notebook', {
       async read() {
-        return files.withLock('notebook/state.json', file => file.read());
+        return files.withLock({ name: 'notebook/state.json' }, async text => ({ value: text }));
       },
       async replace(text: string) {
-        return files.withLock('notebook/state.json', file => file.replace(text));
+        return files.withLock({ name: 'notebook/state.json' }, async () => ({ text, value: null }));
       },
     });
   },
 });
 ```
 
-`withLock(name, work)` runs `work` under the file's key with the current inner
-text (`null` when the file is absent). `work` returns `{text, value}`: a `text`
-of `null` writes nothing, and the call answers `value`. Check each result rather
-than treating failure as empty state. `readBytes(name)` returns `null` only when
-the file is absent. A write atomically replaces the host's v1 envelope around
-your opaque text; keep your own payload schema/version inside that text.
+`withLock({name}, work)` runs `work` under the file's key with the current inner
+text (`null` when the file is absent). `work` returns `{text, value}`: a missing
+`text` writes nothing, and the call answers `value`. A failed call rejects with
+`PluginFileError`; do not treat a rejection as empty state. `readBytes({name})`
+returns `null` only when the file is absent. A write atomically replaces the
+host's v1 envelope around your opaque text; keep your own payload schema/version
+inside that text. There is no scope object and no scope close: a row drains its
+own work on unload.
 Invalid, unversioned or unknown storage records return `invalid_data` and
 preserve the original bytes.
 
