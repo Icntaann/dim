@@ -194,7 +194,7 @@ async fn copy_timeline(
         }
         let target = tx
             .query_one(
-                "SELECT parent,branch_point,create_anchor,sequence FROM timeline_branches
+                "SELECT parent,branch_point,create_anchor,sequence,title FROM timeline_branches
              WHERE session_id=$1 AND branch_id=$2",
                 &[&session, &key.branch_id],
             )
@@ -207,6 +207,18 @@ async fn copy_timeline(
         {
             return Err(error(
                 "Imported branch directory disagrees with the source history",
+            ));
+        }
+        let title: Option<String> = target.get(4);
+        if title.is_some() != branch.info.parent.is_some()
+            || branch
+                .info
+                .title
+                .as_deref()
+                .is_some_and(|expected| title.as_deref() != Some(expected))
+        {
+            return Err(error(
+                "Imported branch title disagrees with the source history",
             ));
         }
         let snapshot_key = key.clone();

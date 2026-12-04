@@ -4,10 +4,14 @@ use crate::storage::{
     backup::lock_database,
     postgres::import::{import_locked, import_postgres},
 };
-use dim_agent_runtime::{StoredEvent, TimelineKey};
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+use dim_agent_runtime::{
+    AgentBuilder, AgentConfig, BranchDirectoryState, StoredEvent, TimelineKey,
+    TimelineStoreBinding, testing::MinimalHost,
+};
 use dim_agent_types::{
-    AgentEvent, BranchCreateAt, BranchCreateData, BranchSource, EventKind, InputMessageData,
-    RecoverySnapshot,
+    AgentEvent, BranchCreateAt, BranchCreateData, BranchEndedData, BranchSource, EventKind,
+    InputMessageData, RecoverySnapshot,
 };
 
 async fn publish(store: &SqliteTimelineStore, key: &TimelineKey, kinds: Vec<EventKind>) {
@@ -551,7 +555,10 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
     pg.client()
         .await
         .unwrap()
-        .batch_execute("UPDATE dim_store_format SET version=1")
+        .batch_execute(
+            "ALTER TABLE timeline_branches DROP COLUMN title;
+             UPDATE dim_store_format SET version=1",
+        )
         .await
         .unwrap();
     drop(pg);
@@ -655,6 +662,75 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
         .unwrap();
     drop(client);
     drop(reopened);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
+async fn a_format_one_line_is_named_by_its_prompt_on_a_cold_restore() {
+    let (pg, schema, url) = schema_fixture("title_restore").await;
+    let main = TimelineKey {
+        session_id: "legacy".into(),
+        branch_id: "main".into(),
+    };
+    create_postgres_session(&pg, "legacy").await;
+    append_postgres(
+        &pg,
+        &main,
+        vec![
+            input_event(),
+            untitled_create(1, "old-line", "first line\nsecond line"),
+            EventKind::BranchEnded(BranchEndedData {
+                branch: "old-line".into(),
+                end_event: 1,
+                source: BranchSource::Host {
+                    operation_id: "session.branch_end".into(),
+                },
+                ancestor: None,
+            }),
+        ],
+    )
+    .await;
+    let store_id = pg.store_id().to_owned();
+    pg.client()
+        .await
+        .unwrap()
+        .batch_execute(
+            "ALTER TABLE timeline_branches DROP COLUMN title;
+             UPDATE dim_store_format SET version=1",
+        )
+        .await
+        .unwrap();
+    drop(pg);
+
+    let upgraded = PostgresStorage::open(&url).await.unwrap();
+    assert_eq!(upgraded.store_id(), store_id);
+    let timeline = PostgresTimelineStore::new(upgraded.clone());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_agent_capabilities::defaults::mock_hosts(&mut builder);
+    dim_agent_capabilities::defaults::install(&mut builder);
+    builder.timeline_store(TimelineStoreBinding::new(timeline.clone()));
+    let host = MinimalHost::start(&builder).await.unwrap();
+    let session = host
+        .restore_session("legacy".into(), Default::default())
+        .await
+        .unwrap();
+    let lines = session.directory();
+    let line = lines
+        .iter()
+        .find(|line| line.info.id == "old-line")
+        .expect("the ended line is in the directory");
+    assert_eq!(line.state, BranchDirectoryState::Ended);
+    assert_eq!(line.info.title.as_deref(), Some("first line"));
+    host.close().await.unwrap();
+    timeline.shutdown().await.unwrap();
+    upgraded
+        .client()
+        .await
+        .unwrap()
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    drop(upgraded);
 }
 
 #[tokio::test]

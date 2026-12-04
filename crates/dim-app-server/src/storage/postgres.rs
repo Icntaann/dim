@@ -2,6 +2,7 @@
 //! of its transaction. Connection errors never include connection parameters.
 use deadpool_postgres::{Manager, Pool};
 use dim_agent_runtime::{AgentError, Result};
+use dim_agent_types::EventKind;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -22,8 +23,9 @@ mod writer;
 pub use timeline::PostgresTimelineStore;
 pub(crate) use timeline::{append_batch, fork_timeline, insert_root, save_snapshot};
 
-/// The PostgreSQL Session store format this daemon creates and opens. Format 1
-/// stores are upgraded in place on open: only this marker changes.
+/// The PostgreSQL Session store format this daemon creates and opens. Opening
+/// a format 1 store adds the branch title column and fills it from the stored
+/// creations in the same transaction before marking format 2.
 const FORMAT: i32 = 2;
 
 pub struct PostgresStorage {
@@ -96,6 +98,57 @@ impl PostgresStorage {
                 .map_err(db_error)?;
             let version = row.try_get::<_, i32>(0).map_err(db_error)?;
             if version == 1 {
+                tx.batch_execute(
+                    "ALTER TABLE timeline_branches ADD COLUMN title TEXT;
+                     ALTER TABLE timeline_branches ADD CONSTRAINT timeline_branches_title
+                         CHECK (branch_id <> 'main' OR title IS NULL)",
+                )
+                .await
+                .map_err(db_error)?;
+                let rows = tx
+                    .query(
+                        "SELECT b.session_id,b.branch_id,p.body FROM timeline_branches b
+                         JOIN timeline_events e ON e.session_id=b.session_id AND e.branch_id=b.parent AND e.sequence=b.create_anchor
+                         JOIN timeline_payloads p ON p.session_id=e.session_id AND p.branch_id=e.branch_id AND p.sequence=e.sequence
+                         WHERE b.branch_id<>'main' AND e.kind='branch/create'",
+                        &[],
+                    )
+                    .await
+                    .map_err(db_error)?;
+                let children: i64 = tx
+                    .query_one(
+                        "SELECT count(*) FROM timeline_branches WHERE branch_id<>'main'",
+                        &[],
+                    )
+                    .await
+                    .map_err(db_error)?
+                    .get(0);
+                if rows.len() as i64 != children {
+                    return Err(AgentError::Storage(
+                        "PostgreSQL branch directory has a child without its branch/create fact"
+                            .into(),
+                    ));
+                }
+                for row in rows {
+                    let session: String = row.get(0);
+                    let branch: String = row.get(1);
+                    let body: &[u8] = row.get(2);
+                    let kind: EventKind = serde_json::from_slice(body).map_err(|error| {
+                        AgentError::Storage(format!("invalid stored Timeline JSON: {error}"))
+                    })?;
+                    let EventKind::BranchCreate(data) = kind else {
+                        return Err(AgentError::Storage(
+                            "PostgreSQL branch/create payload is not a creation".into(),
+                        ));
+                    };
+                    let title = dim_agent_types::branch_title(data.title.as_deref(), &data.prompt);
+                    tx.execute(
+                        "UPDATE timeline_branches SET title=$3 WHERE session_id=$1 AND branch_id=$2",
+                        &[&session, &branch, &title],
+                    )
+                    .await
+                    .map_err(db_error)?;
+                }
                 tx.execute(
                     "UPDATE dim_store_format SET version=$1 WHERE singleton",
                     &[&FORMAT],

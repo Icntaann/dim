@@ -2520,7 +2520,7 @@ async fn branch_end_events_restore_unchanged_and_the_line_stays_ended() {
         .unwrap();
     assert_eq!(
         info,
-        r#"{"id":"child","parent":"main","branch_point":2,"create_anchor":2}"#
+        r#"{"id":"child","parent":"main","branch_point":2,"create_anchor":2,"title":"work"}"#
     );
     drop(connection);
 

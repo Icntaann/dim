@@ -1166,6 +1166,25 @@ pub fn is_valid_branch_title(title: &str) -> bool {
             .any(|c| matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}'))
 }
 
+/// The name a line is shown by, from what its `branch/create` recorded: its
+/// `title`, or the first line of `prompt` at most [`BRANCH_TITLE_LIMIT`]
+/// characters long (design §14). Directory writers and restorers call this
+/// one definition, so a stored row and a derived name never disagree.
+pub fn branch_title(title: Option<&str>, prompt: &str) -> String {
+    title.map_or_else(
+        || {
+            prompt
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(BRANCH_TITLE_LIMIT)
+                .collect()
+        },
+        |title| title.to_owned(),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BranchEndData {

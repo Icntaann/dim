@@ -16,12 +16,14 @@ CREATE TABLE timeline_branches (
     session_id TEXT NOT NULL REFERENCES agent_sessions ON DELETE CASCADE,
     branch_id TEXT NOT NULL,
     parent TEXT, branch_point BIGINT, create_anchor BIGINT,
+    title TEXT,
     sequence BIGINT NOT NULL DEFAULT 0 CHECK (sequence >= 0),
     PRIMARY KEY (session_id, branch_id),
     FOREIGN KEY (session_id, parent) REFERENCES timeline_branches DEFERRABLE INITIALLY DEFERRED,
     CHECK ((branch_id='main' AND parent IS NULL AND branch_point IS NULL AND create_anchor IS NULL)
         OR (branch_id<>'main' AND parent IS NOT NULL AND branch_point IS NOT NULL AND create_anchor IS NOT NULL
-            AND branch_point>=0 AND create_anchor>0 AND branch_point<=create_anchor))
+            AND branch_point>=0 AND create_anchor>0 AND branch_point<=create_anchor)),
+    CHECK (branch_id <> 'main' OR title IS NULL)
 );
 CREATE TABLE timeline_events (
     session_id TEXT NOT NULL, branch_id TEXT NOT NULL,
