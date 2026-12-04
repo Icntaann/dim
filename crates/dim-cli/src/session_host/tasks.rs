@@ -997,6 +997,15 @@ mod tests {
         })
     }
 
+    /// The end of a turn, as the daemon sends it.
+    fn turn_end(sequence: u64) -> serde_json::Value {
+        json!({
+            "sequence": sequence, "create_at": 2000,
+            "type": "turn", "name": "end",
+            "data": {"turn_id": "t2", "status": "completed", "reason": "end_turn"}
+        })
+    }
+
     /// The start of `request`'s model output, as the daemon sends it.
     fn model_start(sequence: u64, request: &str) -> serde_json::Value {
         json!({
@@ -2012,6 +2021,36 @@ mod tests {
         })
     }
 
+    /// The six display items a real session records for one round whose reply
+    /// is `<thinking>x</thinking>answer`: the input's three events, the text
+    /// step, the model output's end and the turn's end.
+    fn thinking_round(first: u64, request: &str) -> Vec<serde_json::Value> {
+        let input = format!("in-{first}");
+        vec![
+            json!({
+                "id": input.clone(), "sequence": first, "create_at": 2000,
+                "type": "input", "name": "message",
+                "data": {"user": {"content": [{"type": "text", "text": "ask"}]}}
+            }),
+            json!({
+                "id": format!("applied-{first}"), "sequence": first + 1, "create_at": 2000,
+                "type": "input", "name": "applied", "data": {"input_id": input.clone()}
+            }),
+            json!({
+                "id": format!("consumed-{first}"), "sequence": first + 2, "create_at": 2000,
+                "type": "input", "name": "consumed", "data": {"input_id": input}
+            }),
+            text_with_id(
+                first + 3,
+                &format!("text-{request}"),
+                request,
+                "<thinking>x</thinking>answer",
+            ),
+            output_end(first + 4, request),
+            turn_end(first + 5),
+        ]
+    }
+
     /// `count` display-only text events from `first`; each request id is its
     /// own transcript row.
     fn draft_page(first: u64, count: u64) -> Vec<serde_json::Value> {
@@ -2787,6 +2826,176 @@ mod tests {
         assert!(
             rows.iter().any(|row| row.text == "later answer"),
             "the newer request stays: {rows:?}"
+        );
+    }
+
+    /// The default 32-item transcript tail of a nine-round session: the
+    /// fourth round's output and turn end, then the fifth to ninth rounds
+    /// whole. Every whole round groups its leading tag, because the end in
+    /// front of it proves its block begins there; the transcript leaves out
+    /// the turns' and requests' starts.
+    #[tokio::test]
+    async fn a_default_transcript_tail_groups_every_round_after_its_end_events() {
+        use crate::model::view::RowKind;
+
+        let mut events = Vec::new();
+        for round in 1..=9u64 {
+            events.extend(thinking_round((round - 1) * 6 + 1, &format!("r{round}")));
+        }
+        assert_eq!(events.len(), 54);
+        let tail = events[22..].to_vec();
+        assert_eq!(tail.len(), 32);
+
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.focus = DEFAULT_BRANCH_ID.into();
+        worker.discover_branch(DEFAULT_BRANCH_ID);
+        worker.poll_task_history().await.unwrap();
+        answer(&mut worker, transcript_page(tail, 23, false)).await;
+
+        let rows = worker.projection.snapshot().rows;
+        let grouped: Vec<(RowKind, String)> = rows
+            .iter()
+            .filter(|row| row.text == "x" || row.text == "answer")
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        let expected: Vec<(RowKind, String)> = (0..5)
+            .flat_map(|_| {
+                [
+                    (RowKind::Thinking, "x".to_owned()),
+                    (RowKind::AssistantMessage, "answer".to_owned()),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            grouped, expected,
+            "every whole round after the boundary events groups: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|row| !row.text.contains("<thinking>")),
+            "no round keeps its tag literally: {rows:?}"
+        );
+    }
+
+    /// The newest page holds only the second half of a tagged block; the page
+    /// before it brings the request's model start and the opening half, and
+    /// the branch start is still further up. The fragments join at once and
+    /// group under the first event's id, equal to a single pass, whatever ids
+    /// the two halves carry; a page that brings no start leaves them literal.
+    #[tokio::test]
+    async fn a_page_that_brings_the_model_start_joins_the_block_whatever_its_ids() {
+        use crate::model::view::RowKind;
+
+        for (first, second) in [("text-1", "text-1"), ("text-1", "text-2"), ("", "")] {
+            let (mut worker, _receiver, _sent) =
+                crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+            worker.session_id = "s1".into();
+            worker.focus = DEFAULT_BRANCH_ID.into();
+            worker.discover_branch(DEFAULT_BRANCH_ID);
+            worker.poll_task_history().await.unwrap();
+            answer(
+                &mut worker,
+                transcript_page(
+                    vec![
+                        text_with_id(50, second, "rA", "king>answer"),
+                        output_end(51, "rA"),
+                    ],
+                    50,
+                    false,
+                ),
+            )
+            .await;
+            worker.task_history.get_mut(DEFAULT_BRANCH_ID).unwrap().done = true;
+            read_earlier_pages(
+                &mut worker,
+                vec![
+                    transcript_page(
+                        vec![
+                            model_start(40, "rA"),
+                            text_with_id(41, first, "rA", "<thinking>x</thin"),
+                        ],
+                        40,
+                        false,
+                    ),
+                    transcript_page(vec![], 39, false),
+                    transcript_page(vec![], 38, false),
+                    transcript_page(vec![], 37, false),
+                ],
+            )
+            .await;
+
+            let rows = rows_of(&worker.projection);
+            let mut one_pass = crate::projection::Projection::default();
+            for event in [
+                model_start(40, "rA"),
+                text_with_id(41, first, "rA", "<thinking>x</thin"),
+                text_with_id(50, second, "rA", "king>answer"),
+                output_end(51, "rA"),
+            ] {
+                one_pass.apply(DEFAULT_BRANCH_ID, &tell(event));
+            }
+            let row_id = if first.is_empty() {
+                "assistant-rA".to_owned()
+            } else {
+                format!("assistant-{first}")
+            };
+            let thought_id = format!("scan-thought-{row_id}");
+            assert_eq!(
+                rows,
+                rows_of(&one_pass),
+                "{first:?}/{second:?}: the page that brings the start joins one block"
+            );
+            assert!(
+                rows.iter()
+                    .any(|(kind, text, id)| *kind == RowKind::Thinking
+                        && text == "x"
+                        && *id == thought_id),
+                "{first:?}/{second:?}: the joined block groups: {rows:?}"
+            );
+        }
+
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.focus = DEFAULT_BRANCH_ID.into();
+        worker.discover_branch(DEFAULT_BRANCH_ID);
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            transcript_page(
+                vec![
+                    text_with_id(50, "text-2", "rA", "king>answer"),
+                    output_end(51, "rA"),
+                ],
+                50,
+                false,
+            ),
+        )
+        .await;
+        worker.task_history.get_mut(DEFAULT_BRANCH_ID).unwrap().done = true;
+        read_earlier_pages(
+            &mut worker,
+            vec![
+                transcript_page(
+                    vec![text_with_id(41, "text-1", "rA", "<thinking>x</thin")],
+                    40,
+                    false,
+                ),
+                transcript_page(vec![], 39, false),
+                transcript_page(vec![], 38, false),
+                transcript_page(vec![], 37, false),
+            ],
+        )
+        .await;
+        assert_eq!(
+            rows_of(&worker.projection),
+            vec![(
+                RowKind::AssistantMessage,
+                "<thinking>x</thinking>answer".to_owned(),
+                "assistant-text-1".to_owned(),
+            )],
+            "without the start the joined bytes stay literal"
         );
     }
 

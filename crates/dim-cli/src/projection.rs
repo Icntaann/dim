@@ -7531,6 +7531,16 @@ mod tests {
                 ],
             ),
             (
+                "a block whose start and continuation share one durable id",
+                vec![
+                    model_start_req(1, "rA"),
+                    text_step(2, "a-1", "rA", "<thinking>x</thin"),
+                    text_step(3, "a-1", "rA", "king>answer"),
+                    output_end_req(4, "rA"),
+                    text_step(5, "later-1", "rB", "later answer"),
+                ],
+            ),
+            (
                 "a turn start after a continuation row",
                 turn_continuation_scrollback(),
             ),
@@ -7803,6 +7813,116 @@ mod tests {
                     && text == "real"
                     && row_id == "scan-thought-assistant-e3"),
             "the thought keeps the scan id: {rows:?}"
+        );
+    }
+
+    /// A page that opens with a model output's end begins after it: the next
+    /// request's first text block is a start the page can see, even when the
+    /// transcript left out the new request's model start.
+    #[test]
+    fn a_model_end_ahead_of_a_page_proves_the_block_it_precedes() {
+        let events = [
+            text_step(1, "a-1", "rA", "first answer"),
+            output_end_req(2, "rA"),
+            text_step(3, "b-1", "rB", "<thinking>x</thinking>answer"),
+            output_end_req(4, "rB"),
+        ];
+        let mut loaded = Projection::default();
+        apply(&mut loaded, &events[1..]);
+        loaded.missing_history("main");
+        let rows = shapes(&loaded);
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::Thinking
+                    && text == "x"
+                    && row_id == "scan-thought-assistant-b-1"),
+            "the block after the model end groups: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::AssistantMessage
+                    && text == "answer"
+                    && row_id == "assistant-b-1"),
+            "the answer follows its thought: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|(_, text, ..)| !text.contains("<thinking>")),
+            "no literal tag remains: {rows:?}"
+        );
+    }
+
+    /// A page that opens with a turn's end begins after it, even when the
+    /// next turn's start and model start were left out of the transcript.
+    #[test]
+    fn a_turn_end_ahead_of_a_page_proves_the_block_it_precedes() {
+        let events = [
+            turn_start_in(0, "t0"),
+            text_in(1, "e1", "t0", "rA", "first answer"),
+            output_end_in(2, "t0", "rA"),
+            turn_end_in(3, "t0"),
+            text_in(4, "e4", "t1", "rB", "<thinking>x</thinking>answer"),
+            output_end_in(5, "t1", "rB"),
+        ];
+        let mut loaded = Projection::default();
+        apply(&mut loaded, &events[3..]);
+        loaded.missing_history("main");
+        let rows = shapes(&loaded);
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::Thinking
+                    && text == "x"
+                    && row_id == "scan-thought-assistant-e4"),
+            "the block after the turn end groups: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::AssistantMessage
+                    && text == "answer"
+                    && row_id == "assistant-e4"),
+            "the answer follows its thought: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|(_, text, ..)| !text.contains("<thinking>")),
+            "no literal tag remains: {rows:?}"
+        );
+    }
+
+    /// A window whose first text is genuinely mid-block still has no start:
+    /// its bytes stay literal. The block that follows the window's own model
+    /// and turn end begins after it, so that one groups.
+    #[test]
+    fn a_window_that_starts_inside_a_block_stays_literal_while_the_next_block_groups() {
+        let events = [
+            text_step(1, "a-1", "rA", "first answer"),
+            text_step(2, "a-2", "rA", "king>answer"),
+            output_end_req(3, "rA"),
+            turn_end_in(4, "t1"),
+            text_step(5, "b-1", "rB", "<thinking>x</thinking>answer"),
+            output_end_req(6, "rB"),
+        ];
+        let mut loaded = Projection::default();
+        apply(&mut loaded, &events[1..]);
+        loaded.missing_history("main");
+        let rows = shapes(&loaded);
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::AssistantMessage
+                    && text == "king>answer"
+                    && row_id == "assistant-a-2"),
+            "the window's first block keeps its bytes literally: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|(kind, ..)| *kind == RowKind::Thinking),
+            "the mid-block text is not a thought: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id, _)| *kind == RowKind::Thinking
+                    && text == "x"
+                    && row_id == "scan-thought-assistant-b-1"),
+            "the block after the window's end groups: {rows:?}"
         );
     }
 
