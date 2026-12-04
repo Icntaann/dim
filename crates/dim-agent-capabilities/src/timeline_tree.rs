@@ -4467,7 +4467,7 @@ impl BranchLine {
                 .entry(child.id)
                 .or_insert(Child {
                     source: child.source.expect("tool child source"),
-                    purpose: dim_agent_types::branch_title(title.as_deref(), &prompt),
+                    purpose: dim_agent_types::branch_title(title.as_deref(), prompt),
                     opened: at,
                     failed: false,
                     ended: false,
