@@ -817,7 +817,7 @@ impl From<HostError> for ModelPortError {
                 ..
             } => Self::InvalidRequest { message },
             HostError::Failed {
-                kind: HostErrorKind::Unsupported,
+                kind: HostErrorKind::Unsupported | HostErrorKind::NoAvailableModel,
                 ..
             } => Self::ModelUnavailable { message },
             HostError::Failed { .. } => Self::Failed { message },
@@ -842,6 +842,12 @@ pub struct ModelSelectionRequest {
         deserialize_with = "optional_non_null"
     )]
     pub cwd: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub reasoning_effort: Option<String>,
 }
 
 impl ModelSelectionRequest {
@@ -860,7 +866,11 @@ impl ModelSelectionRequest {
                     })
             })
             .transpose()?;
-        Ok(Self { explicit, cwd })
+        Ok(Self {
+            explicit,
+            cwd,
+            reasoning_effort: None,
+        })
     }
 }
 
@@ -868,11 +878,7 @@ impl ModelSelectionRequest {
 /// Resolved once: executing an adopted request must not call the owner again
 /// to replace its capabilities with the latest catalog.
 pub type ResolveModelSelection = Arc<
-    dyn Fn(
-            Option<ModelId>,
-            Option<std::path::PathBuf>,
-            CancellationToken,
-        ) -> HostFuture<'static, ModelSelection>
+    dyn Fn(ModelSelectionRequest, CancellationToken) -> HostFuture<'static, ModelSelection>
         + Send
         + Sync,
 >;
@@ -901,13 +907,9 @@ impl ModelSelectionHost {
                 message: format!("{MODEL_SELECTION}: cancelled"),
             },
             |cancel| async move {
-                (self.0)(
-                    request.explicit,
-                    request.cwd.map(std::path::PathBuf::from),
-                    cancel,
-                )
-                .await
-                .map_err(ModelPortError::from)
+                (self.0)(request, cancel)
+                    .await
+                    .map_err(ModelPortError::from)
             },
         )
         .await

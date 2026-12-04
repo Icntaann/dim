@@ -14,9 +14,9 @@ use dim_agent_capabilities::{
     settings::{SettingsChanged, SettingsScope, settings_changes},
 };
 use dim_agent_runtime::{Names, PartRegistry, PartScope};
-use dim_agent_types::{InputMode, PermissionPreset};
+use dim_agent_types::{InputMode, ModelId, PermissionPreset};
 use dim_app_server::{
-    ProcessActivity,
+    LaunchModelRequest, ProcessActivity,
     methods::ManagementMethods,
     plugin_files::FileScope,
     settings::{BusinessDocument, SettingsError, SettingsService},
@@ -649,6 +649,10 @@ enum TargetInput {
         cwd: String,
         #[serde(default)]
         agent_id: Option<String>,
+        #[serde(default, deserialize_with = "dim_agent_types::optional_non_null")]
+        model: Option<ModelId>,
+        #[serde(default, deserialize_with = "dim_agent_types::optional_non_null")]
+        reasoning_effort: Option<String>,
         #[serde(default)]
         policy: Option<PermissionPreset>,
         #[serde(default = "crate::document::default_max_run_minutes")]
@@ -683,11 +687,15 @@ impl TargetInput {
             Self::Launch {
                 cwd,
                 agent_id,
+                model,
+                reasoning_effort,
                 policy,
                 max_run_minutes,
             } => Target::Launch {
                 cwd,
                 agent_id,
+                model,
+                reasoning_effort,
                 policy,
                 max_run_minutes,
             },
@@ -788,7 +796,7 @@ async fn list(shared: &Shared, cancel: &CancellationToken) -> Result<Value, Sche
             value
         })
         .collect::<Vec<_>>();
-    Ok(json!({ "jobs": jobs }))
+    Ok(json!({ "jobs": jobs, "launch_model_overrides": true }))
 }
 
 /// Builds the job a save stores. The server sets the target, the origin and
@@ -916,10 +924,48 @@ async fn save_job(
     let previous = position.map(|index| document.jobs[index].clone());
     let input = make(previous.as_ref())?;
     let job = build_job(input, previous.as_ref(), origin, shared.now())?;
+    if let Some(Target::Launch {
+        cwd,
+        agent_id,
+        model,
+        reasoning_effort,
+        ..
+    }) = &job.target
+        && (model.is_some() || reasoning_effort.is_some())
+    {
+        let request = LaunchModelRequest {
+            cwd: cwd.clone(),
+            agent: agent_id.clone(),
+            model: model.clone(),
+            reasoning_effort: reasoning_effort.clone(),
+        };
+        let answer = tokio::select! {
+            _ = cancel.cancelled() => return Err(SchedulerError::new("service_reloading", "Launch model validation was interrupted")),
+            answer = crate::engine::sessions(shared.sessions.as_ref(), "validateLaunchModel", json!(request)) => answer,
+        };
+        match answer {
+            Ok(Ok(Some(Value::Null))) => {}
+            Ok(Ok(_)) => {
+                return Err(SchedulerError::new(
+                    "service_unavailable",
+                    "Launch model validation answered no result",
+                ));
+            }
+            Ok(Err(refusal)) => {
+                let code = match refusal.recorded() {
+                    "rejected" | "agent_unknown" => "schedule_invalid",
+                    code => sessions_code(code),
+                };
+                return Err(SchedulerError::new(code, refusal.message));
+            }
+            Err(message) => return Err(SchedulerError::new("service_unavailable", message)),
+        }
+    }
     match position {
         Some(index) => document.jobs[index] = job.clone(),
         None => document.jobs.push(job.clone()),
     }
+    document.update_version();
     shared
         .settings
         .update(SettingsScope::User, &snapshot.revision, document, cancel)
@@ -1032,6 +1078,7 @@ async fn delete(
         release_owned_runs(shared, &job).await?;
     }
     document.jobs.remove(index);
+    document.update_version();
     shared
         .settings
         .update(SettingsScope::User, &snapshot.revision, document, cancel)
