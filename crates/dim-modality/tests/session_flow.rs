@@ -1910,3 +1910,21 @@ async fn a_shell_free_web_session_retrieves_the_result_after_reconnect() {
     assert_eq!(std::fs::read(&daemon).unwrap(), PNG);
     session.cleanup().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_action_without_a_task_id_is_invalid_input() {
+    let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
+    for (id, input) in [
+        ("s1", json!({"action":"status"})),
+        ("w1", json!({"action":"wait","timeoutMs":0})),
+        ("x1", json!({"action":"cancel"})),
+    ] {
+        session.turn(vec![call(id, input)]).await;
+        let text = tool_text(&session);
+        assert!(
+            text.starts_with("invalid_input: "),
+            "a missing task id is invalid input, not an unknown task: {text}"
+        );
+    }
+    session.cleanup().await;
+}
