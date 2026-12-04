@@ -327,14 +327,14 @@ impl Service {
     }
     pub(crate) async fn recover(self: &Arc<Self>, c: &CancellationToken) -> Result<()> {
         self.owned(c, |s, c| async move {
-            let _claim = s.claim(&c).await?;
+            let _queue = s.acquire(&c).await?;
             let result = async {
                 let record = s.read(&c).await?;
                 s.refresh(record, true, &c).await?;
                 Ok(())
             }
             .await;
-            drop(_claim);
+            drop(_queue);
             result
         })
         .await
@@ -442,7 +442,10 @@ impl Service {
     }
 
     /// Serializes this service's reads, token requests and writes.
-    async fn claim(&self, cancel: &CancellationToken) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+    async fn acquire(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         tokio::select! {
             _ = self.stopping.cancelled() => Err(OAuthError::Closed),
             _ = cancel.cancelled() => Err(OAuthError::Closed),
@@ -1034,8 +1037,8 @@ impl Service {
             let attempt = attempts.get(&id).ok_or(OAuthError::AttemptNotFound)?;
             (attempt.cancel.clone(), attempt.expires_at)
         };
-        let _claim = self
-            .cancellable(self.claim(cancel), cancel, &attempt_cancel, expires)
+        let _queue = self
+            .cancellable(self.acquire(cancel), cancel, &attempt_cancel, expires)
             .await?;
         let result = async {
             let record = self.read(cancel).await?;
@@ -1057,7 +1060,7 @@ impl Service {
             Ok(())
         }
         .await;
-        drop(_claim);
+        drop(_queue);
         result
     }
     async fn credential_inner(
@@ -1065,15 +1068,15 @@ impl Service {
         rejected: Option<&CredentialLease>,
         cancel: &CancellationToken,
     ) -> Result<CredentialLease> {
-        // A fresh record is read without the account lease, so another
-        // provider's refresh does not block it. Anything else re-reads under
-        // the lease, where the decision and any rotation are serialized.
+        // A fresh record is read without the queue, so another provider's
+        // refresh does not block it. Anything else re-reads under the queue,
+        // where the decision and any rotation are serialized.
         if let Ok(record) = self.read(cancel).await
             && let Some(lease) = self.reusable(&record, rejected)?
         {
             return Ok(lease);
         }
-        let _claim = self.claim(cancel).await?;
+        let _queue = self.acquire(cancel).await?;
         let result = async {
             let record = self.read(cancel).await?;
             if let Some(lease) = self.reusable(&record, rejected)? {
@@ -1082,10 +1085,10 @@ impl Service {
             self.refresh(record, false, cancel).await
         }
         .await;
-        drop(_claim);
+        drop(_queue);
         result
     }
-    /// The record's lease when it needs no token request, after checking that
+    /// The record's credential lease when it needs no token request, after checking that
     /// it still belongs to the rejected account.
     fn reusable(
         &self,
@@ -1164,7 +1167,7 @@ impl Service {
         rejected: &CredentialLease,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let _claim = self.claim(cancel).await?;
+        let _queue = self.acquire(cancel).await?;
         let result = async {
             let record = self.read(cancel).await?;
             record.revision()?;
@@ -1179,11 +1182,11 @@ impl Service {
             Ok(())
         }
         .await;
-        drop(_claim);
+        drop(_queue);
         result
     }
     async fn logout_inner(self: &Arc<Self>, cancel: &CancellationToken) -> Result<()> {
-        let _claim = self.claim(cancel).await?;
+        let _queue = self.acquire(cancel).await?;
         let mut attempts = self.attempts.lock().await;
         let result = async {
             let record = self.read(cancel).await?;
