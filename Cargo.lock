@@ -1503,6 +1503,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dim-import-openwebui"
+version = "0.1.0-alpha.32"
+dependencies = [
+ "dim-agent-types",
+ "dim-import",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dim-migration"
 version = "0.1.0-alpha.32"
 dependencies = [
