@@ -412,6 +412,79 @@ async fn a_report_names_the_daemons_build_and_a_client_of_another_one() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_report_names_a_client_of_another_build() {
+    let home = report_home();
+    let mut builder = report_builder(home.path());
+    defaults::mock_hosts(&mut builder);
+    let server = serve(
+        builder,
+        ServerConfig {
+            platform_home: Some(home.path().into()),
+            unix_path: Some(home.path().join("server.sock")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut owner = connect(&server).await;
+    let created = owner
+        .rpc("session.create", json!({"cwd":home.path(),"tools":[]}))
+        .await
+        .unwrap();
+    let id = &created["sessionId"];
+    let label = dim_agent_capabilities::build::current();
+    let generated = async |owner: &mut Client, client: &str| {
+        let prepared = owner
+            .rpc(
+                "session.report.prepare",
+                json!({"sessionId":id, "clientVersion":client}),
+            )
+            .await
+            .unwrap();
+        owner
+            .rpc(
+                "session.report.generate",
+                json!({"sessionId":id,"reportId":prepared["reportId"],"planId":prepared["plan"]["planId"]}),
+            )
+            .await
+            .unwrap()
+    };
+
+    let report = generated(&mut owner, &label).await;
+    assert!(
+        !report["body"].as_str().unwrap().contains("- Client "),
+        "a client of this build adds no line: {}",
+        report["body"]
+    );
+    let diagnostics = archive(&report);
+    assert!(
+        diagnostics["evidence"]["process"]
+            .get("clientVersion")
+            .is_none()
+    );
+
+    let other = "0.0.0-alpha.1-source+ffffffff";
+    let report = generated(&mut owner, other).await;
+    assert!(
+        report["body"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("- Client {other}\n")),
+        "a session report reveals a client running another build: {}",
+        report["body"]
+    );
+    let diagnostics = archive(&report);
+    assert_eq!(
+        diagnostics["evidence"]["process"]["clientVersion"],
+        json!(other)
+    );
+
+    drop(owner);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn report_rpc_captures_a_session_without_an_error_at_a_fixed_cutoff() {
     let home = report_home();
     let mut builder = report_builder(home.path());

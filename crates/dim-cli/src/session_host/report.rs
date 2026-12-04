@@ -113,10 +113,25 @@ impl Worker {
                 return Err(unavailable.into());
             }
         }
-        self.client
-            .typed(method, json!({"sessionId": session}))
+        match self
+            .client
+            .typed(
+                method,
+                json!({
+                    "sessionId": session,
+                    "clientVersion": dim_agent_capabilities::build::current(),
+                }),
+            )
             .await
-            .map(|prepared| Reply::Prepared(Some(session), prepared))
+        {
+            Ok(prepared) => Ok(Reply::Prepared(Some(session), prepared)),
+            Err(error) if older_server_lacks_client_version(&error) => self
+                .client
+                .typed(method, json!({"sessionId": session}))
+                .await
+                .map(|prepared| Reply::Prepared(Some(session), prepared)),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn report_reply(&self, panel: u64, result: crate::Result<Reply>) {
@@ -132,6 +147,12 @@ impl Worker {
             }),
         });
     }
+}
+
+fn older_server_lacks_client_version(error: &crate::Error) -> bool {
+    error
+        .downcast_ref::<dim_client::RpcError>()
+        .is_some_and(|error| error.code == -32602 && error.message.contains("clientVersion"))
 }
 
 fn report_call(draft: &Draft, suffix: &str, mut params: Value) -> (String, Value) {
@@ -217,7 +238,26 @@ mod tests {
                 prepared(json!({"timeline":{"recent":[]}})),
             )
             .await;
-            assert_eq!(params, json!({"sessionId":"shown"}));
+            assert_eq!(
+                params,
+                json!({
+                    "sessionId": "shown",
+                    "clientVersion": dim_agent_capabilities::build::current(),
+                })
+            );
+            let rejected = exchange(
+                "session.report.prepare",
+                json!({"error":{"code":-32602,"message":"unknown field `clientVersion`"}}),
+            )
+            .await;
+            assert_eq!(rejected["sessionId"], "shown");
+            assert!(rejected.get("clientVersion").is_some());
+            let retried = exchange(
+                "session.report.prepare",
+                prepared(json!({"timeline":{"recent":[]}})),
+            )
+            .await;
+            assert_eq!(retried, json!({"sessionId":"shown"}));
             let plan = json!({"result":{
                 "planId":"p2", "generation":{"kind":"local"},
                 "evidence":{"timeline":{"recent":[]}}, "instructionsStatus":"none"
@@ -329,6 +369,16 @@ mod tests {
                 reply: Reply::Prepared(None, _)
             }
         ));
+        worker
+            .report_request(Request {
+                panel: 2,
+                action: Action::Prepare(Target::Session("shown".into())),
+            })
+            .await;
+        assert!(
+            matches!(receiver.try_recv().unwrap(), Update::ReportReply { panel: 2, reply: Reply::Prepared(Some(session), _) } if session == "shown")
+        );
+        worker.session_id = "shown".into();
         worker
             .report_request(Request {
                 panel: 2,

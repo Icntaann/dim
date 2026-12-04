@@ -194,6 +194,7 @@ pub(super) struct Snapshot {
 impl Snapshot {
     pub(super) async fn capture_session(
         session: &crate::draft::Session,
+        client_version: Option<String>,
     ) -> (Self, Option<ModelId>) {
         let tree = &session.tree;
         let default = tree.directory().default;
@@ -228,7 +229,7 @@ impl Snapshot {
             Self {
                 error: None,
                 timeline,
-                client_version: None,
+                client_version,
                 conversation,
             },
             model,
