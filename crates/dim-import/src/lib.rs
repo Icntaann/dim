@@ -1,0 +1,597 @@
+//! Source-agnostic import of foreign conversations as native Session history.
+//!
+//! A caller parses its own source format into an [`ImportedSession`] and passes it to this
+//! crate. Parsing stays with the caller; this crate owns what a Session made of a transcript
+//! contains, which records it refuses, and — through the plugin face — the write itself.
+//! Design: `docs/design/plugins/SessionImport.md`.
+
+use dim_agent_types::{
+    AgentEvent, CompactionDiagnosticsRecord, CompactionReason, CompactionStrategyRecord,
+    CompactionTrigger, ContentBlock, ContextCompactData, ContextCompactionData,
+    ContextCompactionResult, ContextCompactionStartData, EventKind, ExtensionEvent, FinishReason,
+    InputAppliedData, InputConsumedData, InputMessageData, InputMode, Message, MessageContent,
+    MessagePart, ModelContentData, ModelOutputEndData, ModelOutputOutcome, Role as NativeRole,
+    TextData, ThinkingData, ToolCall as NativeToolCall, ToolCallResult,
+    ToolResult as NativeToolResult, ToolResultData, ToolUseData, ToolUseStartData, UserInput,
+};
+use serde::{Deserialize, Serialize};
+
+pub mod face;
+pub use face::{FaceError, SessionImport};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+/// The transcript format this crate accepts.
+pub const TRANSCRIPT_VERSION: u32 = 1;
+
+/// A record belongs to the Session's context unless the caller says otherwise.
+fn in_context_default() -> bool {
+    true
+}
+
+/// One conversation a caller wants written as a native Session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportedSession {
+    pub version: u32,
+    pub source: String,
+    pub source_id: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The facts this source writes to mark its history. Absent: the module's own names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
+    pub records: Vec<Record>,
+}
+
+/// The source's own provenance strings. A source that predates this contract keeps the names it
+/// already writes; a new source takes the defaults.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Provenance {
+    /// The extension fact that opens the imported history, as `domain/name`.
+    pub event: String,
+    /// That fact's payload.
+    pub data: serde_json::Value,
+    /// The tag every imported fact carries.
+    pub tag: String,
+    /// The tag prefix that names one record, `{prefix}:{sourceId}`.
+    pub record_tag: String,
+    /// The compaction strategy the imported context baseline is recorded under.
+    pub strategy: String,
+    /// How the baseline sentence names the source, as in "Imported history from {label} Session".
+    pub label: String,
+}
+
+impl Provenance {
+    /// What a source that names nothing gets: the module's own names.
+    pub fn for_source(source: &str, source_id: &str) -> Self {
+        Self {
+            event: "import/imported".into(),
+            data: json!({
+                "version": TRANSCRIPT_VERSION,
+                "source": source,
+                "sourceId": source_id,
+                "meaning": "Imported history; historical execution is not resumed",
+            }),
+            tag: format!("import:{source}"),
+            record_tag: "import-record".into(),
+            strategy: source.to_owned(),
+            label: source.to_owned(),
+        }
+    }
+}
+
+/// One original message, in the parts the native format stores.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Record {
+    pub role: Role,
+    pub at: u64,
+    pub source_id: String,
+    /// Whether the imported effective context keeps this record.
+    #[serde(default = "in_context_default")]
+    pub in_context: bool,
+    pub parts: Vec<MessagePart>,
+    /// The record's original message content, when the source had one. The imported context
+    /// baseline keeps it verbatim; a source that only produces parts leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<MessageContent>,
+}
+
+/// The speaker a record belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    User,
+    Assistant,
+    Tool,
+}
+
+impl Role {
+    /// The native role this record's facts carry.
+    const fn native(self) -> NativeRole {
+        match self {
+            Self::User => NativeRole::User,
+            Self::Assistant => NativeRole::Assistant,
+            Self::Tool => NativeRole::ToolResult,
+        }
+    }
+}
+
+/// What a transcript would become, before anything is written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPlan {
+    pub source: String,
+    pub source_id: String,
+    pub cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub records: Vec<Record>,
+    pub refusals: Vec<Refusal>,
+}
+
+/// A record the native format cannot represent. A Session with any refusal is not written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Refusal {
+    pub record: usize,
+    pub kind: RefusalKind,
+}
+
+/// Why a record is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalKind {
+    /// A tool result names a call no earlier record made.
+    UnpairedToolResult,
+    /// A call id appears twice, so a result cannot be attributed.
+    DuplicateCallId,
+}
+
+/// A transcript this crate will not read at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportError {
+    UnsupportedVersion {
+        found: u32,
+    },
+    EmptyIdentity {
+        field: &'static str,
+    },
+    /// The transcript preview refused these records, so nothing is written.
+    Refused {
+        records: Vec<usize>,
+    },
+    /// This record holds a part the native history cannot represent.
+    Unrepresentable {
+        record: usize,
+    },
+    /// A tool call has no result by the end of the transcript.
+    UnfinishedToolCall {
+        record: usize,
+    },
+    /// The provenance domain or name is not a valid extension key.
+    Provenance(String),
+}
+
+/// The Session a transcript would produce, and the records it refuses.
+pub fn preview(session: &ImportedSession) -> Result<SessionPlan, ImportError> {
+    if session.version != TRANSCRIPT_VERSION {
+        return Err(ImportError::UnsupportedVersion {
+            found: session.version,
+        });
+    }
+    for (field, value) in [
+        ("source", &session.source),
+        ("sourceId", &session.source_id),
+    ] {
+        if value.is_empty() {
+            return Err(ImportError::EmptyIdentity { field });
+        }
+    }
+    let mut refusals = Vec::new();
+    let mut calls: Vec<&str> = Vec::new();
+    for (index, record) in session.records.iter().enumerate() {
+        for part in &record.parts {
+            match part {
+                MessagePart::ToolUse { id, .. } => {
+                    if calls.contains(&id.as_str()) {
+                        refusals.push(Refusal {
+                            record: index,
+                            kind: RefusalKind::DuplicateCallId,
+                        });
+                    } else {
+                        calls.push(id);
+                    }
+                }
+                MessagePart::ToolResult { tool_use_id, .. } => {
+                    if let Some(position) = calls.iter().position(|call| *call == tool_use_id) {
+                        // A result closes its call, so the same id may be issued again later.
+                        calls.remove(position);
+                    } else {
+                        refusals.push(Refusal {
+                            record: index,
+                            kind: RefusalKind::UnpairedToolResult,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(SessionPlan {
+        source: session.source.clone(),
+        source_id: session.source_id.clone(),
+        cwd: session.cwd.clone(),
+        title: session.title.clone(),
+        model: session.model.clone(),
+        records: session.records.clone(),
+        refusals,
+    })
+}
+
+/// One native fact and the batch it commits in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fact {
+    pub event: AgentEvent,
+    /// The sequence of the last fact in this fact's atomic batch.
+    pub batch_end: u64,
+}
+
+/// The native facts a transcript becomes, in order, with nothing written yet.
+///
+/// The sequence is the one Migration produces today: provenance, then each record's facts, then one
+/// compaction over the imported records. Turn boundaries are not part of it.
+pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
+    let plan = preview(session)?;
+    if !plan.refusals.is_empty() {
+        return Err(ImportError::Refused {
+            records: plan.refusals.iter().map(|refusal| refusal.record).collect(),
+        });
+    }
+    let now = unix_millis();
+    let marking = session
+        .provenance
+        .clone()
+        .unwrap_or_else(|| Provenance::for_source(&session.source, &session.source_id));
+    let (domain, name) = marking
+        .event
+        .split_once('/')
+        .filter(|(domain, name)| !domain.is_empty() && !name.is_empty())
+        .ok_or_else(|| ImportError::Provenance(marking.event.clone()))?;
+    let source_tag = marking.tag.clone();
+    let mut events = Vec::new();
+    let mut pending: BTreeMap<String, (String, usize)> = BTreeMap::new();
+
+    let provenance =
+        ExtensionEvent::new(domain, name, marking.data.clone()).map_err(ImportError::Provenance)?;
+    push(
+        &mut events,
+        EventKind::Extension(provenance),
+        now,
+        vec![source_tag.clone()],
+    );
+
+    for (index, record) in plan.records.iter().enumerate() {
+        let first = events.len();
+        let mut tags = vec![
+            source_tag.clone(),
+            format!("{}:{}", marking.record_tag, record.source_id),
+        ];
+        if !record.in_context {
+            tags.push(format!("{}:context-excluded", marking.strategy));
+        }
+        let at = record.at;
+        let request = format!("import:{}", record.source_id);
+        match record.role {
+            Role::User => {
+                let mut content = Vec::new();
+                for part in &record.parts {
+                    match part {
+                        MessagePart::Text { text, .. } => {
+                            content.push(ContentBlock::Text { text: text.clone() })
+                        }
+                        MessagePart::Image { source } => content.push(ContentBlock::Image {
+                            source: source.clone(),
+                        }),
+                        _ => return Err(ImportError::Unrepresentable { record: index }),
+                    }
+                }
+                let id = push(
+                    &mut events,
+                    EventKind::InputMessage(InputMessageData {
+                        user: Some(UserInput { content }),
+                        mode: Some(InputMode::Append),
+                        ..Default::default()
+                    }),
+                    at,
+                    tags.clone(),
+                );
+                push(
+                    &mut events,
+                    EventKind::InputApplied(InputAppliedData {
+                        input_id: id.clone(),
+                        mode: Some(InputMode::Append),
+                    }),
+                    at,
+                    tags.clone(),
+                );
+                push(
+                    &mut events,
+                    EventKind::InputConsumed(InputConsumedData { input_id: id }),
+                    at,
+                    tags,
+                );
+            }
+            Role::Assistant => {
+                let mut parts = Vec::new();
+                let mut called = false;
+                for part in &record.parts {
+                    match part {
+                        MessagePart::Text { text, .. } => {
+                            push(
+                                &mut events,
+                                EventKind::Text(TextData {
+                                    turn_id: request.clone(),
+                                    request_id: request.clone(),
+                                    delta: text.clone(),
+                                }),
+                                at,
+                                tags.clone(),
+                            );
+                        }
+                        MessagePart::Thinking { thinking, .. } => {
+                            push(
+                                &mut events,
+                                EventKind::Thinking(ThinkingData {
+                                    turn_id: request.clone(),
+                                    request_id: request.clone(),
+                                    delta: thinking.clone(),
+                                }),
+                                at,
+                                tags.clone(),
+                            );
+                        }
+                        MessagePart::ToolUse {
+                            id, name, input, ..
+                        } => {
+                            called = true;
+                            pending.insert(id.clone(), (request.clone(), index));
+                            push(
+                                &mut events,
+                                EventKind::ToolUseStart(ToolUseStartData {
+                                    turn_id: request.clone(),
+                                    request_id: request.clone(),
+                                    call_id: id.clone(),
+                                    name: name.clone(),
+                                }),
+                                at,
+                                tags.clone(),
+                            );
+                            push(
+                                &mut events,
+                                EventKind::ToolUse(ToolUseData {
+                                    turn_id: request.clone(),
+                                    request_id: request.clone(),
+                                    call: NativeToolCall {
+                                        id: id.clone(),
+                                        name: name.clone(),
+                                        input: input.clone(),
+                                    },
+                                }),
+                                at,
+                                tags.clone(),
+                            );
+                        }
+                        _ => return Err(ImportError::Unrepresentable { record: index }),
+                    }
+                    parts.push(part.clone());
+                }
+                push(
+                    &mut events,
+                    EventKind::ModelContent(ModelContentData {
+                        turn_id: request.clone(),
+                        request_id: request.clone(),
+                        content: parts,
+                    }),
+                    at,
+                    tags.clone(),
+                );
+                push(
+                    &mut events,
+                    EventKind::ModelOutputEnd(ModelOutputEndData {
+                        turn_id: request.clone(),
+                        request_id: request,
+                        outcome: ModelOutputOutcome::Completed {
+                            finish_reason: if called {
+                                FinishReason::ToolUse
+                            } else {
+                                FinishReason::EndTurn
+                            },
+                        },
+                    }),
+                    at,
+                    tags,
+                );
+            }
+            Role::Tool => {
+                for part in &record.parts {
+                    let MessagePart::ToolResult {
+                        tool_use_id,
+                        content,
+                        structured_content,
+                        is_error,
+                    } = part
+                    else {
+                        return Err(ImportError::Unrepresentable { record: index });
+                    };
+                    let Some((turn, _)) = pending.remove(tool_use_id) else {
+                        return Err(ImportError::Unrepresentable { record: index });
+                    };
+                    push(
+                        &mut events,
+                        EventKind::ToolResult(ToolResultData {
+                            turn_id: turn.clone(),
+                            request_id: turn,
+                            call_event_id: None,
+                            results: vec![ToolCallResult {
+                                call_id: tool_use_id.clone(),
+                                result: NativeToolResult {
+                                    content: content.clone(),
+                                    structured_content: structured_content.clone(),
+                                    is_error: *is_error,
+                                    blob_refs: None,
+                                    background_task: None,
+                                    context_messages: None,
+                                    effects: None,
+                                },
+                            }],
+                        }),
+                        at,
+                        tags.clone(),
+                    );
+                }
+            }
+        }
+        close_batch(&mut events, first);
+    }
+
+    if let Some((_, (_, record))) = pending.iter().next() {
+        return Err(ImportError::UnfinishedToolCall { record: *record });
+    }
+
+    let through = events.len() as u64;
+    let command = through + 1;
+    push(
+        &mut events,
+        EventKind::ContextCompact(ContextCompactData {}),
+        now,
+        vec![source_tag.clone()],
+    );
+    push(
+        &mut events,
+        EventKind::ContextCompactionStart(ContextCompactionStartData {
+            turn_id: None,
+            request_id: None,
+            command: Some(command),
+            through,
+            trigger: CompactionTrigger::Manual,
+            strategy: marking.strategy.clone(),
+        }),
+        now,
+        vec![source_tag.clone()],
+    );
+    let cut = uuid::Uuid::now_v7().to_string();
+    let marker = format!(
+        "Imported history from {} Session {}. These messages and tool results were imported; no historical model request or tool was executed by this import.",
+        marking.label, session.source_id
+    );
+    let mut replacement = vec![Message::text(NativeRole::User, marker)];
+    replacement.extend(
+        plan.records
+            .iter()
+            .filter(|record| record.in_context)
+            .map(|record| Message {
+                role: record.role.native(),
+                content: record
+                    .content
+                    .clone()
+                    .unwrap_or_else(|| MessageContent::Parts(record.parts.clone())),
+            }),
+    );
+    let details = json!({"source": session.source, "tokenEstimateUnavailable": true})
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    push_with_id(
+        &mut events,
+        EventKind::ContextCompaction(ContextCompactionData {
+            turn_id: None,
+            request_id: None,
+            command: Some(command),
+            start: Some(command + 1),
+            through,
+            outcome: ContextCompactionResult::Completed {
+                retain_from: cut.clone(),
+                replacement,
+                strategy: marking.strategy.clone(),
+                context_baseline: Vec::new(),
+                replacement_parts: None,
+                pinned_inputs: None,
+                digest_entries: None,
+                diagnostics: Box::new(CompactionDiagnosticsRecord {
+                    reason: CompactionReason::Manual,
+                    trigger: CompactionTrigger::Manual,
+                    retain_from: Some(cut.clone()),
+                    retain_limit: None,
+                    estimated_input_tokens: 0.0,
+                    estimated_output_tokens: None,
+                    entries_replaced: plan.records.len() as u64,
+                    model_call_count: 0,
+                    duration_ms: 0,
+                    model_usage: None,
+                    insufficient_space: None,
+                    strategy: CompactionStrategyRecord {
+                        kind: marking.strategy.clone(),
+                        details,
+                    },
+                }),
+            },
+        }),
+        now,
+        vec![source_tag],
+        Some(cut),
+    );
+    Ok(events)
+}
+
+fn push(events: &mut Vec<Fact>, kind: EventKind, create_at: u64, tags: Vec<String>) -> String {
+    push_with_id(events, kind, create_at, tags, None)
+}
+
+/// A fact whose id the caller fixes, because another fact refers to it.
+fn push_with_id(
+    events: &mut Vec<Fact>,
+    kind: EventKind,
+    create_at: u64,
+    tags: Vec<String>,
+    id: Option<String>,
+) -> String {
+    let id = id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+    let sequence = events.len() as u64 + 1;
+    events.push(Fact {
+        event: AgentEvent {
+            id: id.clone(),
+            sequence,
+            create_at,
+            tags: Some(tags),
+            parent_call_id: None,
+            kind,
+        },
+        batch_end: sequence,
+    });
+    id
+}
+
+/// The facts a record produced commit together, as one atomic batch.
+fn close_batch(events: &mut [Fact], first: usize) {
+    let Some(last) = events[first..].last().map(|fact| fact.event.sequence) else {
+        return;
+    };
+    for fact in &mut events[first..] {
+        fact.batch_end = last;
+    }
+}
+
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
