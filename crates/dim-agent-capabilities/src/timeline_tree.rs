@@ -1980,11 +1980,11 @@ impl TimelineTree {
                 .expect("branch source follows its event contract")
         }))
     }
-    /// The `branch/create` fact `parent` recorded at `at`, read while the
-    /// directory is restored. The event is the only stored source of a line's
-    /// title; an older store has none and the directory names the line by its
-    /// prompt's first line.
-    async fn recorded_creation(&self, parent: &str, at: u64) -> Result<BranchCreateData> {
+    /// The name `parent`'s `branch/create` at `at` recorded, read while a
+    /// directory row written before the row carried names is restored. Only
+    /// the title and the prompt are selected; the creation body stays unread.
+    /// A missing row or a field of the wrong type is a storage error.
+    async fn recorded_title(&self, parent: &str, at: u64) -> Result<String> {
         let reply = self
             .store
             .query(
@@ -1992,7 +1992,7 @@ impl TimelineTree {
                 &QuerySpec {
                     filter: None,
                     select: QuerySelect::Fields {
-                        fields: vec!["data".into()],
+                        fields: vec!["data.title".into(), "data.prompt".into()],
                     },
                     group_by: vec![],
                     pick: None,
@@ -2012,12 +2012,34 @@ impl TimelineTree {
                 "line {parent} holds no branch/create at {at}"
             )));
         };
-        let [QueryValue::Value { value }] = row.values.as_slice() else {
-            unreachable!("branch create has data")
+        let [title, prompt] = row.values.as_slice() else {
+            return Err(AgentError::Storage(format!(
+                "branch/create at {at} on {parent} carries no title and prompt"
+            )));
         };
-        serde_json::from_value(value.clone()).map_err(|error| {
-            AgentError::Storage(format!("branch/create at {at} on {parent}: {error}"))
-        })
+        let title = match title {
+            QueryValue::Missing => None,
+            QueryValue::Value {
+                value: serde_json::Value::String(title),
+            } => Some(title.as_str()),
+            QueryValue::Value {
+                value: serde_json::Value::Null,
+            } => None,
+            _ => {
+                return Err(AgentError::Storage(format!(
+                    "branch/create at {at} on {parent} carries a non-string title"
+                )));
+            }
+        };
+        let QueryValue::Value {
+            value: serde_json::Value::String(prompt),
+        } = prompt
+        else {
+            return Err(AgentError::Storage(format!(
+                "branch/create at {at} on {parent} carries no prompt"
+            )));
+        };
+        Ok(dim_agent_types::branch_title(title, prompt))
     }
     /// The stored head of an ended line, `None` for an open, ending or unknown
     /// one.
@@ -2845,25 +2867,21 @@ impl TimelineTree {
                         }
                         above = node.info.parent.clone();
                     }
-                    ready = Some(
-                        self.reserve(
-                            &mut state,
-                            TimelineInfo {
-                                id: final_data.branch.clone(),
-                                parent: Some(parent.clone()),
-                                branch_point: Some(branch_point),
-                                create_anchor: Some(event.sequence),
-                                source: Some(final_data.source.clone()),
-                                title: Some(
-                                    final_data
-                                        .title
-                                        .clone()
-                                        .unwrap_or_else(|| first_line(&final_data.prompt)),
-                                ),
-                            },
-                            open.map_or(IdleNotice::Steer, |open| open.idle_notice),
-                        )?,
-                    );
+                    ready = Some(self.reserve(
+                        &mut state,
+                        TimelineInfo {
+                            id: final_data.branch.clone(),
+                            parent: Some(parent.clone()),
+                            branch_point: Some(branch_point),
+                            create_anchor: Some(event.sequence),
+                            source: Some(final_data.source.clone()),
+                            title: Some(dim_agent_types::branch_title(
+                                final_data.title.as_deref(),
+                                &final_data.prompt,
+                            )),
+                        },
+                        open.map_or(IdleNotice::Steer, |open| open.idle_notice),
+                    )?);
                     Ok(())
                 })?;
             drop(operations);
@@ -3314,18 +3332,12 @@ impl TimelineLifecycle for TimelineTree {
                     .expect("ordered branch directory")
                     .clone();
                 let mut next: TimelineInfo = stored.info.into();
-                if let Some(parent) = next.parent.clone() {
+                let creation = next.parent.clone().map(|parent| {
                     let at = next
                         .create_anchor
                         .expect("validated child creation position");
-                    let creation = self.recorded_creation(&parent, at).await?;
-                    self.step_finished().await;
-                    next.title = Some(
-                        creation
-                            .title
-                            .unwrap_or_else(|| first_line(&creation.prompt)),
-                    );
-                }
+                    (parent, at)
+                });
                 let terminal = if let Some(parent) = &next.parent {
                     let head = self.head(parent).unwrap_or(0);
                     let terminal = self.child_terminal(parent, &next.id, head).await?;
@@ -3335,6 +3347,11 @@ impl TimelineLifecycle for TimelineTree {
                     None
                 };
                 if let Some(ChildTerminal::Ended(end_event)) = terminal {
+                    if next.title.is_none() {
+                        let (parent, at) = creation.clone().expect("ended child creation");
+                        next.title = Some(self.recorded_title(&parent, at).await?);
+                        self.step_finished().await;
+                    }
                     self.state.lock().unwrap().ended.insert(
                         next.id.clone(),
                         EndedLine {
@@ -3351,15 +3368,21 @@ impl TimelineLifecycle for TimelineTree {
                     inactive.contains(parent)
                         || matches!(terminal, Some(ChildTerminal::CreateFailed))
                 }) {
-                    if self
-                        .ended_head(next.parent.as_deref().expect("child parent"))
-                        .is_some()
+                    let parent = next.parent.clone().expect("child parent");
+                    if self.ended_head(&parent).is_some()
                         && !matches!(terminal, Some(ChildTerminal::CreateFailed))
                     {
                         let (opening, end_event) =
                             self.lifecycle(&next.id, stored.sequence).await?;
                         self.step_finished().await;
                         if opening.is_some() {
+                            if next.title.is_none() {
+                                let at = next
+                                    .create_anchor
+                                    .expect("validated child creation position");
+                                next.title = Some(self.recorded_title(&parent, at).await?);
+                                self.step_finished().await;
+                            }
                             self.state.lock().unwrap().ended.insert(
                                 next.id.clone(),
                                 EndedLine {
@@ -3373,6 +3396,12 @@ impl TimelineLifecycle for TimelineTree {
                     remaining.remove(&next.id);
                     inactive.insert(next.id);
                     continue;
+                }
+                if next.title.is_none()
+                    && let Some((parent, at)) = creation
+                {
+                    next.title = Some(self.recorded_title(&parent, at).await?);
+                    self.step_finished().await;
                 }
                 let own_end = if next.parent.is_some() {
                     let ended = self.lifecycle(&next.id, stored.sequence).await?;
@@ -4438,7 +4467,7 @@ impl BranchLine {
                 .entry(child.id)
                 .or_insert(Child {
                     source: child.source.expect("tool child source"),
-                    purpose: title.unwrap_or_else(|| first_line(prompt)),
+                    purpose: dim_agent_types::branch_title(title.as_deref(), &prompt),
                     opened: at,
                     failed: false,
                     ended: false,
@@ -4482,10 +4511,7 @@ impl BranchLine {
                     data.branch.clone(),
                     Child {
                         source: data.source.clone(),
-                        purpose: data
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| first_line(&data.prompt)),
+                        purpose: dim_agent_types::branch_title(data.title.as_deref(), &data.prompt),
                         opened: event.sequence,
                         failed: false,
                         ended: false,
@@ -5667,20 +5693,6 @@ fn parent_from(view: &LineView, parent: &str, opened: u64) -> u64 {
         .max(view.parent_told)
         .max(opened)
 }
-/// Whether `event` is activity a line must hear about (design §7.1.1): an
-/// operator input, or a tool call.
-/// The first line of a purpose, at most [`dim_agent_types::BRANCH_TITLE_LIMIT`]
-/// characters (design §12.1).
-fn first_line(purpose: &str) -> String {
-    purpose
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .take(dim_agent_types::BRANCH_TITLE_LIMIT)
-        .collect()
-}
-
 struct BranchTool {
     tree: Arc<TimelineTree>,
     /// This Session's own scope: the calling line's view and the writes to

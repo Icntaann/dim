@@ -1714,3 +1714,139 @@ async fn a_restarted_session_keeps_titles_and_names_untitled_lines_by_their_prom
     server.shutdown();
     server.join().await.unwrap();
 }
+
+/// #2550: an ended line's name is its stored directory row, so a cold restore
+/// publishes the Session even when neither ended line's creation body can be
+/// decoded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_restore_names_ended_lines_without_reading_their_creations() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let titled = open_line_with_title(
+        &mut client,
+        &id,
+        "main",
+        "watch the tests\nreport once",
+        "ci watch",
+    )
+    .await;
+    session.idle(&titled).await.unwrap();
+    let untitled = open_line(&mut client, &id, "main", "review the queue\nsend one note").await;
+    session.idle(&untitled).await.unwrap();
+    for line in [&titled, &untitled] {
+        assert_ok(
+            &client
+                .rpc(
+                    "session.branch_end",
+                    json!({"sessionId":id,"branchId":line}),
+                )
+                .await,
+        );
+    }
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let connection = store.connection();
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE timeline_events SET body='{}' WHERE session_id=?1 AND branch_id='main' AND kind='branch/create'",
+                [id.as_str()],
+            )
+            .unwrap(),
+        2,
+        "both ended lines lose their creation body"
+    );
+    drop(connection);
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let rows = directory(&mut client, &id).await;
+    assert_eq!(row(&rows, &titled)["title"], "ci watch");
+    assert_eq!(row(&rows, &untitled)["title"], "review the queue");
+    assert_eq!(row(&rows, &titled)["state"], "ended");
+    assert_eq!(row(&rows, &untitled)["state"], "ended");
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// #2550: a row written before the directory carried names keeps no name, and
+/// the marker-only upgrade rewrites no row; a cold restore names the ended line
+/// by the first line of its prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_format_57_ended_line_is_named_by_its_prompt_after_upgrade() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let child = open_line(&mut client, &id, "main", "review the queue\nsend one note").await;
+    session.idle(&child).await.unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId":id,"branchId":child}),
+            )
+            .await,
+    );
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let connection = store.connection();
+    connection
+        .execute_batch(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57));
+             INSERT INTO agent_store_format VALUES (57);",
+        )
+        .unwrap();
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE timeline_branches SET info=json_remove(info,'$.title') WHERE session_id=?1 AND branch_id=?2",
+                [id.as_str(), child.as_str()],
+            )
+            .unwrap(),
+        1
+    );
+    let stored: Option<String> = connection
+        .query_row(
+            "SELECT json_type(info,'$.title') FROM timeline_branches WHERE session_id=?1 AND branch_id=?2",
+            [id.as_str(), child.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, None, "a v57 row carries no name");
+    drop(connection);
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let rows = directory(&mut client, &id).await;
+    let line = row(&rows, &child);
+    assert_eq!(line["title"], "review the queue");
+    assert_eq!(line["state"], "ended");
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
