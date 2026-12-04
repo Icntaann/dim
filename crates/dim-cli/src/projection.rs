@@ -7539,11 +7539,16 @@ mod tests {
             (
                 "a block whose start and continuation share one durable id",
                 vec![
-                    model_start_req(1, "rA"),
-                    text_step(2, "a-1", "rA", "<thinking>x</thin"),
-                    text_step(3, "a-1", "rA", "king>answer"),
-                    output_end_req(4, "rA"),
-                    text_step(5, "later-1", "rB", "later answer"),
+                    turn_start_in(1, "t0"),
+                    model_start_req(2, "r0"),
+                    text_step(3, "z-1", "r0", "first answer"),
+                    output_end_req(4, "r0"),
+                    turn_end_in(5, "t0"),
+                    model_start_req(6, "rA"),
+                    text_step(7, "a-1", "rA", "<thinking>x</thin"),
+                    text_step(8, "a-1", "rA", "king>answer"),
+                    output_end_req(9, "rA"),
+                    text_step(10, "later-1", "rB", "later answer"),
                 ],
             ),
             (
