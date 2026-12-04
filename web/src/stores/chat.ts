@@ -18,6 +18,8 @@ import { useUiStore } from "./ui"
 /** What a permission change did: written, already in place, or refused because the line changed first. */
 export type PermissionOutcome = "updated" | "unchanged" | "conflict"
 
+export type HistoryReadFailure = { message: string; at: number; code?: string }
+
 /** One line's transcript and history state. */
 export type BranchView = {
   rows: readonly TimelineRow[]
@@ -30,7 +32,7 @@ export type BranchView = {
   lastTurnEnd: number | undefined
   earlier: boolean
   loadingEarlier: boolean
-  historyError: string
+  historyError: HistoryReadFailure | undefined
 }
 
 /** What the chat page shows of one attached session. */
@@ -74,7 +76,7 @@ export type SessionView = {
   lastTurnEnd: number | undefined
   earlier: boolean
   loadingEarlier: boolean
-  historyError: string
+  historyError: HistoryReadFailure | undefined
 }
 
 /** A live update held in arrival order until the projection can apply it. */
@@ -99,7 +101,7 @@ type BranchStream = {
   before: number | undefined
   through: number
   loadingEarlier: boolean
-  historyError: string
+  historyError: HistoryReadFailure | undefined
   /** Live events and progress notices held while the projection cannot apply them yet, in arrival order. */
   queued: QueuedLive[]
 }
@@ -135,7 +137,7 @@ const HISTORY_TIMEOUT_MS = 60_000
 const PUBLISH_INTERVAL_MS = 16
 
 function stream(): BranchStream {
-  return { projection: new Projection(), opened: false, before: undefined, through: 0, loadingEarlier: false, historyError: "", liveTask: undefined, progress: undefined, syncing: false, done: false, error: "", queued: [] }
+  return { projection: new Projection(), opened: false, before: undefined, through: 0, loadingEarlier: false, historyError: undefined, liveTask: undefined, progress: undefined, syncing: false, done: false, error: "", queued: [] }
 }
 
 function idleState(): { running: boolean; stopping: boolean } {
@@ -192,7 +194,7 @@ export const useChatStore = defineStore("chat", () => {
       lines: [],
       branches: {},
       lastTurnEnd: undefined,
-      earlier: false, loadingEarlier: false, historyError: "",
+      earlier: false, loadingEarlier: false, historyError: undefined,
     })
     const channel: Channel = {
       view,
@@ -856,7 +858,7 @@ export const useChatStore = defineStore("chat", () => {
     const branch = ensureBranch(channel, branchId)
     if (branch.before === undefined || branch.loadingEarlier || branch.syncing) return
     branch.loadingEarlier = true
-    branch.historyError = ""
+    branch.historyError = undefined
     const before = branch.before
     const projection = branch.projection
     publish(channel)
@@ -866,7 +868,10 @@ export const useChatStore = defineStore("chat", () => {
       projection.prepend(loaded.projection, `before-${before}`)
       branch.before = loaded.window.before
     } catch (error) {
-      branch.historyError = error instanceof Error ? error.message : String(error)
+      branch.historyError = {
+        message: error instanceof Error ? error.message : String(error), at: Date.now(),
+        code: error instanceof RpcError ? error.appError : undefined,
+      }
     } finally {
       branch.loadingEarlier = false
       publish(channel)
