@@ -1381,8 +1381,12 @@ struct TestStore {
     /// The Session whose close waits in `release_session` until the test has
     /// read the captured tree inside the window, with the notifications that
     /// mark the window open and let the close go.
-    close_window: Mutex<Option<(String, Arc<Notify>, Arc<Notify>)>>,
+    close_window: Mutex<Option<CloseWindow>>,
 }
+
+/// A held Session close: its id, the notification that opens the window, and
+/// the one that lets the close go.
+type CloseWindow = (String, Arc<Notify>, Arc<Notify>);
 
 /// One batch's admission: its events and the callback that answers it.
 type QueuedBatch = (TimelineKey, Vec<StoredEvent>, PublishCallback);
