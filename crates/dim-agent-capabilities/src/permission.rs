@@ -448,25 +448,30 @@ impl Permission {
         let policy = dispatched.policy;
         let access = policy.preset.file_access();
         let name = &call.name;
-        // A rule written against the tool's exact name governs the call,
+        // A grant written against the tool's exact name governs the call,
         // unless the spelling itself has the former opaque shape: that shape
         // is reserved for the identity a registration derives, so a
-        // contribution that merely occupies it answers only to its own rules.
-        // The former opaque spelling its registration is bound to governs
-        // the call through the alias; nothing else does, however close its
-        // spelling.
+        // contribution that merely occupies it is granted only by its own
+        // rules. The former opaque spelling its registration is bound to
+        // governs the call through the alias; nothing else does, however
+        // close its spelling.
         let aliases = legacy.as_deref();
-        let matches_rule = |item: &String| {
+        let matches_allow = |item: &String| {
             (item == name && !crate::mcp_names::is_legacy_spelling(item))
                 || Some(item.as_str()) == aliases
         };
-        if policy.disallowed_tools.iter().any(&matches_rule) {
+        // A deny keeps its literal name as well: where a stored rule's origin
+        // is ambiguous the compatibility path keeps an existing deny
+        // effective, in an ordinary Session and in a child that kept the rule
+        // verbatim, instead of letting the call fall through to the preset.
+        let matches_deny = |item: &String| item == name || Some(item.as_str()) == aliases;
+        if policy.disallowed_tools.iter().any(matches_deny) {
             return Ok(Decision::Deny {
                 reason: format!("Tool `{name}` is disallowed by the permission policy"),
             });
         }
         if write
-            && let decision @ Decision::Deny { .. } = decide(&policy, name, risk, &matches_rule)
+            && let decision @ Decision::Deny { .. } = decide(&policy, name, risk, &matches_allow)
         {
             return Ok(decision);
         }
@@ -522,7 +527,7 @@ impl Permission {
                 }
                 if access == FileAccess::WorkspaceReadWrite {
                     if facts.workspace || facts.grant {
-                        return Ok(decide(&policy, name, risk, &matches_rule));
+                        return Ok(decide(&policy, name, risk, &matches_allow));
                     }
                     return Ok(Decision::Ask {
                         reason: format!(
@@ -539,7 +544,7 @@ impl Permission {
             } else if access == FileAccess::WorkspaceReadWrite {
                 return Ok(match target {
                     Some(Ok((workspace, target))) if target.starts_with(&workspace) => {
-                        decide(&policy, name, risk, &matches_rule)
+                        decide(&policy, name, risk, &matches_allow)
                     }
                     Some(Ok((_, target))) => Decision::Ask {
                         reason: format!(
@@ -614,7 +619,7 @@ impl Permission {
             }
         }
         let (Some(command), Some(rules)) = (command, rules) else {
-            return Ok(decide(&policy, name, risk, &matches_rule));
+            return Ok(decide(&policy, name, risk, &matches_allow));
         };
         let rules = match rules {
             Ok(rules) => rules,
@@ -641,7 +646,7 @@ impl Permission {
                 ),
             });
         }
-        Ok(match decide(&policy, name, risk, &matches_rule) {
+        Ok(match decide(&policy, name, risk, &matches_allow) {
             Decision::Ask { .. }
                 if !command.contains(COMMAND_SEPARATORS)
                     && rules.iter().any(|rule| {
@@ -897,18 +902,19 @@ fn matches(rule: &CommandRule, command: &str) -> bool {
 }
 
 /// `allowedTools`, then the preset by risk; `disallowedTools` comes first.
-/// `matches_rule` is the caller's policy-rule match: the exact call name
-/// (never a spelling of the former opaque shape, which only the identity
-/// alias may answer) and one legacy spelling — the spelling the admission's
-/// pinned contribution derives, or the one the registry derives on the
-/// unpinned public path.
+/// `matches_allow` is the caller's grant match: the exact call name (never a
+/// spelling of the former opaque shape, which only the identity alias may
+/// answer) and one legacy spelling — the spelling the admission's pinned
+/// contribution derives, or the one the registry derives on the unpinned
+/// public path. A deny is matched separately, where the literal name keeps
+/// deciding even in that shape.
 fn decide(
     policy: &PermissionPolicy,
     name: &str,
     risk: Option<&str>,
-    matches_rule: &dyn Fn(&String) -> bool,
+    matches_allow: &dyn Fn(&String) -> bool,
 ) -> Decision {
-    if policy.allowed_tools.iter().any(matches_rule) {
+    if policy.allowed_tools.iter().any(matches_allow) {
         return Decision::Allow;
     }
     let risk = Risk::of(risk);

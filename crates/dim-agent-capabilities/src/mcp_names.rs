@@ -117,9 +117,11 @@ pub fn legacy(id: &str, original: &str) -> String {
 /// on `'_'` — both the label and the base64url digest may contain one. A
 /// minted name never qualifies: its `_h<12 hex>` tail is excluded first, so
 /// an exact rule written for a current spelling always matches by name.
-/// Rules spelled in this shape fail closed: they answer only through the
+/// Grants spelled in this shape fail closed: they answer only through the
 /// alias a registration's own identity derives, so a contribution that
-/// merely occupies the spelling answers to its own rules or the preset.
+/// merely occupies the spelling is granted only by its own rules or the
+/// preset. A deny keeps its literal name as well, so an explicit deny stays
+/// effective where the rule's origin is ambiguous.
 pub(crate) fn is_legacy_spelling(name: &str) -> bool {
     let bytes = name.as_bytes();
     let len = bytes.len();
