@@ -1864,3 +1864,103 @@ async fn a_creation_that_folds_while_the_settlement_holds_admission_is_ended() {
         .await;
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_goal_update_tool_on_an_ended_line_answers_branch_ended() {
+    let env = Env::start().await;
+    let line = env
+        .open_branch(
+            "main",
+            "line work",
+            BranchSource::User {
+                operation_id: "test".into(),
+            },
+        )
+        .await;
+    env.goal(
+        "set",
+        json!({ "branchId": &line, "objective": "finish the line work" }),
+    )
+    .await
+    .unwrap();
+    env.end_branch(
+        &line,
+        BranchSource::User {
+            operation_id: "test".into(),
+        },
+    )
+    .await;
+
+    let reported = env
+        .tool(
+            &line,
+            json!({ "status": "blocked", "summary": "the line is done" }),
+        )
+        .await;
+    assert_eq!(
+        tool_text(&reported),
+        format!("branch has ended: {line}"),
+        "a report on an ended line answers branch_ended"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_caught_by_its_lines_end_reads_the_committed_goal() {
+    let env = Env::start().await;
+    let line = env
+        .open_branch(
+            "main",
+            "line work",
+            BranchSource::User {
+                operation_id: "test".into(),
+            },
+        )
+        .await;
+    env.goal(
+        "set",
+        json!({ "branchId": &line, "objective": "finish the line work" }),
+    )
+    .await
+    .unwrap();
+
+    // The routed lookup of this call's line is held inside published_result:
+    // the call has already read its line as open, and answers the lineEnded it
+    // meets after the end commits with the committed Goal.
+    let mut held = dim_agent_runtime::testing::hold_lifecycle(env.session_id(), &line);
+    let session = env.session.clone();
+    let id = line.clone();
+    let get = tokio::spawn(async move {
+        let methods = session
+            .session_service::<dim_agent_capabilities::methods::SessionMethods>()
+            .expect("session methods mount");
+        let provider = methods.provider("session.goal").expect("the namespace");
+        let accepted = provider
+            .accept(
+                "session.goal.get".into(),
+                json!({ "branchId": &id }),
+                None,
+                tokio_util::sync::CancellationToken::new(),
+                |_| {},
+            )
+            .expect("the method dispatches");
+        accepted.reply.await.expect("the reply sends")
+    });
+    held.arrived().await;
+    env.end_branch(
+        &line,
+        BranchSource::User {
+            operation_id: "test".into(),
+        },
+    )
+    .await;
+    held.release();
+    let read = get.await.expect("the get completes").unwrap();
+    assert_eq!(
+        read["goal"]["objective"],
+        json!("finish the line work"),
+        "a lineEnded lookup answers the committed Goal"
+    );
+    assert_eq!(read["goal"]["status"]["kind"], json!("active"));
+    env.close().await;
+}
