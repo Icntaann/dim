@@ -1,4 +1,4 @@
-use dim_agent_types::{EventKind, InputMode, Role};
+use dim_agent_types::{EventKind, InputMode};
 use dim_import::{ImportedSession, Part, Record, Role as ImportedRole, TRANSCRIPT_VERSION, facts};
 
 fn transcript() -> ImportedSession {
@@ -132,6 +132,112 @@ fn the_compaction_baseline_names_the_source() {
     };
     assert_eq!(start.strategy, "openwebui");
     assert_eq!(start.through, 7);
+}
+
+#[test]
+fn a_tool_call_and_its_result_pair_up_in_order() {
+    let mut transcript = transcript();
+    transcript.records = vec![
+        Record {
+            role: ImportedRole::User,
+            at: 1_700_000_000_000,
+            source_id: "m1".into(),
+            parts: vec![Part::Text("read a".into())],
+        },
+        Record {
+            role: ImportedRole::Assistant,
+            at: 1_700_000_001_000,
+            source_id: "m2".into(),
+            parts: vec![
+                Part::Thinking("hmm".into()),
+                Part::Text("let me look".into()),
+                Part::ToolCall(dim_import::ToolCall {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({"path": "a"}),
+                }),
+            ],
+        },
+        Record {
+            role: ImportedRole::Tool,
+            at: 1_700_000_002_000,
+            source_id: "m3".into(),
+            parts: vec![Part::ToolResult(dim_import::ToolResult {
+                call_id: "call-1".into(),
+                content: "file a".into(),
+                is_error: false,
+            })],
+        },
+    ];
+
+    let events = facts(&transcript).unwrap();
+    let kinds: Vec<&str> = events.iter().map(|event| event.kind.key()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "import/imported",
+            "input/message",
+            "input/applied",
+            "input/consumed",
+            "step/thinking",
+            "step/text",
+            "step/tool-use-start",
+            "step/tool-use",
+            "step/model-content",
+            "step/model-output-end",
+            "step/tool-result",
+            "context/compact",
+            "context/compaction-start",
+            "context/compaction",
+        ]
+    );
+
+    let EventKind::ModelContent(content) = &events[8].kind else {
+        panic!("expected model content, got {:?}", events[8].kind);
+    };
+    assert!(
+        matches!(&content.content[0], dim_agent_types::MessagePart::Thinking { thinking, .. } if thinking == "hmm")
+    );
+    assert!(
+        matches!(&content.content[2], dim_agent_types::MessagePart::ToolUse { id, .. } if id == "call-1")
+    );
+
+    let EventKind::ModelOutputEnd(end) = &events[9].kind else {
+        panic!("expected model output end, got {:?}", events[9].kind);
+    };
+    assert!(matches!(
+        end.outcome,
+        dim_agent_types::ModelOutputOutcome::Completed {
+            finish_reason: dim_agent_types::FinishReason::ToolUse
+        }
+    ));
+
+    let EventKind::ToolResult(result) = &events[10].kind else {
+        panic!("expected a tool result, got {:?}", events[10].kind);
+    };
+    assert_eq!(result.results.len(), 1);
+    assert_eq!(result.results[0].call_id, "call-1");
+    assert_eq!(result.turn_id, "import:m2");
+}
+
+#[test]
+fn a_tool_call_without_its_result_is_unfinished() {
+    let mut transcript = transcript();
+    transcript.records.push(Record {
+        role: ImportedRole::Assistant,
+        at: 1_700_000_002_000,
+        source_id: "m3".into(),
+        parts: vec![Part::ToolCall(dim_import::ToolCall {
+            id: "call-1".into(),
+            name: "read".into(),
+            input: serde_json::json!({}),
+        })],
+    });
+
+    assert_eq!(
+        facts(&transcript),
+        Err(dim_import::ImportError::UnfinishedToolCall { record: 2 })
+    );
 }
 
 #[test]

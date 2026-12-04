@@ -13,9 +13,11 @@ use dim_agent_types::{
     ContextCompactionResult, ContextCompactionStartData, EventKind, ExtensionEvent, FinishReason,
     InputAppliedData, InputConsumedData, InputMessageData, InputMode, Message, MessagePart,
     ModelContentData, ModelOutputEndData, ModelOutputOutcome, Role as NativeRole, TextData,
-    UserInput,
+    ThinkingData, ToolCall as NativeToolCall, ToolCallResult, ToolResult as NativeToolResult,
+    ToolResultData, ToolUseData, ToolUseStartData, UserInput,
 };
 use serde_json::json;
+use std::collections::BTreeMap;
 
 /// The transcript format this crate accepts.
 pub const TRANSCRIPT_VERSION: u32 = 1;
@@ -132,6 +134,10 @@ pub enum ImportError {
     Unrepresentable {
         record: usize,
     },
+    /// A tool call has no result by the end of the transcript.
+    UnfinishedToolCall {
+        record: usize,
+    },
     /// The provenance domain or name is not a valid extension key.
     Provenance(String),
 }
@@ -203,6 +209,7 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<AgentEvent>, ImportError> 
     let now = unix_millis();
     let source_tag = format!("import:{}", session.source);
     let mut events = Vec::new();
+    let mut pending: BTreeMap<String, (String, usize)> = BTreeMap::new();
 
     let provenance = ExtensionEvent::new(
         "import",
@@ -264,26 +271,86 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<AgentEvent>, ImportError> 
             }
             Role::Assistant => {
                 let mut parts = Vec::new();
+                let mut called = false;
                 for part in &record.parts {
-                    let Part::Text(text) = part else {
-                        return Err(ImportError::Unrepresentable { record: index });
-                    };
-                    push(
-                        &mut events,
-                        EventKind::Text(TextData {
-                            turn_id: request.clone(),
-                            request_id: request.clone(),
-                            delta: text.clone(),
-                        }),
-                        at,
-                        tags.clone(),
-                    );
-                    parts.push(MessagePart::Text {
-                        provider_metadata: None,
-                        text: text.clone(),
-                        start_time: None,
-                        end_time: None,
-                    });
+                    match part {
+                        Part::Text(text) => {
+                            push(
+                                &mut events,
+                                EventKind::Text(TextData {
+                                    turn_id: request.clone(),
+                                    request_id: request.clone(),
+                                    delta: text.clone(),
+                                }),
+                                at,
+                                tags.clone(),
+                            );
+                            parts.push(MessagePart::Text {
+                                provider_metadata: None,
+                                text: text.clone(),
+                                start_time: None,
+                                end_time: None,
+                            });
+                        }
+                        Part::Thinking(thinking) => {
+                            push(
+                                &mut events,
+                                EventKind::Thinking(ThinkingData {
+                                    turn_id: request.clone(),
+                                    request_id: request.clone(),
+                                    delta: thinking.clone(),
+                                }),
+                                at,
+                                tags.clone(),
+                            );
+                            parts.push(MessagePart::Thinking {
+                                provider_metadata: None,
+                                thinking: thinking.clone(),
+                                start_time: None,
+                                end_time: None,
+                            });
+                        }
+                        Part::ToolCall(call) => {
+                            called = true;
+                            pending.insert(call.id.clone(), (request.clone(), index));
+                            let input = call.input.as_object().cloned().unwrap_or_default();
+                            push(
+                                &mut events,
+                                EventKind::ToolUseStart(ToolUseStartData {
+                                    turn_id: request.clone(),
+                                    request_id: request.clone(),
+                                    call_id: call.id.clone(),
+                                    name: call.name.clone(),
+                                }),
+                                at,
+                                tags.clone(),
+                            );
+                            push(
+                                &mut events,
+                                EventKind::ToolUse(ToolUseData {
+                                    turn_id: request.clone(),
+                                    request_id: request.clone(),
+                                    call: NativeToolCall {
+                                        id: call.id.clone(),
+                                        name: call.name.clone(),
+                                        input: input.clone(),
+                                    },
+                                }),
+                                at,
+                                tags.clone(),
+                            );
+                            parts.push(MessagePart::ToolUse {
+                                provider_metadata: None,
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                input,
+                                start_time: None,
+                            });
+                        }
+                        Part::ToolResult(_) => {
+                            return Err(ImportError::Unrepresentable { record: index });
+                        }
+                    }
                 }
                 push(
                     &mut events,
@@ -301,15 +368,54 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<AgentEvent>, ImportError> 
                         turn_id: request.clone(),
                         request_id: request,
                         outcome: ModelOutputOutcome::Completed {
-                            finish_reason: FinishReason::EndTurn,
+                            finish_reason: if called {
+                                FinishReason::ToolUse
+                            } else {
+                                FinishReason::EndTurn
+                            },
                         },
                     }),
                     at,
                     tags,
                 );
             }
-            Role::Tool => return Err(ImportError::Unrepresentable { record: index }),
+            Role::Tool => {
+                for part in &record.parts {
+                    let Part::ToolResult(result) = part else {
+                        return Err(ImportError::Unrepresentable { record: index });
+                    };
+                    let Some((turn, _)) = pending.remove(&result.call_id) else {
+                        return Err(ImportError::Unrepresentable { record: index });
+                    };
+                    push(
+                        &mut events,
+                        EventKind::ToolResult(ToolResultData {
+                            turn_id: turn.clone(),
+                            request_id: turn,
+                            call_event_id: None,
+                            results: vec![ToolCallResult {
+                                call_id: result.call_id.clone(),
+                                result: NativeToolResult {
+                                    content: result.content.clone().into(),
+                                    structured_content: None,
+                                    is_error: Some(result.is_error),
+                                    blob_refs: None,
+                                    background_task: None,
+                                    context_messages: None,
+                                    effects: None,
+                                },
+                            }],
+                        }),
+                        at,
+                        tags.clone(),
+                    );
+                }
+            }
         }
+    }
+
+    if let Some((_, (_, record))) = pending.iter().next() {
+        return Err(ImportError::UnfinishedToolCall { record: *record });
     }
 
     let through = events.len() as u64;
