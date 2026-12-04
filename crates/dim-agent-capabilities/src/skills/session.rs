@@ -260,7 +260,7 @@ impl DynPlugin for SkillsPlugin {
                     );
                     let selection = config.skills.clone();
                     async move {
-                        let view = catalog.query(Some(&cwd)).await;
+                        let view = catalog.first_view(Some(&cwd)).await;
                         let view = offered(view, &selection);
                         contents.lock().await.update(view, &stopped).await
                     }

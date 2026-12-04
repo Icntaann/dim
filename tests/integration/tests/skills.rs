@@ -2293,6 +2293,30 @@ async fn a_failed_record_write_restores_the_previous_installation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_session_lists_and_loads_a_skill_installed_after_the_first_scan() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let env = env(&dirs, Options::default()).await;
+    let first = env.session(&layout.cwd, "").await.unwrap();
+    run(&first, "before").await;
+
+    dirs.write(
+        &layout.project.join("x/SKILL.md"),
+        &skill_file("x", "project x", "BODY-X"),
+    );
+
+    let second = env.session(&layout.cwd, "").await.unwrap();
+    run(&second, "first").await;
+    let listed = lists(&second).await.pop().flatten().unwrap_or_default();
+    assert!(listed.contains("- x: project x"), "{listed}");
+    assert!(
+        result_text(&load(&env, &second, "x").await).contains("BODY-X"),
+        "the new Session did not load the installed Skill"
+    );
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_skill_tells_the_operator_to_reload_skills() {
     let dirs = Dirs::new();
     let layout = layout(&dirs);
@@ -2322,6 +2346,121 @@ async fn an_unselected_name_is_refused_without_the_refresh_hint() {
     assert_eq!(refused, "Skill a is not offered by this Session");
     assert!(!refused.contains("/reload-skills"), "{refused}");
     assert!(result_text(&load(&env, &session, "b").await).contains("BODY-B-1"));
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_session_does_not_announce_an_unchanged_project_root() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let env = env(&dirs, Options::default()).await;
+    let first = env.session(&layout.cwd, "").await.unwrap();
+    run(&first, "first").await;
+    let version = env
+        .catalog()
+        .query(Some(&layout.cwd))
+        .await
+        .unwrap()
+        .version;
+
+    let second = env.session(&layout.cwd, "").await.unwrap();
+    run(&second, "second").await;
+    assert_eq!(
+        env.catalog()
+            .query(Some(&layout.cwd))
+            .await
+            .unwrap()
+            .version,
+        version,
+        "a new Session announced a catalog change for an unchanged project root"
+    );
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_view_rescans_only_the_sessions_own_project_root() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let other = dirs.dir("other");
+    dirs.write(
+        &other.join(".agents/skills/o/SKILL.md"),
+        &skill_file("o", "other o", "BODY-O"),
+    );
+    let env = env(&dirs, Options::default()).await;
+    let first = env.session(&layout.cwd, "").await.unwrap();
+    run(&first, "first").await;
+    let before = env.catalog().query(Some(&layout.cwd)).await.unwrap();
+
+    let other_session = env.session(&other, "").await.unwrap();
+    run(&other_session, "first").await;
+    let listed = lists(&other_session)
+        .await
+        .pop()
+        .flatten()
+        .unwrap_or_default();
+    assert!(listed.contains("- o: other o"), "{listed}");
+    assert!(!listed.contains("- b:"), "{listed}");
+
+    let after = env.catalog().query(Some(&layout.cwd)).await.unwrap();
+    assert_eq!(after.version, before.version);
+    assert!(
+        !after
+            .entries
+            .iter()
+            .any(|entry| entry.definition.name == "o")
+    );
+    assert_eq!(lists(&first).await.len(), 1);
+    env.agent.close().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_view_keeps_the_snapshot_of_an_unreadable_project_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let env = env(&dirs, Options::default()).await;
+    let first = env.session(&layout.cwd, "").await.unwrap();
+    run(&first, "first").await;
+    std::fs::set_permissions(&layout.project, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&layout.project).is_ok() {
+        return;
+    }
+
+    let second = env.session(&layout.cwd, "").await.unwrap();
+    run(&second, "first").await;
+    let listed = lists(&second).await.pop().flatten().unwrap_or_default();
+    assert!(listed.contains("- b: project b"), "{listed}");
+    std::fs::set_permissions(&layout.project, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(result_text(&load(&env, &second, "b").await).contains("BODY-B-1"));
+    env.agent.close().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_view_records_an_unreadable_project_root_without_a_snapshot() {
+    use std::os::unix::fs::PermissionsExt;
+    let dirs = Dirs::new();
+    let cwd = dirs.dir("work");
+    let project = cwd.join(".agents/skills");
+    dirs.write(
+        &project.join("b/SKILL.md"),
+        &skill_file("b", "project b", "BODY-B"),
+    );
+    std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&project).is_ok() {
+        return;
+    }
+    let env = env(&dirs, Options::default()).await;
+
+    let session = env.session(&cwd, "").await.unwrap();
+    run(&session, "first").await;
+    let view = env.catalog().query(Some(&cwd)).await.unwrap();
+    assert!(view.issues.iter().any(|issue| matches!(
+        issue, SkillIssue::RootUnreadable { root, .. } if root == &project
+    )));
+    assert!(listed_skills(&session).is_empty());
+    std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();
     env.agent.close().await.unwrap();
 }
 
