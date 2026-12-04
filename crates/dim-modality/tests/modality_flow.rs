@@ -139,6 +139,15 @@ impl Client {
     }
 }
 
+/// Removes a test's temporary directory when its runtime drops the task that
+/// holds this guard.
+struct CleanupDir(std::path::PathBuf);
+impl Drop for CleanupDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A product profile with Modality installed, as the product's installer does.
 async fn launch_with(
     tools: Arc<dyn ToolDriver>,
@@ -146,10 +155,17 @@ async fn launch_with(
     options: Option<InstallOptions>,
     extra: impl FnOnce(&mut AgentBuilder),
 ) -> RunningServer {
-    config.unix_path = Some(std::path::PathBuf::from("/tmp").join(format!(
-        "dim-modality-test-{}/server.sock",
+    use std::os::unix::fs::DirBuilderExt;
+    let socket_dir = std::path::PathBuf::from("/tmp").join(format!(
+        "dim-modality-test-{}",
         uuid::Uuid::new_v4()
-    )));
+    ));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&socket_dir)
+        .unwrap();
+    config.unix_path = Some(socket_dir.join("server.sock"));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
         dim_agent_runtime::MemoryTimelineStore::default(),
@@ -160,7 +176,12 @@ async fn launch_with(
     dim_app_server::collaboration::install(&mut builder);
     dim_modality::install_with(&mut builder, options.unwrap_or_default());
     extra(&mut builder);
-    serve(builder, config).await.unwrap()
+    let server = serve(builder, config).await.unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = CleanupDir(socket_dir);
+        std::future::pending::<()>().await;
+    });
+    server
 }
 fn assert_ok(value: &Value) {
     assert!(value.get("error").is_none(), "{value}");
@@ -828,6 +849,11 @@ const PROVIDER: &str = "018ec73f-0000-7000-8000-0000000000aa";
 fn home(prefix: &str) -> std::path::PathBuf {
     let home = std::path::PathBuf::from("/tmp").join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
+    let cleanup = CleanupDir(home.clone());
+    tokio::spawn(async move {
+        let _cleanup = cleanup;
+        std::future::pending::<()>().await;
+    });
     home
 }
 
