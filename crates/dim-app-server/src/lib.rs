@@ -1155,6 +1155,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     if let Some(home_root) = execution_root {
         let platform_home = config.platform_home.clone();
+        let product_home = config.product_home.clone();
         mcp::install(&mut builder);
         builder.require_part(dim_agent_capabilities::execution_settings::prompt::BRANCH_PART);
         if native_home.is_some() {
@@ -1226,7 +1227,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                             exec_shell_file: Some((home_root, "exec-shell.json".into())),
                             home: platform_home.clone(),
                         },
-                    )?,
+                    )?
+                    .with_product_home(product_home.clone()),
                 ))
             },
         )?);
