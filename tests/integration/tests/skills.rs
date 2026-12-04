@@ -132,6 +132,34 @@ async fn wait_skill_body(session: &Session, body: &str) {
     panic!("the current Skill submission did not contain {body}");
 }
 
+async fn wait_skill(session: &Session, name: &str, body: &str) {
+    let checks = session.session_service::<SubmitChecks>().unwrap();
+    let request = SubmitCheckRequest {
+        entry: SubmitEntry::Submit,
+        branch_id: "main".into(),
+        user: Some(UserInput {
+            content: vec![ContentBlock::Text {
+                text: format!("/skill:{name}"),
+            }],
+        }),
+        mode: InputMode::Queue,
+    };
+    for _ in 0..200 {
+        let decision = checks.check(&request, &Default::default()).await.unwrap();
+        if let SubmitDecision::Proceed { blocks, warnings } = decision {
+            assert!(warnings.is_empty());
+            if blocks
+                .iter()
+                .any(|block| block.lines().any(|line| line == body))
+            {
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the current Skill submission did not contain {body}");
+}
+
 async fn entered(env: &Env) {
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -2261,5 +2289,83 @@ async fn a_failed_record_write_restores_the_previous_installation() {
     let record = catalog.installation("acme-skills").await.unwrap().unwrap();
     assert_eq!(record.skills, ["writing/review"]);
     assert_eq!(record.revision, first.installation.revision);
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_session_lists_and_loads_a_skill_installed_after_the_first_scan() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let env = env(&dirs, Options::default()).await;
+    let first = env.session(&layout.cwd, "").await.unwrap();
+    run(&first, "before").await;
+
+    dirs.write(
+        &layout.project.join("x/SKILL.md"),
+        &skill_file("x", "project x", "BODY-X"),
+    );
+
+    let second = env.session(&layout.cwd, "").await.unwrap();
+    run(&second, "first").await;
+    let listed = lists(&second).await.pop().flatten().unwrap_or_default();
+    assert!(listed.contains("- x: project x"), "{listed}");
+    assert!(
+        result_text(&load(&env, &second, "x").await).contains("BODY-X"),
+        "the new Session did not load the installed Skill"
+    );
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_skill_tells_the_operator_to_reload_skills() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let env = env(&dirs, Options::default()).await;
+    let session = env.session(&layout.cwd, "").await.unwrap();
+    dirs.write(
+        &layout.project.join("x/SKILL.md"),
+        &skill_file("x", "project x", "BODY-X"),
+    );
+
+    let result = load(&env, &session, "x").await;
+    let content = result_text(&result);
+    assert_eq!(result.is_error, Some(true), "{content}");
+    assert!(content.contains("Unknown skill: x"), "{content}");
+    assert!(
+        content.contains("/reload-skills"),
+        "the running Session was not told how to refresh: {content}"
+    );
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_refresh_still_lists_and_loads_a_later_skill() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let env = env(&dirs, Options::default()).await;
+    let first = env.session(&layout.cwd, "").await.unwrap();
+    dirs.write(
+        &layout.project.join("x/SKILL.md"),
+        &skill_file("x", "project x", "BODY-X"),
+    );
+    let _second = env.session(&layout.cwd, "").await.unwrap();
+    dirs.write(
+        &layout.project.join("y/SKILL.md"),
+        &skill_file("y", "project y", "BODY-Y"),
+    );
+
+    env.catalog()
+        .refresh(RefreshTarget {
+            user: true,
+            project: Some(layout.cwd.clone()),
+        })
+        .await
+        .unwrap();
+    wait_skill(&first, "y", "BODY-Y").await;
+    assert!(
+        listed_skills(&first).iter().any(|skill| skill.name == "y"),
+        "the refreshed Session did not list y"
+    );
+    assert!(result_text(&load(&env, &first, "y").await).contains("BODY-Y"));
     env.agent.close().await.unwrap();
 }
