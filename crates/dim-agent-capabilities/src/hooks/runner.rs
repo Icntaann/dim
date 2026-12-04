@@ -20,6 +20,7 @@ use crate::{
     },
     input_queue::{CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
     permission::{AdmissionDecision, AdviseTool, Permission, ToolAdviceReply, ToolAdviceRequest},
+    tool_binding::ToolBinding,
     tool_registry::ToolRegistry,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -1063,8 +1064,17 @@ impl DynPlugin for HooksSessionPlugin {
 }
 
 enum Job {
-    ToolResults { trigger: u64, data: ToolResultData },
-    Stop { trigger: u64, start: Option<u64> },
+    ToolResults {
+        trigger: u64,
+        data: ToolResultData,
+        /// The delegated declarations the call's request pinned, read where
+        /// the result entered the part.
+        delegated: Vec<ToolDefinition>,
+    },
+    Stop {
+        trigger: u64,
+        start: Option<u64>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1145,6 +1155,7 @@ struct Branch {
     runtime: Arc<HooksRuntime>,
     timeline: Arc<Timeline>,
     approval: Arc<Approval>,
+    binding: Arc<ToolBinding>,
     registry: Arc<ToolRegistry>,
     dispatcher: Arc<Dispatcher>,
     lifecycle: Arc<BranchLifecycle>,
@@ -1252,11 +1263,15 @@ impl Branch {
     /// persisted the tools it declared and the configuration revision it was
     /// prepared from with its `model/call`, so a tool-list refresh while the
     /// call is in flight keeps every saved matcher on the declaration it
-    /// bound. `None` when no such record reaches `through`.
+    /// bound. `delegated` adds the declarations the request delegated to a
+    /// Code Mode program: its `model/call` records only the tools the model
+    /// was offered, while a child call may name any delegated one. `None`
+    /// when no such record reaches `through`.
     async fn bound_aliases(
         &self,
         request_id: &str,
         through: u64,
+        delegated: &[ToolDefinition],
     ) -> dim_agent_runtime::Result<Option<HashMap<String, Vec<String>>>> {
         let reply = self
             .timeline
@@ -1326,6 +1341,7 @@ impl Branch {
             .as_deref()
             .unwrap_or_default()
             .iter()
+            .chain(delegated)
             .chain(declared.as_deref().unwrap_or_default())
         {
             let values = alias(
@@ -1409,9 +1425,10 @@ impl Branch {
         &self,
         request_id: Option<&str>,
         trigger: u64,
+        delegated: &[ToolDefinition],
     ) -> dim_agent_runtime::Result<Option<HashMap<String, Vec<String>>>> {
         if let Some(request_id) = request_id
-            && let Some(aliases) = self.bound_aliases(request_id, trigger).await?
+            && let Some(aliases) = self.bound_aliases(request_id, trigger, delegated).await?
         {
             return Ok(Some(aliases));
         }
@@ -1819,6 +1836,22 @@ impl Branch {
     }
 
     fn fold(self: &Arc<Self>, event: AgentEvent) {
+        // The delegated declarations the call's request pinned: a Code Mode
+        // child result or approval arrives while its outer call still holds
+        // the request's binding, so the snapshot is read where the event
+        // enters the part rather than from the later drain.
+        let delegated = match &event.kind {
+            EventKind::ToolResult(data) => {
+                self.binding.delegated_definitions(&data.request_id).ok()
+            }
+            EventKind::ApprovalRequest(data) => match &data.source {
+                BranchSource::Tool { request_id, .. } => {
+                    self.binding.delegated_definitions(request_id).ok()
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let mut view = self.view.lock().unwrap();
         view.last = event.sequence;
         let job = match event.kind {
@@ -1845,6 +1878,7 @@ impl Branch {
             EventKind::ToolResult(data) => Some(Job::ToolResults {
                 trigger: event.sequence,
                 data,
+                delegated: delegated.unwrap_or_default(),
             }),
             EventKind::ApprovalRespond(data) => {
                 self.pending.cancel(&data.approval_id);
@@ -1858,13 +1892,14 @@ impl Branch {
                 let cancel = self.pending.register(&data.approval_id, &self.cancel);
                 let owner = self.clone();
                 let trigger = event.sequence;
+                let delegated = delegated.unwrap_or_default();
                 self.tasks.spawn(async move {
                     let id = data.approval_id.clone();
                     if !owner.lifecycle.activated().await {
                         owner.pending.finish(&id);
                         return;
                     }
-                    let result = owner.approval(data, trigger, cancel).await;
+                    let result = owner.approval(data, trigger, cancel, delegated).await;
                     owner.pending.finish(&id);
                     if let Err(error) = result
                         && !owner.cancel.is_cancelled()
@@ -1893,7 +1928,11 @@ impl Branch {
                 },
             };
             let result = match job {
-                Job::ToolResults { trigger, data } => self.post_tools(trigger, data).await,
+                Job::ToolResults {
+                    trigger,
+                    data,
+                    delegated,
+                } => self.post_tools(trigger, data, &delegated).await,
                 Job::Stop { trigger, start } => self.stop(trigger, start).await,
             };
             if let Err(error) = result
@@ -1960,6 +1999,7 @@ impl Branch {
         self: &Arc<Self>,
         trigger: u64,
         data: ToolResultData,
+        delegated: &[ToolDefinition],
     ) -> dim_agent_runtime::Result<()> {
         let Some(call_event_id) = data.call_event_id else {
             return Ok(());
@@ -2037,7 +2077,9 @@ impl Branch {
             .into_iter()
             .map(|call| (call.id, (call.name, call.input)))
             .collect();
-        let aliases = self.tool_aliases(Some(&data.request_id), trigger).await?;
+        let aliases = self
+            .tool_aliases(Some(&data.request_id), trigger, delegated)
+            .await?;
         let mut blocks = Vec::new();
         for item in results {
             let Some((name, input)) = calls.remove(&item.call_id) else {
@@ -2149,6 +2191,7 @@ impl Branch {
         data: ApprovalRequestData,
         trigger: u64,
         cancel: CancellationToken,
+        delegated: Vec<ToolDefinition>,
     ) -> dim_agent_runtime::Result<()> {
         if cancel.is_cancelled() {
             return Ok(());
@@ -2166,7 +2209,7 @@ impl Branch {
             BranchSource::Tool { request_id, .. } => Some(request_id.as_str()),
             _ => None,
         };
-        let aliases = self.tool_aliases(request_id, trigger).await?;
+        let aliases = self.tool_aliases(request_id, trigger, &delegated).await?;
         let alias = self.alias(&aliases, &data.call.name);
         let runs = approval_point(
             &self.runtime,
@@ -2219,8 +2262,11 @@ impl Branch {
             BranchSource::Tool { request_id, .. } => Some(request_id.as_str()),
             _ => None,
         };
+        let delegated = request_id
+            .and_then(|request_id| self.binding.delegated_definitions(request_id).ok())
+            .unwrap_or_default();
         let aliases = self
-            .tool_aliases(request_id, trigger)
+            .tool_aliases(request_id, trigger, &delegated)
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
         let alias = self.alias(&aliases, &request.call.name);
@@ -2434,6 +2480,7 @@ pub struct HooksBranchPlugin {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     approval: Key<Approval>,
+    binding: Key<ToolBinding>,
     permission: Key<Permission>,
     lifecycle: Key<BranchLifecycle>,
     registry: Key<ToolRegistry>,
@@ -2445,6 +2492,7 @@ impl HooksBranchPlugin {
             timeline: names.key()?,
             dispatcher: names.key()?,
             approval: names.key()?,
+            binding: names.key()?,
             permission: names.key()?,
             lifecycle: names.key()?,
             registry: names.key()?,
@@ -2461,6 +2509,7 @@ impl DynPlugin for HooksBranchPlugin {
             self.timeline.erase(),
             self.dispatcher.erase(),
             self.approval.erase(),
+            self.binding.erase(),
             self.permission.erase(),
             self.lifecycle.erase(),
             self.registry.erase(),
@@ -2472,6 +2521,7 @@ impl DynPlugin for HooksBranchPlugin {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let approval = ctx.require_at(&self.approval)?;
+            let binding = ctx.require_at(&self.binding)?;
             let permission = ctx.require_at(&self.permission)?;
             let _lifecycle = ctx.require_at(&self.lifecycle)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
@@ -2482,6 +2532,7 @@ impl DynPlugin for HooksBranchPlugin {
                 runtime,
                 timeline,
                 approval,
+                binding,
                 registry,
                 dispatcher: dispatcher.clone(),
                 lifecycle: lifecycle.clone(),
