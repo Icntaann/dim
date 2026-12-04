@@ -6127,6 +6127,7 @@ impl App {
                 let next = next_tool_mode(&self.tool_mode);
                 self.host.send(Command::SetToolMode {
                     mode: next.to_owned(),
+                    session: self.target_session(),
                 });
                 self.settings_return = None;
                 self.open_settings(setting);
@@ -21795,7 +21796,10 @@ mod tests {
 
         press(&mut app, KeyCode::Enter);
         match sent.borrow().last() {
-            Some(Command::SetToolMode { mode }) => assert_eq!(mode.as_str(), "shell"),
+            Some(Command::SetToolMode { mode, session }) => {
+                assert_eq!(mode.as_str(), "shell");
+                assert_eq!(session, &Origin::Home);
+            }
             _ => panic!("Home's tool mode switch reaches the host"),
         }
         assert_eq!(
@@ -21866,7 +21870,10 @@ mod tests {
 
         press(&mut app, KeyCode::Enter);
         match sent.borrow().last() {
-            Some(Command::SetToolMode { mode }) => assert_eq!(mode.as_str(), "normal"),
+            Some(Command::SetToolMode { mode, session }) => {
+                assert_eq!(mode.as_str(), "normal");
+                assert_eq!(session, &Origin::Home);
+            }
             _ => panic!("the Home switch reaches the host"),
         }
         assert_eq!(
@@ -21917,7 +21924,10 @@ mod tests {
         app.open_settings(Setting::ToolMode);
         press(&mut app, KeyCode::Enter);
         match sent.borrow().last() {
-            Some(Command::SetToolMode { mode }) => assert_eq!(mode.as_str(), "shell"),
+            Some(Command::SetToolMode { mode, session }) => {
+                assert_eq!(mode.as_str(), "shell");
+                assert_eq!(session, &Origin::Session("s1".into()));
+            }
             _ => panic!("the Session switch reaches the host"),
         }
         let row = |app: &mut App| {
@@ -21985,7 +21995,10 @@ mod tests {
         );
         press(&mut app, KeyCode::Enter);
         match sent.borrow().last() {
-            Some(Command::SetToolMode { mode }) => assert_eq!(mode.as_str(), "codemode"),
+            Some(Command::SetToolMode { mode, session }) => {
+                assert_eq!(mode.as_str(), "codemode");
+                assert_eq!(session, &Origin::Home);
+            }
             _ => panic!("the Home switch starts from the saved default"),
         }
         assert_eq!(

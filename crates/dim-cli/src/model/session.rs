@@ -243,6 +243,7 @@ pub enum Command {
     ReadToolMode,
     SetToolMode {
         mode: String,
+        session: Origin,
     },
     /// Interrupt the run on the line the key was pressed on, unless the
     /// Session has changed since (design §14).

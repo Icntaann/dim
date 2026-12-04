@@ -1869,6 +1869,12 @@ impl Worker {
                 None,
                 "The session or line moved before the permission change ran; nothing was changed",
             ),
+            Command::SetToolMode { session, .. } => (
+                session,
+                None,
+                None,
+                "The session moved before the tool mode change ran; nothing was changed",
+            ),
             Command::Stop { session, .. } => (
                 session,
                 None,
@@ -2399,7 +2405,7 @@ impl Worker {
                 self.send_models(query, after, 1).await;
             }
             Command::ReadToolMode => self.read_tool_mode().await,
-            Command::SetToolMode { mode } => {
+            Command::SetToolMode { mode, .. } => {
                 if self.session_id.is_empty() {
                     match configure::save_tool_mode(&self.options.home, &mode) {
                         None => {
@@ -7959,6 +7965,7 @@ mod tests {
         worker
             .command(Command::SetToolMode {
                 mode: "shell".into(),
+                session: Origin::Home,
             })
             .await
             .expect("the command is handled");
@@ -7997,6 +8004,7 @@ mod tests {
         worker
             .command(Command::SetToolMode {
                 mode: "shell".into(),
+                session: Origin::Home,
             })
             .await
             .expect("the command is handled");
@@ -8010,6 +8018,34 @@ mod tests {
         assert!(
             sent.lock().unwrap().is_empty(),
             "no Session means no session.tool_mode request"
+        );
+    }
+
+    /// A Home keypress that waited while a Session attached is cancelled at
+    /// the origin check instead of writing that Session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_home_tool_mode_command_does_not_reach_a_just_attached_session() {
+        let (mut worker, updates, sent) = test_worker(&TEST_FEATURES).await;
+        worker.session_id = "s2".into();
+        let command = Command::SetToolMode {
+            mode: "codemode".into(),
+            session: Origin::Home,
+        };
+        assert!(
+            worker.typed_command(command).is_none(),
+            "the stale Home command is cancelled"
+        );
+        match updates.recv().expect("a notice") {
+            Update::Notice(text) => assert!(
+                text.contains("session moved before the tool mode change"),
+                "the cancellation is named: {text}"
+            ),
+            _ => panic!("the cancellation is reported as a notice"),
+        }
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "no session.tool_mode.update reaches the attached Session"
         );
     }
 }
