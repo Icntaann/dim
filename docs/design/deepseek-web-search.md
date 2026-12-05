@@ -115,6 +115,17 @@ overrides `Host` — omits it silently and the ordinary content parts are used.
 Fork copies the events, and compaction replays only the messages retained from
 `retain_from` onward, so the record follows its message.
 
+The route fact is the one the connection already states. A request that carries
+a temporary connection (a startup direct connection or a scoped route) reads
+that source — its protocol, base URL and header names — which is exactly what
+the connection resolver rebuilds the sending connection from. A Provider
+catalog request reads the adopted snapshot's `providerWebSearch`, derived from
+the same record route, base URL and effective connection headers, including a
+credential header named `Host`. A configured model file reads its entry's
+protocol, base URL and headers, as the adapter resolves the connection from
+them. Counting and sending therefore judge one connection the same way, and a
+credential header named `Host` is off the route for both.
+
 When a message carries a record, the context budget counts the larger of its
 plain content bytes and the record's compact JSON bytes only when that request
 hands the record back, using the same eligibility as the projection above; a
