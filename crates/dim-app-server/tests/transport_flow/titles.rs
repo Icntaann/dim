@@ -631,7 +631,7 @@ async fn node_typescript_row_reads_and_sets_the_title_through_session_metadata()
             ..store.config()
         },
         |builder| {
-            builder.require_part("SessionMetadataFixture");
+            builder.require_part("SessionTitleFixture");
         },
     )
     .await;

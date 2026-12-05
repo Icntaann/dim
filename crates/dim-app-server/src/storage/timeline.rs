@@ -1469,6 +1469,8 @@ pub struct SessionStore {
     creation_revoked: Arc<Mutex<HashSet<uuid::Uuid>>>,
     /// Creations handed over by `removeCreatedWorktree`, taken by the removal.
     handed_over: Arc<Mutex<HashMap<PathBuf, WorktreeCreation>>>,
+    /// Their ids, so an owner-liveness cleanup can release a handed-over guard.
+    handed_over_ids: Arc<Mutex<HashMap<uuid::Uuid, PathBuf>>>,
 }
 
 /// A path a removal registered as being deleted. The removal's own task owns
@@ -1662,6 +1664,7 @@ impl SessionStore {
             creation_cleanups: Arc::new(Mutex::new(HashMap::new())),
             creation_revoked: Arc::new(Mutex::new(HashSet::new())),
             handed_over: Arc::new(Mutex::new(HashMap::new())),
+            handed_over_ids: Arc::new(Mutex::new(HashMap::new())),
         }
     }
     pub fn timeline_store(&self) -> Arc<TimelineStoreBinding> {
@@ -2447,11 +2450,19 @@ impl SessionStore {
                     )));
                 }
                 let creation = creation.or_else(|| {
-                    store
+                    let removed = store
                         .handed_over
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&path)
+                        .remove(&path);
+                    if removed.is_some() {
+                        store
+                            .handed_over_ids
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .retain(|_, held| held != &path);
+                    }
+                    removed
                 });
                 match creation {
                     Some(creation) => store.begin_deletion_of_creation(creation),
@@ -2649,8 +2660,23 @@ impl SessionStore {
     }
 
     /// Releases one handle when its caller row unloads.
+    fn forget_handed_over(&self, id: uuid::Uuid) {
+        let path = self
+            .handed_over_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        if let Some(path) = path {
+            self.handed_over
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&path);
+        }
+    }
+
     /// Forgets a handle without running its cleanup, for the cleanup itself.
     pub(crate) fn forget_worktree_creation_handle(&self, id: uuid::Uuid) {
+        self.forget_handed_over(id);
         self.creation_revoked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2666,6 +2692,7 @@ impl SessionStore {
     }
 
     pub(crate) fn drop_worktree_creation_handle(&self, id: uuid::Uuid) {
+        self.forget_handed_over(id);
         self.creation_revoked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2711,10 +2738,15 @@ impl SessionStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
+        let path = creation.path.clone();
         self.handed_over
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(creation.path.clone(), creation);
+            .insert(path.clone(), creation);
+        self.handed_over_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, path);
         Ok(())
     }
 

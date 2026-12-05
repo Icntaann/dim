@@ -41,9 +41,8 @@ const ALLOCATION_ATTEMPTS: usize = 3;
 pub struct ManagedWorktrees {
     root: PathBuf,
     sessions: Arc<SessionStore>,
-    /// Unadopted creations keyed by task id; `discard` settles one by id.
-    preparations: std::sync::Mutex<HashMap<String, PreparedCreation>>,
-    preparation_revoked: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Unadopted creations and their revoked task ids under one transition.
+    preparations: std::sync::Mutex<PreparationState>,
     #[cfg(feature = "testing")]
     removal_hold: std::sync::Mutex<Option<Arc<crate::UnregisteredRemovalHold>>>,
     #[cfg(feature = "testing")]
@@ -56,6 +55,12 @@ pub struct ManagedWorktrees {
     source_hold: std::sync::Mutex<Option<Arc<crate::WorktreeCreationHold>>>,
     #[cfg(feature = "testing")]
     task_id_hold: std::sync::Mutex<Option<String>>,
+}
+
+#[derive(Default)]
+struct PreparationState {
+    entries: HashMap<String, PreparedCreation>,
+    revoked: std::collections::HashSet<String>,
 }
 
 /// One unadopted data-face creation and its store handle.
@@ -220,8 +225,7 @@ impl ManagedWorktrees {
     pub fn new(root: PathBuf, sessions: Arc<SessionStore>) -> Self {
         Self {
             root,
-            preparations: std::sync::Mutex::new(HashMap::new()),
-            preparation_revoked: std::sync::Mutex::new(std::collections::HashSet::new()),
+            preparations: std::sync::Mutex::new(PreparationState::default()),
             sessions,
             #[cfg(feature = "testing")]
             removal_hold: std::sync::Mutex::new(None),
@@ -332,6 +336,7 @@ impl ManagedWorktrees {
         self.preparations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
             .insert(
                 created.task_id.clone(),
                 PreparedCreation {
@@ -345,15 +350,14 @@ impl ManagedWorktrees {
 
     /// Drops one preparation when its calling row unloads.
     pub fn forget_preparation(&self, task_id: &str) {
-        self.preparation_revoked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(task_id.to_owned());
-        let removed = self
-            .preparations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(task_id);
+        let removed = {
+            let mut state = self
+                .preparations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.revoked.insert(task_id.to_owned());
+            state.entries.remove(task_id)
+        };
         if let Some(prepared) = removed {
             self.sessions
                 .forget_worktree_creation_handle(prepared.creation_id);
@@ -367,28 +371,31 @@ impl ManagedWorktrees {
             .preparations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
             .remove(task_id)
             .ok_or_else(|| {
                 WorktreeError::UnknownPreparation(format!("no preparation has task id {task_id}"))
             })?;
+        let creation_id = prepared.creation_id;
         if !prepared.handed_over {
             if let Err(error) = self
                 .sessions
                 .hand_over_created_worktree(prepared.creation_id, caller)
             {
-                let revoked = self
-                    .preparation_revoked
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains(task_id);
-                if revoked {
-                    self.sessions
-                        .forget_worktree_creation_handle(prepared.creation_id);
-                } else {
-                    self.preparations
+                let revoked = {
+                    let mut state = self
+                        .preparations
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(task_id.to_owned(), prepared);
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if state.revoked.contains(task_id) {
+                        true
+                    } else {
+                        state.entries.insert(task_id.to_owned(), prepared);
+                        false
+                    }
+                };
+                if revoked {
+                    self.sessions.forget_worktree_creation_handle(creation_id);
                 }
                 return Err(match error {
                     crate::storage::CreationHandoverError::Unknown => {
@@ -408,23 +415,20 @@ impl ManagedWorktrees {
             .await
         {
             Ok(()) => {
-                self.preparation_revoked
+                self.preparations
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .revoked
                     .remove(task_id);
                 Ok(())
             }
             Err(error) => {
-                let revoked = self
-                    .preparation_revoked
+                let mut state = self
+                    .preparations
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains(task_id);
-                if !revoked {
-                    self.preparations
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(task_id.to_owned(), prepared);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !state.revoked.contains(task_id) {
+                    state.entries.insert(task_id.to_owned(), prepared);
                 }
                 Err(error)
             }
