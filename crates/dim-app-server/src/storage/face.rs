@@ -19,6 +19,7 @@ enum Request {
     SetTitle(SetTitle),
     AddGrant(Grant),
     RemoveGrant(Path),
+    AssociateWorktree(Associate),
     Grants(Session),
     #[serde(rename = "setLanguage")]
     SetSessionLanguage(Language),
@@ -67,6 +68,14 @@ struct Grant {
     path: String,
     kind: GrantKind,
     mode: GrantMode,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Associate {
+    session_id: String,
+    repository: String,
+    root: String,
+    subtree: String,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -169,6 +178,7 @@ impl HostDispatch for SessionStore {
             "sessionConfig":"async", "query":"async", "catalog":"async",
             "title":"async", "setTitle":"async",
             "addGrant":"async", "removeGrant":"async", "grants":"async",
+            "associateWorktree":"async",
             "setLanguage":"async", "creationRecord":"async", "owner":"async",
             "hasRecords":"async", "delete":"async", "fork":"async",
             "sessionConfigText":"async", "create":"async",
@@ -300,6 +310,19 @@ impl HostDispatch for SessionStore {
                     }
                     Request::RemoveGrant(p) => {
                         owner.remove_grant(&p.session_id, p.path.into()).await?;
+                        json!({})
+                    }
+                    Request::AssociateWorktree(p) => {
+                        owner
+                            .associate_worktree(
+                                &p.session_id,
+                                WorktreeDirectory {
+                                    repository: p.repository.into(),
+                                    root: p.root.into(),
+                                },
+                                p.subtree.into(),
+                            )
+                            .await?;
                         json!({})
                     }
                     Request::Grants(p) => json!({"grants":owner.grants(&p.session_id).await?}),
