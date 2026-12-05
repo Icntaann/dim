@@ -1438,7 +1438,7 @@ pub struct SessionStore {
     binding: Arc<TimelineStoreBinding>,
     /// The file steps on the Session's resource node: Session files and the
     /// command output a delete removes.
-    files: files::SessionFiles,
+    files: files::Files,
     /// Title metadata (S5b): its one writer.
     pub(super) titles: Titles,
     /// Serializes output ownership across Sessions: a delete's shared-owner
@@ -1562,8 +1562,7 @@ impl SessionStore {
     /// database directory.
     pub fn new(db: Arc<SqliteStorage>, ctx: Ctx, files_root: usize) -> Self {
         let timeline = SqliteTimelineStore::new(db.clone());
-        let files =
-            files::SessionFiles::new(db, ctx.clone(), files_root, timeline.sweep_files.clone());
+        let files = files::Files::new(db, ctx.clone(), files_root, timeline.sweep_files.clone());
         Self::assemble(SessionBackend::Sqlite(timeline), files, ctx)
     }
 
@@ -1574,17 +1573,12 @@ impl SessionStore {
         root: usize,
     ) -> Self {
         let timeline = PostgresTimelineStore::new(pg.clone());
-        let files = files::SessionFiles::with_postgres(
-            local,
-            pg,
-            ctx.clone(),
-            root,
-            timeline.sweep_files.clone(),
-        );
+        let files =
+            files::Files::with_postgres(local, pg, ctx.clone(), root, timeline.sweep_files.clone());
         Self::assemble(SessionBackend::Postgres(timeline), files, ctx)
     }
 
-    fn assemble(backend: SessionBackend, files: files::SessionFiles, ctx: Ctx) -> Self {
+    fn assemble(backend: SessionBackend, files: files::Files, ctx: Ctx) -> Self {
         let binding = TimelineStoreBinding::new(match &backend {
             SessionBackend::Sqlite(store) => store.clone(),
             SessionBackend::Postgres(store) => store.clone(),
