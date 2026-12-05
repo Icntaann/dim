@@ -110,6 +110,12 @@ pub trait ToolHandler: Send + Sync + 'static {
     fn risk(&self, _: &ToolCall) -> Option<&'static str> {
         None
     }
+    /// The MCP entry this handler was published from; `None` for every other
+    /// tool. The host that mints an MCP handler injects it; a handler a part
+    /// registers cannot claim one.
+    fn mcp_origin(&self) -> Option<McpToolOrigin> {
+        None
+    }
     /// Whether this call may run beside other calls of its batch.
     ///
     /// The default is [`ToolConcurrency::Exclusive`]: a handler that says

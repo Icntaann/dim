@@ -754,6 +754,7 @@ async fn run_connection(
                                                 "session.history.display",
                                                 "session.history.detail",
                                                 dim_agent_types::MCP_IDENTITY_FEATURE,
+                                                dim_agent_types::APPROVAL_TOOL_FEATURE,
                                             ]);
                                         }
                                         if trusted {

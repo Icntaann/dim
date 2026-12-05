@@ -90,6 +90,8 @@ Session 已有未答复的 prompt 时，新到的 prompt 以 `session_busy` 拒�
 
 所有分支的 native approval request 转为 ACP permission request。回答走 approval.respond；原生当前 policy 和 first-answer 顺序为准。resolved/cancelled 结束本地 waiter，不提供 always 选项。
 
+每个投影请求都在 `toolCall._meta.dim.tool` 携带工具身份：`name` 是模型调用的工具名（和 `allowedTools`/`disallowedTools` 同一个名字）；`risk` 是闭合词表 `read_filesystem`、`write_filesystem`、`execute_process`、`network`、`session`、`unclassified` 之一，`persistent_configuration` 等未归类描述串和缺失 risk 都报 `unclassified`。MCP 工具另有 `mcp {source, server, tool}`：`source` 为 `temporary`、`user`、`project` 或 `plugin`；`server` 在 `temporary` 取客户端 `mcpServers` 的 name，`user`/`project` 取配置项 id，`plugin` 取 `<plugin>:<server>`；`tool` 是服务端原始工具名。非 MCP 工具省略 `mcp`，不写 `null`。来源由铸造 MCP handler 的宿主注入，不从工具名推导。字段名和枚举值是稳定公开契约，客户端遇到未知值必须按拒绝处理。不发 `tool` 的旧 daemon 只得到 `{"name"}`，Gateway 不臆造 risk 或 MCP 来源。不读 `_meta` 的 ACP 客户端看到的其余字段和选项不变。
+
 client 声明 form elicitation 后，pending ask_user 转为 elicitation/create，回答走现有 session.question.respond。pending question 来自 tool-call/result，不加 server read API。client 不支持 elicitation 时不删除 native 工具；问题可由另一个 Dim 客户端回答，Gateway 显示等待状态。MCP-server elicitation 和 ACP URL elicitation 不支持。
 
 ### 4.4 提交不确定性

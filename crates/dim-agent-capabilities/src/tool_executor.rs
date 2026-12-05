@@ -707,6 +707,7 @@ async fn admit(
     };
     let claim = binding.take_claim(&context.request_id, &call.id);
     let risk = tool.handler.risk(&call).or(tool.definition.risk.as_deref());
+    let mcp_origin = tool.handler.mcp_origin();
     let call = if risk == Some("write_filesystem") {
         tool.handler.resolve_write(call, cancel.clone()).await?
     } else {
@@ -724,6 +725,7 @@ async fn admit(
                     name: call.name.clone(),
                     input: call.input.clone(),
                 },
+                mcp_origin,
             },
             risk,
             cancel.clone(),

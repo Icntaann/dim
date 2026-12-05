@@ -4,12 +4,58 @@
 //! only where the App Server answers a `v3+` client, and `mcp` is derived at
 //! that boundary.
 
-use crate::{JsonObject, ToolMetadata};
+use crate::{JsonObject, PermissionRisk, ToolMetadata};
 use serde::{Deserialize, Serialize};
 
 /// The hello feature a connection declares before any projection carries
 /// structured MCP identities.
 pub const MCP_IDENTITY_FEATURE: &str = "session.mcp.identity";
+
+/// The hello feature a connection declares before an approval projection
+/// carries `tool`.
+pub const APPROVAL_TOOL_FEATURE: &str = "session.approval.tool";
+
+/// Where an MCP tool's entry came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpToolSource {
+    Temporary,
+    User,
+    Project,
+    Plugin,
+}
+
+/// The authoritative entry and server-side tool name an MCP handler was
+/// published from. The host injects it when it mints the handler; nothing
+/// derives it from a tool name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpToolOrigin {
+    pub source: McpToolSource,
+    pub server: String,
+    pub tool: String,
+}
+
+/// An approval's structured tool identity. `risk` may be absent only for an
+/// approval read from a daemon that predates the identity; an MCP origin is
+/// present only for an MCP tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApprovalToolMeta {
+    pub name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub risk: Option<PermissionRisk>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub mcp: Option<McpToolOrigin>,
+}
 
 /// The entry and server-side tool name a published MCP tool was minted from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

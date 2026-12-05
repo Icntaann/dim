@@ -182,6 +182,24 @@ export type WithdrawResult =
 /** A published MCP tool's entry and server-side name; v3+ projections only. */
 export type McpToolIdentity = { serverId: string; toolName: string }
 
+/** The risk vocabulary a permission decision reports; an unknown value means reject. */
+export type PermissionRisk =
+  | "read_filesystem"
+  | "write_filesystem"
+  | "execute_process"
+  | "network"
+  | "session"
+  | "unclassified"
+
+/** Where an MCP tool's entry came from. */
+export type McpToolSource = "temporary" | "user" | "project" | "plugin"
+
+/** The entry and server-side tool name an approval's MCP tool came from. */
+export type McpToolOrigin = { source: McpToolSource; server: string; tool: string }
+
+/** An approval's structured tool identity; `risk` is absent only from a daemon that predates it. */
+export type ApprovalToolMeta = { name: string; risk?: PermissionRisk; mcp?: McpToolOrigin }
+
 /** One tool declaration in `context/configured`'s lightweight projection. */
 export type ConfiguredTool = { name: string; source: string; mcp?: McpToolIdentity }
 
@@ -303,6 +321,8 @@ export type ApprovalRequest = {
   callId?: string
   call: { name: string; input: Record<string, unknown>; mcp?: McpToolIdentity }
   reason: string
+  /** Present only when the connection declared "session.approval.tool". */
+  tool?: ApprovalToolMeta
 }
 
 /** One question of an `ask_user` call, as the model wrote it and the boundary checked it. */

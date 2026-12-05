@@ -147,7 +147,7 @@ new/load/resume/fork 通过独立的 [TemporaryMcp](plugins/TemporaryMcp.md) Ses
 | 方法 | 首版 | 调用或来源 |
 | --- | --- | --- |
 | `session/update` | 可接 | §7 的有序投影；普通客户端始终能消费标准更新，不要求 Lody |
-| `session/request_permission` | 可接 | `approval.request` → `allow_once` / `reject_once`，分别转 `approval.respond {sessionId,branchId,requestId,decision:"allow"|"deny"}`；不提供 always 选项。client cancelled 不替用户作决定；native resolved/cancelled 后忽略迟到答案 |
+| `session/request_permission` | 可接 | `approval.request` → `allow_once` / `reject_once`，分别转 `approval.respond {sessionId,branchId,requestId,decision:"allow"|"deny"}`；不提供 always 选项。client cancelled 不替用户作决定；native resolved/cancelled 后忽略迟到答案。`toolCall._meta.dim.tool` 带 `{name, risk, mcp?}`：`risk` 为 6 类闭合词表，`mcp` 只对 MCP 工具存在且 `{source, server, tool}`；旧 daemon 不发 `tool` 时只写 `{name}` |
 | `elicitation/create` | 条件可接 | client 明确支持 form 且该 Session 存在 `session.question.respond`；从未结束的 `ask_user` tool-call 生成 form，使用 branchId/requestId/callId 关联。有效 accept → native answers；decline、client cancel、无效或空答案、client RPC error → `declined:true`；turn cancel / EOF 只释放本地等待，不伪造回答。不是 MCP-server elicitation |
 | `elicitation/complete` | 首版不发送 | 不支持 URL elicitation 或 out-of-band completion；form 请求正常响应即结算 |
 | `fs/read_text_file`、`fs/write_text_file` | 首版不调用 | 无现有客户端文件访问/未保存 buffer backend 接线；仍由 Dim 工作区工具访问资源节点 |

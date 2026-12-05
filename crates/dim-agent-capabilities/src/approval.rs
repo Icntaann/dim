@@ -20,12 +20,13 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, ApprovalCancelledData, ApprovalDecision, ApprovalRequestData,
-    ApprovalRespondData, BranchSource, EventKind, PendingRequestSummary,
+    ApprovalRespondData, ApprovalToolMeta, BranchSource, EventKind, McpToolOrigin,
+    PendingRequestSummary, PermissionRisk,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     num::NonZeroU64,
     sync::{Arc, Mutex},
 };
@@ -34,9 +35,14 @@ use tokio_util::sync::CancellationToken;
 
 const CANCELLED: &str = "Tool execution cancelled";
 
+/// How many settled approvals keep their tool identity for a broadcast that
+/// reads them after settlement. Pending approvals are never evicted.
+const SETTLED_TOOL_META: usize = 64;
+
 pub struct AdmitCall {
     pub source: BranchSource,
     pub call: ApprovalCallData,
+    pub mcp_origin: Option<McpToolOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -66,6 +72,12 @@ struct Inner {
     pending: Vec<Pending>,
     /// `respond` waiters by event id, released when the event is dispatched.
     responses: HashMap<String, oneshot::Sender<Result<(), ApprovalRespondError>>>,
+    /// The tool identity recorded with each approval id, pending or recently
+    /// settled, for an asynchronous broadcast that reads it after the lock.
+    tool_meta: HashMap<String, ApprovalToolMeta>,
+    /// Settled approval ids in settlement order; the oldest loses its
+    /// `tool_meta` entry once `SETTLED_TOOL_META` is exceeded.
+    settled: VecDeque<String>,
 }
 
 pub struct Approval {
@@ -111,13 +123,30 @@ impl Approval {
     ) -> std::result::Result<(), ApprovalRespondError> {
         self.respond(&request_id, decision).await
     }
-    /// Calls `notify` with each pending request, in request order, under the
-    /// Approval lock; see the module documentation for the ordering.
+    /// Calls `notify` with each pending request and its tool identity, in
+    /// request order, under the Approval lock; see the module documentation
+    /// for the ordering.
     #[service(skip)]
-    pub fn replay(&self, mut notify: impl FnMut(&ApprovalRequestData)) {
-        for item in &self.inner.lock().unwrap().pending {
-            notify(&item.request);
+    pub fn replay(&self, mut notify: impl FnMut(&ApprovalRequestData, Option<&ApprovalToolMeta>)) {
+        let inner = self.inner.lock().unwrap();
+        for item in &inner.pending {
+            notify(
+                &item.request,
+                inner.tool_meta.get(&item.request.approval_id),
+            );
         }
+    }
+    /// The tool identity recorded with `approval_id`: still present while the
+    /// request is pending, and for a bounded time after it settled, so a
+    /// broadcast that projects the committed event can read it.
+    #[service(skip)]
+    pub fn tool_meta(&self, approval_id: &str) -> Option<ApprovalToolMeta> {
+        self.inner
+            .lock()
+            .unwrap()
+            .tool_meta
+            .get(approval_id)
+            .cloned()
     }
     /// `Ok` means the call may start. `cancel` is the caller's batch token;
     /// the last cancellation check before the start happens here. The
@@ -148,6 +177,11 @@ impl Approval {
             return Err(HostError::Cancelled(CANCELLED.into()));
         }
         let checked = call.call.clone();
+        let tool = ApprovalToolMeta {
+            name: call.call.name.clone(),
+            risk: Some(PermissionRisk::of(risk)),
+            mcp: call.mcp_origin,
+        };
         let (response, mut received) = oneshot::channel();
         let registered = cancel.clone();
         let mut registered_id = None;
@@ -174,6 +208,7 @@ impl Approval {
                     cancel: registered,
                     response,
                 });
+                inner.tool_meta.insert(data.approval_id.clone(), tool);
                 registered_id = Some(data.approval_id.clone());
                 Ok(())
             },
@@ -182,7 +217,10 @@ impl Approval {
             Ok(event) => event,
             Err(error) => {
                 if let Some(id) = registered_id {
-                    take(&mut self.inner.lock().unwrap(), &id);
+                    let mut inner = self.inner.lock().unwrap();
+                    take(&mut inner, &id);
+                    inner.tool_meta.remove(&id);
+                    inner.settled.retain(|queued| queued != &id);
                 }
                 return Err(match error {
                     AgentError::Closed(_) | AgentError::Cancelled(_) => {
@@ -552,6 +590,8 @@ impl Approval {
             let mut inner = self.inner.lock().unwrap();
             inner.closed = true;
             inner.responses.clear();
+            inner.tool_meta.clear();
+            inner.settled.clear();
             std::mem::take(&mut inner.pending)
         };
         let published = self.timeline.sequence();
@@ -589,7 +629,14 @@ fn take(inner: &mut Inner, approval_id: &str) -> Option<Pending> {
         .pending
         .iter()
         .position(|item| item.request.approval_id == approval_id)?;
-    Some(inner.pending.remove(index))
+    let pending = inner.pending.remove(index);
+    inner.settled.push_back(approval_id.to_owned());
+    while inner.settled.len() > SETTLED_TOOL_META {
+        if let Some(settled) = inner.settled.pop_front() {
+            inner.tool_meta.remove(&settled);
+        }
+    }
+    Some(pending)
 }
 
 pub struct ApprovalPlugin {

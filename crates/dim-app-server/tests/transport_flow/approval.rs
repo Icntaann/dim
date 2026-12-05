@@ -193,7 +193,36 @@ async fn setup_store(
     version: u32,
     store: Arc<dyn dim_agent_runtime::TimelineStore>,
 ) -> (RunningServer, Session, Client, Arc<AtomicUsize>) {
+    let offered: Vec<&str> = if version >= 3 {
+        vec!["session.mcp.identity"]
+    } else {
+        Vec::new()
+    };
+    setup_store_offering(ws, probe, version, store, &offered).await
+}
+async fn setup_store_offering(
+    ws: bool,
+    probe: Arc<Probe>,
+    version: u32,
+    store: Arc<dyn dim_agent_runtime::TimelineStore>,
+    offered: &[&str],
+) -> (RunningServer, Session, Client, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
+    let tools = Arc::new(ConfirmTool {
+        calls: calls.clone(),
+        seen: Arc::new(Mutex::new(vec![])),
+    });
+    setup_store_tools(ws, probe, version, store, offered, tools, calls).await
+}
+async fn setup_store_tools(
+    ws: bool,
+    probe: Arc<Probe>,
+    version: u32,
+    store: Arc<dyn dim_agent_runtime::TimelineStore>,
+    offered: &[&str],
+    tools: Arc<dyn dim_agent_capabilities::host::ToolDriver>,
+    calls: Arc<AtomicUsize>,
+) -> (RunningServer, Session, Client, Arc<AtomicUsize>) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     builder
@@ -209,13 +238,7 @@ async fn setup_store(
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
     defaults::mock_model_hosts(&mut builder);
-    probe.tools.install(
-        &mut builder,
-        Arc::new(ConfirmTool {
-            calls: calls.clone(),
-            seen: Arc::new(Mutex::new(vec![])),
-        }),
-    );
+    probe.tools.install(&mut builder, tools);
     builder.require_feature(
         Feature::new("approval-transport-probe").branch("approval-transport-probe", move |names| {
             Ok(Box::new(ProbePlugin::new(names, probe.clone())?))
@@ -234,7 +257,7 @@ async fn setup_store(
     .await
     .unwrap();
     let agent = server.agent().unwrap();
-    let mut client = Client::new_version(&server, ws, version).await;
+    let mut client = Client::new_version_offering(&server, ws, version, offered).await;
     let mut params = create(json!(["confirm"]));
     params["permissionPolicy"] = json!({"preset":"workspace-write"});
     let created = client.rpc("session.create", params).await;
@@ -912,6 +935,7 @@ async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
                             name: "exec".into(),
                             input: serde_json::from_value(json!({"command":"git push"})).unwrap(),
                         },
+                        mcp_origin: None,
                     },
                     Some("execute_process"),
                     CancellationToken::new(),
@@ -1536,4 +1560,201 @@ async fn attach_replay_and_cancellation_leave_no_pending_approval_on_both_transp
         server.shutdown();
         server.join().await.unwrap();
     }
+}
+
+struct PersistentApprovalTool(Arc<AtomicUsize>);
+impl ToolDriver for PersistentApprovalTool {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut definition = dim_agent_capabilities::tool_registry::definition(
+            "confirm",
+            "Approval test",
+            json!({"type":"object"}),
+        );
+        definition.risk = Some("persistent_configuration".into());
+        vec![definition]
+    }
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResult::text("confirmed"))
+        })
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StrictApproval {
+    session_id: String,
+    branch_id: String,
+    request_id: String,
+    source: dim_agent_types::BranchSource,
+    call: dim_agent_types::ApprovalCallView,
+    reason: String,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_negotiated_approval_carries_the_tool_identity_and_replays_it() {
+    const APPROVAL_TOOL: &str = "session.approval.tool";
+    let offered = ["session.mcp.identity", APPROVAL_TOOL];
+    let (server, session, mut client, calls) = setup_store_offering(
+        false,
+        Arc::new(Probe::default()),
+        4,
+        Arc::new(dim_agent_runtime::MemoryTimelineStore::default()),
+        &offered,
+    )
+    .await;
+    assert!(
+        client
+            .features
+            .as_array()
+            .is_some_and(|features| features.contains(&json!(APPROVAL_TOOL))),
+        "the daemon must advertise the approval tool feature: {}",
+        client.features
+    );
+    session
+        .submit("tool:confirm {}".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let live = client.notice("approval.request").await;
+    assert_eq!(
+        live["params"]["tool"],
+        json!({"name":"confirm","risk":"unclassified"}),
+        "{live}"
+    );
+    assert!(live["params"]["call"].get("mcp").is_none(), "{live}");
+    let mut plain_live = Client::new_version_without_features(&server, false, 4).await;
+    assert_ok(
+        &plain_live
+            .rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    let plain_live = plain_live.notice("approval.request").await;
+    assert!(
+        plain_live["params"].get("tool").is_none(),
+        "a v4 client that did not declare the feature must keep the old live frame: {plain_live}"
+    );
+    let mut reconnect = Client::new_version_offering(&server, true, 4, &offered).await;
+    assert_ok(
+        &reconnect
+            .rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    assert_eq!(reconnect.notice("approval.request").await, live);
+    let mut plain = Client::new_version_without_features(&server, false, 4).await;
+    assert_ok(
+        &plain
+            .rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    let unnegotiated = plain.notice("approval.request").await;
+    assert!(
+        unnegotiated["params"].get("tool").is_none(),
+        "a client that did not declare the feature must keep the old frame: {unnegotiated}"
+    );
+    let strict: StrictApproval = serde_json::from_value(unnegotiated["params"].clone()).unwrap();
+    assert_eq!(strict.session_id, session.id());
+    assert_eq!(strict.branch_id, "main");
+    assert_eq!(
+        strict.request_id,
+        unnegotiated["params"]["requestId"].as_str().unwrap()
+    );
+    assert_eq!(strict.call.name, "confirm");
+    assert_eq!(strict.reason, "Reviewed approval reason");
+    assert_eq!(
+        strict.source,
+        serde_json::from_value(live["params"]["source"].clone()).unwrap()
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "approval.respond",
+                json!({"sessionId":session.id(),"branchId":"main","requestId":live["params"]["requestId"],"decision":"allow"}),
+            )
+            .await,
+    );
+    session.idle("main").await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    session.close().await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_v3_approval_without_the_feature_keeps_the_old_frame() {
+    let (server, session, mut client, _) = setup_store_offering(
+        false,
+        Arc::new(Probe::default()),
+        3,
+        Arc::new(dim_agent_runtime::MemoryTimelineStore::default()),
+        &[],
+    )
+    .await;
+    session
+        .submit("tool:confirm {}".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let notice = client.notice("approval.request").await;
+    assert!(
+        notice["params"].get("tool").is_none(),
+        "a v3 client that did not declare the feature keeps the old frame: {notice}"
+    );
+    let strict: StrictApproval = serde_json::from_value(notice["params"].clone()).unwrap();
+    assert_eq!(strict.session_id, session.id());
+    assert_eq!(strict.call.name, "confirm");
+    assert_ok(
+        &client
+            .rpc(
+                "approval.respond",
+                json!({"sessionId":session.id(),"branchId":"main","requestId":notice["params"]["requestId"],"decision":"allow"}),
+            )
+            .await,
+    );
+    session.idle("main").await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unclassified_tool_description_reports_unclassified() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tools = Arc::new(PersistentApprovalTool(calls.clone()));
+    let (server, session, mut client, _) = setup_store_tools(
+        false,
+        Arc::new(Probe::default()),
+        4,
+        Arc::new(dim_agent_runtime::MemoryTimelineStore::default()),
+        &["session.mcp.identity", "session.approval.tool"],
+        tools,
+        calls.clone(),
+    )
+    .await;
+    session
+        .submit("tool:confirm {}".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let notice = client.notice("approval.request").await;
+    assert_eq!(
+        notice["params"]["tool"],
+        json!({"name":"confirm","risk":"unclassified"}),
+        "{notice}"
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "approval.respond",
+                json!({"sessionId":session.id(),"branchId":"main","requestId":notice["params"]["requestId"],"decision":"allow"}),
+            )
+            .await,
+    );
+    session.idle("main").await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    session.close().await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
 }

@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use crate::mcp_identity::{self, ToolIdentities};
 use dim_agent_types::{
-    ApprovalCallView, McpToolIdentity, ToolCall, ToolCallBatchView, ToolCallView, ToolDefinition,
-    ToolUseStartView, ToolUseView,
+    ApprovalCallView, ApprovalToolMeta, McpToolIdentity, ToolCall, ToolCallBatchView, ToolCallView,
+    ToolDefinition, ToolUseStartView, ToolUseView,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -592,6 +592,8 @@ pub struct ApprovalRequest {
     pub source: BranchSource,
     pub call: ApprovalCallView,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<ApprovalToolMeta>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

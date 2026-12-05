@@ -348,6 +348,21 @@ it commits `approval/respond` and answers once the branch dispatched it, so an
 stays typed: it carries the caller's batch token, and its request records the
 call's source.
 
+### Tool identity of a request
+
+`Approval::admit` records a `dim_agent_types::ApprovalToolMeta` with the
+committed request: `name`, the `PermissionRisk` category the decision used
+(an unknown declaration description and `None` are `Unclassified`), and the
+MCP origin when the handler names one. The origin comes from
+`ToolHandler::mcp_origin`; its default is `None`, so only the MCP host that
+mints a handler (`TemporaryMcp` or `McpSession`, according to the entry's
+source) supplies `{source, server, tool}`. Nothing derives it from the tool
+name. Entries live by approval id while the request is pending and, for a
+bounded recent history, after it settles, so the App Server can project the
+committed `approval/request` without persisting the identity. `close` clears
+them; a reload starts empty, and every abandoned request is already
+cancelled.
+
 ### Events and lifetime
 
 Produces `approval/request` and `approval/cancelled`; consumes `approval/respond`.

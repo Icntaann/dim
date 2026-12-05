@@ -295,6 +295,20 @@ impl Client {
         version: u32,
         features: bool,
     ) -> Self {
+        let offered: Vec<&str> = if features && version >= 3 {
+            vec!["session.mcp.identity"]
+        } else {
+            Vec::new()
+        };
+        Self::new_version_offering(server, ws, version, &offered).await
+    }
+
+    async fn new_version_offering(
+        server: &RunningServer,
+        ws: bool,
+        version: u32,
+        offered: &[&str],
+    ) -> Self {
         let transport = if ws {
             Transport::Ws(Box::new(
                 tokio_tungstenite::connect_async_with_config(
@@ -324,10 +338,10 @@ impl Client {
             instance: Value::Null,
             features: Value::Null,
         };
-        let hello = if features && version >= 3 {
-            json!({"protocolVersion":version,"clientKind":"other","features":["session.mcp.identity"]})
-        } else {
+        let hello = if offered.is_empty() {
             json!({"protocolVersion":version,"clientKind":"other"})
+        } else {
+            json!({"protocolVersion":version,"clientKind":"other","features":offered})
         };
         let result = this.rpc("hello", hello).await;
         assert_eq!(result["result"]["protocolVersion"], version);

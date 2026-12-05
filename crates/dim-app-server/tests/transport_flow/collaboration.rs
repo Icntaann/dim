@@ -9316,7 +9316,7 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
                             .service::<dim_agent_capabilities::approval::Approval>(&branch)
                             .ok()?;
                         let mut pending = false;
-                        approval.replay(|_| pending = true);
+                        approval.replay(|_, _| pending = true);
                         pending.then_some(())
                     }).await;
                     child = Some(branch);
@@ -10343,4 +10343,81 @@ async fn recovery_without_the_delivered_input_stops_nothing() {
     server.shutdown();
     server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(directory);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_approval_request_names_its_tool_and_risk() {
+    let (server, _agent) = identity_approval_team().await;
+    let mut client = Client::new_version_offering(
+        &server,
+        false,
+        4,
+        &["session.mcp.identity", "session.approval.tool"],
+    )
+    .await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":std::env::temp_dir(),"tools":["agent","echo","wait","danger","member_approval_allow","member_approval_reject"],"permissionPolicy":{"preset":"workspace-write","allowedTools":["agent"]}}),
+        )
+        .await;
+    assert_ok(&created);
+    let lead = created["result"]["sessionId"].as_str().unwrap();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":lead}))
+            .await,
+    );
+    say(
+        &mut client,
+        lead,
+        tool(json!({
+            "action":"request",
+            "profile":{"name":"identity-worker","description":"fixture","systemPrompt":"work","tools":["danger"]},
+            "prompt":"tool:danger {\"command\":\"cargo test\"}"
+        })),
+        "queue",
+    )
+    .await;
+    let request = client.notice("approval.request").await;
+    assert_eq!(request["params"]["call"]["name"], "member_approval_allow");
+    assert_eq!(
+        request["params"]["tool"],
+        json!({"name":"member_approval_allow","risk":"unclassified"}),
+        "{request}"
+    );
+    let request_id = request["params"]["requestId"].as_str().unwrap();
+    let detail = client
+        .rpc(
+            "session.collaboration.approval.get",
+            json!({"sessionId":lead,"branchId":"main","requestId":request_id}),
+        )
+        .await;
+    assert_ok(&detail);
+    assert_eq!(detail["result"]["state"], "pending", "{detail}");
+    let member = detail["result"]["descriptor"]["member"]["sessionId"]
+        .as_str()
+        .unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.stop",
+                json!({"sessionId":member,"branchId":"main"}),
+            )
+            .await,
+    );
+    poll("member approval ended", async || {
+        let ended = client
+            .rpc(
+                "session.collaboration.approval.get",
+                json!({"sessionId":lead,"branchId":"main","requestId":request_id}),
+            )
+            .await;
+        (ended["result"]["state"] == "ended").then_some(())
+    })
+    .await;
+    let socket = server.unix_path.clone().unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
 }
