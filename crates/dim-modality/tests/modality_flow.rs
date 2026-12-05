@@ -7838,7 +7838,7 @@ async fn a_result_read_of_a_shortened_file_ends_at_the_real_tail() {
     let done = wait_terminal(&mut client, &task_id).await;
     assert_eq!(state_of(&done), "succeeded", "{done}");
     let path = home.join(format!("modality/tasks/{task_id}/result/out.bin"));
-    std::fs::write(&path, b"fixt").unwrap();
+    std::fs::write(&path, b"fixt!").unwrap();
 
     let first = client
         .rpc(
@@ -7851,7 +7851,7 @@ async fn a_result_read_of_a_shortened_file_ends_at_the_real_tail() {
         STANDARD
             .decode(first["result"]["data_base64"].as_str().unwrap())
             .unwrap(),
-        b"fixt",
+        b"fixt!",
         "the shortened file answers its remaining bytes"
     );
     assert_eq!(
@@ -7859,7 +7859,7 @@ async fn a_result_read_of_a_shortened_file_ends_at_the_real_tail() {
         "the real tail is the end of the file: {first}"
     );
 
-    for offset in [4, 5] {
+    for offset in [5, 6] {
         let reply = client
             .rpc(
                 "modality.task.result",
@@ -7905,10 +7905,7 @@ async fn a_result_read_of_a_missing_file_is_not_found_even_without_a_page() {
     let path = home.join(format!("modality/tasks/{task_id}/result/out.bin"));
     std::fs::remove_file(&path).unwrap();
 
-    for (offset, length) in [
-        (0, 0),
-        (done["result"]["files"][0]["bytes"].as_u64().unwrap(), 1),
-    ] {
+    for (offset, length) in [(0, 0), (0, 1)] {
         let reply = client
             .rpc(
                 "modality.task.result",
@@ -7921,4 +7918,41 @@ async fn a_result_read_of_a_missing_file_is_not_found_even_without_a_page() {
             "offset {offset}, length {length}: {reply}"
         );
     }
+}
+
+/// A recorded result file that is gone reads as not found even when the
+/// request starts at the recorded end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_read_of_a_missing_file_at_the_record_end_is_not_found() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let (server, home) = start(Some(fixture), "dm-result-missing-end").await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let task = submit_task(
+        &mut client,
+        json!({
+            "category": "image", "operation": "generate",
+            "params": {"prompt": "a cat"},
+            "files": [inline_file("in.png", "image/png", b"inline image")],
+            "client_task_id": "missing-end-1"
+        }),
+    )
+    .await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let path = home.join(format!("modality/tasks/{task_id}/result/out.bin"));
+    std::fs::remove_file(&path).unwrap();
+    let end = done["result"]["files"][0]["bytes"].as_u64().unwrap();
+    let reply = client
+        .rpc(
+            "modality.task.result",
+            json!({"task_id": task_id, "name": "out.bin", "offset": end, "length": 1}),
+        )
+        .await;
+    assert_eq!(
+        app_error(&reply),
+        "not_found",
+        "offset {end}, length 1: {reply}"
+    );
 }
