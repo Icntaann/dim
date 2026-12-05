@@ -4169,16 +4169,28 @@ fn acp_provider_routes_are_isolated_between_processes_sharing_a_daemon() {
     concurrent.close();
     proxy.join().unwrap();
 
+    const DETACHED: &str = concat!(
+        "<dim-state source=\"dim/environment/clients\">",
+        "No client connection is attached.</dim-state>"
+    );
+    let attached_through = native_call(
+        "session.history",
+        json!({"sessionId":a_id,"branchId":"main"}),
+    )["through"]
+        .as_u64()
+        .unwrap();
     a.close();
     let deadline = Instant::now() + PATIENCE;
     loop {
         let history = native_call(
             "session.history",
-            json!({"sessionId":a_id,"branchId":"main"}),
+            json!({"sessionId":a_id,"branchId":"main","after":attached_through}),
         );
-        if history
-            .to_string()
-            .contains("No client connection is attached.")
+        if history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["data"]["blocks"][0]["text"].as_str() == Some(DETACHED))
         {
             break;
         }
