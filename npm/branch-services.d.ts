@@ -2086,6 +2086,11 @@ export type BranchStatus = {
   stopping: boolean
   closed: boolean
   failure?: string | null
+  /**
+   * The active turn's identity: the `turn_id` its `turn/start` and
+   * `turn/end` carry. Absent unless a started turn is running or stopping.
+   */
+  turnId?: string | null
 }
 
 /**

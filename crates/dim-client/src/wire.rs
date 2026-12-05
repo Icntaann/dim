@@ -470,6 +470,10 @@ pub struct Attached {
     /// server older than the field, whose Session is on its root (design §14).
     #[serde(default)]
     pub default_branch: Option<BranchCursor>,
+    /// The default line's active turn; absent while the line is idle,
+    /// reloading, or the server predates the field (#2290).
+    #[serde(default)]
+    pub turn_id: Option<String>,
     #[serde(default)]
     pub model: Option<dim_agent_types::ModelId>,
     #[serde(default)]
@@ -643,6 +647,23 @@ mod tests {
             "data": data,
         }))
         .expect("a projected tool event")
+    }
+
+    #[test]
+    fn attach_reply_names_the_active_turn() {
+        let attached: Attached = serde_json::from_value(serde_json::json!({
+            "turnId": "turn-1",
+            "defaultBranch": {"branchId": "b", "sequence": 3},
+        }))
+        .expect("an attach reply with the active turn");
+        assert_eq!(attached.turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(attached.default_branch.unwrap().branch_id, "b");
+        assert!(
+            serde_json::from_value::<Attached>(serde_json::json!({"turnId": 7})).is_err(),
+            "a non-string turn id fails the boundary"
+        );
+        let old: Attached = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(old.turn_id, None);
     }
 
     #[test]

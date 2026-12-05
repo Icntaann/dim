@@ -15,7 +15,18 @@ registerHooks({
   },
 })
 
-const { ProtocolError, readAccountProviders, readBranchCreate, readHistory, readDisplayHistory, readMemberApproval, readModelPreview, readNotification, readPermissionState, readProviderCatalog, readTool } = await import("./read.ts")
+const { ProtocolError, readAccountProviders, readAttached, readBranchCreate, readHistory, readDisplayHistory, readMemberApproval, readModelPreview, readNotification, readPermissionState, readProviderCatalog, readTool } = await import("./read.ts")
+
+test("state and attach readers carry the optional active turn identity", () => {
+  const running = readNotification("session.state", { sessionId: "s", branchId: "b", running: true, stopping: false, turnId: "t-1" })
+  assert.equal(running.turnId, "t-1")
+  const idle = readNotification("session.state", { sessionId: "s", branchId: "b", running: false, stopping: false })
+  assert.equal(idle.turnId, undefined)
+  assert.throws(() => readNotification("session.state", { sessionId: "s", branchId: "b", running: true, stopping: false, turnId: 7 }), ProtocolError)
+  assert.deepEqual(readAttached({ model: { providerId: "p", modelId: "alpha" }, turnId: "t-1" }), { providerId: "p", modelId: "alpha" })
+  assert.deepEqual(readAttached({ model: { providerId: "p", modelId: "alpha" } }), { providerId: "p", modelId: "alpha" })
+  assert.throws(() => readAttached({ model: { providerId: "p", modelId: "alpha" }, turnId: 7 }), ProtocolError)
+})
 
 test("model preview reads the model creation would adopt, and an empty pair is no usable model", () => {
   assert.deepEqual(readModelPreview({ model: { providerId: "p", modelId: "alpha" } }), { providerId: "p", modelId: "alpha" })
