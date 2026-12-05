@@ -124,7 +124,11 @@ the same record route, base URL and effective connection headers, including a
 credential header named `Host`. A configured model file reads its entry's
 protocol, base URL and headers, as the adapter resolves the connection from
 them. Counting and sending therefore judge one connection the same way, and a
-credential header named `Host` is off the route for both.
+credential header named `Host` is off the route for both. A Provider catalog
+record is the adopted fact itself: a later edit that changes its route fact (its
+base URL, headers or a credential header) is refused when the Session's request
+resolves, with the existing route-change error, until the model is selected
+again; an edit that leaves the route fact alone resolves as before.
 
 When a message carries a record, the context budget counts the larger of its
 plain content bytes and the record's compact JSON bytes only when that request
