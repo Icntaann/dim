@@ -224,7 +224,7 @@ async fn an_ended_line_reads_its_committed_goal_and_refuses_changes() {
         )
         .await
         .unwrap_err();
-    assert_eq!(dim_client::app_error(&error), Some("BranchEnded"));
+    assert_eq!(dim_client::app_error(&error), Some("branch_ended"));
     fixture.close().await;
 }
 
