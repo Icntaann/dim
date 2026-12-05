@@ -12,6 +12,7 @@ use crate::{
     host::HostError,
     permission::{Decision, Permission, PermissionState},
     session_broadcast::AttentionSource,
+    tool_registry::McpBindingOwner,
 };
 use dim_agent_runtime::{
     AgentError, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison, QueryFilter,
@@ -20,8 +21,8 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, ApprovalCancelledData, ApprovalDecision, ApprovalRequestData,
-    ApprovalRespondData, ApprovalToolMeta, BranchSource, EventKind, McpToolOrigin,
-    PendingRequestSummary, PermissionRisk,
+    ApprovalRespondData, ApprovalToolMeta, BranchSource, EventKind, McpToolOrigin, McpToolOwner,
+    McpToolSource, PendingRequestSummary, PermissionRisk,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -43,18 +44,52 @@ pub struct AdmitCall {
     pub source: BranchSource,
     pub call: ApprovalCallData,
     pub mcp_origin: Option<McpToolOrigin>,
+    /// The temporary binding's supplying connection, when the origin is a
+    /// temporary entry.
+    pub mcp_owner: Option<McpBindingOwner>,
+}
+
+/// One approval's structured tool identity and, for a temporary MCP entry,
+/// the binding connection that supplied it. The meta records what the tool is;
+/// the owner answers who supplied it, which depends on the connection reading
+/// the approval.
+#[derive(Clone)]
+pub struct ApprovalToolIdentity {
+    meta: ApprovalToolMeta,
+    owner: Option<McpBindingOwner>,
+}
+impl ApprovalToolIdentity {
+    /// The identity as `recipient` reads it: a temporary entry carries the
+    /// owner relative to that connection; every other entry carries none.
+    pub fn for_reader(&self, recipient: &str) -> ApprovalToolMeta {
+        let mut meta = self.meta.clone();
+        if let Some(mcp) = meta.mcp.as_mut()
+            && mcp.source == McpToolSource::Temporary
+        {
+            mcp.owner = Some(
+                self.owner
+                    .as_ref()
+                    .map_or(McpToolOwner::Unknown, |owner| owner.resolve(recipient)),
+            );
+        }
+        meta
+    }
+    /// The recorded identity, without a reading connection.
+    pub fn meta(&self) -> &ApprovalToolMeta {
+        &self.meta
+    }
 }
 
 /// The tool identity recorded for each approval: still present while the
 /// request is pending, and for a bounded recent history after it settled.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ApprovalToolMetas(BTreeMap<String, ApprovalToolMeta>);
+#[derive(Clone, Default)]
+pub struct ApprovalToolMetas(BTreeMap<String, ApprovalToolIdentity>);
 impl ApprovalToolMetas {
-    pub fn get(&self, approval_id: &str) -> Option<&ApprovalToolMeta> {
+    pub fn get(&self, approval_id: &str) -> Option<&ApprovalToolIdentity> {
         self.0.get(approval_id)
     }
-    fn insert(&mut self, approval_id: String, meta: ApprovalToolMeta) {
-        self.0.insert(approval_id, meta);
+    fn insert(&mut self, approval_id: String, identity: ApprovalToolIdentity) {
+        self.0.insert(approval_id, identity);
     }
     fn remove(&mut self, approval_id: &str) {
         self.0.remove(approval_id);
@@ -141,7 +176,10 @@ impl Approval {
     /// request order, under the Approval lock; see the module documentation
     /// for the ordering.
     #[service(skip)]
-    pub fn replay(&self, mut notify: impl FnMut(&ApprovalRequestData, Option<&ApprovalToolMeta>)) {
+    pub fn replay(
+        &self,
+        mut notify: impl FnMut(&ApprovalRequestData, Option<&ApprovalToolIdentity>),
+    ) {
         let inner = self.inner.lock().unwrap();
         let metas = self.metas.get();
         for item in &inner.pending {
@@ -177,10 +215,13 @@ impl Approval {
             return Err(HostError::Cancelled(CANCELLED.into()));
         }
         let checked = call.call.clone();
-        let tool = ApprovalToolMeta {
-            name: call.call.name.clone(),
-            risk: Some(PermissionRisk::of(risk)),
-            mcp: call.mcp_origin,
+        let tool = ApprovalToolIdentity {
+            meta: ApprovalToolMeta {
+                name: call.call.name.clone(),
+                risk: Some(PermissionRisk::of(risk)),
+                mcp: call.mcp_origin,
+            },
+            owner: call.mcp_owner,
         };
         let (response, mut received) = oneshot::channel();
         let registered = cancel.clone();

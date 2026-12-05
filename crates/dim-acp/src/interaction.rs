@@ -312,6 +312,7 @@ mod tests {
                 source: dim_agent_types::McpToolSource::Temporary,
                 server: "ops".into(),
                 tool: "disk_usage".into(),
+                owner: Some(dim_agent_types::McpToolOwner::Own),
             }),
         };
         assert_eq!(
@@ -319,7 +320,7 @@ mod tests {
             json!({"dim":{"tool":{
                 "name":"mcp_ops_disk_usage",
                 "risk":"unclassified",
-                "mcp":{"source":"temporary","server":"ops","tool":"disk_usage"}
+                "mcp":{"source":"temporary","server":"ops","tool":"disk_usage","owner":"self"}
             }}})
         );
     }

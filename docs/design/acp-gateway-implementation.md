@@ -245,6 +245,8 @@ EOF、插件卸载、用户取消或 `$/cancel_request` 结束本地认证等待
 
 Gateway 每十秒续租；native 重连后用相同 bindingId 幂等恢复资源，prompt 前核验绑定，过期则重建；不重放工具调用或模型输入。EOF/卸载先尽力释放自己的 MCP 绑定，再 detach viewer。强杀或无法恢复连接时，原生三十秒租约结束后卸载资源。新方法属于 MCP 插件，RPC 框架、Agent core 和持久 MCP 配置不变。
 
+审批投影里的 `mcp.owner` 由 daemon 按接收连接计算：提供该绑定的连接读到 `self`，另一个存活连接读到 `other`，没有记录或原连接已断开读到 `unknown`；只有临时来源带这个键。Gateway 原样带出，不自行判断，也不向 client 公开 binding id 或 connection id。断连重连时 `session.attach` 先重放旧挂起审批（此时为 `unknown`），`mcp.ensure` 用同一 bindingId 重挂后恢复 `self`；租约内只有原连接为空或已关闭才换主，存活连接不能被另一个连接夺走。
+
 会话配置读取同时消费 hello 中的内置 permission/model 方法与 session.methods 中的贡献方法，二者不能互相替代。
 
 ### 4.7 原生命令交互

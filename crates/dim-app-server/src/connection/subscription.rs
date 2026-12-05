@@ -307,7 +307,11 @@ impl Forward {
                                 .get::<ApprovalToolMetas>(branch_id)
                                 .ok()
                                 .flatten()
-                                .and_then(|metas| metas.get(&data.approval_id).cloned()),
+                                .and_then(|metas| {
+                                    metas
+                                        .get(&data.approval_id)
+                                        .map(|identity| identity.for_reader(&connection.id))
+                                }),
                             _ => None,
                         })
                         .flatten();
@@ -841,7 +845,7 @@ impl Connection {
                 .then(|| mcp_identity::live(&session, branch_id))
                 .flatten();
             let approval_tool = (version >= 3 && self.offers(APPROVAL_TOOL_FEATURE))
-                .then(|| tool.cloned())
+                .then(|| tool.map(|tool| tool.for_reader(&self.id)))
                 .flatten();
             self.notify(
                 &session_id,

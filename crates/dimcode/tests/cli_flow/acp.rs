@@ -6124,3 +6124,110 @@ fn acp_stdio_names_each_tool_call_with_its_object_kind_and_location() {
     peer.close();
     daemon.join().unwrap();
 }
+
+#[test]
+fn acp_stdio_names_its_own_temporary_mcp_approval() {
+    let home = Home::new();
+    let _daemon = OwnedDaemon(home.0.join("rust/daemon.sock"));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mcp = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let mcp_address = mcp.local_addr().unwrap();
+    let model = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let model_address = model.local_addr().unwrap();
+    let (listed, listed_rx) = mpsc::channel();
+    runtime.spawn(serve_mcp(mcp, listed));
+    runtime.spawn(serve_model(model));
+    let document =
+        json!({"mcpServers":{"docs":{"type":"http","url":format!("http://{mcp_address}/docs")}}})
+            .to_string();
+    fs::write(home.0.join("rust/mcp.json"), &document).unwrap();
+    let config = home.0.join("model.json");
+    fs::write(&config, json!({"defaultModel":{"providerId":"local","modelId":"fixture-model"},"providers":[{"id":"local","kind":"openai-compatible","baseUrl":format!("http://{model_address}/v1"),"models":[{"id":"fixture-model","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":256}}]}]}).to_string()).unwrap();
+    let mut command = home.command();
+    command
+        .args(["acp", "--model-config", config.to_str().unwrap()])
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .env_remove("RUST_LOG");
+    let mut peer = Peer::spawn(&mut command);
+    peer.initialize();
+    peer.send(2,"session/new",json!({"cwd":home.0,"mcpServers":[{"name":"ops","type":"http","url":format!("http://{mcp_address}/ops"),"headers":[]}]}));
+    let created = peer.response(2);
+    assert!(created.get("error").is_none(), "{created}");
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let mut listed = Vec::new();
+    while !(listed.iter().any(|path| path == "/ops") && listed.iter().any(|path| path == "/docs")) {
+        listed.push(listed_rx.recv_timeout(PATIENCE).unwrap());
+    }
+    peer.send(
+        3,
+        "session/set_mode",
+        json!({"sessionId":id,"modeId":"workspace-write"}),
+    );
+    let mode = peer.response(3);
+    assert!(mode.get("error").is_none(), "{mode}");
+    peer.send(
+        4,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Warm up"}]}),
+    );
+    assert_eq!(peer.response(4)["result"]["stopReason"], "end_turn");
+    peer.send(
+        5,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Run the tools"}]}),
+    );
+    let mut approvals = Vec::new();
+    loop {
+        let frame = peer.frame();
+        match frame["method"].as_str() {
+            Some("session/request_permission") => {
+                approvals.push(frame.clone());
+                peer.answer(
+                    &frame,
+                    json!({"outcome":{"outcome":"selected","optionId":"reject_once"}}),
+                );
+            }
+            Some("session/update") => peer.updates.push(frame),
+            Some("$/cancel_request") => {}
+            _ => {
+                assert_eq!(frame["id"], 5, "{frame}");
+                assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                break;
+            }
+        }
+    }
+    assert_eq!(approvals.len(), 3, "{approvals:?}");
+    let tool = |frame: &Value| frame["params"]["toolCall"]["_meta"]["dim"]["tool"].clone();
+    let temporary = approvals
+        .iter()
+        .find(|frame| tool(frame)["mcp"]["source"] == "temporary")
+        .expect("the temporary MCP tool asks");
+    assert_eq!(
+        tool(temporary)["mcp"],
+        json!({"source":"temporary","server":"ops","tool":"disk_usage","owner":"self"}),
+        "{temporary}"
+    );
+    let user = approvals
+        .iter()
+        .find(|frame| tool(frame)["mcp"]["source"] == "user")
+        .expect("the configured MCP tool asks");
+    assert_eq!(
+        tool(user)["mcp"],
+        json!({"source":"user","server":"docs","tool":"lookup/item"}),
+        "{user}"
+    );
+    assert!(
+        tool(user)["mcp"].get("owner").is_none(),
+        "a configured entry carries no owner: {user}"
+    );
+    peer.close();
+}

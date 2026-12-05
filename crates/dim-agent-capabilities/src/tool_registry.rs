@@ -100,6 +100,34 @@ impl ToolCallPublication {
     }
 }
 
+/// The connection that supplied one temporary MCP binding, shared by the
+/// binding and every tool and approval it published. Ownership is read
+/// relative to a receiving connection, so the binding records the connection
+/// and resolves later; a live connection is never replaced.
+#[derive(Clone, Default)]
+pub struct McpBindingOwner(Arc<Mutex<Option<crate::methods::Caller>>>);
+impl McpBindingOwner {
+    /// Records `caller`: when none is recorded, or the recorded connection has
+    /// closed. A live recorded connection keeps the binding.
+    pub fn adopt(&self, caller: &crate::methods::Caller) {
+        let mut owner = self.0.lock().unwrap();
+        if owner.as_ref().is_none_or(|caller| caller.is_closed()) {
+            *owner = Some(caller.clone());
+        }
+    }
+    /// Who supplied the binding, as `recipient` reads it: the recorded
+    /// connection itself, another live connection, or nobody known.
+    pub fn resolve(&self, recipient: &str) -> McpToolOwner {
+        let owner = self.0.lock().unwrap();
+        match owner.as_ref() {
+            None => McpToolOwner::Unknown,
+            Some(caller) if caller.is_closed() => McpToolOwner::Unknown,
+            Some(caller) if caller.id() == recipient => McpToolOwner::Own,
+            Some(_) => McpToolOwner::Other,
+        }
+    }
+}
+
 pub trait ToolHandler: Send + Sync + 'static {
     /// Resolve a filesystem write's target without effects before admission.
     fn resolve_write(&self, call: ToolCall, _: CancellationToken) -> HostFuture<'_, ToolCall> {
@@ -114,6 +142,12 @@ pub trait ToolHandler: Send + Sync + 'static {
     /// tool. The host that mints an MCP handler injects it; a handler a part
     /// registers cannot claim one.
     fn mcp_origin(&self) -> Option<McpToolOrigin> {
+        None
+    }
+    /// The connection that supplied this handler's temporary MCP binding;
+    /// `None` for every other tool. Read where an approval is projected to a
+    /// receiving connection, never persisted.
+    fn mcp_owner(&self) -> Option<McpBindingOwner> {
         None
     }
     /// Whether this call may run beside other calls of its batch.

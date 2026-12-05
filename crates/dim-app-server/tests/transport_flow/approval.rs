@@ -985,6 +985,7 @@ async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
                             input: serde_json::from_value(json!({"command":"git push"})).unwrap(),
                         },
                         mcp_origin: None,
+                        mcp_owner: None,
                     },
                     Some("execute_process"),
                     CancellationToken::new(),
@@ -1803,6 +1804,389 @@ async fn an_unclassified_tool_description_reports_unclassified() {
     );
     session.idle("main").await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    session.close().await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+struct OwnerTestPart {
+    methods: rutis::host::Key<dim_agent_capabilities::methods::SessionMethods>,
+    tools: rutis::host::Key<dim_agent_capabilities::tool_registry::ToolRegistry>,
+    registry: Arc<std::sync::OnceLock<Arc<dim_agent_capabilities::tool_registry::ToolRegistry>>>,
+    closed: Arc<Notify>,
+}
+impl OwnerTestPart {
+    fn new(
+        names: &dim_agent_runtime::Names<'_>,
+        registry: Arc<
+            std::sync::OnceLock<Arc<dim_agent_capabilities::tool_registry::ToolRegistry>>,
+        >,
+        closed: Arc<Notify>,
+    ) -> rutis::Result<Self> {
+        Ok(Self {
+            methods: names.key()?,
+            tools: names.key()?,
+            registry,
+            closed,
+        })
+    }
+}
+impl rutis::host::DynPlugin for OwnerTestPart {
+    fn name(&self) -> &str {
+        "approval-owner-test"
+    }
+    fn injects(&self) -> Vec<rutis::host::TypeKey> {
+        vec![self.methods.erase(), self.tools.erase()]
+    }
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a rutis::Ctx,
+    ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+        Box::pin(async move {
+            use dim_agent_capabilities::methods::{Interruption, MethodDecl};
+            let methods = ctx.require_at(&self.methods)?;
+            let tools = ctx.require_at(&self.tools)?;
+            let _ = self.registry.set(tools);
+            let closed = self.closed.clone();
+            methods.register(
+                ctx,
+                "session.owner_probe",
+                vec![MethodDecl::new(
+                    "session.owner_probe.hold",
+                    false,
+                    Interruption::Drain,
+                )],
+                Arc::new(move |call, _, _| {
+                    let closed = closed.clone();
+                    Box::pin(async move {
+                        if let Some(caller) = call.origin.caller {
+                            tokio::spawn(async move {
+                                caller.closed().await;
+                                closed.notify_one();
+                            });
+                        }
+                        Ok(json!({}))
+                    })
+                }),
+            )?;
+            Ok(rutis::host::Effect::Done)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_temporary_mcp_approval_names_its_owner_per_receiving_connection() {
+    use dim_app_server::mcp::{McpSession, McpSourceState};
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let fixture =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp-minimal.cjs");
+    let fixture = fixture.to_str().unwrap().to_owned();
+    std::fs::write(
+        state.join("mcp.json"),
+        json!({"mcpServers":{"docs":{"command":"node","args":[fixture],"cwd":root.path().to_str().unwrap()}}})
+            .to_string(),
+    )
+    .unwrap();
+    let registry = Arc::new(std::sync::OnceLock::new());
+    let closed = Arc::new(Notify::new());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(MockTools));
+    builder.require_feature(
+        Feature::new("approval-owner-test").session("approval-owner-test", {
+            let registry = registry.clone();
+            let closed = closed.clone();
+            move |names| {
+                Ok(Box::new(OwnerTestPart::new(
+                    names,
+                    registry.clone(),
+                    closed.clone(),
+                )?))
+            }
+        }),
+    );
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(
+                std::path::PathBuf::from("/tmp")
+                    .join(format!("dim-approval-owner-{}/s", uuid::Uuid::new_v4())),
+            ),
+            target_home: Some(state.clone()),
+            model_catalog: Some(Arc::new(
+                dim_agent_aimux::AimuxModels::from_config(
+                    serde_json::from_value(json!({
+                        "defaultModel": {"providerId":"local","modelId":"fixture"},
+                        "providers": [{
+                            "id": "local",
+                            "kind": "openai-compatible",
+                            "apiKeyEnv": null,
+                            "baseUrl": "http://127.0.0.1:1/v1",
+                            "compatible": null,
+                            "models": [{
+                                "id": "fixture",
+                                "contextWindow": 128000,
+                                "maxOutputTokens": 16384,
+                                "config": {"maxTokens": 16384}
+                            }]
+                        }]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap(),
+            )),
+            file_roots: vec![root.path().to_path_buf()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let agent = server.agent().unwrap();
+    const FEATURES: [&str; 2] = ["session.mcp.identity", "session.approval.tool"];
+    let mut a = Client::new_version_offering(&server, false, 4, &FEATURES).await;
+    let created = a
+        .rpc(
+            "session.create",
+            json!({"cwd":root.path().to_str().unwrap(),"permissionPolicy":{"preset":"workspace-write"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let session = agent
+        .get_session(created["result"]["sessionId"].as_str().unwrap())
+        .unwrap();
+    assert_ok(
+        &a.rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    let mut b = Client::new_version_offering(&server, false, 4, &FEATURES).await;
+    assert_ok(
+        &b.rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    let mcp = settled("the MCP Session service is published", async {
+        loop {
+            if let Ok(mcp) = session.session_service::<McpSession>() {
+                return mcp;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let mut sources = mcp.subscribe();
+    settled("the configured MCP entry is ready", async move {
+        loop {
+            if matches!(
+                sources.borrow_and_update().servers.get("docs"),
+                Some(McpSourceState::Ready { .. })
+            ) {
+                return;
+            }
+            sources.changed().await.unwrap();
+        }
+    })
+    .await;
+    let servers =
+        json!({"ops":{"command":"node","args":[fixture],"cwd":root.path().to_str().unwrap()}});
+    let a_binding = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &a.rpc(
+            "session.mcp_temporary.attach",
+            json!({"sessionId":session.id(),"bindingId":a_binding,"servers":servers}),
+        )
+        .await,
+    );
+    let b_binding = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &b.rpc(
+            "session.mcp_temporary.attach",
+            json!({"sessionId":session.id(),"bindingId":b_binding,"servers":servers}),
+        )
+        .await,
+    );
+    let registry = registry.get().expect("the Session mounts a ToolRegistry");
+    let named = |server_id: &str| {
+        registry
+            .definitions()
+            .into_iter()
+            .find(|definition| {
+                definition.metadata.as_ref().is_some_and(|metadata| {
+                    metadata.mcp_server_id.as_deref() == Some(server_id)
+                        && metadata.mcp_original_tool_name.as_deref() == Some("fixture_tool")
+                })
+            })
+            .unwrap_or_else(|| panic!("{server_id}/fixture_tool was not declared"))
+            .name
+    };
+    let a_tool = named(&format!("temporary:{a_binding}:ops"));
+    let user_tool = named("docs");
+    session
+        .submit(format!("tool:{a_tool} {{}}"), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let live_a = a.notice("approval.request").await;
+    assert_eq!(
+        live_a["params"]["tool"]["mcp"]["source"], "temporary",
+        "{live_a}"
+    );
+    assert_eq!(
+        live_a["params"]["tool"]["mcp"],
+        json!({"source":"temporary","server":"ops","tool":"fixture_tool","owner":"self"}),
+        "{live_a}"
+    );
+    let live_b = b.notice("approval.request").await;
+    assert_eq!(
+        live_b["params"]["tool"]["mcp"],
+        json!({"source":"temporary","server":"ops","tool":"fixture_tool","owner":"other"}),
+        "{live_b}"
+    );
+    assert_eq!(
+        live_b["params"]["requestId"], live_a["params"]["requestId"],
+        "{live_b}"
+    );
+    assert_ok(
+        &a.rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    let replay_a = a.notice("approval.request").await;
+    assert_eq!(
+        replay_a["params"]["tool"]["mcp"]["owner"], "self",
+        "{replay_a}"
+    );
+    assert_eq!(
+        replay_a["params"]["requestId"], live_a["params"]["requestId"],
+        "{replay_a}"
+    );
+    assert_ok(
+        &b.rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    let replay_b = b.notice("approval.request").await;
+    assert_eq!(
+        replay_b["params"]["tool"]["mcp"]["owner"], "other",
+        "{replay_b}"
+    );
+    let mut plain = Client::new_version_without_features(&server, false, 4).await;
+    assert_ok(
+        &plain
+            .rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    let unnegotiated = plain.notice("approval.request").await;
+    assert!(
+        unnegotiated["params"].get("tool").is_none(),
+        "a client that did not declare the feature keeps the old frame: {unnegotiated}"
+    );
+    assert_ok(
+        &a.rpc(
+            "session.owner_probe.hold",
+            json!({"sessionId":session.id()}),
+        )
+        .await,
+    );
+    drop(a);
+    settled("the first connection closed", closed.notified()).await;
+    assert_ok(
+        &b.rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    let unowned = b.notice("approval.request").await;
+    assert_eq!(
+        unowned["params"]["tool"]["mcp"]["owner"], "unknown",
+        "{unowned}"
+    );
+    assert_eq!(
+        unowned["params"]["requestId"], live_a["params"]["requestId"],
+        "{unowned}"
+    );
+    let mut reconnected = Client::new_version_offering(&server, false, 4, &FEATURES).await;
+    assert_ok(
+        &reconnected
+            .rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    let before_rebind = reconnected.notice("approval.request").await;
+    assert_eq!(
+        before_rebind["params"]["tool"]["mcp"]["owner"], "unknown",
+        "{before_rebind}"
+    );
+    assert_ok(
+        &reconnected
+            .rpc(
+                "session.mcp_temporary.attach",
+                json!({"sessionId":session.id(),"bindingId":a_binding,"servers":servers}),
+            )
+            .await,
+    );
+    assert_ok(
+        &reconnected
+            .rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    let restored = reconnected.notice("approval.request").await;
+    assert_eq!(
+        restored["params"]["tool"]["mcp"]["owner"], "self",
+        "{restored}"
+    );
+    assert_ok(
+        &b.rpc(
+            "session.mcp_temporary.attach",
+            json!({"sessionId":session.id(),"bindingId":a_binding,"servers":servers}),
+        )
+        .await,
+    );
+    assert_ok(
+        &reconnected
+            .rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    let kept = reconnected.notice("approval.request").await;
+    assert_eq!(kept["params"]["tool"]["mcp"]["owner"], "self", "{kept}");
+    assert_ok(
+        &b.rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    let still_other = b.notice("approval.request").await;
+    assert_eq!(
+        still_other["params"]["tool"]["mcp"]["owner"], "other",
+        "{still_other}"
+    );
+    assert_ok(
+        &b.rpc(
+            "approval.respond",
+            json!({"sessionId":session.id(),"branchId":"main","requestId":live_a["params"]["requestId"],"decision":"deny"}),
+        )
+        .await,
+    );
+    session.idle("main").await.unwrap();
+    session
+        .submit(format!("tool:{user_tool} {{}}"), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let user_a = reconnected.notice("approval.request").await;
+    assert_eq!(
+        user_a["params"]["tool"]["mcp"]["source"], "user",
+        "{user_a}"
+    );
+    assert!(
+        user_a["params"]["tool"]["mcp"].get("owner").is_none(),
+        "a configured entry carries no owner: {user_a}"
+    );
+    let user_b = b.notice("approval.request").await;
+    assert!(
+        user_b["params"]["tool"]["mcp"].get("owner").is_none(),
+        "a configured entry carries no owner: {user_b}"
+    );
+    assert_ok(
+        &b.rpc(
+            "approval.respond",
+            json!({"sessionId":session.id(),"branchId":"main","requestId":user_a["params"]["requestId"],"decision":"deny"}),
+        )
+        .await,
+    );
+    session.idle("main").await.unwrap();
     session.close().await.unwrap();
     server.shutdown();
     server.join().await.unwrap();

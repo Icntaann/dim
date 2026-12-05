@@ -823,7 +823,9 @@ async fn discover(
                                             source: tool_source(source),
                                             server: id.clone(),
                                             tool: tool.name.clone(),
+                                            owner: None,
                                         },
+                                        None,
                                     )
                                 })
                                 .collect(),
@@ -1032,6 +1034,7 @@ pub(super) fn contribution(
     files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
     session_id: String,
     origin: McpToolOrigin,
+    owner: Option<dim_agent_capabilities::tool_registry::McpBindingOwner>,
 ) -> Arc<ToolContribution> {
     let mut hash = Sha256::new();
     hash.update((id.len() as u64).to_be_bytes());
@@ -1065,6 +1068,7 @@ pub(super) fn contribution(
             original: tool.name.clone(),
             read_only: tool.read_only,
             origin,
+            owner,
             stopped,
         }),
     })
@@ -1080,11 +1084,15 @@ struct McpToolHandler {
     /// this handler's calls and never relaxes the call's risk.
     read_only: bool,
     origin: McpToolOrigin,
+    owner: Option<dim_agent_capabilities::tool_registry::McpBindingOwner>,
     stopped: CancellationToken,
 }
 impl ToolHandler for McpToolHandler {
     fn mcp_origin(&self) -> Option<McpToolOrigin> {
         Some(self.origin.clone())
+    }
+    fn mcp_owner(&self) -> Option<dim_agent_capabilities::tool_registry::McpBindingOwner> {
+        self.owner.clone()
     }
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
         if self.read_only {

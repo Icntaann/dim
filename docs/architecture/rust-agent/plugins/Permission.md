@@ -364,6 +364,19 @@ the committed `approval/request` without persisting the identity. `close`
 clears it; a reload starts empty, and every abandoned request is already
 cancelled.
 
+A temporary entry also records who supplied its binding. `TemporaryMcp` keeps
+the `attach` call's `Caller` in an `McpBindingOwner`; a same-configuration
+attach inside the lease adopts the new connection only while none is recorded
+or the recorded one has closed, and `renew`, `detach` and lease expiry never
+change it. `ToolHandler::mcp_owner` supplies that handle beside the origin,
+with the same `None` default. The table stores an `ApprovalToolIdentity` —
+the meta and the handle — whose `for_reader(connection)` fills
+`McpToolOwner` (`self`, `other`, `unknown`) for a temporary entry only. The
+App Server calls it per receiving connection, in live broadcasts and
+`session.attach` replay alike; a connection's liveness is read synchronously
+through `Caller::is_closed`, the state `closed()` resolves to. A binding or
+connection identifier never leaves the daemon.
+
 ### Events and lifetime
 
 Produces `approval/request` and `approval/cancelled`; consumes `approval/respond`.

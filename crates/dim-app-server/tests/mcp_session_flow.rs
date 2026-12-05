@@ -794,7 +794,7 @@ impl Env {
             .expect("the branch publishes approval tool identities");
         let meta = metas
             .get(&approval_id)
-            .cloned()
+            .map(|identity| identity.meta().clone())
             .expect("the request records its tool");
         (approval_id, meta)
     }
@@ -4506,6 +4506,7 @@ fn expected_mcp(name: String, source: McpToolSource, server: &str, tool: &str) -
             source,
             server: server.into(),
             tool: tool.into(),
+            owner: None,
         }),
     }
 }
@@ -4673,7 +4674,7 @@ async fn a_pending_temporary_approval_keeps_its_tool_meta_across_replay() {
         .unwrap()
         .replay(|request, tool| {
             if request.approval_id == approval_id {
-                replayed = tool.cloned();
+                replayed = tool.map(|identity| identity.meta().clone());
             }
         });
     assert_eq!(replayed, Some(meta));

@@ -194,8 +194,16 @@ export type PermissionRisk =
 /** Where an MCP tool's entry came from. */
 export type McpToolSource = "temporary" | "user" | "project" | "plugin"
 
-/** The entry and server-side tool name an approval's MCP tool came from. */
-export type McpToolOrigin = { source: McpToolSource; server: string; tool: string }
+/**
+ * Which connection supplied a temporary MCP tool, relative to the connection
+ * reading the approval: `self` supplied it, `other` is another live
+ * connection, and `unknown` means no connection is recorded or the recorded
+ * one has closed.
+ */
+export type McpToolOwner = "self" | "other" | "unknown"
+
+/** The entry and server-side tool name an approval's MCP tool came from; `owner` is present only for `temporary`. */
+export type McpToolOrigin = { source: McpToolSource; server: string; tool: string; owner?: McpToolOwner }
 
 /** An approval's structured tool identity; `risk` is absent only from a daemon that predates it. */
 export type ApprovalToolMeta = { name: string; risk?: PermissionRisk; mcp?: McpToolOrigin }

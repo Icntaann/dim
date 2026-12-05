@@ -25,6 +25,20 @@ pub enum McpToolSource {
     Plugin,
 }
 
+/// Which connection supplied a temporary MCP tool, relative to the connection
+/// reading the approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpToolOwner {
+    /// The reading connection supplied the binding.
+    #[serde(rename = "self")]
+    Own,
+    /// Another live connection supplied the binding.
+    Other,
+    /// No connection is recorded, or the recorded one has closed.
+    Unknown,
+}
+
 /// The authoritative entry and server-side tool name an MCP handler was
 /// published from. The host injects it when it mints the handler; nothing
 /// derives it from a tool name.
@@ -34,6 +48,14 @@ pub struct McpToolOrigin {
     pub source: McpToolSource,
     pub server: String,
     pub tool: String,
+    /// Present only for [`McpToolSource::Temporary`]: who supplied the binding,
+    /// relative to the connection reading the approval.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub owner: Option<McpToolOwner>,
 }
 
 /// An approval's structured tool identity. `risk` may be absent only for an
