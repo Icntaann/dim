@@ -192,6 +192,36 @@ impl<E> From<WorktreeError> for CreateError<E> {
     }
 }
 
+/// What a successful `start` returned. The owner calls `discard` when the
+/// original caller left before the creation was adopted, so a value that owns
+/// a Session can delete it before the worktree rollback runs.
+pub trait CreationOutcome: Send + 'static {
+    fn discard(self) -> BoxFuture<'static, ()>;
+}
+
+impl CreationOutcome for serde_json::Value {
+    fn discard(self) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+}
+
+impl CreationOutcome for (CreatedWorktreeReply, serde_json::Value) {
+    fn discard(self) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Cancels the creation's caller token when the waiting future is dropped.
+struct CallerLifetime {
+    token: CancellationToken,
+}
+
+impl Drop for CallerLifetime {
+    fn drop(&mut self) {
+        self.token.cancel();
+    }
+}
+
 /// A worktree this call created: the directory, the Session's subtree, the
 /// branch and the base. Its path registration ends when `create` returns.
 #[derive(Debug, Clone)]
@@ -486,10 +516,11 @@ impl ManagedWorktrees {
     /// path registration. `start` creates the Session and runs its post-checks;
     /// a failed `start` must delete that Session before returning, so the
     /// rollback can remove the directory and branch. The operation belongs to
-    /// the waiting caller: dropping that future drops `start` and starts the
-    /// same rollback, which owns the path registration until Git returns. A
-    /// failed start is rolled back here without cancellation; the rollback's
-    /// own failure is logged and the start error is returned.
+    /// the waiting caller: dropping that future cancels its lifetime, and the
+    /// creation task discards the callback's result and runs the same rollback
+    /// before releasing the path registration. A failed start is rolled back
+    /// here without cancellation; the rollback's own failure is logged and the
+    /// start error is returned.
     pub async fn create<T, E, F>(
         self: &Arc<Self>,
         source: PathBuf,
@@ -498,11 +529,28 @@ impl ManagedWorktrees {
         start: F,
     ) -> Result<(CreatedWorktree, T), CreateError<E>>
     where
-        T: Send + 'static,
+        T: CreationOutcome,
         E: Send + 'static,
         F: FnOnce(CreatedWorktree) -> BoxFuture<'static, Result<T, E>> + Send + 'static,
     {
-        self.clone().create_inner(source, base, branch, start).await
+        let caller = CancellationToken::new();
+        let lifetime = CallerLifetime {
+            token: caller.clone(),
+        };
+        let owner = self.clone();
+        let result = tokio::spawn(async move {
+            owner
+                .create_inner(source, base, branch, caller, start)
+                .await
+        })
+        .await
+        .map_err(|error| {
+            CreateError::Worktree(WorktreeError::Store(format!(
+                "the worktree creation task failed: {error}"
+            )))
+        })?;
+        drop(lifetime);
+        result
     }
 
     async fn create_inner<T, E, F>(
@@ -510,10 +558,11 @@ impl ManagedWorktrees {
         source: PathBuf,
         base: Option<String>,
         branch: Option<String>,
+        caller: CancellationToken,
         start: F,
     ) -> Result<(CreatedWorktree, T), CreateError<E>>
     where
-        T: Send + 'static,
+        T: CreationOutcome,
         E: Send + 'static,
         F: FnOnce(CreatedWorktree) -> BoxFuture<'static, Result<T, E>> + Send + 'static,
     {
@@ -572,6 +621,11 @@ impl ManagedWorktrees {
 
         let mut last = None;
         for _ in 0..ALLOCATION_ATTEMPTS {
+            if caller.is_cancelled() {
+                return Err(CreateError::Worktree(WorktreeError::Interrupted(
+                    "the caller left the worktree creation".into(),
+                )));
+            }
             #[cfg(feature = "testing")]
             let task_id = self.preferred_task_id().unwrap_or_else(task_id);
             #[cfg(not(feature = "testing"))]
@@ -694,8 +748,33 @@ impl ManagedWorktrees {
                 branch: branch_name,
                 base,
             };
+            if caller.is_cancelled() {
+                if let Some(rollback) = guard.rollback()
+                    && let Err(join) = rollback.await
+                {
+                    tracing::warn!(%join, "the worktree rollback task failed");
+                }
+                return Err(CreateError::Worktree(WorktreeError::Interrupted(
+                    "the caller left the worktree creation".into(),
+                )));
+            }
             let start = start.take().expect("a creation starts once");
             return match start(created.clone()).await {
+                Ok(started) if caller.is_cancelled() => {
+                    started.discard().await;
+                    if let Some(rollback) = guard.rollback()
+                        && let Err(join) = rollback.await
+                    {
+                        tracing::warn!(
+                            task_id = %created.task_id,
+                            %join,
+                            "the abandoned worktree rollback task failed"
+                        );
+                    }
+                    Err(CreateError::Worktree(WorktreeError::Interrupted(
+                        "the caller left the worktree creation".into(),
+                    )))
+                }
                 Ok(started) => {
                     guard.disarm();
                     Ok((created, started))

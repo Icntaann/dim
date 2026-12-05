@@ -13,7 +13,8 @@ Rules: [设计规则](../architecture/rust-agent/principles.md)、[ADR 002](../a
 并做之后的检查，失败时必须先删除自己建的 Session，再返回失败。成功时释放路径登记并返回
 `{worktree, result}`，`result` 是回调的结果；失败或调用方离开时，ManagedWorktrees 在同一个任务里经
 `removeWorktree` 撤回目录和分支，删除完成后才释放登记，撤回不可取消。`create` 的等待属于调用方：
-等待方离开会取消创建，owner 在同一个清理任务里回滚 Git；回调已经发布的 Session 由回调的取消清理删除。
+等待方离开会取消创建；owner 等回调返回后丢弃其结果，先删除回调已经发布的 Session，再在同一个清理任务里回滚
+Git，最后释放路径登记。
 `remove` 运行到终态，不因等待方离开而中途取消。
 
 ## 1. 范围与非目标

@@ -102,6 +102,29 @@ impl StartedSession {
     }
 }
 
+impl SessionCleanup {
+    fn discard(mut self) -> BoxFuture<'static, ()> {
+        self.armed = false;
+        let index = self.index.clone();
+        let session_id = self.session_id.clone();
+        Box::pin(async move {
+            if let Err(error) = index.delete(&session_id).await {
+                tracing::warn!(
+                    %session_id,
+                    %error,
+                    "an abandoned worktree creation could not delete its Session"
+                );
+            }
+        })
+    }
+}
+
+impl crate::worktrees::CreationOutcome for StartedSession {
+    fn discard(self) -> BoxFuture<'static, ()> {
+        self.cleanup.discard()
+    }
+}
+
 pub(crate) enum CreateSessionError {
     Agent(AgentError),
     Worktree(WorktreeError),
