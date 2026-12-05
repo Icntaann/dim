@@ -89,6 +89,8 @@ turn-scope stop/interrupt、执行失败或取消使正在运行的 Goal 停止�
 
 加载行为唯一见 [Goal 状态设计](Goal-state-read.md#4-get-与冷恢复)：最后 active 映射为内存 paused，不写回、不读取旧轮次和次数、不补答旧决定、不恢复旧评估。set/resume 才开始新执行。
 
+分支部分的重建在它下一次 apply 内完成；`goalLine` 在该部件的 apply 返回、部件 Active 之前不对外提供。新建或恢复的分支在重建完成、发布之前，goal 调用看到的是“分支不在”。已发布分支在部件重载期间，`session.goal.*` 与 `goal_update` 答 `service_reloading`（工具文本 `Goal is reloading`），重载完成后照常读写。重建未完成时不组合任何记录；记录与触发器同批提交，且只从完整折叠生成。
+
 Session/branch 部件的可控关闭会结束其正在运行的 Goal：折叠追得上就写 paused；追不平就不写，由加载映射把运行中的 Goal 映射为内存 paused。进程直接崩溃或存储不可写时同样无法保证终态提交，由加载映射覆盖这一情况。客户端 detach、重连和查询不关闭原实例。
 
 ### 4.3 Other key rows
