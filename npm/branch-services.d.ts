@@ -1933,6 +1933,125 @@ export interface BackgroundExec {
   stop(taskId: string): Promise<ExecEndedData>
 }
 
+/** `sessionFiles.put` request. */
+export type PutSessionFile = {
+  sessionId: string
+  name: string
+  /** Base64. */
+  content: string
+}
+
+/**
+ * A Session file SessionStore stored. `path` is absolute on the Session's
+ * resource node and names the same bytes for the file's whole life.
+ */
+export type StoredSessionFile = {
+  fileId: string
+  path: string
+  bytes: number | bigint
+}
+
+/**
+ * The `sessionFiles` error codes: `not_found`, `invalid`, `too_large`,
+ * `node_unavailable`, `cancelled` and `storage`.
+ */
+export type SessionFileErrorCode = "not_found" | "invalid" | "too_large" | "node_unavailable" | "cancelled" | "storage"
+
+export type SessionFileError = {
+  code: SessionFileErrorCode
+  message: string
+}
+
+/** `sessionFiles.import` request. */
+export type ImportSessionFile = {
+  sessionId: string
+  name: string
+  source: string
+}
+
+/** One file id of a Session. */
+export type SessionFileRef = {
+  sessionId: string
+  fileId: string
+}
+
+/** `sessionFiles.read` request. */
+export type ReadSessionFile = {
+  sessionId: string
+  fileId: string
+  offset: number | bigint
+}
+
+/** `sessionFiles.read` reply. */
+export type SessionFilePage = {
+  /** Base64. */
+  data: string
+  eof: boolean
+}
+
+/** A path of one Session. */
+export type SessionFilePath = {
+  sessionId: string
+  path: string
+}
+
+/** `sessionFiles.owns` reply. */
+export type SessionFileOwns = {
+  owned: boolean
+}
+
+/** A Session id. */
+export type SessionFileSession = {
+  sessionId: string
+}
+
+/** `sessionFiles.ownedPaths` reply. */
+export type SessionFilePaths = {
+  paths: string[]
+}
+
+/**
+ * The process service `sessionFiles`, provided by SessionStore, so that its
+ * consumers name no App Server type.
+ */
+export interface SessionFiles {
+  /**
+   * Stores bytes under a new file id owned by the Session.
+   * @throws {SessionFileErrorThrown}
+   */
+  put(request: PutSessionFile): Promise<StoredSessionFile>
+  /**
+   * Copies a host file into the Session namespace.
+   * @throws {SessionFileErrorThrown}
+   */
+  import(request: ImportSessionFile): Promise<StoredSessionFile>
+  /**
+   * The byte length of one owned file.
+   * @throws {SessionFileErrorThrown}
+   */
+  size(request: SessionFileRef): Promise<number | bigint>
+  /**
+   * One page of one owned file.
+   * @throws {SessionFileErrorThrown}
+   */
+  read(request: ReadSessionFile): Promise<SessionFilePage>
+  /**
+   * Records a caller-resolved output path for the Session.
+   * @throws {SessionFileErrorThrown}
+   */
+  register(request: SessionFilePath): Promise<void>
+  /**
+   * Whether the Session owns a path or file id.
+   * @throws {SessionFileErrorThrown}
+   */
+  owns(request: SessionFilePath): Promise<SessionFileOwns>
+  /**
+   * Every path the Session owns.
+   * @throws {SessionFileErrorThrown}
+   */
+  ownedPaths(request: SessionFileSession): Promise<SessionFilePaths>
+}
+
 export interface Questions {
   /** Counts answerable `ask_user` calls across the Session, with the oldest registration time. */
   pendingSummary(): Promise<PendingRequestSummary>
@@ -2734,6 +2853,9 @@ export type ResourceErrorThrown = RustError<"ResourceError", string, ResourceErr
 /** What a method returning `Err(RouteError)` throws. */
 export type RouteErrorThrown = RustError<"RouteError", "noSession" | "sessionClosing" | "sessionReloading" | "sessionUnavailable" | "noLine" | "lineEnded" | "noService" | "notDataFace" | "methodNotRoutable" | "wrongScope" | "owner", RouteError>
 
+/** What a method returning `Err(SessionFileError)` throws. */
+export type SessionFileErrorThrown = RustError<"SessionFileError", string, SessionFileError>
+
 /** What a method returning `Err(SessionInstanceError)` throws. */
 export type SessionInstanceErrorThrown = RustError<"SessionInstanceError", "Create" | "NotReady" | "Cleanup", undefined>
 
@@ -2784,6 +2906,7 @@ export interface Services {
   toolchainSourceHost: ToolchainSourceHost
   wait: Wait
   backgroundExec: BackgroundExec
+  sessionFiles: SessionFiles
   questions: Questions
   branchLifecycle: BranchLifecycle
   sessionLifecycle: SessionLifecycle

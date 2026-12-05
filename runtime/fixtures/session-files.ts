@@ -18,7 +18,7 @@ export default definePlugin({
         const end = await files.read({ sessionId, fileId: imported.fileId, offset: imported.bytes })
         await files.register({ sessionId, path: output })
         const owned = await files.owns({ sessionId, path: output })
-        const paths = await files.owned_paths({ sessionId })
+        const paths = await files.ownedPaths({ sessionId })
         let foreignError: string | undefined
         try {
           await files.read({ sessionId: otherSessionId, fileId: imported.fileId, offset: 0 })

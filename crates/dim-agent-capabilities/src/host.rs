@@ -1490,7 +1490,8 @@ pub struct StoredSessionFile {
 }
 /// The `sessionFiles` error codes: `not_found`, `invalid`, `too_large`,
 /// `node_unavailable`, `cancelled` and `storage`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SessionFileErrorCode {
     NotFound,
     Invalid,
@@ -1499,7 +1500,7 @@ pub enum SessionFileErrorCode {
     Cancelled,
     Storage,
 }
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
 #[error("{message}")]
 pub struct SessionFileError {
     pub code: SessionFileErrorCode,
@@ -1595,43 +1596,79 @@ pub trait SessionFilesService: Send + Sync + 'static {
         &self,
         session_id: String,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<PathBuf>, SessionFileError>> + Send + '_>>;
-    /// Replaces one file's bytes while keeping its id and path.
-    fn write(
-        &self,
-        session_id: String,
-        file_id: String,
-        content: Vec<u8>,
-        cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<StoredSessionFile, SessionFileError>> + Send + '_>>
-    {
-        let _ = (session_id, file_id, content, cancel);
-        Box::pin(async {
-            Err(SessionFileError {
-                code: SessionFileErrorCode::Invalid,
-                message: "File writing is unavailable".into(),
-            })
-        })
-    }
-    /// Removes one Session file; an absent or foreign file answers success.
-    fn remove(
-        &self,
-        session_id: String,
-        file_id: String,
-        cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<(), SessionFileError>> + Send + '_>> {
-        let _ = (session_id, file_id, cancel);
-        Box::pin(async { Ok(()) })
-    }
-    /// Drops every file-ownership row of a deleted Session.
-    fn release_session(
-        &self,
-        session_id: String,
-        cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<(), SessionFileError>> + Send + '_>> {
-        let _ = (session_id, cancel);
-        Box::pin(async { Ok(()) })
-    }
 }
+/// `sessionFiles.put` request.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PutSessionFile {
+    pub session_id: String,
+    pub name: String,
+    /// Base64.
+    pub content: String,
+}
+
+/// `sessionFiles.import` request.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportSessionFile {
+    pub session_id: String,
+    pub name: String,
+    pub source: String,
+}
+
+/// One file id of a Session.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionFileRef {
+    pub session_id: String,
+    pub file_id: String,
+}
+
+/// `sessionFiles.read` request.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadSessionFile {
+    pub session_id: String,
+    pub file_id: String,
+    pub offset: u64,
+}
+
+/// `sessionFiles.read` reply.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFilePage {
+    /// Base64.
+    pub data: String,
+    pub eof: bool,
+}
+
+/// A path of one Session.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionFilePath {
+    pub session_id: String,
+    pub path: String,
+}
+
+/// A Session id.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionFileSession {
+    pub session_id: String,
+}
+
+/// `sessionFiles.owns` reply.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionFileOwns {
+    pub owned: bool,
+}
+
+/// `sessionFiles.ownedPaths` reply.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionFilePaths {
+    pub paths: Vec<PathBuf>,
+}
+
 /// The process service `sessionFiles`, provided by SessionStore, so that its
 /// consumers name no App Server type.
 pub struct SessionFiles(pub Arc<dyn SessionFilesService>);

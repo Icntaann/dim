@@ -1,4 +1,8 @@
-use crate::host::{HostError, HostErrorKind, SessionFileError, SessionFileErrorCode, SessionFiles};
+use crate::host::{
+    HostError, HostErrorKind, ImportSessionFile, PutSessionFile, ReadSessionFile, SessionFileError,
+    SessionFileErrorCode, SessionFileOwns, SessionFilePage, SessionFilePath, SessionFilePaths,
+    SessionFileRef, SessionFileSession, SessionFiles, StoredSessionFile,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_types::{
     ImageSource, ImageSourceType, MessageContent, MessagePart, ModelRequest, ToolContent,
@@ -274,164 +278,99 @@ fn decoded_len(data: &str) -> Result<u64, HostError> {
     Ok(decoded)
 }
 
-impl rutis_bridge::session::HostDispatch for SessionFiles {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(
-            serde_json::json!({"put":"async", "import":"async", "write":"async", "read":"async", "size":"async", "register":"async", "owns":"async", "owned_paths":"async", "remove":"async", "release_session":"async"}),
-        )
-    }
-    fn invoke(
+#[rutis::service(name = "sessionFiles")]
+impl SessionFiles {
+    /// Stores bytes under a new file id owned by the Session.
+    pub async fn put(
         &self,
-        method: &str,
-        args: rutis_bridge::session::Value,
-    ) -> rutis_bridge::session::Reply {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        use rutis_bridge::session::{Error, Value};
-        #[derive(serde::Deserialize)]
-        #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
-        enum Operation {
-            Put {
-                #[serde(rename = "sessionId")]
-                session: String,
-                name: String,
-                content: String,
-            },
-            Import {
-                #[serde(rename = "sessionId")]
-                session: String,
-                name: String,
-                source: String,
-            },
-            Write {
-                #[serde(rename = "sessionId")]
-                session: String,
-                #[serde(rename = "fileId")]
-                file: String,
-                content: String,
-            },
-            Remove {
-                #[serde(rename = "sessionId")]
-                session: String,
-                #[serde(rename = "fileId")]
-                file: String,
-            },
-            ReleaseSession {
-                #[serde(rename = "sessionId")]
-                session: String,
-            },
-            Size {
-                #[serde(rename = "sessionId")]
-                session: String,
-                #[serde(rename = "fileId")]
-                file: String,
-            },
-            Read {
-                #[serde(rename = "sessionId")]
-                session: String,
-                #[serde(rename = "fileId")]
-                file: String,
-                offset: u64,
-            },
-            Register {
-                #[serde(rename = "sessionId")]
-                session: String,
-                path: String,
-            },
-            Owns {
-                #[serde(rename = "sessionId")]
-                session: String,
-                path: String,
-            },
-            OwnedPaths {
-                #[serde(rename = "sessionId")]
-                session: String,
-            },
-        }
-        let parameters = args.json()?;
-        let [mut object] = serde_json::from_value::<[serde_json::Value; 1]>(parameters)
-            .map_err(|e| Error::value(e.to_string()))?;
-        object
-            .as_object_mut()
-            .ok_or_else(|| Error::value("Expected one request object"))?
-            .insert("method".into(), method.into());
-        let operation: Operation =
-            serde_json::from_value(object).map_err(|e| Error::value(e.to_string()))?;
-        let files = self.0.clone();
-        Ok(Value::cancellable_future(async move {
-            let cancel = CancellationToken::new();
-            let _drop = cancel.clone().drop_guard();
-            let result: Result<serde_json::Value, SessionFileError> = async {
-                Ok(match operation {
-                    Operation::Put {
-                        session,
-                        name,
-                        content,
-                    } => {
-                        let bytes = STANDARD.decode(content).map_err(|e| SessionFileError {
-                            code: SessionFileErrorCode::Invalid,
-                            message: e.to_string(),
-                        })?;
-                        serde_json::json!(files.put(session, name, bytes, cancel).await?)
-                    }
-                    Operation::Import {
-                        session,
-                        name,
-                        source,
-                    } => serde_json::json!(files.import(session, name, source, cancel).await?),
-                    Operation::Write {
-                        session,
-                        file,
-                        content,
-                    } => {
-                        let bytes = STANDARD.decode(content).map_err(|e| SessionFileError {
-                            code: SessionFileErrorCode::Invalid,
-                            message: e.to_string(),
-                        })?;
-                        serde_json::json!(files.write(session, file, bytes, cancel).await?)
-                    }
-                    Operation::Remove { session, file } => {
-                        files.remove(session, file, cancel).await?;
-                        serde_json::json!({})
-                    }
-                    Operation::ReleaseSession { session } => {
-                        files.release_session(session, cancel).await?;
-                        serde_json::json!({})
-                    }
-                    Operation::Size { session, file } => {
-                        files.size(session, file, cancel).await?.into()
-                    }
-                    Operation::Read {
-                        session,
-                        file,
-                        offset,
-                    } => {
-                        let bytes = files.read(session, file, offset, cancel).await?;
-                        serde_json::json!({"data":STANDARD.encode(&bytes),"eof":bytes.is_empty()})
-                    }
-                    Operation::Register { session, path } => {
-                        files.register(session, path.into()).await?;
-                        serde_json::json!({})
-                    }
-                    Operation::Owns { session, path } => {
-                        serde_json::json!({"owned":files.owns(session,path.into()).await?})
-                    }
-                    Operation::OwnedPaths { session } => {
-                        serde_json::json!({"paths":files.owned_paths(session).await?})
-                    }
-                })
-            }
-            .await;
-            result.map(Value::from).map_err(|error| {
-                let code = match error.code {
-                    SessionFileErrorCode::NotFound => "not_found",
-                    SessionFileErrorCode::Invalid => "invalid",
-                    SessionFileErrorCode::TooLarge => "too_large",
-                    SessionFileErrorCode::NodeUnavailable => "node_unavailable",
-                    SessionFileErrorCode::Cancelled => "cancelled",
-                    SessionFileErrorCode::Storage => "storage",
-                };
-                rutis_bridge::exports::failure("SessionFileError", code, error.message, None)
-            })
-        }))
+        request: PutSessionFile,
+    ) -> Result<StoredSessionFile, SessionFileError> {
+        let content = STANDARD
+            .decode(request.content)
+            .map_err(|error| SessionFileError {
+                code: SessionFileErrorCode::Invalid,
+                message: error.to_string(),
+            })?;
+        self.0
+            .put(
+                request.session_id,
+                request.name,
+                content,
+                CancellationToken::new(),
+            )
+            .await
+    }
+
+    /// Copies a host file into the Session namespace.
+    pub async fn import(
+        &self,
+        request: ImportSessionFile,
+    ) -> Result<StoredSessionFile, SessionFileError> {
+        self.0
+            .import(
+                request.session_id,
+                request.name,
+                request.source,
+                CancellationToken::new(),
+            )
+            .await
+    }
+
+    /// The byte length of one owned file.
+    pub async fn size(&self, request: SessionFileRef) -> Result<u64, SessionFileError> {
+        self.0
+            .size(
+                request.session_id,
+                request.file_id,
+                CancellationToken::new(),
+            )
+            .await
+    }
+
+    /// One page of one owned file.
+    pub async fn read(
+        &self,
+        request: ReadSessionFile,
+    ) -> Result<SessionFilePage, SessionFileError> {
+        let bytes = self
+            .0
+            .read(
+                request.session_id,
+                request.file_id,
+                request.offset,
+                CancellationToken::new(),
+            )
+            .await?;
+        Ok(SessionFilePage {
+            data: STANDARD.encode(&bytes),
+            eof: bytes.is_empty(),
+        })
+    }
+
+    /// Records a caller-resolved output path for the Session.
+    pub async fn register(&self, request: SessionFilePath) -> Result<(), SessionFileError> {
+        self.0
+            .register(request.session_id, request.path.into())
+            .await
+    }
+
+    /// Whether the Session owns a path or file id.
+    pub async fn owns(
+        &self,
+        request: SessionFilePath,
+    ) -> Result<SessionFileOwns, SessionFileError> {
+        Ok(SessionFileOwns {
+            owned: self.0.owns(request.session_id, request.path.into()).await?,
+        })
+    }
+
+    /// Every path the Session owns.
+    pub async fn owned_paths(
+        &self,
+        request: SessionFileSession,
+    ) -> Result<SessionFilePaths, SessionFileError> {
+        Ok(SessionFilePaths {
+            paths: self.0.owned_paths(request.session_id).await?,
+        })
     }
 }

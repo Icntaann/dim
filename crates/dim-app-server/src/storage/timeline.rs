@@ -2798,10 +2798,6 @@ impl DynPlugin for SessionStorePlugin {
                 },
             ))))?;
             let binding = Arc::new(SessionFiles(Arc::new(files)));
-            ctx.provide_at(
-                host_key("sessionFiles"),
-                binding.clone() as Arc<dyn HostDispatch>,
-            )?;
             ctx.provide_as::<SessionFiles>(binding)?;
             Ok(Effect::Done)
         })

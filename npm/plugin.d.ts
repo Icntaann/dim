@@ -617,9 +617,9 @@ export interface SessionFiles {
   import(request: { sessionId: string; name: string; source: string }): Promise<StoredSessionFile>;
   read(request: { sessionId: string; fileId: string; offset: number }): Promise<{ data: string; eof: boolean }>;
   size(request: { sessionId: string; fileId: string }): Promise<number | bigint>;
-  register(request: { sessionId: string; path: string }): Promise<Record<string, never>>;
+  register(request: { sessionId: string; path: string }): Promise<void>;
   owns(request: { sessionId: string; path: string }): Promise<{ owned: boolean }>;
-  owned_paths(request: { sessionId: string }): Promise<{ paths: string[] }>;
+  ownedPaths(request: { sessionId: string }): Promise<{ paths: string[] }>;
 }
 export interface StoredSessionFile { fileId: string; path: string; bytes: number }
 
