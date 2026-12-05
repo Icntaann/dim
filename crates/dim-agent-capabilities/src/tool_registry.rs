@@ -495,11 +495,13 @@ impl ToolRegistry {
                     .current
                     .values()
                     .flat_map(|set| {
-                        set.tools.iter().filter_map(|tool| {
-                            (crate::mcp_names::identity(&tool.definition)
-                                == Some((server, original)))
-                            .then(|| (set.key.clone(), tool.definition.name.clone()))
-                        })
+                        set.tools
+                            .iter()
+                            .filter(|tool| {
+                                crate::mcp_names::identity(&tool.definition)
+                                    == Some((server, original))
+                            })
+                            .map(|tool| (set.key.clone(), tool.definition.name.clone()))
                     })
                     .collect()
             })
@@ -1313,7 +1315,7 @@ mod tests {
             config,
             refreshing: Mutex::default(),
             sources: Mutex::default(),
-            origins: Mutex::default(),
+            origins: Arc::default(),
             state: watch::Sender::new(ToolSourcesState::default()),
         }
     }
@@ -1345,7 +1347,7 @@ mod tests {
             config,
             refreshing: Mutex::default(),
             sources: Mutex::default(),
-            origins: Mutex::default(),
+            origins: Arc::default(),
             state: watch::Sender::new(ToolSourcesState::default()),
         };
         let names = |definitions: Vec<dim_agent_types::ToolDefinition>| {
