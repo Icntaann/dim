@@ -2642,6 +2642,20 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Registers an existing creation under a data-face id for its caller.
+    pub(crate) fn register_created_worktree(
+        &self,
+        creation: WorktreeCreation,
+        caller: &str,
+    ) -> uuid::Uuid {
+        let id = uuid::Uuid::new_v4();
+        self.creation_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, (caller.to_owned(), creation));
+        id
+    }
+
     /// Takes a creation handle for the duration of `store.create`; a failed
     /// creation returns it to its caller, a successful one adopts it.
     pub(crate) fn reserve_created_worktree(

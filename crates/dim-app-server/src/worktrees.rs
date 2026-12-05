@@ -42,7 +42,7 @@ pub struct ManagedWorktrees {
     root: PathBuf,
     sessions: Arc<SessionStore>,
     /// Unadopted creations keyed by task id; `discard` settles one by id.
-    preparations: std::sync::Mutex<HashMap<String, CreatedWorktree>>,
+    preparations: std::sync::Mutex<HashMap<String, (CreatedWorktree, uuid::Uuid)>>,
     #[cfg(feature = "testing")]
     removal_hold: std::sync::Mutex<Option<Arc<crate::UnregisteredRemovalHold>>>,
     #[cfg(feature = "testing")]
@@ -302,27 +302,43 @@ impl ManagedWorktrees {
         source: &Path,
         base: Option<&str>,
         branch: Option<&str>,
+        caller: &str,
         cancel: &CancellationToken,
     ) -> Result<CreatedWorktreeReply, WorktreeError> {
         let created = self.create(source, base, branch, cancel).await?;
-        let reply = created.reply();
+        let creation = created
+            .take_creation()
+            .ok_or_else(|| WorktreeError::Store("the creation registration is gone".into()))?;
+        let creation_id = self.sessions.register_created_worktree(creation, caller);
+        let mut reply = created.reply();
+        reply.creation_id = Some(creation_id.to_string());
         self.preparations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(created.task_id.clone(), created);
+            .insert(created.task_id.clone(), (created, creation_id));
         Ok(reply)
     }
 
     /// Settles a creation by task id when its Session was not adopted.
-    pub async fn discard_prepared(&self, task_id: &str) -> Result<(), WorktreeError> {
-        let created = self
+    pub async fn discard_prepared(&self, task_id: &str, caller: &str) -> Result<(), WorktreeError> {
+        let creation_id = self
+            .preparations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(task_id)
+            .map(|(_, id)| *id)
+            .ok_or_else(|| {
+                WorktreeError::UnknownPreparation(format!("no preparation has task id {task_id}"))
+            })?;
+        self.sessions
+            .hand_over_created_worktree(creation_id, caller)
+            .map_err(WorktreeError::from)?;
+        let (created, _) = self
             .preparations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(task_id)
-            .ok_or_else(|| {
-                WorktreeError::UnknownPreparation(format!("no preparation has task id {task_id}"))
-            })?;
+            .expect("the checked preparation is present");
         self.discard(&created, &CancellationToken::new()).await;
         Ok(())
     }
@@ -1689,6 +1705,8 @@ fn valid_task_id(task_id: &str) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct CreatedWorktreeReply {
     pub task_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creation_id: Option<String>,
     pub root: String,
     pub cwd: String,
     pub repository: String,
@@ -1705,6 +1723,7 @@ impl CreatedWorktree {
         let directory = &self.prepared.directory;
         CreatedWorktreeReply {
             task_id: self.task_id.clone(),
+            creation_id: None,
             root: directory.root.to_string_lossy().into_owned(),
             cwd: self.prepared.subtree.to_string_lossy().into_owned(),
             repository: directory.repository.to_string_lossy().into_owned(),
@@ -1770,6 +1789,7 @@ impl HostDispatch for WorktreeFace {
             return Err(BridgeError::value("Expected one request object"));
         }
         let owner = self.0.clone();
+        let caller = rutis_bridge::session::caller_row().map(|row| row.key().to_owned());
         let method = method.to_owned();
         let call = async move {
             let result: Result<serde_json::Value, WorktreeError> = async {
@@ -1777,11 +1797,15 @@ impl HostDispatch for WorktreeFace {
                     "create" => {
                         let p: Create = serde_json::from_value(object)
                             .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
+                        let caller = caller.as_deref().ok_or_else(|| {
+                            WorktreeError::Invalid("a caller row is required".into())
+                        })?;
                         let reply = owner
                             .create_prepared(
                                 Path::new(&p.source),
                                 p.base.as_deref(),
                                 p.branch.as_deref(),
+                                caller,
                                 &CancellationToken::new(),
                             )
                             .await?;
@@ -1791,7 +1815,10 @@ impl HostDispatch for WorktreeFace {
                     "discard" => {
                         let p: Discard = serde_json::from_value(object)
                             .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
-                        owner.discard_prepared(&p.task_id).await?;
+                        let caller = caller.as_deref().ok_or_else(|| {
+                            WorktreeError::Invalid("a caller row is required".into())
+                        })?;
+                        owner.discard_prepared(&p.task_id, caller).await?;
                         Ok(serde_json::json!({}))
                     }
                     "list" => {

@@ -192,6 +192,8 @@ export interface WorktreeRequest {
  * it was created from. */
 export interface WorktreeReply {
   taskId: string;
+  /** The store creation handle a successful adoption consumes. */
+  creationId?: string;
   root: string;
   cwd: string;
   repository: string;
