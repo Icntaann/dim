@@ -130,7 +130,7 @@ query failure denies; discovery unavailability preserves approval with its reaso
 
 For a file call, Permission resolves the call's path to the same canonical target
 the tool owner admitted and calls the service with the effective file access and the
-call's mode (`title` for `read`, `grep` and `glob`; `write` for `write` and
+call's mode (`read` for `read`, `grep` and `glob`; `write` for `write` and
 `edit`). It uses WorkspaceTools' `resolve_path` for both absolute and relative
 targets, so cwd, `~`, `..` and symlinks are settled before the query; a
 `grep` or `glob` without a path targets the Session cwd. A composition without

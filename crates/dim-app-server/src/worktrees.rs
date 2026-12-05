@@ -1892,7 +1892,7 @@ impl HostDispatch for WorktreeFace {
         let caller_row = rutis_bridge::session::caller_row();
         let caller = caller_row.as_ref().map(|row| row.key().to_owned());
         let method = method.to_owned();
-        let cancellable = method != "discard";
+        let cancellable = method != "discard" && method != "create";
         let call = async move {
             let result: Result<serde_json::Value, WorktreeError> = async {
                 match method.as_str() {
@@ -1917,6 +1917,7 @@ impl HostDispatch for WorktreeFace {
                             cleanup.forget_preparation(&task_id);
                             Ok(())
                         }) {
+                            let _ = owner.discard_prepared(&reply.task_id, row.key()).await;
                             owner.forget_preparation(&reply.task_id);
                             return Err(WorktreeError::Store(error.to_string()));
                         }
