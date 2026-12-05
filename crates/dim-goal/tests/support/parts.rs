@@ -23,8 +23,8 @@ use dim_agent_runtime::testing::SessionLines;
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, AgentError, BoxFuture, BranchLifecycle, BranchOptions, Dispatcher,
     Feature, LoopSnapshot, LoopState, MemoryTimelineStore, Names, PublishCallback, Session,
-    SessionConfig, SessionScope, StoredBranch, StoredEvent, Timeline, TimelineKey,
-    TimelineQueryDirection, TimelineStore, TimelineTrace,
+    SessionConfig, StoredBranch, StoredEvent, Timeline, TimelineKey, TimelineQueryDirection,
+    TimelineStore, TimelineTrace,
 };
 use dim_agent_types::{
     AgentEvent, BranchSource, DeltaData, EventKind, InputBlock, InputMessageData, InputMode,
@@ -1157,7 +1157,7 @@ impl Env {
 
     /// The Session's router: the handle a routed-face case calls a line's
     /// service through.
-    pub fn scope(&self) -> Arc<SessionScope> {
+    pub fn scope(&self) -> Arc<dim_agent_runtime::SessionScope> {
         self.host
             .routed_session(self.session.id())
             .expect("the Session's router")
