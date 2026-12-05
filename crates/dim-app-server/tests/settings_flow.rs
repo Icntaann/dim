@@ -29,6 +29,40 @@ fn settings_part(home_root: usize, project_roots: Vec<usize>) -> SettingsPlugin 
     let build = Build::default();
     SettingsPlugin::new(&Names::copy(&catalog, &build), home_root, project_roots).unwrap()
 }
+fn hold_file(
+    files: &Arc<dim_agent_capabilities::file_storage::FileStorage>,
+    path: String,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let files = files.clone();
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
+    let task = tokio::spawn(async move {
+        let _ = files
+            .write(
+                &Ctx::root().unwrap(),
+                dim_agent_capabilities::file_storage::WriteRequest {
+                    path,
+                    permissions: dim_agent_capabilities::file_storage::Permissions::Preserve,
+                },
+                move || {
+                    let entered = entered.clone();
+                    Box::pin(async move {
+                        if let Some(entered) = entered.lock().unwrap().take() {
+                            let _ = entered.send(());
+                        }
+                        std::future::pending::<()>().await;
+                        Ok(None)
+                    })
+                },
+            )
+            .await;
+    });
+    (task, entered_rx)
+}
+
 /// [`settings_part`] for the native profile.
 fn native_settings_part(home_root: usize, project_roots: Vec<usize>) -> SettingsPlugin {
     let catalog = dim_app_server::catalog();
@@ -654,18 +688,39 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
         .read::<Document>(SettingsScope::User, &cancel)
         .await
         .unwrap();
+    let files = root
+        .get::<dim_agent_capabilities::file_storage::FileStorage>()
+        .unwrap();
+    let path = home.join("example.json").to_string_lossy().into_owned();
+    let (lock, entered) = hold_file(&files, path);
+    entered.await.unwrap();
     let stopped = CancellationToken::new();
+    let pending = settings.update(
+        SettingsScope::User,
+        &current.revision,
+        document.clone(),
+        &stopped,
+    );
+    tokio::pin!(pending);
+    tokio::select! {
+        result = &mut pending => panic!("the update did not wait: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
     stopped.cancel();
+    assert!(matches!(pending.await, Err(SettingsError::Cancelled)));
+    assert!(!changes.has_changed().unwrap());
+    lock.abort();
     let saved = settings
         .update(
             SettingsScope::User,
             &current.revision,
             document.clone(),
-            &stopped,
+            &cancel,
         )
         .await
         .unwrap();
     assert_eq!(saved.document, document);
+    saw(&mut changes, change(SettingsScope::User, &saved.revision)).await;
     assert!(matches!(
         settings
             .update(
@@ -677,7 +732,6 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
             .await,
         Err(SettingsError::Conflict)
     ));
-    saw(&mut changes, change(SettingsScope::User, &saved.revision)).await;
     assert!(matches!(
         settings
             .update(

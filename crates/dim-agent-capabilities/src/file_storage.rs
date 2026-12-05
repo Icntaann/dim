@@ -31,9 +31,10 @@ use uuid::Uuid;
 
 mod service;
 pub use service::{
-    AddRoot, AddedRoot, Bytes, Entry, FileError, FileStorageRoots, ImportRequest, Listing, Name,
-    PAGE_LIMIT, PathRequest, Permissions, ReadReply, ReadRequest, RemoveTarget, RootPathReply,
-    RootRef, Stat, StatKind, UpdateRequest, Updated, WHOLE_LIMIT, WriteRequest, Written,
+    AddRoot, AddedRoot, Bytes, CHUNK_LIMIT, Entry, FileError, FileStorageRoots, ImportRequest,
+    Listing, Name, PAGE_LIMIT, PathRequest, Permissions, ReadReply, ReadRequest, RemoveTarget,
+    RootPathReply, RootRef, Stat, StatKind, UpdateRequest, Updated, WHOLE_LIMIT, WriteRequest,
+    Written,
 };
 
 /// Whether process `pid` started no later than `created_at` (Unix

@@ -47,7 +47,7 @@ callback is called once.
 and whether the page reaches the end. An absent file answers `data: null`.
 `readBytes` answers the whole file, refusing one over 8 MiB with
 `invalid_data`; `replaceBytes` writes at most 8 MiB in one atomic replacement.
-`write` pulls its source one chunk at a time with the same replacement rules.
+`write` pulls its source one chunk at a time, each at most 8 MiB, with the same replacement rules.
 
 `createDirectory` creates `name` and every missing parent with mode `0700` and
 answers the absolute path, for handing a work directory to a helper process.

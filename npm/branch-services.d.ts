@@ -260,8 +260,8 @@ export type RemoveTarget = { path: string } | { parent: string; name: import('./
 
 export interface FileStorage {
   /**
-   * Reads a whole document, capped at 16 MiB, or one 64 KiB page when
-   * `offset` and `length` are both given. `offset == size` is an empty
+   * Reads a whole document, capped at 16 MiB plus the text envelope, or one
+   * 64 KiB page when `offset` and `length` are both given. `offset == size` is an empty
    * last page; `offset > size` is `invalid`.
    * @throws {FileErrorThrown}
    */

@@ -6018,11 +6018,19 @@ async fn a_result_document_above_sixteen_mebibytes_still_projects() {
     assert_eq!(data["textTruncated"], true, "{data}");
     assert_eq!(data["pages"][0]["page"], 1, "{data}");
     assert!(
-        data["pages"][0]["text"].as_str().unwrap().len() <= 1024 * 1024,
-        "{data}"
+        data["pages"][0].get("text").is_none(),
+        "a page above the text budget keeps its number without text: {data}"
     );
-    let document = result_bytes(&mut client, &task_id, "result.json", 1024 * 1024).await;
-    assert!(document.len() > 16 * 1024 * 1024, "{}", document.len());
+    let document = done["result"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["name"] == "result.json")
+        .expect("the task lists result.json");
+    assert!(
+        document["bytes"].as_u64().unwrap() > 16 * 1024 * 1024,
+        "{document}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -689,6 +689,10 @@ impl McpAuth {
             }
             let target_key = target.clone();
             self.owned(cancel, move |auth| async move {
+                let _queue = auth
+                    .lock_queue(&CancellationToken::new())
+                    .await
+                    .map_err(closed)?;
                 let removed = auth
                     .store
                     .work::<Option<Record>, McpAuthError, _>(move |mut document| {
@@ -884,6 +888,10 @@ impl McpAuth {
 
     /// Marks the key expired after a refreshed token was refused too.
     async fn expire(self: Arc<Self>, key: CredentialKey, sent: String) -> Result<(), Refusal> {
+        let _queue = self
+            .lock_queue(&CancellationToken::new())
+            .await
+            .map_err(|_| Refusal::Unavailable)?;
         let target = key.clone();
         let publish = Arc::new(std::sync::Mutex::new(None));
         let publish_slot = publish.clone();

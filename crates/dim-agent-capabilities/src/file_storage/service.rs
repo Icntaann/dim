@@ -22,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 pub const WHOLE_LIMIT: u64 = 16 * 1024 * 1024 + 64 * 1024;
 /// The page read limit.
 pub const PAGE_LIMIT: u64 = 64 * 1024;
+/// The largest chunk a `write` source may yield.
+pub const CHUNK_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// Ends an operation's wait when the calling row unloads. Dropping it stops
 /// observing the caller; the storage generation's own token still ends it.
@@ -32,7 +34,9 @@ impl Drop for CallerCancel {
     }
 }
 fn caller_cancel(cancel: &CancellationToken, caller: &Ctx) -> CallerCancel {
-    let caller = caller.cancellation_token();
+    caller_token_cancel(cancel, caller.cancellation_token())
+}
+fn caller_token_cancel(cancel: &CancellationToken, caller: CancellationToken) -> CallerCancel {
     let cancel = cancel.clone();
     CallerCancel(tokio::spawn(async move {
         caller.cancelled().await;
@@ -459,7 +463,7 @@ impl FileStorage {
                     break;
                 };
                 let bytes = chunk.decode()?;
-                if bytes.len() as u64 > WHOLE_LIMIT {
+                if bytes.len() as u64 > CHUNK_LIMIT {
                     return Err(FileError::too_large("a source chunk exceeds 8 MiB"));
                 }
                 size += bytes.len() as u64;
@@ -510,8 +514,8 @@ impl FileStorage {
         Ok(size)
     }
 
-    /// Reads a whole document, capped at 16 MiB, or one 64 KiB page when
-    /// `offset` and `length` are both given. `offset == size` is an empty
+    /// Reads a whole document, capped at 16 MiB plus the text envelope, or one
+    /// 64 KiB page when `offset` and `length` are both given. `offset == size` is an empty
     /// last page; `offset > size` is `invalid`.
     pub async fn read(&self, request: ReadRequest) -> Result<ReadReply, FileError> {
         let cancel = self.stopping.child_token();
@@ -692,9 +696,22 @@ impl FileStorage {
     where
         F: Fn(Option<Bytes>) -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
     {
+        self.update_inner(caller.cancellation_token(), request, change)
+            .await
+    }
+
+    async fn update_inner<F>(
+        &self,
+        caller: CancellationToken,
+        request: UpdateRequest,
+        change: F,
+    ) -> Result<Updated, FileError>
+    where
+        F: Fn(Option<Bytes>) -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
+    {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
-        let _caller = caller_cancel(&cancel, caller);
+        let _caller = caller_token_cancel(&cancel, caller);
         let path = self.resolve(Path::new(&request.path))?;
         let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
         let held = self.hold(parent, name, &cancel).await?;
@@ -771,6 +788,19 @@ impl FileStorageRoots {
 
     pub async fn add_root(&self, request: AddRoot) -> Result<AddedRoot, FileError> {
         self.0.add_root_inner(request).await
+    }
+
+    /// Runs one host transaction with an explicit cancellation token.
+    pub async fn update<F>(
+        &self,
+        cancel: &CancellationToken,
+        request: UpdateRequest,
+        change: F,
+    ) -> Result<Updated, FileError>
+    where
+        F: Fn(Option<Bytes>) -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
+    {
+        self.0.update_inner(cancel.clone(), request, change).await
     }
 }
 

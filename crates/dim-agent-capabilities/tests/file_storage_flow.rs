@@ -428,3 +428,35 @@ async fn a_queued_update_cancelled_with_its_caller_leaves_the_file_unchanged() {
     assert!(!target.exists());
     first.abort();
 }
+
+#[tokio::test]
+async fn a_source_chunk_above_eight_mebibytes_is_too_large() {
+    let directory = Directory::new();
+    let root = directory.root();
+    let (ctx, _plugin, storage, roots) = mount(root.clone()).await;
+    let (_index, path) = root_of(&storage, &roots, &root).await;
+    let target = path.join("oversized.bin");
+    let chunk = vec![1u8; 8 * 1024 * 1024 + 1];
+    let result = storage
+        .write(
+            &ctx,
+            WriteRequest {
+                path: text(&target),
+                permissions: Permissions::Preserve,
+            },
+            move || {
+                let chunk = chunk.clone();
+                Box::pin(async move {
+                    Ok(Some(dim_agent_capabilities::file_storage::Bytes::new(
+                        chunk,
+                    )))
+                })
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(FileError::TooLarge { .. })),
+        "{result:?}"
+    );
+    assert!(!target.exists());
+}
