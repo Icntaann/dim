@@ -1673,19 +1673,20 @@ impl ModalityTasks {
         let mut cursor = params.offset;
         let mut data = Vec::new();
         while cursor < length && (data.len() as u64) < params.length {
-            if cancel.is_cancelled() {
-                return Err(storage_error("the result read was cancelled"));
-            }
-            let want = (params.length - data.len() as u64)
-                .min(length - cursor)
-                .min(PAGE_BYTES);
+            let request = PluginRead {
+                name: name.clone(),
+                offset: cursor,
+                length: (params.length - data.len() as u64)
+                    .min(length - cursor)
+                    .min(PAGE_BYTES),
+            };
             let reply = tokio::select! {
-                reply = self.shared.files.read(PluginRead {
-                    name: name.clone(),
-                    offset: cursor,
-                    length: want,
-                }) => reply.map_err(|error| storage_error(error.to_string()))?,
+                biased;
                 _ = self.shared.stop.cancelled() => return Err(self.stop_error().into()),
+                _ = cancel.cancelled() => return Err(storage_error("the result read was cancelled")),
+                reply = self.shared.files.read(request) => {
+                    reply.map_err(|error| storage_error(error.to_string()))?
+                }
             };
             let Some(page) = reply.data else {
                 return Err(not_found(format!("Unknown result file {}", params.name)));
