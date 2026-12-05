@@ -139,6 +139,37 @@ impl Store {
             .await
             .map_err(|error| error.code)
     }
+    async fn write(
+        &self,
+        session: &str,
+        file: &str,
+        content: &[u8],
+    ) -> Result<StoredSessionFile, SessionFileErrorCode> {
+        self.files
+            .0
+            .write(
+                session.into(),
+                file.into(),
+                content.to_vec(),
+                CancellationToken::new(),
+            )
+            .await
+            .map_err(|error| error.code)
+    }
+    async fn remove(&self, session: &str, file: &str) -> Result<(), SessionFileErrorCode> {
+        self.files
+            .0
+            .remove(session.into(), file.into(), CancellationToken::new())
+            .await
+            .map_err(|error| error.code)
+    }
+    async fn release(&self, session: &str) -> Result<(), SessionFileErrorCode> {
+        self.files
+            .0
+            .release_session(session.into(), CancellationToken::new())
+            .await
+            .map_err(|error| error.code)
+    }
     async fn owns(&self, session: &str, path: &std::path::Path) -> bool {
         self.files
             .0
@@ -274,6 +305,41 @@ async fn a_put_stores_an_immutable_file_its_session_owns() {
 }
 
 /// Polls until `done`, for the background sweep.
+#[tokio::test]
+async fn a_file_is_replaced_removed_and_released_without_changing_its_identity() {
+    let home = Home::new();
+    let store = Store::mount(&home, true).await;
+    store.session("s1").await;
+    store.session("s2").await;
+
+    let stored = store.put("s1", "paste.txt", b"first").await.unwrap();
+    let replaced = store.write("s1", &stored.file_id, b"second").await.unwrap();
+    assert_eq!(replaced.file_id, stored.file_id);
+    assert_eq!(replaced.path, stored.path);
+    assert_eq!(replaced.bytes, 6);
+    assert_eq!(std::fs::read(&stored.path).unwrap(), b"second");
+    assert!(store.owns("s1", &stored.path).await);
+
+    assert_eq!(
+        store.write("s2", &stored.file_id, b"foreign").await,
+        Err(SessionFileErrorCode::NotFound)
+    );
+    assert_eq!(std::fs::read(&stored.path).unwrap(), b"second");
+
+    store.remove("s2", &stored.file_id).await.unwrap();
+    assert!(stored.path.exists());
+    store.remove("s1", &stored.file_id).await.unwrap();
+    assert!(!stored.path.exists());
+    assert!(!store.owns("s1", &stored.path).await);
+    store.remove("s1", &stored.file_id).await.unwrap();
+
+    let released = store.put("s1", "release.txt", b"release").await.unwrap();
+    store.release("s1").await.unwrap();
+    assert!(!store.owns("s1", &released.path).await);
+    store.release("s1").await.unwrap();
+    eventually(|| !released.path.exists()).await;
+}
+
 async fn eventually(done: impl Fn() -> bool) {
     for _ in 0..500 {
         if done() {
