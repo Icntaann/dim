@@ -170,7 +170,7 @@ async fn node_public_plugin_files_process_storage_and_caller_cancel() {
     );
     assert_eq!(
         client.rpc("files.failed_stream", json!({})).await["result"],
-        json!({"ok":false,"error":"io"})
+        json!({"ok":false,"error":"rejected"})
     );
     let cancel = client.send("files.cancel_stream", json!({})).await;
     started(&mut client, cancel).await;

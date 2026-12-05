@@ -62,7 +62,7 @@ and a byte replacement is one `replaceBytes`.
 ## Errors
 
 One `PluginFileError` with a code: `closed`, `cancelled`, `invalid_path`,
-`invalid_data`, `rejected` (a `withLock` callback failure, with its own
+`invalid_data`, `rejected` (a `withLock` or `write` source failure, with its own
 `reason`) and `unsynced` (the change is visible but its durability was not
 confirmed). `io` covers the remaining storage failures. A cancelled operation
 is `cancelled`, never `closed`.

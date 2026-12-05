@@ -462,11 +462,7 @@ impl PluginFiles {
                     },
                     move || {
                         let source = source();
-                        Box::pin(async move {
-                            source.await.map_err(|error| FileError::Io {
-                                message: error.to_string(),
-                            })
-                        })
+                        Box::pin(async move { source.await.map_err(to_file_error) })
                     },
                 )
                 .await
