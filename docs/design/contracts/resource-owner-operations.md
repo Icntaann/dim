@@ -8,9 +8,9 @@ directly. The rutis binding dispatches its data arguments and returns its result
 | Dependency | Caller and contract |
 | --- | --- |
 | `hostPlatform` | The process service exposes its own data methods: `info`, `execShell`, `persistentShell`, `sandboxBackend`, `execRoot`, and the task operations `spawn`/`wait`/`kill`/`settle`/`output`/`retainOutput`/`tail`/`readOutput`/`stderrTail`/`closeStdin`/`shell`/`write`/`resize`/`spawnWithStdin`/`spawnConfined`/`removeOutputDirectory`/`childPath`. `spawn` returns a task id; the process and output file stay with the owner. `spawn_tree`, `spawn_with_stdin_process`, `spawn_pty`, `build_process_spec`, `child_path_process`, `prepare_isolated_process` and `installed_toolchains` are private execution mechanics. Process handles remain with the service that owns them. |
-| `fileStorage`, `mentionIndex` | File tools and workspace completion use [fsHost §4](../resource-faces.md#4-fshost), including mentions. Storage clients use the owner's file and lease operations. An opened reader uses openRead/readAt/closeRead. |
+| `fileStorage`, `mentionIndex` | File tools and workspace completion use [fsHost §4](../resource-faces.md#4-fshost), including mentions. Storage clients use the owner's operations on the face; reads are pages (`read`), not pinned readers. |
 | `sessionStore` | Session repository, metadata, attachments, Timeline and worktree associations use store, store.readMetadata/setTitle, sessionFiles, timelineStore and store.associateWorktree respectively. Session construction binds the existing Session-scoped timelineStore. Path import and fileId reads use the [Session files contract](../appserver/session-files.md). |
-| `pluginFiles` | Scheduler uses pluginFiles.open(). EventHub retains a caller-managed scope through settlement of admitted publishes across row restarts. Both use scope.withLock and lease.read/replace for the same atomic text update. Scope.list/remove and lease.readBytes/replaceBytes have their existing contracts. |
+| `pluginFiles` | Scheduler, EventHub, Modality, Workflow and PluginManager call the process data face directly: `withLock` for the atomic text update, `read`/`readBytes`/`replaceBytes` for bytes, `write` for a streamed replacement, and `createDirectory`/`list`/`remove` for paths. There is no scope, lease or reader object; admitted operations drain on generation close, and a row settles its own work on unload. |
 | `settingsService` | Declared sources use settings.register/read/update/projects. PluginManager uses the owner-write form for CAS edits and applies its existing writeOnly redaction. SettingsMethods retains the local client-write path. [Settings contract](../appserver/settings-service.md#42-service-settings-owner-path). |
 | Permission, PromptSources, Skills catalog/management and execution/shell Settings → resource owners | Use the node facts and file operations in the [resource caller matrix](../resource-faces.md#6-provider-binding-and-the-owners-that-use-each-operation), including `hostPlatform.info` and fsHost resolution and reads. |
 
@@ -18,14 +18,15 @@ directly. The rutis binding dispatches its data arguments and returns its result
 
 | Target and signature | Existing operation and consumer |
 | --- | --- |
-| FileScope.directory(name) → FileResult of node-absolute path | The file scope validates the scoped name, creates parents and returns the directory. Modality passes the node-local input filenames and work directory directly to its native adapter. OCR uses its current work/tmp/cache paths and grants. Existing exports use the recorded result filename. |
-| FileScope.openRead(name) → FileResult of {readId,size} or null | The file scope opens a pinned file by relative name and returns None if missing. Bind that reader to the existing fsHost reader identity for the caller on the same node. Use fsHost.readAt/closeRead and the existing caller-unload cleanup. A scoped name never requires a caller-side root lookup. |
-| FileScope.writeStream(name, next) → FileResult of null | The file scope consumes a reader to EOF under the destination lease. A rutis callback supplies bytes or EOF for the native reader parameter. Preserve atomic replacement and cleanup on failure or caller shutdown. The existing bounded whole-file replaceBytes remains available for small files. |
+| pluginFiles.createDirectory({name}) → absolute path | The face validates the relative name, creates missing parents and returns the directory. Modality hands the work directory to its native adapter; OCR uses its work/tmp/cache paths. |
+| pluginFiles.read({name, offset, length}) → {data, size, eof} | One page of at most 64 KiB from `offset`; an absent file answers `data: null`. A large artifact is paged instead of pinning a reader. |
+| pluginFiles.write({name}, source) → void | The source callback supplies base64 chunks or null at EOF under the destination key. The replacement is atomic and cleaned up on failure or caller shutdown; `replaceBytes` remains for whole files up to 8 MiB. |
 | settings.declaredBy({instanceId}) → SourceDeclaration[] | SettingsService.declared_by already selects live declarations by registering instance. PluginManager passes the loader's current instance ID. settings.sources lists declarations across owners and omits that identity. |
 
-The OS path, pinned reader and input reader above use a path value, an existing reader ID
-and a callback respectively. Existing local media submission/import, legacy node paths,
-result settlement and result paging keep the [Modality contract](../plugins/Modality.md).
+The OS path and the input reader above use a returned path and a source callback
+respectively; no pinned reader is part of the face. Existing local media
+submission/import, legacy node paths, result settlement and result paging keep the
+[Modality contract](../plugins/Modality.md).
 
 ## Persistent Agents → sqliteStorage
 

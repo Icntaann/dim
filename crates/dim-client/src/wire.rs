@@ -569,6 +569,9 @@ pub struct FinishedTasks {
     pub branch_id: String,
     pub through: u64,
     pub tasks: Vec<dim_agent_types::FinishedExec>,
+    /// An opaque cursor for older finished tasks at the same cutoff.
+    #[serde(default)]
+    pub next: Option<Value>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -696,6 +699,27 @@ mod tests {
             panic!("a tool-call")
         };
         assert_eq!(batch.calls[0].mcp.as_ref().unwrap().server_id, "docs");
+    }
+
+    #[test]
+    fn finished_tasks_accept_replies_with_and_without_next() {
+        let old_daemon: FinishedTasks = serde_json::from_value(serde_json::json!({
+            "branchId": "main",
+            "through": 7,
+            "tasks": [],
+        }))
+        .expect("a daemon that predates next");
+        assert_eq!(old_daemon.next, None);
+
+        let cursor = serde_json::json!({"binding": "finished exec", "keys": []});
+        let paged: FinishedTasks = serde_json::from_value(serde_json::json!({
+            "branchId": "main",
+            "through": 7,
+            "tasks": [],
+            "next": cursor,
+        }))
+        .expect("a current daemon's page");
+        assert_eq!(paged.next, Some(cursor));
     }
 
     #[test]

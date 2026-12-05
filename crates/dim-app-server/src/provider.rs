@@ -30,7 +30,7 @@ pub use legacy::{
     LegacySelection, LegacySnapshot, convert_legacy_provider, convert_legacy_selection,
     legacy_omitted_fields, read_legacy_source,
 };
-pub use models::PreferencesPatch;
+pub use models::{ModelUpdateReply, PreferencesPatch, PreferencesUpdateReply, VersionReply};
 use secrets::StaticCredential;
 pub use secrets::{ProviderSecret, ProviderSecretHost, ResolveProviderSecret};
 pub use startup::{AutoCompactWindowElevation, StartupInput, StartupSelection};
@@ -284,7 +284,7 @@ pub enum StoredSelectionError {
     },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProviderRecord {
     kind: ManagedRecordKind,
@@ -303,7 +303,7 @@ struct ProviderRecord {
     version: u32,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum ManagedRecordKind {
     Managed,
@@ -606,36 +606,24 @@ impl ProviderRecord {
             .collect()
     }
 
+    pub(super) fn model(&self, bundled: &BundledCatalog, model_id: &str) -> Option<ProviderModel> {
+        let model = self
+            .effective_models(bundled)
+            .into_iter()
+            .find(|model| model.entry.model_id == model_id)?;
+        let name = model.entry.display_name.clone();
+        Some(project_model(model, name))
+    }
+
     fn catalog(&self, bundled: &BundledCatalog) -> ProviderCatalog {
+        #[cfg(feature = "testing")]
+        read_work::catalog_projection();
         let effective = self.effective_models(bundled);
         let names = naming::unique(effective.iter().map(|model| &model.entry));
         let models = effective
             .into_iter()
             .zip(names)
-            .map(|(model, name)| {
-                let (unavailable_reason, modality_unavailable_reason) =
-                    catalog_reasons(&model.unavailable);
-                ProviderModel {
-                    id: model.entry.model_id,
-                    name,
-                    endpoint: Some(model.source.protocol),
-                    config: ModelConfig {
-                        max_tokens: model.entry.capabilities.declared().map(|capabilities| {
-                            output_allowance(
-                                capabilities.context_window,
-                                capabilities.max_output_tokens,
-                            ) as f64
-                        }),
-                        ..Default::default()
-                    },
-                    capabilities: model.entry.capabilities,
-                    missing_limits: model.missing_limits,
-                    unavailable_reason,
-                    modality_unavailable_reason,
-                    zdr: model.source.zdr,
-                    metadata: model.entry.metadata,
-                }
-            })
+            .map(|(model, name)| project_model(model, name))
             .collect();
         ProviderCatalog {
             account: Some(self.account.clone()),
@@ -643,6 +631,27 @@ impl ProviderRecord {
             disabled_model_ids: self.disabled_model_ids.clone(),
             models,
         }
+    }
+}
+
+fn project_model(model: EffectiveModel<'_>, name: String) -> ProviderModel {
+    let (unavailable_reason, modality_unavailable_reason) = catalog_reasons(&model.unavailable);
+    ProviderModel {
+        id: model.entry.model_id,
+        name,
+        endpoint: Some(model.source.protocol),
+        config: ModelConfig {
+            max_tokens: model.entry.capabilities.declared().map(|capabilities| {
+                output_allowance(capabilities.context_window, capabilities.max_output_tokens) as f64
+            }),
+            ..Default::default()
+        },
+        capabilities: model.entry.capabilities,
+        missing_limits: model.missing_limits,
+        unavailable_reason,
+        modality_unavailable_reason,
+        zdr: model.source.zdr,
+        metadata: model.entry.metadata,
     }
 }
 
@@ -1497,6 +1506,8 @@ fn static_catalog(
     account_available: bool,
     chat_destination: Option<&str>,
 ) -> ProviderCatalog {
+    #[cfg(feature = "testing")]
+    read_work::catalog_projection();
     ProviderCatalog {
         account: None,
         models: static_models(
@@ -2743,10 +2754,11 @@ impl ProviderService {
             cancel,
         )
         .await
+        .map(|(selection, _)| selection)
     }
 
     /// The configuration a consumer model runs at: the model's declared
-    /// defaults alone, never the values a person saved in `/models`.
+    /// defaults with an optional caller-pinned effort, without chat preferences.
     ///
     /// The host port and every part that resolves a model for its own work
     /// call this rather than [`configuration`], so a consumer never inherits a
@@ -2756,18 +2768,42 @@ impl ProviderService {
         self: &Arc<Self>,
         explicit: Option<ModelId>,
         cwd: Option<&Path>,
+        reasoning_effort: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<ModelSelection, HostError> {
-        self.configuration_with_limits(
-            explicit,
-            cwd,
-            ModelPreferences::default(),
-            Saved::Withhold,
-            (None, None),
-            None,
-            cancel,
-        )
-        .await
+        let (mut selection, protocol) = self
+            .configuration_with_limits(
+                explicit,
+                cwd,
+                ModelPreferences::default(),
+                Saved::Withhold,
+                (None, None),
+                None,
+                cancel,
+            )
+            .await?;
+        // Model choice is complete. An incompatible preference cannot advance
+        // to another candidate, even when the caller did not pin the model.
+        if let Some(effort) = reasoning_effort {
+            let config = preferences::configure(
+                &ModelPreferences {
+                    reasoning_effort: Some(effort),
+                    ..Default::default()
+                },
+                selection
+                    .capability_snapshot
+                    .as_ref()
+                    .expect("Provider adopts capabilities"),
+                protocol,
+                selection
+                    .config
+                    .as_ref()
+                    .expect("Provider adopts configuration"),
+            )
+            .map_err(|message| HostError::classified(HostErrorKind::InvalidRequest, message))?;
+            selection.config = Some(config);
+        }
+        Ok(selection)
     }
 
     async fn candidate_provider_ids(
@@ -2864,7 +2900,7 @@ impl ProviderService {
         limits: (Option<u64>, Option<u64>),
         selection_scope: Option<&str>,
         cancel: &CancellationToken,
-    ) -> Result<ModelSelection, HostError> {
+    ) -> Result<(ModelSelection, ModelProtocol), HostError> {
         self.check(cancel)?;
         let explicit_target = explicit.is_some();
         let mut candidates = std::collections::VecDeque::new();
@@ -3007,19 +3043,22 @@ impl ProviderService {
                 Saved::Withhold => preferences::configure(&preferences, &snapshot, protocol, &base),
             }
             .map_err(failure)?;
-            return Ok(ModelSelection {
-                provider_id: id.clone(),
-                model_id: model.id.clone(),
-                capability_snapshot: Some(snapshot),
-                config: Some(config),
-                metadata: Some(dim_agent_types::RequestMetadata {
-                    extensions: serde_json::Map::from_iter([(
-                        "providerProtocol".into(),
-                        serde_json::json!(protocol),
-                    )]),
-                    ..Default::default()
-                }),
-            });
+            return Ok((
+                ModelSelection {
+                    provider_id: id.clone(),
+                    model_id: model.id.clone(),
+                    capability_snapshot: Some(snapshot),
+                    config: Some(config),
+                    metadata: Some(dim_agent_types::RequestMetadata {
+                        extensions: serde_json::Map::from_iter([(
+                            "providerProtocol".into(),
+                            serde_json::json!(protocol),
+                        )]),
+                        ..Default::default()
+                    }),
+                },
+                protocol,
+            ));
         }
         Err(HostError::classified(
             if selection_failed {
@@ -3593,14 +3632,18 @@ impl ProductResolver {
     /// reaches the owner's read: dropping the call cancels it.
     pub(crate) fn resolve(
         &self,
-        explicit: Option<ModelId>,
-        cwd: Option<std::path::PathBuf>,
+        request: ModelSelectionRequest,
         cancel: CancellationToken,
     ) -> HostFuture<'static, ModelSelection> {
         let owner = self.0.clone();
         Box::pin(async move {
             owner
-                .configuration_at_defaults(explicit, cwd.as_deref(), &cancel)
+                .configuration_at_defaults(
+                    request.explicit,
+                    request.cwd.as_deref().map(Path::new),
+                    request.reasoning_effort,
+                    &cancel,
+                )
                 .await
         })
     }
@@ -3953,8 +3996,8 @@ impl DynPlugin for ProviderPlugin {
             let selection = resolver.clone();
             dim_agent_capabilities::host::provide_model_selection(
                 ctx,
-                &ModelSelectionHost::new(Arc::new(move |explicit, cwd, cancel| {
-                    selection.resolve(explicit, cwd, cancel)
+                &ModelSelectionHost::new(Arc::new(move |request, cancel| {
+                    selection.resolve(request, cancel)
                 })),
             )?;
             ctx.provide(ModalityConnectionHost(resolver.clone()))?;

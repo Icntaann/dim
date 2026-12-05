@@ -46,7 +46,9 @@ mod fork;
 pub(crate) const SESSION_NAMESPACE: &str = "session.agent";
 
 mod sessions;
-pub use sessions::{SessionPermissions, SessionRef, SessionsError};
+pub use sessions::{
+    LaunchModelRequest, LaunchOrigin, LaunchRequest, SessionPermissions, SessionRef, SessionsError,
+};
 
 pub(crate) enum CreateSessionError {
     Agent(AgentError),
