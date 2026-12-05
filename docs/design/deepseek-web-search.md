@@ -41,7 +41,10 @@ to.
   `ModelCapabilities`, false and omitted by default) from that predicate when it
   serves a static record. It is a route fact, not an editable capability and not
   stored in the provider record, so changing the base URL moves it. The adopted
-  `ModelCapabilitySnapshot` carries it to clients through `context/configured`.
+  `ModelCapabilitySnapshot` of a model the Provider catalog selected carries it
+  to clients through `context/configured`; a configured model file
+  (`--model-config`) snapshot does not carry the field, and
+  `session.submit.webSearch` remains available either way.
 
 ## 3. Per-turn switch
 

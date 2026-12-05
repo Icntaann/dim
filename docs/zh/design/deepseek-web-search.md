@@ -15,7 +15,7 @@ DeepChat 经 App Server 接入 Dim，需要一个只作用于单条消息、不�
 `dim-agent-types` 的 `deepseek_responses_base(protocol, base_url, model_id, has_host_header)` 是唯一判定：`OpenaiResponses`、规范化端点恰为 `https://api.deepseek.com/responses`（去掉尾部 `/` 与一个尾部 `/responses`，忽略 query）、`deepseek-flash`、无 `Host` 头；返回 Open Responses 模型追加 `/responses` 的 base URL。
 
 - aimux 适配层据此构造 `create_open_responses("deepseek", base)`，其 `providerOptions` 命名空间因此是 `deepseek`；其他 `OpenaiResponses` 连接继续用 OpenAI 专用 Responses provider。
-- Provider 目录在服务静态记录时由同一判定派生 `providerWebSearch`（`CatalogCapabilities` 与 `ModelCapabilities`，默认 false 省略）。它是路由事实，不是可编辑能力，也不写入 provider 记录，所以 base URL 改变时它随之变化。采用的 `ModelCapabilitySnapshot` 经 `context/configured` 带给客户端。
+- Provider 目录在服务静态记录时由同一判定派生 `providerWebSearch`（`CatalogCapabilities` 与 `ModelCapabilities`，默认 false 省略）。它是路由事实，不是可编辑能力，也不写入 provider 记录，所以 base URL 改变时它随之变化。由 Provider 目录选中的模型，其采用的 `ModelCapabilitySnapshot` 经 `context/configured` 带给客户端；configured 模型文件（`--model-config`）的快照不带这个字段，`session.submit.webSearch` 照样可用。
 
 ## 3. 单轮开关
 
