@@ -9193,11 +9193,16 @@ async fn deleting_a_leader_with_a_pending_member_approval_removes_the_team() {
             )
         };
         assert!(!store.rows(&member).is_empty());
-        assert_ok(
-            &client
-                .rpc("session.delete", json!({"sessionId": lead}))
-                .await,
-        );
+        let deleted = settled(
+            if before_submission {
+                "the leader was deleted before the member submitted its approval"
+            } else {
+                "the leader was deleted while its member approval was pending"
+            },
+            client.rpc("session.delete", json!({"sessionId": lead})),
+        )
+        .await;
+        assert_ok(&deleted);
         assert!(store.rows(lead).is_empty() && store.rows(&member).is_empty());
         if let Some(release) = release {
             release.send(()).unwrap();
@@ -9205,7 +9210,9 @@ async fn deleting_a_leader_with_a_pending_member_approval_removes_the_team() {
     }
     let socket = server.unix_path.clone().unwrap();
     server.shutdown();
-    server.join().await.unwrap();
+    settled("the server exited after deleting the team", server.join())
+        .await
+        .unwrap();
     assert_eq!(runs.load(Ordering::SeqCst), 0);
     tokio::fs::remove_dir_all(socket.parent().unwrap())
         .await
