@@ -127,11 +127,38 @@ pub fn window_facts(
         context_window,
         output_tokens,
         request,
-        request
+        request_official_route(request),
+    )
+}
+
+/// Whether the request reaches the official DeepSeek Responses route, the one
+/// route a provider response record is replayed on. A request that states its
+/// temporary connection reads that source, which the connection resolver also
+/// rebuilds the sending connection from; every other request reads the route
+/// fact its adopted capability snapshot carries, derived from the same
+/// Provider record the sending connection is resolved from.
+fn request_official_route(request: &ModelRequest) -> bool {
+    let Some(source) = request
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.startup.as_ref())
+        .and_then(|startup| startup.connection.as_ref())
+    else {
+        return request
             .capability_snapshot
             .as_ref()
-            .is_some_and(|snapshot| snapshot.capabilities.provider_web_search),
+            .is_some_and(|snapshot| snapshot.capabilities.provider_web_search);
+    };
+    deepseek_responses_base_url(
+        source.api_format,
+        &source.base_url,
+        &request.model_id,
+        source
+            .header_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("host")),
     )
+    .is_some()
 }
 
 /// Window facts for a catalog that resolves the route itself: `official_route`

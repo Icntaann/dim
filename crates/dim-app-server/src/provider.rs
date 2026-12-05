@@ -1357,6 +1357,24 @@ fn bundled_chat_unavailable(
     }
 }
 
+/// The credential header a static auth inserts into the sending connection
+/// before the request is built. `Bearer` and the `authorization` key keep the
+/// credential in the connection's own fields instead, so they name no header
+/// here, exactly as the resolver builds the connection.
+fn credential_header_name(auth: &StaticAuth) -> Option<&str> {
+    match auth {
+        StaticAuth::ApiKey {
+            header_name,
+            prefix,
+        } if !(header_name.eq_ignore_ascii_case("authorization") && prefix == "Bearer ") => {
+            Some(header_name)
+        }
+        StaticAuth::CustomHeader { header_name } => Some(header_name),
+        StaticAuth::ApiKey { .. } => None,
+        StaticAuth::Anonymous | StaticAuth::Bearer | StaticAuth::AwsBedrock => None,
+    }
+}
+
 fn static_models_from_entries(
     record: &StaticProviderRecord,
     account_available: bool,
@@ -1377,7 +1395,9 @@ fn static_models_from_entries(
                         record
                             .headers
                             .keys()
-                            .any(|name| name.eq_ignore_ascii_case("host")),
+                            .any(|name| name.eq_ignore_ascii_case("host"))
+                            || credential_header_name(&record.auth)
+                                .is_some_and(|name| name.eq_ignore_ascii_case("host")),
                     )
                     .is_some()
                 });

@@ -1683,3 +1683,203 @@ async fn the_official_deepseek_route_alone_declares_provider_web_search() {
     }
     drop(root);
 }
+
+/// The replay record's context budget and its sending decision read the same
+/// connection: a startup direct connection at the official base URL counts the
+/// record it hands back, while another base URL, a Host override, or a
+/// credential header named host counts and sends neither.
+#[tokio::test]
+async fn replay_record_budget_and_sending_judge_the_same_connection() {
+    use dim_agent_capabilities::host::{ProviderConnectionResolver, ResolveContextModel};
+    use dim_agent_types::{
+        MessageContent, MessagePart, ModelSelection, ProviderResponseOutput,
+        deepseek_responses_base_url,
+    };
+
+    fn record() -> ProviderResponseOutput {
+        ProviderResponseOutput {
+            model_id: "deepseek-flash".into(),
+            endpoint: dim_agent_types::DEEPSEEK_RESPONSES_ENDPOINT.into(),
+            items: vec![
+                json!({
+                    "type": "message",
+                    "id": "m",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "x".repeat(16_000)}]
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ],
+        }
+    }
+
+    fn request(selection: &ModelSelection) -> Arc<ModelRequest> {
+        let mut request = ModelRequest::new(
+            selection.provider_id.clone(),
+            selection.model_id.clone(),
+            vec![
+                Message::text(Role::User, "q"),
+                Message {
+                    role: Role::Assistant,
+                    content: MessageContent::Parts(vec![MessagePart::Text {
+                        provider_metadata: None,
+                        text: "short".into(),
+                        start_time: None,
+                        end_time: None,
+                    }]),
+                    response_output: Some(record()),
+                },
+            ],
+        );
+        request.capability_snapshot = selection.capability_snapshot.clone();
+        request.config = selection.config.clone();
+        request.metadata = selection.metadata.clone();
+        Arc::new(request)
+    }
+
+    async fn counted(request: Arc<ModelRequest>) -> bool {
+        use dim_agent_capabilities::context_model::ProductContextModel;
+        let model = ProductContextModel
+            .resolve(request.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        model.count_tokens(&request) > model.threshold_tokens()
+    }
+
+    async fn sent(root: &Ctx, request: Arc<ModelRequest>) -> bool {
+        let resolver = root.get::<ProviderConnectionResolver>().unwrap();
+        let resolved = resolver
+            .0
+            .resolve(request.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        let ModelConnection::Http(connection) = resolved.connection else {
+            return false;
+        };
+        deepseek_responses_base_url(
+            connection.protocol,
+            &connection.base_url,
+            &request.model_id,
+            connection
+                .headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("host")),
+        )
+        .is_some()
+    }
+
+    async fn startup_selection(
+        provider: &Arc<ProviderService>,
+        home: &Path,
+        base_url: &str,
+        headers: Value,
+    ) -> dim_app_server::provider::StartupSelection {
+        provider
+            .startup_configuration(
+                dim_app_server::protocol::ModelSelection {
+                    provider: None,
+                    model_id: Some("deepseek-flash".into()),
+                },
+                home,
+                ModelPreferences::default(),
+                serde_json::from_value(json!({
+                    "connection": {
+                        "apiFormat": "openai-responses",
+                        "baseUrl": base_url,
+                        "apiKey": "fixture-key",
+                        "headers": headers
+                    },
+                    "contextWindow": 4_000,
+                    "maxOutputTokens": 100
+                }))
+                .unwrap(),
+                None,
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+    }
+
+    let home = temp_home("replay-route-facts");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    let official = startup_selection(&provider, &home, "https://api.deepseek.com", json!({})).await;
+    let off_route =
+        startup_selection(&provider, &home, "https://api.deepseek.com/v1", json!({})).await;
+    let host_override = startup_selection(
+        &provider,
+        &home,
+        "https://api.deepseek.com",
+        json!({"Host": "gateway.example.test"}),
+    )
+    .await;
+    let cases = [
+        ("official startup", &official, true),
+        ("startup base URL off the route", &off_route, false),
+        ("startup Host override", &host_override, false),
+    ];
+    for (label, admission, expected) in cases {
+        let request = request(&admission.model);
+        let counted = counted(request.clone()).await;
+        let sent = sent(&root, request.clone()).await;
+        assert_eq!(
+            counted, expected,
+            "{label}: the budget counts the record only when the request sends it"
+        );
+        assert_eq!(
+            sent, expected,
+            "{label}: the request hands the record back only on the official route"
+        );
+        assert_eq!(
+            counted, sent,
+            "{label}: counting and sending read the same connection"
+        );
+    }
+
+    const STATIC: &str = "00000000-0000-4000-8000-000000001839";
+    let mut config = input(
+        STATIC,
+        "https://api.deepseek.com",
+        StaticAuth::CustomHeader {
+            header_name: "host".into(),
+        },
+        Some("fixture"),
+        "search",
+        100,
+    );
+    config.connection.driver_kind = "openai-responses".into();
+    let mut entry = model("deepseek-flash", 100);
+    entry.capabilities.context_window = Some(4_000);
+    config.models = vec![entry];
+    provider.create(config, &cancel).await.unwrap();
+    let selection = provider
+        .configuration(
+            Some(ModelId {
+                provider_id: STATIC.into(),
+                model_id: "deepseek-flash".into(),
+            }),
+            None,
+            ModelPreferences::default(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let request = request(&selection);
+    let counted = counted(request.clone()).await;
+    let sent = sent(&root, request.clone()).await;
+    assert!(
+        !counted,
+        "a credential header named host is off the official route, so its record is not counted"
+    );
+    assert!(
+        !sent,
+        "a credential header named host is off the official route, so the record is not sent"
+    );
+    assert_eq!(
+        counted, sent,
+        "the static route's counting and sending read the same connection"
+    );
+    drop(root);
+}
