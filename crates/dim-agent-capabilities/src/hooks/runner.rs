@@ -1121,10 +1121,13 @@ fn alias(
 
 /// The aliases every declaration in `tools` selects. Declarations are
 /// de-duplicated by tool name; an MCP identity carried by more than one name
-/// yields no alias for any of them, so a saved matcher in either former
-/// spelling cannot select another handler of the same identity.
+/// yields no alias for any of them, and an identity whose one remaining name
+/// `selected` does not name as the recorded original holder yields none
+/// either, so a saved matcher in either former spelling cannot select another
+/// handler of the same identity.
 fn tool_aliases<'a>(
     tools: impl IntoIterator<Item = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>)>,
+    selected: impl Fn(&str, &str, &str) -> bool,
 ) -> HashMap<String, Vec<String>> {
     let mut declarations = Vec::new();
     let mut seen = HashSet::new();
@@ -1146,6 +1149,11 @@ fn tool_aliases<'a>(
                 && owners
                     .get(&(server, original))
                     .is_some_and(|owners| owners.len() > 1)
+            {
+                return None;
+            }
+            if let (Some(server), Some(original)) = (server, original)
+                && !selected(name, server, original)
             {
                 return None;
             }
@@ -1284,16 +1292,17 @@ impl Branch {
             };
             tools.push((name, text(risk), text(server), text(original)));
         }
-        Ok(Some(tool_aliases(tools.iter().map(
-            |(name, risk, server, original)| {
+        Ok(Some(tool_aliases(
+            tools.iter().map(|(name, risk, server, original)| {
                 (
                     name.as_str(),
                     risk.as_deref(),
                     server.as_deref(),
                     original.as_deref(),
                 )
-            },
-        ))))
+            }),
+            |name, server, original| self.registry.origin_selects(server, original, name),
+        )))
     }
 
     /// The aliases of the declarations bound to `request_id`: the request
@@ -1394,6 +1403,13 @@ impl Branch {
                 .map(fields)
                 .chain(bound.iter().map(fields))
                 .chain(declared.as_deref().unwrap_or_default().iter().map(fields)),
+            |name, server, original| match self.binding.legacy_alias(request_id, name) {
+                crate::mcp_names::LegacyAlias::Unique(_) => true,
+                crate::mcp_names::LegacyAlias::Ambiguous(_) => false,
+                crate::mcp_names::LegacyAlias::None => {
+                    self.registry.origin_selects(server, original, name)
+                }
+            },
         )))
     }
 

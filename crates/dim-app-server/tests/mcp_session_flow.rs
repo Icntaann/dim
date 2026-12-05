@@ -14,7 +14,9 @@ use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
     host::*,
-    tool_registry::ToolSourcesView,
+    tool_registry::{
+        ToolContribution, ToolHandler, ToolProvider, ToolRegistry, ToolSourceSet, ToolSourcesView,
+    },
 };
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::{testing::MinimalHost, *};
@@ -644,6 +646,22 @@ impl Env {
         credential_names: BTreeSet<String>,
         platform: Option<HostPlatform>,
     ) -> Self {
+        Self::with_config_protected_store(
+            configure,
+            configuration,
+            credential_names,
+            platform,
+            None,
+        )
+        .await
+    }
+    async fn with_config_protected_store(
+        configure: impl FnOnce(&mut AgentBuilder, &Arc<Remote>),
+        configuration: impl FnOnce(&str, &Path) -> Value,
+        credential_names: BTreeSet<String>,
+        platform: Option<HostPlatform>,
+        store: Option<Arc<TimelineStoreBinding>>,
+    ) -> Self {
         let remote = Remote::new();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -668,6 +686,9 @@ impl Env {
         .unwrap();
         let model = Arc::new(Model::default());
         let mut builder = AgentBuilder::new(Default::default());
+        if let Some(store) = store {
+            builder.timeline_store(store);
+        }
         builder
             .session_value(Arc::new(HistoryRenderer::default()))
             .process_value(Arc::new(ModelHost(model.clone())))
@@ -874,6 +895,123 @@ async fn adopted_server(session: &Session, server: &str, version: Option<&str>) 
         }
     })
     .await
+    .unwrap();
+}
+/// Waits until the source of a temporary binding is adopted and the
+/// configuration that reaches the next request names it: the attach reply says
+/// the source is published, while the branch adopts the new tool set in a later
+/// turn of the event loop.
+async fn adopted_binding(session: &Session, binding: &str, server: &str) -> String {
+    let suffix = format!(":temporary:{binding}:{server}");
+    let registry = session.session_service::<ToolSourcesView>().unwrap();
+    let mut changed = registry.subscribe();
+    let (key, version) = tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            if let Some((key, status)) = changed
+                .borrow_and_update()
+                .0
+                .iter()
+                .find(|(key, status)| key.ends_with(&suffix) && status.adopted.is_some())
+            {
+                return (key.clone(), status.adopted.clone().unwrap());
+            }
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            let events = chain_events(session, "main", ..).await.unwrap();
+            if events.iter().any(|event| {
+                matches!(&event.kind, EventKind::ContextConfigured(configuration)
+                    if configuration
+                        .settings
+                        .tool_sources
+                        .iter()
+                        .any(|source| source.key == key && source.version == version))
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    version
+}
+/// Re-lists every configured server, then waits for `server` to publish and be
+/// adopted under a version other than `previous`.
+async fn refreshed_server(session: &Session, server: &str, previous: &str) -> String {
+    let mcp = session.session_service::<McpSession>().unwrap();
+    mcp.refresh().unwrap();
+    let mut changed = mcp.subscribe();
+    let version = tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            if let Some(McpSourceState::Ready { version }) =
+                changed.borrow_and_update().servers.get(server)
+                && version != previous
+            {
+                return version.clone();
+            }
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    adopted_server(session, server, Some(&version)).await;
+    version
+}
+const DENY_HOOK: &str = r#"printf '%s' '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"legacy spelling selected"}}'"#;
+const ALLOW_HOOK: &str =
+    r#"printf '%s' '{"hookSpecificOutput":{"decision":{"behavior":"allow"}}}'"#;
+fn mark(path: &Path, label: &str) -> String {
+    format!("printf '{label}\\n' >> '{}'", path.display())
+}
+fn group(matcher: &str, commands: Vec<String>) -> Value {
+    json!({"matcher": matcher, "hooks": commands.into_iter().map(|command| json!({"type": "command", "command": command})).collect::<Vec<_>>()})
+}
+fn group_any(commands: Vec<String>) -> Value {
+    json!({"hooks": commands.into_iter().map(|command| json!({"type": "command", "command": command})).collect::<Vec<_>>()})
+}
+fn context(text: &str) -> String {
+    format!("printf '%s' '{{\"hookSpecificOutput\":{{\"additionalContext\":\"{text}\"}}}}'")
+}
+/// How many tool-result hook blocks carry `text`.
+async fn hook_context_count(session: &Session, text: &str) -> usize {
+    chain_events(session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .map(|event| match &event.kind {
+            EventKind::InputMessage(data) => data
+                .blocks
+                .iter()
+                .filter(|block| match block {
+                    InputBlock::Raw { text: block, .. } => block.contains(text),
+                })
+                .count(),
+            _ => 0,
+        })
+        .sum()
+}
+/// Waits until the hook run triggered by a tool result finished: a control
+/// group with no matcher contributes after the same result, and every group of
+/// that run contributes before the branch writes any of them.
+async fn wait_hook_context(session: &Session, control: &str, at_least: usize) {
+    tokio::time::timeout(FLOW_GUARD, async {
+        while hook_context_count(session, control).await < at_least {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+fn write_hooks(home: &Path, groups: Value) {
+    std::fs::write(
+        home.join("hooks.json"),
+        json!({"hooks": groups}).to_string(),
+    )
     .unwrap();
 }
 async fn results(session: &Session) -> Vec<String> {
@@ -5432,53 +5570,154 @@ async fn a_tool_the_hook_removed_is_not_suggested() {
     env.close().await;
 }
 
+/// Runs one model turn that calls `name`, answering every approval, and
+/// reports how many approvals the turn produced.
+async fn call(env: &Env, session: &Session, name: &str) -> usize {
+    let approval = session
+        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .unwrap();
+    let answered = Arc::new(Mutex::new(Vec::new()));
+    let watcher = {
+        let approval = approval.clone();
+        let answered = answered.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut pending = Vec::new();
+                approval.replay(|request| pending.push(request.approval_id.clone()));
+                for id in pending {
+                    if answered.lock().unwrap().contains(&id) {
+                        continue;
+                    }
+                    let _ = approval.respond(&id, ApprovalDecision::Allow).await;
+                    answered.lock().unwrap().push(id);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    env.turn(
+        session,
+        Action::Call {
+            pause: false,
+            name: Some(name.to_owned()),
+        },
+    )
+    .await;
+    watcher.abort();
+    let _ = watcher.await;
+    answered.lock().unwrap().len()
+}
+
+/// Runs one model turn that calls `name` and answers no approval itself: only
+/// the hook point can answer it, so the turn finishing proves the point ran.
+async fn call_through_hook(env: &Env, session: &Session, name: &str) {
+    env.turn(
+        session,
+        Action::Call {
+            pause: false,
+            name: Some(name.to_owned()),
+        },
+    )
+    .await;
+}
+
+/// A second tool source declaring one MCP identity through the public
+/// `ToolProvider` surface: a test part opens it on command, so both holders
+/// are present the first time the registry observes that identity.
+struct RivalTool;
+impl ToolHandler for RivalTool {
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move { Ok(ToolResult::text("rival")) })
+    }
+}
+struct RivalSource {
+    open: Arc<AtomicBool>,
+    identity: (String, String),
+}
+impl ToolProvider for RivalSource {
+    fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
+        if !self.open.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let (server, original) = &self.identity;
+        let mut definition = dim_agent_capabilities::tool_registry::definition(
+            &dim_agent_capabilities::mcp_names::mint("rival", server, original),
+            "A second handler of one MCP identity",
+            json!({"type": "object"}),
+        );
+        definition.metadata = Some(ToolMetadata {
+            mcp_server_id: Some(server.clone()),
+            mcp_original_tool_name: Some(original.clone()),
+            ..Default::default()
+        });
+        vec![Arc::new(ToolSourceSet {
+            key: "rival:test".into(),
+            version: "1".into(),
+            tools: vec![Arc::new(ToolContribution {
+                definition,
+                handler: Arc::new(RivalTool),
+            })],
+        })]
+    }
+}
+struct RivalPlugin {
+    registry: Key<ToolRegistry>,
+    open: Arc<AtomicBool>,
+    identity: (String, String),
+}
+impl RivalPlugin {
+    fn new(
+        names: &Names<'_>,
+        open: Arc<AtomicBool>,
+        identity: (String, String),
+    ) -> rutis::Result<Self> {
+        Ok(Self {
+            registry: names.key()?,
+            open,
+            identity,
+        })
+    }
+}
+impl DynPlugin for RivalPlugin {
+    fn name(&self) -> &str {
+        "RivalSource"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.registry.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let registry = ctx.require_at(&self.registry)?;
+            registry.register_source(
+                ctx,
+                "rival",
+                Arc::new(RivalSource {
+                    open: self.open.clone(),
+                    identity: self.identity.clone(),
+                }),
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
 /// A configured entry whose id equals a temporary binding's full id publishes
 /// a second handler for the same `(mcpServerId, mcpOriginalToolName)`. In both
 /// publication orders the saved allow and the exact Hooks in the former
 /// spellings select neither handler, an explicit saved deny still denies both,
-/// and detaching one restores the remaining handler's saved rules. Ordinary
-/// configured and temporary tools keep their names and their own rules.
+/// and detaching the temporary handler restores the saved rules only when the
+/// remaining handler is the one the identity was first observed with.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves() {
-    use dim_agent_capabilities::approval::Approval;
+async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
     use dim_agent_capabilities::mcp_names;
     use dim_agent_capabilities::permission::Permission;
     use dim_app_server::hooks_settings::{HooksSettingsPlugin, install as install_hook_sources};
-
-    async fn call(env: &Env, session: &Session, name: &str) -> usize {
-        let approval = session.service::<Approval>("main").unwrap();
-        let answered = Arc::new(Mutex::new(Vec::new()));
-        let watcher = {
-            let approval = approval.clone();
-            let answered = answered.clone();
-            tokio::spawn(async move {
-                loop {
-                    let mut pending = Vec::new();
-                    approval.replay(|request| pending.push(request.approval_id.clone()));
-                    for id in pending {
-                        if answered.lock().unwrap().contains(&id) {
-                            continue;
-                        }
-                        let _ = approval.respond(&id, ApprovalDecision::Allow).await;
-                        answered.lock().unwrap().push(id);
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-        };
-        env.turn(
-            session,
-            Action::Call {
-                pause: false,
-                name: Some(name.to_owned()),
-            },
-        )
-        .await;
-        watcher.abort();
-        let _ = watcher.await;
-        answered.lock().unwrap().len()
-    }
 
     let facts = HostFacts::from_process(ShellStatus::Available(
         dim_agent_capabilities::host_platform::ExecShellRuntime {
@@ -5545,6 +5784,106 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
     let permission = session.service::<Permission>("main").unwrap();
     let mut version = 0;
     ready(&session).await;
+
+    // Before the shared identity exists, an unshared server keeps its former
+    // spelling: the saved allow, its exact Hooks and an explicit deny still
+    // select it, and a re-published version does not change that.
+    let docs_old = mcp_names::legacy("docs", "lookup/item");
+    let docs_name = mcp_names::mint("docs", "docs", "lookup/item");
+    let (base_pre, base_post_control, base_post_candidate) = (
+        project.join("baseline-docs-pre"),
+        "baseline-post-control",
+        "baseline-post-candidate",
+    );
+    let (base_failed_control, base_failed_candidate) =
+        ("baseline-failed-control", "baseline-failed-candidate");
+    write_hooks(json!({
+        "PreToolUse": [group(&docs_old, vec![mark(&base_pre, "pre")])],
+        "PostToolUse": [
+            group_any(vec![context(base_post_control)]),
+            group(&docs_old, vec![context(base_post_candidate)]),
+        ],
+        "PostToolUseFailure": [
+            group_any(vec![context(base_failed_control)]),
+            group(&docs_old, vec![context(base_failed_candidate)]),
+        ],
+    }));
+    let docs_version = ready(&session).await;
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &session, &docs_name).await,
+        0,
+        "an unshared identity keeps its saved allow"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    assert!(
+        base_pre.exists(),
+        "the exact former spelling selects an unshared identity"
+    );
+    wait_hook_context(&session, base_post_control, 1).await;
+    assert_eq!(
+        hook_context_count(&session, base_post_candidate).await,
+        1,
+        "the success Hook selects an unshared identity"
+    );
+    version = permission
+        .update(
+            version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: vec![docs_allow.clone(), client_allow.clone()],
+                disallowed_tools: vec![docs_old.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&env, &session, &docs_name).await,
+        0,
+        "an explicit deny keeps the literal spelling"
+    );
+    assert!(
+        results(&session)
+            .await
+            .last()
+            .unwrap()
+            .contains("is disallowed by the permission policy")
+    );
+    wait_hook_context(&session, base_failed_control, 1).await;
+    assert_eq!(
+        hook_context_count(&session, base_failed_candidate).await,
+        1,
+        "the failure Hook selects an unshared identity"
+    );
+    version = permission
+        .update(
+            version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: vec![former.clone(), docs_allow.clone(), client_allow.clone()],
+                disallowed_tools: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    refreshed_server(&session, "docs", &docs_version).await;
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &session, &docs_name).await,
+        0,
+        "a re-published source keeps the original holder's saved allow"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    assert!(
+        base_pre.exists(),
+        "the exact former spelling survives a re-publication"
+    );
+    wait_hook_context(&session, base_post_control, 2).await;
+    assert_eq!(
+        hook_context_count(&session, base_post_candidate).await,
+        2,
+        "the success Hook survives a re-publication"
+    );
     ready_server(&session, &shared).await;
 
     // Order one: the configured entry is published, then the temporary
@@ -5563,6 +5902,8 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
     )
     .await
     .unwrap();
+    adopted_binding(&session, first_binding, "alpha").await;
+    adopted_binding(&session, client_binding, "client").await;
 
     let claude = format!("mcp__{shared}__lookup/item");
     let (pre, claude_mark, docs_mark) = (
@@ -5570,6 +5911,8 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
         project.join("claude-shared-configured"),
         project.join("claude-docs-control"),
     );
+    let (post_control, post_candidate) = ("one-post-control", "one-post-candidate");
+    let (failed_control, failed_candidate) = ("one-failed-control", "one-failed-candidate");
     write_hooks(json!({
         "PreToolUse": [
             group(&former, vec![deny.to_owned()]),
@@ -5578,6 +5921,14 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
             group("mcp__docs__lookup/item", vec![mark(&docs_mark, "docs")]),
         ],
         "PermissionRequest": [group(&former, vec![allow.to_owned()])],
+        "PostToolUse": [
+            group_any(vec![context(post_control)]),
+            group(&former, vec![context(post_candidate)]),
+        ],
+        "PostToolUseFailure": [
+            group_any(vec![context(failed_control)]),
+            group(&former, vec![context(failed_candidate)]),
+        ],
     }));
 
     env.turn(&session, Action::Text).await;
@@ -5600,11 +5951,12 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
     assert!(names.contains(configured_name.as_str()), "{names:?}");
     assert!(names.contains(bound_name.as_str()), "{names:?}");
     assert_ne!(configured_name, bound_name);
-    let docs_name = mcp_names::mint("docs", "docs", "lookup/item");
     let client_name = mcp_names::mint("client", &client_id, "lookup/item");
     assert!(tools.iter().any(|tool| tool.name == docs_name));
     assert!(tools.iter().any(|tool| tool.name == client_name));
 
+    let control_before = hook_context_count(&session, post_control).await;
+    let candidate_before = hook_context_count(&session, post_candidate).await;
     let before = env.remote.calls.lock().unwrap().len();
     assert_eq!(
         call(&env, &session, &configured_name).await,
@@ -5613,6 +5965,14 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
     );
     assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
     assert!(results(&session).await.last().unwrap().contains("one:8"));
+    wait_hook_context(&session, post_control, control_before + 1).await;
+    assert_eq!(
+        hook_context_count(&session, post_candidate).await,
+        candidate_before,
+        "the success Hook selected a handler in the former spelling"
+    );
+    let control_before = hook_context_count(&session, post_control).await;
+    let candidate_before = hook_context_count(&session, post_candidate).await;
     let before = env.remote.calls.lock().unwrap().len();
     assert_eq!(
         call(&env, &session, &bound_name).await,
@@ -5626,6 +5986,12 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
             .last()
             .unwrap()
             .contains("temporary:8")
+    );
+    wait_hook_context(&session, post_control, control_before + 1).await;
+    assert_eq!(
+        hook_context_count(&session, post_candidate).await,
+        candidate_before,
+        "the success Hook selected the temporary handler in the former spelling"
     );
     assert!(
         !pre.exists(),
@@ -5673,6 +6039,7 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
         )
         .await
         .unwrap();
+    let failed_before = hook_context_count(&session, failed_candidate).await;
     let before = env.remote.calls.lock().unwrap().len();
     assert_eq!(call(&env, &session, &configured_name).await, 0);
     assert!(
@@ -5681,6 +6048,12 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
             .last()
             .unwrap()
             .contains("is disallowed by the permission policy")
+    );
+    wait_hook_context(&session, failed_control, 1).await;
+    assert_eq!(
+        hook_context_count(&session, failed_candidate).await,
+        failed_before,
+        "the failure Hook selected the configured handler in the former spelling"
     );
     assert_eq!(call(&env, &session, &bound_name).await, 0);
     assert!(
@@ -5691,6 +6064,32 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
             .contains("is disallowed by the permission policy")
     );
     assert_eq!(env.remote.calls.lock().unwrap().len(), before);
+    wait_hook_context(&session, failed_control, 2).await;
+    assert_eq!(
+        hook_context_count(&session, failed_candidate).await,
+        failed_before,
+        "the failure Hook selected the temporary handler in the former spelling"
+    );
+
+    version = permission
+        .update(
+            version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: vec![docs_allow.clone(), client_allow.clone()],
+                disallowed_tools: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &session, &configured_name).await,
+        1,
+        "the PermissionRequest Hook in the former spelling must not grant a handler"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    version = permission.update(version, policy.clone()).await.unwrap();
 
     temporary(
         &session,
@@ -5704,12 +6103,27 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
         project.join("pre-shared-configured-restored"),
         project.join("claude-shared-configured-restored"),
     );
+    let (post_restored_control, post_restored_candidate) =
+        ("restored-post-control", "restored-post-candidate");
+    let (failed_restored_control, failed_restored_candidate) =
+        ("restored-failed-control", "restored-failed-candidate");
     write_hooks(json!({
         "PreToolUse": [
             group(&former, vec![mark(&pre_restored, "pre")]),
             group(&claude, vec![mark(&claude_restored, "claude")]),
         ],
+        "PermissionRequest": [group(&former, vec![allow.to_owned()])],
+        "PostToolUse": [
+            group_any(vec![context(post_restored_control)]),
+            group(&former, vec![context(post_restored_candidate)]),
+        ],
+        "PostToolUseFailure": [
+            group_any(vec![context(failed_restored_control)]),
+            group(&former, vec![context(failed_restored_candidate)]),
+        ],
     }));
+    let control_before = hook_context_count(&session, post_restored_control).await;
+    let candidate_before = hook_context_count(&session, post_restored_candidate).await;
     let before = env.remote.calls.lock().unwrap().len();
     assert_eq!(
         call(&env, &session, &configured_name).await,
@@ -5725,6 +6139,57 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
         claude_restored.exists(),
         "the Claude spelling selects the remaining handler again"
     );
+    wait_hook_context(&session, post_restored_control, control_before + 1).await;
+    assert_eq!(
+        hook_context_count(&session, post_restored_candidate).await,
+        candidate_before + 1,
+        "the success Hook selects the remaining handler again"
+    );
+    version = permission
+        .update(
+            version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: vec![docs_allow.clone(), client_allow.clone()],
+                disallowed_tools: vec![former.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    let failed_before = hook_context_count(&session, failed_restored_candidate).await;
+    assert_eq!(call(&env, &session, &configured_name).await, 0);
+    assert!(
+        results(&session)
+            .await
+            .last()
+            .unwrap()
+            .contains("is disallowed by the permission policy")
+    );
+    wait_hook_context(&session, failed_restored_control, 1).await;
+    assert_eq!(
+        hook_context_count(&session, failed_restored_candidate).await,
+        failed_before + 1,
+        "the failure Hook selects the remaining handler again"
+    );
+    version = permission
+        .update(
+            version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: vec![docs_allow.clone(), client_allow.clone()],
+                disallowed_tools: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let before = env.remote.calls.lock().unwrap().len();
+    call_through_hook(&env, &session, &configured_name).await;
+    assert_eq!(
+        env.remote.calls.lock().unwrap().len(),
+        before + 1,
+        "the PermissionRequest Hook grants the remaining handler again"
+    );
+    assert!(results(&session).await.last().unwrap().contains("one:8"));
 
     // Order two: the temporary binding is published, then the configured
     // entry whose id is the same string.
@@ -5757,11 +6222,15 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
         .refresh()
         .unwrap();
     ready_server(&session, &later).await;
+    adopted_binding(&session, second_binding, "alpha").await;
 
     let (later_pre, later_mark) = (
         project.join("pre-shared-temporary-first"),
         project.join("claude-shared-temporary-first"),
     );
+    let (later_post_control, later_post_candidate) = ("two-post-control", "two-post-candidate");
+    let (later_failed_control, later_failed_candidate) =
+        ("two-failed-control", "two-failed-candidate");
     write_hooks(json!({
         "PreToolUse": [
             group(&later_former, vec![deny.to_owned()]),
@@ -5769,6 +6238,14 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
             group(&later_claude, vec![mark(&later_mark, "claude")]),
         ],
         "PermissionRequest": [group(&later_former, vec![allow.to_owned()])],
+        "PostToolUse": [
+            group_any(vec![context(later_post_control)]),
+            group(&later_former, vec![context(later_post_candidate)]),
+        ],
+        "PostToolUseFailure": [
+            group_any(vec![context(later_failed_control)]),
+            group(&later_former, vec![context(later_failed_candidate)]),
+        ],
     }));
 
     env.turn(&session, Action::Text).await;
@@ -5790,6 +6267,8 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
     assert!(later_names.contains(later_configured.as_str()));
     assert!(later_names.contains(later_bound.as_str()));
 
+    let control_before = hook_context_count(&session, later_post_control).await;
+    let candidate_before = hook_context_count(&session, later_post_candidate).await;
     let before = env.remote.calls.lock().unwrap().len();
     assert_eq!(
         call(&env, &session, &later_configured).await,
@@ -5798,6 +6277,14 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
     );
     assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
     assert!(results(&session).await.last().unwrap().contains("one:8"));
+    wait_hook_context(&session, later_post_control, control_before + 1).await;
+    assert_eq!(
+        hook_context_count(&session, later_post_candidate).await,
+        candidate_before,
+        "the success Hook selected the later configured handler"
+    );
+    let control_before = hook_context_count(&session, later_post_control).await;
+    let candidate_before = hook_context_count(&session, later_post_candidate).await;
     let before = env.remote.calls.lock().unwrap().len();
     assert_eq!(
         call(&env, &session, &later_bound).await,
@@ -5812,6 +6299,12 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
             .unwrap()
             .contains("temporary:8")
     );
+    wait_hook_context(&session, later_post_control, control_before + 1).await;
+    assert_eq!(
+        hook_context_count(&session, later_post_candidate).await,
+        candidate_before,
+        "the success Hook selected the later temporary handler"
+    );
     assert!(!later_pre.exists(), "a former spelling selected a handler");
     assert!(!later_mark.exists(), "a Claude spelling selected a handler");
 
@@ -5819,6 +6312,7 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
     later_policy.allowed_tools = vec![docs_allow.clone(), client_allow.clone()];
     later_policy.disallowed_tools = vec![later_former.clone()];
     version = permission.update(version, later_policy).await.unwrap();
+    let failed_before = hook_context_count(&session, later_failed_candidate).await;
     let before = env.remote.calls.lock().unwrap().len();
     assert_eq!(call(&env, &session, &later_configured).await, 0);
     assert!(
@@ -5827,6 +6321,12 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
             .last()
             .unwrap()
             .contains("is disallowed by the permission policy")
+    );
+    wait_hook_context(&session, later_failed_control, 1).await;
+    assert_eq!(
+        hook_context_count(&session, later_failed_candidate).await,
+        failed_before,
+        "the failure Hook selected the later configured handler"
     );
     assert_eq!(call(&env, &session, &later_bound).await, 0);
     assert!(
@@ -5837,6 +6337,12 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
             .contains("is disallowed by the permission policy")
     );
     assert_eq!(env.remote.calls.lock().unwrap().len(), before);
+    wait_hook_context(&session, later_failed_control, 2).await;
+    assert_eq!(
+        hook_context_count(&session, later_failed_candidate).await,
+        failed_before,
+        "the failure Hook selected the later temporary handler"
+    );
 
     temporary(
         &session,
@@ -5845,25 +6351,509 @@ async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves()
     )
     .await
     .unwrap();
-    permission.update(version, policy_b).await.unwrap();
+    version = permission.update(version, policy_b).await.unwrap();
     let (later_pre_restored, later_mark_restored) = (
         project.join("pre-shared-temporary-first-restored"),
         project.join("claude-shared-temporary-first-restored"),
+    );
+    let (later_post_restored_control, later_post_restored_candidate) =
+        ("two-restored-post-control", "two-restored-post-candidate");
+    let (later_failed_restored_control, later_failed_restored_candidate) = (
+        "two-restored-failed-control",
+        "two-restored-failed-candidate",
     );
     write_hooks(json!({
         "PreToolUse": [
             group(&later_former, vec![mark(&later_pre_restored, "pre")]),
             group(&later_claude, vec![mark(&later_mark_restored, "claude")]),
         ],
+        "PermissionRequest": [group(&later_former, vec![allow.to_owned()])],
+        "PostToolUse": [
+            group_any(vec![context(later_post_restored_control)]),
+            group(&later_former, vec![context(later_post_restored_candidate)]),
+        ],
+        "PostToolUseFailure": [
+            group_any(vec![context(later_failed_restored_control)]),
+            group(&later_former, vec![context(later_failed_restored_candidate)]),
+        ],
     }));
+    let control_before = hook_context_count(&session, later_post_restored_control).await;
+    let candidate_before = hook_context_count(&session, later_post_restored_candidate).await;
     let before = env.remote.calls.lock().unwrap().len();
     assert_eq!(
         call(&env, &session, &later_configured).await,
-        0,
-        "the saved allow grants the later remaining handler again"
+        1,
+        "the saved allow must not follow the identity to the configured handler"
     );
     assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
-    assert!(later_pre_restored.exists());
-    assert!(later_mark_restored.exists());
+    assert!(results(&session).await.last().unwrap().contains("one:8"));
+    assert!(
+        !later_pre_restored.exists(),
+        "a former spelling selected the remaining handler"
+    );
+    assert!(
+        !later_mark_restored.exists(),
+        "a Claude spelling selected the remaining handler"
+    );
+    wait_hook_context(&session, later_post_restored_control, control_before + 1).await;
+    assert_eq!(
+        hook_context_count(&session, later_post_restored_candidate).await,
+        candidate_before,
+        "the success Hook selected the remaining handler in the former spelling"
+    );
+
+    let mut later_deny = policy.clone();
+    later_deny.allowed_tools = vec![docs_allow.clone(), client_allow.clone()];
+    later_deny.disallowed_tools = vec![later_former.clone()];
+    version = permission.update(version, later_deny).await.unwrap();
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(call(&env, &session, &later_configured).await, 0);
+    assert!(
+        results(&session)
+            .await
+            .last()
+            .unwrap()
+            .contains("is disallowed by the permission policy")
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before);
+    wait_hook_context(&session, later_failed_restored_control, 1).await;
+    assert_eq!(
+        hook_context_count(&session, later_failed_restored_candidate).await,
+        0,
+        "the failure Hook selected the remaining handler in the former spelling"
+    );
+
+    permission
+        .update(
+            version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: vec![docs_allow.clone(), client_allow.clone()],
+                disallowed_tools: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &session, &later_configured).await,
+        1,
+        "the PermissionRequest Hook must not follow the identity to the configured handler"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    env.close().await;
+}
+
+/// Two handlers of one MCP identity present at the registry's first
+/// observation leave it undetermined: neither a saved allow nor an exact Hook
+/// selects the one that remains after the other leaves.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_mcp_identity_first_seen_with_two_handlers_never_restores() {
+    use dim_agent_capabilities::mcp_names;
+    use dim_agent_capabilities::permission::Permission;
+    use dim_app_server::hooks_settings::{HooksSettingsPlugin, install as install_hook_sources};
+
+    let facts = HostFacts::from_process(ShellStatus::Available(
+        dim_agent_capabilities::host_platform::ExecShellRuntime {
+            executable_path: "/bin/sh".into(),
+            edition: dim_agent_capabilities::host_platform::ShellEdition::Sh,
+            source: dim_agent_capabilities::host_platform::ShellSource::Login,
+            output_encoding: dim_agent_capabilities::host_platform::OutputEncoding::Utf8,
+        },
+    ))
+    .unwrap();
+    let platform = testing::platform_with(facts);
+    let binding = "0b7c2a10-4f6e-4c1e-9a6d-2f5a1c8e7d32";
+    let shared = format!("temporary:{binding}:alpha");
+    let rival_open = Arc::new(AtomicBool::new(false));
+    let configure_open = rival_open.clone();
+    let configure_identity = (shared.clone(), "lookup/item".to_owned());
+    let configured_id = shared.clone();
+    let env = Env::with_config_protected(
+        move |builder, _| {
+            builder.plugin(|names| Ok(Box::new(HooksSettingsPlugin::new(names, None)?)));
+            install_hook_sources(builder, None);
+            dim_agent_capabilities::hooks::install(builder);
+            let open = configure_open.clone();
+            let identity = configure_identity.clone();
+            builder.require_feature(Feature::new("RivalSource").session(
+                "RivalSource",
+                move |names| {
+                    Ok(Box::new(RivalPlugin::new(
+                        names,
+                        open.clone(),
+                        identity.clone(),
+                    )?))
+                },
+            ));
+        },
+        move |url, _| {
+            let mut servers = serde_json::Map::new();
+            servers.insert("docs".into(), configuration(url, "one"));
+            servers.insert(configured_id.clone(), configuration(url, "slow"));
+            json!({"mcpServers": servers})
+        },
+        BTreeSet::new(),
+        Some(platform),
+    )
+    .await;
+    env.remote.hold.store(true, Ordering::SeqCst);
+    let project = env.home.join("project");
+    let former = mcp_names::legacy(&shared, "lookup/item");
+    let policy = PermissionPolicy {
+        preset: PermissionPreset::WorkspaceWrite,
+        allowed_tools: vec![former.clone()],
+        disallowed_tools: Vec::new(),
+    };
+    let session = env
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: project.to_string_lossy().into(),
+                tools: Some(vec![]),
+                permission_policy: policy.clone(),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let permission = session.service::<Permission>("main").unwrap();
+    ready(&session).await;
+    tokio::time::timeout(FLOW_GUARD, env.remote.listing.notified())
+        .await
+        .unwrap();
+    rival_open.store(true, Ordering::SeqCst);
+    env.remote.hold.store(false, Ordering::SeqCst);
+    env.remote.release.notify_one();
+    ready_server(&session, &shared).await;
+
+    let configured_name = mcp_names::mint(&shared, &shared, "lookup/item");
+    let rival_name = mcp_names::mint("rival", &shared, "lookup/item");
+    let (pre, post_control, post_candidate) = (
+        project.join("two-holders-pre"),
+        "double-post-control",
+        "double-post-candidate",
+    );
+    let (failed_control, failed_candidate) = ("double-failed-control", "double-failed-candidate");
+    write_hooks(
+        &env.home,
+        json!({
+            "PreToolUse": [
+                group(&former, vec![DENY_HOOK.to_owned()]),
+                group(&former, vec![mark(&pre, "pre")]),
+            ],
+            "PermissionRequest": [group(&former, vec![ALLOW_HOOK.to_owned()])],
+            "PostToolUse": [
+                group_any(vec![context(post_control)]),
+                group(&former, vec![context(post_candidate)]),
+            ],
+            "PostToolUseFailure": [
+                group_any(vec![context(failed_control)]),
+                group(&former, vec![context(failed_candidate)]),
+            ],
+        }),
+    );
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    let tools = request.tools.as_deref().unwrap();
+    assert!(tools.iter().any(|tool| tool.name == configured_name));
+    assert!(tools.iter().any(|tool| tool.name == rival_name));
+
+    let control_before = hook_context_count(&session, post_control).await;
+    let candidate_before = hook_context_count(&session, post_candidate).await;
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &session, &configured_name).await,
+        1,
+        "a doubly observed identity grants neither handler through the saved allow"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    assert!(results(&session).await.last().unwrap().contains("slow:8"));
+    wait_hook_context(&session, post_control, control_before + 1).await;
+    assert_eq!(
+        hook_context_count(&session, post_candidate).await,
+        candidate_before,
+        "the success Hook selected a doubly observed identity"
+    );
+    assert!(
+        !pre.exists(),
+        "an exact Hook selected a doubly observed identity"
+    );
+
+    let mut version = 0;
+    version = permission
+        .update(
+            version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: Vec::new(),
+                disallowed_tools: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &session, &configured_name).await,
+        1,
+        "the PermissionRequest Hook must not grant a doubly observed identity"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    version = permission
+        .update(
+            version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: Vec::new(),
+                disallowed_tools: vec![former.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(call(&env, &session, &configured_name).await, 0);
+    assert!(
+        results(&session)
+            .await
+            .last()
+            .unwrap()
+            .contains("is disallowed by the permission policy")
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before);
+    wait_hook_context(&session, failed_control, 1).await;
+    assert_eq!(
+        hook_context_count(&session, failed_candidate).await,
+        0,
+        "a failure Hook selected a doubly observed identity"
+    );
+
+    env.update(SettingsScope::User, &shared, McpChange::Remove)
+        .await;
+    let configured_key = format!("mcp:{shared}");
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            let events = chain_events(&session, "main", ..).await.unwrap();
+            let latest = events.iter().rev().find_map(|event| match &event.kind {
+                EventKind::ContextConfigured(configuration) => Some(configuration),
+                _ => None,
+            });
+            if latest.is_some_and(|configuration| {
+                configuration
+                    .settings
+                    .tool_sources
+                    .iter()
+                    .all(|source| source.key != configured_key)
+                    && configuration
+                        .settings
+                        .tool_sources
+                        .iter()
+                        .any(|source| source.key == "rival:test")
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    version = permission.update(version, policy.clone()).await.unwrap();
+    let control_before = hook_context_count(&session, post_control).await;
+    let candidate_before = hook_context_count(&session, post_candidate).await;
+    assert_eq!(
+        call(&env, &session, &rival_name).await,
+        1,
+        "the remaining handler takes nothing from an undetermined identity"
+    );
+    assert!(results(&session).await.last().unwrap().contains("rival"));
+    assert!(
+        !pre.exists(),
+        "an exact Hook followed the identity to the remaining handler"
+    );
+    wait_hook_context(&session, post_control, control_before + 1).await;
+    assert_eq!(
+        hook_context_count(&session, post_candidate).await,
+        candidate_before,
+        "a success Hook followed the identity to the remaining handler"
+    );
+    version = permission
+        .update(
+            version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: Vec::new(),
+                disallowed_tools: vec![former.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(call(&env, &session, &rival_name).await, 0);
+    assert!(
+        results(&session)
+            .await
+            .last()
+            .unwrap()
+            .contains("is disallowed by the permission policy")
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before);
+    wait_hook_context(&session, failed_control, 2).await;
+    assert_eq!(
+        hook_context_count(&session, failed_candidate).await,
+        0,
+        "a failure Hook followed the identity to the remaining handler"
+    );
+    permission
+        .update(
+            version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: Vec::new(),
+                disallowed_tools: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&env, &session, &rival_name).await,
+        1,
+        "the PermissionRequest Hook followed the identity to the remaining handler"
+    );
+    env.close().await;
+}
+
+/// A restored branch keeps the original holder recorded before the restart:
+/// the configured handler that remains after the temporary binding left still
+/// gets neither the saved allow nor an exact Hook.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_mcp_identity_keeps_its_original_handler_across_restore() {
+    use dim_agent_capabilities::mcp_names;
+    use dim_app_server::hooks_settings::{HooksSettingsPlugin, install as install_hook_sources};
+
+    let facts = HostFacts::from_process(ShellStatus::Available(
+        dim_agent_capabilities::host_platform::ExecShellRuntime {
+            executable_path: "/bin/sh".into(),
+            edition: dim_agent_capabilities::host_platform::ShellEdition::Sh,
+            source: dim_agent_capabilities::host_platform::ShellSource::Login,
+            output_encoding: dim_agent_capabilities::host_platform::OutputEncoding::Utf8,
+        },
+    ))
+    .unwrap();
+    let platform = testing::platform_with(facts);
+    let binding = "c8b4d6e2-1a37-4f59-b0c2-7d9e5a3f1b85";
+    let later = format!("temporary:{binding}:alpha");
+    let later_former = mcp_names::legacy(&later, "lookup/item");
+    let policy = PermissionPolicy {
+        preset: PermissionPreset::WorkspaceWrite,
+        allowed_tools: vec![later_former.clone()],
+        disallowed_tools: Vec::new(),
+    };
+    let configured_id = later.clone();
+    let env = Env::with_config_protected_store(
+        move |builder, _| {
+            builder.plugin(|names| Ok(Box::new(HooksSettingsPlugin::new(names, None)?)));
+            install_hook_sources(builder, None);
+            dim_agent_capabilities::hooks::install(builder);
+        },
+        move |url, _| json!({"mcpServers":{"docs":configuration(url, "one")}}),
+        BTreeSet::new(),
+        Some(platform),
+        Some(TimelineStoreBinding::new(Arc::new(
+            MemoryTimelineStore::default(),
+        ))),
+    )
+    .await;
+    let project = env.home.join("project");
+    let session = env
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: project.to_string_lossy().into(),
+                tools: Some(vec![]),
+                permission_policy: policy,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    ready(&session).await;
+    temporary(
+        &session,
+        "session.mcp_temporary.attach",
+        json!({"bindingId":binding,"servers":{"alpha":configuration(&env.url, "temporary")}}),
+    )
+    .await
+    .unwrap();
+    adopted_binding(&session, binding, "alpha").await;
+    let mut servers = serde_json::Map::new();
+    servers.insert("docs".into(), configuration(&env.url, "one"));
+    servers.insert(configured_id, configuration(&env.url, "one"));
+    std::fs::write(
+        env.home.join("mcp.json"),
+        json!({"mcpServers": servers}).to_string(),
+    )
+    .unwrap();
+    session
+        .session_service::<McpSession>()
+        .unwrap()
+        .refresh()
+        .unwrap();
+    ready_server(&session, &later).await;
+    temporary(
+        &session,
+        "session.mcp_temporary.detach",
+        json!({"bindingId":binding}),
+    )
+    .await
+    .unwrap();
+    let id = session.id().to_owned();
+    session.close().await.unwrap();
+    let restored = env
+        .agent
+        .restore_session(id, Default::default())
+        .await
+        .unwrap();
+    ready(&restored).await;
+    ready_server(&restored, &later).await;
+
+    let later_configured = mcp_names::mint(&later, &later, "lookup/item");
+    let (pre, post_control, post_candidate) = (
+        project.join("restored-pre"),
+        "restored-branch-post-control",
+        "restored-branch-post-candidate",
+    );
+    write_hooks(
+        &env.home,
+        json!({
+            "PreToolUse": [group(&later_former, vec![mark(&pre, "pre")])],
+            "PostToolUse": [
+                group_any(vec![context(post_control)]),
+                group(&later_former, vec![context(post_candidate)]),
+            ],
+        }),
+    );
+    let control_before = hook_context_count(&restored, post_control).await;
+    let candidate_before = hook_context_count(&restored, post_candidate).await;
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &restored, &later_configured).await,
+        1,
+        "the restored branch keeps the temporary original holder"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    assert!(results(&restored).await.last().unwrap().contains("one:8"));
+    assert!(
+        !pre.exists(),
+        "an exact Hook followed the identity across the restore"
+    );
+    wait_hook_context(&restored, post_control, control_before + 1).await;
+    assert_eq!(
+        hook_context_count(&restored, post_candidate).await,
+        candidate_before,
+        "a success Hook followed the identity across the restore"
+    );
     env.close().await;
 }

@@ -134,43 +134,75 @@ impl LegacyAlias {
     }
 }
 
-/// The former spelling `definition` answers to among `declarations`, counting
-/// distinct `tool.name`s per MCP identity: one name owns the spelling, two or
-/// more names share it and make it ambiguous. A declaration repeated across
-/// the slices a request pinned counts once.
-pub(crate) fn legacy_alias<'a>(
-    definition: &ToolDefinition,
-    declarations: impl IntoIterator<Item = &'a ToolDefinition>,
-) -> LegacyAlias {
-    let Some(metadata) = definition.metadata.as_ref() else {
-        return LegacyAlias::None;
-    };
-    let (Some(server), Some(original)) = (
-        metadata.mcp_server_id.as_deref(),
-        metadata.mcp_original_tool_name.as_deref(),
-    ) else {
-        return LegacyAlias::None;
-    };
-    let mut owners = HashSet::new();
-    owners.insert(definition.name.as_str());
-    for other in declarations {
-        if other.name == definition.name {
-            continue;
-        }
-        let Some(metadata) = other.metadata.as_ref() else {
-            continue;
-        };
-        if metadata.mcp_server_id.as_deref() == Some(server)
-            && metadata.mcp_original_tool_name.as_deref() == Some(original)
-        {
-            owners.insert(other.name.as_str());
+/// Who owned an MCP identity when the registry first observed it. The record
+/// is written once and never revised: the holder present at that observation
+/// is `Bound`, while two or more holders seen together make it
+/// `Undetermined`, which never grants the former spelling again. A record
+/// restored from persisted configuration has no `source_key`: the
+/// configuration names the declaration, not the source set it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyOrigin {
+    Bound {
+        source_key: Option<String>,
+        tool_name: String,
+    },
+    Undetermined,
+}
+
+impl LegacyOrigin {
+    /// Whether `(source_key, tool_name)` is the holder this record names.
+    /// When either side does not know the source key, the declaration name
+    /// decides: `mint` derives it from the full identity, so a name cannot
+    /// silently name another identity.
+    pub(crate) fn owns(&self, source_key: Option<&str>, tool_name: &str) -> bool {
+        match self {
+            Self::Bound {
+                source_key: bound,
+                tool_name: recorded,
+            } => {
+                recorded == tool_name
+                    && match (bound.as_deref(), source_key) {
+                        (Some(bound), Some(current)) => bound == current,
+                        _ => true,
+                    }
+            }
+            Self::Undetermined => false,
         }
     }
+}
+
+/// The `(server id, original tool name)` an MCP declaration carries.
+pub(crate) fn identity(definition: &ToolDefinition) -> Option<(&str, &str)> {
+    let metadata = definition.metadata.as_ref()?;
+    Some((
+        metadata.mcp_server_id.as_deref()?,
+        metadata.mcp_original_tool_name.as_deref()?,
+    ))
+}
+
+/// The former spelling `definition` answers to when `owners` and `origin`
+/// agree on one holder: exactly one `(source key, tool name)` holds the
+/// identity, and it is the one the record names. Anything else is
+/// `Ambiguous` — another handler shares the identity, or the one left is not
+/// the one first observed — so no grant or exact Hook may select it. An
+/// explicit deny still reads the spelling in both cases.
+pub(crate) fn legacy_alias<'a>(
+    definition: &ToolDefinition,
+    owners: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
+    origin: Option<&LegacyOrigin>,
+) -> LegacyAlias {
+    let Some((server, original)) = identity(definition) else {
+        return LegacyAlias::None;
+    };
     let alias = legacy(server, original);
-    if owners.len() > 1 {
-        LegacyAlias::Ambiguous(alias)
-    } else {
-        LegacyAlias::Unique(alias)
+    let owners: HashSet<(Option<&str>, &str)> = owners.into_iter().collect();
+    if owners.len() != 1 {
+        return LegacyAlias::Ambiguous(alias);
+    }
+    let (source_key, tool_name) = owners.into_iter().next().expect("one owner");
+    match origin {
+        Some(origin) if origin.owns(source_key, tool_name) => LegacyAlias::Unique(alias),
+        _ => LegacyAlias::Ambiguous(alias),
     }
 }
 

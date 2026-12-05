@@ -62,10 +62,15 @@ derived from the same identity
 [session boundary A.5](../contracts/session-boundary.md#a5-tool-contribution)).
 A legal configured entry id can be the same string as a temporary binding's full
 id (`temporary:<uuid>:<name>`), so both entry points can publish one
-`(server id, original tool name)` under different names. While both are bound,
-the shared old spelling selects neither handler for a saved allow or an exact
-Hook, an explicit deny keeps matching the literal spelling, and detaching the
-binding restores the configured entry's rules. Tool definitions, calls, result conversion, cancellation
+`(server id, original tool name)` under different names. A saved allow and an
+exact Hook in the shared old spelling act only on the handler the registry
+first observed with that identity, recorded once by source set and tool name:
+while the configured entry was observed first and remains the unique holder,
+detaching the binding restores its rules; when the binding was observed first,
+the configured entry that remains is not the recorded holder and the rules
+stay inactive. Two handlers present at that first observation leave the
+identity undetermined. An explicit deny keeps matching the literal spelling
+in every case. Tool definitions, calls, result conversion, cancellation
 and list-change observation reuse existing MCP implementation. Schemas follow
 the shared [tool declaration contract](../contracts/session-boundary.md#a5-tool-contribution),
 including composition nodes without a `type`. Static headers

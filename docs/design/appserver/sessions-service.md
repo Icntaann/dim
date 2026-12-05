@@ -221,8 +221,11 @@ identity, never the spelling's shape, so a lookalike that merely shares the dige
 legacy spelling never matches by name — a contribution that merely occupies it is granted only by its own rules or
 the preset — while an explicit deny keeps its literal name as well, so an ambiguous rule stays an effective deny,
 and the rule meets the registration in any Session whose policy carries it, starter or child. Two declarations that
-carry the same `(mcpServerId, mcpOriginalToolName)` share that identity: while both are bound, the legacy alias
-grants neither and selects neither at an exact Hook; withdrawing one restores the other's alias. When one side carries the legacy
+carry the same `(mcpServerId, mcpOriginalToolName)` share that identity, and the legacy alias acts only on the
+handler the registry first observed with it, recorded once by source set and tool name: while the current
+declarations hold the identity uniquely and it is that recorded holder, the alias grants it, and a second bound
+handler, a remaining one that is not the recorded holder, or two present at that first observation grants and
+selects neither. When one side carries the legacy
 spelling and the other the current one, neither spelling intersects; that entry is left out and the child falls
 back to the preset for the tool. Without a starter, `cap` binds the host's Session defaults and matches
 spellings exactly. The effective policy carries the spellings as written, never a translated name.

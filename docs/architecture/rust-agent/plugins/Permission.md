@@ -52,12 +52,14 @@ A rule matches the call's exact tool name, or the legacy minted spelling derived
 tool's registration, while one handler owns that identity: when the registration carries MCP identity metadata,
 the former opaque spelling is derived from that identity, so a rule written before the readable minting governs
 the same tool. Derivation reads the registration, never the name's shape: a lookalike that merely shares the
-digest answers only to its own rules. Two declarations that carry the same `(mcpServerId, mcpOriginalToolName)`
-share that identity: while both are bound, a grant in the former opaque spelling matches neither, so it cannot
-select the other handler. An explicit deny keeps the literal spelling in both cases: where a stored rule's
-origin is ambiguous, the compatibility path keeps an existing deny effective, in an ordinary Session and in a
-child Session that kept the rule verbatim. Once one handler is withdrawn, the next request sees the remaining
-one as the unique owner again. The two directions read the shape differently. A grant written in the former
+digest answers only to its own rules. A saved grant in the former opaque spelling acts only on the handler the
+registry first observed with that `(mcpServerId, mcpOriginalToolName)` identity, recorded once as its source set
+and tool name: while the current declarations hold the identity uniquely and it is that recorded holder, the
+grant selects it. Two handlers present at that first observation leave the identity undetermined and it never
+grants again; when the one that remains is not the recorded holder, the grant stays inactive rather than moving
+to it. An explicit deny keeps the literal spelling in every case: where a stored rule's origin is ambiguous,
+the compatibility path keeps an existing deny effective, in an ordinary Session and in a child Session that kept
+the rule verbatim. The two directions read the shape differently. A grant written in the former
 opaque shape never matches by name, so a contribution that merely occupies that spelling is granted only by its
 own rules or falls back to the preset. In a composition without a registry, or for a name nothing registered,
 only the exact spelling matches.
