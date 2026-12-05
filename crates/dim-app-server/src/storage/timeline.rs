@@ -1485,6 +1485,31 @@ impl Drop for Deleting {
     }
 }
 
+/// A creation handle taken across the `store.create` transaction.
+pub(crate) struct CreatedWorktreeReservation {
+    store: SessionStore,
+    id: uuid::Uuid,
+    owner: String,
+    creation: Option<WorktreeCreation>,
+}
+impl CreatedWorktreeReservation {
+    /// Keeps the handle consumed after a committed creation.
+    pub(crate) fn adopt(mut self) {
+        self.creation = None;
+    }
+}
+impl Drop for CreatedWorktreeReservation {
+    fn drop(&mut self) {
+        if let Some(creation) = self.creation.take() {
+            self.store
+                .creation_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(self.id, (self.owner.clone(), creation));
+        }
+    }
+}
+
 /// A directory a creation registered as being built. The creation's own task
 /// owns this: dropping it is what clears the path, so a caller that stops
 /// waiting for the creation does not clear it before the creation is over.
@@ -2617,8 +2642,13 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Settles a creation handle after `store.create` adopted the worktree.
-    pub(crate) fn consume_created_worktree(&self, id: uuid::Uuid, caller: &str) -> Result<()> {
+    /// Takes a creation handle for the duration of `store.create`; a failed
+    /// creation returns it to its caller, a successful one adopts it.
+    pub(crate) fn reserve_created_worktree(
+        &self,
+        id: uuid::Uuid,
+        caller: &str,
+    ) -> Result<CreatedWorktreeReservation> {
         let mut handles = self
             .creation_handles
             .lock()
@@ -2632,8 +2662,13 @@ impl SessionStore {
                 "the worktree creation belongs to another caller".into(),
             ));
         }
-        handles.remove(&id);
-        Ok(())
+        let (owner, creation) = handles.remove(&id).expect("the checked handle is present");
+        Ok(CreatedWorktreeReservation {
+            store: self.clone(),
+            id,
+            owner,
+            creation: Some(creation),
+        })
     }
 
     /// Lists the Session associations of a recorded directory. An unknown

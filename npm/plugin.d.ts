@@ -611,7 +611,7 @@ export interface SessionFiles {
   import(request: { sessionId: string; name: string; source: string }): Promise<StoredSessionFile>;
   read(request: { sessionId: string; fileId: string; offset: number }): Promise<{ data: string; eof: boolean }>;
   size(request: { sessionId: string; fileId: string }): Promise<number | bigint>;
-  register(request: { sessionId: string; path: string }): Promise<void>;
+  register(request: { sessionId: string; path: string }): Promise<{}>;
   owns(request: { sessionId: string; path: string }): Promise<{ owned: boolean }>;
   ownedPaths(request: { sessionId: string }): Promise<{ paths: string[] }>;
 }
@@ -664,7 +664,9 @@ export interface Store {
   sessionConfigText(request: { sessionId: string }): Promise<{ configText: string | null }>;
   sessionConfig(request: { sessionId: string }): Promise<{ config: SessionConfig | null }>;
   /** Prepare rows after admission, supported-version/configuration checks and protocol feature restrictions; caller initializes/publishes or rolls back. */
-  create(request: { sessionId: string; config: SessionConfig; agentId: string; protocolVersion: number; leaderSessionId: string | null; origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; worktree: (WorktreeDirectory & { subtree: string; source: string }) | null }): Promise<{}>;
+  create(request: { sessionId: string; config: SessionConfig; agentId: string; protocolVersion: number; leaderSessionId: string | null; origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; creationId?: string | null; worktree: (WorktreeDirectory & { subtree: string; source: string }) | null }): Promise<{}>;
+  beginWorktreeCreation(request: { root: string }): Promise<{ creationId: string }>;
+  removeCreatedWorktree(request: { creationId: string }): Promise<{}>;
   worktrees(request: {}): Promise<{ directories: (WorktreeDirectory & { lastUsedAtMs: number | null })[] }>;
   sessionsUnder(request: { root: string }): Promise<{ sessionIds: string[] }>;
   removeWorktreeDirectory(request: WorktreeDirectory): Promise<{ removed: boolean }>;

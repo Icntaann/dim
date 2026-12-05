@@ -370,6 +370,12 @@ impl HostDispatch for SessionStore {
                             subtree: worktree.subtree.into(),
                             source: worktree.source.into(),
                         });
+                        let reservation = match (p.creation_id, caller.as_deref()) {
+                            (Some(id), Some(caller)) => {
+                                Some(owner.reserve_created_worktree(id, caller)?)
+                            }
+                            _ => None,
+                        };
                         owner
                             .create_owned_session(
                                 &p.session_id,
@@ -381,8 +387,8 @@ impl HostDispatch for SessionStore {
                                 worktree,
                             )
                             .await?;
-                        if let (Some(id), Some(caller)) = (p.creation_id, caller.as_deref()) {
-                            owner.consume_created_worktree(id, caller)?;
+                        if let Some(reservation) = reservation {
+                            reservation.adopt();
                         }
                         json!({})
                     }

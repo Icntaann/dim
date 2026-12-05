@@ -55,7 +55,7 @@ test('packed plugin service types compile the author guide and enforce the publi
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SettingsResult, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, SessionMetadata, SessionMetadataResult, AuxiliaryModel, AuxiliaryReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
+import type { Settings, SettingsResult, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, SessionMetadataResult, AuxiliaryModel, AuxiliaryReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
 import type { ConfigureUpdate, InitialPromptConfiguration } from 'dimcode/branch-services.js';
 declare const initial: InitialPromptConfiguration;
@@ -75,7 +75,7 @@ void [initialReply, entryReply, bridgeInteger, configuredReply, invalidReply, cl
 declare const settings: Settings;
 declare const sessions: Sessions;
 declare const permissions: SessionPermissions;
-declare const metadata: SessionMetadata;
+declare const store: Store;
 declare const auxiliary: AuxiliaryModel;
 declare const files: PluginFiles;
 declare const tools: ToolRegistry;
@@ -194,11 +194,11 @@ void hub.publish({ source: 'example', type: 'example.ping', id: 'ping-3' });
 declare const hubError: EventHubErrorThrown;
 const hubCode: 'invalid_params' | 'invalid_event' | 'invalid_declaration' | 'duplicate_source' | 'no_caller_row' | 'unknown_source' | 'unknown_type' | 'too_large' | 'storage' | 'transport' | 'failed' | 'session_closed' | 'branch_missing' | 'branch_ended' | 'reloading' | 'rejected' | 'ambiguous' | 'publication_unknown' = hubError.code;
 void hubCode;
-void metadata.read({ sessionId: at.sessionId });
-const titled: Promise<SessionMetadataResult<{ revision: number }>> = metadata.setTitle({
+void store.title({ sessionId: at.sessionId });
+const titled: Promise<SessionMetadataResult<{ revision: number }>> = store.setTitle({
   sessionId: at.sessionId, expectedRevision: 0, title: { text: 'Notebook', source: 'manual' } });
 void titled;
-void metadata.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: null });
+void store.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: null });
 const titleReply: Promise<AuxiliaryReply> = auxiliary.complete({
   model: { providerId: 'provider', modelId: 'title' },
   request: { messages: [{ role: 'user', content: 'hello' }], maxOutputTokens: 32 },
@@ -219,9 +219,9 @@ void auxiliary.complete({ request: { messages: [] } });
 // @ts-expect-error the binding accepts one call object, not positional arguments.
 void auxiliary.complete({ providerId: 'provider', modelId: 'title' }, { messages: [] });
 // @ts-expect-error an omitted title is not a clear.
-void metadata.setTitle({ sessionId: at.sessionId, expectedRevision: 1 });
+void store.setTitle({ sessionId: at.sessionId, expectedRevision: 1 });
 // @ts-expect-error a title's source is auto or manual.
-void metadata.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: { text: 'x', source: 'user' } });
+void store.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: { text: 'x', source: 'user' } });
 const page: { data?: string | null; size: number | bigint; eof: boolean } =
   await files.read({ name: 'notebook/state.json', offset: 0, length: 64 });
 const transaction: Promise<unknown> = files.withLock(
