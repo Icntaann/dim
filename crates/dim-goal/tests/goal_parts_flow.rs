@@ -2312,7 +2312,10 @@ async fn a_storage_failure_keeps_its_owner_message_on_the_tool_path() {
         "fixture write failed".into(),
     ));
     let reported = env
-        .tool("main", json!({"status": "blocked", "summary": "still blocked"}))
+        .tool(
+            "main",
+            json!({"status": "blocked", "summary": "still blocked"}),
+        )
         .await;
     assert_eq!(reported.is_error, Some(true));
     assert_eq!(
@@ -2345,7 +2348,10 @@ async fn a_storage_failure_keeps_its_owner_answer_on_the_write_path() {
         error.code, -32603,
         "the write keeps the storage code: {error:?}"
     );
-    assert!(error.data.is_none(), "the write keeps the wire answer: {error:?}");
+    assert!(
+        error.data.is_none(),
+        "the write keeps the wire answer: {error:?}"
+    );
     assert_eq!(
         error.message, "Session operation failed",
         "the write keeps the storage answer: {error:?}"
@@ -2372,8 +2378,14 @@ async fn a_fault_keeps_its_owner_answer_on_the_write_path() {
         .goal("set", json!({"objective": "ship it"}))
         .await
         .expect_err("the fault answers a write");
-    assert_eq!(error.code, -32603, "the write keeps the fault code: {error:?}");
-    assert!(error.data.is_none(), "the write keeps the wire answer: {error:?}");
+    assert_eq!(
+        error.code, -32603,
+        "the write keeps the fault code: {error:?}"
+    );
+    assert!(
+        error.data.is_none(),
+        "the write keeps the wire answer: {error:?}"
+    );
     assert_eq!(
         error.message, "Session operation failed",
         "the write keeps the fault answer: {error:?}"
@@ -2397,7 +2409,10 @@ async fn a_fault_keeps_its_owner_message_on_the_tool_path() {
         "invalid business state",
     ));
     let reported = env
-        .tool("main", json!({"status": "blocked", "summary": "still blocked"}))
+        .tool(
+            "main",
+            json!({"status": "blocked", "summary": "still blocked"}),
+        )
         .await;
     assert_eq!(reported.is_error, Some(true));
     assert_eq!(
