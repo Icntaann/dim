@@ -2308,7 +2308,7 @@ impl Connection {
                 ));
             }
         };
-        let managed = rpc.ctx.get::<crate::worktrees::ManagedWorktrees>();
+        let managed = rpc.index.managed.clone();
         let (session, worktree) = rpc
             .index
             .create_with_worktree(

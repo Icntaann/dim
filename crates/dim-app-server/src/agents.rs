@@ -584,6 +584,8 @@ pub struct AgentIndex {
     /// The process loader Agents are instances of, and the root they are
     /// created from.
     loader: OnceLock<(Loader, Ctx)>,
+    /// The managed worktree owner, read once when this generation is built.
+    pub(crate) managed: Option<Arc<ManagedWorktrees>>,
     startup_timeout: Duration,
     records: Option<Arc<SessionStore>>,
     session_store: Option<Arc<SessionStore>>,
@@ -1512,10 +1514,7 @@ impl AgentIndex {
             }
         }
         if !page.sessions.is_empty()
-            && let Some(managed) = self
-                .ctx
-                .get()
-                .and_then(|ctx| ctx.get::<crate::worktrees::ManagedWorktrees>())
+            && let Some(managed) = &self.managed
         {
             let sessions: Vec<String> = page
                 .sessions
@@ -1970,7 +1969,7 @@ impl AgentIndex {
         cancel: &CancellationToken,
         mut launch: Option<LaunchKeyInput>,
     ) -> Result<(Session, Option<CreatedWorktree>), CreateSessionError> {
-        let managed = self.ctx.get().and_then(|ctx| ctx.get::<ManagedWorktrees>());
+        let managed = self.managed.clone();
         let worktree = match (request, &managed) {
             (Some(request), Some(managed)) => Some(
                 managed
@@ -3050,6 +3049,7 @@ impl DynPlugin for AgentsPlugin {
                 session_defaults: self.config.session_defaults.clone(),
                 ctx: OnceLock::from(ctx.clone()),
                 loader: OnceLock::from(((*loader).clone(), self.root.clone())),
+                managed: ctx.get::<ManagedWorktrees>(),
                 startup_timeout: self.config.startup_timeout,
                 records,
                 session_store,
