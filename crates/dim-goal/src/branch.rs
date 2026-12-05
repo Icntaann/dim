@@ -42,9 +42,10 @@ const CLOSING_GRACE: Duration = Duration::from_millis(250);
 /// One change Goal's callers ask for (D3). The branch part writes its trigger
 /// and the record that states it as one atomic batch, so the first model
 /// request a change drives already carries its record (R5). As `goalLine`'s
-/// `change` argument it is data: the Session part's validated command crosses
-/// the face unchanged (ADR 027). Each variant's `op` names the command the
-/// `session.goal` method of the same name writes.
+/// `change` argument it is data: the branch owner holds every caller to the
+/// command's text contract, so a routed call cannot write text the Session
+/// methods would refuse (ADR 027, #2607). Each variant's `op` names the
+/// command the `session.goal` method of the same name writes.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Change {
@@ -79,6 +80,51 @@ impl Change {
                 if *completed { "completed" } else { "blocked" },
                 summary,
             ),
+        }
+    }
+
+    /// The text constraint this change breaks, if any. The owner enforces it
+    /// before it writes, so every caller of `goalLine` meets the same rule
+    /// (#2607).
+    pub(crate) fn invalid(&self) -> Option<TextError> {
+        match self {
+            Self::Set { objective, .. } | Self::Edit { objective } => {
+                Self::objective_error(objective)
+            }
+            Self::Report { summary, .. } => Self::summary_error(summary),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn objective_error(objective: &str) -> Option<TextError> {
+        (!text::valid(objective, text::OBJECTIVE_LIMIT)).then_some(TextError::Objective)
+    }
+
+    pub(crate) fn summary_error(summary: &str) -> Option<TextError> {
+        (!text::valid(summary, text::SUMMARY_LIMIT)).then_some(TextError::Summary)
+    }
+}
+
+/// The command text constraint a change breaks (#2607). The owner states it as
+/// `InvalidInput`; the Session methods and the tool keep their own parameter
+/// answers for the same rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextError {
+    Objective,
+    Summary,
+}
+
+impl std::fmt::Display for TextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Objective => write!(
+                f,
+                "objective must be 1 to {} characters",
+                text::OBJECTIVE_LIMIT
+            ),
+            Self::Summary => {
+                write!(f, "summary must be 1 to {} characters", text::SUMMARY_LIMIT)
+            }
         }
     }
 }
@@ -581,8 +627,13 @@ impl Owner {
 
     /// Writes `change` for the Session part and the `goal_update` tool: the
     /// state record and the trigger as one atomic batch, the record first, so
-    /// the trigger's turn starts with the record already ahead of it (R5).
+    /// the trigger's turn starts with the record already ahead of it (R5). A
+    /// command whose text breaks the contract is refused here, before any
+    /// write, so every caller of `goalLine` meets the same rule (#2607).
     async fn change(self: &Arc<Self>, change: Change) -> Result<u64, AgentError> {
+        if let Some(error) = change.invalid() {
+            return Err(AgentError::InvalidInput(error.to_string()));
+        }
         let (reply, result) = tokio::sync::oneshot::channel();
         let owner = self.clone();
         self.tasks.spawn(async move {

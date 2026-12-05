@@ -334,7 +334,7 @@ ToolRegistry 即提供它（[Session 边界 A.5](../contracts/session-boundary.m
 | 结果 | `ToolResult.content`：`goal_update recorded: completed.` 或 `goal_update recorded: blocked.` 结果只确认写入；按折叠规则，该块成为当前状态（A15），[Pursuit](Pursuit.md) 的评审裁判下干活模型的 `completed` 除外，它是请求（A16）。错误只有参数错误 |
 | 风险类别 | `session`（只写分支输入）（A9） |
 | 提供范围 | 安装了 Goal 的装配中的每个 Session，所有角色（A9） |
-| 处理器 | 校验参数，经 `timelineContext.inputs` 在调用方分支（`ToolCall.branchId`）上把该变更的记录与触发器作为一个原子批次提交，等待提交后返回。它不读折叠结果。在追加之前取消则不写任何内容；一旦追加，写入保持有效 |
+| 处理器 | 校验参数，经 `timelineContext.inputs` 在调用方分支（`ToolCall.branchId`）上把该变更的记录与触发器作为一个原子批次提交，等待提交后返回；分支 owner 在写入前按同一文本约束再校验一次。它不读折叠结果。在追加之前取消则不写任何内容；一旦追加，写入保持有效 |
 
 ### A.2 Session 方法
 
@@ -348,7 +348,7 @@ ToolRegistry 即提供它（[Session 边界 A.5](../contracts/session-boundary.m
 | `session.goal.resume` | `{sessionId, branchId?}` | `{sequence}` | `resume`，Queue（A12） |
 | `session.goal.clear` | `{sessionId, branchId?}` | `{sequence}` | `clear`（退役 key），Append |
 
-`branchId` 默认为 `main`（A13）。回复中的 `sequence` 是变更触发器的序号，它在同一原子批次中紧跟在记录之后提交；客户端在分支事件的该序号处看到它的效果。写入类方法只校验自己的参数；变更起什么作用由 §2 的折叠规则决定（每个块成为其 key 的当前值），从不由方法决定。Rpc 从参数中读取 `sessionId` 并授权，经 `index.acquire` 解析 Session（若已卸载则恢复），再携带原始参数发送调用；处理器经 `timelineContext.inputs` 按 id 把该批次写入指定分支。
+`branchId` 默认为 `main`（A13）。回复中的 `sequence` 是变更触发器的序号，它在同一原子批次中紧跟在记录之后提交；客户端在分支事件的该序号处看到它的效果。写入类方法只校验自己的参数；分支 owner 在写入前按同一文本约束校验命令（非空、长度），所以共享路由的调用方也不依赖入口先校验。变更起什么作用由 §2 的折叠规则决定（每个块成为其 key 的当前值），从不由方法决定。Rpc 从参数中读取 `sessionId` 并授权，经 `index.acquire` 解析 Session（若已卸载则恢复），再携带原始参数发送调用；处理器经 `timelineContext.inputs` 按 id 把该批次写入指定分支。
 
 ### A.3 读取目标
 

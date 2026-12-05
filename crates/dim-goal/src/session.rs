@@ -4,8 +4,8 @@
 //! reads Goal's state to admit a change. `get` queries the committed Goal fields
 //! independently of the transcript window.
 
-use crate::branch::Change;
-use crate::text::{self, OBJECTIVE_LIMIT, SUMMARY_LIMIT};
+use crate::branch::{Change, TextError};
+use crate::text;
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
@@ -139,8 +139,9 @@ impl Owner {
     }
 
     /// A change method asks the branch part for the batch (record, trigger)
-    /// and replies with the trigger's sequence; it validates only its own
-    /// parameters and never reads the fold.
+    /// and replies with the trigger's sequence; it keeps its own parameter
+    /// answers and never reads the fold. The branch owner holds every caller
+    /// to the same text contract (#2607).
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let branch = self.branch_of(&params)?;
         // A change goes to a line that still takes one.
@@ -160,12 +161,12 @@ impl Owner {
             .ok_or_else(|| RpcError::invalid(format!("unknown method {method}")))?;
         let change = match op {
             "set" | "edit" => {
-                let objective =
-                    text_value(params.get("objective"), OBJECTIVE_LIMIT).ok_or_else(|| {
-                        RpcError::invalid(format!(
-                            "objective must be 1 to {OBJECTIVE_LIMIT} characters"
-                        ))
-                    })?;
+                let objective = params
+                    .get("objective")
+                    .and_then(Value::as_str)
+                    .filter(|objective| Change::objective_error(objective).is_none())
+                    .ok_or_else(|| RpcError::invalid(TextError::Objective.to_string()))?
+                    .to_owned();
                 if op == "edit" {
                     Change::Edit { objective }
                 } else {
@@ -266,12 +267,6 @@ fn named_branch(params: &Value) -> Result<Option<String>, RpcError> {
     }
 }
 
-fn text_value(value: Option<&Value>, limit: usize) -> Option<String> {
-    let value = value?.as_str()?;
-    let length = value.chars().count();
-    (length > 0 && value.trim() != "" && length <= limit).then(|| value.to_owned())
-}
-
 /// The `goal_update` tool (A.1): validate the parameters, ask the branch part
 /// for the (record, trigger) batch on the calling branch, and confirm the
 /// write.
@@ -288,7 +283,11 @@ impl ToolHandler for GoalUpdate {
     ) -> HostFuture<'_, ToolResult> {
         Box::pin(async move {
             let status = call.input.get("status").and_then(Value::as_str);
-            let summary = text_value(call.input.get("summary"), SUMMARY_LIMIT);
+            let summary = call
+                .input
+                .get("summary")
+                .and_then(Value::as_str)
+                .filter(|summary| Change::summary_error(summary).is_none());
             let (Some(status), Some(summary)) = (status, summary) else {
                 return Ok(ToolResult::error(text::TOOL_INVALID));
             };
@@ -297,7 +296,7 @@ impl ToolHandler for GoalUpdate {
             }
             let change = Change::Report {
                 completed: status == "completed",
-                summary,
+                summary: summary.to_owned(),
             };
             let written = serde_json::to_value(&change).expect("a change is data");
             match goal_line(&self.identity, &context.branch_id, "change", vec![written]).await {

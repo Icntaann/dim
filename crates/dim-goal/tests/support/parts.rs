@@ -23,8 +23,8 @@ use dim_agent_runtime::testing::SessionLines;
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, AgentError, BoxFuture, BranchLifecycle, BranchOptions, Dispatcher,
     Feature, LoopSnapshot, LoopState, MemoryTimelineStore, Names, PublishCallback, Session,
-    SessionConfig, StoredBranch, StoredEvent, Timeline, TimelineKey, TimelineQueryDirection,
-    TimelineStore, TimelineTrace,
+    SessionConfig, SessionScope, StoredBranch, StoredEvent, Timeline, TimelineKey,
+    TimelineQueryDirection, TimelineStore, TimelineTrace,
 };
 use dim_agent_types::{
     AgentEvent, BranchSource, DeltaData, EventKind, InputBlock, InputMessageData, InputMode,
@@ -1155,6 +1155,16 @@ impl Env {
         self.probe.timeline(branch)
     }
 
+    /// The Session's router: the handle a routed-face case calls a line's
+    /// service through.
+    pub fn scope(&self) -> Arc<SessionScope> {
+        self.host
+            .routed_session(self.session.id())
+            .expect("the Session's router")
+            .scope()
+            .clone()
+    }
+
     /// Commits one fact on `branch`, as the runtime would.
     pub fn emit(&self, branch: &str, kind: EventKind) -> Arc<AgentEvent> {
         self.timeline(branch)
@@ -1607,6 +1617,23 @@ impl Env {
             })
             .map(|event| event.id.clone())
             .collect()
+    }
+
+    /// Every stored fact on `branch`, oldest first, with the batch each ended.
+    pub async fn stored(&self, branch: &str) -> Vec<StoredEvent> {
+        let store = self.probe.store();
+        let key = TimelineKey {
+            session_id: self.session.id().to_owned(),
+            branch_id: branch.to_owned(),
+        };
+        let head = store.head(&key).await.expect("the branch's head");
+        if head == 0 {
+            return Vec::new();
+        }
+        store
+            .read(&key, 1..=head)
+            .await
+            .expect("the branch's facts")
     }
 
     /// Every fact on `branch`, oldest first, read from the store so an ended

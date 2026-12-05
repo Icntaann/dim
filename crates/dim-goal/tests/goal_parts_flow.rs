@@ -3,9 +3,9 @@
 //! storage and Settings, with the facts the Loop would write supplied by the
 //! test. Every expectation is a literal text or a written input.
 use crate::support;
-use dim_agent_runtime::SessionLines;
+use dim_agent_runtime::{LineCall, RouteError, SessionLines};
 
-use dim_agent_types::{BranchSource, EventKind, InputMode, ToolContent, ToolResult};
+use dim_agent_types::{BranchSource, EventKind, InputBlock, InputMode, ToolContent, ToolResult};
 use serde_json::json;
 use support::parts::*;
 
@@ -1965,6 +1965,173 @@ async fn a_get_caught_by_its_lines_end_reads_the_committed_goal() {
         read["goal"]["status"]["kind"],
         json!("paused"),
         "a read with no live owner applies the load mapping"
+    );
+    env.close().await;
+}
+
+/// The routed change boundary enforces the command's text contract: an
+/// invalid Set, Edit or Report is refused by the owner and leaves no record,
+/// trigger or business event; a valid command still writes the three as one
+/// batch (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_goal_line_refuses_invalid_change_text_and_writes_nothing() {
+    let env = Env::start().await;
+    let scope = env.scope();
+    for change in [
+        json!({"op": "set", "objective": "", "judge": "model"}),
+        json!({"op": "set", "objective": "   ", "judge": "model"}),
+        json!({"op": "set", "objective": "x".repeat(4001), "judge": "model"}),
+        json!({"op": "edit", "objective": ""}),
+        json!({"op": "edit", "objective": "x".repeat(4001)}),
+        json!({"op": "report", "completed": false, "summary": ""}),
+        json!({"op": "report", "completed": true, "summary": "x".repeat(2001)}),
+    ] {
+        let error = scope
+            .line_call(LineCall::new(
+                "main",
+                "goalLine",
+                "change",
+                vec![change.clone()],
+            ))
+            .await
+            .expect_err("the goal line refuses invalid text");
+        let RouteError::Owner { code, .. } = &error else {
+            panic!("the refusal crosses as the owner's failure: {change}: {error:?}");
+        };
+        assert_eq!(
+            code.as_deref(),
+            Some("InvalidInput"),
+            "the owner refuses {change}: {error:?}"
+        );
+    }
+
+    let writes = env.writes("main").await;
+    assert!(
+        !writes
+            .iter()
+            .any(|block| block.marker.starts_with("<dim-goal kind=\"state\"")),
+        "an invalid command writes no Goal record: {writes:#?}"
+    );
+    assert!(
+        !writes
+            .iter()
+            .any(|block| block.marker.starts_with("<dim-goal kind=\"goal\"")),
+        "an invalid command writes no trigger: {writes:#?}"
+    );
+    assert_eq!(
+        env.all_events("main")
+            .await
+            .iter()
+            .filter(|event| matches!(&event.kind, EventKind::Extension(data) if data.key() == "goal/state"))
+            .count(),
+        0,
+        "an invalid command writes no business state"
+    );
+
+    let reply = scope
+        .line_call(LineCall::new(
+            "main",
+            "goalLine",
+            "change",
+            vec![json!({
+                "op": "set",
+                "objective": "make the tests pass",
+                "judge": "model"
+            })],
+        ))
+        .await
+        .expect("the goal line takes a valid command")
+        .expect("the change answers its sequence");
+    let sequence: u64 = serde_json::from_value(reply).expect("the sequence is a number");
+    let stored = env.stored("main").await;
+    let record = stored
+        .iter()
+        .find(|record| {
+            matches!(&record.event.kind, EventKind::InputMessage(data)
+                if data.blocks.iter().any(|block| matches!(block, InputBlock::Raw { key: Some(key), .. } if key == "goal:state")))
+        })
+        .expect("the change writes its record");
+    let trigger = stored
+        .iter()
+        .find(|record| {
+            matches!(&record.event.kind, EventKind::InputMessage(data)
+                if matches!(data.blocks.first(), Some(InputBlock::Raw { text, .. }) if text.starts_with("<dim-goal kind=\"goal\" ")))
+        })
+        .expect("the change writes its trigger");
+    let business = stored
+        .iter()
+        .find(|record| {
+            matches!(&record.event.kind, EventKind::Extension(data) if data.key() == "goal/state")
+        })
+        .expect("the change writes its business state");
+    assert_eq!(
+        sequence, trigger.event.sequence,
+        "the reply names the trigger"
+    );
+    assert_eq!(
+        record.event.sequence + 1,
+        trigger.event.sequence,
+        "the record precedes the trigger"
+    );
+    assert_eq!(
+        trigger.event.sequence + 1,
+        business.event.sequence,
+        "the business state ends the batch"
+    );
+    assert_eq!(
+        record.batch_end, trigger.batch_end,
+        "record and trigger commit in one batch"
+    );
+    assert_eq!(
+        trigger.batch_end, business.batch_end,
+        "business state commits in the same batch"
+    );
+    env.close().await;
+}
+
+/// The Session method keeps its own answers for a changed command: the
+/// objective is checked before the judge, the code stays `invalid_params`, and
+/// a refused command writes nothing (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_goal_keeps_its_invalid_parameter_answers() {
+    let env = Env::start().await;
+    for (params, message) in [
+        (
+            json!({"objective": ""}),
+            "objective must be 1 to 4000 characters",
+        ),
+        (
+            json!({"objective": "   "}),
+            "objective must be 1 to 4000 characters",
+        ),
+        (
+            json!({"objective": "x".repeat(4001)}),
+            "objective must be 1 to 4000 characters",
+        ),
+        (
+            json!({"objective": "", "judge": "nope"}),
+            "objective must be 1 to 4000 characters",
+        ),
+        (
+            json!({"objective": "ship it", "judge": "nope"}),
+            "judge must be \"model\" or \"evaluator\"",
+        ),
+    ] {
+        let error = env
+            .goal("set", params.clone())
+            .await
+            .expect_err("the method refuses the parameters");
+        assert_eq!(error.code, -32602, "{params}: {error:?}");
+        assert_eq!(
+            error.data.as_ref().map(|data| data.app_error.as_str()),
+            Some("invalid_params"),
+            "{params}: {error:?}"
+        );
+        assert_eq!(error.message, message, "{params}");
+    }
+    assert!(
+        env.writes("main").await.is_empty(),
+        "a refused command writes nothing"
     );
     env.close().await;
 }
