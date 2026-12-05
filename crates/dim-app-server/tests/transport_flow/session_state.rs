@@ -315,8 +315,8 @@ async fn a_stopping_line_keeps_its_turn_until_the_end_clears_it() {
     server.join().await.unwrap();
 }
 
-/// Two turns in a row report their own identities: the second state notice
-/// names the second turn even though `running` stayed true across the switch.
+/// Two turns in a row, each after the line returned to idle, report their own
+/// identities: the second state notice names the second turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adjacent_turns_report_their_own_identities() {
     let held = HeldTool::default();
