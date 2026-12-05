@@ -2677,35 +2677,43 @@ impl SessionStore {
     /// Forgets a handle without running its cleanup, for the cleanup itself.
     pub(crate) fn forget_worktree_creation_handle(&self, id: uuid::Uuid) {
         self.forget_handed_over(id);
-        self.creation_revoked
+        let taken = self
+            .creation_handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id);
-        self.creation_handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
+            .remove(&id)
+            .is_none();
         self.creation_cleanups
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
+        if taken {
+            self.creation_revoked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id);
+        }
     }
 
     pub(crate) fn drop_worktree_creation_handle(&self, id: uuid::Uuid) {
         self.forget_handed_over(id);
-        self.creation_revoked
+        let taken = self
+            .creation_handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id);
-        self.creation_handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
+            .remove(&id)
+            .is_none();
         let cleanup = self
             .creation_cleanups
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
+        if taken {
+            self.creation_revoked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id);
+        }
         if let Some(cleanup) = cleanup {
             cleanup();
         }

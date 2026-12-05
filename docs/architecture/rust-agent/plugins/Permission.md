@@ -130,7 +130,7 @@ query failure denies; discovery unavailability preserves approval with its reaso
 
 For a file call, Permission resolves the call's path to the same canonical target
 the tool owner admitted and calls the service with the effective file access and the
-call's mode (`read` for `read`, `grep` and `glob`; `write` for `write` and
+call's mode (`title` for `read`, `grep` and `glob`; `write` for `write` and
 `edit`). It uses WorkspaceTools' `resolve_path` for both absolute and relative
 targets, so cwd, `~`, `..` and symlinks are settled before the query; a
 `grep` or `glob` without a path targets the Session cwd. A composition without
@@ -162,9 +162,9 @@ deny command rules and tool advice still decide a call under `full-access`.
 
 [Worktree access](../../../design/worktree-access.md) extends the workspace fact with Session-local,
 Git-verified roots. FileAccessFacts owns discovery, shared in-flight probes and root identities;
-its optional process dependency `worktreeAssociations` persists a repository/root and Session subtree
+its optional process dependency `store.associateWorktree` persists a repository/root and Session subtree
 atomically before publication. The port is the data face
-`worktreeAssociations.associate {sessionId, repository, root, subtree}` with the paths as UTF-8
+`store.associateWorktree {sessionId, repository, root, subtree}` with the paths as UTF-8
 strings; FileAccessFacts calls the same method in process. Without this port it keeps the original
 workspace boundary.
 The service reports discovery unavailability separately from failed ownership/grant reads: the former
