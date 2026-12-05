@@ -6,7 +6,7 @@ use crate::session_tree::ended_head;
 use crate::session_tree::lines;
 use crate::tree_protocol as wire;
 use crate::{mcp_identity, mcp_identity::ToolIdentities};
-use dim_agent_capabilities::approval::Approval;
+use dim_agent_capabilities::approval::ApprovalToolMetas;
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
 use dim_agent_capabilities::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, session_channel,
@@ -304,9 +304,10 @@ impl Forward {
                         .then(|| match &event.kind {
                             EventKind::ApprovalRequest(data) => self
                                 .session
-                                .service::<Approval>(branch_id)
+                                .get::<ApprovalToolMetas>(branch_id)
                                 .ok()
-                                .and_then(|approval| approval.tool_meta(&data.approval_id)),
+                                .flatten()
+                                .and_then(|metas| metas.get(&data.approval_id).cloned()),
                             _ => None,
                         })
                         .flatten();

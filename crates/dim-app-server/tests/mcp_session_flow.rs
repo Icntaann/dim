@@ -11,7 +11,7 @@ use dim_agent_capabilities::host_platform::{HostFacts, HostPlatform, ShellStatus
 use dim_agent_capabilities::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, MockTools},
-    approval::Approval,
+    approval::{Approval, ApprovalToolMetas},
     defaults,
     history::HistoryRenderer,
     host::*,
@@ -788,9 +788,13 @@ impl Env {
         })
         .await
         .expect("a tool call reaches Approval");
-        let approval = session.service::<Approval>("main").unwrap();
-        let meta = approval
-            .tool_meta(&approval_id)
+        let metas = session
+            .get::<ApprovalToolMetas>("main")
+            .unwrap()
+            .expect("the branch publishes approval tool identities");
+        let meta = metas
+            .get(&approval_id)
+            .cloned()
             .expect("the request records its tool");
         (approval_id, meta)
     }
