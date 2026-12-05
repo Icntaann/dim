@@ -9,8 +9,8 @@ use super::{
 use dim_agent_capabilities::{
     methods::{self, Interruption, MethodCall, MethodDecl, RpcError, SessionMethods},
     tool_registry::{
-        McpBindingOwner, ToolProvider, ToolProviderChanged, ToolRegistry, ToolSourceSet,
-        tool_provider_changes,
+        McpBindingOwner, McpToolProvenance, ToolProvider, ToolProviderChanged, ToolRegistry,
+        ToolSourceSet, tool_provider_changes,
     },
 };
 use dim_agent_runtime::{Names, SESSION_GROUP, SessionLifecycle, SessionScope};
@@ -496,13 +496,15 @@ impl DynPlugin for BindingPlugin {
                                                     stop.clone(),
                                                     files.clone(),
                                                     session_id.clone(),
-                                                    McpToolOrigin {
-                                                        source: McpToolSource::Temporary,
-                                                        server: name.clone(),
-                                                        tool: tool.name.clone(),
-                                                        owner: None,
+                                                    McpToolProvenance {
+                                                        origin: McpToolOrigin {
+                                                            source: McpToolSource::Temporary,
+                                                            server: name.clone(),
+                                                            tool: tool.name.clone(),
+                                                            owner: None,
+                                                        },
+                                                        owner: Some(owner.clone()),
                                                     },
-                                                    Some(owner.clone()),
                                                 )
                                             })
                                             .collect(),

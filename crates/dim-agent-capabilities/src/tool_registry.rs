@@ -128,6 +128,14 @@ impl McpBindingOwner {
     }
 }
 
+/// What an MCP handler was published from: its public origin and, for a
+/// temporary binding, the connection that supplied it.
+#[derive(Clone)]
+pub struct McpToolProvenance {
+    pub origin: McpToolOrigin,
+    pub owner: Option<McpBindingOwner>,
+}
+
 pub trait ToolHandler: Send + Sync + 'static {
     /// Resolve a filesystem write's target without effects before admission.
     fn resolve_write(&self, call: ToolCall, _: CancellationToken) -> HostFuture<'_, ToolCall> {

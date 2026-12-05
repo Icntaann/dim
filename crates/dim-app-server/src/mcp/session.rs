@@ -7,8 +7,8 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::{
     host::{HostError, HostFuture, ToolExecutionContext},
     tool_registry::{
-        ToolConcurrency, ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged,
-        ToolRegistry, ToolSourceSet, tool_provider_changes,
+        McpBindingOwner, McpToolProvenance, ToolConcurrency, ToolContribution, ToolHandler,
+        ToolProvider, ToolProviderChanged, ToolRegistry, ToolSourceSet, tool_provider_changes,
     },
 };
 use dim_agent_runtime::{
@@ -819,13 +819,15 @@ async fn discover(
                                         owner.stopped.clone(),
                                         owner.files.clone(),
                                         owner.session_id.clone(),
-                                        McpToolOrigin {
-                                            source: tool_source(source),
-                                            server: id.clone(),
-                                            tool: tool.name.clone(),
+                                        McpToolProvenance {
+                                            origin: McpToolOrigin {
+                                                source: tool_source(source),
+                                                server: id.clone(),
+                                                tool: tool.name.clone(),
+                                                owner: None,
+                                            },
                                             owner: None,
                                         },
-                                        None,
                                     )
                                 })
                                 .collect(),
@@ -1033,8 +1035,7 @@ pub(super) fn contribution(
     stopped: CancellationToken,
     files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
     session_id: String,
-    origin: McpToolOrigin,
-    owner: Option<dim_agent_capabilities::tool_registry::McpBindingOwner>,
+    provenance: McpToolProvenance,
 ) -> Arc<ToolContribution> {
     let mut hash = Sha256::new();
     hash.update((id.len() as u64).to_be_bytes());
@@ -1067,8 +1068,7 @@ pub(super) fn contribution(
             connection,
             original: tool.name.clone(),
             read_only: tool.read_only,
-            origin,
-            owner,
+            provenance,
             stopped,
         }),
     })
@@ -1083,16 +1083,15 @@ struct McpToolHandler {
     /// The server's own `annotations.readOnlyHint`. It is a hint, so it orders
     /// this handler's calls and never relaxes the call's risk.
     read_only: bool,
-    origin: McpToolOrigin,
-    owner: Option<dim_agent_capabilities::tool_registry::McpBindingOwner>,
+    provenance: McpToolProvenance,
     stopped: CancellationToken,
 }
 impl ToolHandler for McpToolHandler {
     fn mcp_origin(&self) -> Option<McpToolOrigin> {
-        Some(self.origin.clone())
+        Some(self.provenance.origin.clone())
     }
-    fn mcp_owner(&self) -> Option<dim_agent_capabilities::tool_registry::McpBindingOwner> {
-        self.owner.clone()
+    fn mcp_owner(&self) -> Option<McpBindingOwner> {
+        self.provenance.owner.clone()
     }
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
         if self.read_only {
