@@ -682,7 +682,7 @@ export interface Store {
   addGrant(request: { sessionId: string; path: string; kind: 'file' | 'dir'; mode: 'read' | 'write' }): Promise<{}>;
   removeGrant(request: { sessionId: string; path: string }): Promise<{}>;
   grants(request: { sessionId: string }): Promise<{ grants: { path: string; kind: 'file' | 'dir'; mode: 'read' | 'write' }[] }>;
-  setSessionLanguage(request: { sessionId: string; language: import('./branch-services.js').ReplyLanguage | null }): Promise<{}>;
+  setLanguage(request: { sessionId: string; language: import('./branch-services.js').ReplyLanguage | null }): Promise<{}>;
   creationRecord(request: { sessionId: string }): Promise<{ origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; leaderSessionId: string | null }>;
   owner(request: { sessionId: string }): Promise<{ agentId: string | null }>;
   hasRecords(request: { sessionId: string }): Promise<{ exists: boolean }>;
@@ -693,9 +693,9 @@ export interface Store {
   sessionConfigText(request: { sessionId: string }): Promise<{ configText: string | null }>;
   sessionConfig(request: { sessionId: string }): Promise<{ config: SessionConfig | null }>;
   /** Prepare rows after admission, supported-version/configuration checks and protocol feature restrictions; caller initializes/publishes or rolls back. */
-  createOwnedSession(request: { sessionId: string; config: SessionConfig; agentId: string; protocolVersion: number; leaderSessionId: string | null; origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; worktree: (WorktreeDirectory & { subtree: string; source: string }) | null }): Promise<{}>;
-  worktreeDirectories(request: {}): Promise<{ directories: (WorktreeDirectory & { lastUsedAtMs: number | null })[] }>;
-  sessionsUnderWorkspace(request: { root: string }): Promise<{ sessionIds: string[] }>;
+  create(request: { sessionId: string; config: SessionConfig; agentId: string; protocolVersion: number; leaderSessionId: string | null; origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; worktree: (WorktreeDirectory & { subtree: string; source: string }) | null }): Promise<{}>;
+  worktrees(request: {}): Promise<{ directories: (WorktreeDirectory & { lastUsedAtMs: number | null })[] }>;
+  sessionsUnder(request: { root: string }): Promise<{ sessionIds: string[] }>;
   removeWorktreeDirectory(request: WorktreeDirectory): Promise<{ removed: boolean }>;
   worktreeUsages(request: WorktreeDirectory): Promise<{ usages: { sessionId: string; subtree: string }[] }>;
   /** Each given Session's recorded managed-worktree creation, with its canonical source workspace; Sessions without one are absent. */

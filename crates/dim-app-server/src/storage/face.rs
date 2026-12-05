@@ -18,6 +18,7 @@ enum Request {
     AddGrant(Grant),
     RemoveGrant(Path),
     Grants(Session),
+    #[serde(rename = "setLanguage")]
     SetSessionLanguage(Language),
     CreationRecord(Session),
     Owner(Session),
@@ -25,8 +26,11 @@ enum Request {
     Delete(Session),
     Fork(Fork),
     SessionConfigText(Session),
+    #[serde(rename = "create")]
     CreateOwnedSession(Box<Create>),
+    #[serde(rename = "worktrees")]
     WorktreeDirectories(Empty),
+    #[serde(rename = "sessionsUnder")]
     SessionsUnderWorkspace(Root),
     RemoveWorktreeDirectory(Directory),
     WorktreeUsages(Directory),
@@ -154,10 +158,10 @@ impl HostDispatch for SessionStore {
         Some(json!({
             "sessionConfig":"async", "query":"async", "catalog":"async",
             "addGrant":"async", "removeGrant":"async", "grants":"async",
-            "setSessionLanguage":"async", "creationRecord":"async", "owner":"async",
+            "setLanguage":"async", "creationRecord":"async", "owner":"async",
             "hasRecords":"async", "delete":"async", "fork":"async",
-            "sessionConfigText":"async", "createOwnedSession":"async",
-            "worktreeDirectories":"async", "sessionsUnderWorkspace":"async",
+            "sessionConfigText":"async", "create":"async",
+            "worktrees":"async", "sessionsUnder":"async",
             "removeWorktreeDirectory":"async", "worktreeUsages":"async", "worktreeOrigins":"async", "removeWorktree":"async",
             "removeUnregisteredDirectory":"async"
         }))
