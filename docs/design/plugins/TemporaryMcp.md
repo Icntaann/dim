@@ -59,7 +59,13 @@ tool name readable; an original within that share stays whole. Permission rules 
 former opaque minting still govern the same tool, whose old spelling is purely
 derived from the same identity
 ([tool contributions §7](../../architecture/rust-agent/tool-contributions.md#7-动态工具来源),
-[session boundary A.5](../contracts/session-boundary.md#a5-tool-contribution)). Tool definitions, calls, result conversion, cancellation
+[session boundary A.5](../contracts/session-boundary.md#a5-tool-contribution)).
+A legal configured entry id can be the same string as a temporary binding's full
+id (`temporary:<uuid>:<name>`), so both entry points can publish one
+`(server id, original tool name)` under different names. While both are bound,
+the shared old spelling selects neither handler for a saved allow or an exact
+Hook, an explicit deny keeps matching the literal spelling, and detaching the
+binding restores the configured entry's rules. Tool definitions, calls, result conversion, cancellation
 and list-change observation reuse existing MCP implementation. Schemas follow
 the shared [tool declaration contract](../contracts/session-boundary.md#a5-tool-contribution),
 including composition nodes without a `type`. Static headers

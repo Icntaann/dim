@@ -39,7 +39,7 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     num::NonZeroU64,
     path::Path,
@@ -1067,9 +1067,9 @@ enum Job {
     ToolResults {
         trigger: u64,
         data: ToolResultData,
-        /// The delegated declarations the call's request pinned, read where
-        /// the result entered the part.
-        delegated: Vec<ToolDefinition>,
+        /// Every declaration the call's request pinned, visible and
+        /// delegated, read where the result entered the part.
+        bound: Vec<ToolDefinition>,
     },
     Stop {
         trigger: u64,
@@ -1117,6 +1117,42 @@ fn alias(
         ("grep", _) => vec!["Grep".into()],
         _ => Vec::new(),
     }
+}
+
+/// The aliases every declaration in `tools` selects. Declarations are
+/// de-duplicated by tool name; an MCP identity carried by more than one name
+/// yields no alias for any of them, so a saved matcher in either former
+/// spelling cannot select another handler of the same identity.
+fn tool_aliases<'a>(
+    tools: impl IntoIterator<Item = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>)>,
+) -> HashMap<String, Vec<String>> {
+    let mut declarations = Vec::new();
+    let mut seen = HashSet::new();
+    for tool in tools {
+        if seen.insert(tool.0) {
+            declarations.push(tool);
+        }
+    }
+    let mut owners: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
+    for (name, _, server, original) in &declarations {
+        if let (Some(server), Some(original)) = (server, original) {
+            owners.entry((server, original)).or_default().insert(name);
+        }
+    }
+    declarations
+        .into_iter()
+        .filter_map(|(name, risk, server, original)| {
+            if let (Some(server), Some(original)) = (server, original)
+                && owners
+                    .get(&(server, original))
+                    .is_some_and(|owners| owners.len() > 1)
+            {
+                return None;
+            }
+            let values = alias(name, risk, server, original);
+            (!values.is_empty()).then(|| (name.to_owned(), values))
+        })
+        .collect()
 }
 
 /// The branch's live approval runs, by approval id. `fold` registers a run
@@ -1236,7 +1272,7 @@ impl Branch {
             } => Some(value),
             _ => unreachable!("optional tool alias string"),
         };
-        let mut aliases = HashMap::new();
+        let mut tools = Vec::new();
         for (((name, risk), server), original) in
             names.into_iter().zip(risks).zip(servers).zip(originals)
         {
@@ -1246,32 +1282,34 @@ impl Branch {
             else {
                 unreachable!("tool name")
             };
-            let values = alias(
-                &name,
-                text(risk).as_deref(),
-                text(server).as_deref(),
-                text(original).as_deref(),
-            );
-            if !values.is_empty() {
-                aliases.insert(name, values);
-            }
+            tools.push((name, text(risk), text(server), text(original)));
         }
-        Ok(Some(aliases))
+        Ok(Some(tool_aliases(tools.iter().map(
+            |(name, risk, server, original)| {
+                (
+                    name.as_str(),
+                    risk.as_deref(),
+                    server.as_deref(),
+                    original.as_deref(),
+                )
+            },
+        ))))
     }
 
     /// The aliases of the declarations bound to `request_id`: the request
     /// persisted the tools it declared and the configuration revision it was
     /// prepared from with its `model/call`, so a tool-list refresh while the
     /// call is in flight keeps every saved matcher on the declaration it
-    /// bound. `delegated` adds the declarations the request delegated to a
-    /// Code Mode program: its `model/call` records only the tools the model
-    /// was offered, while a child call may name any delegated one. `None`
-    /// when no such record reaches `through`.
+    /// bound. `bound` adds every declaration the request pinned, visible and
+    /// delegated: its `model/call` records only the tools the model was
+    /// offered, while a child call may name any delegated one and a `before`
+    /// hook may have narrowed the visible list. `None` when no such record
+    /// reaches `through`.
     async fn bound_aliases(
         &self,
         request_id: &str,
         through: u64,
-        delegated: &[ToolDefinition],
+        bound: &[ToolDefinition],
     ) -> dim_agent_runtime::Result<Option<HashMap<String, Vec<String>>>> {
         let reply = self
             .timeline
@@ -1336,16 +1374,9 @@ impl Branch {
             Some(configuration) => self.configured_tools(&configuration, through).await?,
             None => None,
         };
-        let mut aliases = HashMap::new();
-        for tool in tools
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .chain(delegated)
-            .chain(declared.as_deref().unwrap_or_default())
-        {
-            let values = alias(
-                &tool.name,
+        fn fields(tool: &ToolDefinition) -> (&str, Option<&str>, Option<&str>, Option<&str>) {
+            (
+                tool.name.as_str(),
                 tool.risk.as_deref(),
                 tool.metadata
                     .as_ref()
@@ -1353,12 +1384,17 @@ impl Branch {
                 tool.metadata
                     .as_ref()
                     .and_then(|metadata| metadata.mcp_original_tool_name.as_deref()),
-            );
-            if !values.is_empty() {
-                aliases.entry(tool.name.clone()).or_insert(values);
-            }
+            )
         }
-        Ok(Some(aliases))
+        Ok(Some(tool_aliases(
+            tools
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(fields)
+                .chain(bound.iter().map(fields))
+                .chain(declared.as_deref().unwrap_or_default().iter().map(fields)),
+        )))
     }
 
     /// The tool declarations of the `context/configured` a request names: the
@@ -1425,10 +1461,10 @@ impl Branch {
         &self,
         request_id: Option<&str>,
         trigger: u64,
-        delegated: &[ToolDefinition],
+        bound: &[ToolDefinition],
     ) -> dim_agent_runtime::Result<Option<HashMap<String, Vec<String>>>> {
         if let Some(request_id) = request_id
-            && let Some(aliases) = self.bound_aliases(request_id, trigger, delegated).await?
+            && let Some(aliases) = self.bound_aliases(request_id, trigger, bound).await?
         {
             return Ok(Some(aliases));
         }
@@ -1836,17 +1872,16 @@ impl Branch {
     }
 
     fn fold(self: &Arc<Self>, event: AgentEvent) {
-        // The delegated declarations the call's request pinned: a Code Mode
-        // child result or approval arrives while its outer call still holds
-        // the request's binding, so the snapshot is read where the event
-        // enters the part rather than from the later drain.
-        let delegated = match &event.kind {
-            EventKind::ToolResult(data) => {
-                self.binding.delegated_definitions(&data.request_id).ok()
-            }
+        // Every declaration the call's request pinned, visible and
+        // delegated: a Code Mode child result or approval arrives while its
+        // outer call still holds the request's binding, so the snapshot is
+        // read where the event enters the part rather than from the later
+        // drain.
+        let bound = match &event.kind {
+            EventKind::ToolResult(data) => self.binding.bound_definitions(&data.request_id).ok(),
             EventKind::ApprovalRequest(data) => match &data.source {
                 BranchSource::Tool { request_id, .. } => {
-                    self.binding.delegated_definitions(request_id).ok()
+                    self.binding.bound_definitions(request_id).ok()
                 }
                 _ => None,
             },
@@ -1878,7 +1913,7 @@ impl Branch {
             EventKind::ToolResult(data) => Some(Job::ToolResults {
                 trigger: event.sequence,
                 data,
-                delegated: delegated.unwrap_or_default(),
+                bound: bound.unwrap_or_default(),
             }),
             EventKind::ApprovalRespond(data) => {
                 self.pending.cancel(&data.approval_id);
@@ -1892,14 +1927,14 @@ impl Branch {
                 let cancel = self.pending.register(&data.approval_id, &self.cancel);
                 let owner = self.clone();
                 let trigger = event.sequence;
-                let delegated = delegated.unwrap_or_default();
+                let bound = bound.unwrap_or_default();
                 self.tasks.spawn(async move {
                     let id = data.approval_id.clone();
                     if !owner.lifecycle.activated().await {
                         owner.pending.finish(&id);
                         return;
                     }
-                    let result = owner.approval(data, trigger, cancel, delegated).await;
+                    let result = owner.approval(data, trigger, cancel, bound).await;
                     owner.pending.finish(&id);
                     if let Err(error) = result
                         && !owner.cancel.is_cancelled()
@@ -1931,8 +1966,8 @@ impl Branch {
                 Job::ToolResults {
                     trigger,
                     data,
-                    delegated,
-                } => self.post_tools(trigger, data, &delegated).await,
+                    bound,
+                } => self.post_tools(trigger, data, &bound).await,
                 Job::Stop { trigger, start } => self.stop(trigger, start).await,
             };
             if let Err(error) = result
@@ -1999,7 +2034,7 @@ impl Branch {
         self: &Arc<Self>,
         trigger: u64,
         data: ToolResultData,
-        delegated: &[ToolDefinition],
+        bound: &[ToolDefinition],
     ) -> dim_agent_runtime::Result<()> {
         let Some(call_event_id) = data.call_event_id else {
             return Ok(());
@@ -2078,7 +2113,7 @@ impl Branch {
             .map(|call| (call.id, (call.name, call.input)))
             .collect();
         let aliases = self
-            .tool_aliases(Some(&data.request_id), trigger, delegated)
+            .tool_aliases(Some(&data.request_id), trigger, bound)
             .await?;
         let mut blocks = Vec::new();
         for item in results {
@@ -2191,7 +2226,7 @@ impl Branch {
         data: ApprovalRequestData,
         trigger: u64,
         cancel: CancellationToken,
-        delegated: Vec<ToolDefinition>,
+        bound: Vec<ToolDefinition>,
     ) -> dim_agent_runtime::Result<()> {
         if cancel.is_cancelled() {
             return Ok(());
@@ -2209,7 +2244,7 @@ impl Branch {
             BranchSource::Tool { request_id, .. } => Some(request_id.as_str()),
             _ => None,
         };
-        let aliases = self.tool_aliases(request_id, trigger, &delegated).await?;
+        let aliases = self.tool_aliases(request_id, trigger, &bound).await?;
         let alias = self.alias(&aliases, &data.call.name);
         let runs = approval_point(
             &self.runtime,
@@ -2262,11 +2297,11 @@ impl Branch {
             BranchSource::Tool { request_id, .. } => Some(request_id.as_str()),
             _ => None,
         };
-        let delegated = request_id
-            .and_then(|request_id| self.binding.delegated_definitions(request_id).ok())
+        let bound = request_id
+            .and_then(|request_id| self.binding.bound_definitions(request_id).ok())
             .unwrap_or_default();
         let aliases = self
-            .tool_aliases(request_id, trigger, &delegated)
+            .tool_aliases(request_id, trigger, &bound)
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
         let alias = self.alias(&aliases, &request.call.name);

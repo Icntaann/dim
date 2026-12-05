@@ -4,9 +4,14 @@
 //! and widget lookups written against it still recognize the same tool. Both
 //! are pure functions of `(full id, original tool name)`: the full id carries
 //! the temporary binding's uuid, so two bindings of one server never collide.
+//! `legacy_alias` classifies the former spelling by how many current
+//! declarations carry the MCP identity it derives: only a unique handler owns
+//! it, while a shared identity makes it ambiguous.
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use dim_agent_types::ToolDefinition;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 /// The registry's `valid_tool_name` ceiling (`tool-contributions` §7, session
 /// boundary A.5) and the strictest provider constraint.
@@ -96,6 +101,77 @@ pub fn legacy(id: &str, original: &str) -> String {
         "mcp_{label}_{}",
         URL_SAFE_NO_PAD.encode(digest(id, original))
     )
+}
+
+/// The former spelling an MCP registration answers to, by the ownership of its
+/// `(mcpServerId, mcpOriginalToolName)` identity among the declarations that
+/// can reach it. `Unique` carries the spelling a saved grant and an exact Hook
+/// may select; `Ambiguous` carries the same literal spelling because both
+/// handlers derive it, and no grant or Hook may select either through it. An
+/// explicit deny still reads the spelling in both cases.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyAlias {
+    None,
+    Unique(String),
+    Ambiguous(String),
+}
+
+impl LegacyAlias {
+    /// The literal former spelling, whichever way its identity is owned.
+    pub(crate) fn spelling(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Unique(spelling) | Self::Ambiguous(spelling) => Some(spelling),
+        }
+    }
+
+    /// The former spelling when one handler owns its identity.
+    pub(crate) fn unique(&self) -> Option<&str> {
+        match self {
+            Self::Unique(spelling) => Some(spelling),
+            Self::None | Self::Ambiguous(_) => None,
+        }
+    }
+}
+
+/// The former spelling `definition` answers to among `declarations`, counting
+/// distinct `tool.name`s per MCP identity: one name owns the spelling, two or
+/// more names share it and make it ambiguous. A declaration repeated across
+/// the slices a request pinned counts once.
+pub(crate) fn legacy_alias<'a>(
+    definition: &ToolDefinition,
+    declarations: impl IntoIterator<Item = &'a ToolDefinition>,
+) -> LegacyAlias {
+    let Some(metadata) = definition.metadata.as_ref() else {
+        return LegacyAlias::None;
+    };
+    let (Some(server), Some(original)) = (
+        metadata.mcp_server_id.as_deref(),
+        metadata.mcp_original_tool_name.as_deref(),
+    ) else {
+        return LegacyAlias::None;
+    };
+    let mut owners = HashSet::new();
+    owners.insert(definition.name.as_str());
+    for other in declarations {
+        if other.name == definition.name {
+            continue;
+        }
+        let Some(metadata) = other.metadata.as_ref() else {
+            continue;
+        };
+        if metadata.mcp_server_id.as_deref() == Some(server)
+            && metadata.mcp_original_tool_name.as_deref() == Some(original)
+        {
+            owners.insert(other.name.as_str());
+        }
+    }
+    let alias = legacy(server, original);
+    if owners.len() > 1 {
+        LegacyAlias::Ambiguous(alias)
+    } else {
+        LegacyAlias::Unique(alias)
+    }
 }
 
 /// Whether `name` has the shape `legacy` mints: `mcp_<label>_<43 base64url>`

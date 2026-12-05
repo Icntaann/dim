@@ -5431,3 +5431,439 @@ async fn a_tool_the_hook_removed_is_not_suggested() {
     );
     env.close().await;
 }
+
+/// A configured entry whose id equals a temporary binding's full id publishes
+/// a second handler for the same `(mcpServerId, mcpOriginalToolName)`. In both
+/// publication orders the saved allow and the exact Hooks in the former
+/// spellings select neither handler, an explicit saved deny still denies both,
+/// and detaching one restores the remaining handler's saved rules. Ordinary
+/// configured and temporary tools keep their names and their own rules.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_legacy_mcp_identity_is_unauthorized_until_one_handler_leaves() {
+    use dim_agent_capabilities::approval::Approval;
+    use dim_agent_capabilities::mcp_names;
+    use dim_agent_capabilities::permission::Permission;
+    use dim_app_server::hooks_settings::{HooksSettingsPlugin, install as install_hook_sources};
+
+    async fn call(env: &Env, session: &Session, name: &str) -> usize {
+        let approval = session.service::<Approval>("main").unwrap();
+        let answered = Arc::new(Mutex::new(Vec::new()));
+        let watcher = {
+            let approval = approval.clone();
+            let answered = answered.clone();
+            tokio::spawn(async move {
+                loop {
+                    let mut pending = Vec::new();
+                    approval.replay(|request| pending.push(request.approval_id.clone()));
+                    for id in pending {
+                        if answered.lock().unwrap().contains(&id) {
+                            continue;
+                        }
+                        let _ = approval.respond(&id, ApprovalDecision::Allow).await;
+                        answered.lock().unwrap().push(id);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        env.turn(
+            session,
+            Action::Call {
+                pause: false,
+                name: Some(name.to_owned()),
+            },
+        )
+        .await;
+        watcher.abort();
+        let _ = watcher.await;
+        answered.lock().unwrap().len()
+    }
+
+    let facts = HostFacts::from_process(ShellStatus::Available(
+        dim_agent_capabilities::host_platform::ExecShellRuntime {
+            executable_path: "/bin/sh".into(),
+            edition: dim_agent_capabilities::host_platform::ShellEdition::Sh,
+            source: dim_agent_capabilities::host_platform::ShellSource::Login,
+            output_encoding: dim_agent_capabilities::host_platform::OutputEncoding::Utf8,
+        },
+    ))
+    .unwrap();
+    let platform = testing::platform_with(facts);
+    let first_binding = "0b7c2a10-4f6e-4c1e-9a6d-2f5a1c8e7d31";
+    let shared = format!("temporary:{first_binding}:alpha");
+    let client_binding = "5d3e9a42-7c11-4b8a-8f60-1e2d3c4b5a69";
+    let client_id = format!("temporary:{client_binding}:client");
+    let configured_by_id = shared.clone();
+    let env = Env::with_config_protected(
+        |builder, _| {
+            builder.plugin(|names| Ok(Box::new(HooksSettingsPlugin::new(names, None)?)));
+            install_hook_sources(builder, None);
+            dim_agent_capabilities::hooks::install(builder);
+        },
+        move |url, _| {
+            let mut servers = serde_json::Map::new();
+            servers.insert("docs".into(), configuration(url, "one"));
+            servers.insert(configured_by_id.clone(), configuration(url, "one"));
+            json!({"mcpServers": servers})
+        },
+        BTreeSet::new(),
+        Some(platform),
+    )
+    .await;
+    let hooks_file = env.home.join("hooks.json");
+    let project = env.home.join("project");
+    let mark = |path: &Path, label: &str| format!("printf '{label}\\n' >> '{}'", path.display());
+    let group = |matcher: &str, commands: Vec<String>| json!({"matcher": matcher, "hooks": commands.into_iter().map(|command| json!({"type": "command", "command": command})).collect::<Vec<_>>()});
+    let deny = r#"printf '%s' '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"legacy spelling selected"}}'"#;
+    let allow = r#"printf '%s' '{"hookSpecificOutput":{"decision":{"behavior":"allow"}}}'"#;
+    let write_hooks = |groups: Value| {
+        std::fs::write(&hooks_file, json!({"hooks": groups}).to_string()).unwrap();
+    };
+
+    let former = mcp_names::legacy(&shared, "lookup/item");
+    let docs_allow = mcp_names::legacy("docs", "lookup/item");
+    let client_allow = mcp_names::legacy(&client_id, "lookup/item");
+    let policy = PermissionPolicy {
+        preset: PermissionPreset::WorkspaceWrite,
+        allowed_tools: vec![former.clone(), docs_allow.clone(), client_allow.clone()],
+        disallowed_tools: Vec::new(),
+    };
+    let session = env
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: project.to_string_lossy().into(),
+                tools: Some(vec![]),
+                permission_policy: policy.clone(),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let permission = session.service::<Permission>("main").unwrap();
+    let mut version = 0;
+    ready(&session).await;
+    ready_server(&session, &shared).await;
+
+    // Order one: the configured entry is published, then the temporary
+    // binding whose full id is the same string.
+    temporary(
+        &session,
+        "session.mcp_temporary.attach",
+        json!({"bindingId":first_binding,"servers":{"alpha":configuration(&env.url, "temporary")}}),
+    )
+    .await
+    .unwrap();
+    temporary(
+        &session,
+        "session.mcp_temporary.attach",
+        json!({"bindingId":client_binding,"servers":{"client":configuration(&env.url, "temporary")}}),
+    )
+    .await
+    .unwrap();
+
+    let claude = format!("mcp__{shared}__lookup/item");
+    let (pre, claude_mark, docs_mark) = (
+        project.join("pre-shared-configured"),
+        project.join("claude-shared-configured"),
+        project.join("claude-docs-control"),
+    );
+    write_hooks(json!({
+        "PreToolUse": [
+            group(&former, vec![deny.to_owned()]),
+            group(&former, vec![mark(&pre, "pre")]),
+            group(&claude, vec![mark(&claude_mark, "claude")]),
+            group("mcp__docs__lookup/item", vec![mark(&docs_mark, "docs")]),
+        ],
+        "PermissionRequest": [group(&former, vec![allow.to_owned()])],
+    }));
+
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    let tools = request.tools.as_deref().unwrap();
+    let identity = |tool: &ToolDefinition| {
+        tool.metadata.as_ref().is_some_and(|metadata| {
+            metadata.mcp_server_id.as_deref() == Some(shared.as_str())
+                && metadata.mcp_original_tool_name.as_deref() == Some("lookup/item")
+        })
+    };
+    let names: std::collections::HashSet<&str> = tools
+        .iter()
+        .filter(|tool| identity(tool))
+        .map(|tool| tool.name.as_str())
+        .collect();
+    let configured_name = mcp_names::mint(&shared, &shared, "lookup/item");
+    let bound_name = mcp_names::mint("alpha", &shared, "lookup/item");
+    assert_eq!(names.len(), 2, "both handlers are published: {names:?}");
+    assert!(names.contains(configured_name.as_str()), "{names:?}");
+    assert!(names.contains(bound_name.as_str()), "{names:?}");
+    assert_ne!(configured_name, bound_name);
+    let docs_name = mcp_names::mint("docs", "docs", "lookup/item");
+    let client_name = mcp_names::mint("client", &client_id, "lookup/item");
+    assert!(tools.iter().any(|tool| tool.name == docs_name));
+    assert!(tools.iter().any(|tool| tool.name == client_name));
+
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &session, &configured_name).await,
+        1,
+        "the saved allow must not grant the configured handler while the identity is shared"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    assert!(results(&session).await.last().unwrap().contains("one:8"));
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &session, &bound_name).await,
+        1,
+        "the saved allow must not grant the temporary handler while the identity is shared"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    assert!(
+        results(&session)
+            .await
+            .last()
+            .unwrap()
+            .contains("temporary:8")
+    );
+    assert!(
+        !pre.exists(),
+        "the exact former spelling selected a handler"
+    );
+    assert!(
+        !claude_mark.exists(),
+        "the Claude spelling selected a handler"
+    );
+
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &session, &docs_name).await,
+        0,
+        "an unshared identity keeps its saved allow"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    assert!(
+        docs_mark.exists(),
+        "the exact Hook still selects the unshared identity"
+    );
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &session, &client_name).await,
+        0,
+        "a temporary binding keeps its own saved allow"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    assert!(
+        results(&session)
+            .await
+            .last()
+            .unwrap()
+            .contains("temporary:8")
+    );
+
+    version = permission
+        .update(
+            version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: vec![docs_allow.clone(), client_allow.clone()],
+                disallowed_tools: vec![former.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(call(&env, &session, &configured_name).await, 0);
+    assert!(
+        results(&session)
+            .await
+            .last()
+            .unwrap()
+            .contains("is disallowed by the permission policy")
+    );
+    assert_eq!(call(&env, &session, &bound_name).await, 0);
+    assert!(
+        results(&session)
+            .await
+            .last()
+            .unwrap()
+            .contains("is disallowed by the permission policy")
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before);
+
+    temporary(
+        &session,
+        "session.mcp_temporary.detach",
+        json!({"bindingId":first_binding}),
+    )
+    .await
+    .unwrap();
+    version = permission.update(version, policy.clone()).await.unwrap();
+    let (pre_restored, claude_restored) = (
+        project.join("pre-shared-configured-restored"),
+        project.join("claude-shared-configured-restored"),
+    );
+    write_hooks(json!({
+        "PreToolUse": [
+            group(&former, vec![mark(&pre_restored, "pre")]),
+            group(&claude, vec![mark(&claude_restored, "claude")]),
+        ],
+    }));
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &session, &configured_name).await,
+        0,
+        "the saved allow grants the remaining handler again"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    assert!(
+        pre_restored.exists(),
+        "the exact former spelling selects the remaining handler again"
+    );
+    assert!(
+        claude_restored.exists(),
+        "the Claude spelling selects the remaining handler again"
+    );
+
+    // Order two: the temporary binding is published, then the configured
+    // entry whose id is the same string.
+    let second_binding = "c8b4d6e2-1a37-4f59-b0c2-7d9e5a3f1b84";
+    let later = format!("temporary:{second_binding}:alpha");
+    let later_former = mcp_names::legacy(&later, "lookup/item");
+    let later_claude = format!("mcp__{later}__lookup/item");
+    let mut policy_b = policy.clone();
+    policy_b.allowed_tools.push(later_former.clone());
+    version = permission.update(version, policy_b.clone()).await.unwrap();
+    temporary(
+        &session,
+        "session.mcp_temporary.attach",
+        json!({"bindingId":second_binding,"servers":{"alpha":configuration(&env.url, "temporary")}}),
+    )
+    .await
+    .unwrap();
+    let mut servers = serde_json::Map::new();
+    servers.insert("docs".into(), configuration(&env.url, "one"));
+    servers.insert(shared.clone(), configuration(&env.url, "one"));
+    servers.insert(later.clone(), configuration(&env.url, "one"));
+    std::fs::write(
+        env.home.join("mcp.json"),
+        json!({"mcpServers": servers}).to_string(),
+    )
+    .unwrap();
+    session
+        .session_service::<McpSession>()
+        .unwrap()
+        .refresh()
+        .unwrap();
+    ready_server(&session, &later).await;
+
+    let (later_pre, later_mark) = (
+        project.join("pre-shared-temporary-first"),
+        project.join("claude-shared-temporary-first"),
+    );
+    write_hooks(json!({
+        "PreToolUse": [
+            group(&later_former, vec![deny.to_owned()]),
+            group(&later_former, vec![mark(&later_pre, "pre")]),
+            group(&later_claude, vec![mark(&later_mark, "claude")]),
+        ],
+        "PermissionRequest": [group(&later_former, vec![allow.to_owned()])],
+    }));
+
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    let tools = request.tools.as_deref().unwrap();
+    let later_names: std::collections::HashSet<&str> = tools
+        .iter()
+        .filter(|tool| {
+            tool.metadata.as_ref().is_some_and(|metadata| {
+                metadata.mcp_server_id.as_deref() == Some(later.as_str())
+                    && metadata.mcp_original_tool_name.as_deref() == Some("lookup/item")
+            })
+        })
+        .map(|tool| tool.name.as_str())
+        .collect();
+    let later_configured = mcp_names::mint(&later, &later, "lookup/item");
+    let later_bound = mcp_names::mint("alpha", &later, "lookup/item");
+    assert_eq!(later_names.len(), 2, "{later_names:?}");
+    assert!(later_names.contains(later_configured.as_str()));
+    assert!(later_names.contains(later_bound.as_str()));
+
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &session, &later_configured).await,
+        1,
+        "the saved allow must not grant the later configured handler"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    assert!(results(&session).await.last().unwrap().contains("one:8"));
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &session, &later_bound).await,
+        1,
+        "the saved allow must not grant the later temporary handler"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    assert!(
+        results(&session)
+            .await
+            .last()
+            .unwrap()
+            .contains("temporary:8")
+    );
+    assert!(!later_pre.exists(), "a former spelling selected a handler");
+    assert!(!later_mark.exists(), "a Claude spelling selected a handler");
+
+    let mut later_policy = policy.clone();
+    later_policy.allowed_tools = vec![docs_allow.clone(), client_allow.clone()];
+    later_policy.disallowed_tools = vec![later_former.clone()];
+    version = permission.update(version, later_policy).await.unwrap();
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(call(&env, &session, &later_configured).await, 0);
+    assert!(
+        results(&session)
+            .await
+            .last()
+            .unwrap()
+            .contains("is disallowed by the permission policy")
+    );
+    assert_eq!(call(&env, &session, &later_bound).await, 0);
+    assert!(
+        results(&session)
+            .await
+            .last()
+            .unwrap()
+            .contains("is disallowed by the permission policy")
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before);
+
+    temporary(
+        &session,
+        "session.mcp_temporary.detach",
+        json!({"bindingId":second_binding}),
+    )
+    .await
+    .unwrap();
+    permission.update(version, policy_b).await.unwrap();
+    let (later_pre_restored, later_mark_restored) = (
+        project.join("pre-shared-temporary-first-restored"),
+        project.join("claude-shared-temporary-first-restored"),
+    );
+    write_hooks(json!({
+        "PreToolUse": [
+            group(&later_former, vec![mark(&later_pre_restored, "pre")]),
+            group(&later_claude, vec![mark(&later_mark_restored, "claude")]),
+        ],
+    }));
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &session, &later_configured).await,
+        0,
+        "the saved allow grants the later remaining handler again"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    assert!(later_pre_restored.exists());
+    assert!(later_mark_restored.exists());
+    env.close().await;
+}

@@ -44,8 +44,9 @@ Each one maps onto Agents' existing Session creation and admission (`AgentIndex`
   starter branch's current policy, which is the `PermissionState` folded from `permission/changed` facts. Without a
   starter, the bound is the host's Session defaults and a request that names no policy is read-only. The cap matches
   spellings exactly. A grant written before the readable minting still meets the tool through the legacy alias at
-  admission, in the child as in the starter, and never meets a contribution that merely occupies the spelling; an
-  explicit deny keeps its literal name, so it still matches a registration that literally occupies that spelling.
+  admission, in the child as in the starter, and never meets a contribution that merely occupies the spelling; a
+  legacy identity shared by two handlers grants neither through the alias until one is withdrawn. An explicit deny
+  keeps its literal name, so it still matches a registration that literally occupies that spelling.
   Agents applies the cap before creation, through `SessionConfig.permission_policy`.
 - **Input.** Input is the line's own operation, `timelineContext.input`, reached through `sessions.call`
   ([#2027](https://github.com/arcships/dim/issues/2027)). It commits `input/message` and replies
@@ -219,7 +220,9 @@ still meets the same registered tool at admission through the legacy alias: the 
 identity, never the spelling's shape, so a lookalike that merely shares the digest is not an alias, a grant in the
 legacy spelling never matches by name — a contribution that merely occupies it is granted only by its own rules or
 the preset — while an explicit deny keeps its literal name as well, so an ambiguous rule stays an effective deny,
-and the rule meets the registration in any Session whose policy carries it, starter or child. When one side carries the legacy
+and the rule meets the registration in any Session whose policy carries it, starter or child. Two declarations that
+carry the same `(mcpServerId, mcpOriginalToolName)` share that identity: while both are bound, the legacy alias
+grants neither and selects neither at an exact Hook; withdrawing one restores the other's alias. When one side carries the legacy
 spelling and the other the current one, neither spelling intersects; that entry is left out and the child falls
 back to the preset for the tool. Without a starter, `cap` binds the host's Session defaults and matches
 spellings exactly. The effective policy carries the spellings as written, never a translated name.

@@ -10,6 +10,7 @@
 //! not replayed.
 use crate::{
     host::HostError,
+    mcp_names::LegacyAlias,
     permission::{Decision, Permission, PermissionState},
     session_broadcast::AttentionSource,
 };
@@ -134,17 +135,17 @@ impl Approval {
     }
 
     /// `admit` for a call whose tool contribution the executor pinned when
-    /// its request was bound: `pinned_legacy` is the alias that
-    /// contribution's metadata derives (or `None` for no MCP binding), so the
-    /// decision chain never reads the registry again — a rotation during
-    /// admission or while approval is pending cannot unbind a saved rule
-    /// from the registration it governs.
+    /// its request was bound: `pinned_legacy` is the former spelling the
+    /// request's own declarations derive (or `LegacyAlias::None` when the
+    /// contribution has no MCP binding), so the decision chain never reads the
+    /// registry again — a rotation during admission or while approval is
+    /// pending cannot unbind a saved rule from the registration it governs.
     pub(crate) async fn admit_pinned(
         &self,
         call: AdmitCall,
         risk: Option<&str>,
         cancel: CancellationToken,
-        pinned_legacy: Option<String>,
+        pinned_legacy: LegacyAlias,
     ) -> Result<(), HostError> {
         self.admit_inner(call, risk, cancel, Some(pinned_legacy))
             .await
@@ -155,7 +156,7 @@ impl Approval {
         call: AdmitCall,
         risk: Option<&str>,
         cancel: CancellationToken,
-        pinned: Option<Option<String>>,
+        pinned: Option<LegacyAlias>,
     ) -> Result<(), HostError> {
         let mut policies = self.policy.subscribe();
         let mut dispatched = self.dispatcher.watch();

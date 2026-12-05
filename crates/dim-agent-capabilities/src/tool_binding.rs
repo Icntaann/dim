@@ -278,6 +278,46 @@ impl ToolBinding {
         })
     }
 
+    /// Every declaration the request pinned, visible and delegated, sorted by
+    /// name: the set its Hooks read to decide an MCP identity's ownership.
+    pub(crate) fn bound_definitions(
+        &self,
+        request_id: &str,
+    ) -> Result<Vec<ToolDefinition>, String> {
+        self.definitions_where(request_id, |_, _| true)
+    }
+
+    /// The former opaque spelling `name` answers to in the request's pinned
+    /// declarations: the tools it bound plus every declaration of the source
+    /// sets it pinned that the registry still offers. A withdrawn source stays
+    /// held only by an older adopted configuration and can no longer be
+    /// called, so it does not make the identity ambiguous. The rest is fixed
+    /// when the request is bound, so a rotation during admission, a pending
+    /// approval or a `before` hook that narrowed the visible set cannot change
+    /// which handler owns the spelling.
+    pub(crate) fn legacy_alias(
+        &self,
+        request_id: &str,
+        name: &str,
+    ) -> crate::mcp_names::LegacyAlias {
+        let state = self.state.lock().unwrap();
+        let Some(snapshot) = state.snapshots.get(request_id) else {
+            return crate::mcp_names::LegacyAlias::None;
+        };
+        let Some(tool) = snapshot.tools.get(name) else {
+            return crate::mcp_names::LegacyAlias::None;
+        };
+        let current = self.registry.sources();
+        let declarations = snapshot.tools.values().map(|tool| &tool.definition).chain(
+            snapshot
+                ._sets
+                .iter()
+                .filter(|set| current.iter().any(|current| Arc::ptr_eq(current, set)))
+                .flat_map(|set| set.tools.iter().map(|tool| &tool.definition)),
+        );
+        crate::mcp_names::legacy_alias(&tool.definition, declarations)
+    }
+
     fn definitions_where(
         &self,
         request_id: &str,

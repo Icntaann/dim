@@ -15,7 +15,7 @@ Agents 的稳定目录还提供生成的只读服务 `sessionPermissions`：`per
 Agents 提供进程服务 `sessions`，让任何语言的进程插件都能像 Collaboration 那样启动和驱动 Session。方法为 `launch`、`exists`、`history`、`defaultBranchId`、`delete` 和 `call`；线上的输入、查找、停止、空闲与撤回经 `call` 到达线自己的数据面，每个都映射到 Agents 现有的 Session 创建与准入（`AgentIndex`）和公共 Session 门面。`delete` 转交给 S5c 的 `AgentIndex::delete`，撤回是分支的 `inputQueue.withdraw`。
 
 - **形态。** 一个具名进程服务 `sessions`，没有实例 key。它是 `host_key("sessions")` 上的 `dyn HostDispatch`，像 `pluginFiles` 一样经服务目录跨语言共享。由 Agents 中从不重载的目录部分提供，每次调用时查找 Agents 索引，因此使用方从不随索引重载（#35）。
-- **启动。** `launch` 创建非交互 Session。它的权限策略是请求的策略，以启动方分支的当前策略为上限。当前策略由 `permission/changed` 事实折叠为 `PermissionState`。没有启动方时，上限是宿主的 Session 默认值，而不带策略的请求为 read-only。`cap` 按拼写精确匹配。改名前保存的旧 allow 规则在准入时经旧别名命中同一工具，在子会话与启动方中同样成立，且不会命中只是字面占用该拼写的注册；显式 deny 保留字面名，仍对字面同名注册生效。Agents 在创建前经 `SessionConfig.permission_policy` 施加上限。
+- **启动。** `launch` 创建非交互 Session。它的权限策略是请求的策略，以启动方分支的当前策略为上限。当前策略由 `permission/changed` 事实折叠为 `PermissionState`。没有启动方时，上限是宿主的 Session 默认值，而不带策略的请求为 read-only。`cap` 按拼写精确匹配。改名前保存的旧 allow 规则在准入时经旧别名命中同一工具，在子会话与启动方中同样成立，且不会命中只是字面占用该拼写的注册；同一 MCP 身份被两个处理器共同持有时，旧别名不放行任何一方，撤销一方后恢复。显式 deny 保留字面名，仍对字面同名注册生效。Agents 在创建前经 `SessionConfig.permission_policy` 施加上限。
 - **输入。** 输入是线自己的操作 `timelineContext.input`，经 `sessions.call` 调用（[#2027](https://github.com/arcships/dim/issues/2027)）。它提交 `input/message`，在提交时回复 `InputWrite {event, written}`，早于发布；接着要读历史的调用方先用 `timelineContext.waitPublished(event.sequence)` 等待。线对每个 `submissionId` 只接受一次：重复提交不写入，回复第一条输入并带 `written: false`。按 `submissionId` 的 `timelineContext.lookup` 读同一个索引，不写入。
 - **存在。** `exists` 回答某个 Session id 是否仍存在：`false` 表示已被删除，已关闭但可恢复的 Session 为 `true`。它从不取得或恢复 Session，因此对空闲卸载没有影响，也不写入任何东西。
 - **空闲。** `idle` 就是线的 `timelineContext.idle`，经 `sessions.call` 调用：Loop 没有未结束的 turn，没有等待发布的事件，分发已追到尾部。待处理的审批或提问会让 turn 保持未结束，因此调用方用 `stop` 给等待设上限。
@@ -156,7 +156,7 @@ spike 改变了三处设计：服务由谁提供（第 5 条）、生命周期�
                             或该方为 full-access），去掉 disallowed
 ```
 
-`cap` 按拼写精确匹配，没有任何拼写改写。改名前保存的规则在准入时经旧别名命中同一注册工具：别名只读注册自己的身份，从不按拼写形状推断，只是恰好共享摘要的仿冒名不是别名，旧拼写里的允许从不按名字命中——只是字面占用该拼写的注册只按它自己的规则或预设获得允许——而显式拒绝同时保留字面名，歧义规则因此仍是生效的拒绝；策略携带这条规则的任何会话（启动方或子会话）中都同样成立。一侧写旧拼写、另一侧写当前名时，两个拼写都不相交，该项被扣下，子会话对该工具按预设决定。没有启动方时，上限是宿主的 Session 默认值，`cap` 按拼写精确匹配。生效策略带的是写下的拼写，从不带改写后的名字。
+`cap` 按拼写精确匹配，没有任何拼写改写。改名前保存的规则在准入时经旧别名命中同一注册工具：别名只读注册自己的身份，从不按拼写形状推断，只是恰好共享摘要的仿冒名不是别名，旧拼写里的允许从不按名字命中——只是字面占用该拼写的注册只按它自己的规则或预设获得允许——而显式拒绝同时保留字面名，歧义规则因此仍是生效的拒绝；策略携带这条规则的任何会话（启动方或子会话）中都同样成立。同一 `(mcpServerId, mcpOriginalToolName)` 被两个现行声明共同持有时，旧别名不归任一方：旧 allow 不命中两者，旧拼写精确 Hook 也不选中任何一方，撤销一方后恢复。一侧写旧拼写、另一侧写当前名时，两个拼写都不相交，该项被扣下，子会话对该工具按预设决定。没有启动方时，上限是宿主的 Session 默认值，`cap` 按拼写精确匹配。生效策略带的是写下的拼写，从不带改写后的名字。
 
 目前的宿主上限：产品与 API-key 配置为 workspace-write；开发宿主为 read-only，并允许 `echo` 与 `wait`（[main.rs](../../../../crates/dim-app-server/src/main.rs)）。上限从不比任一方更宽（第 2 条）。只列在一方 `allowedTools` 中的工具，按较低的预设决定。列出它的一方预设较低时，这比逐点取最小更严：逐点最小会按另一方的预设决定。
 

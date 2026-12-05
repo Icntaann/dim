@@ -476,6 +476,20 @@ impl ToolRegistry {
         let set = sources.current.get(&format!("{CONTRIBUTED}:{name}"))?;
         set.tools.first().cloned()
     }
+    /// The former opaque spelling `name` answers to, by how many current
+    /// declarations carry the MCP identity it belongs to. `None` when the
+    /// name is not declared; one declaration owns the spelling, while a
+    /// second handler for the same identity makes it ambiguous, so a saved
+    /// grant cannot select either.
+    pub(crate) fn legacy_alias(&self, name: &str) -> crate::mcp_names::LegacyAlias {
+        self.refresh();
+        let sources = self.sources.lock().unwrap();
+        let declared = self.declared(&sources);
+        let Some(definition) = declared.iter().find(|tool| tool.name == name) else {
+            return crate::mcp_names::LegacyAlias::None;
+        };
+        crate::mcp_names::legacy_alias(definition, declared.iter())
+    }
     /// The current sets, by key.
     pub fn sources(&self) -> Vec<Arc<ToolSourceSet>> {
         self.sources

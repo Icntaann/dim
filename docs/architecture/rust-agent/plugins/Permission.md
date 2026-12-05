@@ -48,15 +48,19 @@ process/network/unclassified risks, `workspace-write` allows workspace writes an
 asking for the rest, and `full-access` runs every call without asking. Tool lists refine that,
 one name at a time; they never lift an explicit deny, a file check or process isolation.
 
-A rule matches the call's exact tool name, or the legacy minted spelling the registration of that tool is bound
-to: when the registration carries MCP identity metadata, the former opaque spelling is derived from that identity,
-so a rule written before the readable minting governs the same tool. Derivation reads the registration, never the
-name's shape: a lookalike that merely shares the digest answers only to its own rules. The two directions read the
-shape differently. A grant written in the former opaque shape never matches by name, so a contribution that
-merely occupies that spelling is granted only by its own rules or falls back to the preset. A deny keeps its
-literal name as well: where a stored rule's origin is ambiguous, the compatibility path keeps an existing deny
-effective, in an ordinary Session and in a child Session that kept the rule verbatim. In a composition without a
-registry, or for a name nothing registered, only the exact spelling matches.
+A rule matches the call's exact tool name, or the legacy minted spelling derived from the MCP identity of the
+tool's registration, while one handler owns that identity: when the registration carries MCP identity metadata,
+the former opaque spelling is derived from that identity, so a rule written before the readable minting governs
+the same tool. Derivation reads the registration, never the name's shape: a lookalike that merely shares the
+digest answers only to its own rules. Two declarations that carry the same `(mcpServerId, mcpOriginalToolName)`
+share that identity: while both are bound, a grant in the former opaque spelling matches neither, so it cannot
+select the other handler. An explicit deny keeps the literal spelling in both cases: where a stored rule's
+origin is ambiguous, the compatibility path keeps an existing deny effective, in an ordinary Session and in a
+child Session that kept the rule verbatim. Once one handler is withdrawn, the next request sees the remaining
+one as the unique owner again. The two directions read the shape differently. A grant written in the former
+opaque shape never matches by name, so a contribution that merely occupies that spelling is granted only by its
+own rules or falls back to the preset. In a composition without a registry, or for a name nothing registered,
+only the exact spelling matches.
 
 The type ignores keys it does not name. Policies written while ADR 017's `fileAccess` and
 `toolApproval` existed still load, with those keys dropped: nothing compares or migrates them, and
@@ -81,13 +85,15 @@ targets. Neither is an injected dependency, so their absence does not gate the
 part.
 
 For an unpinned call (`Permission::check`, `decide`, `Approval::admit`), `S:ToolRegistry` is looked up when
-the call is decided: it binds the call's name to the MCP identity whose legacy minted spelling a rule may
-carry (above). Without it the exact spelling alone matches, as it does for a name nothing registered; a
-grant in the former opaque shape never matches by name, with or without a registry, while a deny still
-matches the literal name.
-The admission of a call the executor has pinned a contribution for takes the legacy spelling
-once from that pinned contribution's metadata instead, and the initial decision, a pending approval's
-re-checks and the retries all use it without consulting the registry again.
+the call is decided: it classifies the call's name by the ownership of its MCP identity among the current
+declared tools (above), so one handler derives the legacy minted spelling a rule may carry while two or more
+share the identity and derive no grant. Without it the exact spelling alone matches, as it does for a name
+nothing registered; a grant in the former opaque shape never matches by name, with or without a registry, while
+a deny still matches the literal name.
+The admission of a call the executor has pinned a contribution for takes the classification from the
+declarations its request bound instead — the tools it declared and the source sets it pinned that the registry
+still offers — and the initial decision, a pending approval's re-checks and the retries all use it without
+consulting the registry again.
 
 ### Tool advice
 

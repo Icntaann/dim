@@ -712,7 +712,7 @@ async fn admit(
     } else {
         call
     };
-    let pinned_legacy = crate::permission::metadata_legacy(tool.definition.metadata.as_ref());
+    let pinned_legacy = binding.legacy_alias(&context.request_id, &call.name);
     approval
         .admit_pinned(
             AdmitCall {

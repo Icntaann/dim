@@ -15,6 +15,7 @@ use crate::{
     file_access::FileAccessFacts,
     host::{CancelledFn, HostError, HostFuture, call_until_cancelled},
     host_platform::HostPlatform,
+    mcp_names::LegacyAlias,
     tool_registry::ToolRegistry,
     workspace_tools::files::{Access, canonical_prefix, resolve_path},
 };
@@ -214,47 +215,21 @@ pub struct Permission {
 }
 
 /// The former opaque spelling the tool registered under `name` answers to,
-/// when that registration is bound to an MCP server and original tool. The
-/// alias comes from the contribution's own metadata, never from the name's
-/// shape, so a rule written before the readable minting governs only the
-/// tool it was written for. `None` is no alias: a name nothing registered,
-/// a tool that is not an MCP contribution, or a composition without a
-/// registry, and none of those can answer a legacy rule — the rule never
-/// matches by name either, so nothing without the metadata answers it. Only
-/// the unpinned
-/// public path derives the alias here, from the registry of the moment; an
-/// admission decides from the spelling its pinned contribution derives
-/// instead (`metadata_legacy`), so a rotation mid-admission cannot rebind it.
-fn legacy_alias(registry: Option<&Arc<ToolRegistry>>, name: &str) -> Option<String> {
-    let registry = registry?;
-    let metadata = registry
-        .fixed(name)
-        .or_else(|| registry.contributed(name))
-        .or_else(|| {
-            registry
-                .sources()
-                .iter()
-                .flat_map(|set| set.tools.iter().cloned())
-                .find(|tool| tool.definition.name == name)
-        })?
-        .definition
-        .metadata
-        .clone()?;
-    let server = metadata.mcp_server_id?;
-    let original = metadata.mcp_original_tool_name?;
-    Some(crate::mcp_names::legacy(&server, &original))
-}
-
-/// The former opaque spelling of the registration this metadata belongs to,
-/// or `None` when it is not bound to an MCP server and original tool. The
-/// admission path derives it once from the contribution pinned to the call,
-/// so a registry rotation during admission or while approval is pending
-/// cannot swap the identity a saved rule was matched against.
-pub(crate) fn metadata_legacy(metadata: Option<&dim_agent_types::ToolMetadata>) -> Option<String> {
-    let metadata = metadata?;
-    let server = metadata.mcp_server_id.as_deref()?;
-    let original = metadata.mcp_original_tool_name.as_deref()?;
-    Some(crate::mcp_names::legacy(server, original))
+/// by its MCP identity's ownership among the current declarations. The alias
+/// comes from the contribution's own metadata, never from the name's shape,
+/// so a rule written before the readable minting governs only the tool it was
+/// written for. `None` is no alias: a name nothing declares, a tool that is
+/// not an MCP contribution, or a composition without a registry, and none of
+/// those can answer a legacy rule — the rule never matches by name either,
+/// so nothing without the metadata answers it. Only the unpinned public path
+/// reads the registry of the moment here; an admission decides from the
+/// spelling its pinned request snapshot derives instead, so a rotation
+/// mid-admission cannot rebind it.
+fn legacy_alias(registry: Option<&Arc<ToolRegistry>>, name: &str) -> LegacyAlias {
+    match registry {
+        Some(registry) => registry.legacy_alias(name),
+        None => LegacyAlias::None,
+    }
 }
 #[rutis::service]
 impl Permission {
@@ -316,7 +291,7 @@ impl Permission {
         source: &BranchSource,
         risk: Option<&str>,
         cancel: &CancellationToken,
-        pinned: &Option<Option<String>>,
+        pinned: &Option<LegacyAlias>,
     ) -> Result<ToolAdmission, HostError> {
         let decision = self.decide_pinned(call, risk, cancel, pinned).await?;
         let own = match decision {
@@ -388,17 +363,17 @@ impl Permission {
 
     /// `decide` with the legacy alias the caller's binding pins: the outer
     /// `None` is the unpinned form that reads the registry of the moment, a
-    /// `Some` carries the alias the pinned contribution's metadata derives
-    /// (or `None` inside when that contribution has no MCP binding). One
-    /// admission decides every step, recheck and retry from the same pinned
-    /// spelling, so a registry rotation mid-admission cannot unbind a saved
-    /// rule from the registration it governs.
+    /// `Some` carries the ownership of the identity the pinned request
+    /// snapshot holds (`LegacyAlias::None` when the tool has no MCP binding).
+    /// One admission decides every step, recheck and retry from the same
+    /// pinned spelling, so a registry rotation mid-admission cannot unbind a
+    /// saved rule from the registration it governs.
     pub(crate) async fn decide_pinned(
         &self,
         call: &ApprovalCallData,
         risk: Option<&str>,
         cancel: &CancellationToken,
-        pinned: &Option<Option<String>>,
+        pinned: &Option<LegacyAlias>,
     ) -> Result<Decision, HostError> {
         let category = Risk::of(risk);
         let write = category == Risk::Write;
@@ -452,19 +427,20 @@ impl Permission {
         // unless the spelling itself has the former opaque shape: that shape
         // is reserved for the identity a registration derives, so a
         // contribution that merely occupies it is granted only by its own
-        // rules. The former opaque spelling its registration is bound to
-        // governs the call through the alias; nothing else does, however
-        // close its spelling.
-        let aliases = legacy.as_deref();
+        // rules. The former opaque spelling governs the call through the
+        // alias only while one handler owns that identity; a second handler
+        // makes it ambiguous and neither one is granted through it.
+        let alias = legacy.spelling();
+        let unique = legacy.unique();
         let matches_allow = |item: &String| {
             (item == name && !crate::mcp_names::is_legacy_spelling(item))
-                || Some(item.as_str()) == aliases
+                || Some(item.as_str()) == unique
         };
         // A deny keeps its literal name as well: where a stored rule's origin
         // is ambiguous the compatibility path keeps an existing deny
         // effective, in an ordinary Session and in a child that kept the rule
         // verbatim, instead of letting the call fall through to the preset.
-        let matches_deny = |item: &String| item == name || Some(item.as_str()) == aliases;
+        let matches_deny = |item: &String| item == name || Some(item.as_str()) == alias;
         if policy.disallowed_tools.iter().any(matches_deny) {
             return Ok(Decision::Deny {
                 reason: format!("Tool `{name}` is disallowed by the permission policy"),
@@ -904,10 +880,10 @@ fn matches(rule: &CommandRule, command: &str) -> bool {
 /// `allowedTools`, then the preset by risk; `disallowedTools` comes first.
 /// `matches_allow` is the caller's grant match: the exact call name (never a
 /// spelling of the former opaque shape, which only the identity alias may
-/// answer) and one legacy spelling — the spelling the admission's pinned
-/// contribution derives, or the one the registry derives on the unpinned
-/// public path. A deny is matched separately, where the literal name keeps
-/// deciding even in that shape.
+/// answer) and, while one handler owns the identity, its legacy spelling —
+/// from the admission's pinned request or the registry on the unpinned public
+/// path. A deny is matched separately, where the literal name keeps deciding
+/// even in that shape.
 fn decide(
     policy: &PermissionPolicy,
     name: &str,
