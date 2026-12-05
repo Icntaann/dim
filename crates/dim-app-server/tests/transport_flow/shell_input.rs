@@ -1120,11 +1120,111 @@ impl Shell {
     }
     /// `session` adds to the `session.create` params.
     async fn launch_with(session: Value) -> Self {
-        Self::launch_with_model(
-            session,
-            Arc::new(dim_agent_capabilities::adapters::EchoModel),
+        Self::launch_unloading(session, ServerConfig::default().idle_unload_after, None).await
+    }
+    /// As [`Self::launch_with`], with `grace` as the idle unload grace period.
+    async fn launch_unloading(
+        session: Value,
+        grace: Duration,
+        session_typescript: Option<dim_app_server::session_typescript::SessionTypeScriptConfig>,
+    ) -> Self {
+        let home = PathBuf::from("/tmp").join(format!("dsh-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&home)
+            .unwrap();
+        let work = home.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let target = home.join("rust");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&target)
+            .unwrap();
+        set_shell(&target, "/bin/sh");
+        let models = Arc::new(
+            dim_agent_aimux::AimuxModels::from_config(
+                serde_json::from_value::<dim_agent_aimux::config::ModelConfigFile>(json!({
+                    "defaultModel": {"providerId": "local", "modelId": "mock"},
+                    "providers": [{"id": "local", "kind": "openai-compatible",
+                        "baseUrl": "https://model.example/v1", "models": [{"id": "mock", "contextWindow": 128000, "maxOutputTokens": 4096, "config": {"maxTokens": 64}}]}],
+                }))
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::install_local_execution(
+            &mut builder,
+            ModelProviderPlugin::new,
+            WorkspaceToolsConfig {
+                boundary: None,
+                output_root: target.join("outputs"),
+            },
+            dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
+        );
+        dim_app_server::permission_rules::install(&mut builder);
+        defaults::mock_model_hosts(&mut builder);
+        let probe = Probe::default();
+        let slot = probe.clone();
+        builder.require_feature(
+            Feature::new("test.shell-probe").session("test.shell-probe", move |names| {
+                Ok(Box::new(ProbePlugin::new(names, slot.clone())?))
+            }),
+        );
+        let close_gate = Arc::new(CloseGate::default());
+        let gate = close_gate.clone();
+        builder.require_feature(
+            Feature::new("test.shell-close-gate").branch("test.shell-close-gate", move |names| {
+                Ok(Box::new(CloseGatePlugin::new(names, gate.clone())?))
+            }),
+        );
+        let model = models.default_model().clone();
+        let server = serve(
+            builder,
+            ServerConfig {
+                target_home: Some(target.clone()),
+                model_catalog: Some(models),
+                unix_path: Some(target.join("daemon.sock")),
+                session_defaults: dim_agent_runtime::SessionConfig {
+                    model: dim_agent_types::ModelSelection {
+                        provider_id: model.provider_id,
+                        model_id: model.model_id,
+                        capability_snapshot: None,
+                        config: None,
+                        metadata: None,
+                    },
+                    tools: Some(vec![]),
+                    ..Default::default()
+                },
+                idle_unload_after: grace,
+                session_typescript,
+                ..Default::default()
+            },
         )
         .await
+        .unwrap();
+        let mut client = Client::new_version(&server, false, 3).await;
+        let mut params = json!({"cwd": work});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(session.as_object().unwrap().clone());
+        let created = client.rpc("session.create", params).await;
+        let sid = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{created}"))
+            .to_owned();
+        Self {
+            server,
+            client,
+            sid,
+            probe,
+            close_gate,
+            home,
+            work,
+        }
     }
     /// As [`Self::launch_with`], answering model requests with `model`.
     async fn launch_with_model(
@@ -1136,20 +1236,6 @@ impl Shell {
             ServerConfig::default().idle_unload_after,
             None,
             model,
-        )
-        .await
-    }
-    /// As [`Self::launch_with`], with `grace` as the idle unload grace period.
-    async fn launch_unloading(
-        session: Value,
-        grace: Duration,
-        session_typescript: Option<dim_app_server::session_typescript::SessionTypeScriptConfig>,
-    ) -> Self {
-        Self::launch_unloading_with_model(
-            session,
-            grace,
-            session_typescript,
-            Arc::new(dim_agent_capabilities::adapters::EchoModel),
         )
         .await
     }
