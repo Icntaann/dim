@@ -967,3 +967,657 @@ async fn fresh_builtin_enablement_writes_the_row_before_admitting_a_base() {
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+/// One row of the SQL write probe: which Provider-owned table changed, and how.
+fn install_write_probe(db: &rusqlite::Connection) {
+    let mut sql =
+        String::from("CREATE TABLE write_probe (table_name TEXT NOT NULL, op TEXT NOT NULL);");
+    for table in [
+        "provider_models",
+        "provider_model_state",
+        "provider_names",
+        "provider_name_keys",
+    ] {
+        for (suffix, op) in [
+            ("insert", "INSERT"),
+            ("update", "UPDATE"),
+            ("delete", "DELETE"),
+        ] {
+            sql.push_str(&format!(
+                "CREATE TRIGGER {table}_{suffix} AFTER {op} ON {table} BEGIN INSERT INTO write_probe VALUES ('{table}','{suffix}'); END;"
+            ));
+        }
+    }
+    db.execute_batch(&sql).unwrap();
+}
+
+fn probe(db: &rusqlite::Connection, table: &str, op: &str) -> u32 {
+    db.query_row(
+        "SELECT count(*) FROM write_probe WHERE table_name=?1 AND op=?2",
+        rusqlite::params![table, op],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn reset_probe(db: &rusqlite::Connection) {
+    db.execute("DELETE FROM write_probe", []).unwrap();
+}
+
+macro_rules! rpc {
+    ($methods:expr, $name:literal, $params:expr, $cancel:expr) => {{
+        let owner = $methods.provider($name).unwrap();
+        owner
+            .accept($name.into(), $params, None, $cancel.clone(), |_| {})
+            .unwrap()
+            .reply
+            .await
+            .unwrap()
+            .unwrap()
+    }};
+}
+
+async fn rpc_result(
+    methods: &dim_app_server::methods::ManagementMethods,
+    name: &str,
+    params: Value,
+    cancel: &CancellationToken,
+) -> Result<Value, dim_agent_capabilities::methods::RpcError> {
+    methods
+        .provider(name)
+        .unwrap()
+        .accept(name.into(), params, None, cancel.clone(), |_| {})
+        .unwrap()
+        .reply
+        .await
+        .unwrap()
+}
+
+/// A known-target summary write reads only the target and writes only the
+/// rows that target owns: one descriptor decode at most, one name row, and no
+/// rebuild of the other 4095 rows.
+#[tokio::test]
+async fn summary_model_writes_read_and_rewrite_only_the_target_at_4096_models() {
+    let home = temp_home("provider-scoped-writes");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    let id = "00000000-0000-4000-8000-000000001755";
+    let mut config = input(
+        id,
+        "http://127.0.0.1:1/v1",
+        StaticAuth::Anonymous,
+        None,
+        "scoped",
+        43,
+    );
+    config.models = (0..4096)
+        .map(|i| {
+            let mut entry = model(&format!("model-{i:04}"), 43);
+            entry.display_name = if i < 3 {
+                "Shared".into()
+            } else {
+                format!("Distinct {i:04}")
+            };
+            entry
+        })
+        .collect();
+    let created = provider.create(config, &cancel).await.unwrap();
+    assert_eq!(created.info.version, Some(1));
+    let db = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
+    install_write_probe(&db);
+    let methods = root
+        .get::<dim_app_server::methods::ManagementMethods>()
+        .unwrap();
+    let catalog = provider
+        .catalog_for(id.into(), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let expected_name = |model: &str| {
+        catalog
+            .models
+            .iter()
+            .find(|entry| entry.id == model)
+            .unwrap()
+            .name
+            .clone()
+    };
+    let group: Vec<String> = ["model-0000", "model-0001", "model-0002"]
+        .iter()
+        .map(|model| expected_name(model))
+        .collect();
+
+    reset_probe(&db);
+    let written = rpc!(
+        methods,
+        "provider.models.edit",
+        json!({"providerId":id,"expectedVersion":1,"modelId":"model-0000",
+            "edit":{"displayName":"Shared Two"},"reply":"summary"}),
+        cancel
+    );
+    assert_eq!(written, json!({"version":2}));
+    assert_eq!(
+        (
+            probe(&db, "provider_names", "delete"),
+            probe(&db, "provider_names", "insert")
+        ),
+        (1, 1),
+        "only the edited target's name row is replaced"
+    );
+    assert_eq!(
+        probe(&db, "provider_name_keys", "insert"),
+        3,
+        "the edited target gains its display, fallback and equality keys"
+    );
+    assert_eq!(
+        (
+            probe(&db, "provider_models", "update"),
+            probe(&db, "provider_models", "insert")
+        ),
+        (0, 1),
+        "the edit writes one override row and moves no default row"
+    );
+    let after = provider
+        .catalog_for(id.into(), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    for (model, before) in ["model-0000", "model-0001", "model-0002"].iter().zip(group) {
+        let exact = provider
+            .query_models(
+                ModelQuery {
+                    provider_id: Some(id.into()),
+                    model_id: Some((*model).into()),
+                    ..Default::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let catalog_name = after
+            .models
+            .iter()
+            .find(|entry| entry.id == *model)
+            .unwrap()
+            .name
+            .clone();
+        assert_eq!(
+            exact.models[0].model.name, catalog_name,
+            "{model}: {before}"
+        );
+    }
+    assert_eq!(
+        after
+            .models
+            .iter()
+            .find(|m| m.id == "model-0000")
+            .unwrap()
+            .name,
+        "Shared Two"
+    );
+
+    // An alias changes the effective name without a descriptor row.
+    reset_probe(&db);
+    let written = rpc!(
+        methods,
+        "provider.models.edit",
+        json!({"providerId":id,"expectedVersion":2,"modelId":"model-0100",
+            "edit":{"alias":{"action":"set","value":"openai/model-0100"}},"reply":"summary"}),
+        cancel
+    );
+    assert_eq!(written, json!({"version":3}));
+    assert_eq!(
+        (
+            probe(&db, "provider_names", "delete"),
+            probe(&db, "provider_names", "insert")
+        ),
+        (1, 1)
+    );
+    assert_eq!(
+        (
+            probe(&db, "provider_models", "insert"),
+            probe(&db, "provider_models", "update")
+        ),
+        (0, 0),
+        "an alias-only edit writes no descriptor row"
+    );
+
+    reset_probe(&db);
+    let written = rpc!(
+        methods,
+        "provider.models.edit",
+        json!({"providerId":id,"expectedVersion":3,"modelId":"model-0100",
+            "edit":{"alias":{"action":"clear"}},"reply":"summary"}),
+        cancel
+    );
+    assert_eq!(written, json!({"version":4}));
+    assert_eq!(
+        (
+            probe(&db, "provider_names", "delete"),
+            probe(&db, "provider_names", "insert")
+        ),
+        (1, 1)
+    );
+
+    // A display-name override, then its reset.
+    reset_probe(&db);
+    let written = rpc!(
+        methods,
+        "provider.models.edit",
+        json!({"providerId":id,"expectedVersion":4,"modelId":"model-0100",
+            "edit":{"displayName":"Renamed 0100"},"reply":"summary"}),
+        cancel
+    );
+    assert_eq!(written, json!({"version":5}));
+    reset_probe(&db);
+    let written = rpc!(
+        methods,
+        "provider.models.edit",
+        json!({"providerId":id,"expectedVersion":5,"modelId":"model-0100",
+            "edit":{"displayName":"Renamed 0100"},"reply":"summary"}),
+        cancel
+    );
+    assert_eq!(written, json!({"version":6}));
+    reset_probe(&db);
+    let written = rpc!(
+        methods,
+        "provider.models.reset",
+        json!({"providerId":id,"expectedVersion":6,"modelId":"model-0100","reply":"summary"}),
+        cancel
+    );
+    assert_eq!(written, json!({"version":7}));
+    assert_eq!(
+        (
+            probe(&db, "provider_models", "delete"),
+            probe(&db, "provider_models", "insert")
+        ),
+        (1, 0),
+        "the reset removes only the target's override"
+    );
+    assert_eq!(
+        (
+            probe(&db, "provider_names", "delete"),
+            probe(&db, "provider_names", "insert")
+        ),
+        (1, 1)
+    );
+
+    // A preference write moves no descriptor and no name row.
+    reset_probe(&db);
+    let written = rpc!(
+        methods,
+        "provider.preferences.update",
+        json!({"providerId":id,"expectedVersion":7,"modelId":"model-0100",
+            "patch":{"reasoningEffort":{"action":"clear"}},"reply":"summary"}),
+        cancel
+    );
+    assert_eq!(written, json!({"version":8}));
+    assert_eq!(
+        (
+            probe(&db, "provider_names", "insert") + probe(&db, "provider_names", "delete"),
+            probe(&db, "provider_name_keys", "insert") + probe(&db, "provider_name_keys", "delete"),
+        ),
+        (0, 0),
+        "a preference-only write leaves the name index alone"
+    );
+    assert_eq!(
+        (
+            probe(&db, "provider_models", "insert"),
+            probe(&db, "provider_models", "update")
+        ),
+        (0, 0)
+    );
+
+    // Creation checks the ID by index and inserts one user row and one name row.
+    reset_probe(&db);
+    let written = rpc!(
+        methods,
+        "provider.models.create",
+        json!({"providerId":id,"expectedVersion":8,"model":model("added",43),"reply":"summary"}),
+        cancel
+    );
+    assert_eq!(written, json!({"version":9}));
+    assert_eq!(
+        (
+            probe(&db, "provider_models", "insert"),
+            probe(&db, "provider_models", "update")
+        ),
+        (1, 0)
+    );
+    assert_eq!(
+        (
+            probe(&db, "provider_names", "delete"),
+            probe(&db, "provider_names", "insert")
+        ),
+        (0, 1)
+    );
+
+    // Deletion clears the target's owned references in the same transaction.
+    reset_probe(&db);
+    let written = rpc!(
+        methods,
+        "provider.models.delete",
+        json!({"providerId":id,"expectedVersion":9,"modelId":"added","reply":"summary"}),
+        cancel
+    );
+    assert_eq!(written, json!({"version":10}));
+    assert_eq!(
+        (
+            probe(&db, "provider_models", "delete"),
+            probe(&db, "provider_models", "insert")
+        ),
+        (1, 0)
+    );
+    assert_eq!(
+        (
+            probe(&db, "provider_names", "delete"),
+            probe(&db, "provider_names", "insert")
+        ),
+        (1, 0)
+    );
+    assert_eq!(
+        provider
+            .query_models(
+                ModelQuery {
+                    provider_id: Some(id.into()),
+                    model_id: Some("added".into()),
+                    ..Default::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap()
+            .models
+            .len(),
+        0
+    );
+
+    // A stale version and an invalid edit leave the record and version alone.
+    let before: Value = serde_json::from_str(&provider_body(&db, id).unwrap()).unwrap();
+    let conflict = rpc_result(
+        &methods,
+        "provider.models.edit",
+        json!({"providerId":id,"expectedVersion":9,"modelId":"model-0100",
+            "edit":{"displayName":"Stale"},"reply":"summary"}),
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict.data.unwrap().app_error, "provider_conflict");
+    let invalid = rpc_result(
+        &methods,
+        "provider.models.edit",
+        json!({"providerId":id,"expectedVersion":10,"modelId":"model-0100",
+            "edit":{"displayName":"  "},"reply":"summary"}),
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(invalid.data.unwrap().app_error, "provider_invalid_config");
+    let after_write: Value = serde_json::from_str(&provider_body(&db, id).unwrap()).unwrap();
+    assert_eq!(
+        after_write, before,
+        "refused writes leave the record unchanged"
+    );
+
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// Two summary writes on one expected version commit once; the loser sees the
+/// same conflict a full write would.
+#[tokio::test]
+async fn concurrent_summary_writes_commit_one_expected_version() {
+    let home = temp_home("provider-concurrent-summary");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    let id = "00000000-0000-4000-8000-000000001756";
+    let config = input(
+        id,
+        "http://127.0.0.1:1/v1",
+        StaticAuth::Anonymous,
+        None,
+        "concurrent",
+        43,
+    );
+    provider.create(config, &cancel).await.unwrap();
+    let first = {
+        let provider = provider.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            provider
+                .update_model_config(
+                    id.into(),
+                    1,
+                    "same".into(),
+                    Some(serde_json::from_value(json!({"displayName":"First"})).unwrap()),
+                    &cancel,
+                )
+                .await
+        })
+    };
+    let second = {
+        let provider = provider.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            provider
+                .update_model_config(
+                    id.into(),
+                    1,
+                    "same".into(),
+                    Some(serde_json::from_value(json!({"displayName":"Second"})).unwrap()),
+                    &cancel,
+                )
+                .await
+        })
+    };
+    let first = first.await.unwrap();
+    let second = second.await.unwrap();
+    assert_eq!(
+        [first.is_ok(), second.is_ok()]
+            .into_iter()
+            .filter(|ok| *ok)
+            .count(),
+        1,
+        "exactly one write wins the expected version"
+    );
+    let loser = first.err().or_else(|| second.err()).unwrap();
+    assert!(
+        matches!(loser, ProviderError::Conflict(_)),
+        "the loser reports the version conflict: {loser:?}"
+    );
+    let catalog = provider
+        .catalog_for(id.into(), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(catalog.version, 2);
+    assert!(matches!(
+        catalog.models[0].name.as_str(),
+        "First" | "Second"
+    ));
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A fresh builtin's first model write admits its base without duplicating the
+/// bundled rows, and a migrated pinned builtin keeps its history; both stay
+/// readable across a restart and agree across exact, page and full reads.
+#[tokio::test]
+async fn fresh_and_pinned_builtins_survive_target_scoped_edits() {
+    let cancel = CancellationToken::new();
+    let target = "deepseek-v4-flash";
+    for pinned in [false, true] {
+        let home = temp_home(if pinned {
+            "provider-pinned-edit"
+        } else {
+            "provider-fresh-edit"
+        });
+        let (root, provider) = provider_root(&home).await;
+        if pinned {
+            provider
+                .update_reply(
+                    "deepseek".into(),
+                    1,
+                    serde_json::from_value(json!({
+                        "enabled": true,
+                        "credential": {"action": "set_ref", "reference": "fixture-reference"}
+                    }))
+                    .unwrap(),
+                    UpdateReplyKind::Summary,
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            root.shutdown().await.unwrap();
+            {
+                let db = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
+                let (version, body) = provider_row(&db, "deepseek").unwrap();
+                dim_app_server::provider::testing::replace_provider(
+                    &db, "deepseek", version, &body,
+                )
+                .unwrap();
+            }
+            let (root, provider) = provider_root(&home).await;
+            let edited = provider
+                .update_model_config(
+                    "deepseek".into(),
+                    2,
+                    target.into(),
+                    Some(serde_json::from_value(json!({"displayName":"Pinned edit"})).unwrap()),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            assert_eq!(edited.version, 3);
+            assert_eq!(
+                provider
+                    .query_models(
+                        ModelQuery {
+                            provider_id: Some("deepseek".into()),
+                            model_id: Some(target.into()),
+                            ..Default::default()
+                        },
+                        &cancel,
+                    )
+                    .await
+                    .unwrap()
+                    .models[0]
+                    .model
+                    .name,
+                "Pinned edit"
+            );
+            let db = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM provider_bases WHERE provider_id='deepseek'",
+                    [],
+                    |r| r.get::<_, u32>(0)
+                )
+                .unwrap(),
+                0,
+                "a pinned builtin gains no base from a target edit"
+            );
+            root.shutdown().await.unwrap();
+        } else {
+            let edited = provider
+                .update_model_config(
+                    "deepseek".into(),
+                    1,
+                    target.into(),
+                    Some(serde_json::from_value(json!({"displayName":"Fresh edit"})).unwrap()),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            assert_eq!(edited.version, 2);
+            let db = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM provider_bases WHERE provider_id='deepseek'",
+                    [],
+                    |r| r.get::<_, u32>(0)
+                )
+                .unwrap(),
+                1,
+                "the first write admits the builtin base"
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM (SELECT model_id FROM provider_models WHERE provider_id='deepseek' GROUP BY model_id HAVING count(*)>1)",
+                    [],
+                    |r| r.get::<_, u32>(0)
+                )
+                .unwrap(),
+                0,
+                "a target edit writes no duplicate bundled row"
+            );
+            drop(db);
+            provider
+                .update_reply(
+                    "deepseek".into(),
+                    2,
+                    serde_json::from_value(json!({
+                        "enabled": true,
+                        "credential": {"action": "set_ref", "reference": "fixture-reference"}
+                    }))
+                    .unwrap(),
+                    UpdateReplyKind::Summary,
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            root.shutdown().await.unwrap();
+        }
+        let (root, provider) = provider_root(&home).await;
+        let catalog = provider
+            .catalog_for("deepseek".into(), &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(catalog.models.len() > 1, "the catalog keeps every model");
+        let expected = if pinned { "Pinned edit" } else { "Fresh edit" };
+        let full_name = catalog
+            .models
+            .iter()
+            .find(|model| model.id == target)
+            .unwrap()
+            .name
+            .clone();
+        assert_eq!(full_name, expected);
+        let exact = provider
+            .query_models(
+                ModelQuery {
+                    provider_id: Some("deepseek".into()),
+                    model_id: Some(target.into()),
+                    ..Default::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact.models[0].model.name, full_name);
+        let page = provider
+            .query_models(
+                ModelQuery {
+                    provider_id: Some("deepseek".into()),
+                    limit: Some(128),
+                    ..Default::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            page.models
+                .iter()
+                .find(|row| row.model.id == target)
+                .unwrap()
+                .model
+                .name,
+            full_name
+        );
+        root.shutdown().await.unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}

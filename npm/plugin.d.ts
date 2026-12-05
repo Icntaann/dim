@@ -207,12 +207,16 @@ export interface WorktreeReply {
   base: string;
   branch: string;
 }
-export interface LaunchRequest {
+export interface LaunchModelRequest {
+  cwd: string;
+  agent?: string | null;
+  model?: ModelId | null;
+  /** Requested effort for the selected model. Omission uses the catalog default. */
+  reasoningEffort?: string;
+}
+export interface LaunchRequest extends LaunchModelRequest {
   /** Stable retry key; absent: create every time. */
   launchId?: string | null;
-  agent?: string | null;
-  cwd: string;
-  model?: ModelId | null;
   policy?: Partial<PermissionPolicy> | null;
   starter?: SessionRef | null;
   /** The class of work the launch runs; absent: the caller's own, `internal`. */
@@ -265,6 +269,8 @@ export type SessionsResult<T> = { ok: true; value: T } | { ok: false; error: Ses
 /** Process service `sessions`; these methods are not terminal RPC methods. */
 export interface Sessions {
   launch(request: LaunchRequest): Promise<SessionsResult<LaunchReply>>;
+  /** Validates the selection against the live model catalog without creating a Session. */
+  validateLaunchModel(request: LaunchModelRequest): Promise<SessionsResult<null>>;
   /** Whether the id still exists: absent means deleted, and a closed,
    * restorable Session exists. Reads only; never acquires or restores a
    * Session. */
