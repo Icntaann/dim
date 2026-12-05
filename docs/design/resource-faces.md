@@ -636,7 +636,7 @@ the owner message. Existing absence behavior is retained: `addGrant` on an unkno
 fails `storage` (foreign-key refusal), `removeGrant` succeeds without a matching row, and
 `setLanguage` fails `closed`. Unsupported protocol versions retain the native database
 `storage` refusal; the lifecycle owner validates versions before preparation. These methods expose storage operations to trusted plugins, not
-new external client entry points. Session files use `sessionFiles`. Metadata consumers call `store.title` and `store.setTitle`; FileAccess calls `store.associateWorktree`. The `sessionMetadata` and `worktreeAssociations` entries are retired.
+new external client entry points. Session files use `sessionFiles`. Metadata consumers call `store.title` and `store.setTitle`; FileAccess calls `store.associateWorktree`. The `sessionMetadata` and `worktreeAssociations` public entries are retired; the legacy `WorktreeAssociations` service remains only for the staged FileAccess migration.
 
 The Rust `Store` binding exposes only these repository operations and directly returns
 the same owner's operation futures. Its typed key and dispatcher share one binding;
