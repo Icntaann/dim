@@ -817,7 +817,7 @@ async fn migration_keeps_large_images_as_files_without_rejecting_session_history
     use dim_agent_types::{ContextCompactionResult, MessageContent, MessagePart};
 
     for (small_size, large_size) in [
-        (1024 * 1024, 7 * 1024 * 1024),
+        (8 * 1024 * 1024 + 1, 16 * 1024 * 1024),
         (3 * 1024 * 1024, 3 * 1024 * 1024),
     ] {
         let directory = tempfile::tempdir().unwrap();
