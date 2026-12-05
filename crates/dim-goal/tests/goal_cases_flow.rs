@@ -1466,7 +1466,15 @@ async fn deleting_committed_goal_triggers_keeps_the_latest_state_without_queries
     let env = env.restore().await;
     assert_eq!(env.goal("get", json!({})).await.unwrap()["goal"], before);
     assert_eq!(env.settled("main").await.len(), writes);
-    // A change and a read of the restored generation route to its line (#2033).
+    env.close().await;
+}
+
+/// A change and a read of the restored generation route to its line (#2033).
+#[tokio::test]
+async fn a_restored_generation_takes_a_change_and_a_read_through_its_line() {
+    let env = Env::start_refusing().await;
+    env.set("first objective").await;
+    let env = env.restore().await;
     env.goal("pause", json!({})).await.unwrap();
     let read = env.goal("get", json!({})).await.unwrap();
     assert_eq!(read["goal"]["status"]["kind"], json!("paused"));
