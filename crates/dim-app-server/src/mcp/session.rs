@@ -587,7 +587,6 @@ fn start_discovery(
     owner: &Arc<McpSession>,
     project: Option<usize>,
     id: &str,
-    source: McpSource,
     cancel: &CancellationToken,
     lease: &Arc<Lease>,
     tasks: &TaskTracker,
@@ -602,7 +601,6 @@ fn start_discovery(
         owner.clone(),
         project,
         id.to_owned(),
-        source,
         cancel.clone(),
         lease.clone(),
     ));
@@ -657,7 +655,6 @@ async fn reconcile(
                                 &owner,
                                 project,
                                 id,
-                                active.entry.source,
                                 &active.cancel,
                                 &active.lease,
                                 &tasks,
@@ -672,16 +669,7 @@ async fn reconcile(
                     let cancel = owner.stopped.child_token();
                     let lease = Arc::new(Lease::default());
                     if entry.enabled() {
-                        start_discovery(
-                            &directory,
-                            &owner,
-                            project,
-                            &id,
-                            entry.source,
-                            &cancel,
-                            &lease,
-                            &tasks,
-                        );
+                        start_discovery(&directory, &owner, project, &id, &cancel, &lease, &tasks);
                     } else {
                         owner.publish(&id, None, McpSourceState::Disabled, &cancel);
                     }
@@ -720,7 +708,6 @@ async fn discover(
     owner: Arc<McpSession>,
     project: Option<usize>,
     id: String,
-    source: McpSource,
     cancel: CancellationToken,
     lease: Arc<Lease>,
 ) {
@@ -729,6 +716,9 @@ async fn discover(
         let connection = directory
             .server(owner.connections.clone(), project, id.clone(), &cancel)
             .await?;
+        let source = connection
+            .source()
+            .expect("a configured MCP connection names its source");
         lease.hold(&connection);
         held = Some(connection.clone());
         let mut changed = connection.tool_changes();

@@ -316,9 +316,11 @@ impl Forward {
                         &self.session_id,
                         branch_id,
                         event.clone(),
-                        identities,
-                        connection.mcp_identity(),
-                        approval_tool,
+                        Projection {
+                            identities,
+                            mcp_identity: connection.mcp_identity(),
+                            approval_tool,
+                        },
                     ) {
                         connection.notify(&self.session_id, self.generation, notice);
                     }
@@ -354,16 +356,24 @@ impl Forward {
 /// v1 carries main business events; approvals of every branch keep their
 /// v1 notifications. v2 carries every branch. `identities` is present only
 /// for a `v3+` event whose projection can name a tool.
+struct Projection {
+    identities: Option<Arc<ToolIdentities>>,
+    mcp_identity: bool,
+    approval_tool: Option<ApprovalToolMeta>,
+}
 fn project(
     version: u32,
     display: bool,
     session_id: &str,
     branch_id: &str,
     event: Arc<AgentEvent>,
-    identities: Option<Arc<ToolIdentities>>,
-    mcp_identity: bool,
-    approval_tool: Option<ApprovalToolMeta>,
+    projection: Projection,
 ) -> Option<Notification> {
+    let Projection {
+        identities,
+        mcp_identity,
+        approval_tool,
+    } = projection;
     if display && let Some(item) = wire::CompactionItem::new(&event) {
         return Some(Notification::Display(wire::DisplayNotice {
             session_id: session_id.to_owned(),
