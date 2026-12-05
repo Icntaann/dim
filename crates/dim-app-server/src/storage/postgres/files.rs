@@ -160,4 +160,29 @@ impl FileRecords for Arc<PostgresStorage> {
         let ids: Vec<_> = names.iter().map(|name| name.to_str()).collect();
         Ok(self.client().await?.query("SELECT EXISTS(SELECT 1 FROM session_files f WHERE f.file_id=n.id) FROM unnest($1::text[]) WITH ORDINALITY n(id,ordinal) ORDER BY n.ordinal", &[&ids]).await.map_err(db_error)?.iter().map(|r| r.get(0)).collect())
     }
+    async fn remove_file(&self, session: String, id: String) -> Result<bool> {
+        let removed = self
+            .client()
+            .await?
+            .execute(
+                "DELETE FROM session_file_owners WHERE session_id=$1 AND file_id=$2",
+                &[&session, &id],
+            )
+            .await
+            .map_err(db_error)?;
+        Ok(removed != 0)
+    }
+
+    async fn release_session(&self, session: String) -> Result<usize> {
+        let removed = self
+            .client()
+            .await?
+            .execute(
+                "DELETE FROM session_file_owners WHERE session_id=$1",
+                &[&session],
+            )
+            .await
+            .map_err(db_error)?;
+        Ok(removed as usize)
+    }
 }

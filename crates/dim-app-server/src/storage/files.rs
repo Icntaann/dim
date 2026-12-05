@@ -16,7 +16,7 @@ use super::{SqliteStorage, postgres::PostgresStorage, sqlite::error};
 use dim_agent_capabilities::{
     file_storage::{
         Bytes, FileError, FileStorage, ImportRequest, PathRequest, Permissions, ReadRequest,
-        RootRef, WriteRequest,
+        RemoveTarget, RootRef, WriteRequest,
     },
     host::{SessionFileError, SessionFileErrorCode, SessionFilesService, StoredSessionFile},
     host_platform::{HostPlatform, HostPlatformError, RemoveOutputDirectoryRequest},
@@ -65,6 +65,8 @@ pub(super) trait FileRecords: Send + Sync {
     async fn owns_file(&self, session: String, id: String) -> StoreResult<bool>;
     async fn owns_output(&self, session: String, path: String) -> StoreResult<bool>;
     async fn owned_paths(&self, session: String) -> StoreResult<(Vec<String>, Vec<String>)>;
+    async fn remove_file(&self, session: String, id: String) -> StoreResult<bool>;
+    async fn release_session(&self, session: String) -> StoreResult<usize>;
     async fn removable_outputs(&self, session: String, own: PathBuf) -> StoreResult<Vec<PathBuf>>;
     async fn claim_unowned(&self, generation: String) -> StoreResult<Vec<String>>;
     async fn forget_unowned(&self, id: String) -> StoreResult<()>;
@@ -748,6 +750,37 @@ impl SessionFilesService for SessionFiles {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<PathBuf>, SessionFileError>> + Send + '_>> {
         Box::pin(SessionFiles::owned_paths(self, session_id))
     }
+
+    fn write(
+        &self,
+        session_id: String,
+        file_id: String,
+        content: Vec<u8>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<StoredSessionFile, SessionFileError>> + Send + '_>>
+    {
+        let files = self.0.clone();
+        Box::pin(async move { files.write_file(session_id, file_id, content, cancel).await })
+    }
+
+    fn remove(
+        &self,
+        session_id: String,
+        file_id: String,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionFileError>> + Send + '_>> {
+        let files = self.0.clone();
+        Box::pin(async move { files.remove_file(session_id, file_id, cancel).await })
+    }
+
+    fn release_session(
+        &self,
+        session_id: String,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionFileError>> + Send + '_>> {
+        let files = self.0.clone();
+        Box::pin(async move { files.release_session(session_id, cancel).await })
+    }
 }
 
 enum ImportContent {
@@ -885,6 +918,135 @@ impl Files {
                 Err(file_error(SessionFileErrorCode::Storage, failure))
             }
         }
+    }
+
+    async fn write_file(
+        self: Arc<Self>,
+        session_id: String,
+        file_id: String,
+        content: Vec<u8>,
+        cancel: CancellationToken,
+    ) -> Result<StoredSessionFile, SessionFileError> {
+        if cancel.is_cancelled() || self.stopping.is_cancelled() {
+            return Err(cancelled());
+        }
+        if content.len() > MAX_BYTES {
+            return Err(file_error(
+                SessionFileErrorCode::TooLarge,
+                "a Session file holds at most 16 MiB",
+            ));
+        }
+        if !self
+            .db
+            .owns_file(session_id.clone(), file_id.clone())
+            .await
+            .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))?
+        {
+            return Err(not_found());
+        }
+        let storage = self.ctx.get::<FileStorage>().ok_or_else(node_unavailable)?;
+        let root = match storage.root_path(RootRef { root: self.root }).await {
+            Ok(reply) => PathBuf::from(reply.path),
+            Err(FileError::Closed { .. }) => return Err(node_unavailable()),
+            Err(other) => return Err(storage_failure(other)),
+        };
+        let directory = root.join(&self.directory).join(&file_id);
+        let listing = storage
+            .list(PathRequest {
+                path: directory.to_string_lossy().into_owned(),
+            })
+            .await
+            .map_err(storage_failure)?;
+        let Some(entry) = listing.entries.into_iter().next() else {
+            return Err(not_found());
+        };
+        let path = directory.join(entry.name.as_os());
+        let bytes = content.len() as u64;
+        let content = Arc::new(std::sync::Mutex::new(Some(content)));
+        let caller = Ctx::root().map_err(|_| node_unavailable())?;
+        storage
+            .write(
+                &caller,
+                WriteRequest {
+                    path: path.to_string_lossy().into_owned(),
+                    permissions: Permissions::PrivateReadOnly,
+                },
+                move || {
+                    let content = content.clone();
+                    Box::pin(async move { Ok(content.lock().unwrap().take().map(Bytes::new)) })
+                },
+            )
+            .await
+            .map_err(storage_failure)?;
+        Ok(StoredSessionFile {
+            file_id,
+            path,
+            bytes,
+        })
+    }
+
+    async fn remove_file(
+        &self,
+        session_id: String,
+        file_id: String,
+        cancel: CancellationToken,
+    ) -> Result<(), SessionFileError> {
+        if cancel.is_cancelled() || self.stopping.is_cancelled() {
+            return Err(cancelled());
+        }
+        if !self
+            .db
+            .owns_file(session_id.clone(), file_id.clone())
+            .await
+            .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))?
+        {
+            return Ok(());
+        }
+        let storage = self.ctx.get::<FileStorage>().ok_or_else(node_unavailable)?;
+        let root = match storage.root_path(RootRef { root: self.root }).await {
+            Ok(reply) => PathBuf::from(reply.path),
+            Err(FileError::Closed { .. }) => return Err(node_unavailable()),
+            Err(other) => return Err(storage_failure(other)),
+        };
+        let path = root.join(&self.directory).join(&file_id);
+        let caller = Ctx::root().map_err(|_| node_unavailable())?;
+        match storage
+            .remove(
+                &caller,
+                RemoveTarget::Path {
+                    path: path.to_string_lossy().into_owned(),
+                },
+            )
+            .await
+        {
+            Ok(()) => {}
+            Err(FileError::MissingParent { .. } | FileError::Closed { .. }) => {
+                return Err(node_unavailable());
+            }
+            Err(error) => return Err(storage_failure(error)),
+        }
+        self.db
+            .remove_file(session_id, file_id)
+            .await
+            .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))?;
+        self.sweep.notify_one();
+        Ok(())
+    }
+
+    async fn release_session(
+        &self,
+        session_id: String,
+        cancel: CancellationToken,
+    ) -> Result<(), SessionFileError> {
+        if cancel.is_cancelled() || self.stopping.is_cancelled() {
+            return Err(cancelled());
+        }
+        self.db
+            .release_session(session_id)
+            .await
+            .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))?;
+        self.sweep.notify_one();
+        Ok(())
     }
 
     /// Makes a pending file of this generation unowned. If that fails too,
@@ -1239,6 +1401,24 @@ impl FileRecords for Arc<SqliteStorage> {
             Ok((files, outputs))
         })
         .await
+    }
+
+    async fn remove_file(&self, session: String, id: String) -> dim_agent_runtime::Result<bool> {
+        self.run(move |connection| {
+            connection
+                .execute(
+                    "DELETE FROM session_file_owners WHERE session_id = ?1 AND file_id = ?2",
+                    params![session, id],
+                )
+                .map(|changed| changed != 0)
+                .map_err(error)
+        })
+        .await
+    }
+
+    async fn release_session(&self, session: String) -> dim_agent_runtime::Result<usize> {
+        self.run(move |connection| super::files::release(connection, &session).map_err(error))
+            .await
     }
 }
 
