@@ -138,17 +138,58 @@ pub struct GoalLine {
     owner: Arc<Owner>,
 }
 
+/// What `goalLine` answers when the owner refuses a call: the kind the route
+/// rebuilds and the message the owner wrote. The bridge carries an error's
+/// formatted line and its debug tag; a formatted message would state its
+/// prefix again when the route rebuilds the kind (#2607).
+pub struct GoalLineFailure {
+    code: &'static str,
+    message: String,
+}
+
+impl GoalLineFailure {
+    fn of(error: AgentError) -> Self {
+        let (code, message) = match error {
+            AgentError::InvalidInput(message) => ("InvalidInput", message),
+            AgentError::Closed(message) => ("Closed", message),
+            AgentError::UnknownBranch(message) => ("UnknownBranch", message),
+            AgentError::BranchEnded(message) => ("BranchEnded", message),
+            AgentError::InputBlocked(message) => ("InputBlocked", message),
+            AgentError::PublicationUnknown(message) => ("PublicationUnknown", message),
+            AgentError::StorageBusy(message) => ("StorageBusy", message),
+            AgentError::Cancelled(message) => ("Cancelled", message),
+            AgentError::Reloading(message) => ("Reloading", message),
+            AgentError::AmbiguousSubmission(message) => ("AmbiguousSubmission", message),
+            other => ("Fault", other.to_string()),
+        };
+        Self { code, message }
+    }
+}
+
+impl std::fmt::Debug for GoalLineFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code)
+    }
+}
+
+impl std::fmt::Display for GoalLineFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 #[rutis::service]
 impl GoalLine {
     /// The branch's current Goal, read from the fold after it caught up with
     /// the committed head: what `session.goal.get` answers for a live line.
-    pub async fn read(&self) -> Result<GoalRead, AgentError> {
-        self.owner.current().await
+    pub async fn read(&self) -> Result<GoalRead, GoalLineFailure> {
+        self.owner.current().await.map_err(GoalLineFailure::of)
     }
     /// Writes `change` as the atomic batch of its record and trigger and
-    /// answers the trigger's sequence.
-    pub async fn change(&self, change: Change) -> Result<u64, AgentError> {
-        self.owner.change(change).await
+    /// answers the trigger's sequence. The owner refuses text the command
+    /// contract does not allow before it composes anything.
+    pub async fn change(&self, change: Change) -> Result<u64, GoalLineFailure> {
+        self.owner.change(change).await.map_err(GoalLineFailure::of)
     }
 }
 

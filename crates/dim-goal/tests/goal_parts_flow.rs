@@ -1175,6 +1175,10 @@ async fn a_failed_state_record_takes_up_no_interrupt_it_deferred() {
         Some("session_invalid_input"),
         "the read reports the refused write: {error:?}"
     );
+    assert_eq!(
+        error.message, "invalid input: before changed Goal model state without its business state",
+        "the read states the owner's message once"
+    );
     env.close().await;
 }
 
@@ -2132,6 +2136,163 @@ async fn session_goal_keeps_its_invalid_parameter_answers() {
     assert!(
         env.writes("main").await.is_empty(),
         "a refused command writes nothing"
+    );
+    env.close().await;
+}
+
+/// A state record whose append fails is published as the branch's write
+/// failure; a read, a `session.goal.*` write and the `goal_update` tool all
+/// answer the owner's message with one prefix (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_state_record_answers_its_owner_message_once() {
+    let env = Env::start().await;
+    let set = env.set("make the tests pass").await;
+    let end = env.turn("main", &[&set]);
+    let evaluation = end.sequence;
+    let evaluator = env
+        .open_branch(
+            "main",
+            "check the result",
+            BranchSource::Host {
+                operation_id: format!("goal:evaluate:{evaluation}"),
+            },
+        )
+        .await;
+    env.dispatched("main", env.timeline("main").committed())
+        .await;
+
+    // The failure report's record writer is held where it settled the
+    // decisions, before it composes its record.
+    let mut record = dim_goal::testing::hold_stage(
+        env.session_id(),
+        "main",
+        dim_goal::testing::Stage::Record,
+        evaluation,
+        None,
+    );
+    let conclusion = texts::conclusion(
+        "main",
+        &evaluator,
+        evaluation,
+        "failed",
+        "the evaluator failed",
+    );
+    let conclusion = env
+        .write_message(
+            "main",
+            vec![raw(&conclusion, None, false)],
+            InputMode::Append,
+        )
+        .sequence;
+    let arrived = tokio::time::timeout(std::time::Duration::from_secs(30), record.arrived())
+        .await
+        .expect("the failure report's record stage arrives");
+    assert_eq!(
+        arrived, conclusion,
+        "the failure report's record writer answers the conclusion at {conclusion}"
+    );
+
+    // An operator interrupt commits in that window: task admission is
+    // suspended, so its decision waits in the fold.
+    let interrupt = env.interrupt("main");
+    env.dispatched("main", interrupt.sequence).await;
+
+    // The failure report's append fails. The writer that failed is held after
+    // it released the settlement and before it answers its caller, so the
+    // interrupt's record has every chance to run while nothing says the
+    // writer failed yet.
+    let mut again = dim_goal::testing::hold_stage(
+        env.session_id(),
+        "main",
+        dim_goal::testing::Stage::Record,
+        interrupt.sequence,
+        Some(interrupt.sequence),
+    );
+    let mut released = dim_goal::testing::hold_stage(
+        env.session_id(),
+        "main",
+        dim_goal::testing::Stage::Released,
+        conclusion,
+        Some(conclusion),
+    );
+    let failure = env.probe.fail_next_state();
+    record.release();
+    tokio::time::timeout(std::time::Duration::from_secs(30), failure)
+        .await
+        .expect("the writer refuses the failure report")
+        .expect("the writer refuses the failure report");
+    assert_eq!(
+        env.probe.failed_states(),
+        1,
+        "the writer's own check refuses the failure report at {conclusion}"
+    );
+    let released_at = tokio::time::timeout(std::time::Duration::from_secs(30), released.arrived())
+        .await
+        .expect("the writer's released stage arrives");
+    assert_eq!(
+        released_at, conclusion,
+        "the writer that failed holds its answer after it released the settlement"
+    );
+    let taken = tokio::time::timeout(NEGATIVE, again.arrived()).await;
+    assert!(
+        taken.is_err(),
+        "a failed record takes up the interrupt it deferred, yet it answered {:?}",
+        taken.ok()
+    );
+    let mut published = dim_goal::testing::hold_stage(
+        env.session_id(),
+        "main",
+        dim_goal::testing::Stage::Published,
+        conclusion,
+        Some(conclusion),
+    );
+    released.release();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), published.arrived())
+            .await
+            .expect("the failure publication arrives"),
+        conclusion,
+        "the failure publication answers the conclusion at {conclusion}"
+    );
+    published.release();
+
+    const FAILED: &str =
+        "invalid input: before changed Goal model state without its business state";
+    let error = env
+        .goal("get", json!({}))
+        .await
+        .expect_err("the published write failure answers a read");
+    assert_eq!(
+        error.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("session_invalid_input"),
+        "the read reports the refused write: {error:?}"
+    );
+
+    let error = env
+        .goal("pause", json!({}))
+        .await
+        .expect_err("the published write failure answers a write");
+    assert_eq!(
+        error.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("session_invalid_input"),
+        "the write reports the refused write: {error:?}"
+    );
+    assert_eq!(
+        error.message, FAILED,
+        "the write states the owner's message once"
+    );
+
+    let reported = env
+        .tool(
+            "main",
+            json!({"status": "blocked", "summary": "still blocked"}),
+        )
+        .await;
+    assert_eq!(reported.is_error, Some(true));
+    assert_eq!(
+        tool_text(&reported),
+        FAILED,
+        "the tool states the owner's message once"
     );
     env.close().await;
 }
