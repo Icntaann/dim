@@ -152,3 +152,90 @@ fn compaction_replays_the_record_only_on_retained_messages() {
         "only the messages from retain_from onward replay"
     );
 }
+
+/// A page that ends on `step/model-content` hands the fold its replay record: the
+/// next page's `step/model-output-end` settles the same assistant message as a
+/// whole-batch projection, record included.
+#[test]
+fn a_page_boundary_between_content_and_output_end_keeps_the_record() {
+    let context = fixed(vec![
+        EventKind::BranchStart(BranchStartData {
+            parent: None,
+            create_event: None,
+        }),
+        EventKind::InputMessage(InputMessageData::text("one", Some(InputMode::Queue))),
+        EventKind::InputConsumed(InputConsumedData {
+            input_id: "event-3".into(),
+        }),
+        EventKind::TurnStart(TurnStartData {
+            turn_id: "t1".into(),
+        }),
+        EventKind::ModelStart(StepData {
+            turn_id: "t1".into(),
+            request_id: "r1".into(),
+        }),
+        EventKind::Text(DeltaData {
+            turn_id: "t1".into(),
+            request_id: "r1".into(),
+            delta: "答案".into(),
+        }),
+        model_content("t1", "r1", "答案", "sig-one"),
+        EventKind::ModelOutputEnd(ModelOutputEndData {
+            turn_id: "t1".into(),
+            request_id: "r1".into(),
+            outcome: ModelOutputOutcome::Completed {
+                finish_reason: FinishReason::EndTurn,
+            },
+        }),
+        EventKind::TurnEnd(TurnEndData {
+            turn_id: "t1".into(),
+            outcome: TurnOutcome::Completed {
+                reason: "done".into(),
+            },
+        }),
+    ]);
+    let whole = project_history(&context.events, "main").unwrap();
+    let assistant = |history: &[dim_agent_capabilities::history::HistoryEntry]| {
+        history
+            .iter()
+            .find(|entry| entry.message.role == Role::Assistant)
+            .unwrap()
+            .message
+            .clone()
+    };
+    let expected = assistant(&whole);
+    let record = expected
+        .response_output
+        .as_ref()
+        .expect("the whole projection settles the record");
+    assert_eq!(record.items[0]["signature"], "sig-one");
+
+    // `step/model-content` ends the first page; the output end opens the next.
+    let boundary = context
+        .events
+        .iter()
+        .position(|event| matches!(event.kind, EventKind::ModelContent(_)))
+        .unwrap()
+        + 1;
+    let first =
+        dim_agent_capabilities::history::project_batch(&context.events[..boundary], None, "main")
+            .unwrap();
+    let second = dim_agent_capabilities::history::project_batch(
+        &context.events[boundary..],
+        Some(&first.state),
+        "main",
+    )
+    .unwrap();
+    let mut paged = first.history;
+    paged.extend(second.history);
+    assert_eq!(
+        paged.len(),
+        whole.len(),
+        "the page split places the same entries"
+    );
+    assert_eq!(
+        assistant(&paged),
+        expected,
+        "a split between content and output end loses nothing"
+    );
+}

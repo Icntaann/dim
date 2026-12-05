@@ -51,3 +51,16 @@ pub struct ProviderResponseOutput {
     pub endpoint: String,
     pub items: Vec<JsonObject>,
 }
+
+impl ProviderResponseOutput {
+    /// Whether a request on the official DeepSeek Responses route for
+    /// `model_id` hands this record back unchanged. The record is opaque
+    /// provider data bound to the route that produced it: a request on any
+    /// other route or for another model omits it and uses the message's plain
+    /// content, so it neither sends nor pays for the record.
+    pub fn replays_on(&self, official_route: bool, model_id: &str) -> bool {
+        official_route
+            && self.endpoint == crate::DEEPSEEK_RESPONSES_ENDPOINT
+            && self.model_id == model_id
+    }
+}

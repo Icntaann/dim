@@ -565,6 +565,7 @@ pub(crate) fn convert_on_route(
                     let Some(source) = source_reference(source) else {
                         break Some(Err(HostError::failed("Model source results are not supported")));
                     };
+                    answered = true;
                     yield Ok(ModelChunk::Source(source));
                 }
                 StreamPart::ResponseMetadata(_)

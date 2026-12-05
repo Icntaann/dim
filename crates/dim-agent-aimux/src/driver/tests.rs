@@ -6,7 +6,7 @@ use std::{
 };
 
 use axum::body::Bytes;
-use dim_agent_types::{Message, ModelFailureKind, Role};
+use dim_agent_types::{Message, MessagePart, ModelFailureKind, Role};
 use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
@@ -1339,6 +1339,101 @@ async fn official_deepseek_search_projects_provider_output_and_replays_it_in_ord
     );
 }
 
+/// A reply that carries only a URL citation still completes: the source is
+/// model output, and the empty-reply check belongs to a stream with no output
+/// at all.
+#[tokio::test]
+async fn official_deepseek_source_only_reply_completes_with_its_citation() {
+    let citation = json!({
+        "type": "url_citation",
+        "url": "https://例子.测试/路径",
+        "title": "标题",
+        "start_index": 0,
+        "end_index": 2
+    });
+    let message = json!({
+        "type": "message",
+        "id": "m1",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "", "annotations": [citation]}]
+    });
+    let (fetch, requests) = recorded_fetch([
+        sse(&[
+            json!({"type":"response.output_item.added","output_index":0,"item":message}),
+            json!({"type":"response.output_text.annotation.added","output_index":0,"content_index":0,"item_id":"m1","annotation_index":0,"annotation":citation}),
+            json!({"type":"response.output_item.done","output_index":0,"item":message}),
+            json!({"type":"response.completed","response":{"id":"resp","status":"completed","output":[message],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}),
+        ]),
+        completed_reply(),
+    ]);
+    let driver = driver_with(fetch);
+
+    let stream = driver
+        .invoke(
+            Arc::new(search_request(
+                Some(true),
+                vec![Message::text(Role::User, "查一下")],
+            )),
+            official_deepseek_connection(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("the official route starts");
+    let reply = chunks(stream).await;
+    let source = reply
+        .iter()
+        .find_map(|chunk| match chunk {
+            Ok(ModelChunk::Source(source)) => Some(source),
+            _ => None,
+        })
+        .expect("the citation is model output");
+    assert_eq!(source.url, "https://例子.测试/路径");
+    assert!(
+        reply.iter().all(|chunk| !matches!(chunk, Err(_))),
+        "a citation-only reply completes: {reply:?}"
+    );
+    assert!(matches!(
+        reply.last(),
+        Some(Ok(ModelChunk::MessageStop {
+            reason: ModelStopReason::EndTurn,
+            ..
+        }))
+    ));
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        1,
+        "no retry of a completed reply"
+    );
+
+    let stream = driver
+        .invoke(
+            Arc::new(search_request(
+                Some(true),
+                vec![Message::text(Role::User, "查一下")],
+            )),
+            official_deepseek_connection(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("the official route starts");
+    let empty = chunks(stream).await;
+    let error = empty
+        .into_iter()
+        .find_map(Result::err)
+        .expect("a reply with no output at all still fails");
+    let HostError::Failed {
+        model: Some(model), ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(model.kind, ModelFailureKind::MalformedResponse);
+    assert_eq!(
+        model.reason.as_deref(),
+        Some("the response had no text and no tool call")
+    );
+}
+
 #[tokio::test]
 async fn the_switch_fails_before_the_request_off_the_official_route() {
     let (fetch, requests) = recorded_fetch([]);
@@ -1571,5 +1666,40 @@ async fn non_official_routes_keep_their_exact_requests() {
             .iter()
             .all(|tool| tool != &json!({"type": "deepseek_web_search"})),
         "{with_tools}"
+    );
+}
+
+/// The suggestion after a search turn clears the one-turn switch the finished
+/// turn left in the cloned metadata: its full body declares no search tool and
+/// keeps the search-off shape.
+#[tokio::test]
+async fn a_suggestion_request_after_a_search_turn_declares_no_search_tool() {
+    let turn = search_request(Some(true), vec![Message::text(Role::User, "查一下")]);
+    let suggestion = dim_agent_capabilities::prompt_suggestion::suggestion_request(
+        &Arc::new(turn),
+        &[MessagePart::Text {
+            provider_metadata: None,
+            text: "答案".into(),
+            start_time: None,
+            end_time: None,
+        }],
+        "下一句",
+    );
+    let body = recorded_body((*suggestion).clone(), official_deepseek_connection()).await;
+    assert_eq!(
+        body,
+        json!({
+            "model": "deepseek-flash",
+            "input": [
+                {"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": "查一下"}]},
+                {"type": "message", "role": "assistant",
+                 "content": [{"type": "output_text", "text": "答案"}]},
+                {"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": "下一句"}]}
+            ],
+            "tool_choice": "none",
+            "stream": true
+        })
     );
 }

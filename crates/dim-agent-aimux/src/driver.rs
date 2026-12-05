@@ -110,21 +110,6 @@ fn with_connection_query(mut request: FetchRequest, query: &[(String, String)]) 
     request
 }
 
-/// The URL a Responses model requests for this base: it appends `/responses`
-/// unless the base already names it.
-fn responses_endpoint(base_url: &str) -> String {
-    let base = base_url
-        .split(['?', '#'])
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches('/');
-    if base.ends_with("/responses") {
-        base.to_owned()
-    } else {
-        format!("{base}/responses")
-    }
-}
-
 /// Splits a connection base URL into the part the models append a path to and
 /// the query pairs every request carries, in the order the base URL lists them.
 fn split_query(base_url: &str) -> (String, Vec<(String, String)>) {
@@ -771,8 +756,6 @@ impl ModelDriver for AimuxDriver {
                     .keys()
                     .any(|name| name.eq_ignore_ascii_case("host")),
             );
-            let endpoint =
-                (protocol == ModelProtocol::OpenaiResponses).then(|| responses_endpoint(&base_url));
             let model_limit = request
                 .capability_snapshot
                 .as_ref()
@@ -823,7 +806,6 @@ impl ModelDriver for AimuxDriver {
                 &protocol,
                 preset,
                 request::ResponseRoute {
-                    endpoint: endpoint.as_deref(),
                     official_deepseek: official_deepseek.is_some(),
                 },
             )?;

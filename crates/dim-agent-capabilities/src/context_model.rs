@@ -123,6 +123,28 @@ pub fn window_facts(
     output_tokens: f64,
     request: &ModelRequest,
 ) -> Arc<dyn ContextModel> {
+    window_facts_for_route(
+        context_window,
+        output_tokens,
+        request,
+        request
+            .capability_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.capabilities.provider_web_search),
+    )
+}
+
+/// Window facts for a catalog that resolves the route itself: `official_route`
+/// states whether the request reaches the official DeepSeek Responses route,
+/// which a configured model file's snapshot does not carry. A provider response
+/// record counts only on that route, the same eligibility the request
+/// projection uses to hand it back.
+pub fn window_facts_for_route(
+    context_window: u64,
+    output_tokens: f64,
+    request: &ModelRequest,
+    official_route: bool,
+) -> Arc<dyn ContextModel> {
     Arc::new(WindowFacts {
         context_window: context_window as f64,
         output_tokens,
@@ -131,6 +153,8 @@ pub fn window_facts(
             .as_ref()
             .and_then(|metadata| metadata.startup.as_ref())
             .and_then(|startup| startup.auto_compact_window),
+        official_route,
+        model_id: request.model_id.clone(),
     })
 }
 
@@ -138,6 +162,11 @@ struct WindowFacts {
     context_window: f64,
     output_tokens: f64,
     auto_compact_window: Option<u64>,
+    /// The request reaches the official DeepSeek Responses route, the only route
+    /// that hands a provider response record back.
+    official_route: bool,
+    /// The model the request names; a replayed record must name it too.
+    model_id: String,
 }
 impl ContextModel for WindowFacts {
     fn context_window(&self) -> f64 {
@@ -221,6 +250,7 @@ impl ContextCounter for WindowFacts {
             }
         }
         if let Some(output) = &message.response_output
+            && output.replays_on(self.official_route, &self.model_id)
             && let Ok(bytes) = serde_json::to_vec(output)
         {
             contribution.serialized_bytes = contribution.serialized_bytes.max(bytes.len() as u64);

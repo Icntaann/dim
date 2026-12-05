@@ -2396,20 +2396,19 @@ fn a_response_record_replays_only_on_its_endpoint_and_model() {
             start_time: None,
             end_time: None,
         }]),
-        response_output: Some(record),
+        response_output: Some(record.clone()),
     };
     let mut request = ModelRequest::new(
         "deepseek",
         "deepseek-flash",
-        vec![Message::text(Role::User, "q"), assistant],
+        vec![Message::text(Role::User, "q"), assistant.clone()],
     );
-    let last_options = |request: &ModelRequest, kind, endpoint, official| {
+    let last_options = |request: &ModelRequest, kind, official| {
         let prepared = convert_on_route(
             request,
             &kind,
             None,
             super::ResponseRoute {
-                endpoint,
                 official_deepseek: official,
             },
         )
@@ -2430,42 +2429,41 @@ fn a_response_record_replays_only_on_its_endpoint_and_model() {
         web_search: Some(true),
         ..Default::default()
     });
-    let declared = last_options(
-        &request,
-        ProviderKind::OpenaiResponses,
-        Some("https://api.deepseek.com/responses"),
-        true,
-    )
-    .expect("the matching assistant message carries the record");
+    let declared = last_options(&request, ProviderKind::OpenaiResponses, true)
+        .expect("the matching assistant message carries the record");
     assert_eq!(
         declared["deepseek"]["responseOutput"]["items"][0]["signature"],
         "sig-中文"
     );
 
     request.metadata = Some(RequestMetadata::default());
-    for (kind, endpoint, official) in [
-        (
-            ProviderKind::OpenaiResponses,
-            Some("https://other.test/responses"),
-            false,
-        ),
-        (ProviderKind::OpenaiChat, None, false),
+    for (kind, official) in [
+        (ProviderKind::OpenaiResponses, false),
+        (ProviderKind::OpenaiChat, false),
     ] {
-        let options = last_options(&request, kind, endpoint, official);
+        let options = last_options(&request, kind, official);
         assert!(
             options.is_none(),
-            "{kind:?} at {endpoint:?} must not replay another model's record"
+            "{kind:?} off the official route must not replay the record"
         );
     }
+    let mut elsewhere = assistant.clone();
+    elsewhere.response_output = Some(ProviderResponseOutput {
+        endpoint: "https://other.test/responses".into(),
+        ..record.clone()
+    });
+    let mut other_request = request.clone();
+    other_request.messages = vec![
+        Arc::new(Message::text(Role::User, "q")),
+        Arc::new(elsewhere),
+    ];
+    assert!(
+        last_options(&other_request, ProviderKind::OpenaiResponses, true).is_none(),
+        "a record that names another endpoint is never replayed"
+    );
     request.model_id = "deepseek-chat".into();
     assert!(
-        last_options(
-            &request,
-            ProviderKind::OpenaiResponses,
-            Some("https://api.deepseek.com/responses"),
-            true,
-        )
-        .is_none(),
+        last_options(&request, ProviderKind::OpenaiResponses, true).is_none(),
         "a different model does not replay the record"
     );
 }

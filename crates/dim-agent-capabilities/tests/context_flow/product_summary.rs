@@ -2844,12 +2844,69 @@ async fn product_session_on_session_prompt(
     (agent, session)
 }
 
+fn replay_record(text: usize) -> dim_agent_types::ProviderResponseOutput {
+    dim_agent_types::ProviderResponseOutput {
+        model_id: "deepseek-flash".into(),
+        endpoint: "https://api.deepseek.com/responses".into(),
+        items: vec![
+            serde_json::json!({
+                "type": "message",
+                "id": "m",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "x".repeat(text)}]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ],
+    }
+}
+
+fn replay_request(
+    model_id: &str,
+    provider_web_search: bool,
+    record: dim_agent_types::ProviderResponseOutput,
+) -> ModelRequest {
+    let capabilities = ModelCapabilities {
+        provider_web_search,
+        ..ModelCapabilities::with_limits(4_000, 100)
+    };
+    let mut request = ModelRequest::new(
+        "fixture",
+        model_id,
+        vec![
+            Message::text(Role::User, "q"),
+            Message {
+                role: Role::Assistant,
+                content: MessageContent::Parts(vec![MessagePart::Text {
+                    provider_metadata: None,
+                    text: "short".into(),
+                    start_time: None,
+                    end_time: None,
+                }]),
+                response_output: Some(record),
+            },
+        ],
+    );
+    request.capability_snapshot = Some(ModelCapabilitySnapshot {
+        target: ModelId {
+            provider_id: "fixture".into(),
+            model_id: model_id.into(),
+        },
+        capabilities,
+        reasoning: None,
+        service_tier: None,
+    });
+    request
+}
+
 /// A message that carries a provider response record counts the larger of its
-/// plain content and the record's compact JSON, never both.
+/// plain content and the record's compact JSON, never both, on the route that
+/// hands the record back.
 #[test]
 fn a_response_record_counts_as_the_larger_of_content_and_record() {
-    use dim_agent_types::ProviderResponseOutput;
-    let mut request = ModelRequest::new("fixture", "model", Vec::new());
+    let record = replay_record(2_000);
+    let request = replay_request("deepseek-flash", true, record.clone());
     let model = dim_agent_capabilities::context_model::window_facts(4_000, 100., &request);
     let counter = model.contribution_counter().unwrap();
     let content = MessageContent::Parts(vec![MessagePart::Text {
@@ -2865,21 +2922,6 @@ fn a_response_record_counts_as_the_larger_of_content_and_record() {
             response_output: None,
         })
         .serialized_bytes;
-    let record = ProviderResponseOutput {
-        model_id: "deepseek-flash".into(),
-        endpoint: "https://api.deepseek.com/responses".into(),
-        items: vec![
-            serde_json::json!({
-                "type": "message",
-                "id": "m",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": "x".repeat(2_000)}]
-            })
-            .as_object()
-            .unwrap()
-            .clone(),
-        ],
-    };
     let record_bytes = serde_json::to_vec(&record).unwrap().len() as u64;
     let with_record = counter.message(&Message {
         role: Role::Assistant,
@@ -2918,5 +2960,34 @@ fn a_response_record_counts_as_the_larger_of_content_and_record() {
             })
             .serialized_bytes
     );
-    request.messages.clear();
+}
+
+/// The budget charges the record only to a request that will hand it back: the
+/// official route for the record's model. Another model, and a same-named
+/// connection off the route, use the plain content and are not pushed into
+/// compaction by a record they never send.
+#[test]
+fn a_response_record_counts_only_on_the_route_that_replays_it() {
+    let record = replay_record(16_000);
+    let record_tokens = serde_json::to_vec(&record).unwrap().len() as f64 / 4.;
+    let official_request = replay_request("deepseek-flash", true, record.clone());
+    let official =
+        dim_agent_capabilities::context_model::window_facts(4_000, 100., &official_request);
+    assert!(
+        record_tokens > official.threshold_tokens(),
+        "the record alone crosses the trigger, so counting it is observable"
+    );
+    assert!(
+        official.count_tokens(&official_request) > official.threshold_tokens(),
+        "the official route is charged for the record it hands back"
+    );
+
+    for (model_id, provider_web_search) in [("deepseek-flash", false), ("other-model", true)] {
+        let request = replay_request(model_id, provider_web_search, record.clone());
+        let model = dim_agent_capabilities::context_model::window_facts(4_000, 100., &request);
+        assert!(
+            model.count_tokens(&request) <= model.threshold_tokens(),
+            "{model_id} with provider web search {provider_web_search} will not replay the record"
+        );
+    }
 }

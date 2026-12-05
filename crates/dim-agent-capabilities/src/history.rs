@@ -1048,7 +1048,7 @@ fn replay(
     let mut delivered_state: Vec<ContextBaselineEntry> = restored.delivered;
     let mut open_tools = restored.open_tools;
     let mut output_open = restored.output_open;
-    let mut response_output: Option<ProviderResponseOutput> = None;
+    let mut response_output = restored.response_output;
     let mut configuration = restored.configuration;
     for (event_index, event) in events.iter().enumerate() {
         let previous_length = history.len();
@@ -1201,6 +1201,7 @@ fn replay(
             },
             configuration,
             output,
+            response_output,
             open_tools,
             output_open,
         },

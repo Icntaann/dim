@@ -126,9 +126,9 @@ pub(crate) fn tool_result_status_rewrite(
 
 /// What the request needs to know about the route it will reach.
 #[derive(Clone, Copy)]
-pub(crate) struct ResponseRoute<'a> {
-    /// The endpoint a Responses request will reach; `None` for other protocols.
-    pub endpoint: Option<&'a str>,
+pub(crate) struct ResponseRoute {
+    /// The request reaches the official DeepSeek Responses route, the only
+    /// route that hands a provider response record back.
     pub official_deepseek: bool,
 }
 
@@ -142,7 +142,6 @@ pub(crate) fn convert(
         kind,
         preset,
         ResponseRoute {
-            endpoint: None,
             official_deepseek: false,
         },
     )
@@ -153,12 +152,9 @@ pub(crate) fn convert_on_route(
     request: &ModelRequest,
     kind: &ProviderKind,
     preset: Option<&str>,
-    route: ResponseRoute<'_>,
+    route: ResponseRoute,
 ) -> Result<PreparedRequest, HostError> {
-    let ResponseRoute {
-        endpoint,
-        official_deepseek,
-    } = route;
+    let ResponseRoute { official_deepseek } = route;
     let web_search = request
         .metadata
         .as_ref()
@@ -284,7 +280,7 @@ pub(crate) fn convert_on_route(
             Role::Assistant => assistant_message(
                 request,
                 kind,
-                endpoint,
+                official_deepseek,
                 &path,
                 source,
                 &mut tool_names,
@@ -644,7 +640,7 @@ fn user_message(
 fn assistant_message<'a>(
     request: &ModelRequest,
     kind: &ProviderKind,
-    endpoint: Option<&str>,
+    official_deepseek: bool,
     path: &str,
     message: &'a Message,
     tool_names: &mut ToolNames,
@@ -713,15 +709,11 @@ fn assistant_message<'a>(
             content
         }
     };
-    let provider_options = match (&message.response_output, kind, endpoint) {
-        (Some(output), ProviderKind::OpenaiResponses, Some(endpoint))
-            if output.endpoint == endpoint && output.model_id == request.model_id =>
-        {
-            Some(
-                provider_namespace("deepseek", json!({"responseOutput": output}))
-                    .expect("a provider replay record is an object"),
-            )
-        }
+    let provider_options = match &message.response_output {
+        Some(output) if output.replays_on(official_deepseek, &request.model_id) => Some(
+            provider_namespace("deepseek", json!({"responseOutput": output}))
+                .expect("a provider replay record is an object"),
+        ),
         _ => None,
     };
     Ok(LanguageModelMessage::Assistant {
