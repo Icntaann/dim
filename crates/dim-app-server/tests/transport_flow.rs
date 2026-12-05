@@ -295,12 +295,48 @@ impl Client {
         version: u32,
         features: bool,
     ) -> Self {
-        let offered: Vec<&str> = if features && version >= 3 {
-            vec!["session.mcp.identity"]
+        let transport = if ws {
+            Transport::Ws(Box::new(
+                tokio_tungstenite::connect_async_with_config(
+                    format!("ws://{}/ws", server.websocket_address.unwrap()),
+                    Some(
+                        tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                            .max_frame_size(Some(128 * 1024 * 1024))
+                            .max_message_size(Some(128 * 1024 * 1024)),
+                    ),
+                    false,
+                )
+                .await
+                .unwrap()
+                .0,
+            ))
         } else {
-            Vec::new()
+            Transport::Unix(BufReader::new(
+                UnixStream::connect(server.unix_path.as_ref().unwrap())
+                    .await
+                    .unwrap(),
+            ))
         };
-        Self::new_version_offering(server, ws, version, &offered).await
+        let mut this = Self {
+            transport,
+            id: 0,
+            notices: vec![],
+            instance: Value::Null,
+            features: Value::Null,
+        };
+        let hello = if features && version >= 3 {
+            json!({"protocolVersion":version,"clientKind":"other","features":["session.mcp.identity"]})
+        } else {
+            json!({"protocolVersion":version,"clientKind":"other"})
+        };
+        let result = this.rpc("hello", hello).await;
+        assert_eq!(result["result"]["protocolVersion"], version);
+        if version == 3 {
+            assert!(result["result"]["features"].is_array());
+        }
+        this.instance = result["result"]["instanceId"].clone();
+        this.features = result["result"]["features"].clone();
+        this
     }
 
     async fn new_version_offering(

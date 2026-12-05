@@ -323,4 +323,19 @@ mod tests {
             }}})
         );
     }
+
+    #[test]
+    fn a_member_approval_meta_names_its_tool_and_risk_for_either_detail_path() {
+        let tool = ApprovalToolMeta {
+            name: "member_approval_allow".into(),
+            risk: Some(dim_agent_types::PermissionRisk::Unclassified),
+            mcp: None,
+        };
+        let meta = Value::Object(permission_meta("member_approval_allow", Some(&tool)));
+        assert_eq!(
+            meta,
+            json!({"dim":{"tool":{"name":"member_approval_allow","risk":"unclassified"}}})
+        );
+        assert!(meta["dim"]["tool"].get("mcp").is_none());
+    }
 }

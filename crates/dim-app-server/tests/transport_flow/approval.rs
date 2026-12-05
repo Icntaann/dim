@@ -193,12 +193,61 @@ async fn setup_store(
     version: u32,
     store: Arc<dyn dim_agent_runtime::TimelineStore>,
 ) -> (RunningServer, Session, Client, Arc<AtomicUsize>) {
-    let offered: Vec<&str> = if version >= 3 {
-        vec!["session.mcp.identity"]
-    } else {
-        Vec::new()
-    };
-    setup_store_offering(ws, probe, version, store, &offered).await
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
+    builder
+        .session_data_value(Arc::new(dim_agent_capabilities::host::PromptHost(
+            Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+        )))
+        .session_value(Arc::new(
+            dim_agent_capabilities::prompt::InitialPromptConfiguration::fixed(None),
+        ))
+        .session_data_value(Arc::new(CommandRules(probe.clone())));
+    defaults::install_with_prompt_capability(
+        &mut builder,
+        dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+    );
+    defaults::mock_model_hosts(&mut builder);
+    probe.tools.install(
+        &mut builder,
+        Arc::new(ConfirmTool {
+            calls: calls.clone(),
+            seen: Arc::new(Mutex::new(vec![])),
+        }),
+    );
+    builder.require_feature(
+        Feature::new("approval-transport-probe").branch("approval-transport-probe", move |names| {
+            Ok(Box::new(ProbePlugin::new(names, probe.clone())?))
+        }),
+    );
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(
+                std::path::PathBuf::from("/tmp")
+                    .join(format!("dim-approval-{}/s", uuid::Uuid::new_v4())),
+            ),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let agent = server.agent().unwrap();
+    let mut client = Client::new_version(&server, ws, version).await;
+    let mut params = create(json!(["confirm"]));
+    params["permissionPolicy"] = json!({"preset":"workspace-write"});
+    let created = client.rpc("session.create", params).await;
+    assert_ok(&created);
+    let session = agent
+        .get_session(created["result"]["sessionId"].as_str().unwrap())
+        .unwrap();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":session.id()}))
+            .await,
+    );
+    (server, session, client, calls)
 }
 async fn setup_store_offering(
     ws: bool,

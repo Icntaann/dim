@@ -114,7 +114,50 @@ async fn launch_codemode_with_model(
     tools: Option<Vec<String>>,
     model: Arc<CodeModeModel>,
 ) -> RunningServer {
-    launch_codemode_with_model_and_tools(tools, model, Arc::new(MockTools)).await
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+        dim_agent_runtime::MemoryTimelineStore::default(),
+    )));
+    defaults::install(&mut builder);
+    builder
+        .session_value(Arc::new(
+            dim_agent_capabilities::history::HistoryRenderer::default(),
+        ))
+        .process_value(Arc::new(ModelHost(model)))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(Some(Arc::new(UsageResolver)))))
+        .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(
+            UsageResolver,
+        )))))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        )
+        .require_feature(
+            Feature::new("ContextMethods").session("ContextMethods", |names| {
+                Ok(Box::new(ContextMethodsPlugin::new(names)?))
+            }),
+        );
+    defaults::tool_host(&mut builder, Arc::new(MockTools));
+    dim_app_server::collaboration::install(&mut builder);
+    dim_codemode::install(&mut builder);
+    serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
+                "dim-server-test-{}/server.sock",
+                uuid::Uuid::new_v4()
+            ))),
+            session_defaults: SessionConfig {
+                tools,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
 }
 
 async fn launch_codemode_with_model_and_tools(
