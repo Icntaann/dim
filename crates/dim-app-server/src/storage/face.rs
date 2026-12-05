@@ -37,6 +37,8 @@ enum Request {
     SessionsUnderWorkspace(Root),
     RemoveWorktreeDirectory(Directory),
     WorktreeUsages(Directory),
+    BeginWorktreeCreation(Root),
+    RemoveCreatedWorktree(Created),
     WorktreeOrigins(Sessions),
 }
 #[derive(Deserialize)]
@@ -124,6 +126,11 @@ struct Root {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Created {
+    creation_id: uuid::Uuid,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Sessions {
     session_ids: Vec<String>,
 }
@@ -183,6 +190,7 @@ impl HostDispatch for SessionStore {
             "hasRecords":"async", "delete":"async", "fork":"async",
             "sessionConfigText":"async", "create":"async",
             "worktrees":"async", "sessionsUnder":"async",
+            "beginWorktreeCreation":"async", "removeCreatedWorktree":"async",
             "removeWorktreeDirectory":"async", "worktreeUsages":"async", "worktreeOrigins":"async", "removeWorktree":"async",
             "removeUnregisteredDirectory":"async"
         }))
@@ -415,6 +423,28 @@ impl HostDispatch for SessionStore {
                             })
                             .collect();
                         json!({"usages":usages})
+                    }
+                    Request::BeginWorktreeCreation(p) => {
+                        let caller = rutis_bridge::session::caller_row()
+                            .ok_or_else(|| AgentError::InvalidInput("a caller row is required".into()))?;
+                        let id = owner
+                            .begin_worktree_creation_handle(
+                                std::path::Path::new(&p.root),
+                                caller.key().to_owned(),
+                            )
+                            .await?;
+                        let cleanup = owner.clone();
+                        caller
+                            .ctx()
+                            .effect(|| async move { cleanup.drop_worktree_creation_handle(id); Ok(()) })
+                            .map_err(|error| AgentError::Storage(error.to_string()))?;
+                        json!({"creationId":id})
+                    }
+                    Request::RemoveCreatedWorktree(p) => {
+                        let caller = rutis_bridge::session::caller_row()
+                            .ok_or_else(|| AgentError::InvalidInput("a caller row is required".into()))?;
+                        owner.hand_over_created_worktree(p.creation_id, caller.key())?;
+                        json!({})
                     }
                     Request::WorktreeOrigins(p) => {
                         let cancel = tokio_util::sync::CancellationToken::new();

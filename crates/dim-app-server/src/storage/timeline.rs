@@ -1461,6 +1461,10 @@ pub struct SessionStore {
     /// path meets this registration instead of deleting a worktree that is
     /// still being created.
     creating: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Data-face creations by id, with the caller row that owns the handle.
+    creation_handles: Arc<Mutex<HashMap<uuid::Uuid, (String, WorktreeCreation)>>>,
+    /// Creations handed over by `removeCreatedWorktree`, taken by the removal.
+    handed_over: Arc<Mutex<HashMap<PathBuf, WorktreeCreation>>>,
 }
 
 /// A path a removal registered as being deleted. The removal's own task owns
@@ -1593,6 +1597,8 @@ impl SessionStore {
             ownership: Arc::new(tokio::sync::Mutex::new(())),
             deleting: Arc::new(Mutex::new(HashSet::new())),
             creating: Arc::new(Mutex::new(HashSet::new())),
+            creation_handles: Arc::new(Mutex::new(HashMap::new())),
+            handed_over: Arc::new(Mutex::new(HashMap::new())),
         }
     }
     pub fn timeline_store(&self) -> Arc<TimelineStoreBinding> {
@@ -2377,6 +2383,13 @@ impl SessionStore {
                         "Session {session} uses this worktree"
                     )));
                 }
+                let creation = creation.or_else(|| {
+                    store
+                        .handed_over
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&path)
+                });
                 match creation {
                     Some(creation) => store.begin_deletion_of_creation(creation),
                     None => store.begin_deletion(&path).await?,
@@ -2551,6 +2564,49 @@ impl SessionStore {
             path,
             handed_over: false,
         })
+    }
+
+    /// Registers a creation for a data-face caller and returns its id.
+    pub(crate) async fn begin_worktree_creation_handle(
+        &self,
+        path: &Path,
+        caller: String,
+    ) -> Result<uuid::Uuid> {
+        let creation = self.begin_worktree_creation(path).await?;
+        let id = uuid::Uuid::new_v4();
+        self.creation_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, (caller, creation));
+        Ok(id)
+    }
+
+    /// Releases one handle when its caller row unloads.
+    pub(crate) fn drop_worktree_creation_handle(&self, id: uuid::Uuid) {
+        self.creation_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+    }
+
+    /// Hands a caller's creation registration over to the directory removal.
+    pub(crate) fn hand_over_created_worktree(&self, id: uuid::Uuid, caller: &str) -> Result<()> {
+        let (owner, creation) = self
+            .creation_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id)
+            .ok_or_else(|| AgentError::InvalidInput("unknown worktree creation".into()))?;
+        if owner != caller {
+            return Err(AgentError::InvalidInput(
+                "the worktree creation belongs to another caller".into(),
+            ));
+        }
+        self.handed_over
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(creation.path.clone(), creation);
+        Ok(())
     }
 
     /// Lists the Session associations of a recorded directory. An unknown
