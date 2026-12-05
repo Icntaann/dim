@@ -312,7 +312,12 @@ impl Approval {
                                 return Err(error);
                             }
                             if through + 1 != event.sequence
-                                || settle(&mut self.inner.lock().unwrap(), &self.metas, approval_id).is_none()
+                                || settle(
+                                    &mut self.inner.lock().unwrap(),
+                                    &self.metas,
+                                    approval_id,
+                                )
+                                .is_none()
                             {
                                 deferred = true;
                                 return Err(AgentError::Cancelled("Approval settlement deferred".into()));
