@@ -468,16 +468,14 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
         .expect("the child's rebuild reached its scan")
         .expect("the gate signals");
 
-    // The change must wait for the rebuild, never compose from the one that
-    // has not run yet.
     let tools = env.probe.tools();
     let handler = tools
         .contributed("goal_update")
         .expect("goal_update is registered")
         .handler
         .clone();
-    let call = dim_agent_types::ToolCall {
-        id: "r62-call".to_owned(),
+    let call = |id: &str| dim_agent_types::ToolCall {
+        id: id.to_owned(),
         name: "goal_update".to_owned(),
         input: serde_json::json!({"status": "blocked", "summary": "wait for the rebuild"})
             .as_object()
@@ -489,20 +487,31 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
         request_id: "r62-request".to_owned(),
         branch_id: child.clone(),
     };
-    let mut report = Box::pin(handler.execute(call, context, CancellationToken::new()));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), &mut report)
-            .await
-            .is_err(),
-        "the change composed before the rebuild finished"
+    // The child is still being established, so the line its change names is
+    // not one the Session holds yet.
+    let early = handler
+        .execute(call("r62-call"), context.clone(), CancellationToken::new())
+        .await
+        .expect("the tool answers");
+    let dim_agent_types::ToolContent::Text(text) = &early.content else {
+        panic!("the change replies with text: {early:?}");
+    };
+    assert_eq!(
+        text,
+        &format!("unknown branch: {child}"),
+        "an unpublished line is not a line the tool can name"
     );
     release.send(()).expect("the gate is armed");
-    let result = report.await.expect("the tool runs");
     let opened = tokio::time::timeout(Duration::from_secs(15), create)
         .await
         .expect("the child opens")
         .expect("the create task");
     assert_eq!(opened.expect("the child branch"), child);
+    // The same change now names the published line and composes it.
+    let result = handler
+        .execute(call("r62-call-2"), context, CancellationToken::new())
+        .await
+        .expect("the tool runs");
     let dim_agent_types::ToolContent::Text(text) = &result.content else {
         panic!("the change replies with text: {result:?}");
     };
