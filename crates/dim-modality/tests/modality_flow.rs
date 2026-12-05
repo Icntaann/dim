@@ -7764,3 +7764,161 @@ exit 4
     );
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+/// A result larger than one page reads back byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_read_across_pages_matches_the_file() {
+    let bytes = vec![b'x'; 150_000];
+    let fixture = Arc::new(FixtureAdapter::default());
+    let mut behavior = Behavior::default();
+    behavior.files = vec![("out.bin".into(), "image/png".into(), bytes.clone())];
+    fixture.set_behavior(behavior);
+    let (server, _home) = start(Some(fixture), "dm-result-pages").await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let task = submit_task(
+        &mut client,
+        json!({
+            "category": "image", "operation": "generate",
+            "params": {"prompt": "a cat"},
+            "files": [inline_file("in.png", "image/png", b"inline image")],
+            "client_task_id": "pages-1"
+        }),
+    )
+    .await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+
+    let mut offset = 0u64;
+    let mut data = Vec::new();
+    loop {
+        let reply = client
+            .rpc(
+                "modality.task.result",
+                json!({"task_id": task_id, "name": "out.bin", "offset": offset, "length": 100_000}),
+            )
+            .await;
+        assert_ok(&reply);
+        let chunk = STANDARD
+            .decode(reply["result"]["data_base64"].as_str().unwrap())
+            .unwrap();
+        assert!(
+            !chunk.is_empty() || reply["result"]["eof"] == true,
+            "a page before the end carries bytes: {reply}"
+        );
+        offset += chunk.len() as u64;
+        data.extend(chunk);
+        if reply["result"]["eof"] == true {
+            break;
+        }
+    }
+    assert_eq!(data, bytes);
+}
+
+/// A recorded result file that shrank on disk ends at its real tail instead
+/// of reporting the recorded size with more to come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_read_of_a_shortened_file_ends_at_the_real_tail() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let (server, home) = start(Some(fixture), "dm-result-short").await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let task = submit_task(
+        &mut client,
+        json!({
+            "category": "image", "operation": "generate",
+            "params": {"prompt": "a cat"},
+            "files": [inline_file("in.png", "image/png", b"inline image")],
+            "client_task_id": "short-1"
+        }),
+    )
+    .await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let path = home.join(format!("modality/tasks/{task_id}/result/out.bin"));
+    std::fs::write(&path, b"fixt").unwrap();
+
+    let first = client
+        .rpc(
+            "modality.task.result",
+            json!({"task_id": task_id, "name": "out.bin", "offset": 0, "length": 100}),
+        )
+        .await;
+    assert_ok(&first);
+    assert_eq!(
+        STANDARD
+            .decode(first["result"]["data_base64"].as_str().unwrap())
+            .unwrap(),
+        b"fixt",
+        "the shortened file answers its remaining bytes"
+    );
+    assert_eq!(
+        first["result"]["eof"], true,
+        "the real tail is the end of the file: {first}"
+    );
+
+    for offset in [4, 5] {
+        let reply = client
+            .rpc(
+                "modality.task.result",
+                json!({"task_id": task_id, "name": "out.bin", "offset": offset, "length": 10}),
+            )
+            .await;
+        assert_ok(&reply);
+        assert_eq!(
+            STANDARD
+                .decode(reply["result"]["data_base64"].as_str().unwrap())
+                .unwrap(),
+            b"",
+            "offset {offset} is at or beyond the real tail"
+        );
+        assert_eq!(
+            reply["result"]["eof"], true,
+            "offset {offset} is at or beyond the real tail: {reply}"
+        );
+    }
+}
+
+/// A recorded result file that is gone reads as not found even when the
+/// request would not enter the page loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_read_of_a_missing_file_is_not_found_even_without_a_page() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let (server, home) = start(Some(fixture), "dm-result-missing").await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let task = submit_task(
+        &mut client,
+        json!({
+            "category": "image", "operation": "generate",
+            "params": {"prompt": "a cat"},
+            "files": [inline_file("in.png", "image/png", b"inline image")],
+            "client_task_id": "missing-1"
+        }),
+    )
+    .await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let path = home.join(format!("modality/tasks/{task_id}/result/out.bin"));
+    std::fs::remove_file(&path).unwrap();
+
+    for (offset, length) in [
+        (0, 0),
+        (done["result"]["files"][0]["bytes"].as_u64().unwrap(), 1),
+    ] {
+        let reply = client
+            .rpc(
+                "modality.task.result",
+                json!({"task_id": task_id, "name": "out.bin", "offset": offset, "length": length}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&reply),
+            "not_found",
+            "offset {offset}, length {length}: {reply}"
+        );
+    }
+}

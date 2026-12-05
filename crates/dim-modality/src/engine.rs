@@ -1669,7 +1669,22 @@ impl ModalityTasks {
             return Err(not_found(format!("Unknown result file {}", params.name)));
         };
         let name = task::result_name(&params.task_id, &params.name);
-        let length = file.bytes;
+        // The first page answers whether the file exists and how large it is;
+        // the record's length is only an upper bound (A.4).
+        let probe = tokio::select! {
+            biased;
+            _ = self.shared.stop.cancelled() => return Err(self.stop_error().into()),
+            _ = cancel.cancelled() => return Err(storage_error("the result read was cancelled")),
+            reply = self.shared.files.read(PluginRead {
+                name: name.clone(),
+                offset: 0,
+                length: 1,
+            }) => reply.map_err(|error| storage_error(error.to_string()))?,
+        };
+        if probe.data.is_none() {
+            return Err(not_found(format!("Unknown result file {}", params.name)));
+        }
+        let mut length = probe.size.min(file.bytes);
         let mut cursor = params.offset;
         let mut data = Vec::new();
         while cursor < length && (data.len() as u64) < params.length {
@@ -1694,6 +1709,7 @@ impl ModalityTasks {
             let chunk = page
                 .decode()
                 .map_err(|error| storage_error(error.to_string()))?;
+            length = reply.size.min(file.bytes);
             if chunk.is_empty() {
                 break;
             }
