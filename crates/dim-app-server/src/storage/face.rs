@@ -436,7 +436,10 @@ impl HostDispatch for SessionStore {
                         let cleanup = owner.clone();
                         caller
                             .ctx()
-                            .effect(|| async move { cleanup.drop_worktree_creation_handle(id); Ok(()) })
+                            .effect(|| async move {
+                                cleanup.drop_worktree_creation_handle(id);
+                                Ok(())
+                            })
                             .map_err(|error| AgentError::Storage(error.to_string()))?;
                         json!({"creationId":id})
                     }
