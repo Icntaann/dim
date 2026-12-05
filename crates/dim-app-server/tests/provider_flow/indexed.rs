@@ -1684,91 +1684,91 @@ async fn the_official_deepseek_route_alone_declares_provider_web_search() {
     drop(root);
 }
 
+fn replay_record() -> dim_agent_types::ProviderResponseOutput {
+    dim_agent_types::ProviderResponseOutput {
+        model_id: "deepseek-flash".into(),
+        endpoint: dim_agent_types::DEEPSEEK_RESPONSES_ENDPOINT.into(),
+        items: vec![
+            json!({
+                "type": "message",
+                "id": "m",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "x".repeat(16_000)}]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ],
+    }
+}
+
+fn replay_request(selection: &dim_agent_types::ModelSelection) -> Arc<ModelRequest> {
+    let mut request = ModelRequest::new(
+        selection.provider_id.clone(),
+        selection.model_id.clone(),
+        vec![
+            Message::text(Role::User, "q"),
+            Message {
+                role: Role::Assistant,
+                content: dim_agent_types::MessageContent::Parts(vec![
+                    dim_agent_types::MessagePart::Text {
+                        provider_metadata: None,
+                        text: "short".into(),
+                        start_time: None,
+                        end_time: None,
+                    },
+                ]),
+                response_output: Some(replay_record()),
+            },
+        ],
+    );
+    request.capability_snapshot = selection.capability_snapshot.clone();
+    request.config = selection.config.clone();
+    request.metadata = selection.metadata.clone();
+    Arc::new(request)
+}
+
+fn replay_send_route(connection: &ModelConnection, model_id: &str) -> bool {
+    let ModelConnection::Http(connection) = connection else {
+        return false;
+    };
+    dim_agent_types::deepseek_responses_base_url(
+        connection.protocol,
+        &connection.base_url,
+        model_id,
+        connection
+            .headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("host")),
+    )
+    .is_some()
+}
+
+async fn replay_counted(request: Arc<ModelRequest>) -> bool {
+    use dim_agent_capabilities::host::ResolveContextModel;
+    let model = dim_agent_capabilities::context_model::ProductContextModel
+        .resolve(request.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    model.count_tokens(&request) > model.threshold_tokens()
+}
+
+async fn replay_sent(root: &Ctx, request: Arc<ModelRequest>) -> bool {
+    let resolver = root.get::<ProviderConnectionResolver>().unwrap();
+    let resolved = resolver
+        .0
+        .resolve(request.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    replay_send_route(&resolved.connection, &request.model_id)
+}
+
 /// The replay record's context budget and its sending decision read the same
 /// connection: a startup direct connection at the official base URL counts the
 /// record it hands back, while another base URL, a Host override, or a
 /// credential header named host counts and sends neither.
 #[tokio::test]
 async fn replay_record_budget_and_sending_judge_the_same_connection() {
-    use dim_agent_capabilities::host::{ProviderConnectionResolver, ResolveContextModel};
-    use dim_agent_types::{
-        MessageContent, MessagePart, ModelSelection, ProviderResponseOutput,
-        deepseek_responses_base_url,
-    };
-
-    fn record() -> ProviderResponseOutput {
-        ProviderResponseOutput {
-            model_id: "deepseek-flash".into(),
-            endpoint: dim_agent_types::DEEPSEEK_RESPONSES_ENDPOINT.into(),
-            items: vec![
-                json!({
-                    "type": "message",
-                    "id": "m",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "x".repeat(16_000)}]
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ],
-        }
-    }
-
-    fn request(selection: &ModelSelection) -> Arc<ModelRequest> {
-        let mut request = ModelRequest::new(
-            selection.provider_id.clone(),
-            selection.model_id.clone(),
-            vec![
-                Message::text(Role::User, "q"),
-                Message {
-                    role: Role::Assistant,
-                    content: MessageContent::Parts(vec![MessagePart::Text {
-                        provider_metadata: None,
-                        text: "short".into(),
-                        start_time: None,
-                        end_time: None,
-                    }]),
-                    response_output: Some(record()),
-                },
-            ],
-        );
-        request.capability_snapshot = selection.capability_snapshot.clone();
-        request.config = selection.config.clone();
-        request.metadata = selection.metadata.clone();
-        Arc::new(request)
-    }
-
-    async fn counted(request: Arc<ModelRequest>) -> bool {
-        use dim_agent_capabilities::context_model::ProductContextModel;
-        let model = ProductContextModel
-            .resolve(request.clone(), CancellationToken::new())
-            .await
-            .unwrap();
-        model.count_tokens(&request) > model.threshold_tokens()
-    }
-
-    async fn sent(root: &Ctx, request: Arc<ModelRequest>) -> bool {
-        let resolver = root.get::<ProviderConnectionResolver>().unwrap();
-        let resolved = resolver
-            .0
-            .resolve(request.clone(), CancellationToken::new())
-            .await
-            .unwrap();
-        let ModelConnection::Http(connection) = resolved.connection else {
-            return false;
-        };
-        deepseek_responses_base_url(
-            connection.protocol,
-            &connection.base_url,
-            &request.model_id,
-            connection
-                .headers
-                .keys()
-                .any(|name| name.eq_ignore_ascii_case("host")),
-        )
-        .is_some()
-    }
-
     async fn startup_selection(
         provider: &Arc<ProviderService>,
         home: &Path,
@@ -1821,9 +1821,9 @@ async fn replay_record_budget_and_sending_judge_the_same_connection() {
         ("startup Host override", &host_override, false),
     ];
     for (label, admission, expected) in cases {
-        let request = request(&admission.model);
-        let counted = counted(request.clone()).await;
-        let sent = sent(&root, request.clone()).await;
+        let request = replay_request(&admission.model);
+        let counted = replay_counted(request.clone()).await;
+        let sent = replay_sent(&root, request.clone()).await;
         assert_eq!(
             counted, expected,
             "{label}: the budget counts the record only when the request sends it"
@@ -1866,9 +1866,9 @@ async fn replay_record_budget_and_sending_judge_the_same_connection() {
         )
         .await
         .unwrap();
-    let request = request(&selection);
-    let counted = counted(request.clone()).await;
-    let sent = sent(&root, request.clone()).await;
+    let request = replay_request(&selection);
+    let counted = replay_counted(request.clone()).await;
+    let sent = replay_sent(&root, request.clone()).await;
     assert!(
         !counted,
         "a credential header named host is off the official route, so its record is not counted"
@@ -1881,5 +1881,188 @@ async fn replay_record_budget_and_sending_judge_the_same_connection() {
         counted, sent,
         "the static route's counting and sending read the same connection"
     );
+    drop(root);
+}
+
+/// A static Provider record edited after adoption to a different route fact
+/// must be selected again: resolving the adopted snapshot refuses with the
+/// existing route-change error, while unrelated edits and a fresh selection
+/// keep counting and sending agreeing.
+#[tokio::test]
+async fn an_edited_static_route_is_refused_until_the_model_is_selected_again() {
+    use dim_agent_capabilities::host::HostErrorKind;
+
+    async fn create(
+        provider: &Arc<ProviderService>,
+        id: &str,
+        base: &str,
+        cancel: &CancellationToken,
+    ) {
+        let mut config = input(id, base, StaticAuth::Anonymous, None, "route", 100);
+        config.connection.driver_kind = "openai-responses".into();
+        config.models = Vec::new();
+        provider.create(config, cancel).await.unwrap();
+        let version = provider
+            .management(id.into(), None, cancel)
+            .await
+            .unwrap()
+            .providers[0]
+            .info
+            .version
+            .unwrap();
+        // A user model survives an endpoint edit's listing and a disabled edit,
+        // so the Session keeps the model the edited route must serve.
+        let mut entry = model("deepseek-flash", 100);
+        entry.capabilities.context_window = Some(4_000);
+        provider
+            .create_model(id.into(), version, entry, cancel)
+            .await
+            .unwrap();
+    }
+
+    async fn adopted(
+        provider: &Arc<ProviderService>,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> dim_agent_types::ModelSelection {
+        provider
+            .configuration(
+                Some(ModelId {
+                    provider_id: id.into(),
+                    model_id: "deepseek-flash".into(),
+                }),
+                None,
+                ModelPreferences::default(),
+                cancel,
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn edit(
+        provider: &Arc<ProviderService>,
+        id: &str,
+        patch: Value,
+        cancel: &CancellationToken,
+    ) {
+        let version = provider
+            .management(id.into(), None, cancel)
+            .await
+            .unwrap()
+            .providers[0]
+            .info
+            .version
+            .unwrap();
+        provider
+            .update(
+                id.into(),
+                version,
+                serde_json::from_value(patch).unwrap(),
+                cancel,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn refused(
+        resolver: &ProviderConnectionResolver,
+        selection: &dim_agent_types::ModelSelection,
+        cancel: &CancellationToken,
+    ) {
+        let error = resolver
+            .0
+            .resolve(replay_request(selection), cancel.clone())
+            .await
+            .err()
+            .expect("an edited route must be selected again before it resolves");
+        let HostError::Failed { kind, message, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(*kind, HostErrorKind::InvalidRequest, "{error:?}");
+        assert_eq!(message, "Model route changed; select the model again");
+    }
+
+    async fn resolves(
+        resolver: &ProviderConnectionResolver,
+        selection: &dim_agent_types::ModelSelection,
+        cancel: &CancellationToken,
+    ) -> (bool, bool) {
+        let request = replay_request(selection);
+        let resolved = resolver
+            .0
+            .resolve(request.clone(), cancel.clone())
+            .await
+            .expect("a matching route resolves");
+        let sent = replay_send_route(&resolved.connection, &request.model_id);
+        let counted = replay_counted(request).await;
+        assert_eq!(
+            counted, sent,
+            "counting and sending read the same connection after the edit"
+        );
+        (counted, sent)
+    }
+
+    let home = temp_home("edited-route");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    let resolver = root.get::<ProviderConnectionResolver>().unwrap();
+    let route = |selection: &dim_agent_types::ModelSelection| {
+        selection
+            .capability_snapshot
+            .as_ref()
+            .unwrap()
+            .capabilities
+            .provider_web_search
+    };
+    let cases = [
+        (
+            "00000000-0000-4000-8000-000000001840",
+            "https://api.deepseek.com/v1",
+            "https://api.deepseek.com",
+            false,
+            true,
+        ),
+        (
+            "00000000-0000-4000-8000-000000001841",
+            "https://api.deepseek.com",
+            "https://api.deepseek.com/v1",
+            true,
+            false,
+        ),
+    ];
+    for (id, from, to, before_route, after_route) in cases {
+        create(&provider, id, from, &cancel).await;
+        let before = adopted(&provider, id, &cancel).await;
+        assert_eq!(route(&before), before_route, "{id}: the adopted route");
+        edit(&provider, id, json!({"displayName": "Renamed"}), &cancel).await;
+        assert_eq!(
+            resolves(&resolver, &before, &cancel).await,
+            (before_route, before_route),
+            "{id}: an unrelated edit keeps resolving"
+        );
+        // An enabled endpoint edit lists models from the new endpoint; disable
+        // the record in the same patch so the test never reaches the network,
+        // then enable the edited record the Session would run against.
+        edit(
+            &provider,
+            id,
+            json!({"enabled": false, "baseUrl": to}),
+            &cancel,
+        )
+        .await;
+        edit(&provider, id, json!({"enabled": true}), &cancel).await;
+        refused(&resolver, &before, &cancel).await;
+        let reselected = adopted(&provider, id, &cancel).await;
+        assert_eq!(
+            route(&reselected),
+            after_route,
+            "{id}: a fresh selection adopts the edited route"
+        );
+        assert_eq!(
+            resolves(&resolver, &reselected, &cancel).await,
+            (after_route, after_route),
+            "{id}: after selecting again counting and sending agree"
+        );
+    }
     drop(root);
 }

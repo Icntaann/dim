@@ -3356,6 +3356,41 @@ impl ProviderService {
                 .await?
                 .ok_or_else(|| failure("Provider not found"))?;
             self.check(cancel)?;
+            // The adopted snapshot is the Session's route fact; this record is
+            // the route sending uses. Refuse a drifted record, as the protocol
+            // guard below does, so counting and sending cannot disagree.
+            if let ConnectionUse::Chat(request) = use_
+                && request
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.startup.as_ref())
+                    .and_then(|startup| startup.connection.as_ref())
+                    .is_none()
+                && let Some(protocol) = record.routes.get(model_id).copied()
+            {
+                let live = dim_agent_types::deepseek_responses_base_url(
+                    protocol,
+                    &record.base_url,
+                    model_id,
+                    record
+                        .headers
+                        .keys()
+                        .any(|name| name.eq_ignore_ascii_case("host"))
+                        || credential_header_name(&record.auth)
+                            .is_some_and(|name| name.eq_ignore_ascii_case("host")),
+                )
+                .is_some();
+                let adopted = request
+                    .capability_snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.capabilities.provider_web_search);
+                if live != adopted {
+                    return Err(HostError::classified(
+                        HostErrorKind::InvalidRequest,
+                        "Model route changed; select the model again",
+                    ));
+                }
+            }
             let mut catalog = static_catalog(&self.bundled, provider_id, &record, true, None);
             if let Some((window, output)) = use_.startup_limits() {
                 catalog.apply_startup_limits(Some(window), Some(output));
