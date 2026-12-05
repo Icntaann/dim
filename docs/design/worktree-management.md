@@ -12,8 +12,9 @@ Rules: [设计规则](../architecture/rust-agent/principles.md)、[ADR 002](../a
 回调 `start`：ManagedWorktrees 登记路径、建 worktree，再以 worktree 回复调用 `start`；`start` 创建 Session
 并做之后的检查，失败时必须先删除自己建的 Session，再返回失败。成功时释放路径登记并返回
 `{worktree, result}`，`result` 是回调的结果；失败或调用方离开时，ManagedWorktrees 在同一个任务里经
-`removeWorktree` 撤回目录和分支，删除完成后才释放登记，撤回不可取消。`remove` 同样运行到终态，不因
-等待方离开而中途取消。
+`removeWorktree` 撤回目录和分支，删除完成后才释放登记，撤回不可取消。`create` 的等待属于调用方：
+等待方离开会取消创建，owner 在同一个清理任务里回滚 Git；回调已经发布的 Session 由回调的取消清理删除。
+`remove` 运行到终态，不因等待方离开而中途取消。
 
 ## 1. 范围与非目标
 
@@ -164,9 +165,9 @@ agent 工具，不经过 Permission 批准，也从不服务给配对设备的�
   （`store.removeWorktreeDirectory`）都被拒绝（`worktree.remove` 报 `worktree_in_use`）。父路径方向也拒绝，
   因为它的内容正在被删（例如任务目录下的仓库），这期间不在其上新建 Session。删除结束后被删的目录自然通不过创建
   与关联的目录检查。不相关路径的创建、分叉、删除与关联不再等删除；复核之后也不会出现指向已删根的新 Session 或关联。
-  `worktree.create` 与它自己的路径表比对；如果同时有绕过 ManagedWorktrees 的 store 删除在进行，回调写 Session 会
+  `managedWorktrees.create` 与它自己的路径表比对；如果同时有绕过 ManagedWorktrees 的 store 删除在进行，回调写 Session 会
   以 `in_use` 拒绝，创建随即回滚。
-- **正在创建**：`worktree.create` 选中目录之后、建目录之前，把选中的规范化路径登记进 ManagedWorktrees 自己的
+- **正在创建**：`managedWorktrees.create` 选中目录之后、建目录之前，把选中的规范化路径登记进 ManagedWorktrees 自己的
   路径表，与它自己的“正在删除”共用一张表和一把锁。登记由创建自己的任务持有，只随创建结束而释放（回调成功之后，
   或失败清除完成之后）；`remove`、清理和另一条创建都移不掉它。其他创建、`remove` 与失败清除遇到相同、其下或
   其上的登记时以 `worktree_in_use` 拒绝或换一个 `<task-id>`。创建成功时登记在回调返回后释放，同一路径随后可正常删除；

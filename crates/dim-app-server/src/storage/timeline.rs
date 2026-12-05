@@ -1464,6 +1464,13 @@ struct Deleting {
     path: PathBuf,
 }
 
+/// A worktree removal's outcome: the store checks, or the caller's deletion
+/// step, which keeps its own error category.
+pub(crate) enum RemovalError<E> {
+    Store(AgentError),
+    Step(E),
+}
+
 impl Drop for Deleting {
     fn drop(&mut self) {
         self.store
@@ -2291,42 +2298,74 @@ impl SessionStore {
         directory: WorktreeDirectory,
         remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
     ) -> Result<bool> {
-        self.remove_registered_worktree(directory, remove).await
+        match self.remove_worktree_with(directory, remove).await {
+            Ok(removed) => Ok(removed),
+            Err(RemovalError::Store(error)) => Err(error),
+            Err(RemovalError::Step(error)) => Err(error),
+        }
     }
 
-    async fn remove_registered_worktree(
+    /// The same removal with the caller's deletion step keeping its own error
+    /// category. ManagedWorktrees uses this to answer `worktree_git_failed` and
+    /// `worktree_interrupted` instead of folding them into the store error.
+    pub(crate) async fn remove_worktree_with<E, F>(
         &self,
         directory: WorktreeDirectory,
-        remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
-    ) -> Result<bool> {
-        let repository = stored_worktree_path(&directory.repository)?.to_owned();
-        let root = stored_worktree_path(&directory.root)?.to_owned();
+        remove: F,
+    ) -> std::result::Result<bool, RemovalError<E>>
+    where
+        E: Send + 'static,
+        F: FnOnce(PathBuf) -> BoxFuture<'static, std::result::Result<(), E>> + Send + 'static,
+    {
+        let repository =
+            stored_worktree_path(&directory.repository).map_err(RemovalError::Store)?;
+        let root = stored_worktree_path(&directory.root).map_err(RemovalError::Store)?;
+        let repository = repository.to_owned();
+        let root = root.to_owned();
         let path = PathBuf::from(&root);
         let store = self.clone();
         tokio::spawn(async move {
             let deleting = {
                 let _ownership = store.ownership.lock().await;
-                if !store.worktree_usages(directory).await?.is_empty() {
-                    return Err(AgentError::InUse(
+                if !store
+                    .worktree_usages(directory)
+                    .await
+                    .map_err(RemovalError::Store)?
+                    .is_empty()
+                {
+                    return Err(RemovalError::Store(AgentError::InUse(
                         "the worktree directory still has Session associations".into(),
-                    ));
-                }
-                let sessions = store.sessions_under_workspace(&path).await?;
-                if let Some(session) = sessions.first() {
-                    return Err(AgentError::InUse(format!(
-                        "Session {session} uses this worktree"
                     )));
                 }
-                store.begin_deletion(&path).await?
+                let sessions = store
+                    .sessions_under_workspace(&path)
+                    .await
+                    .map_err(RemovalError::Store)?;
+                if let Some(session) = sessions.first() {
+                    return Err(RemovalError::Store(AgentError::InUse(format!(
+                        "Session {session} uses this worktree"
+                    ))));
+                }
+                store
+                    .begin_deletion(&path)
+                    .await
+                    .map_err(RemovalError::Store)?
             };
-            remove(path).await?;
+            remove(path).await.map_err(RemovalError::Step)?;
             let _ownership = store.ownership.lock().await;
-            let removed = store.forget_worktree(repository, root).await?;
+            let removed = store
+                .forget_worktree(repository, root)
+                .await
+                .map_err(RemovalError::Store)?;
             drop(deleting);
             Ok(removed)
         })
         .await
-        .map_err(|error| AgentError::Storage(format!("the removal task failed: {error}")))?
+        .map_err(|error| {
+            RemovalError::Store(AgentError::Storage(format!(
+                "the removal task failed: {error}"
+            )))
+        })?
     }
 
     /// Removes an unregistered directory: the ownership lock is held for the

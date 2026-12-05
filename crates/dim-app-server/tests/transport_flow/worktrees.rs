@@ -15,6 +15,7 @@ use dim_agent_runtime::{AgentError, Session, SessionConfig};
 use dim_agent_types::{ApprovalCallData, InputMode, PermissionPolicy, PermissionPreset};
 use dim_app_server::protocol::SessionOrigin;
 use dim_app_server::storage::SessionStore;
+use rutis_bridge::session::Value as BridgeValue;
 use std::ffi::OsStr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -71,6 +72,21 @@ impl Drop for Work {
         let _ = std::fs::remove_dir_all(&self.home);
     }
 }
+fn branch_exists(cwd: &Path, branch: &str) -> bool {
+    std::process::Command::new("git")
+        .current_dir(cwd)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["show-ref", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{branch}"))
+        .status()
+        .unwrap()
+        .success()
+}
+
 fn git(cwd: &Path, args: &[&str]) {
     let output = std::process::Command::new("git")
         .current_dir(cwd)
@@ -2256,6 +2272,133 @@ async fn a_creation_does_not_build_at_a_path_a_removal_is_deleting() {
     assert_ok(&removed);
     assert_eq!(removed["result"], json!({"removed": true}));
     assert!(!root.exists());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// Dropping the caller of the host-face create cancels the accepted creation:
+/// the path stays registered until rollback removes the checkout and branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_managed_create_caller_rolls_back_the_worktree() {
+    let work = Work::new();
+    let server = host(&work).await;
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let face = server
+        .managed_worktrees_face()
+        .expect("the managedWorktrees face exists");
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let callback = BridgeValue::callback({
+        let reached = reached.clone();
+        let release = release.clone();
+        move |_| {
+            let reached = reached.clone();
+            let release = release.clone();
+            Ok(BridgeValue::future(async move {
+                reached.notify_one();
+                release.notified().await;
+                Ok(BridgeValue::Data(json!({})))
+            }))
+        }
+    });
+    let create = face
+        .invoke(
+            "create",
+            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback]),
+        )
+        .expect("the create call starts")
+        .reference()
+        .expect("the create call answers a future");
+    let waiter = tokio::spawn(async move { create.wait_async().await });
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the callback reaches Git-created state");
+    waiter.abort();
+    let _ = waiter.await;
+    release.notify_one();
+    let root = work.home.join("worktrees/aaaaaa/repo");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while root.exists() || branch_exists(&work.repo, "dim/aaaaaa") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the dropped caller's worktree is removed");
+    assert!(!branch_exists(&work.repo, "dim/aaaaaa"));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A failing host-face start returns its error only after the owner has removed
+/// the checkout and the branch it created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_managed_start_rolls_back_the_worktree() {
+    let work = Work::new();
+    let server = host(&work).await;
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let face = server
+        .managed_worktrees_face()
+        .expect("the managedWorktrees face exists");
+    let callback = BridgeValue::callback(|_| {
+        Err(rutis_bridge::session::Error::value(
+            "injected start failure",
+        ))
+    });
+    let create = face
+        .invoke(
+            "create",
+            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback]),
+        )
+        .expect("the create call starts")
+        .reference()
+        .expect("the create call answers a future");
+    let reply = create.wait_async().await;
+    assert!(reply.is_err(), "the start failure reaches the caller");
+    let root = work.home.join("worktrees/aaaaaa/repo");
+    assert!(!root.exists(), "the failed start leaves no checkout");
+    assert!(!branch_exists(&work.repo, "dim/aaaaaa"));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A Git refusal is reported as the removal step's failure, not as a store
+/// failure: a locked worktree passes the store's checks and `git worktree
+/// remove` refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_reports_git_failure_as_its_own_category() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc("session.create", json!({"cwd": work.repo, "worktree": {}}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let task_id = created["result"]["worktree"]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let root = PathBuf::from(created["result"]["worktree"]["root"].as_str().unwrap());
+    assert_ok(
+        &client
+            .rpc("session.delete", json!({"sessionId": session_id}))
+            .await,
+    );
+    git(&work.repo, &["worktree", "lock", root.to_str().unwrap()]);
+    let refused = client
+        .rpc("worktree.remove", json!({"taskId": task_id}))
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "worktree_git_failed",
+        "{refused}"
+    );
+    assert!(root.is_dir(), "the failed removal keeps the checkout");
     server.shutdown();
     server.join().await.unwrap();
 }

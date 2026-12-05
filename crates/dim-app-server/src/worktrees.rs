@@ -11,7 +11,9 @@
 //! branch back through the same removal. Git is the fact; a record is a
 //! candidate.
 use crate::methods::ManagementMethods;
-use crate::storage::{PreparedWorktree, SessionStore, WorktreeDirectory, WorktreeDirectoryRecord};
+use crate::storage::{
+    PreparedWorktree, RemovalError, SessionStore, WorktreeDirectory, WorktreeDirectoryRecord,
+};
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
 };
@@ -100,6 +102,80 @@ impl Drop for PathReservation {
         {
             state.entries.remove(&self.path);
         }
+    }
+}
+
+/// Settles one accepted creation when its caller leaves or its callback
+/// fails. The cleanup task owns the path registration until Git removal
+/// returns, so another creation cannot take the path in between.
+struct CreationGuard {
+    cleanup: Option<CreationCleanup>,
+}
+
+struct CreationCleanup {
+    owner: Arc<ManagedWorktrees>,
+    repository: PathBuf,
+    root: PathBuf,
+    branch: String,
+    registration: PathReservation,
+}
+
+impl CreationGuard {
+    fn armed(
+        owner: Arc<ManagedWorktrees>,
+        repository: PathBuf,
+        root: PathBuf,
+        branch: String,
+        registration: PathReservation,
+    ) -> Self {
+        Self {
+            cleanup: Some(CreationCleanup {
+                owner,
+                repository,
+                root,
+                branch,
+                registration,
+            }),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.cleanup = None;
+    }
+
+    fn rollback(mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.cleanup
+            .take()
+            .expect("an armed creation has cleanup state")
+            .spawn()
+    }
+}
+
+impl Drop for CreationGuard {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            let _ = cleanup.spawn();
+        }
+    }
+}
+
+impl CreationCleanup {
+    fn spawn(self) -> Option<tokio::task::JoinHandle<()>> {
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        Some(handle.spawn(async move {
+            let _registration = self.registration;
+            if let Err(error) = self
+                .owner
+                .rollback_add(&self.repository, &self.root, &self.branch)
+                .await
+            {
+                tracing::warn!(
+                    root = %self.root.display(),
+                    error = error.message(),
+                    "an abandoned worktree creation could not be rolled back"
+                );
+            }
+        }))
     }
 }
 
@@ -409,9 +485,11 @@ impl ManagedWorktrees {
     /// Creates one worktree and calls `start` with it before releasing its
     /// path registration. `start` creates the Session and runs its post-checks;
     /// a failed `start` must delete that Session before returning, so the
-    /// rollback can remove the directory and branch. A failed start is rolled
-    /// back here without cancellation; the rollback's own failure is logged and
-    /// the start error is returned.
+    /// rollback can remove the directory and branch. The operation belongs to
+    /// the waiting caller: dropping that future drops `start` and starts the
+    /// same rollback, which owns the path registration until Git returns. A
+    /// failed start is rolled back here without cancellation; the rollback's
+    /// own failure is logged and the start error is returned.
     pub async fn create<T, E, F>(
         self: &Arc<Self>,
         source: PathBuf,
@@ -424,14 +502,7 @@ impl ManagedWorktrees {
         E: Send + 'static,
         F: FnOnce(CreatedWorktree) -> BoxFuture<'static, Result<T, E>> + Send + 'static,
     {
-        let owner = self.clone();
-        tokio::spawn(async move { owner.create_inner(source, base, branch, start).await })
-            .await
-            .map_err(|error| {
-                CreateError::Worktree(WorktreeError::Store(format!(
-                    "the worktree creation task failed: {error}"
-                )))
-            })?
+        self.clone().create_inner(source, base, branch, start).await
     }
 
     async fn create_inner<T, E, F>(
@@ -581,21 +652,32 @@ impl ManagedWorktrees {
                 }
                 continue;
             }
+            let mut guard = CreationGuard::armed(
+                self.clone(),
+                repository.clone(),
+                directory.clone(),
+                branch_name.clone(),
+                _creating,
+            );
             let root_dir = match canonical(directory.clone()).await {
                 Ok(root_dir) => root_dir,
                 Err(error) => {
-                    let _ = self
-                        .rollback_add(&repository, &directory, &branch_name)
-                        .await;
+                    if let Some(rollback) = guard.rollback()
+                        && let Err(join) = rollback.await
+                    {
+                        tracing::warn!(%join, "the worktree rollback task failed");
+                    }
                     return Err(CreateError::Worktree(error));
                 }
             };
             let subtree = match checked_subtree(&root_dir, &relative).await {
                 Ok(subtree) => subtree,
                 Err(error) => {
-                    let _ = self
-                        .rollback_add(&repository, &root_dir, &branch_name)
-                        .await;
+                    if let Some(rollback) = guard.rollback()
+                        && let Err(join) = rollback.await
+                    {
+                        tracing::warn!(%join, "the worktree rollback task failed");
+                    }
                     return Err(CreateError::Worktree(error));
                 }
             };
@@ -614,20 +696,18 @@ impl ManagedWorktrees {
             };
             let start = start.take().expect("a creation starts once");
             return match start(created.clone()).await {
-                Ok(started) => Ok((created, started)),
+                Ok(started) => {
+                    guard.disarm();
+                    Ok((created, started))
+                }
                 Err(error) => {
-                    if let Err(rollback) = self
-                        .rollback_add(
-                            &created.prepared.directory.repository,
-                            &created.prepared.directory.root,
-                            &created.branch,
-                        )
-                        .await
+                    if let Some(rollback) = guard.rollback()
+                        && let Err(join) = rollback.await
                     {
                         tracing::warn!(
                             task_id = %created.task_id,
-                            error = rollback.message(),
-                            "a failed worktree start could not be rolled back"
+                            %join,
+                            "the failed worktree rollback task failed"
                         );
                     }
                     Err(CreateError::Start(error))
@@ -657,10 +737,10 @@ impl ManagedWorktrees {
         };
         let repository = directory.repository.clone();
         let branch = branch.to_owned();
-        let remove = move |root: PathBuf| -> BoxFuture<'static, Result<(), AgentError>> {
+        let remove = move |root: PathBuf| -> BoxFuture<'static, Result<(), WorktreeError>> {
             Box::pin(async move {
                 let text = root.to_str().ok_or_else(|| {
-                    AgentError::InvalidInput("the worktree path is not UTF-8".into())
+                    WorktreeError::Invalid("the worktree path is not UTF-8".into())
                 })?;
                 let cancel = CancellationToken::new();
                 git(
@@ -669,8 +749,7 @@ impl ManagedWorktrees {
                     &cancel,
                     GIT_WRITE_TIMEOUT,
                 )
-                .await
-                .map_err(|error| AgentError::Storage(error.message().to_owned()))?;
+                .await?;
                 if let Some(parent) = root.parent() {
                     let _ = tokio::fs::remove_dir(parent).await;
                 }
@@ -684,11 +763,11 @@ impl ManagedWorktrees {
                 Ok(())
             })
         };
-        self.sessions
-            .remove_worktree(directory, remove)
-            .await
-            .map(|_| ())
-            .map_err(WorktreeError::from)
+        match self.sessions.remove_worktree_with(directory, remove).await {
+            Ok(_) => Ok(()),
+            Err(RemovalError::Store(error)) => Err(WorktreeError::from(error)),
+            Err(RemovalError::Step(error)) => Err(error),
+        }
     }
 
     /// Lists the recorded directories under the managed root, joined with Git
@@ -1117,11 +1196,9 @@ impl ManagedWorktrees {
         let sessions = self.sessions.clone();
         let cancel = cancel.clone();
         let removed = sessions
-            .remove_worktree(directory, move |checked| {
+            .remove_worktree_with(directory, move |checked| {
                 Box::pin(async move {
-                    let exists = path_exists(&checked)
-                        .await
-                        .map_err(|error| AgentError::Storage(error.message().to_owned()))?;
+                    let exists = path_exists(&checked).await?;
                     if !exists {
                         let _ = git(
                             &repository,
@@ -1134,11 +1211,9 @@ impl ManagedWorktrees {
                     }
                     // The record's path may have been redirected since the
                     // caller's check; never follow it.
-                    let resolved = canonical(checked.clone())
-                        .await
-                        .map_err(|error| AgentError::Storage(error.message().to_owned()))?;
+                    let resolved = canonical(checked.clone()).await?;
                     if resolved != checked {
-                        return Err(AgentError::InvalidInput(format!(
+                        return Err(WorktreeError::Invalid(format!(
                             "{} is redirected; refusing to remove it",
                             checked.display()
                         )));
@@ -1154,26 +1229,18 @@ impl ManagedWorktrees {
                             .await;
                         }
                         Ok(false) => {}
-                        Err(error) => {
-                            return Err(AgentError::Storage(error.message().to_owned()));
-                        }
+                        Err(error) => return Err(error),
                     }
                     if !force {
-                        let status = match git(
+                        let status = git(
                             &checked,
                             &["status", "--porcelain", "--ignored"],
                             &cancel,
                             GIT_READ_TIMEOUT,
                         )
-                        .await
-                        {
-                            Ok(status) => status,
-                            Err(error) => {
-                                return Err(AgentError::InvalidInput(error.message().to_owned()));
-                            }
-                        };
+                        .await?;
                         if !status.trim().is_empty() {
-                            return Err(AgentError::InUse(
+                            return Err(WorktreeError::InUse(
                                 "the worktree has uncommitted or untracked content".into(),
                             ));
                         }
@@ -1184,15 +1251,16 @@ impl ManagedWorktrees {
                         args.push("--force");
                     }
                     args.push(root_text.as_ref());
-                    git(&repository, &args, &cancel, GIT_WRITE_TIMEOUT)
-                        .await
-                        .map_err(|error| AgentError::Storage(error.message().to_owned()))?;
+                    git(&repository, &args, &cancel, GIT_WRITE_TIMEOUT).await?;
                     Ok(())
                 })
             })
-            .await
-            .map_err(WorktreeError::from)?;
-        Ok(removed)
+            .await;
+        match removed {
+            Ok(removed) => Ok(removed),
+            Err(RemovalError::Store(error)) => Err(WorktreeError::from(error)),
+            Err(RemovalError::Step(error)) => Err(error),
+        }
     }
 
     async fn remove_unregistered(
@@ -1724,44 +1792,48 @@ async fn cleanup_unregistered_root(
     root: &Path,
     force: bool,
     cancel: &CancellationToken,
-) -> Result<(), AgentError> {
+) -> Result<(), WorktreeError> {
     if cancel.is_cancelled() {
-        return Err(AgentError::Storage("the operation was interrupted".into()));
+        return Err(WorktreeError::Interrupted(
+            "the operation was interrupted".into(),
+        ));
     }
     let resolved = tokio::fs::canonicalize(root)
         .await
-        .map_err(|error| AgentError::Storage(error.to_string()))?;
+        .map_err(|error| WorktreeError::Store(error.to_string()))?;
     if resolved != root {
-        return Err(AgentError::InvalidInput(format!(
+        return Err(WorktreeError::Invalid(format!(
             "{} is redirected; refusing to remove it",
             root.display()
         )));
     }
     let mut entries = tokio::fs::read_dir(root)
         .await
-        .map_err(|error| AgentError::Storage(error.to_string()))?;
+        .map_err(|error| WorktreeError::Store(error.to_string()))?;
     let empty = entries
         .next_entry()
         .await
-        .map_err(|error| AgentError::Storage(error.to_string()))?
+        .map_err(|error| WorktreeError::Store(error.to_string()))?
         .is_none();
     if !empty && !force {
-        return Err(AgentError::InvalidInput(format!(
+        return Err(WorktreeError::InUse(format!(
             "{} is no longer a Git worktree and is not empty; --force removes it",
             root.display()
         )));
     }
     if cancel.is_cancelled() {
-        return Err(AgentError::Storage("the operation was interrupted".into()));
+        return Err(WorktreeError::Interrupted(
+            "the operation was interrupted".into(),
+        ));
     }
     if !empty {
         tokio::fs::remove_dir_all(root)
             .await
-            .map_err(|error| AgentError::Storage(error.to_string()))?;
+            .map_err(|error| WorktreeError::Store(error.to_string()))?;
     } else {
         tokio::fs::remove_dir(root)
             .await
-            .map_err(|error| AgentError::Storage(error.to_string()))?;
+            .map_err(|error| WorktreeError::Store(error.to_string()))?;
     }
     let _ = git(repository, &["worktree", "prune"], cancel, GIT_READ_TIMEOUT).await;
     Ok(())
@@ -1938,7 +2010,7 @@ impl HostDispatch for WorktreeFace {
                     Err(CreateError::Start(error)) => Err(error),
                 }
             };
-            return Ok(BridgeValue::future(call));
+            return Ok(BridgeValue::cancellable_future(call));
         }
         let request = args.json()?;
         let [object] = serde_json::from_value::<[serde_json::Value; 1]>(request)

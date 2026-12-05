@@ -378,6 +378,13 @@ impl RunningServer {
     pub fn service<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.root.get::<T>()
     }
+    /// The managed worktree host face, for a test that must exercise the
+    /// public dispatcher rather than the typed owner. Feature `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn managed_worktrees_face(&self) -> Option<Arc<dyn rutis_bridge::session::HostDispatch>> {
+        let key = rutis_bridge::session::host_key("managedWorktrees");
+        self.root.get_at(&key)
+    }
     /// Emits a Session notice from the process root, standing in for an
     /// owner of process-level state after its commit. Feature `testing` only.
     #[cfg(feature = "testing")]

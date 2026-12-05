@@ -49,6 +49,59 @@ pub use sessions::{
     LaunchModelRequest, LaunchOrigin, LaunchRequest, SessionPermissions, SessionRef, SessionsError,
 };
 
+/// Deletes a Session that a dropped creation just published. A creation
+/// future that is abandoned after publishing cannot await its own cleanup, so
+/// the drop starts the owner's delete.
+struct SessionCleanup {
+    index: Arc<AgentIndex>,
+    session_id: String,
+    armed: bool,
+}
+
+impl SessionCleanup {
+    fn armed(index: &Arc<AgentIndex>, session_id: &str) -> Self {
+        Self {
+            index: index.clone(),
+            session_id: session_id.to_owned(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SessionCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let index = self.index.clone();
+        let session_id = self.session_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = index.delete(&session_id).await;
+            });
+        }
+    }
+}
+
+/// A Session that the creation callback has not adopted yet. Dropping it
+/// before `into_session` deletes the Session, so a caller that leaves after a
+/// successful `start` leaves no orphan.
+struct StartedSession {
+    session: Session,
+    cleanup: SessionCleanup,
+}
+
+impl StartedSession {
+    fn into_session(mut self) -> Session {
+        self.cleanup.disarm();
+        self.session
+    }
+}
+
 pub(crate) enum CreateSessionError {
     Agent(AgentError),
     Worktree(WorktreeError),
@@ -1977,10 +2030,10 @@ impl AgentIndex {
         F: FnOnce(Session) -> BoxFuture<'static, Result<(), CreateSessionError>> + Send + 'static,
     {
         let Some(request) = request else {
-            let session = self
+            let started = self
                 .start_session(host, config, version, origin, None, launch, finish)
                 .await?;
-            return Ok((session, None));
+            return Ok((started.into_session(), None));
         };
         let Some(managed) = self.managed.clone() else {
             return Err(CreateSessionError::Worktree(WorktreeError::Unavailable(
@@ -2017,7 +2070,7 @@ impl AgentIndex {
             })
             .await;
         match created {
-            Ok((created, session)) => Ok((session, Some(created.reply()))),
+            Ok((created, started)) => Ok((started.into_session(), Some(created.reply()))),
             Err(WorktreeCreateError::Worktree(error)) => Err(CreateSessionError::Worktree(error)),
             Err(WorktreeCreateError::Start(error)) => Err(error),
         }
@@ -2028,7 +2081,7 @@ impl AgentIndex {
         reason = "the owner signature mirrors the fields the Session is created with"
     )]
     async fn start_session<F>(
-        &self,
+        self: &Arc<Self>,
         host: &Arc<AgentHost>,
         config: SessionConfig,
         version: u32,
@@ -2036,7 +2089,7 @@ impl AgentIndex {
         worktree: Option<PreparedWorktree>,
         launch: Option<LaunchKeyInput>,
         finish: F,
-    ) -> Result<Session, CreateSessionError>
+    ) -> Result<StartedSession, CreateSessionError>
     where
         F: FnOnce(Session) -> BoxFuture<'static, Result<(), CreateSessionError>> + Send + 'static,
     {
@@ -2044,13 +2097,16 @@ impl AgentIndex {
             .create_session_with_launch(host, config, version, None, origin, worktree, launch)
             .await
             .map_err(CreateSessionError::Agent)?;
+        let mut cleanup = SessionCleanup::armed(self, session.id());
         if let Err(error) = finish(session.clone()).await {
             if let Err(delete) = self.delete(session.id()).await {
+                cleanup.disarm();
                 return Err(CreateSessionError::Agent(delete));
             }
+            cleanup.disarm();
             return Err(error);
         }
-        Ok(session)
+        Ok(StartedSession { session, cleanup })
     }
 
     pub(crate) async fn reclaim_launch_key(
