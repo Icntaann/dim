@@ -20,8 +20,8 @@ use aimux_core::{
 use dim_agent_capabilities::host::{HostError, HostErrorKind};
 use dim_agent_capabilities::images::{image_reference_or_placeholder, takes_image_format};
 use dim_agent_types::{
-    ContentMetadata, ImageSource, ImageSourceType, MessageContent, MessagePart, ModelRequest, Role,
-    SystemPrompt, SystemPromptPart, ToolContent, ToolContentBlock,
+    ContentMetadata, ImageSource, ImageSourceType, Message, MessageContent, MessagePart,
+    ModelRequest, Role, SystemPrompt, SystemPromptPart, ToolContent, ToolContentBlock,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -124,11 +124,52 @@ pub(crate) fn tool_result_status_rewrite(
     }))
 }
 
+/// What the request needs to know about the route it will reach.
+#[derive(Clone, Copy)]
+pub(crate) struct ResponseRoute<'a> {
+    /// The endpoint a Responses request will reach; `None` for other protocols.
+    pub endpoint: Option<&'a str>,
+    pub official_deepseek: bool,
+}
+
 pub(crate) fn convert(
     request: &ModelRequest,
     kind: &ProviderKind,
     preset: Option<&str>,
 ) -> Result<PreparedRequest, HostError> {
+    convert_on_route(
+        request,
+        kind,
+        preset,
+        ResponseRoute {
+            endpoint: None,
+            official_deepseek: false,
+        },
+    )
+}
+
+/// [`convert`] with the response route facts.
+pub(crate) fn convert_on_route(
+    request: &ModelRequest,
+    kind: &ProviderKind,
+    preset: Option<&str>,
+    route: ResponseRoute<'_>,
+) -> Result<PreparedRequest, HostError> {
+    let ResponseRoute {
+        endpoint,
+        official_deepseek,
+    } = route;
+    let web_search = request
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.web_search)
+        .unwrap_or(false);
+    if web_search && !official_deepseek {
+        return Err(HostError::classified(
+            HostErrorKind::InvalidRequest,
+            "Provider web search requires the official DeepSeek Responses route",
+        ));
+    }
     let chatgpt = preset == Some(crate::driver::OPENAI_CHATGPT_PRESET);
     let destination = ImageDestination {
         kind: *kind,
@@ -243,8 +284,9 @@ pub(crate) fn convert(
             Role::Assistant => assistant_message(
                 request,
                 kind,
+                endpoint,
                 &path,
-                &source.content,
+                source,
                 &mut tool_names,
                 &mut calls,
             )?,
@@ -336,6 +378,14 @@ pub(crate) fn convert(
         preset,
         &mut options,
     )?;
+    if web_search {
+        options
+            .provider_options
+            .get_or_insert_default()
+            .entry("deepseek".into())
+            .or_default()
+            .insert("deepseekWebSearch".into(), Value::Bool(true));
+    }
     // The OpenAI-compatible Chat model consumes the fields of its generic
     // schema and passes any other namespace field to the request body, which
     // is how the wire keeps `top_k`: its own `topK` switch stays off for the
@@ -588,12 +638,13 @@ fn user_message(
 fn assistant_message<'a>(
     request: &ModelRequest,
     kind: &ProviderKind,
+    endpoint: Option<&str>,
     path: &str,
-    content: &'a MessageContent,
+    message: &'a Message,
     tool_names: &mut ToolNames,
     calls: &mut HashMap<&'a str, String>,
 ) -> Result<LanguageModelMessage, HostError> {
-    let content = match content {
+    let content = match &message.content {
         MessageContent::Text(text) => vec![AssistantPart::Text(TextPart {
             text: text.clone(),
             provider_options: None,
@@ -656,9 +707,20 @@ fn assistant_message<'a>(
             content
         }
     };
+    let provider_options = match (&message.response_output, kind, endpoint) {
+        (Some(output), ProviderKind::OpenaiResponses, Some(endpoint))
+            if output.endpoint == endpoint && output.model_id == request.model_id =>
+        {
+            Some(
+                provider_namespace("deepseek", json!({"responseOutput": output}))
+                    .expect("a provider replay record is an object"),
+            )
+        }
+        _ => None,
+    };
     Ok(LanguageModelMessage::Assistant {
         content,
-        provider_options: None,
+        provider_options,
     })
 }
 

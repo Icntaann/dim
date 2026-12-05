@@ -220,6 +220,11 @@ impl ContextCounter for WindowFacts {
                 }
             }
         }
+        if let Some(output) = &message.response_output
+            && let Ok(bytes) = serde_json::to_vec(output)
+        {
+            contribution.serialized_bytes = contribution.serialized_bytes.max(bytes.len() as u64);
+        }
         contribution
     }
 

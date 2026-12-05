@@ -323,6 +323,14 @@ pub enum ModelChunk {
         delta: String,
     },
     ToolUse(ToolCall),
+    /// A provider-executed tool call and its result: model output that no
+    /// local executor or approval handles.
+    ProviderTool(ProviderToolOutput),
+    /// A source the model reply cites, with the provider's placement metadata.
+    Source(SourceReference),
+    /// The provider's complete assistant output for this reply, replayed on a
+    /// later request to the same endpoint and model.
+    ProviderResponse(ProviderResponseOutput),
     /// Complete native blocks, including continuation metadata, before MessageStop.
     Content(Vec<MessagePart>),
     MessageStop {

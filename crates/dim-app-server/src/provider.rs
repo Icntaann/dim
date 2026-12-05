@@ -1368,6 +1368,19 @@ fn static_models_from_entries(
         .into_iter()
         .zip(names)
         .map(|(mut entry, name)| {
+            entry.capabilities.provider_web_search =
+                record.routes.get(&entry.model_id).is_some_and(|protocol| {
+                    dim_agent_types::deepseek_responses_base_url(
+                        *protocol,
+                        &record.base_url,
+                        &entry.model_id,
+                        record
+                            .headers
+                            .keys()
+                            .any(|name| name.eq_ignore_ascii_case("host")),
+                    )
+                    .is_some()
+                });
             entry.resolve_service_tier(record.routes.get(&entry.model_id).copied());
             let missing_limits = entry.capabilities.missing_limits();
             let status_unavailable =

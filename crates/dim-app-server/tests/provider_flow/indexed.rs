@@ -1621,3 +1621,65 @@ async fn fresh_and_pinned_builtins_survive_target_scoped_edits() {
         std::fs::remove_dir_all(home).unwrap();
     }
 }
+
+/// The official DeepSeek Responses route is the only combination that
+/// declares provider-side web search; every neighbor keeps its old catalog.
+#[tokio::test]
+async fn the_official_deepseek_route_alone_declares_provider_web_search() {
+    let home = temp_home("provider-web-search");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    let cases = [
+        (
+            "00000000-0000-4000-8000-000000001835",
+            "openai-responses",
+            "https://api.deepseek.com",
+            None,
+            true,
+        ),
+        (
+            "00000000-0000-4000-8000-000000001836",
+            "openai-responses",
+            "https://api.deepseek.com/v1",
+            None,
+            false,
+        ),
+        (
+            "00000000-0000-4000-8000-000000001837",
+            "openai-responses",
+            "https://api.deepseek.com",
+            Some(("host", "gateway.example.test")),
+            false,
+        ),
+        (
+            "00000000-0000-4000-8000-000000001838",
+            "openai-compatible",
+            "https://api.deepseek.com",
+            None,
+            false,
+        ),
+    ];
+    for (id, driver, base, host, declared) in cases {
+        let mut config = input(id, base, StaticAuth::Anonymous, None, "search", 8192);
+        config.connection.driver_kind = driver.into();
+        config.models = vec![model("deepseek-flash", 8192)];
+        if let Some((name, value)) = host {
+            config
+                .connection
+                .headers
+                .get_or_insert_default()
+                .insert(name.into(), value.into());
+        }
+        provider.create(config, &cancel).await.unwrap();
+        let catalog = provider
+            .catalog_for(id.into(), &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            catalog.models[0].capabilities.provider_web_search, declared,
+            "{driver} at {base} with host {host:?}"
+        );
+    }
+    drop(root);
+}

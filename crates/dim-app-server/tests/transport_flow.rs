@@ -96,6 +96,9 @@ mod default_branch;
 #[path = "transport_flow/tree.rs"]
 mod tree;
 
+#[path = "transport_flow/web_search.rs"]
+mod web_search;
+
 #[path = "transport_flow/history_window.rs"]
 mod history_window;
 

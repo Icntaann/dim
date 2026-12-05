@@ -95,6 +95,9 @@ pub struct ProductEvent {
     version: u32,
     identities: Option<Arc<ToolIdentities>>,
     mcp_identity: bool,
+    /// The connection declared `session.submit.webSearch`: `input/message`
+    /// then carries `web_search`.
+    web_search: bool,
 }
 const PRODUCT_EVENT_KINDS: &[&str] = &[
     "input/message",
@@ -129,6 +132,8 @@ const PRODUCT_EVENT_KINDS: &[&str] = &[
 ];
 const V3_EVENT_KINDS: &[&str] = &[
     "step/tool-use-start",
+    "step/provider-tool",
+    "step/source",
     "input/withdraw",
     "input/deleted",
     "context/compact",
@@ -143,16 +148,31 @@ const V3_EVENT_KINDS: &[&str] = &[
 impl ProductEvent {
     /// `version` is the connection's protocol version (2, 3 or 4).
     pub fn new(event: Arc<AgentEvent>, version: u32) -> Option<Self> {
-        Self::with_identities(event, version, None, false)
+        Self::with_identities(event, version, None, false, false)
+    }
+
+    /// The receipt of one written input, for the connection that wrote it.
+    /// `input/message` is always part of the product set, so no version check
+    /// can drop it.
+    pub fn input_message(event: Arc<AgentEvent>, version: u32, web_search: bool) -> Self {
+        Self {
+            event,
+            version,
+            identities: None,
+            mcp_identity: false,
+            web_search,
+        }
     }
 
     /// [`Self::new`] with the adopted tool identities this event's projection
-    /// may name. `v2` and earlier never carry them.
+    /// may name. `v2` and earlier never carry them. `web_search` is the
+    /// connection's declaration of `session.submit.webSearch`.
     pub fn with_identities(
         event: Arc<AgentEvent>,
         version: u32,
         identities: Option<Arc<ToolIdentities>>,
         mcp_identity: bool,
+        web_search: bool,
     ) -> Option<Self> {
         if event.parent_call_id.is_some() && version < 4 {
             return None;
@@ -168,6 +188,7 @@ impl ProductEvent {
             version,
             identities,
             mcp_identity,
+            web_search,
         })
     }
 
@@ -280,6 +301,20 @@ impl Serialize for ProductEvent {
                 },
                 serializer,
             ),
+            EventKind::InputMessage(_) if self.version >= 3 && self.web_search => {
+                self.event.serialize(serializer)
+            }
+            EventKind::InputMessage(_) => {
+                let mut value =
+                    serde_json::to_value(&self.event).map_err(serde::ser::Error::custom)?;
+                if let Some(data) = value
+                    .get_mut("data")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    data.remove("web_search");
+                }
+                value.serialize(serializer)
+            }
             _ => self.event.serialize(serializer),
         }
     }
@@ -828,7 +863,8 @@ mod tests {
         let expected = serde_json::json!({"serverId": "github", "toolName": "read_file"});
         let projected = |event: Arc<AgentEvent>, version| {
             serde_json::to_value(
-                ProductEvent::with_identities(event, version, Some(identities()), true).unwrap(),
+                ProductEvent::with_identities(event, version, Some(identities()), true, false)
+                    .unwrap(),
             )
             .unwrap()
         };
@@ -842,7 +878,7 @@ mod tests {
             expected
         );
         assert!(
-            ProductEvent::with_identities(start, 2, Some(identities()), true).is_none(),
+            ProductEvent::with_identities(start, 2, Some(identities()), true, false).is_none(),
             "tool-use-start is a v3 fact"
         );
         for event in [use_event, batch] {
@@ -881,7 +917,7 @@ mod tests {
                 system: None,
                 system_source: None,
             });
-        let declared = ProductEvent::with_identities(event.event.clone(), 3, None, true)
+        let declared = ProductEvent::with_identities(event.event.clone(), 3, None, true, false)
             .expect("a context/configured event projects");
         let view = serde_json::to_value(&declared).unwrap();
         assert_eq!(
@@ -915,6 +951,71 @@ mod tests {
         event.version = 2;
         let view = serde_json::to_value(&event).unwrap();
         assert!(view["data"].get("tools").is_none(), "{view}");
+    }
+
+    #[test]
+    fn web_search_projects_only_to_declaring_v3_connections() {
+        use dim_agent_types::{ProviderToolData, ProviderToolOutput, SourceData, SourceReference};
+        let input_event = event(EventKind::InputMessage(dim_agent_types::InputMessageData {
+            web_search: Some(true),
+            ..dim_agent_types::InputMessageData::text("q", None)
+        }));
+        let view = |version, web_search| {
+            serde_json::to_value(
+                ProductEvent::with_identities(
+                    input_event.clone(),
+                    version,
+                    None,
+                    false,
+                    web_search,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(view(4, true)["data"]["web_search"], true);
+        assert!(
+            view(4, false)["data"]
+                .as_object()
+                .unwrap()
+                .get("web_search")
+                .is_none()
+        );
+        assert_eq!(view(3, true)["data"]["web_search"], true);
+        assert!(
+            view(2, true)["data"]
+                .as_object()
+                .unwrap()
+                .get("web_search")
+                .is_none(),
+            "v2 never receives the member"
+        );
+
+        let tool = event(EventKind::ProviderTool(ProviderToolData {
+            turn_id: "t".into(),
+            request_id: "r".into(),
+            call: ProviderToolOutput {
+                call_id: "s".into(),
+                name: "deepseek_web_search".into(),
+                input: Default::default(),
+                output: Default::default(),
+                is_error: false,
+            },
+        }));
+        assert!(ProductEvent::new(tool.clone(), 2).is_none());
+        assert!(ProductEvent::new(tool, 3).is_some());
+        let source = event(EventKind::Source(SourceData {
+            turn_id: "t".into(),
+            request_id: "r".into(),
+            source: SourceReference {
+                id: "s".into(),
+                url: "https://example.test".into(),
+                title: None,
+                provider_metadata: None,
+            },
+        }));
+        assert!(ProductEvent::new(source.clone(), 2).is_none());
+        assert!(ProductEvent::new(source, 3).is_some());
     }
 
     #[test]

@@ -216,6 +216,7 @@ pub fn suggestion_request(
     request.messages.push(Arc::new(Message {
         role: Role::Assistant,
         content: MessageContent::Parts(content.to_vec()),
+        response_output: None,
     }));
     request
         .messages
