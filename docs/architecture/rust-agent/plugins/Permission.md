@@ -357,10 +357,11 @@ MCP origin when the handler names one. The origin comes from
 `ToolHandler::mcp_origin`; its default is `None`, so only the MCP host that
 mints a handler (`TemporaryMcp` or `McpSession`, according to the entry's
 source) supplies `{source, server, tool}`. Nothing derives it from the tool
-name. Entries live by approval id while the request is pending and, for a
-bounded recent history, after it settles, so the App Server can project the
-committed `approval/request` without persisting the identity. `close` clears
-them; a reload starts empty, and every abandoned request is already
+name. The bounded table is published as branch state
+(`ApprovalToolMetas`), keyed by approval id while the request is pending and,
+for a bounded recent history, after it settles, so the App Server can project
+the committed `approval/request` without persisting the identity. `close`
+clears it; a reload starts empty, and every abandoned request is already
 cancelled.
 
 ### Events and lifetime
