@@ -347,7 +347,7 @@ async fn the_sqlite_storage_create_session_dispatch_applies_the_admission_bounda
         .await
         .unwrap();
     let face = root
-        .get_at::<dyn HostDispatch>(&host_key("sqliteStorage"))
+        .get_at::<dyn HostDispatch>(&host_key("sqliteStorageLegacy"))
         .unwrap();
     let connection = Connection::open(&database.0).unwrap();
     seed_stored_session(&connection, "Stored-7");

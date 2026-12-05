@@ -1763,6 +1763,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         "sessions",
         "sessionMetadata",
         "sessionFiles",
+        "sqliteStorageLegacy",
         "managedSearch",
         "auxiliaryModel",
         "settings",

@@ -494,6 +494,11 @@
       "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/worktrees.rs",
       "item": "WorktreeFace"
+    },
+    {
+      "kind": "host-dispatch",
+      "file": "crates/dim-app-server/src/storage/sqlite.rs",
+      "item": "SqliteFace"
     }
   ],
   "removed": [

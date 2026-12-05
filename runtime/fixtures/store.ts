@@ -6,10 +6,10 @@ import assert from 'node:assert/strict'
 export default definePlugin({
   name: 'StoreFixture',
   provides: {},
-  inject: ['managementMethods', 'store', 'sqliteStorage'],
+  inject: ['managementMethods', 'store', 'sqliteStorageLegacy'],
   async apply(ctx) {
     const store = ctx.use<Store>('store')
-    const sqlite = ctx.use<SqliteStorage>('sqliteStorage')
+    const sqlite = ctx.use<SqliteStorage>('sqliteStorageLegacy')
     let release: (() => void) | undefined
     await ctx.use<ManagementMethods>('managementMethods').register(
       'storefixture',
