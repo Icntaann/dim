@@ -1516,13 +1516,16 @@ impl CreatedWorktreeReservation {
 }
 impl Drop for CreatedWorktreeReservation {
     fn drop(&mut self) {
-        if self
+        // The revoked set is the same state transition: holding it while the
+        // handle and cleanup are restored means an unload effect either sees
+        // the restored handle and removes it, or revokes before the restore.
+        let mut revoked = self
             .store
             .creation_revoked
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&self.id)
-        {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if revoked.contains(&self.id) {
+            revoked.remove(&self.id);
             self.creation = None;
             return;
         }

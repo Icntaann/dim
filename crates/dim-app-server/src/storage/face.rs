@@ -375,11 +375,14 @@ impl HostDispatch for SessionStore {
                             source: worktree.source.into(),
                         });
                         let reservation = match (p.creation_id, caller.as_deref(), worktree_root) {
-                            (Some(id), Some(caller), Some(root)) => Some(
-                                owner
-                                    .reserve_created_worktree(id, caller, std::path::Path::new(&root))
-                                    .await?,
-                            ),
+                            (Some(id), Some(caller), Some(root)) => {
+                                let root = std::path::Path::new(&root);
+                                Some(
+                                    owner
+                                        .reserve_created_worktree(id, caller, root)
+                                        .await?,
+                                )
+                            }
                             (Some(_), _, None) => {
                                 return Err(AgentError::InvalidInput(
                                     "a creation id needs a worktree root".into(),
@@ -457,13 +460,13 @@ impl HostDispatch for SessionStore {
                             )
                             .await?;
                         let cleanup = owner.clone();
-                        caller
-                            .ctx()
-                            .effect(|| async move {
-                                cleanup.drop_worktree_creation_handle(id);
-                                Ok(())
-                            })
-                            .map_err(|error| AgentError::Storage(error.to_string()))?;
+                        if let Err(error) = caller.ctx().effect(|| async move {
+                            cleanup.drop_worktree_creation_handle(id);
+                            Ok(())
+                        }) {
+                            owner.drop_worktree_creation_handle(id);
+                            return Err(AgentError::Storage(error.to_string()));
+                        }
                         json!({"creationId":id})
                     }
                     Request::RemoveCreatedWorktree(p) => {

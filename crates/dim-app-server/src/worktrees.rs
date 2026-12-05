@@ -43,6 +43,7 @@ pub struct ManagedWorktrees {
     sessions: Arc<SessionStore>,
     /// Unadopted creations keyed by task id; `discard` settles one by id.
     preparations: std::sync::Mutex<HashMap<String, PreparedCreation>>,
+    preparation_revoked: std::sync::Mutex<std::collections::HashSet<String>>,
     #[cfg(feature = "testing")]
     removal_hold: std::sync::Mutex<Option<Arc<crate::UnregisteredRemovalHold>>>,
     #[cfg(feature = "testing")]
@@ -220,6 +221,7 @@ impl ManagedWorktrees {
         Self {
             root,
             preparations: std::sync::Mutex::new(HashMap::new()),
+            preparation_revoked: std::sync::Mutex::new(std::collections::HashSet::new()),
             sessions,
             #[cfg(feature = "testing")]
             removal_hold: std::sync::Mutex::new(None),
@@ -343,6 +345,10 @@ impl ManagedWorktrees {
 
     /// Drops one preparation when its calling row unloads.
     pub fn forget_preparation(&self, task_id: &str) {
+        self.preparation_revoked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(task_id.to_owned());
         let removed = self
             .preparations
             .lock()
@@ -370,10 +376,20 @@ impl ManagedWorktrees {
                 .sessions
                 .hand_over_created_worktree(prepared.creation_id, caller)
             {
-                self.preparations
+                let revoked = self
+                    .preparation_revoked
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(task_id.to_owned(), prepared);
+                    .contains(task_id);
+                if revoked {
+                    self.sessions
+                        .forget_worktree_creation_handle(prepared.creation_id);
+                } else {
+                    self.preparations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(task_id.to_owned(), prepared);
+                }
                 return Err(match error {
                     crate::storage::CreationHandoverError::Unknown => {
                         WorktreeError::UnknownPreparation(format!(
@@ -391,12 +407,25 @@ impl ManagedWorktrees {
             .discard(&prepared.created, &CancellationToken::new())
             .await
         {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                self.preparations
+            Ok(()) => {
+                self.preparation_revoked
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(task_id.to_owned(), prepared);
+                    .remove(task_id);
+                Ok(())
+            }
+            Err(error) => {
+                let revoked = self
+                    .preparation_revoked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(task_id);
+                if !revoked {
+                    self.preparations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(task_id.to_owned(), prepared);
+                }
                 Err(error)
             }
         }
@@ -1859,6 +1888,7 @@ impl HostDispatch for WorktreeFace {
         let caller_row = rutis_bridge::session::caller_row();
         let caller = caller_row.as_ref().map(|row| row.key().to_owned());
         let method = method.to_owned();
+        let cancellable = method != "discard";
         let call = async move {
             let result: Result<serde_json::Value, WorktreeError> = async {
                 match method.as_str() {
@@ -1879,12 +1909,13 @@ impl HostDispatch for WorktreeFace {
                             .await?;
                         let cleanup = owner.clone();
                         let task_id = reply.task_id.clone();
-                        row.ctx()
-                            .effect(|| async move {
-                                cleanup.forget_preparation(&task_id);
-                                Ok(())
-                            })
-                            .map_err(|error| WorktreeError::Store(error.to_string()))?;
+                        if let Err(error) = row.ctx().effect(|| async move {
+                            cleanup.forget_preparation(&task_id);
+                            Ok(())
+                        }) {
+                            owner.forget_preparation(&reply.task_id);
+                            return Err(WorktreeError::Store(error.to_string()));
+                        }
                         Ok(serde_json::to_value(reply)
                             .map_err(|error| WorktreeError::Store(error.to_string()))?)
                     }
@@ -1943,7 +1974,11 @@ impl HostDispatch for WorktreeFace {
                 )
             })
         };
-        Ok(BridgeValue::cancellable_future(call))
+        Ok(if cancellable {
+            BridgeValue::cancellable_future(call)
+        } else {
+            BridgeValue::future(call)
+        })
     }
 }
 

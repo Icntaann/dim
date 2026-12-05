@@ -201,7 +201,7 @@ txn 2 finding the Session gone or its row no longer pending under G. SessionStor
 unowned and a sweep is scheduled. If that update fails too, the row stays pending under G, and
 the next generation sweeps it.
 
-The put runs as SessionStore's own task: a caller that stops waiting cancels it, and the task
+The put runs as SessionStore's own task: a native caller that stops waiting cancels it; a foreign wire caller is cancelled only by its row ending, and the task
 still ends by committing or abandoning, so no row stays pending under a live generation. Until
 P3 adds `resourceNode`, the put reads no node: it looks up the control node's FileStorage, and
 txn 1 answers `not_found` (D2).
