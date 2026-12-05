@@ -4170,9 +4170,24 @@ fn acp_provider_routes_are_isolated_between_processes_sharing_a_daemon() {
     proxy.join().unwrap();
 
     a.close();
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let history = native_call(
+            "session.history",
+            json!({"sessionId":a_id,"branchId":"main"}),
+        );
+        if history
+            .to_string()
+            .contains("No client connection is attached.")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{history}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    native_call("session.idle", json!({"sessionId":a_id}));
     let mut restarted = Peer::start(&home);
     restarted.initialize();
-    let deadline = Instant::now() + PATIENCE;
     loop {
         let expired = call(
             &mut restarted,
