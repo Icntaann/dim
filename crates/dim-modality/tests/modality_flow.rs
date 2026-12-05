@@ -7770,8 +7770,10 @@ exit 4
 async fn a_result_read_across_pages_matches_the_file() {
     let bytes = vec![b'x'; 150_000];
     let fixture = Arc::new(FixtureAdapter::default());
-    let mut behavior = Behavior::default();
-    behavior.files = vec![("out.bin".into(), "image/png".into(), bytes.clone())];
+    let behavior = Behavior {
+        files: vec![("out.bin".into(), "image/png".into(), bytes.clone())],
+        ..Default::default()
+    };
     fixture.set_behavior(behavior);
     let (server, _home) = start(Some(fixture), "dm-result-pages").await;
     let mut client = Client::new_version(&server, false, 3).await;
