@@ -1389,7 +1389,7 @@ async fn official_deepseek_source_only_reply_completes_with_its_citation() {
         .expect("the citation is model output");
     assert_eq!(source.url, "https://例子.测试/路径");
     assert!(
-        reply.iter().all(|chunk| !matches!(chunk, Err(_))),
+        reply.iter().all(|chunk| chunk.is_ok()),
         "a citation-only reply completes: {reply:?}"
     );
     assert!(matches!(
