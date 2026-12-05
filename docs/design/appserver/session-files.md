@@ -431,7 +431,7 @@ permissions and cancellation rules as `put`. FileStorage pins the source while
 copying with a 64 KiB buffer; source growth or truncation fails before publication.
 The caller authorizes source-path access. `read` resolves only immutable files
 owned by the supplied Session, returning `not_found` for a foreign file ID.
-Offsets at or beyond EOF return an empty chunk. Dropping a wire call cancels it.
+Offsets at or beyond EOF return an empty chunk. Dropping a wire call is row-lifetime cancellation; the native image and tool paths also honor per-call tokens.
 
 - `path` is absolute on the Session's resource node, the way `read` resolves it for the Session.
   `bytes` is the stored length.
@@ -439,7 +439,9 @@ Offsets at or beyond EOF return an empty chunk. Dropping a wire call cancels it.
   path and records it before the caller hands it to the model; `owns` answers from both ownership
   tables, and ADR 014 reads it as the session-owned fact for writes.
 - Cancellation is a protocol action: the caller drops the call or sends the bridge's cancel
-  request. It takes effect up to txn 2. After that the file is committed and the reply stands.
+  request. The foreign data face observes the calling row's lifetime token; native image and
+  tool paths pass their per-call token. It takes effect up to txn 2. After that the file is
+  committed and the reply stands.
 - Errors are data, `{code, message}` (§10).
 - SessionStore offers no operation that changes, renames or removes one file. Sharing and
   release happen only inside S5c's fork and delete transactions, which are SessionStore's own

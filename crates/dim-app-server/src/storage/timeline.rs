@@ -1464,7 +1464,9 @@ pub struct SessionStore {
     /// Data-face creations by id, with the caller row that owns the handle.
     creation_handles: Arc<Mutex<HashMap<uuid::Uuid, (String, WorktreeCreation)>>>,
     /// Cleanups run when a creation handle is settled.
-    creation_cleanups: Arc<Mutex<HashMap<uuid::Uuid, Box<dyn FnOnce() + Send>>>>,
+    creation_cleanups: Arc<Mutex<CreationCleanups>>,
+    /// Handles whose owner is gone; a reservation drop must not revive them.
+    creation_revoked: Arc<Mutex<HashSet<uuid::Uuid>>>,
     /// Creations handed over by `removeCreatedWorktree`, taken by the removal.
     handed_over: Arc<Mutex<HashMap<PathBuf, WorktreeCreation>>>,
 }
@@ -1487,6 +1489,14 @@ impl Drop for Deleting {
     }
 }
 
+/// Why a creation handle could not be handed over.
+pub(crate) enum CreationHandoverError {
+    Unknown,
+    NotOwner,
+}
+
+type CreationCleanups = HashMap<uuid::Uuid, Box<dyn FnOnce() + Send>>;
+
 /// A creation handle taken across the `store.create` transaction.
 pub(crate) struct CreatedWorktreeReservation {
     store: SessionStore,
@@ -1506,6 +1516,16 @@ impl CreatedWorktreeReservation {
 }
 impl Drop for CreatedWorktreeReservation {
     fn drop(&mut self) {
+        if self
+            .store
+            .creation_revoked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&self.id)
+        {
+            self.creation = None;
+            return;
+        }
         if let Some(creation) = self.creation.take() {
             self.store
                 .creation_handles
@@ -1637,6 +1657,7 @@ impl SessionStore {
             creating: Arc::new(Mutex::new(HashSet::new())),
             creation_handles: Arc::new(Mutex::new(HashMap::new())),
             creation_cleanups: Arc::new(Mutex::new(HashMap::new())),
+            creation_revoked: Arc::new(Mutex::new(HashSet::new())),
             handed_over: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -2613,6 +2634,10 @@ impl SessionStore {
     ) -> Result<uuid::Uuid> {
         let creation = self.begin_worktree_creation(path).await?;
         let id = uuid::Uuid::new_v4();
+        self.creation_revoked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
         self.creation_handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2623,6 +2648,10 @@ impl SessionStore {
     /// Releases one handle when its caller row unloads.
     /// Forgets a handle without running its cleanup, for the cleanup itself.
     pub(crate) fn forget_worktree_creation_handle(&self, id: uuid::Uuid) {
+        self.creation_revoked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id);
         self.creation_handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2634,6 +2663,10 @@ impl SessionStore {
     }
 
     pub(crate) fn drop_worktree_creation_handle(&self, id: uuid::Uuid) {
+        self.creation_revoked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id);
         self.creation_handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2649,7 +2682,11 @@ impl SessionStore {
     }
 
     /// Hands a caller's creation registration over to the directory removal.
-    pub(crate) fn hand_over_created_worktree(&self, id: uuid::Uuid, caller: &str) -> Result<()> {
+    pub(crate) fn hand_over_created_worktree(
+        &self,
+        id: uuid::Uuid,
+        caller: &str,
+    ) -> std::result::Result<(), CreationHandoverError> {
         let creation = {
             let mut handles = self
                 .creation_handles
@@ -2658,11 +2695,9 @@ impl SessionStore {
             let owner = handles
                 .get(&id)
                 .map(|(owner, _)| owner.clone())
-                .ok_or_else(|| AgentError::InvalidInput("unknown worktree creation".into()))?;
+                .ok_or(CreationHandoverError::Unknown)?;
             if owner != caller {
-                return Err(AgentError::InvalidInput(
-                    "the worktree creation belongs to another caller".into(),
-                ));
+                return Err(CreationHandoverError::NotOwner);
             }
             handles
                 .remove(&id)
@@ -2863,7 +2898,7 @@ fn config_cwd(config: &str) -> Option<PathBuf> {
 }
 
 /// The Session directory, the `sessionFiles` service and the
-/// `sessionMetadata` service. Session files live below the FileStorage root
+/// `store` title operations. Session files live below the FileStorage root
 /// `files_root`, which is the database directory.
 pub struct SessionStorePlugin {
     pub(crate) postgres: Option<Arc<PostgresStorage>>,

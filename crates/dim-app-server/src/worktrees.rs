@@ -370,7 +370,20 @@ impl ManagedWorktrees {
                 .sessions
                 .hand_over_created_worktree(prepared.creation_id, caller)
             {
-                return Err(WorktreeError::UnknownPreparation(error.to_string()));
+                self.preparations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(task_id.to_owned(), prepared);
+                return Err(match error {
+                    crate::storage::CreationHandoverError::Unknown => {
+                        WorktreeError::UnknownPreparation(format!(
+                            "no preparation has task id {task_id}"
+                        ))
+                    }
+                    crate::storage::CreationHandoverError::NotOwner => WorktreeError::Invalid(
+                        "the worktree creation belongs to another caller".into(),
+                    ),
+                });
             }
             prepared.handed_over = true;
         }

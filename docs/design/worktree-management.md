@@ -6,6 +6,12 @@ Rules: [设计规则](../architecture/rust-agent/principles.md)、[ADR 002](../a
 [Management methods](appserver/management-methods.md)。
 外部 worktree 的识别与权限继承见 [Worktree access](worktree-access.md)。
 
+## 数据面
+
+`managedWorktrees` 提供五个操作：`create`、`discard`、`list`、`pruneSelection`、`remove`。`create`
+在回复里带 `creationId`；调用方把它交给 `store.create`，成功采用后由 store 结算创建登记，失败则用
+`discard({taskId})` 回滚。`discard` 在清理失败时保留 preparation，可用同一 taskId 重试。
+
 ## 1. 范围与非目标
 
 Dim 自己创建的 worktree 只落在一个根下：

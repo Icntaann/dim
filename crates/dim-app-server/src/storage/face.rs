@@ -469,7 +469,18 @@ impl HostDispatch for SessionStore {
                     Request::RemoveCreatedWorktree(p) => {
                         let caller = rutis_bridge::session::caller_row()
                             .ok_or_else(|| AgentError::InvalidInput("a caller row is required".into()))?;
-                        owner.hand_over_created_worktree(p.creation_id, caller.key())?;
+                        owner
+                            .hand_over_created_worktree(p.creation_id, caller.key())
+                            .map_err(|error| {
+                                AgentError::InvalidInput(match error {
+                                    super::CreationHandoverError::Unknown => {
+                                        "unknown worktree creation".into()
+                                    }
+                                    super::CreationHandoverError::NotOwner => {
+                                        "the worktree creation belongs to another caller".into()
+                                    }
+                                })
+                            })?;
                         json!({})
                     }
                     Request::WorktreeOrigins(p) => {

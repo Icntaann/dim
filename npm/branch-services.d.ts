@@ -142,11 +142,11 @@ export type WorktreeAssociation = {
   subtree: string
 }
 
-/** What `worktreeAssociations.associate` fails with: `{code, message}`. */
+/** What `store.associateWorktree` fails with: `{code, message}`. */
 export type WorktreeAssociationError = { code: "failed"; message: string }
 
 /**
- * The `worktreeAssociations` face: the association store records a verified
+ * The `store.associateWorktree` operation: the association store records a verified
  * directory and its Session subtree atomically. The owner binds its write; a
  * Rust reader calls [`Self::associate`] directly and a part of another
  * language calls the same operation by name.
