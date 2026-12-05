@@ -4180,7 +4180,7 @@ fn acp_provider_routes_are_isolated_between_processes_sharing_a_daemon() {
         .as_u64()
         .unwrap();
     a.close();
-    let deadline = Instant::now() + PATIENCE;
+    let detach_deadline = Instant::now() + PATIENCE;
     loop {
         let history = native_call(
             "session.history",
@@ -4194,12 +4194,13 @@ fn acp_provider_routes_are_isolated_between_processes_sharing_a_daemon() {
         {
             break;
         }
-        assert!(Instant::now() < deadline, "{history}");
+        assert!(Instant::now() < detach_deadline, "{history}");
         thread::sleep(Duration::from_millis(10));
     }
     native_call("session.idle", json!({"sessionId":a_id}));
     let mut restarted = Peer::start(&home);
     restarted.initialize();
+    let deadline = Instant::now() + PATIENCE;
     loop {
         let expired = call(
             &mut restarted,
