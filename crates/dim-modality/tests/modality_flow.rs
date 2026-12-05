@@ -17,6 +17,7 @@ use futures_util::{
     future::{AbortHandle, Abortable},
 };
 use rutis::Disposer;
+use rutis::host::CtxHost;
 use rutis::{Ctx, Plugin};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -30,6 +31,43 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixStream};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
+
+/// Holds one FileStorage file's key until the returned task is aborted: a
+/// write pulls its source only after taking the key, and never yields a chunk.
+fn hold_file(
+    storage: &Arc<FileStorage>,
+    path: String,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let storage = storage.clone();
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = Arc::new(Mutex::new(Some(entered)));
+    let task = tokio::spawn(async move {
+        let entered = entered;
+        let _ = storage
+            .write(
+                &Ctx::root().unwrap(),
+                dim_agent_capabilities::file_storage::WriteRequest {
+                    path,
+                    permissions: dim_agent_capabilities::file_storage::Permissions::Preserve,
+                },
+                move || {
+                    let entered = entered.clone();
+                    Box::pin(async move {
+                        if let Some(entered) = entered.lock().unwrap().take() {
+                            let _ = entered.send(());
+                        }
+                        std::future::pending::<()>().await;
+                        Ok(None)
+                    })
+                },
+            )
+            .await;
+    });
+    (task, entered_rx)
+}
 
 enum Transport {
     Unix(BufReader<UnixStream>),
@@ -3587,15 +3625,14 @@ async fn progress_is_streamed_to_wait_and_written_at_most_once_per_second() {
     )
     .await;
     let storage = server.service::<FileStorage>().unwrap();
-    let cancel = CancellationToken::new();
-    let root = storage
-        .register_root(home.canonicalize().unwrap(), &cancel)
-        .await
-        .unwrap();
-    let path = storage
-        .path(root, format!("modality/tasks/{task_id}/task.json"))
-        .unwrap();
-    let lease = storage.lock(&path, &cancel).await.unwrap();
+    let path = home
+        .canonicalize()
+        .unwrap()
+        .join(format!("modality/tasks/{task_id}/task.json"))
+        .to_string_lossy()
+        .into_owned();
+    let (hold, entered) = hold_file(&storage, path);
+    entered.await.unwrap();
     let id = client
         .send(
             "modality.task.wait",
@@ -3631,7 +3668,7 @@ async fn progress_is_streamed_to_wait_and_written_at_most_once_per_second() {
         reply["result"]["task"]["progress"].is_null(),
         "live progress does not wait for the record lock: {reply}"
     );
-    drop(lease);
+    hold.abort();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let record = loop {
         let record = task_status(&mut client, &task_id).await;
@@ -5249,18 +5286,23 @@ async fn retention_keeps_the_newest_two_hundred_terminal_tasks() {
         .await
         .unwrap();
     let storage = root.get::<FileStorage>().unwrap();
-    let mut leases = Vec::new();
+    let mut holds = Vec::new();
     for index in [0, 100, 199] {
-        let path = storage
-            .path(0, format!("modality/tasks/{}/task.json", ids[index]))
-            .unwrap();
-        leases.push(storage.lock(&path, &cancel).await.unwrap());
+        let path = home
+            .canonicalize()
+            .unwrap()
+            .join(format!("modality/tasks/{}/task.json", ids[index]))
+            .to_string_lossy()
+            .into_owned();
+        let (hold, entered) = hold_file(&storage, path);
+        entered.await.unwrap();
+        holds.push(hold);
     }
     let started = std::time::Instant::now();
     let release = tokio::spawn(async move {
-        for lease in leases {
+        for hold in holds {
             tokio::time::sleep(Duration::from_secs(6)).await;
-            drop(lease);
+            hold.abort();
         }
     });
     let fixture = Arc::new(FixtureAdapter::default());
@@ -5674,6 +5716,13 @@ case "$name" in
     printf '%s' "$text" > "$artifacts/text.txt"
     printf '%s\n' '{"ok":true,"pageCount":3}'
     exit 0 ;;
+  huge.png)
+    text=$(yes a | tr -d '\n' | head -c 17000000)
+    printf '{"text":"%s","pageCount":1,"pages":[{"page":1,"text":"%s","width":10,"height":10,"regions":[]}]}' \
+      "$text" "$text" > "$artifacts/result.json"
+    printf '%s' "$text" > "$artifacts/text.txt"
+    printf '%s\n' '{"ok":true,"pageCount":1}'
+    exit 0 ;;
   fifo.png)
     mkfifo "$artifacts/result.json"
     printf '%s\n' '{"ok":true,"pageCount":1}'
@@ -5952,6 +6001,36 @@ async fn data_carries_at_most_one_mebibyte_of_page_text() {
     // The whole text is still in text.txt.
     let text = result_bytes(&mut client, &task_id, "text.txt", 1_048_576).await;
     assert_eq!(text.len(), 600_000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(not(target_os = "macos"), ignore = "expects a host with Apple Vision")]
+async fn a_result_document_above_sixteen_mebibytes_still_projects() {
+    let home = home("dm-ocr");
+    let helper = fake_helper(&home);
+    let server = start_with_helper(home, helper).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let task = submit_task(&mut client, ocr_submit("huge.png", "text")).await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let data = &done["result"]["data"];
+    assert_eq!(data["textTruncated"], true, "{data}");
+    assert_eq!(data["pages"][0]["page"], 1, "{data}");
+    assert!(
+        data["pages"][0].get("text").is_none(),
+        "a page above the text budget keeps its number without text: {data}"
+    );
+    let document = done["result"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["name"] == "result.json")
+        .expect("the task lists result.json");
+    assert!(
+        document["bytes"].as_u64().unwrap() > 16 * 1024 * 1024,
+        "{document}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6409,7 +6488,6 @@ async fn ocr_is_absent_when_the_build_starts_no_helper() {
 // test code. No plugin package, engine or downloaded file is involved.
 // ---------------------------------------------------------------------------
 
-use rutis::host::CtxHost;
 use rutis_bridge::session::{HostDispatch, Reply, Value as ServiceValue, host_key};
 
 const PP_OCR_MODEL: &str = "pp-ocr";
