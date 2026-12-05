@@ -9,6 +9,8 @@ use dim_agent_types::{
     ImageSource, ImageSourceType, MessageContent, MessagePart, ModelRequest, ToolContent,
     ToolContentBlock,
 };
+use rutis::Ctx;
+use rutis::host::CtxHost;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -284,6 +286,7 @@ impl SessionFiles {
     /// Stores bytes under a new file id owned by the Session.
     pub async fn put(
         &self,
+        caller: &Ctx,
         request: PutSessionFile,
     ) -> Result<StoredSessionFile, SessionFileFailure> {
         let content =
@@ -297,7 +300,7 @@ impl SessionFiles {
                 request.session_id,
                 request.name,
                 content,
-                CancellationToken::new(),
+                caller.cancellation_token(),
             )
             .await
             .map_err(SessionFileFailure::from)
@@ -306,6 +309,7 @@ impl SessionFiles {
     /// Copies a host file into the Session namespace.
     pub async fn import(
         &self,
+        caller: &Ctx,
         request: ImportSessionFile,
     ) -> Result<StoredSessionFile, SessionFileFailure> {
         self.0
@@ -313,19 +317,23 @@ impl SessionFiles {
                 request.session_id,
                 request.name,
                 request.source,
-                CancellationToken::new(),
+                caller.cancellation_token(),
             )
             .await
             .map_err(SessionFileFailure::from)
     }
 
     /// The byte length of one owned file.
-    pub async fn size(&self, request: SessionFileRef) -> Result<u64, SessionFileFailure> {
+    pub async fn size(
+        &self,
+        caller: &Ctx,
+        request: SessionFileRef,
+    ) -> Result<u64, SessionFileFailure> {
         self.0
             .size(
                 request.session_id,
                 request.file_id,
-                CancellationToken::new(),
+                caller.cancellation_token(),
             )
             .await
             .map_err(SessionFileFailure::from)
@@ -334,6 +342,7 @@ impl SessionFiles {
     /// One page of one owned file.
     pub async fn read(
         &self,
+        caller: &Ctx,
         request: ReadSessionFile,
     ) -> Result<SessionFilePage, SessionFileFailure> {
         let bytes = self
@@ -342,7 +351,7 @@ impl SessionFiles {
                 request.session_id,
                 request.file_id,
                 request.offset,
-                CancellationToken::new(),
+                caller.cancellation_token(),
             )
             .await
             .map_err(SessionFileFailure::from)?;
