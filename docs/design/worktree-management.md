@@ -10,7 +10,8 @@ Rules: [设计规则](../architecture/rust-agent/principles.md)、[ADR 002](../a
 
 `managedWorktrees` 提供五个操作：`create`、`discard`、`list`、`pruneSelection`、`remove`。`create`
 在回复里带 `creationId`；调用方把它交给 `store.create`，成功采用后由 store 结算创建登记，失败则用
-`discard({taskId})` 回滚。`discard` 在清理失败时保留 preparation，可用同一 taskId 重试。
+`discard({taskId})` 回滚。`create` 和 `discard` 一旦被接受就运行到终态，不因等待方离开而中途取消；
+`discard` 在清理失败时保留 preparation，可用同一 taskId 重试。
 
 ## 1. 范围与非目标
 
