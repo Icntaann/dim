@@ -2945,7 +2945,11 @@ impl AgentsPlugin {
             stored: config
                 .database_path
                 .is_some()
-                .then(|| Ok::<_, Error>((names.key()?, names.key()?, names.key()?)))
+                .then(|| {
+                    names
+                        .key()
+                        .and_then(|a| names.key().and_then(|b| names.key().map(|c| (a, b, c))))
+                })
                 .transpose()?,
             settings: config
                 .local_execution()
