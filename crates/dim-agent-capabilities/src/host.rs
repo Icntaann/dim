@@ -1595,6 +1595,42 @@ pub trait SessionFilesService: Send + Sync + 'static {
         &self,
         session_id: String,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<PathBuf>, SessionFileError>> + Send + '_>>;
+    /// Replaces one file's bytes while keeping its id and path.
+    fn write(
+        &self,
+        session_id: String,
+        file_id: String,
+        content: Vec<u8>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<StoredSessionFile, SessionFileError>> + Send + '_>>
+    {
+        let _ = (session_id, file_id, content, cancel);
+        Box::pin(async {
+            Err(SessionFileError {
+                code: SessionFileErrorCode::Invalid,
+                message: "File writing is unavailable".into(),
+            })
+        })
+    }
+    /// Removes one Session file; an absent or foreign file answers success.
+    fn remove(
+        &self,
+        session_id: String,
+        file_id: String,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionFileError>> + Send + '_>> {
+        let _ = (session_id, file_id, cancel);
+        Box::pin(async { Ok(()) })
+    }
+    /// Drops every file-ownership row of a deleted Session.
+    fn release_session(
+        &self,
+        session_id: String,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionFileError>> + Send + '_>> {
+        let _ = (session_id, cancel);
+        Box::pin(async { Ok(()) })
+    }
 }
 /// The process service `sessionFiles`, provided by SessionStore, so that its
 /// consumers name no App Server type.

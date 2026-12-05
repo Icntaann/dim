@@ -277,7 +277,7 @@ fn decoded_len(data: &str) -> Result<u64, HostError> {
 impl rutis_bridge::session::HostDispatch for SessionFiles {
     fn methods(&self) -> Option<serde_json::Value> {
         Some(
-            serde_json::json!({"put":"async", "import":"async", "read":"async", "size":"async", "register":"async", "owns":"async", "owned_paths":"async"}),
+            serde_json::json!({"put":"async", "import":"async", "write":"async", "read":"async", "size":"async", "register":"async", "owns":"async", "owned_paths":"async", "remove":"async", "release_session":"async"}),
         )
     }
     fn invoke(
@@ -301,6 +301,23 @@ impl rutis_bridge::session::HostDispatch for SessionFiles {
                 session: String,
                 name: String,
                 source: String,
+            },
+            Write {
+                #[serde(rename = "sessionId")]
+                session: String,
+                #[serde(rename = "fileId")]
+                file: String,
+                content: String,
+            },
+            Remove {
+                #[serde(rename = "sessionId")]
+                session: String,
+                #[serde(rename = "fileId")]
+                file: String,
+            },
+            ReleaseSession {
+                #[serde(rename = "sessionId")]
+                session: String,
             },
             Size {
                 #[serde(rename = "sessionId")]
@@ -361,6 +378,25 @@ impl rutis_bridge::session::HostDispatch for SessionFiles {
                         name,
                         source,
                     } => serde_json::json!(files.import(session, name, source, cancel).await?),
+                    Operation::Write {
+                        session,
+                        file,
+                        content,
+                    } => {
+                        let bytes = STANDARD.decode(content).map_err(|e| SessionFileError {
+                            code: SessionFileErrorCode::Invalid,
+                            message: e.to_string(),
+                        })?;
+                        serde_json::json!(files.write(session, file, bytes, cancel).await?)
+                    }
+                    Operation::Remove { session, file } => {
+                        files.remove(session, file, cancel).await?;
+                        serde_json::json!({})
+                    }
+                    Operation::ReleaseSession { session } => {
+                        files.release_session(session, cancel).await?;
+                        serde_json::json!({})
+                    }
                     Operation::Size { session, file } => {
                         files.size(session, file, cancel).await?.into()
                     }
