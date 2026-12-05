@@ -45,7 +45,8 @@ Each one maps onto Agents' existing Session creation and admission (`AgentIndex`
   starter, the bound is the host's Session defaults and a request that names no policy is read-only. The cap matches
   spellings exactly. A grant written before the readable minting still meets the tool through the legacy alias at
   admission, in the child as in the starter, and never meets a contribution that merely occupies the spelling; a
-  legacy identity shared by two handlers grants neither through the alias until one is withdrawn. An explicit deny
+  legacy identity held by two handlers grants only through the handler the branch recorded when it first observed
+  it, and a recorded handler that is no longer the one remaining grants nothing. An explicit deny
   keeps its literal name, so it still matches a registration that literally occupies that spelling.
   Agents applies the cap before creation, through `SessionConfig.permission_policy`.
 - **Input.** Input is the line's own operation, `timelineContext.input`, reached through `sessions.call`
@@ -222,8 +223,12 @@ legacy spelling never matches by name — a contribution that merely occupies it
 the preset — while an explicit deny keeps its literal name as well, so an ambiguous rule stays an effective deny,
 and the rule meets the registration in any Session whose policy carries it, starter or child. Two declarations that
 carry the same `(mcpServerId, mcpOriginalToolName)` share that identity, and the legacy alias acts only on the
-handler the registry first observed with it, recorded once by source set and tool name: while the current
-declarations hold the identity uniquely and it is that recorded holder, the alias grants it, and a second bound
+handler the branch first observed with it: each branch keeps its own record, written once from its first
+observation and restored at opening from the branch's own persisted configurations, so opening or restoring a
+sibling branch in either order does not change it. A configuration written before the readable minting carries
+the source keys of the same event in `tool_sources`, so an old opaque declaration resolves to its holder and the
+readable name it mints now. While the current declarations hold the identity uniquely and it is that recorded
+holder, the alias grants it, and a second bound
 handler, a remaining one that is not the recorded holder, or two present at that first observation grants and
 selects neither. When one side carries the legacy
 spelling and the other the current one, neither spelling intersects; that entry is left out and the child falls

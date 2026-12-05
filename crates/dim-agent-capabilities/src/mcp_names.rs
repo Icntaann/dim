@@ -11,7 +11,10 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_types::ToolDefinition;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+};
 
 /// The registry's `valid_tool_name` ceiling (`tool-contributions` §7, session
 /// boundary A.5) and the strictest provider constraint.
@@ -147,6 +150,61 @@ pub(crate) enum LegacyOrigin {
         tool_name: String,
     },
     Undetermined,
+}
+
+/// The ownership records one branch keeps: who held each MCP identity when
+/// the branch first saw it. Live observations fill missing identities once;
+/// a restore from the branch's own persisted configurations replaces the
+/// record, so history decides before this generation's observations count.
+#[derive(Default)]
+pub(crate) struct LegacyOrigins {
+    records: Mutex<HashMap<(String, String), LegacyOrigin>>,
+}
+
+impl LegacyOrigins {
+    /// The record for this identity, if the branch has one.
+    pub(crate) fn get(&self, server: &str, original: &str) -> Option<LegacyOrigin> {
+        self.records
+            .lock()
+            .unwrap()
+            .get(&(server.to_owned(), original.to_owned()))
+            .cloned()
+    }
+
+    /// Writes one record per identity the registry currently observes, only
+    /// where this branch has none: the branch's own first observation. Two or
+    /// more holders seen together leave the identity undetermined forever.
+    pub(crate) fn observe(&self, observed: &HashMap<(String, String), HashSet<(String, String)>>) {
+        let mut records = self.records.lock().unwrap();
+        for (identity, owners) in observed {
+            if records.contains_key(identity) {
+                continue;
+            }
+            let origin = if owners.len() == 1 {
+                let (source_key, tool_name) = owners.iter().next().expect("one owner");
+                LegacyOrigin::Bound {
+                    source_key: Some(source_key.clone()),
+                    tool_name: tool_name.clone(),
+                }
+            } else {
+                LegacyOrigin::Undetermined
+            };
+            records.insert(identity.clone(), origin);
+        }
+    }
+
+    /// Installs the records a branch restored from its own persisted
+    /// configurations, replacing any record this generation already wrote:
+    /// history is what the previous generation first observed.
+    pub(crate) fn restore(
+        &self,
+        restored: impl IntoIterator<Item = ((String, String), LegacyOrigin)>,
+    ) {
+        let mut records = self.records.lock().unwrap();
+        for (identity, origin) in restored {
+            records.insert(identity, origin);
+        }
+    }
 }
 
 impl LegacyOrigin {

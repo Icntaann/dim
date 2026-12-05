@@ -1301,7 +1301,7 @@ impl Branch {
                     original.as_deref(),
                 )
             }),
-            |name, server, original| self.registry.origin_selects(server, original, name),
+            |name, server, original| self.binding.origin_selects(server, original, name),
         )))
     }
 
@@ -1407,7 +1407,7 @@ impl Branch {
                 crate::mcp_names::LegacyAlias::Unique(_) => true,
                 crate::mcp_names::LegacyAlias::Ambiguous(_) => false,
                 crate::mcp_names::LegacyAlias::None => {
-                    self.registry.origin_selects(server, original, name)
+                    self.binding.origin_selects(server, original, name)
                 }
             },
         )))

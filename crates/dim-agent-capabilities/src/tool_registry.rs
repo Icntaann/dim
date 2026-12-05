@@ -338,11 +338,10 @@ pub struct ToolRegistry {
     /// overwrites a later one.
     refreshing: Mutex<()>,
     sources: Mutex<Sources>,
-    /// Who owned each MCP identity when the registry first observed it,
-    /// written once and never revised. Branch opening restores the record the
-    /// previous generation persisted before this generation's observations
-    /// count.
-    origins: Mutex<HashMap<(String, String), crate::mcp_names::LegacyOrigin>>,
+    /// The ownership records of every open branch: each refresh observes the
+    /// identities it sees once per registered branch table, so no branch's
+    /// record is written by another branch's opening or history.
+    origins: Arc<Registrations<Arc<crate::mcp_names::LegacyOrigins>>>,
     state: watch::Sender<ToolSourcesState>,
 }
 impl ToolRegistry {
@@ -481,48 +480,42 @@ impl ToolRegistry {
         let set = sources.current.get(&format!("{CONTRIBUTED}:{name}"))?;
         set.tools.first().cloned()
     }
-    /// The former opaque spelling `name` answers to: the identity's one
-    /// current holder is the one the registry first recorded. `None` when the
-    /// name is not declared; a second current handler, or a remaining one that
-    /// is not the recorded holder, makes it ambiguous, so a saved grant cannot
-    /// select it.
-    pub(crate) fn legacy_alias(&self, name: &str) -> crate::mcp_names::LegacyAlias {
+    /// The declaration named `name` and every `(source key, tool name)` that
+    /// currently holds its MCP identity, after taking in what is registered
+    /// now: the ownership a branch decides by. A tool without an MCP identity
+    /// yields no owners and no alias.
+    pub(crate) fn owners_of(&self, name: &str) -> Option<(ToolDefinition, Vec<(String, String)>)> {
         self.refresh();
         let sources = self.sources.lock().unwrap();
         let declared = self.declared(&sources);
-        let Some(definition) = declared.iter().find(|tool| tool.name == name) else {
-            return crate::mcp_names::LegacyAlias::None;
-        };
-        let Some((server, original)) = crate::mcp_names::identity(definition) else {
-            return crate::mcp_names::LegacyAlias::None;
-        };
-        let owners: Vec<(Option<&str>, &str)> = sources
-            .current
-            .values()
-            .flat_map(|set| {
-                set.tools.iter().filter_map(|tool| {
-                    (crate::mcp_names::identity(&tool.definition) == Some((server, original)))
-                        .then_some((Some(set.key.as_str()), tool.definition.name.as_str()))
-                })
+        let definition = declared.iter().find(|tool| tool.name == name)?.clone();
+        let owners = crate::mcp_names::identity(&definition)
+            .map(|(server, original)| {
+                sources
+                    .current
+                    .values()
+                    .flat_map(|set| {
+                        set.tools.iter().filter_map(|tool| {
+                            (crate::mcp_names::identity(&tool.definition)
+                                == Some((server, original)))
+                            .then(|| (set.key.clone(), tool.definition.name.clone()))
+                        })
+                    })
+                    .collect()
             })
-            .collect();
-        let origin = self
-            .legacy_origin(server, original)
-            .expect("a declared identity was observed by refresh");
-        crate::mcp_names::legacy_alias(definition, owners, Some(&origin))
+            .unwrap_or_default();
+        Some((definition, owners))
     }
-    /// The record of who first owned this MCP identity, if the registry has
-    /// observed it.
-    pub(crate) fn legacy_origin(
+    /// Registers a branch's ownership records, so every refresh observes the
+    /// identities it sees into this branch's table once. Withdrawn when the
+    /// branch part unloads.
+    pub(crate) fn register_origins(
         &self,
-        server: &str,
-        original: &str,
-    ) -> Option<crate::mcp_names::LegacyOrigin> {
-        self.origins
-            .lock()
-            .unwrap()
-            .get(&(server.to_owned(), original.to_owned()))
-            .cloned()
+        ctx: &Ctx,
+        name: &str,
+        records: Arc<crate::mcp_names::LegacyOrigins>,
+    ) -> Result<Arc<Registration<Arc<crate::mcp_names::LegacyOrigins>>>, Error> {
+        self.origins.register(ctx, name, records)
     }
     /// The source set currently offering `name`, when one does.
     pub(crate) fn source_of(&self, name: &str) -> Option<String> {
@@ -533,26 +526,6 @@ impl ToolRegistry {
             .values()
             .find(|set| set.tools.iter().any(|tool| tool.definition.name == name))
             .map(|set| set.key.clone())
-    }
-    /// Whether the record says the declaration `name` of this identity is the
-    /// original holder, checking the source key when the set is still current.
-    pub(crate) fn origin_selects(&self, server: &str, original: &str, name: &str) -> bool {
-        let Some(origin) = self.legacy_origin(server, original) else {
-            return false;
-        };
-        origin.owns(self.source_of(name).as_deref(), name)
-    }
-    /// Installs origins restored from persisted configuration: the record the
-    /// previous generation first observed, before this generation's
-    /// observations count. Existing entries are replaced.
-    pub(crate) fn restore_origins(
-        &self,
-        restored: impl IntoIterator<Item = ((String, String), crate::mcp_names::LegacyOrigin)>,
-    ) {
-        let mut origins = self.origins.lock().unwrap();
-        for (identity, origin) in restored {
-            origins.insert(identity, origin);
-        }
     }
     /// The current sets, by key.
     pub fn sources(&self) -> Vec<Arc<ToolSourceSet>> {
@@ -795,23 +768,8 @@ impl ToolRegistry {
         }
         sources.replaced.retain(|_, set| set.strong_count() > 0);
         drop(sources);
-        {
-            let mut origins = self.origins.lock().unwrap();
-            for (identity, owners) in observed {
-                if origins.contains_key(&identity) {
-                    continue;
-                }
-                let origin = if owners.len() == 1 {
-                    let (source_key, tool_name) = owners.into_iter().next().expect("one owner");
-                    crate::mcp_names::LegacyOrigin::Bound {
-                        source_key: Some(source_key),
-                        tool_name,
-                    }
-                } else {
-                    crate::mcp_names::LegacyOrigin::Undetermined
-                };
-                origins.insert(identity, origin);
-            }
+        for registration in self.origins.all() {
+            registration.value.observe(&observed);
         }
         self.state.send_if_modified(|state| {
             let modified = *state != statuses;
@@ -951,6 +909,33 @@ fn owns(name: &str, key: &str) -> bool {
         || key
             .strip_prefix(name)
             .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// Whether `key` names `server` as a configured entry or as a temporary
+/// binding: `mcp:<server>`, or `temporary_mcp_<uuid simple>:<server>` when
+/// `server` is that binding's full id. The key must name the source outright;
+/// nothing is inferred from the server id's prefix alone.
+pub(crate) fn source_key_matches(key: &str, server: &str) -> bool {
+    key == format!("mcp:{server}")
+        || temporary_source_key(server).is_some_and(|expected| key == expected)
+}
+
+/// The source key a temporary binding whose server id is `server` publishes.
+fn temporary_source_key(server: &str) -> Option<String> {
+    let (uuid, _) = server.strip_prefix("temporary:")?.split_once(':')?;
+    let id = uuid::Uuid::parse_str(uuid).ok()?;
+    Some(format!("temporary_mcp_{}:{}", id.simple(), server))
+}
+
+/// The readable name the declaration of `server` on the source `key` carries
+/// now, exactly as the registering source mints it: a configured entry mints
+/// its own id, a temporary binding its server name.
+pub(crate) fn minted_for_source(key: &str, server: &str, original: &str) -> Option<String> {
+    if key == format!("mcp:{server}") {
+        return Some(crate::mcp_names::mint(server, server, original));
+    }
+    let (_, display) = server.strip_prefix("temporary:")?.split_once(':')?;
+    Some(crate::mcp_names::mint(display, server, original))
 }
 
 pub fn valid_tool_name(name: &str) -> bool {
@@ -1226,7 +1211,7 @@ impl DynPlugin for ToolRegistryPlugin {
                 config: config.clone(),
                 refreshing: Mutex::default(),
                 sources: Mutex::default(),
-                origins: Mutex::default(),
+                origins: Arc::default(),
                 state: watch::Sender::new(ToolSourcesState::default()),
             });
             let listener = registry.clone();

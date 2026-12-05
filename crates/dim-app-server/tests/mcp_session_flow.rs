@@ -6857,3 +6857,1488 @@ async fn a_legacy_mcp_identity_keeps_its_original_handler_across_restore() {
     );
     env.close().await;
 }
+
+/// One event of a fixture history written straight into a timeline store.
+fn fixture_event(sequence: u64, kind: EventKind) -> StoredEvent {
+    StoredEvent {
+        event: Arc::new(AgentEvent {
+            id: uuid::Uuid::now_v7().to_string(),
+            sequence,
+            create_at: 0,
+            tags: None,
+            parent_call_id: None,
+            kind,
+        }),
+        trace: None,
+        batch_end: sequence,
+    }
+}
+
+/// Appends `kinds` to `branch` after its stored head and returns the first
+/// sequence it wrote.
+async fn append_kinds(
+    store: &MemoryTimelineStore,
+    session: &str,
+    branch: &str,
+    kinds: Vec<EventKind>,
+) -> u64 {
+    let key = TimelineKey {
+        session_id: session.into(),
+        branch_id: branch.into(),
+    };
+    let first = store.head(&key).await.unwrap() + 1;
+    let records = kinds
+        .into_iter()
+        .enumerate()
+        .map(|(offset, kind)| fixture_event(first + offset as u64, kind))
+        .collect();
+    let (done, wait) = tokio::sync::oneshot::channel();
+    store
+        .append(
+            key,
+            records,
+            Box::new(move |result| {
+                let _ = done.send(result);
+            }),
+        )
+        .unwrap();
+    wait.await.unwrap().unwrap();
+    first
+}
+
+/// The last `context/configured` of the stored root branch.
+async fn stored_configuration(store: &MemoryTimelineStore, session: &str) -> ContextConfiguredData {
+    let key = TimelineKey {
+        session_id: session.into(),
+        branch_id: "main".into(),
+    };
+    let head = store.head(&key).await.unwrap();
+    store
+        .read(&key, 1..=head)
+        .await
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|record| match &record.event.kind {
+            EventKind::ContextConfigured(data) => Some(data.clone()),
+            _ => None,
+        })
+        .expect("a created session adopted a configuration")
+}
+
+/// A declaration as `main` published it before the readable minting: the
+/// former opaque name with the full MCP identity in its metadata.
+fn pre_rename_tool(server: &str, original: &str) -> ToolDefinition {
+    ToolDefinition {
+        name: dim_agent_capabilities::mcp_names::legacy(server, original),
+        description: format!("{original} before readable names"),
+        input_schema: serde_json::from_value(json!({"type": "object"})).unwrap(),
+        source: ToolSource::Dynamic,
+        risk: None,
+        file_changes: None,
+        metadata: Some(ToolMetadata {
+            mcp_server_id: Some(server.into()),
+            mcp_original_tool_name: Some(original.into()),
+            ..Default::default()
+        }),
+    }
+}
+
+/// A stored configuration in the shape the direct base wrote, keeping the
+/// model and System of `base` so the reopened branch can still run.
+fn pre_rename_configuration(
+    base: &ContextConfiguredData,
+    branch: &str,
+    tools: Vec<ToolDefinition>,
+    tool_sources: Vec<ToolSourceVersion>,
+) -> ContextConfiguredData {
+    ContextConfiguredData {
+        timeline: branch.into(),
+        revision: uuid::Uuid::new_v4().to_string(),
+        previous: Some(PromptReference {
+            timeline: base.timeline.clone(),
+            revision: base.revision.clone(),
+        }),
+        prompt: base.prompt.clone(),
+        settings: Box::new(ModelConfiguration {
+            provider_id: base.settings.provider_id.clone(),
+            model_id: base.settings.model_id.clone(),
+            capability_snapshot: base.settings.capability_snapshot.clone(),
+            tools: Some(tools),
+            tool_sources,
+            config: base.settings.config.clone(),
+            metadata: base.settings.metadata.clone(),
+        }),
+        system: base.system.clone(),
+        system_source: base.system_source.clone(),
+    }
+}
+
+/// A Session whose home lists no MCP server: its history carries no MCP
+/// identity until the fixture writes one.
+async fn quiet_env(store: Arc<MemoryTimelineStore>, platform: HostPlatform) -> Env {
+    use dim_app_server::hooks_settings::{HooksSettingsPlugin, install as install_hook_sources};
+    Env::with_config_protected_store(
+        |builder, _| {
+            builder.plugin(|names| Ok(Box::new(HooksSettingsPlugin::new(names, None)?)));
+            install_hook_sources(builder, None);
+            dim_agent_capabilities::hooks::install(builder);
+        },
+        |_, _| json!({"mcpServers": {}}),
+        BTreeSet::new(),
+        Some(platform),
+        Some(TimelineStoreBinding::new(store)),
+    )
+    .await
+}
+
+/// Lists `docs` again once the fixture rewrote the home's configuration.
+fn reload_docs(env: &Env) {
+    std::fs::write(
+        env.home.join("mcp.json"),
+        json!({"mcpServers":{"docs":configuration(&env.url, "one")}}).to_string(),
+    )
+    .unwrap();
+}
+
+/// Rewrites the home's configuration to one configured entry `id`.
+fn configure_entry(env: &Env, id: &str) {
+    let mut servers = serde_json::Map::new();
+    servers.insert(id.into(), configuration(&env.url, "one"));
+    std::fs::write(
+        env.home.join("mcp.json"),
+        json!({"mcpServers": servers}).to_string(),
+    )
+    .unwrap();
+}
+
+/// Waits until `branch`'s stored configuration names `server` at `version`.
+async fn adopted_on(session: &Session, branch: &str, server: &str, version: &str) {
+    let key = format!("mcp:{server}");
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            let events = chain_events(session, branch, ..).await.unwrap();
+            if events.iter().any(|event| {
+                matches!(&event.kind, EventKind::ContextConfigured(configuration)
+                    if configuration
+                        .settings
+                        .tool_sources
+                        .iter()
+                        .any(|source| source.key == key && source.version == version))
+            }) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Runs one model turn on `branch` that calls `name`, answering every
+/// approval, and reports how many approvals the turn produced.
+async fn call_on(env: &Env, session: &Session, branch: &str, name: &str) -> usize {
+    let approval = session
+        .service::<dim_agent_capabilities::approval::Approval>(branch)
+        .unwrap();
+    let answered = Arc::new(Mutex::new(Vec::new()));
+    let watcher = {
+        let approval = approval.clone();
+        let answered = answered.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut pending = Vec::new();
+                approval.replay(|request| pending.push(request.approval_id.clone()));
+                for id in pending {
+                    if answered.lock().unwrap().contains(&id) {
+                        continue;
+                    }
+                    let _ = approval.respond(&id, ApprovalDecision::Allow).await;
+                    answered.lock().unwrap().push(id);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    turn_on(
+        env,
+        session,
+        branch,
+        Action::Call {
+            pause: false,
+            name: Some(name.to_owned()),
+        },
+    )
+    .await;
+    watcher.abort();
+    let _ = watcher.await;
+    answered.lock().unwrap().len()
+}
+
+/// Runs one model turn on `branch` that calls `name`, answering no approval:
+/// only the Hook point can answer it, so the turn finishing proves it ran.
+async fn call_through_hook_on(env: &Env, session: &Session, branch: &str, name: &str) {
+    turn_on(
+        env,
+        session,
+        branch,
+        Action::Call {
+            pause: false,
+            name: Some(name.to_owned()),
+        },
+    )
+    .await;
+}
+
+async fn turn_on(env: &Env, session: &Session, branch: &str, action: Action) {
+    *env.model.actions.lock().unwrap() = VecDeque::from([action, Action::Text]);
+    session
+        .submit("go".into(), InputMode::Queue, branch)
+        .await
+        .unwrap();
+    tokio::time::timeout(FLOW_GUARD, session.idle(branch))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn results_on(session: &Session, branch: &str) -> Vec<String> {
+    chain_events(session, branch, ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolResult(result) => Some(serde_json::to_string(&result.results).unwrap()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn hook_context_count_on(session: &Session, branch: &str, text: &str) -> usize {
+    chain_events(session, branch, ..)
+        .await
+        .unwrap()
+        .iter()
+        .map(|event| match &event.kind {
+            EventKind::InputMessage(data) => data
+                .blocks
+                .iter()
+                .filter(|block| match block {
+                    InputBlock::Raw { text: block, .. } => block.contains(text),
+                })
+                .count(),
+            _ => 0,
+        })
+        .sum()
+}
+
+async fn wait_hook_context_on(session: &Session, branch: &str, control: &str, at_least: usize) {
+    tokio::time::timeout(FLOW_GUARD, async {
+        while hook_context_count_on(session, branch, control).await < at_least {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// A Session written before the readable minting keeps the saved allow and
+/// the exact Hooks of its one configured MCP tool after the upgrade: the
+/// persisted source key names the original holder and the current minted name
+/// it answers to now.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pre_rename_session_keeps_its_saved_rule_across_upgrade() {
+    use dim_agent_capabilities::mcp_names;
+    use dim_agent_capabilities::permission::{Decision, Permission};
+
+    let facts = HostFacts::from_process(ShellStatus::Available(
+        dim_agent_capabilities::host_platform::ExecShellRuntime {
+            executable_path: "/bin/sh".into(),
+            edition: dim_agent_capabilities::host_platform::ShellEdition::Sh,
+            source: dim_agent_capabilities::host_platform::ShellSource::Login,
+            output_encoding: dim_agent_capabilities::host_platform::OutputEncoding::Utf8,
+        },
+    ))
+    .unwrap();
+    let store = Arc::new(MemoryTimelineStore::default());
+    let old = mcp_names::legacy("docs", "lookup/item");
+    let policy = PermissionPolicy {
+        preset: PermissionPreset::WorkspaceWrite,
+        allowed_tools: vec![old.clone()],
+        disallowed_tools: Vec::new(),
+    };
+    let env = quiet_env(store.clone(), testing::platform_with(facts)).await;
+    let project = env.home.join("project");
+    let session = env
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: project.to_string_lossy().into(),
+                tools: Some(vec![]),
+                permission_policy: policy,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let id = session.id().to_owned();
+    session.close().await.unwrap();
+    let base = stored_configuration(&store, &id).await;
+    append_kinds(
+        &store,
+        &id,
+        "main",
+        vec![EventKind::ContextConfigured(pre_rename_configuration(
+            &base,
+            "main",
+            vec![pre_rename_tool("docs", "lookup/item")],
+            vec![ToolSourceVersion {
+                key: "mcp:docs".into(),
+                version: "pre-rename-1".into(),
+            }],
+        ))],
+    )
+    .await;
+    reload_docs(&env);
+    let restored = env
+        .agent
+        .restore_session(id, Default::default())
+        .await
+        .unwrap();
+    let docs_version = ready(&restored).await;
+    adopted_on(&restored, "main", "docs", &docs_version).await;
+
+    let minted = mcp_names::mint("docs", "docs", "lookup/item");
+    let (pre, post_control, post_candidate) = (
+        project.join("upgrade-pre"),
+        "upgrade-post-control",
+        "upgrade-post-candidate",
+    );
+    let (failed_control, failed_candidate) = ("upgrade-failed-control", "upgrade-failed-candidate");
+    write_hooks(
+        &env.home,
+        json!({
+            "PreToolUse": [group(&old, vec![mark(&pre, "pre")])],
+            "PermissionRequest": [group(&old, vec![ALLOW_HOOK.to_owned()])],
+            "PostToolUse": [
+                group_any(vec![context(post_control)]),
+                group(&old, vec![context(post_candidate)]),
+            ],
+            "PostToolUseFailure": [
+                group_any(vec![context(failed_control)]),
+                group(&old, vec![context(failed_candidate)]),
+            ],
+        }),
+    );
+
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(
+        call(&env, &restored, &minted).await,
+        0,
+        "the upgraded Session keeps the saved allow"
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before + 1);
+    assert!(
+        pre.exists(),
+        "the exact former spelling selects the upgraded tool"
+    );
+    wait_hook_context(&restored, post_control, 1).await;
+    assert_eq!(
+        hook_context_count(&restored, post_candidate).await,
+        1,
+        "the success Hook selects the upgraded tool"
+    );
+
+    let permission = restored.service::<Permission>("main").unwrap();
+    let unpinned = permission
+        .check(
+            ApprovalCallData {
+                name: minted.clone(),
+                input: serde_json::Map::new(),
+            },
+            None,
+            Arc::new(|| {
+                Box::pin(async {
+                    std::future::pending::<std::result::Result<(), rutis::Error>>().await
+                })
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(unpinned, Decision::Allow),
+        "the unpinned decision keeps the saved allow: {unpinned:?}"
+    );
+    let version = permission
+        .update(
+            0,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: Vec::new(),
+                disallowed_tools: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let before = env.remote.calls.lock().unwrap().len();
+    call_through_hook(&env, &restored, &minted).await;
+    assert_eq!(
+        env.remote.calls.lock().unwrap().len(),
+        before + 1,
+        "the PermissionRequest Hook selects the upgraded tool"
+    );
+
+    permission
+        .update(
+            version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: Vec::new(),
+                disallowed_tools: vec![old.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(call(&env, &restored, &minted).await, 0);
+    assert!(
+        results(&restored)
+            .await
+            .last()
+            .unwrap()
+            .contains("is disallowed by the permission policy")
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before);
+    wait_hook_context(&restored, failed_control, 1).await;
+    assert_eq!(
+        hook_context_count(&restored, failed_candidate).await,
+        1,
+        "the failure Hook selects the upgraded tool"
+    );
+    env.close().await;
+}
+
+/// A pre-rename configuration that declared one identity through two sources
+/// leaves it undetermined: after the upgrade the remaining handler gets
+/// neither the saved allow nor an exact Hook, while an explicit deny holds.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pre_rename_session_with_two_holders_keeps_its_saved_rule_inactive() {
+    use dim_agent_capabilities::mcp_names;
+    use dim_agent_capabilities::permission::Permission;
+
+    let facts = HostFacts::from_process(ShellStatus::Available(
+        dim_agent_capabilities::host_platform::ExecShellRuntime {
+            executable_path: "/bin/sh".into(),
+            edition: dim_agent_capabilities::host_platform::ShellEdition::Sh,
+            source: dim_agent_capabilities::host_platform::ShellSource::Login,
+            output_encoding: dim_agent_capabilities::host_platform::OutputEncoding::Utf8,
+        },
+    ))
+    .unwrap();
+    let store = Arc::new(MemoryTimelineStore::default());
+    let binding = "5f0b2c14-8d63-4a1e-9c47-2b6e8a1d3f59";
+    let temporary = format!("temporary:{binding}:alpha");
+    let old = mcp_names::legacy(&temporary, "lookup/item");
+    let policy = PermissionPolicy {
+        preset: PermissionPreset::WorkspaceWrite,
+        allowed_tools: vec![old.clone()],
+        disallowed_tools: Vec::new(),
+    };
+    let env = quiet_env(store.clone(), testing::platform_with(facts)).await;
+    let project = env.home.join("project");
+    let session = env
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: project.to_string_lossy().into(),
+                tools: Some(vec![]),
+                permission_policy: policy,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let id = session.id().to_owned();
+    session.close().await.unwrap();
+    let base = stored_configuration(&store, &id).await;
+    let temporary_simple = uuid::Uuid::parse_str(binding).unwrap().simple();
+    append_kinds(
+        &store,
+        &id,
+        "main",
+        vec![EventKind::ContextConfigured(pre_rename_configuration(
+            &base,
+            "main",
+            vec![pre_rename_tool(&temporary, "lookup/item")],
+            vec![
+                ToolSourceVersion {
+                    key: format!("mcp:{temporary}"),
+                    version: "pre-rename-1".into(),
+                },
+                ToolSourceVersion {
+                    key: format!("temporary_mcp_{temporary_simple}:{temporary}"),
+                    version: "pre-rename-2".into(),
+                },
+            ],
+        ))],
+    )
+    .await;
+    configure_entry(&env, &temporary);
+    let restored = env
+        .agent
+        .restore_session(id, Default::default())
+        .await
+        .unwrap();
+    let temporary_version = ready_server(&restored, &temporary).await;
+    adopted_on(&restored, "main", &temporary, &temporary_version).await;
+
+    let minted = mcp_names::mint(&temporary, &temporary, "lookup/item");
+    let (pre, post_control, post_candidate) = (
+        project.join("two-holders-pre"),
+        "two-holders-post-control",
+        "two-holders-post-candidate",
+    );
+    let (failed_control, failed_candidate) =
+        ("two-holders-failed-control", "two-holders-failed-candidate");
+    write_hooks(
+        &env.home,
+        json!({
+            "PreToolUse": [group(&old, vec![mark(&pre, "pre")])],
+            "PermissionRequest": [group(&old, vec![ALLOW_HOOK.to_owned()])],
+            "PostToolUse": [
+                group_any(vec![context(post_control)]),
+                group(&old, vec![context(post_candidate)]),
+            ],
+            "PostToolUseFailure": [
+                group_any(vec![context(failed_control)]),
+                group(&old, vec![context(failed_candidate)]),
+            ],
+        }),
+    );
+    let control_before = hook_context_count(&restored, post_control).await;
+    let candidate_before = hook_context_count(&restored, post_candidate).await;
+    assert_eq!(
+        call(&env, &restored, &minted).await,
+        1,
+        "an undetermined identity keeps the saved allow inactive"
+    );
+    assert!(
+        !pre.exists(),
+        "an undetermined identity selects no exact Hook"
+    );
+    wait_hook_context(&restored, post_control, control_before + 1).await;
+    assert_eq!(
+        hook_context_count(&restored, post_candidate).await,
+        candidate_before,
+        "the success Hook selects no handler of an undetermined identity"
+    );
+
+    let permission = restored.service::<Permission>("main").unwrap();
+    let version = permission
+        .update(
+            0,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: Vec::new(),
+                disallowed_tools: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&env, &restored, &minted).await,
+        1,
+        "the PermissionRequest Hook grants no handler of an undetermined identity"
+    );
+
+    permission
+        .update(
+            version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: Vec::new(),
+                disallowed_tools: vec![old.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(call(&env, &restored, &minted).await, 0);
+    assert!(
+        results(&restored)
+            .await
+            .last()
+            .unwrap()
+            .contains("is disallowed by the permission policy")
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before);
+    let failed_before = hook_context_count(&restored, failed_candidate).await;
+    wait_hook_context(&restored, failed_control, 1).await;
+    assert_eq!(
+        hook_context_count(&restored, failed_candidate).await,
+        failed_before,
+        "the failure Hook selects no handler of an undetermined identity"
+    );
+    env.close().await;
+}
+
+/// A pre-rename history that first saw the identity on a temporary binding
+/// and later on a configured entry keeps the recorded holder: after the
+/// upgrade only the configured handler remains, it is not that holder, and
+/// the saved allow and exact Hooks stay inactive instead of moving to it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pre_rename_session_with_a_later_source_keeps_the_earlier_holder_inactive() {
+    use dim_agent_capabilities::mcp_names;
+    use dim_agent_capabilities::permission::Permission;
+
+    let facts = HostFacts::from_process(ShellStatus::Available(
+        dim_agent_capabilities::host_platform::ExecShellRuntime {
+            executable_path: "/bin/sh".into(),
+            edition: dim_agent_capabilities::host_platform::ShellEdition::Sh,
+            source: dim_agent_capabilities::host_platform::ShellSource::Login,
+            output_encoding: dim_agent_capabilities::host_platform::OutputEncoding::Utf8,
+        },
+    ))
+    .unwrap();
+    let store = Arc::new(MemoryTimelineStore::default());
+    let binding = "a174e0c9-2b81-4f37-8d6a-5c3f9e2b7d04";
+    let temporary = format!("temporary:{binding}:alpha");
+    let old = mcp_names::legacy(&temporary, "lookup/item");
+    let policy = PermissionPolicy {
+        preset: PermissionPreset::WorkspaceWrite,
+        allowed_tools: vec![old.clone()],
+        disallowed_tools: Vec::new(),
+    };
+    let env = quiet_env(store.clone(), testing::platform_with(facts)).await;
+    let project = env.home.join("project");
+    let session = env
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: project.to_string_lossy().into(),
+                tools: Some(vec![]),
+                permission_policy: policy,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let id = session.id().to_owned();
+    session.close().await.unwrap();
+    let base = stored_configuration(&store, &id).await;
+    let temporary_simple = uuid::Uuid::parse_str(binding).unwrap().simple();
+    let first = pre_rename_configuration(
+        &base,
+        "main",
+        vec![pre_rename_tool(&temporary, "lookup/item")],
+        vec![ToolSourceVersion {
+            key: format!("temporary_mcp_{temporary_simple}:{temporary}"),
+            version: "pre-rename-1".into(),
+        }],
+    );
+    let second = pre_rename_configuration(
+        &first,
+        "main",
+        vec![pre_rename_tool(&temporary, "lookup/item")],
+        vec![ToolSourceVersion {
+            key: format!("mcp:{temporary}"),
+            version: "pre-rename-2".into(),
+        }],
+    );
+    append_kinds(
+        &store,
+        &id,
+        "main",
+        vec![
+            EventKind::ContextConfigured(first),
+            EventKind::ContextConfigured(second),
+        ],
+    )
+    .await;
+    configure_entry(&env, &temporary);
+    let restored = env
+        .agent
+        .restore_session(id, Default::default())
+        .await
+        .unwrap();
+    let temporary_version = ready_server(&restored, &temporary).await;
+    adopted_on(&restored, "main", &temporary, &temporary_version).await;
+
+    let minted = mcp_names::mint(&temporary, &temporary, "lookup/item");
+    let (pre, post_control, post_candidate) = (
+        project.join("later-source-pre"),
+        "later-source-post-control",
+        "later-source-post-candidate",
+    );
+    let (failed_control, failed_candidate) = (
+        "later-source-failed-control",
+        "later-source-failed-candidate",
+    );
+    write_hooks(
+        &env.home,
+        json!({
+            "PreToolUse": [group(&old, vec![mark(&pre, "pre")])],
+            "PermissionRequest": [group(&old, vec![ALLOW_HOOK.to_owned()])],
+            "PostToolUse": [
+                group_any(vec![context(post_control)]),
+                group(&old, vec![context(post_candidate)]),
+            ],
+            "PostToolUseFailure": [
+                group_any(vec![context(failed_control)]),
+                group(&old, vec![context(failed_candidate)]),
+            ],
+        }),
+    );
+    let control_before = hook_context_count(&restored, post_control).await;
+    let candidate_before = hook_context_count(&restored, post_candidate).await;
+    assert_eq!(
+        call(&env, &restored, &minted).await,
+        1,
+        "a handler that is not the recorded holder does not inherit the saved allow"
+    );
+    assert!(
+        !pre.exists(),
+        "a handler that is not the recorded holder selects no exact Hook"
+    );
+    wait_hook_context(&restored, post_control, control_before + 1).await;
+    assert_eq!(
+        hook_context_count(&restored, post_candidate).await,
+        candidate_before,
+        "the success Hook does not follow the identity to the remaining handler"
+    );
+
+    let permission = restored.service::<Permission>("main").unwrap();
+    let version = permission
+        .update(
+            0,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: Vec::new(),
+                disallowed_tools: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&env, &restored, &minted).await,
+        1,
+        "the PermissionRequest Hook does not follow the identity to the remaining handler"
+    );
+
+    permission
+        .update(
+            version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                allowed_tools: Vec::new(),
+                disallowed_tools: vec![old.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    let before = env.remote.calls.lock().unwrap().len();
+    assert_eq!(call(&env, &restored, &minted).await, 0);
+    assert!(
+        results(&restored)
+            .await
+            .last()
+            .unwrap()
+            .contains("is disallowed by the permission policy")
+    );
+    assert_eq!(env.remote.calls.lock().unwrap().len(), before);
+    let failed_before = hook_context_count(&restored, failed_candidate).await;
+    wait_hook_context(&restored, failed_control, 1).await;
+    assert_eq!(
+        hook_context_count(&restored, failed_candidate).await,
+        failed_before,
+        "the failure Hook does not follow the identity to the remaining handler"
+    );
+    env.close().await;
+}
+
+/// The stored roots of the sibling fixtures: a Session whose root declares
+/// the identity through the configured entry id between the two branch cuts,
+/// with one branch carrying the same identity through the temporary binding's
+/// source in its own history and the other inheriting the configured source.
+/// Both branches therefore record one identity with different holders.
+async fn restored_siblings(temp_branch: &str, configured_branch: &str) -> RestoredSiblings {
+    let binding = "c1f4a6d2-3e85-4b70-9a1c-6d2f8e5b4a37";
+    let temporary = format!("temporary:{binding}:alpha");
+    let store = Arc::new(MemoryTimelineStore::default());
+    let old = dim_agent_capabilities::mcp_names::legacy(&temporary, "lookup/item");
+    let policy = PermissionPolicy {
+        preset: PermissionPreset::WorkspaceWrite,
+        allowed_tools: vec![old.clone()],
+        disallowed_tools: Vec::new(),
+    };
+    let facts = HostFacts::from_process(ShellStatus::Available(
+        dim_agent_capabilities::host_platform::ExecShellRuntime {
+            executable_path: "/bin/sh".into(),
+            edition: dim_agent_capabilities::host_platform::ShellEdition::Sh,
+            source: dim_agent_capabilities::host_platform::ShellSource::Login,
+            output_encoding: dim_agent_capabilities::host_platform::OutputEncoding::Utf8,
+        },
+    ))
+    .unwrap();
+    let env = quiet_env(store.clone(), testing::platform_with(facts)).await;
+    let project = env.home.join("project");
+    let session = env
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: project.to_string_lossy().into(),
+                tools: Some(vec![]),
+                permission_policy: policy,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let id = session.id().to_owned();
+    session.close().await.unwrap();
+    let base = stored_configuration(&store, &id).await;
+    let source = |branch: &str| BranchSource::Host {
+        operation_id: branch.into(),
+    };
+    let temporary_simple = uuid::Uuid::parse_str(binding).unwrap().simple();
+    let temporary_create = append_kinds(
+        &store,
+        &id,
+        "main",
+        vec![EventKind::BranchCreate(BranchCreateData {
+            at: BranchCreateAt::Create {},
+            source: source(temp_branch),
+            branch: temp_branch.into(),
+            prompt: temp_branch.into(),
+        })],
+    )
+    .await;
+    append_kinds(
+        &store,
+        &id,
+        "main",
+        vec![EventKind::ContextConfigured(pre_rename_configuration(
+            &base,
+            "main",
+            vec![pre_rename_tool(&temporary, "lookup/item")],
+            vec![ToolSourceVersion {
+                key: format!("mcp:{temporary}"),
+                version: "pre-rename-1".into(),
+            }],
+        ))],
+    )
+    .await;
+    let configured_create = append_kinds(
+        &store,
+        &id,
+        "main",
+        vec![EventKind::BranchCreate(BranchCreateData {
+            at: BranchCreateAt::Create {},
+            source: source(configured_branch),
+            branch: configured_branch.into(),
+            prompt: configured_branch.into(),
+        })],
+    )
+    .await;
+    append_kinds(
+        &store,
+        &id,
+        temp_branch,
+        vec![
+            EventKind::BranchStart(BranchStartData {
+                parent: Some("main".into()),
+                create_event: Some(temporary_create),
+            }),
+            EventKind::InputMessage(InputMessageData::text("go", Some(InputMode::Queue))),
+            EventKind::ContextConfigured(pre_rename_configuration(
+                &base,
+                temp_branch,
+                vec![pre_rename_tool(&temporary, "lookup/item")],
+                vec![ToolSourceVersion {
+                    key: format!("temporary_mcp_{temporary_simple}:{temporary}"),
+                    version: "pre-rename-2".into(),
+                }],
+            )),
+        ],
+    )
+    .await;
+    append_kinds(
+        &store,
+        &id,
+        configured_branch,
+        vec![
+            EventKind::BranchStart(BranchStartData {
+                parent: Some("main".into()),
+                create_event: Some(configured_create),
+            }),
+            EventKind::InputMessage(InputMessageData::text("go", Some(InputMode::Queue))),
+        ],
+    )
+    .await;
+    configure_entry(&env, &temporary);
+    let restored = env
+        .agent
+        .restore_session(id, Default::default())
+        .await
+        .unwrap();
+    let version = ready_server(&restored, &temporary).await;
+    adopted_on(&restored, "main", &temporary, &version).await;
+    for branch in [temp_branch, configured_branch] {
+        adopted_on(&restored, branch, &temporary, &version).await;
+    }
+    RestoredSiblings {
+        env,
+        restored,
+        project,
+        old,
+        minted: dim_agent_capabilities::mcp_names::mint(&temporary, &temporary, "lookup/item"),
+    }
+}
+
+struct RestoredSiblings {
+    env: Env,
+    restored: Session,
+    project: PathBuf,
+    old: String,
+    minted: String,
+}
+
+/// Restoring siblings with different recorded holders keeps each branch's own
+/// decision: the configured holder keeps the saved rule and its exact Hooks,
+/// and the branch whose history recorded the temporary holder grants neither,
+/// whichever position the two records occupy in the directory order.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sibling_branches_restored_keep_their_own_legacy_owner() {
+    use dim_agent_capabilities::permission::Permission;
+
+    for (temp_branch, configured_branch, label) in [
+        ("branch-z", "branch-a", "configured restored first"),
+        ("branch-a", "branch-z", "configured restored last"),
+    ] {
+        let fixture = restored_siblings(temp_branch, configured_branch).await;
+        let (pre, post_control, post_candidate) = (
+            fixture.project.join(format!("{label}-pre")),
+            format!("{label}-post-control"),
+            format!("{label}-post-candidate"),
+        );
+        write_hooks(
+            &fixture.env.home,
+            json!({
+                "PreToolUse": [group(&fixture.old, vec![mark(&pre, "pre")])],
+                "PostToolUse": [
+                    group_any(vec![context(&post_control)]),
+                    group(&fixture.old, vec![context(&post_candidate)]),
+                ],
+            }),
+        );
+
+        let control_before =
+            hook_context_count_on(&fixture.restored, configured_branch, &post_control).await;
+        let candidate_before =
+            hook_context_count_on(&fixture.restored, configured_branch, &post_candidate).await;
+        let before = fixture.env.remote.calls.lock().unwrap().len();
+        assert_eq!(
+            call_on(
+                &fixture.env,
+                &fixture.restored,
+                configured_branch,
+                &fixture.minted
+            )
+            .await,
+            0,
+            "{label}: the configured holder keeps the saved allow"
+        );
+        assert_eq!(
+            fixture.env.remote.calls.lock().unwrap().len(),
+            before + 1,
+            "{label}"
+        );
+        assert!(
+            pre.exists(),
+            "{label}: the configured holder keeps its exact Hook"
+        );
+        wait_hook_context_on(
+            &fixture.restored,
+            configured_branch,
+            &post_control,
+            control_before + 1,
+        )
+        .await;
+        assert_eq!(
+            hook_context_count_on(&fixture.restored, configured_branch, &post_candidate).await,
+            candidate_before + 1,
+            "{label}: the configured holder keeps its success Hook"
+        );
+
+        let temporary_pre = fixture.project.join(format!("{label}-temporary-pre"));
+        let temporary_post_control = format!("{label}-temporary-post-control");
+        let temporary_post_candidate = format!("{label}-temporary-post-candidate");
+        write_hooks(
+            &fixture.env.home,
+            json!({
+                "PreToolUse": [group(&fixture.old, vec![mark(&temporary_pre, "pre")])],
+                "PostToolUse": [
+                    group_any(vec![context(&temporary_post_control)]),
+                    group(&fixture.old, vec![context(&temporary_post_candidate)]),
+                ],
+            }),
+        );
+        let control_before =
+            hook_context_count_on(&fixture.restored, temp_branch, &temporary_post_control).await;
+        let candidate_before =
+            hook_context_count_on(&fixture.restored, temp_branch, &temporary_post_candidate).await;
+        assert_eq!(
+            call_on(
+                &fixture.env,
+                &fixture.restored,
+                temp_branch,
+                &fixture.minted
+            )
+            .await,
+            1,
+            "{label}: a branch that recorded another holder keeps the saved allow inactive"
+        );
+        assert!(
+            !temporary_pre.exists(),
+            "{label}: a branch that recorded another holder selects no exact Hook"
+        );
+        wait_hook_context_on(
+            &fixture.restored,
+            temp_branch,
+            &temporary_post_control,
+            control_before + 1,
+        )
+        .await;
+        assert_eq!(
+            hook_context_count_on(&fixture.restored, temp_branch, &temporary_post_candidate).await,
+            candidate_before,
+            "{label}: the success Hook follows no identity to another holder"
+        );
+
+        // The PermissionRequest Hook selects the configured holder and no
+        // other: the temporary branch's ask is answered by the approval
+        // watcher instead.
+        let configured_permission = fixture
+            .restored
+            .service::<Permission>(configured_branch)
+            .unwrap();
+        let configured_version = configured_permission
+            .update(
+                0,
+                PermissionPolicy {
+                    preset: PermissionPreset::WorkspaceWrite,
+                    allowed_tools: Vec::new(),
+                    disallowed_tools: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let temporary_permission = fixture.restored.service::<Permission>(temp_branch).unwrap();
+        let temporary_version = temporary_permission
+            .update(
+                0,
+                PermissionPolicy {
+                    preset: PermissionPreset::WorkspaceWrite,
+                    allowed_tools: Vec::new(),
+                    disallowed_tools: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        write_hooks(
+            &fixture.env.home,
+            json!({
+                "PermissionRequest": [group(&fixture.old, vec![ALLOW_HOOK.to_owned()])],
+            }),
+        );
+        let before = fixture.env.remote.calls.lock().unwrap().len();
+        call_through_hook_on(
+            &fixture.env,
+            &fixture.restored,
+            configured_branch,
+            &fixture.minted,
+        )
+        .await;
+        assert_eq!(
+            fixture.env.remote.calls.lock().unwrap().len(),
+            before + 1,
+            "{label}: the PermissionRequest Hook selects the configured holder"
+        );
+        assert_eq!(
+            call_on(
+                &fixture.env,
+                &fixture.restored,
+                temp_branch,
+                &fixture.minted
+            )
+            .await,
+            1,
+            "{label}: the PermissionRequest Hook selects no other holder"
+        );
+
+        let deny = PermissionPolicy {
+            preset: PermissionPreset::WorkspaceWrite,
+            allowed_tools: Vec::new(),
+            disallowed_tools: vec![fixture.old.clone()],
+        };
+        configured_permission
+            .update(configured_version, deny.clone())
+            .await
+            .unwrap();
+        temporary_permission
+            .update(temporary_version, deny)
+            .await
+            .unwrap();
+        for branch in [temp_branch, configured_branch] {
+            let before = fixture.env.remote.calls.lock().unwrap().len();
+            assert_eq!(
+                call_on(&fixture.env, &fixture.restored, branch, &fixture.minted).await,
+                0,
+                "{label}: an explicit deny keeps its literal spelling on {branch}"
+            );
+            assert!(
+                results_on(&fixture.restored, branch)
+                    .await
+                    .last()
+                    .unwrap()
+                    .contains("is disallowed by the permission policy"),
+                "{label}: {branch}"
+            );
+            assert_eq!(
+                fixture.env.remote.calls.lock().unwrap().len(),
+                before,
+                "{label}: {branch}"
+            );
+        }
+        fixture.env.close().await;
+    }
+}
+
+/// Waits until `branch`'s last stored configuration names no source whose key
+/// starts with `prefix`.
+async fn withdrawn_on(session: &Session, branch: &str, prefix: &str) {
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            let events = chain_events(session, branch, ..).await.unwrap();
+            let latest = events.iter().rev().find_map(|event| match &event.kind {
+                EventKind::ContextConfigured(configuration) => Some(configuration),
+                _ => None,
+            });
+            if latest.is_some_and(|configuration| {
+                !configuration
+                    .settings
+                    .tool_sources
+                    .iter()
+                    .any(|source| source.key.starts_with(prefix))
+            }) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Opening the siblings in either order keeps each branch's own decision: the
+/// branch whose history names the configured holder keeps the saved rule and
+/// its exact Hooks, and the branch whose first observation saw both holders
+/// grants neither after the temporary binding is detached.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sibling_branches_opened_in_either_order_keep_their_own_legacy_owner() {
+    use dim_agent_capabilities::permission::Permission;
+    use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+
+    for order in ["temporary first", "configured first"] {
+        let binding = "e2a7c49b-6d18-4f30-b5c2-8a1d4e6f9c73";
+        let temporary_id = format!("temporary:{binding}:alpha");
+        let old = dim_agent_capabilities::mcp_names::legacy(&temporary_id, "lookup/item");
+        let policy = PermissionPolicy {
+            preset: PermissionPreset::WorkspaceWrite,
+            allowed_tools: vec![old.clone()],
+            disallowed_tools: Vec::new(),
+        };
+        let store = Arc::new(MemoryTimelineStore::default());
+        let facts = HostFacts::from_process(ShellStatus::Available(
+            dim_agent_capabilities::host_platform::ExecShellRuntime {
+                executable_path: "/bin/sh".into(),
+                edition: dim_agent_capabilities::host_platform::ShellEdition::Sh,
+                source: dim_agent_capabilities::host_platform::ShellSource::Login,
+                output_encoding: dim_agent_capabilities::host_platform::OutputEncoding::Utf8,
+            },
+        ))
+        .unwrap();
+        let env = quiet_env(store.clone(), testing::platform_with(facts)).await;
+        let project = env.home.join("project");
+        let session = env
+            .agent
+            .create_session(
+                SessionConfig {
+                    cwd: project.to_string_lossy().into(),
+                    tools: Some(vec![]),
+                    permission_policy: policy,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let id = session.id().to_owned();
+        session.close().await.unwrap();
+        let base = stored_configuration(&store, &id).await;
+        append_kinds(
+            &store,
+            &id,
+            "main",
+            vec![EventKind::ContextConfigured(pre_rename_configuration(
+                &base,
+                "main",
+                vec![pre_rename_tool(&temporary_id, "lookup/item")],
+                vec![ToolSourceVersion {
+                    key: format!("mcp:{temporary_id}"),
+                    version: "pre-rename-1".into(),
+                }],
+            ))],
+        )
+        .await;
+        configure_entry(&env, &temporary_id);
+        let restored = env
+            .agent
+            .restore_session(id, Default::default())
+            .await
+            .unwrap();
+        let version = ready_server(&restored, &temporary_id).await;
+        temporary(
+            &restored,
+            "session.mcp_temporary.attach",
+            json!({"bindingId":binding,"servers":{"alpha":configuration(&env.url, "temporary")}}),
+        )
+        .await
+        .unwrap();
+        adopted_binding(&restored, binding, "alpha").await;
+
+        let open = |prompt: &'static str| BranchOptions {
+            prompt: prompt.into(),
+            source: BranchSource::Host {
+                operation_id: prompt.into(),
+            },
+        };
+        let temporary_branch = if order == "temporary first" {
+            let branch = restored
+                .branch("main".into(), 0, open("temporary"))
+                .await
+                .unwrap();
+            adopted_on(&restored, &branch, &temporary_id, &version).await;
+            Some(branch)
+        } else {
+            None
+        };
+        let head = restored.sequence("main").unwrap();
+        let configured_branch = restored
+            .branch("main".into(), head, open("configured"))
+            .await
+            .unwrap();
+        adopted_on(&restored, &configured_branch, &temporary_id, &version).await;
+        let temporary_branch = match temporary_branch {
+            Some(branch) => branch,
+            None => {
+                let branch = restored
+                    .branch("main".into(), 0, open("temporary"))
+                    .await
+                    .unwrap();
+                adopted_on(&restored, &branch, &temporary_id, &version).await;
+                branch
+            }
+        };
+        temporary(
+            &restored,
+            "session.mcp_temporary.detach",
+            json!({"bindingId":binding}),
+        )
+        .await
+        .unwrap();
+        for branch in [
+            "main",
+            configured_branch.as_str(),
+            temporary_branch.as_str(),
+        ] {
+            withdrawn_on(&restored, branch, "temporary_mcp_").await;
+        }
+
+        let minted =
+            dim_agent_capabilities::mcp_names::mint(&temporary_id, &temporary_id, "lookup/item");
+        let (pre, post_control, post_candidate) = (
+            project.join(format!("{order}-pre")),
+            format!("{order}-post-control"),
+            format!("{order}-post-candidate"),
+        );
+        write_hooks(
+            &env.home,
+            json!({
+                "PreToolUse": [group(&old, vec![mark(&pre, "pre")])],
+                "PostToolUse": [
+                    group_any(vec![context(&post_control)]),
+                    group(&old, vec![context(&post_candidate)]),
+                ],
+            }),
+        );
+        let control_before =
+            hook_context_count_on(&restored, &configured_branch, &post_control).await;
+        let candidate_before =
+            hook_context_count_on(&restored, &configured_branch, &post_candidate).await;
+        let before = env.remote.calls.lock().unwrap().len();
+        assert_eq!(
+            call_on(&env, &restored, &configured_branch, &minted).await,
+            0,
+            "{order}: the configured holder keeps the saved allow"
+        );
+        assert_eq!(
+            env.remote.calls.lock().unwrap().len(),
+            before + 1,
+            "{order}"
+        );
+        assert!(
+            pre.exists(),
+            "{order}: the configured holder keeps its exact Hook"
+        );
+        wait_hook_context_on(
+            &restored,
+            &configured_branch,
+            &post_control,
+            control_before + 1,
+        )
+        .await;
+        assert_eq!(
+            hook_context_count_on(&restored, &configured_branch, &post_candidate).await,
+            candidate_before + 1,
+            "{order}: the configured holder keeps its success Hook"
+        );
+
+        let temporary_pre = project.join(format!("{order}-temporary-pre"));
+        let temporary_post_control = format!("{order}-temporary-post-control");
+        let temporary_post_candidate = format!("{order}-temporary-post-candidate");
+        write_hooks(
+            &env.home,
+            json!({
+                "PreToolUse": [group(&old, vec![mark(&temporary_pre, "pre")])],
+                "PostToolUse": [
+                    group_any(vec![context(&temporary_post_control)]),
+                    group(&old, vec![context(&temporary_post_candidate)]),
+                ],
+            }),
+        );
+        let control_before =
+            hook_context_count_on(&restored, &temporary_branch, &temporary_post_control).await;
+        let candidate_before =
+            hook_context_count_on(&restored, &temporary_branch, &temporary_post_candidate).await;
+        assert_eq!(
+            call_on(&env, &restored, &temporary_branch, &minted).await,
+            1,
+            "{order}: a branch first observing both holders keeps the saved allow inactive"
+        );
+        assert!(
+            !temporary_pre.exists(),
+            "{order}: a branch first observing both holders selects no exact Hook"
+        );
+        wait_hook_context_on(
+            &restored,
+            &temporary_branch,
+            &temporary_post_control,
+            control_before + 1,
+        )
+        .await;
+        assert_eq!(
+            hook_context_count_on(&restored, &temporary_branch, &temporary_post_candidate).await,
+            candidate_before,
+            "{order}: the success Hook follows no identity to another holder"
+        );
+
+        let configured_permission = restored.service::<Permission>(&configured_branch).unwrap();
+        let configured_version = configured_permission
+            .update(
+                0,
+                PermissionPolicy {
+                    preset: PermissionPreset::WorkspaceWrite,
+                    allowed_tools: Vec::new(),
+                    disallowed_tools: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let temporary_permission = restored.service::<Permission>(&temporary_branch).unwrap();
+        let temporary_version = temporary_permission
+            .update(
+                0,
+                PermissionPolicy {
+                    preset: PermissionPreset::WorkspaceWrite,
+                    allowed_tools: Vec::new(),
+                    disallowed_tools: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        write_hooks(
+            &env.home,
+            json!({
+                "PermissionRequest": [group(&old, vec![ALLOW_HOOK.to_owned()])],
+            }),
+        );
+        let before = env.remote.calls.lock().unwrap().len();
+        call_through_hook_on(&env, &restored, &configured_branch, &minted).await;
+        assert_eq!(
+            env.remote.calls.lock().unwrap().len(),
+            before + 1,
+            "{order}: the PermissionRequest Hook selects the configured holder"
+        );
+        assert_eq!(
+            call_on(&env, &restored, &temporary_branch, &minted).await,
+            1,
+            "{order}: the PermissionRequest Hook selects no other holder"
+        );
+
+        let deny = PermissionPolicy {
+            preset: PermissionPreset::WorkspaceWrite,
+            allowed_tools: Vec::new(),
+            disallowed_tools: vec![old.clone()],
+        };
+        configured_permission
+            .update(configured_version, deny.clone())
+            .await
+            .unwrap();
+        temporary_permission
+            .update(temporary_version, deny)
+            .await
+            .unwrap();
+        for branch in [configured_branch.as_str(), temporary_branch.as_str()] {
+            let before = env.remote.calls.lock().unwrap().len();
+            assert_eq!(
+                call_on(&env, &restored, branch, &minted).await,
+                0,
+                "{order}: an explicit deny keeps its literal spelling on {branch}"
+            );
+            assert!(
+                results_on(&restored, branch)
+                    .await
+                    .last()
+                    .unwrap()
+                    .contains("is disallowed by the permission policy"),
+                "{order}: {branch}"
+            );
+            assert_eq!(
+                env.remote.calls.lock().unwrap().len(),
+                before,
+                "{order}: {branch}"
+            );
+        }
+        env.close().await;
+    }
+}

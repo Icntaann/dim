@@ -16,7 +16,7 @@ use crate::{
     host::{CancelledFn, HostError, HostFuture, call_until_cancelled},
     host_platform::HostPlatform,
     mcp_names::LegacyAlias,
-    tool_registry::ToolRegistry,
+    tool_binding::ToolBinding,
     workspace_tools::files::{Access, canonical_prefix, resolve_path},
 };
 use dim_agent_runtime::{
@@ -207,7 +207,7 @@ pub struct Permission {
     ctx: Ctx,
     facts: Key<FileAccessFacts>,
     platform: Key<HostPlatform>,
-    registry: Key<ToolRegistry>,
+    binding: Key<ToolBinding>,
     session_id: String,
     cwd: PathBuf,
     inner: Mutex<Inner>,
@@ -215,19 +215,19 @@ pub struct Permission {
 }
 
 /// The former opaque spelling the tool registered under `name` answers to,
-/// by its MCP identity's ownership among the current declarations. The alias
-/// comes from the contribution's own metadata, never from the name's shape,
-/// so a rule written before the readable minting governs only the tool it was
-/// written for. `None` is no alias: a name nothing declares, a tool that is
-/// not an MCP contribution, or a composition without a registry, and none of
-/// those can answer a legacy rule — the rule never matches by name either,
-/// so nothing without the metadata answers it. Only the unpinned public path
-/// reads the registry of the moment here; an admission decides from the
-/// spelling its pinned request snapshot derives instead, so a rotation
-/// mid-admission cannot rebind it.
-fn legacy_alias(registry: Option<&Arc<ToolRegistry>>, name: &str) -> LegacyAlias {
-    match registry {
-        Some(registry) => registry.legacy_alias(name),
+/// by its MCP identity's ownership among the current declarations of this
+/// branch. The alias comes from the contribution's own metadata, never from
+/// the name's shape, so a rule written before the readable minting governs
+/// only the tool it was written for. `None` is no alias: a name nothing
+/// declares, a tool that is not an MCP contribution, or a composition without
+/// a tool binding, and none of those can answer a legacy rule — the rule never
+/// matches by name either, so nothing without the metadata answers it. Only
+/// the unpinned public path reads the branch's binding here; an admission
+/// decides from the spelling its pinned request snapshot derives instead, so a
+/// rotation mid-admission cannot rebind it.
+fn legacy_alias(binding: Option<&Arc<ToolBinding>>, name: &str) -> LegacyAlias {
+    match binding {
+        Some(binding) => binding.current_alias(name),
         None => LegacyAlias::None,
     }
 }
@@ -417,7 +417,7 @@ impl Permission {
         };
         let legacy = match pinned {
             Some(pinned) => pinned.clone(),
-            None => legacy_alias(self.ctx.get_at(&self.registry).as_ref(), &call.name),
+            None => legacy_alias(self.ctx.get_at(&self.binding).as_ref(), &call.name),
         };
         let dispatched = self.state.get();
         let policy = dispatched.policy;
@@ -931,7 +931,7 @@ pub struct PermissionPlugin {
     facts: Key<FileAccessFacts>,
     identity: Key<SessionScope>,
     platform: Key<HostPlatform>,
-    registry: Key<ToolRegistry>,
+    binding: Key<ToolBinding>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
 }
@@ -945,7 +945,7 @@ impl PermissionPlugin {
             facts: names.key()?,
             identity: names.key()?,
             platform: names.key()?,
-            registry: names.key()?,
+            binding: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
         })
@@ -988,7 +988,7 @@ impl DynPlugin for PermissionPlugin {
                 ctx: ctx.clone(),
                 facts: self.facts.clone(),
                 platform: self.platform.clone(),
-                registry: self.registry.clone(),
+                binding: self.binding.clone(),
                 session_id: identity.session_id().clone(),
                 cwd: PathBuf::from(&config.cwd),
                 inner: Mutex::new(Inner::default()),

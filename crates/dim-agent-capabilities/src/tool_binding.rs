@@ -62,6 +62,9 @@ struct State {
 
 pub struct ToolBinding {
     registry: Arc<ToolRegistry>,
+    /// The ownership records this branch keeps: restored from its own chain
+    /// at opening, then filled once per identity by live observations.
+    origins: Arc<crate::mcp_names::LegacyOrigins>,
     state: Mutex<State>,
     changed: tokio::sync::Notify,
 }
@@ -263,7 +266,7 @@ impl ToolBinding {
                             })
                         })
                         .collect();
-                    let origin = self.registry.legacy_origin(server, original);
+                    let origin = self.origins.get(server, original);
                     crate::mcp_names::legacy_alias(tool, owners, origin.as_ref())
                 }
                 None => crate::mcp_names::LegacyAlias::None,
@@ -331,6 +334,34 @@ impl ToolBinding {
             .and_then(|snapshot| snapshot.legacy.get(name))
             .cloned()
             .unwrap_or(crate::mcp_names::LegacyAlias::None)
+    }
+
+    /// The former spelling `name` answers to now: the current declarations
+    /// and this branch's own records decide, so the permission face's unpinned
+    /// path reads the same ownership a bound request derives.
+    pub(crate) fn current_alias(&self, name: &str) -> crate::mcp_names::LegacyAlias {
+        let Some((definition, owners)) = self.registry.owners_of(name) else {
+            return crate::mcp_names::LegacyAlias::None;
+        };
+        let Some((server, original)) = crate::mcp_names::identity(&definition) else {
+            return crate::mcp_names::LegacyAlias::None;
+        };
+        let origin = self.origins.get(server, original);
+        let owners: Vec<(Option<&str>, &str)> = owners
+            .iter()
+            .map(|(key, name)| (Some(key.as_str()), name.as_str()))
+            .collect();
+        crate::mcp_names::legacy_alias(&definition, owners, origin.as_ref())
+    }
+
+    /// Whether this branch's record says the declaration `name` of this
+    /// identity is the original holder, checking the source key when the set
+    /// is still current.
+    pub(crate) fn origin_selects(&self, server: &str, original: &str, name: &str) -> bool {
+        let Some(origin) = self.origins.get(server, original) else {
+            return false;
+        };
+        origin.owns(self.registry.source_of(name).as_deref(), name)
     }
 
     fn definitions_where(
@@ -467,9 +498,10 @@ impl ToolBinding {
     /// configurations of this branch's chain, oldest first, before this
     /// generation's live observations count: a restarted branch must not let a
     /// source that reconnected first take an identity the previous generation
-    /// had already bound. Reads the `name` and MCP metadata of
-    /// `settings.tools`; a configuration names the declaration, so a restored
-    /// record carries no source key.
+    /// had already bound. Reads the `name`, MCP metadata and `tool_sources` of
+    /// `settings`: the same event carries the source keys the declarations
+    /// came from, so an old declaration minted a former spelling resolves to
+    /// the holder and the readable name it answers to now.
     async fn restore_origins(&self, timeline: &Timeline) -> dim_agent_runtime::Result<()> {
         let mut after = None;
         let mut origins = Vec::new();
@@ -524,10 +556,12 @@ impl ToolBinding {
                         continue;
                     }
                     let origin = if names.len() == 1 {
-                        crate::mcp_names::LegacyOrigin::Bound {
-                            source_key: None,
-                            tool_name: names.into_iter().next().expect("one name").to_owned(),
-                        }
+                        backfilled_origin(
+                            &identity.0,
+                            &identity.1,
+                            names.into_iter().next().expect("one name"),
+                            &data.settings.tool_sources,
+                        )
                     } else {
                         crate::mcp_names::LegacyOrigin::Undetermined
                     };
@@ -539,7 +573,7 @@ impl ToolBinding {
                 break;
             }
         }
-        self.registry.restore_origins(origins);
+        self.origins.restore(origins);
         Ok(())
     }
 
@@ -657,6 +691,46 @@ fn only_contributed(adoption: &ToolSetAdoption) -> bool {
         .all(|source| crate::tool_registry::is_contributed(&source.key))
 }
 
+/// The record one persisted configuration gives an identity it declares once.
+/// An old declaration (the former opaque spelling) names no readable tool, so
+/// the event's own source keys decide: exactly one key naming the server
+/// yields the holder and the readable name it mints now, while no key or
+/// several leave the identity undetermined. A declaration already in the
+/// readable scheme keeps its name and takes a source key when one names it.
+fn backfilled_origin(
+    server: &str,
+    original: &str,
+    name: &str,
+    sources: &[ToolSourceVersion],
+) -> crate::mcp_names::LegacyOrigin {
+    let keys: Vec<&str> = sources
+        .iter()
+        .map(|source| source.key.as_str())
+        .filter(|key| crate::tool_registry::source_key_matches(key, server))
+        .collect();
+    if name == crate::mcp_names::legacy(server, original) {
+        return match keys.as_slice() {
+            [key] => crate::mcp_names::LegacyOrigin::Bound {
+                source_key: Some((*key).to_owned()),
+                tool_name: crate::tool_registry::minted_for_source(key, server, original)
+                    .expect("a matched source key names one configured or temporary source"),
+            },
+            _ => crate::mcp_names::LegacyOrigin::Undetermined,
+        };
+    }
+    match keys.as_slice() {
+        [key] => crate::mcp_names::LegacyOrigin::Bound {
+            source_key: Some((*key).to_owned()),
+            tool_name: name.to_owned(),
+        },
+        [] => crate::mcp_names::LegacyOrigin::Bound {
+            source_key: None,
+            tool_name: name.to_owned(),
+        },
+        _ => crate::mcp_names::LegacyOrigin::Undetermined,
+    }
+}
+
 fn register(
     state: &mut State,
     request_id: &str,
@@ -729,9 +803,11 @@ impl DynPlugin for ToolBindingPlugin {
             let opening = ctx.require_at(&self.opening)?;
             let binding = Arc::new(ToolBinding {
                 registry: registry.clone(),
+                origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
                 state: Mutex::default(),
                 changed: tokio::sync::Notify::new(),
             });
+            registry.register_origins(ctx, &timeline.branch_id(), binding.origins.clone())?;
             let lifecycle = ctx.cancellation_token();
             let tasks = TaskTracker::new();
             let opening_tasks = tasks.clone();
