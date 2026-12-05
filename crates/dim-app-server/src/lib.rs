@@ -52,7 +52,10 @@ mod workspace_files;
 mod worktrees;
 
 use agents::{AgentIndex, AgentsPlugin};
-pub use agents::{SessionDeleted, SessionPermissions, SessionRef, SessionsError};
+pub use agents::{
+    LaunchModelRequest, LaunchOrigin, LaunchRequest, SessionDeleted, SessionPermissions,
+    SessionRef, SessionsError,
+};
 use collaboration::CollaborationPlugin;
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 #[cfg(feature = "testing")]
@@ -67,6 +70,7 @@ use rutis::Ctx;
 use rutis::host::{CtxHost, FiberView, Key};
 use rutis_loader::runtime::SessionRows;
 use serde_json::Value;
+use session_typescript::{RuntimeState, RuntimeStatus};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -529,8 +533,14 @@ pub const RESTARTABLE: [&str; 6] = [
 struct Processes {
     loader: rutis_loader::Loader,
     view: FiberView,
-    runtime_rows: Vec<Key<SessionRows>>,
+    runtime_rows: Vec<RuntimeRow>,
     required: Vec<String>,
+}
+
+/// A runtime's Session rows gate and the connection row that names it.
+struct RuntimeRow {
+    row: &'static str,
+    key: Key<SessionRows>,
 }
 impl Processes {
     /// The loader and required host rows; extension readiness stays local.
@@ -584,10 +594,24 @@ impl Processes {
                     _ => ready = false,
                 }
             }
-            ready &= self
-                .runtime_rows
-                .iter()
-                .all(|key| root.get_at(key).is_some());
+            let mut down = Vec::new();
+            for row in &self.runtime_rows {
+                if root.get_at(&row.key).is_some() {
+                    continue;
+                }
+                ready = false;
+                if let Some(status) = root.get_at(&RuntimeStatus::key(row.row))
+                    && let RuntimeState::Down(reason) = status.state()
+                {
+                    down.push(format!("{}: {reason}", row.row));
+                }
+            }
+            if !down.is_empty() {
+                return Err(AgentError::Build(format!(
+                    "runtime rows are down: {}",
+                    down.join("; ")
+                )));
+            }
             if ready {
                 return Ok(());
             }
@@ -596,12 +620,27 @@ impl Processes {
     }
 
     async fn timed_out(&self, root: &Ctx) -> AgentError {
-        if let Some(key) = self
+        let missing: Vec<_> = self
             .runtime_rows
             .iter()
-            .find(|key| root.get_at(key).is_none())
-        {
-            return AgentError::Build(format!("runtime rows were not released: {:?}", key.erase()));
+            .filter(|row| root.get_at(&row.key).is_none())
+            .map(|row| {
+                let state = match root
+                    .get_at(&RuntimeStatus::key(row.row))
+                    .map(|status| status.state())
+                {
+                    Some(RuntimeState::Down(reason)) => reason,
+                    Some(RuntimeState::Ready) => "ready".to_owned(),
+                    Some(RuntimeState::Starting) | None => "starting".to_owned(),
+                };
+                format!("{}: {state}", row.row)
+            })
+            .collect();
+        if !missing.is_empty() {
+            return AgentError::Build(format!(
+                "runtime rows were not released: {}",
+                missing.join("; ")
+            ));
         }
         wait_active(
             root,
@@ -1512,7 +1551,10 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         .iter()
         .filter(|_| acquire.is_none())
         .flat_map(|parts| parts.runtimes())
-        .map(|foreign| SessionRows::key(foreign.row))
+        .map(|foreign| RuntimeRow {
+            row: foreign.row,
+            key: SessionRows::key(foreign.row),
+        })
         .collect();
     let plugin_layer = match &plugins {
         Some(state) => {
