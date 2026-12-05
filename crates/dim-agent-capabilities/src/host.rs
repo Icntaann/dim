@@ -1597,6 +1597,37 @@ pub trait SessionFilesService: Send + Sync + 'static {
         session_id: String,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<PathBuf>, SessionFileError>> + Send + '_>>;
 }
+/// The failure a `sessionFiles` operation throws across the data face.
+#[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SessionFileFailure {
+    #[error("{message}")]
+    NotFound { message: String },
+    #[error("{message}")]
+    Invalid { message: String },
+    #[error("{message}")]
+    TooLarge { message: String },
+    #[error("{message}")]
+    NodeUnavailable { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
+    #[error("{message}")]
+    Storage { message: String },
+}
+impl From<SessionFileError> for SessionFileFailure {
+    fn from(error: SessionFileError) -> Self {
+        let message = error.message;
+        match error.code {
+            SessionFileErrorCode::NotFound => Self::NotFound { message },
+            SessionFileErrorCode::Invalid => Self::Invalid { message },
+            SessionFileErrorCode::TooLarge => Self::TooLarge { message },
+            SessionFileErrorCode::NodeUnavailable => Self::NodeUnavailable { message },
+            SessionFileErrorCode::Cancelled => Self::Cancelled { message },
+            SessionFileErrorCode::Storage => Self::Storage { message },
+        }
+    }
+}
+
 /// `sessionFiles.put` request.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1656,6 +1687,10 @@ pub struct SessionFilePath {
 pub struct SessionFileSession {
     pub session_id: String,
 }
+
+/// `sessionFiles.register` reply: the empty object the published face returned.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionFileRegistered {}
 
 /// `sessionFiles.owns` reply.
 #[derive(Debug, Clone, serde::Serialize)]

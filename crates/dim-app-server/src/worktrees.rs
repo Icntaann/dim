@@ -1764,12 +1764,11 @@ impl HostDispatch for WorktreeFace {
             force: bool,
         }
         let request = args.json()?;
-        let [mut object] = serde_json::from_value::<[serde_json::Value; 1]>(request)
+        let [object] = serde_json::from_value::<[serde_json::Value; 1]>(request)
             .map_err(|error| BridgeError::value(error.to_string()))?;
-        object
-            .as_object_mut()
-            .ok_or_else(|| BridgeError::value("Expected one request object"))?
-            .insert("method".into(), method.into());
+        if !object.is_object() {
+            return Err(BridgeError::value("Expected one request object"));
+        }
         let owner = self.0.clone();
         let method = method.to_owned();
         let call = async move {

@@ -1,7 +1,8 @@
 use crate::host::{
-    HostError, HostErrorKind, ImportSessionFile, PutSessionFile, ReadSessionFile, SessionFileError,
-    SessionFileErrorCode, SessionFileOwns, SessionFilePage, SessionFilePath, SessionFilePaths,
-    SessionFileRef, SessionFileSession, SessionFiles, StoredSessionFile,
+    HostError, HostErrorKind, ImportSessionFile, PutSessionFile, ReadSessionFile,
+    SessionFileErrorCode, SessionFileFailure, SessionFileOwns, SessionFilePage, SessionFilePath,
+    SessionFilePaths, SessionFileRef, SessionFileRegistered, SessionFileSession, SessionFiles,
+    StoredSessionFile,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_types::{
@@ -284,13 +285,13 @@ impl SessionFiles {
     pub async fn put(
         &self,
         request: PutSessionFile,
-    ) -> Result<StoredSessionFile, SessionFileError> {
-        let content = STANDARD
-            .decode(request.content)
-            .map_err(|error| SessionFileError {
-                code: SessionFileErrorCode::Invalid,
-                message: error.to_string(),
-            })?;
+    ) -> Result<StoredSessionFile, SessionFileFailure> {
+        let content =
+            STANDARD
+                .decode(request.content)
+                .map_err(|error| SessionFileFailure::Invalid {
+                    message: error.to_string(),
+                })?;
         self.0
             .put(
                 request.session_id,
@@ -299,13 +300,14 @@ impl SessionFiles {
                 CancellationToken::new(),
             )
             .await
+            .map_err(SessionFileFailure::from)
     }
 
     /// Copies a host file into the Session namespace.
     pub async fn import(
         &self,
         request: ImportSessionFile,
-    ) -> Result<StoredSessionFile, SessionFileError> {
+    ) -> Result<StoredSessionFile, SessionFileFailure> {
         self.0
             .import(
                 request.session_id,
@@ -314,10 +316,11 @@ impl SessionFiles {
                 CancellationToken::new(),
             )
             .await
+            .map_err(SessionFileFailure::from)
     }
 
     /// The byte length of one owned file.
-    pub async fn size(&self, request: SessionFileRef) -> Result<u64, SessionFileError> {
+    pub async fn size(&self, request: SessionFileRef) -> Result<u64, SessionFileFailure> {
         self.0
             .size(
                 request.session_id,
@@ -325,13 +328,14 @@ impl SessionFiles {
                 CancellationToken::new(),
             )
             .await
+            .map_err(SessionFileFailure::from)
     }
 
     /// One page of one owned file.
     pub async fn read(
         &self,
         request: ReadSessionFile,
-    ) -> Result<SessionFilePage, SessionFileError> {
+    ) -> Result<SessionFilePage, SessionFileFailure> {
         let bytes = self
             .0
             .read(
@@ -340,7 +344,8 @@ impl SessionFiles {
                 request.offset,
                 CancellationToken::new(),
             )
-            .await?;
+            .await
+            .map_err(SessionFileFailure::from)?;
         Ok(SessionFilePage {
             data: STANDARD.encode(&bytes),
             eof: bytes.is_empty(),
@@ -348,19 +353,28 @@ impl SessionFiles {
     }
 
     /// Records a caller-resolved output path for the Session.
-    pub async fn register(&self, request: SessionFilePath) -> Result<(), SessionFileError> {
+    pub async fn register(
+        &self,
+        request: SessionFilePath,
+    ) -> Result<SessionFileRegistered, SessionFileFailure> {
         self.0
             .register(request.session_id, request.path.into())
             .await
+            .map_err(SessionFileFailure::from)?;
+        Ok(SessionFileRegistered {})
     }
 
     /// Whether the Session owns a path or file id.
     pub async fn owns(
         &self,
         request: SessionFilePath,
-    ) -> Result<SessionFileOwns, SessionFileError> {
+    ) -> Result<SessionFileOwns, SessionFileFailure> {
         Ok(SessionFileOwns {
-            owned: self.0.owns(request.session_id, request.path.into()).await?,
+            owned: self
+                .0
+                .owns(request.session_id, request.path.into())
+                .await
+                .map_err(SessionFileFailure::from)?,
         })
     }
 
@@ -368,9 +382,13 @@ impl SessionFiles {
     pub async fn owned_paths(
         &self,
         request: SessionFileSession,
-    ) -> Result<SessionFilePaths, SessionFileError> {
+    ) -> Result<SessionFilePaths, SessionFileFailure> {
         Ok(SessionFilePaths {
-            paths: self.0.owned_paths(request.session_id).await?,
+            paths: self
+                .0
+                .owned_paths(request.session_id)
+                .await
+                .map_err(SessionFileFailure::from)?,
         })
     }
 }

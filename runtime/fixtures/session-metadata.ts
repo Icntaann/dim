@@ -4,7 +4,7 @@ import provides from './session-metadata.json' with { type: 'json' }
 import type { JsonValue, SessionMethods } from '../../npm/plugin.js'
 
 type Envelope = { ok: boolean; value?: JsonValue; error?: { code: string; message: string } }
-type SessionMetadata = { read(request: unknown): Promise<Envelope>; setTitle(request: unknown): Promise<Envelope> }
+type SessionMetadata = { title(request: unknown): Promise<Envelope>; setTitle(request: unknown): Promise<Envelope> }
 type MethodCall = { method: string; params: { sessionId: string; [key: string]: unknown } }
 
 // Uses `sessionMetadata` as SessionTitle does (session-title-metadata §12):
@@ -13,9 +13,9 @@ type MethodCall = { method: string; params: { sessionId: string; [key: string]: 
 export const part = definePlugin({
   name: 'SessionMetadataFixture',
   provides,
-  inject: ['sessionMetadata', 'sessionMethods'],
+  inject: ['store', 'sessionMethods'],
   async apply(ctx) {
-    const metadata = ctx.use<SessionMetadata>('sessionMetadata')
+    const metadata = ctx.use<SessionMetadata>('store')
     await ctx.use<SessionMethods>('sessionMethods').register(
       'session.titles',
       ['read', 'set'].map(name => ({
@@ -23,7 +23,7 @@ export const part = definePlugin({
       })),
       async (call: MethodCall) => {
         const reply = call.method.endsWith('.read')
-          ? await metadata.read({ sessionId: call.params.sessionId })
+          ? await metadata.title({ sessionId: call.params.sessionId })
           : await metadata.setTitle(call.params)
         return { kind: 'value', value: reply }
       },

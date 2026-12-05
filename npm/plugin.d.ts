@@ -69,13 +69,7 @@ export interface Title { text: string; source: TitleSource }
 export interface SessionMetadataSnapshot { revision: number; title: Title | null }
 export type SessionMetadataResult<T> = { ok: true; value: T } |
   { ok: false; error: { code: 'conflict' | 'not_found' | 'storage'; message: string } };
-/** Process service `sessionMetadata`, provided by SessionStore. `setTitle` is handed over
- * when the host receives it: a lost reply neither cancels nor undoes it, so read again. */
-export interface SessionMetadata {
-  read(request: { sessionId: string }): Promise<SessionMetadataResult<SessionMetadataSnapshot>>;
-  setTitle(request: { sessionId: string; expectedRevision: number; title: Title | null }):
-    Promise<SessionMetadataResult<{ revision: number }>>;
-}
+
 
 export interface ModelId { providerId: string; modelId: string }
 export interface AuxiliaryRequest {
@@ -643,33 +637,7 @@ export type StoredAgentProfile = {
   name: string; description: string; systemPrompt: string; tools?: string[]; model?: ModelId;
 };
 export type StoredProviderSelection = { provider_id: string; model_id: string; version: number };
-export interface SqliteStorage extends Pick<TimelineStore, "createSession" | "sessionConfig" | "branches" | "head" | "batchEnd" | "batchEndAt"> {
-  commitTimelineRound(request: { batches: TimelineAppend[] }): Promise<{ sessions: { sessionId: string; result: { Ok: null } | { Err: { code: string; message: string } } }[] }>;
-  readSelection(request: { scope: string }): Promise<StoredProviderSelection | null>;
-  writeSelection(request: { scope: string; expectedVersion?: number | null; selection: ModelId }): Promise<StoredProviderSelection>;
-  /** Plugins write through sessionFiles. Only the SessionFiles owner supplies its active generation for reserve, commit and abandon. */
-  reserveFile(request: { sessionId: string; fileId: string; generation: string }): Promise<boolean>;
-  commitFile(request: { sessionId: string; fileId: string; generation: string }): Promise<"owned" | "sessionGone" | "superseded">;
-  abandonFile(request: { fileId: string; generation: string }): Promise<number>;
-  ownsFile(request: { sessionId: string; fileId: string }): Promise<boolean>;
-  ownsOutput(request: { sessionId: string; path: string }): Promise<boolean>;
-  ownedPaths(request: { sessionId: string }): Promise<[string[], string[]]>;
-  /** Supply a resolved absolute UTF-8 path under the Session command-output directory or a persistent shell output directory below the host execution root. */
-  registerOutput(request: { sessionId: string; path: string }): Promise<boolean>;
-  readPreferences(request: { providerId: string; modelId: string }): Promise<{ reasoningEffort?: string; serviceTier?: string } | null>;
-  agents(request: Record<string, never>): Promise<{ id: string; profile: { Ok: StoredAgentProfile } | { Err: string }; default: boolean; owner: string | null }[]>;
-  owners(request: Record<string, never>): Promise<{ sessionId: string; owner: [string, number] | null; error: string | null }[]>;
-  save(request: { id: string; profile: StoredAgentProfile; default: boolean; owner?: string | null }): Promise<void>;
-  delete(request: { id: string }): Promise<void>;
-  members(request: Record<string, never>): Promise<[string, string][]>;
-  ledMembers(request: { leader: string }): Promise<string[]>;
-  ownedAgents(request: { owner: string }): Promise<string[]>;
-  memberSessions(request: { agent: string }): Promise<string[]>;
-  agentOwner(request: { agent: string }): Promise<string | null>;
-  unfinishedOwned(request: Record<string, never>): Promise<{ incomplete: string[]; orphaned: string[] }>;
-  replaceUser(request: { source: string; expectedVersion: number | bigint; decision: { kind: 'write'; document: string } | { kind: 'reject'; field: string } }): Promise<{ version: number | bigint }>;
-  importUserIfAbsent(request: { source: string; document: string; importedRevision: string }): Promise<{ version: number | bigint; document: string }>;
-  readUser(request: { source: string }): Promise<{ version: number | bigint; document: string } | null>;
+export interface SqliteStorage {
   storageReport(request: Record<string, never>): Promise<{ databaseBytes: number; walBytes: number; reclaimableBytes: number }>;
 }
 
@@ -679,6 +647,9 @@ export interface Store {
   /** Stored page: database sequence and closed=false; the lifecycle owner supplies live enrichment. */
   catalog(request: { request: { limit?: number; cursor?: string; query?: string; cwd?: string | string[]; withPreview?: boolean; withInternal?: boolean; withAcpSessions?: boolean; withAutomationSessions?: boolean; includeClosed?: boolean }; agent?: string | null; version: number; hosts: string[]; closed: string[] }): Promise<{ sessions: import('./client-protocol.js').SessionSummary[]; nextCursor?: string }>;
 
+  title(request: { sessionId: string }): Promise<SessionMetadataResult<SessionMetadataSnapshot>>;
+  setTitle(request: { sessionId: string; expectedRevision: number; title: Title | null }):
+    Promise<SessionMetadataResult<{ revision: number }>>;
   addGrant(request: { sessionId: string; path: string; kind: 'file' | 'dir'; mode: 'read' | 'write' }): Promise<{}>;
   removeGrant(request: { sessionId: string; path: string }): Promise<{}>;
   grants(request: { sessionId: string }): Promise<{ grants: { path: string; kind: 'file' | 'dir'; mode: 'read' | 'write' }[] }>;

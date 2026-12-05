@@ -2591,21 +2591,48 @@ impl SessionStore {
 
     /// Hands a caller's creation registration over to the directory removal.
     pub(crate) fn hand_over_created_worktree(&self, id: uuid::Uuid, caller: &str) -> Result<()> {
-        let (owner, creation) = self
-            .creation_handles
+        let creation = {
+            let mut handles = self
+                .creation_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let owner = handles
+                .get(&id)
+                .map(|(owner, _)| owner.clone())
+                .ok_or_else(|| AgentError::InvalidInput("unknown worktree creation".into()))?;
+            if owner != caller {
+                return Err(AgentError::InvalidInput(
+                    "the worktree creation belongs to another caller".into(),
+                ));
+            }
+            handles
+                .remove(&id)
+                .expect("the checked handle is present")
+                .1
+        };
+        self.handed_over
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id)
+            .insert(creation.path.clone(), creation);
+        Ok(())
+    }
+
+    /// Settles a creation handle after `store.create` adopted the worktree.
+    pub(crate) fn consume_created_worktree(&self, id: uuid::Uuid, caller: &str) -> Result<()> {
+        let mut handles = self
+            .creation_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owner = handles
+            .get(&id)
+            .map(|(owner, _)| owner.clone())
             .ok_or_else(|| AgentError::InvalidInput("unknown worktree creation".into()))?;
         if owner != caller {
             return Err(AgentError::InvalidInput(
                 "the worktree creation belongs to another caller".into(),
             ));
         }
-        self.handed_over
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(creation.path.clone(), creation);
+        handles.remove(&id);
         Ok(())
     }
 

@@ -1951,16 +1951,14 @@ export type StoredSessionFile = {
   bytes: number | bigint
 }
 
-/**
- * The `sessionFiles` error codes: `not_found`, `invalid`, `too_large`,
- * `node_unavailable`, `cancelled` and `storage`.
- */
-export type SessionFileErrorCode = "not_found" | "invalid" | "too_large" | "node_unavailable" | "cancelled" | "storage"
-
-export type SessionFileError = {
-  code: SessionFileErrorCode
-  message: string
-}
+/** The failure a `sessionFiles` operation throws across the data face. */
+export type SessionFileFailure =
+  | { code: "not_found"; message: string }
+  | { code: "invalid"; message: string }
+  | { code: "too_large"; message: string }
+  | { code: "node_unavailable"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "storage"; message: string }
 
 /** `sessionFiles.import` request. */
 export type ImportSessionFile = {
@@ -1995,6 +1993,10 @@ export type SessionFilePath = {
   path: string
 }
 
+/** `sessionFiles.register` reply: the empty object the published face returned. */
+export type SessionFileRegistered = {
+}
+
 /** `sessionFiles.owns` reply. */
 export type SessionFileOwns = {
   owned: boolean
@@ -2017,37 +2019,37 @@ export type SessionFilePaths = {
 export interface SessionFiles {
   /**
    * Stores bytes under a new file id owned by the Session.
-   * @throws {SessionFileErrorThrown}
+   * @throws {SessionFileFailureThrown}
    */
   put(request: PutSessionFile): Promise<StoredSessionFile>
   /**
    * Copies a host file into the Session namespace.
-   * @throws {SessionFileErrorThrown}
+   * @throws {SessionFileFailureThrown}
    */
   import(request: ImportSessionFile): Promise<StoredSessionFile>
   /**
    * The byte length of one owned file.
-   * @throws {SessionFileErrorThrown}
+   * @throws {SessionFileFailureThrown}
    */
   size(request: SessionFileRef): Promise<number | bigint>
   /**
    * One page of one owned file.
-   * @throws {SessionFileErrorThrown}
+   * @throws {SessionFileFailureThrown}
    */
   read(request: ReadSessionFile): Promise<SessionFilePage>
   /**
    * Records a caller-resolved output path for the Session.
-   * @throws {SessionFileErrorThrown}
+   * @throws {SessionFileFailureThrown}
    */
-  register(request: SessionFilePath): Promise<void>
+  register(request: SessionFilePath): Promise<SessionFileRegistered>
   /**
    * Whether the Session owns a path or file id.
-   * @throws {SessionFileErrorThrown}
+   * @throws {SessionFileFailureThrown}
    */
   owns(request: SessionFilePath): Promise<SessionFileOwns>
   /**
    * Every path the Session owns.
-   * @throws {SessionFileErrorThrown}
+   * @throws {SessionFileFailureThrown}
    */
   ownedPaths(request: SessionFileSession): Promise<SessionFilePaths>
 }
@@ -2853,8 +2855,8 @@ export type ResourceErrorThrown = RustError<"ResourceError", string, ResourceErr
 /** What a method returning `Err(RouteError)` throws. */
 export type RouteErrorThrown = RustError<"RouteError", "noSession" | "sessionClosing" | "sessionReloading" | "sessionUnavailable" | "noLine" | "lineEnded" | "noService" | "notDataFace" | "methodNotRoutable" | "wrongScope" | "owner", RouteError>
 
-/** What a method returning `Err(SessionFileError)` throws. */
-export type SessionFileErrorThrown = RustError<"SessionFileError", string, SessionFileError>
+/** What a method returning `Err(SessionFileFailure)` throws. */
+export type SessionFileFailureThrown = RustError<"SessionFileFailure", "not_found" | "invalid" | "too_large" | "node_unavailable" | "cancelled" | "storage", SessionFileFailure>
 
 /** What a method returning `Err(SessionInstanceError)` throws. */
 export type SessionInstanceErrorThrown = RustError<"SessionInstanceError", "Create" | "NotReady" | "Cleanup", undefined>

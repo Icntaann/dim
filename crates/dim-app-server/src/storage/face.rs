@@ -98,6 +98,8 @@ struct Fork {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Create {
     session_id: String,
+    #[serde(default)]
+    creation_id: Option<uuid::Uuid>,
     config: SessionConfig,
     agent_id: String,
     protocol_version: u32,
@@ -284,6 +286,7 @@ impl HostDispatch for SessionStore {
         let request: Request = serde_json::from_value(json!({"method":method,"request":request}))
             .map_err(|error| Error::value(error.to_string()))?;
         let owner = self.clone();
+        let caller = rutis_bridge::session::caller_row().map(|row| row.key().to_owned());
         Ok(Value::future(async move {
             let result: dim_agent_runtime::Result<serde_json::Value> = async {
                 Ok(match request {
@@ -378,6 +381,9 @@ impl HostDispatch for SessionStore {
                                 worktree,
                             )
                             .await?;
+                        if let (Some(id), Some(caller)) = (p.creation_id, caller.as_deref()) {
+                            owner.consume_created_worktree(id, caller)?;
+                        }
                         json!({})
                     }
                     Request::WorktreeDirectories(_) => {
