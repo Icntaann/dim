@@ -27,7 +27,7 @@ store (format marker).
 
 ## 2. Route and capability
 
-`deepseek_responses_base(protocol, base_url, model_id, has_host_header)` in
+`deepseek_responses_base_url(protocol, base_url, model_id, has_host_header)` in
 `dim-agent-types` is the single predicate: `OpenaiResponses`, the normalized
 endpoint exactly `https://api.deepseek.com/responses` (trailing `/` and one
 trailing `/responses` removed, query ignored), `deepseek-flash`, and no `Host`
@@ -111,7 +111,12 @@ compaction replays only the messages retained from `retain_from` onward, so the
 record follows its message.
 
 When a message carries a record, the context budget counts the larger of its
-plain content bytes and the record's compact JSON bytes.
+plain content bytes and the record's compact JSON bytes. A record near the 4 MiB
+cap, or a very small declared context window, can exhaust the input budget;
+auto-compaction then cannot shrink the retained message carrying the record (it
+never downgrades a record to plain content), the turn fails, and the way out is
+another model or endpoint (which omits the record) or a new Session — turning
+search off does not omit it.
 
 ## 6. Client compatibility
 

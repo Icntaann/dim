@@ -12,7 +12,7 @@ DeepChat 经 App Server 接入 Dim，需要一个只作用于单条消息、不�
 
 ## 2. 路由与能力
 
-`dim-agent-types` 的 `deepseek_responses_base(protocol, base_url, model_id, has_host_header)` 是唯一判定：`OpenaiResponses`、规范化端点恰为 `https://api.deepseek.com/responses`（去掉尾部 `/` 与一个尾部 `/responses`，忽略 query）、`deepseek-flash`、无 `Host` 头；返回 Open Responses 模型追加 `/responses` 的 base URL。
+`dim-agent-types` 的 `deepseek_responses_base_url(protocol, base_url, model_id, has_host_header)` 是唯一判定：`OpenaiResponses`、规范化端点恰为 `https://api.deepseek.com/responses`（去掉尾部 `/` 与一个尾部 `/responses`，忽略 query）、`deepseek-flash`、无 `Host` 头；返回 Open Responses 模型追加 `/responses` 的 base URL。
 
 - aimux 适配层据此构造 `create_open_responses("deepseek", base)`，其 `providerOptions` 命名空间因此是 `deepseek`；其他 `OpenaiResponses` 连接继续用 OpenAI 专用 Responses provider。
 - Provider 目录在服务静态记录时由同一判定派生 `providerWebSearch`（`CatalogCapabilities` 与 `ModelCapabilities`，默认 false 省略）。它是路由事实，不是可编辑能力，也不写入 provider 记录，所以 base URL 改变时它随之变化。由 Provider 目录选中的模型，其采用的 `ModelCapabilitySnapshot` 经 `context/configured` 带给客户端；configured 模型文件（`--model-config`）的快照不带这个字段，`session.submit.webSearch` 照样可用。
@@ -44,7 +44,7 @@ aimux 适配层只在官方路由接受 provider 执行的调用、结果与 URL
 
 后续请求只有在协议为 `OpenaiResponses`、记录端点等于请求端点、记录模型 id 等于请求模型 id 时，才把它作为助手消息的 `providerOptions.deepseek.responseOutput` 交回。换模型或端点时静默省略，回退普通内容块。`fork` 复制事件；压缩只回放 `retain_from` 及之后保留的消息，记录跟随所属消息。
 
-消息带记录时，上下文预算按普通内容字节与记录紧凑 JSON 字节中较大的一个计量。
+消息带记录时，上下文预算按普通内容字节与记录紧凑 JSON 字节中较大的一个计量。记录接近 4 MiB 上限，或声明的上下文窗口很小时，输入预算可能被耗尽；auto-compaction 无法缩减承载记录的保留消息（它不会把记录降级成普通正文），回合会失败，退路是换模型或端点（会省略记录）或新会话——关搜索不会省略它。
 
 ## 6. 客户端兼容
 
