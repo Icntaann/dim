@@ -20,6 +20,7 @@ use dim_agent_capabilities::methods::{
 use dim_agent_runtime::{AgentError, Names};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis_bridge::session::{Error as BridgeError, HostDispatch, Value as BridgeValue, host_key};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -40,6 +41,8 @@ const ALLOCATION_ATTEMPTS: usize = 3;
 pub struct ManagedWorktrees {
     root: PathBuf,
     sessions: Arc<SessionStore>,
+    /// Unadopted creations keyed by task id; `discard` settles one by id.
+    preparations: std::sync::Mutex<HashMap<String, CreatedWorktree>>,
     #[cfg(feature = "testing")]
     removal_hold: std::sync::Mutex<Option<Arc<crate::UnregisteredRemovalHold>>>,
     #[cfg(feature = "testing")]
@@ -128,6 +131,8 @@ pub enum WorktreeError {
     Store(String),
     /// The caller's connection closed or its load unloaded.
     Interrupted(String),
+    /// `discard` named a task id this generation did not prepare.
+    UnknownPreparation(String),
 }
 
 impl WorktreeError {
@@ -141,6 +146,7 @@ impl WorktreeError {
             Self::Git(_) => "worktree_git_failed",
             Self::Store(_) => "worktree_store_failed",
             Self::Interrupted(_) => "worktree_interrupted",
+            Self::UnknownPreparation(_) => "unknown_preparation",
         }
     }
     pub(crate) fn message(&self) -> &str {
@@ -152,7 +158,8 @@ impl WorktreeError {
             | Self::InUse(message)
             | Self::Git(message)
             | Self::Store(message)
-            | Self::Interrupted(message) => message,
+            | Self::Interrupted(message)
+            | Self::UnknownPreparation(message) => message,
         }
     }
     pub fn rpc(&self) -> RpcError {
@@ -205,6 +212,7 @@ impl ManagedWorktrees {
     pub fn new(root: PathBuf, sessions: Arc<SessionStore>) -> Self {
         Self {
             root,
+            preparations: std::sync::Mutex::new(HashMap::new()),
             sessions,
             #[cfg(feature = "testing")]
             removal_hold: std::sync::Mutex::new(None),
@@ -286,6 +294,37 @@ impl ManagedWorktrees {
     #[cfg(feature = "testing")]
     fn preferred_task_id(&self) -> Option<String> {
         self.task_id_hold.lock().expect("task id hold").take()
+    }
+
+    /// Creates one worktree and keeps its preparation for `discard`.
+    pub async fn create_prepared(
+        &self,
+        source: &Path,
+        base: Option<&str>,
+        branch: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<CreatedWorktreeReply, WorktreeError> {
+        let created = self.create(source, base, branch, cancel).await?;
+        let reply = created.reply();
+        self.preparations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(created.task_id.clone(), created);
+        Ok(reply)
+    }
+
+    /// Settles a creation by task id when its Session was not adopted.
+    pub async fn discard_prepared(&self, task_id: &str) -> Result<(), WorktreeError> {
+        let created = self
+            .preparations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(task_id)
+            .ok_or_else(|| {
+                WorktreeError::UnknownPreparation(format!("no preparation has task id {task_id}"))
+            })?;
+        self.discard(&created, &CancellationToken::new()).await;
+        Ok(())
     }
 
     /// Creates one worktree for `source` at `$HOME/worktrees/<task-id>/<repo>`
@@ -1685,6 +1724,127 @@ impl CreatedWorktree {
     }
 }
 
+/// The `managedWorktrees` data face over one generation's owner.
+struct WorktreeFace(Arc<ManagedWorktrees>);
+
+impl HostDispatch for WorktreeFace {
+    fn methods(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({
+            "create":"async", "discard":"async", "list":"async",
+            "pruneSelection":"async", "remove":"async"
+        }))
+    }
+    fn invoke(&self, method: &str, args: BridgeValue) -> rutis_bridge::session::Reply {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Create {
+            source: String,
+            base: Option<String>,
+            branch: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Discard {
+            task_id: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Empty {}
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct PruneSelection {
+            older_than_ms: Option<u64>,
+            keep: Option<usize>,
+            force: bool,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Remove {
+            task_id: String,
+            force: bool,
+        }
+        let request = args.json()?;
+        let [mut object] = serde_json::from_value::<[serde_json::Value; 1]>(request)
+            .map_err(|error| BridgeError::value(error.to_string()))?;
+        object
+            .as_object_mut()
+            .ok_or_else(|| BridgeError::value("Expected one request object"))?
+            .insert("method".into(), method.into());
+        let owner = self.0.clone();
+        let method = method.to_owned();
+        let call = async move {
+            let result: Result<serde_json::Value, WorktreeError> = async {
+                match method.as_str() {
+                    "create" => {
+                        let p: Create = serde_json::from_value(object)
+                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
+                        let reply = owner
+                            .create_prepared(
+                                Path::new(&p.source),
+                                p.base.as_deref(),
+                                p.branch.as_deref(),
+                                &CancellationToken::new(),
+                            )
+                            .await?;
+                        Ok(serde_json::to_value(reply)
+                            .map_err(|error| WorktreeError::Store(error.to_string()))?)
+                    }
+                    "discard" => {
+                        let p: Discard = serde_json::from_value(object)
+                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
+                        owner.discard_prepared(&p.task_id).await?;
+                        Ok(serde_json::json!({}))
+                    }
+                    "list" => {
+                        let _: Empty = serde_json::from_value(object)
+                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
+                        let worktrees = owner.list(&CancellationToken::new()).await?;
+                        Ok(serde_json::json!({"worktrees":worktrees}))
+                    }
+                    "pruneSelection" => {
+                        let p: PruneSelection = serde_json::from_value(object)
+                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
+                        if p.older_than_ms.is_some() == p.keep.is_some() {
+                            return Err(WorktreeError::Invalid(
+                                "exactly one of olderThanMs or keep is required".into(),
+                            ));
+                        }
+                        let selection = owner
+                            .prune_selection(
+                                p.older_than_ms.map(Duration::from_millis),
+                                p.keep,
+                                p.force,
+                                &CancellationToken::new(),
+                            )
+                            .await?;
+                        Ok(serde_json::to_value(selection)
+                            .map_err(|error| WorktreeError::Store(error.to_string()))?)
+                    }
+                    "remove" => {
+                        let p: Remove = serde_json::from_value(object)
+                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
+                        let removed = owner
+                            .remove(&p.task_id, p.force, &CancellationToken::new())
+                            .await?;
+                        Ok(serde_json::json!({"removed":removed}))
+                    }
+                    other => Err(WorktreeError::Invalid(format!("unknown method {other}"))),
+                }
+            }
+            .await;
+            result.map(BridgeValue::from).map_err(|error| {
+                rutis_bridge::exports::failure(
+                    "WorktreeError",
+                    error.code(),
+                    error.message().to_owned(),
+                    None,
+                )
+            })
+        };
+        Ok(BridgeValue::cancellable_future(call))
+    }
+}
+
 /// The `worktree` management namespace: host commands that never take part in
 /// Permission approval and are never served to a paired device.
 pub struct ManagedWorktreesPlugin {
@@ -1716,6 +1876,10 @@ impl DynPlugin for ManagedWorktreesPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let managed = Arc::new(ManagedWorktrees::new(self.root.clone(), sessions));
             ctx.provide_as::<ManagedWorktrees>(managed.clone())?;
+            ctx.provide_at(
+                host_key("managedWorktrees"),
+                Arc::new(WorktreeFace(managed.clone())) as Arc<dyn HostDispatch>,
+            )?;
             methods.register(
                 ctx,
                 "worktree",
