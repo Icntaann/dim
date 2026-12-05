@@ -5,7 +5,7 @@ use super::{
         WireEvent,
     },
     files,
-    metadata::{self, Titles},
+    metadata::Titles,
     postgres::{PostgresStorage, PostgresTimelineStore},
     sqlite::{LaunchKeyInput, error, record_launch_key},
 };
@@ -2753,12 +2753,6 @@ impl DynPlugin for SessionStorePlugin {
                 binding.clone() as Arc<dyn HostDispatch>,
             )?;
             ctx.provide_as::<SessionFiles>(binding)?;
-            let metadata = Arc::new(metadata::SessionMetadataService(store));
-            ctx.provide_as::<metadata::SessionMetadataService>(metadata.clone())?;
-            ctx.provide_at(
-                host_key("sessionMetadata"),
-                metadata as Arc<dyn HostDispatch>,
-            )?;
             Ok(Effect::Done)
         })
     }

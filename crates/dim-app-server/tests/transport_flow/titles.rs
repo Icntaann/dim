@@ -26,7 +26,7 @@ impl MetadataConsumer {
     fn new(names: &dim_agent_runtime::Names<'_>, metadata: Metadata) -> rutis::Result<Self> {
         Ok(Self {
             metadata,
-            service: names.named("sessionMetadata")?,
+            service: names.named("store")?,
         })
     }
 }
@@ -67,7 +67,7 @@ impl Metadata {
         tokio::spawn(envelope(self.start(method, request).unwrap()))
     }
     async fn read(&self, session: &str) -> Value {
-        self.call("read", json!({"sessionId": session})).await
+        self.call("title", json!({"sessionId": session})).await
     }
     async fn set(&self, session: &str, expected: u64, title: Value) -> Value {
         self.call("setTitle", set_request(session, expected, title))
@@ -351,7 +351,7 @@ async fn failed_writes_announce_nothing_and_dropped_calls_still_settle() {
         let failed = metadata.set(&sid, 1, title("Lost", "manual")).await;
         assert_eq!(code(&failed), "storage");
         let native = server
-            .service::<dim_app_server::storage::SessionMetadataService>()
+            .service::<dim_app_server::storage::SessionStore>()
             .unwrap();
         let native_error = native
             .set_title(
@@ -435,7 +435,7 @@ async fn failed_writes_announce_nothing_and_dropped_calls_still_settle() {
         drop(native_write);
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if native.read(&sid).await.unwrap().revision == 3 {
+                if native.metadata(&sid).await.unwrap().revision == 3 {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -445,7 +445,7 @@ async fn failed_writes_announce_nothing_and_dropped_calls_still_settle() {
         .expect("an unpolled native wait cannot defer or cancel its admitted write");
         assert_eq!(
             metadata.read(&sid).await,
-            ok(serde_json::to_value(native.read(&sid).await.unwrap()).unwrap())
+            ok(serde_json::to_value(native.metadata(&sid).await.unwrap()).unwrap())
         );
         drop(client);
         server.shutdown();
@@ -653,11 +653,11 @@ async fn node_typescript_row_reads_and_sets_the_title_through_session_metadata()
         ok(json!({"revision": 0, "title": null}))
     );
     let native = server
-        .service::<dim_app_server::storage::SessionMetadataService>()
+        .service::<dim_app_server::storage::SessionStore>()
         .unwrap();
     assert_eq!(
         call(&mut client, "read", json!({})).await,
-        ok(serde_json::to_value(native.read(&sid).await.unwrap()).unwrap())
+        ok(serde_json::to_value(native.metadata(&sid).await.unwrap()).unwrap())
     );
     let typed = title("From TypeScript", "manual");
     assert_eq!(
@@ -708,7 +708,7 @@ async fn node_typescript_row_reads_and_sets_the_title_through_session_metadata()
     );
     assert_eq!(
         call(&mut client, "read", json!({})).await,
-        ok(serde_json::to_value(native.read(&sid).await.unwrap()).unwrap())
+        ok(serde_json::to_value(native.metadata(&sid).await.unwrap()).unwrap())
     );
     assert_eq!(
         title_notices(&mut client, &sid).await,

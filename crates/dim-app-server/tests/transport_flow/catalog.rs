@@ -1779,7 +1779,7 @@ async fn the_session_id_filter_seeks_the_named_set_instead_of_scanning_the_catal
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
 async fn postgres_catalog_and_revisioned_titles_survive_restart() {
-    use dim_app_server::storage::{MetadataError, SessionMetadataService, Title, TitleSource};
+    use dim_app_server::storage::{MetadataError, SessionStore, Title, TitleSource};
     let store = Store::new();
     let config = || ServerConfig {
         session_postgres_url_file: Some(
@@ -1821,8 +1821,8 @@ async fn postgres_catalog_and_revisioned_titles_survive_restart() {
         text: "İΟΣ\0%_".into(),
         source: TitleSource::Manual,
     };
-    let metadata = server.service::<SessionMetadataService>().unwrap();
-    assert_eq!(metadata.read(&ids[0]).await.unwrap().revision, 0);
+    let metadata = server.service::<SessionStore>().unwrap();
+    assert_eq!(metadata.metadata(&ids[0]).await.unwrap().revision, 0);
     assert_eq!(
         metadata
             .set_title(&ids[0], 0, Some(title.clone()))
@@ -1881,8 +1881,8 @@ async fn postgres_catalog_and_revisioned_titles_survive_restart() {
     server.join().await.unwrap();
     let (server, agent) = launch_with_agent(Arc::new(MockTools), config()).await;
     let mut client = Client::new_version(&server, false, 3).await;
-    let metadata = server.service::<SessionMetadataService>().unwrap();
-    let restored = metadata.read(&ids[0]).await.unwrap();
+    let metadata = server.service::<SessionStore>().unwrap();
+    let restored = metadata.metadata(&ids[0]).await.unwrap();
     assert_eq!(restored.revision, 1);
     assert_eq!(restored.title, Some(title));
     let restored = client
@@ -1894,11 +1894,11 @@ async fn postgres_catalog_and_revisioned_titles_survive_restart() {
     assert_ok(&restored);
     assert_eq!(restored["result"]["sessions"][0]["preview"], preview);
     assert_eq!(metadata.set_title(&ids[0], 1, None).await.unwrap(), 2);
-    assert_eq!(metadata.read(&ids[0]).await.unwrap().title, None);
+    assert_eq!(metadata.metadata(&ids[0]).await.unwrap().title, None);
     for id in &ids {
         assert_ok(&client.rpc("session.delete", json!({"sessionId":id})).await);
         assert!(matches!(
-            metadata.read(id).await,
+            metadata.metadata(id).await,
             Err(MetadataError::NotFound)
         ));
     }

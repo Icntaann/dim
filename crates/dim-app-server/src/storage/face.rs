@@ -288,19 +288,17 @@ impl HostDispatch for SessionStore {
                         serde_json::to_value(result)
                             .map_err(|error| AgentError::Storage(error.to_string()))?
                     }
-                    Request::Title(p) => {
-                        let metadata = owner
-                            .metadata(&p.session_id)
-                            .await
-                            .map_err(|error| AgentError::Storage(error.to_string()))?;
-                        json!({"revision":metadata.revision,"title":metadata.title})
-                    }
+                    Request::Title(p) => match owner.metadata(&p.session_id).await {
+                        Ok(metadata) => {
+                            json!({"ok":true,"value":{"revision":metadata.revision,"title":metadata.title}})
+                        }
+                        Err(error) => json!({"ok":false,"error":{"code":error.code(),"message":error.to_string()}}),
+                    },
                     Request::SetTitle(p) => {
-                        let revision = owner
-                            .set_title(&p.session_id, p.expected_revision, p.title)
-                            .await
-                            .map_err(|error| AgentError::Storage(error.to_string()))?;
-                        json!({"revision":revision})
+                        match owner.set_title(&p.session_id, p.expected_revision, p.title).await {
+                            Ok(revision) => json!({"ok":true,"value":{"revision":revision}}),
+                            Err(error) => json!({"ok":false,"error":{"code":error.code(),"message":error.to_string()}}),
+                        }
                     }
                     Request::AddGrant(p) => {
                         owner
