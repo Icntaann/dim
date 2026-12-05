@@ -165,6 +165,21 @@ async fn settled(client: &mut Client, job_id: &Value) -> Value {
     .expect("the window's delivery settles")
 }
 
+async fn wait_for_disabled_jobs(client: &mut Client, count: usize) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let listed: Value = client.typed("schedule.list", json!({})).await.unwrap();
+            let jobs = listed["jobs"].as_array().unwrap();
+            if jobs.len() == count && jobs.iter().all(|job| job["enabled"] == false) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the scheduler persisted the one-shot jobs as disabled");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_at_job_runs_once_when_its_instant_arrives_and_then_disables() {
     let home = tempfile::tempdir().unwrap();
@@ -203,17 +218,7 @@ async fn an_at_job_runs_once_when_its_instant_arrives_and_then_disables() {
         "one window, one run: {history}"
     );
 
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let listed: Value = client.typed("schedule.list", json!({})).await.unwrap();
-            if listed["jobs"][0]["enabled"] == json!(false) {
-                return listed;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("the at job is disabled after its instant");
+    wait_for_disabled_jobs(&mut client, 1).await;
 
     let body: String = rusqlite::Connection::open(home.path().join("dimcode.sqlite"))
         .unwrap()
@@ -279,7 +284,7 @@ async fn scheduled_launches_adopt_pinned_choices_and_reject_unavailable_models()
     let mut ids = Vec::new();
     for (name, target) in [
         ("pinned", pinned.clone()),
-        ("profile", base.clone()),
+        ("profile", pinned.clone()),
         ("effort", effort_only.clone()),
         (
             "catalog",
@@ -351,6 +356,8 @@ async fn scheduled_launches_adopt_pinned_choices_and_reject_unavailable_models()
             json!({"id": ids[0], "target": replacement}),
             &replacement,
         ),
+        // Clearing both overrides before the due window restores the Agent profile's selection.
+        (1, json!({"id": ids[1], "target": base}), &base),
     ] {
         let saved = client
             .rpc("schedule.save", json!({"job": patch, "revision": revision}))
@@ -432,6 +439,8 @@ async fn scheduled_launches_adopt_pinned_choices_and_reject_unavailable_models()
             ]
         );
     }
+    // One-shot disablement writes the same Settings document as the following edits.
+    wait_for_disabled_jobs(&mut client, ids.len()).await;
     for id in [&ids[0], &ids[2]] {
         let cleared = client
             .rpc("schedule.save", json!({"job": {"id": id, "target": base}}))

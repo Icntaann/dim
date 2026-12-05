@@ -156,6 +156,8 @@ classDiagram
 
 运维方可以独立指定模型与推理强度。结果目标包含任一覆盖值时，保存会在 Settings CAS 前调用 `sessions.validateLaunchModel`。不受支持的值返回 `schedule_invalid`，文档和任务修订号保持原值。暂时性故障沿用服务错误码。省略 `target` 时保留覆盖值，替换目标时只保留本次提供的覆盖值。`schedule.save` 与 `schedule.list` 均回读这些显式值。窗口到期时，Scheduler 将其传给 `sessions.launch`，后者在创建 Session 前按当时的模型目录重新解析。拒绝时，投递记录为 `failed` 并附带 Sessions 错误码。
 
+客户端通过 `schedule.list` 回复的 `launch_model_overrides` 判断是否支持覆盖值，`jobs` 为空时也读取该标志。旧 daemon 省略该标志时，客户端禁用覆盖值编辑。连接支持该能力的 daemon 时，旧客户端可省略 `target` 来重命名任务。旧客户端若为修改项目或策略而重建整个目标，会丢弃它无法表示的覆盖值。对于已设覆盖值的任务，这类编辑需等客户端能回传两个字段或拒绝编辑后再开放；服务端收到的替换与主动清除的请求相同。[Desktop 跟踪](https://github.com/arcships/dim-electron/issues/795)
+
 投递永不改变目标的名称、分支或身份。任务的目标在被一次保存替换之前固定；保存绝不改写已经记录的投递。
 
 ### 2.2 投递

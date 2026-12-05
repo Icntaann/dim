@@ -196,6 +196,8 @@ The `session` target is what `loop start` with `persist: true` saves, and it is 
 
 An operator may pin either model field independently. A save with a pinned target asks Agents to validate the resulting target through [the `sessions` face](../appserver/sessions-service.md#61-launch) before the Settings CAS. An unsupported selection returns `schedule_invalid` and preserves the document and job revision. Temporary service errors keep their ordinary codes. A patch omitting `target` preserves its overrides. A replacement carries only the overrides present in that target. Both `save` and `list` report those explicit choices. At the due window Scheduler forwards them to `sessions.launch`, whose live catalog decision precedes Session creation. A refusal records a `failed` delivery with the Sessions error code.
 
+Clients detect override support from `schedule.list.launch_model_overrides`, including when `jobs` is empty. With an older daemon that omits the flag, clients keep override editing disabled. On a supporting daemon, an older client can rename a job by omitting `target`. An older client that rebuilds the target to edit a project or policy drops any override it cannot represent. Such edits are unsupported for jobs with overrides until the client can round-trip both fields or refuse the edit. The server receives the same replacement for this case as for an intentional clear. [Desktop tracking](https://github.com/arcships/dim-electron/issues/795)
+
 A delivery never changes the target's name, branch or identity. The target of a job is fixed until a save replaces it; a save never rewrites a delivery already recorded.
 
 ### 2.2 Deliveries

@@ -151,6 +151,17 @@ void settings.update({ source: 'web', scope: 'user', document: {} });
 // @ts-expect-error Settings documents are JSON objects.
 void settings.update({ source: 'web', scope: 'user', expectedRevision: 'opaque', document: [] });
 void sessions.launch({ cwd: '/workspace', policy: { preset: 'read-only' } });
+const selection: import('dimcode/plugin').LaunchModelRequest = {
+  cwd: '/workspace', model: { providerId: 'fixture', modelId: 'pinned' }, reasoningEffort: 'high',
+};
+const validated: Promise<import('dimcode/plugin').SessionsResult<null>> = sessions.validateLaunchModel(selection);
+void validated;
+void sessions.launch(selection);
+void sessions.validateLaunchModel({ cwd: '/workspace' });
+// @ts-expect-error native launch accepts an omitted effort or a string.
+void sessions.launch({ cwd: '/workspace', reasoningEffort: null });
+// @ts-expect-error native validation also rejects an explicit null effort.
+void sessions.validateLaunchModel({ cwd: '/workspace', reasoningEffort: null });
 void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'input',
   args: [{ submission_id: 'notebook:unique', mode: 'queue', blocks: [{ type: 'raw', text: 'notebook' }] }] });
 void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'lookup',
