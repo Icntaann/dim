@@ -2984,6 +2984,33 @@ impl SqliteStorage {
     }
 }
 
+struct SqliteFace(Arc<SqliteStorage>);
+
+impl HostDispatch for SqliteFace {
+    fn methods(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({"storageReport":"async"}))
+    }
+    fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
+        if method != "storageReport" {
+            return Err(BridgeError::value(format!(
+                "unknown sqliteStorage method {method}"
+            )));
+        }
+        let [request]: [serde_json::Value; 1] = serde_json::from_value(args.json()?)
+            .map_err(|error| BridgeError::value(error.to_string()))?;
+        if !request.as_object().is_some_and(|object| object.is_empty()) {
+            return Err(BridgeError::value(
+                "sqliteStorage request must be an empty object",
+            ));
+        }
+        let db = self.0.clone();
+        Ok(BridgeValue::cancellable_future(async move {
+            let report = db.storage_report().await.map_err(storage_failure)?;
+            Ok(serde_json::json!(report).into())
+        }))
+    }
+}
+
 struct SqliteDispatch(Arc<SqliteStorage>);
 
 impl HostDispatch for SqliteDispatch {
@@ -3419,6 +3446,10 @@ impl Plugin for SqliteStoragePlugin {
         }
         ctx.provide_at(
             host_key("sqliteStorage"),
+            Arc::new(SqliteFace(storage.clone())) as Arc<dyn HostDispatch>,
+        )?;
+        ctx.provide_at(
+            host_key("sqliteStorageLegacy"),
             Arc::new(SqliteDispatch(storage.clone())) as Arc<dyn HostDispatch>,
         )?;
         ctx.provide_as::<SqliteStorage>(storage)?;
