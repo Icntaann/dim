@@ -529,6 +529,83 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
     env.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_published_line_answers_reloading_while_its_goal_part_rebuilds() {
+    let env = Env::start_gated().await;
+    let set = env.set("keep across reload").await;
+    env.dispatched("main", set.sequence).await;
+    let (entered, release) = env.gated().hold_query("goal/state");
+    env.restart_goal().await;
+    tokio::time::timeout(Duration::from_secs(15), entered)
+        .await
+        .expect("the rebuild reaches its state read")
+        .expect("the gate signals");
+    let part = env.branch_part("main");
+
+    let reloading = env
+        .tool(
+            "main",
+            json!({"status": "blocked", "summary": "after the reload"}),
+        )
+        .await;
+    let dim_agent_types::ToolContent::Text(text) = &reloading.content else {
+        panic!("the tool replies with text: {reloading:?}");
+    };
+    assert_eq!(
+        text, "Goal is reloading",
+        "a change during the rebuild answers reloading"
+    );
+    let edit = env
+        .goal("edit", json!({"objective": "while reloading"}))
+        .await
+        .expect_err("a change during the rebuild is refused");
+    assert_eq!(
+        edit.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("service_reloading")
+    );
+    let read = env
+        .goal("get", json!({}))
+        .await
+        .expect_err("a read during the rebuild is refused");
+    assert_eq!(
+        read.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("service_reloading")
+    );
+
+    release.send(()).expect("the gate is armed");
+    dim_agent_runtime::active_rows(std::slice::from_ref(&part), &CancellationToken::new())
+        .await
+        .expect("the branch's next copy becomes active");
+
+    let result = env
+        .tool(
+            "main",
+            json!({"status": "blocked", "summary": "after the reload"}),
+        )
+        .await;
+    let dim_agent_types::ToolContent::Text(text) = &result.content else {
+        panic!("the tool replies with text: {result:?}");
+    };
+    assert_eq!(
+        text, "goal_update recorded: blocked.",
+        "the change runs after the rebuild"
+    );
+    let trigger = env.wait_for("main", r#"op="blocked""#).await;
+    let record = env.wait_for("main", r#"status="blocked""#).await;
+    assert_eq!(
+        record.text,
+        texts::reported(
+            "main",
+            "keep across reload",
+            "blocked",
+            "after the reload",
+            &texts::trigger(&trigger)
+        ),
+        "the record states the change applied to the complete fold"
+    );
+    env.close().await;
+}
+
 #[tokio::test]
 async fn old_goal_text_does_not_restore_a_target_or_write_a_migration() {
     let env = Env::start_refusing().await;

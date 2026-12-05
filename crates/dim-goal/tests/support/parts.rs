@@ -19,6 +19,7 @@ use dim_agent_capabilities::{
 };
 use dim_agent_runtime::LoopPhase;
 use dim_agent_runtime::testing::MinimalHost;
+use dim_agent_runtime::testing::SessionLines;
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, AgentError, BoxFuture, BranchLifecycle, BranchOptions, Dispatcher,
     Feature, LoopSnapshot, LoopState, MemoryTimelineStore, Names, PublishCallback, Session,
@@ -1268,6 +1269,35 @@ impl Env {
     /// The Session id the harness created.
     pub fn session_id(&self) -> &str {
         self.session.id()
+    }
+
+    /// Restarts Goal's row and waits until its Session part and methods are back.
+    pub async fn restart_goal(&self) {
+        self.host
+            .loader()
+            .restart("goal")
+            .await
+            .expect("the Goal row restarts");
+        self.await_parts().await;
+    }
+
+    /// The copy of Goal's branch part `branch` mounts: taken once the next
+    /// generation is mounted, so `active_rows` can wait for its apply to return.
+    pub fn branch_part(&self, branch: &str) -> rutis::host::FiberView {
+        let diagnostics = self
+            .session
+            .branch_diagnostics(branch)
+            .expect("the branch is loaded");
+        let id = diagnostics
+            .plugins
+            .iter()
+            .find(|plugin| {
+                plugin.name == dim_goal::BRANCH_PART
+                    && plugin.state != rutis::host::FiberState::Disposed
+            })
+            .expect("the branch mounts Goal's branch part")
+            .id;
+        self.host.root().view(id).expect("the part's view")
     }
 
     pub async fn restore_failure(&self, id: &str) -> dim_agent_runtime::AgentError {
