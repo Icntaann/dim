@@ -4,7 +4,7 @@
 
 ## 1. 用途与边界
 
-DeepChat 经 App Server 接入 Dim，需要一个只作用于单条消息、不改变 Session 的搜索开关。在官方 DeepSeek Responses 端点（`https://api.deepseek.com/responses`）与 `deepseek-flash` 上，由 provider 自己执行 `deepseek_web_search`，把搜索调用、结果和 URL 引用作为模型输出流式发出；Dim 不执行这些调用、不发起审批，只保存 provider 的回放记录，并在同一端点、同一模型的下一次请求里原样交回，使重开 Session 后的追问保留搜索上下文。
+DeepChat 经 App Server 接入 Dim，需要一个只作用于单条消息、不改变 Session 的搜索开关。在官方 DeepSeek Responses 端点（`https://api.deepseek.com/responses`）与 `deepseek-flash` 上，由 provider 自己执行 `deepseek_web_search`，把搜索调用、结果和 URL 引用作为模型输出流式发出；Dim 不执行这些调用、不发起审批，只保存 provider 的回放记录，并在同一端点、同一模型的下一次请求里原样交回，重开 Session 后的追问因此发送同一记录而不再搜索；搜索片段是否进入后续模型上下文取决于上游端点，实际只保留回答正文。
 
 路由刻意只此一种组合。内置 DeepSeek Chat 连接、其他 Responses 端点、代理 base URL 上同名模型、覆盖了 `Host` 头的连接都保持原样。`aimux-providers = "=0.7.0"` 已实现线上契约；本功能是它的 Dim 侧。
 
@@ -36,15 +36,15 @@ Loop 拥有一个回合的值：声明了值的输入替换回合值，供下一
 | `step/provider-tool` | `turn_id`、`request_id`、`call: {callId, name, input, output, isError}` | 一次 provider 执行的调用及 provider 报告的结果 |
 | `step/source` | `turn_id`、`request_id`、`source: {id, url, title?, providerMetadata?}` | 一条引用；`providerMetadata` 保留 provider 的位置数据（DeepSeek 给 Unicode 码点偏移） |
 
-aimux 适配层只在官方路由接受 provider 执行的调用、结果与 URL 引用，把调用与结果配对后产出 `ModelChunk::ProviderTool` / `ModelChunk::Source`；其他协议保持原有拒绝。`Output` 按流顺序写入事件；provider 执行的调用永远不会成为 `MessagePart::ToolUse`，本地执行器和审批因此从不被调用。只有引用或只有搜索的回复不算空回复。
+aimux 适配层只在官方路由接受 provider 执行的调用、结果与 URL 引用，把调用与结果配对后产出 `ModelChunk::ProviderTool` / `ModelChunk::Source`；其他协议保持原有拒绝。`Output` 按流顺序写入事件；provider 执行的调用永远不会成为 `MessagePart::ToolUse`，本地执行器和审批因此从不被调用。只带 URL 引用的回复正常结束并带出该引用；只有引用或只有搜索的回复不算空回复。
 
 ## 5. 回放记录
 
 终态 `Finish.provider_metadata.deepseek.responseOutput` 的值 `{modelId, endpoint, items}` 即 `ProviderResponseOutput`。适配层按紧凑 UTF-8 JSON（`serde_json::to_vec`）计量，超过 4 × 1024 × 1024 字节时以 `RequestTooLarge` 使请求失败，记录绝不截断。每个完成的官方路由回合都把它写入 `step/model-content.response_output` 与折叠后的助手 `Message.response_output`，包括关闭搜索的回合（其终态 `items` 可以是 `[]`）。
 
-后续请求只有在协议为 `OpenaiResponses`、记录端点等于请求端点、记录模型 id 等于请求模型 id 时，才把它作为助手消息的 `providerOptions.deepseek.responseOutput` 交回。换模型或端点时静默省略，回退普通内容块。`fork` 复制事件；压缩只回放 `retain_from` 及之后保留的消息，记录跟随所属消息。
+后续请求只有在官方路由上、且记录端点与模型 id 都命中时才把它作为助手消息的 `providerOptions.deepseek.responseOutput` 交回：请求要到达官方 DeepSeek Responses 端点，记录要写该端点与请求的模型 id。其他协议、端点、代理或覆盖 `Host` 的连接都静默省略，回退普通内容块。`fork` 复制事件；压缩只回放 `retain_from` 及之后保留的消息，记录跟随所属消息。
 
-消息带记录时，上下文预算按普通内容字节与记录紧凑 JSON 字节中较大的一个计量。记录接近 4 MiB 上限，或声明的上下文窗口很小时，输入预算可能被耗尽；auto-compaction 无法缩减承载记录的保留消息（它不会把记录降级成普通正文），回合会失败，退路是换模型或端点（会省略记录）或新会话——关搜索不会省略它。
+消息带记录时，只有该请求确实会交回记录（与上面的投影同一资格）才按普通内容字节与记录紧凑 JSON 字节中较大的一个计量；不回放记录的请求只计普通内容。官方路由上记录接近 4 MiB 上限，或声明的上下文窗口很小时，输入预算可能被耗尽；auto-compaction 无法缩减承载记录的保留消息（它不会把记录降级成普通正文），回合会失败。换模型或端点不会回放该记录，也不会为它计量；关搜索不会省略它。
 
 ## 6. 客户端兼容
 
@@ -67,8 +67,6 @@ SQLite `57→58`、PostgreSQL `1→2`，只升标记：不改表、不改列、�
 - aimux 适配层 fixture 用脚本化 fetch 打官方 URL：首轮声明 `{"type":"deepseek_web_search"}` 并产出 provider tool、引用（非 ASCII 偏移完整）与回放记录；重开后关搜索追问不声明工具、按原序回放 items（含 `kind`、`signature`）。另有 fixture 钉住非官方路由的发出前拒绝、与锁定 crate 的 legacy tool 冲突、以及 4 MiB 拒绝。
 - App Server 流程：四种邻接路由的能力发现；声明与未声明连接在 submit 重提、lookup、实时订阅与历史各入口的表现；v3+ 事件可见性；开关经过首次请求、本地工具续轮、steer 与下一回合；`step/model-content` 落点与空终态数组；本地工具执行与审批均为 0。
 - 压缩投影测试只在保留消息上保留记录；存储测试原地升级 v57、fork 并导出记录；PostgreSQL 测试在一次性数据库上升级 v1 库。
-
-实网核对安排在审查之后：对官方端点少量请求，然后重开且关搜索，追问一个只在首轮搜索结果里、助手正文没有复述的细节。
 
 ## 10. 规则核对
 

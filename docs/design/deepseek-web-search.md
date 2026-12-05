@@ -12,7 +12,10 @@ Responses endpoint (`https://api.deepseek.com/responses`) with
 search calls, results and URL citations as model output. Dim neither executes
 those calls nor asks for approval; it stores the provider's replay record and
 hands it back unchanged on the next request to the same endpoint and model, so a
-follow-up after reopening the Session keeps the search context.
+follow-up after reopening the Session sends the same record without searching
+again. Whether the search snippets enter the later model context depends on the
+upstream endpoint; in practice the reply keeps the answer text, not the
+snippets.
 
 The route is deliberately one combination. The built-in DeepSeek Chat
 connection, another Responses endpoint, a proxy base URL that serves the same
@@ -90,7 +93,8 @@ only on the official route, pairs each call with its result, and emits them as
 existing rejection. `Output` commits the events in stream order; a
 provider-executed call never becomes a `MessagePart::ToolUse`, so the local
 executor and approvals are never called. A source-only or search-only reply is
-not an empty reply.
+not an empty reply: a reply that carries only a URL citation completes normally
+with that citation.
 
 ## 5. Replay record
 
@@ -103,20 +107,24 @@ assistant `Message.response_output` for every completed official-route turn,
 including a turn with search off (whose terminal `items` may be `[]`).
 
 A later request hands it back as the assistant message's
-`providerOptions.deepseek.responseOutput` only when the protocol is
-`OpenaiResponses`, the record's endpoint equals the request endpoint and its
-model id equals the request model id. A different model or endpoint omits it
-silently and the ordinary content parts are used. Fork copies the events, and
-compaction replays only the messages retained from `retain_from` onward, so the
-record follows its message.
+`providerOptions.deepseek.responseOutput` only on the official route that
+produced it and for its model: the request reaches the official DeepSeek
+Responses endpoint, and the record names that endpoint and the request's model
+id. Any other route — another protocol, endpoint or proxy, or a connection that
+overrides `Host` — omits it silently and the ordinary content parts are used.
+Fork copies the events, and compaction replays only the messages retained from
+`retain_from` onward, so the record follows its message.
 
 When a message carries a record, the context budget counts the larger of its
-plain content bytes and the record's compact JSON bytes. A record near the 4 MiB
-cap, or a very small declared context window, can exhaust the input budget;
-auto-compaction then cannot shrink the retained message carrying the record (it
-never downgrades a record to plain content), the turn fails, and the way out is
-another model or endpoint (which omits the record) or a new Session — turning
-search off does not omit it.
+plain content bytes and the record's compact JSON bytes only when that request
+hands the record back, using the same eligibility as the projection above; a
+request that omits the record is charged its plain content only. A record near
+the 4 MiB cap, or a very small declared context window, can exhaust the input
+budget of the official route; auto-compaction then cannot shrink the retained
+message carrying the record (it never downgrades a record to plain content) and
+the turn fails. Another model or endpoint does not replay the record, so it is
+not charged for it either; turning search off does not omit the record on the
+official route.
 
 ## 6. Client compatibility
 
@@ -168,10 +176,6 @@ Fixtures only (no key, no real model):
 - A compaction projection test keeps the record only on retained messages; a
   storage test upgrades v57 in place, forks and exports a record; the
   PostgreSQL test upgrades a v1 store on a disposable database.
-
-The live check is planned after review: a small number of requests to the
-official endpoint, then reopen with search off and ask for a detail that only
-the first search results contained and the assistant text did not repeat.
 
 ## 10. Rule check
 
