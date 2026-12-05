@@ -43,7 +43,7 @@ pub type JsonObject = serde_json::Map<String, serde_json::Value>;
 pub const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 /// Preserve absence while rejecting explicit null for optional typed fields.
-fn optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub fn optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::Deserialize<'de>,
