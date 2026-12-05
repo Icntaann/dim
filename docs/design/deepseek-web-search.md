@@ -68,6 +68,12 @@ nothing. Combining the switch with a legacy `web_search` provider tool is
 rejected by the locked provider before the exchange; Dim never sends provider
 tools.
 
+The official-route request omits `tool_choice` when the turn offers no function
+tools, so the provider-declared `deepseek_web_search` stays selectable; a
+request that offers function tools keeps its `auto` choice. DeepSeek's Responses
+API disables every tool under `tool_choice: none` and cannot name a web tool in
+`tool_choice`.
+
 ## 4. Model output
 
 Two v3+ product events, neither with context reading flags and neither part of

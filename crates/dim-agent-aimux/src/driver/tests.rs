@@ -1439,3 +1439,137 @@ async fn the_locked_provider_rejects_the_legacy_web_search_tool_with_the_switch(
         .expect_err("the legacy tool and the switch cannot be combined");
     assert!(error.to_string().contains("cannot be combined"), "{error}");
 }
+
+/// One completed reply with no output, enough to drive one exchange.
+fn completed_reply() -> String {
+    sse(&[json!({
+        "type": "response.completed",
+        "response": {"id": "r", "status": "completed", "output": [],
+                     "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+    })])
+}
+
+fn function_tool() -> dim_agent_types::ToolDefinition {
+    serde_json::from_value(json!({
+        "name": "echo",
+        "description": "",
+        "inputSchema": {"type": "object"},
+        "source": "builtin"
+    }))
+    .unwrap()
+}
+
+async fn recorded_body(request: ModelRequest, connection: ModelConnection) -> Value {
+    let (fetch, requests) = recorded_fetch([completed_reply()]);
+    let driver = driver_with(fetch);
+    let stream = driver
+        .invoke(Arc::new(request), connection, CancellationToken::new())
+        .await
+        .expect("the route starts");
+    let _ = chunks(stream).await;
+    requests.lock().unwrap()[0].clone()
+}
+
+/// On the official route with the switch on and no function tools, the whole
+/// request body declares `deepseek_web_search` and omits `tool_choice`, which
+/// the official API treats as the automatic selection; a `none` would disable
+/// every tool, search included.
+#[tokio::test]
+async fn official_route_search_without_function_tools_omits_tool_choice() {
+    let body = recorded_body(
+        search_request(Some(true), vec![Message::text(Role::User, "查一下")]),
+        official_deepseek_connection(),
+    )
+    .await;
+    assert_eq!(
+        body,
+        json!({
+            "model": "deepseek-flash",
+            "input": [{"type": "message", "role": "user",
+                       "content": [{"type": "input_text", "text": "查一下"}]}],
+            "tools": [{"type": "deepseek_web_search"}],
+            "stream": true
+        })
+    );
+}
+
+/// A turn that offers function tools keeps its previous `auto` choice and
+/// declares both its function and the provider search tool.
+#[tokio::test]
+async fn official_route_search_with_function_tools_keeps_auto_choice() {
+    let mut request = search_request(Some(true), vec![Message::text(Role::User, "查一下")]);
+    request.tools = Some(Arc::new(vec![function_tool()]));
+    let body = recorded_body(request, official_deepseek_connection()).await;
+    assert_eq!(body["tool_choice"], "auto");
+    assert!(
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool == &json!({"type": "deepseek_web_search"})),
+        "{body}"
+    );
+    assert_eq!(body["tools"][0]["type"], "function");
+}
+
+/// A search-off turn keeps its exact pre-change body: no search tool is
+/// declared, and `tool_choice` stays `none` without function tools and `auto`
+/// with them.
+#[tokio::test]
+async fn official_route_without_search_keeps_the_exact_request() {
+    let without_tools = recorded_body(
+        search_request(Some(false), vec![Message::text(Role::User, "查一下")]),
+        official_deepseek_connection(),
+    )
+    .await;
+    assert_eq!(
+        without_tools,
+        json!({
+            "model": "deepseek-flash",
+            "input": [{"type": "message", "role": "user",
+                       "content": [{"type": "input_text", "text": "查一下"}]}],
+            "tool_choice": "none",
+            "stream": true
+        })
+    );
+    let mut with_tools = search_request(Some(false), vec![Message::text(Role::User, "查一下")]);
+    with_tools.tools = Some(Arc::new(vec![function_tool()]));
+    let with_tools = recorded_body(with_tools, official_deepseek_connection()).await;
+    assert_eq!(with_tools["tool_choice"], "auto");
+    assert!(
+        with_tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool != &json!({"type": "deepseek_web_search"})),
+        "{with_tools}"
+    );
+}
+
+/// A non-official Responses endpoint keeps its previous bodies: `none` without
+/// function tools, `auto` with them, and never a provider search tool.
+#[tokio::test]
+async fn non_official_routes_keep_their_exact_requests() {
+    let without_tools = recorded_body(
+        search_request(None, vec![Message::text(Role::User, "hi")]),
+        connection(ModelProtocol::OpenaiResponses),
+    )
+    .await;
+    assert!(
+        without_tools.get("tool_choice").is_none(),
+        "{without_tools}"
+    );
+    assert!(without_tools.get("tools").is_none(), "{without_tools}");
+    let mut with_tools = search_request(None, vec![Message::text(Role::User, "hi")]);
+    with_tools.tools = Some(Arc::new(vec![function_tool()]));
+    let with_tools = recorded_body(with_tools, connection(ModelProtocol::OpenaiResponses)).await;
+    assert_eq!(with_tools["tool_choice"], "auto");
+    assert!(
+        with_tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool != &json!({"type": "deepseek_web_search"})),
+        "{with_tools}"
+    );
+}

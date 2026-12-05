@@ -322,12 +322,18 @@ pub(crate) fn convert_on_route(
         }
     }
 
+    let tool_choice = if tools.is_some() {
+        Some(LanguageModelV4ToolChoice::Auto)
+    } else if web_search && official_deepseek {
+        // The provider-declared search tool must stay selectable: the official
+        // API disables every tool under `none`, and an omitted choice is the
+        // automatic selection.
+        None
+    } else {
+        Some(LanguageModelV4ToolChoice::None)
+    };
     let mut options = CallOptions {
-        tool_choice: Some(if tools.is_some() {
-            LanguageModelV4ToolChoice::Auto
-        } else {
-            LanguageModelV4ToolChoice::None
-        }),
+        tool_choice,
         tools: tools.map(Arc::from),
         strict_stream: Some(true),
         ..CallOptions::new(prompt)

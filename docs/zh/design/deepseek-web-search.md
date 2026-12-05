@@ -25,6 +25,8 @@ Loop 拥有一个回合的值：声明了值的输入替换回合值，供下一
 
 请求边界读取该字段。非官方路由上的 `true` 在发出任何请求前以 `invalid_request` 失败；官方路由上的 `true` 写入 `providerOptions.deepseek.deepseekWebSearch: true`，缺省或 `false` 不声明。与 legacy `web_search` provider tool 同传时由锁定的 provider 在发出前拒绝；Dim 从不发送 provider tool。
 
+官方路由的请求在回合没有 function 工具时省略 `tool_choice`，使 provider 声明的 `deepseek_web_search` 保持可选；带 function 工具的请求维持 `auto`。DeepSeek 的 Responses API 在 `tool_choice: none` 下关闭全部工具，且不允许在 `tool_choice` 里点名 web 工具。
+
 ## 4. 模型输出
 
 两个 v3+ 产品事件，都不进上下文读取开关，也不属于 open tool 状态：
