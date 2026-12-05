@@ -537,11 +537,9 @@ resolve paths, decide permission or create a second Session lifecycle.
 | `addGrant` | `{sessionId,path,kind,mode}` | `{}` |
 | `removeGrant` | `{sessionId,path}` | `{}` |
 | `grants` | `{sessionId}` | `{grants:[{path,kind,mode}]}` |
-| `title` | `{sessionId}` | `{revision,title?}` |
-| `setTitle` | `{sessionId,expectedRevision,title}` | `{revision}` |
+| `title` | `{sessionId}` | `{ok:true,value:{revision,title?}}` or `{ok:false,error:{code,message}}` |
+| `setTitle` | `{sessionId,expectedRevision,title}` | `{ok:true,value:{revision}}` or `{ok:false,error:{code,message}}` |
 | `associateWorktree` | `{sessionId,repository,root,subtree}` | `{}` |
-| `beginWorktreeCreation` | `{root}` | `{creationId}` |
-| `removeCreatedWorktree` | `{creationId}` | `{}` |
 | `setLanguage` | `{sessionId,language}` | `{}` |
 | `creationRecord` | `{sessionId}` | `{origin,leaderSessionId}` |
 | `owner` | `{sessionId}` | `{agentId}` |
@@ -631,17 +629,16 @@ branchId},through,segments:[{branchId,from,through,storedThrough,tail}]}`. Its q
 page, result and immutable tail events retain the Timeline query contract. Neither
 operation adds a preliminary query or rereads the caller's snapshots.
 
-Refusals are `{code,message}`: `invalid`, `closed`, `cancelled` or `storage`, preserving
-the owner message. Existing absence behavior is retained: `addGrant` on an unknown Session
+Refusals are `{code,message}`: `invalid`, `in_use`, `closed`, `cancelled` or `storage`,
+preserving the owner message. Existing absence behavior is retained: `addGrant` on an unknown Session
 fails `storage` (foreign-key refusal), `removeGrant` succeeds without a matching row, and
 `setLanguage` fails `closed`. Unsupported protocol versions retain the native database
 `storage` refusal; the lifecycle owner validates versions before preparation. These methods expose storage operations to trusted plugins, not
 new external client entry points. Session files use `sessionFiles`. Metadata consumers call `store.title` and `store.setTitle`; FileAccess calls `store.associateWorktree`. The `sessionMetadata` and `worktreeAssociations` public entries are retired; the legacy `WorktreeAssociations` service remains only for the staged FileAccess migration.
 
-The Rust `Store` binding exposes only these repository operations and directly returns
-the same owner's operation futures. Its typed key and dispatcher share one binding;
-`SessionStore` remains the native bootstrap/implementation owner, not the public `store`
-type. Title reads use `store.title`. Native shared result types
+Rust callers use `SessionStore` directly: its methods return the same owner operations,
+and `HostDispatch for SessionStore` serves them at `host_key("store")`. The title face's
+`title` operation calls `SessionStore::metadata`; `setTitle` calls `set_title`. Native shared result types
 and filesystem paths retain their existing lossless Rust representation; only the wire
 boundary serializes paths as data. The existing asynchronous removal callback keeps its
 original path argument and ownership exclusion.

@@ -600,7 +600,7 @@ async fn titles_survive_restart_skip_forks_and_go_with_their_session() {
 /// attached client receives the notice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
-async fn node_typescript_row_reads_and_sets_the_title_through_session_metadata() {
+async fn node_typescript_row_reads_and_sets_the_title_through_store() {
     let store = Store::new();
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")

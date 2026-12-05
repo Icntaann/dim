@@ -1454,25 +1454,6 @@ pub struct SessionStore {
     /// mid-removal leaves a partly deleted directory, which the same removal
     /// removes again.
     deleting: Arc<Mutex<HashSet<PathBuf>>>,
-    /// The normalized directories a worktree creation is building now. A
-    /// creation registers its chosen directory under the ownership lock before
-    /// it builds there and holds it until its Session row is written or its
-    /// rollback hands the path over to a deletion, so a removal of the same
-    /// path meets this registration instead of deleting a worktree that is
-    /// still being created.
-    creating: Arc<Mutex<HashSet<PathBuf>>>,
-    /// Data-face creations by id, with the caller row that owns the handle.
-    creation_handles: Arc<Mutex<HashMap<uuid::Uuid, (String, WorktreeCreation)>>>,
-    /// Cleanups run when a creation handle is settled.
-    creation_cleanups: Arc<Mutex<CreationCleanups>>,
-    /// Handles whose owner is gone; a reservation drop must not revive them.
-    creation_revoked: Arc<Mutex<HashSet<uuid::Uuid>>>,
-    /// Creations handed over by `removeCreatedWorktree`, taken by the removal.
-    handed_over: Arc<Mutex<HashMap<PathBuf, WorktreeCreation>>>,
-    /// Their ids, so an owner-liveness cleanup can release a handed-over guard.
-    handed_over_ids: Arc<Mutex<HashMap<uuid::Uuid, PathBuf>>>,
-    /// Serializes handle removal, handover and owner-liveness cleanup.
-    handover: Arc<Mutex<()>>,
 }
 
 /// A path a removal registered as being deleted. The removal's own task owns
@@ -1487,103 +1468,6 @@ impl Drop for Deleting {
     fn drop(&mut self) {
         self.store
             .deleting
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.path);
-    }
-}
-
-/// Why a creation handle could not be handed over.
-pub(crate) enum CreationHandoverError {
-    Unknown,
-    NotOwner,
-}
-
-type CreationCleanups = HashMap<uuid::Uuid, Box<dyn FnOnce() + Send>>;
-
-/// A creation handle taken across the `store.create` transaction.
-pub(crate) struct CreatedWorktreeReservation {
-    store: SessionStore,
-    id: uuid::Uuid,
-    owner: String,
-    creation: Option<WorktreeCreation>,
-    cleanup: Option<Box<dyn FnOnce() + Send>>,
-}
-impl CreatedWorktreeReservation {
-    /// Keeps the handle consumed after a committed creation.
-    pub(crate) fn adopt(mut self) {
-        self.creation = None;
-        if let Some(cleanup) = self.cleanup.take() {
-            cleanup();
-        }
-    }
-}
-impl Drop for CreatedWorktreeReservation {
-    fn drop(&mut self) {
-        let _handover = self
-            .store
-            .handover
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The revoked set is the same state transition: holding it while the
-        // handle and cleanup are restored means an unload effect either sees
-        // the restored handle and removes it, or revokes before the restore.
-        let mut revoked = self
-            .store
-            .creation_revoked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if revoked.contains(&self.id) {
-            revoked.remove(&self.id);
-            self.creation = None;
-            return;
-        }
-        if let Some(creation) = self.creation.take() {
-            self.store
-                .creation_handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(self.id, (self.owner.clone(), creation));
-            if let Some(cleanup) = self.cleanup.take() {
-                self.store
-                    .creation_cleanups
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(self.id, cleanup);
-            }
-        }
-    }
-}
-
-/// A directory a creation registered as being built. The creation's own task
-/// owns this: dropping it is what clears the path, so a caller that stops
-/// waiting for the creation does not clear it before the creation is over.
-pub(crate) struct WorktreeCreation {
-    store: SessionStore,
-    path: PathBuf,
-    /// Whether the rollback's removal took this registration over as the
-    /// path's deletion registration. A registration ends once, so the drop
-    /// that follows the hand-over cannot clear a registration another
-    /// creation made for the same path.
-    handed_over: bool,
-}
-
-impl std::fmt::Debug for WorktreeCreation {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("WorktreeCreation")
-            .field("path", &self.path)
-            .finish()
-    }
-}
-
-impl Drop for WorktreeCreation {
-    fn drop(&mut self) {
-        if self.handed_over {
-            return;
-        }
-        self.store
-            .creating
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.path);
@@ -1666,13 +1550,6 @@ impl SessionStore {
             titles,
             ownership: Arc::new(tokio::sync::Mutex::new(())),
             deleting: Arc::new(Mutex::new(HashSet::new())),
-            creating: Arc::new(Mutex::new(HashSet::new())),
-            creation_handles: Arc::new(Mutex::new(HashMap::new())),
-            creation_cleanups: Arc::new(Mutex::new(HashMap::new())),
-            creation_revoked: Arc::new(Mutex::new(HashSet::new())),
-            handed_over: Arc::new(Mutex::new(HashMap::new())),
-            handed_over_ids: Arc::new(Mutex::new(HashMap::new())),
-            handover: Arc::new(Mutex::new(())),
         }
     }
     pub fn timeline_store(&self) -> Arc<TimelineStoreBinding> {
@@ -2384,7 +2261,7 @@ impl SessionStore {
                     )
                     .map_err(error)?;
                 if used {
-                    return Err(AgentError::InvalidInput(
+                    return Err(AgentError::InUse(
                         "the worktree directory still has Session associations".into(),
                     ));
                 }
@@ -2414,29 +2291,12 @@ impl SessionStore {
         directory: WorktreeDirectory,
         remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
     ) -> Result<bool> {
-        self.remove_registered_worktree(directory, None, remove)
-            .await
-    }
-
-    /// Removes the worktree a failed creation built, as its rollback: inside
-    /// the ownership lock this removal takes the creation's own registration
-    /// over as the path's deletion registration, so neither a creation nor a
-    /// removal registers that path in between. Otherwise the same as
-    /// [`Self::remove_worktree`].
-    pub(crate) async fn remove_created_worktree(
-        &self,
-        directory: WorktreeDirectory,
-        creation: WorktreeCreation,
-        remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
-    ) -> Result<bool> {
-        self.remove_registered_worktree(directory, Some(creation), remove)
-            .await
+        self.remove_registered_worktree(directory, remove).await
     }
 
     async fn remove_registered_worktree(
         &self,
         directory: WorktreeDirectory,
-        creation: Option<WorktreeCreation>,
         remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
     ) -> Result<bool> {
         let repository = stored_worktree_path(&directory.repository)?.to_owned();
@@ -2447,41 +2307,17 @@ impl SessionStore {
             let deleting = {
                 let _ownership = store.ownership.lock().await;
                 if !store.worktree_usages(directory).await?.is_empty() {
-                    return Err(AgentError::InvalidInput(
+                    return Err(AgentError::InUse(
                         "the worktree directory still has Session associations".into(),
                     ));
                 }
                 let sessions = store.sessions_under_workspace(&path).await?;
                 if let Some(session) = sessions.first() {
-                    return Err(AgentError::InvalidInput(format!(
+                    return Err(AgentError::InUse(format!(
                         "Session {session} uses this worktree"
                     )));
                 }
-                let creation = {
-                    let _handover = store
-                        .handover
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    creation.or_else(|| {
-                        let removed = store
-                            .handed_over
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&path);
-                        if removed.is_some() {
-                            store
-                                .handed_over_ids
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .retain(|_, held| held != &path);
-                        }
-                        removed
-                    })
-                };
-                match creation {
-                    Some(creation) => store.begin_deletion_of_creation(creation),
-                    None => store.begin_deletion(&path).await?,
-                }
+                store.begin_deletion(&path).await?
             };
             remove(path).await?;
             let _ownership = store.ownership.lock().await;
@@ -2525,14 +2361,14 @@ impl SessionStore {
                     .iter()
                     .find(|record| record.directory.root.starts_with(&path))
                 {
-                    return Err(AgentError::InvalidInput(format!(
+                    return Err(AgentError::InUse(format!(
                         "{} is a recorded worktree directory; remove it by task id",
                         record.directory.root.display()
                     )));
                 }
                 let sessions = store.sessions_under_workspace(&path).await?;
                 if let Some(session) = sessions.first() {
-                    return Err(AgentError::InvalidInput(format!(
+                    return Err(AgentError::InUse(format!(
                         "Session {session} uses {}",
                         path.display()
                     )));
@@ -2552,25 +2388,15 @@ impl SessionStore {
     /// registration are one step for every operation that looks at the same
     /// lock. A path that is itself, above or below a path already being
     /// removed is refused, which also refuses a second removal of the same
-    /// worktree, and so is one a creation registered as being built.
+    /// worktree.
     async fn begin_deletion(&self, path: &Path) -> Result<Deleting> {
         let path = normalized(path).await;
         let mut deleting = self
             .deleting
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let creating = self
-            .creating
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(other) = creating.iter().find(|other| overlaps(other, &path)) {
-            return Err(AgentError::InvalidInput(format!(
-                "{} is being created",
-                other.display()
-            )));
-        }
         if let Some(other) = deleting.iter().find(|other| overlaps(other, &path)) {
-            return Err(AgentError::InvalidInput(format!(
+            return Err(AgentError::InUse(format!(
                 "{} is being removed",
                 other.display()
             )));
@@ -2580,30 +2406,6 @@ impl SessionStore {
             store: self.clone(),
             path,
         })
-    }
-
-    /// Registers `creation`'s path as being deleted in the same lock hold that
-    /// ends the creation's own registration. The caller holds the ownership
-    /// lock, so no creation or removal registers this path in between: it is
-    /// registered as being created until this call and as being deleted from
-    /// before the creation's registration ends until the returned guard drops.
-    fn begin_deletion_of_creation(&self, mut creation: WorktreeCreation) -> Deleting {
-        let path = creation.path.clone();
-        let mut deleting = self
-            .deleting
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut creating = self
-            .creating
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        creation.handed_over = true;
-        creating.remove(&path);
-        deleting.insert(path.clone());
-        Deleting {
-            store: self.clone(),
-            path,
-        }
     }
 
     /// Refuses a workspace or root that a removal is deleting now. The caller
@@ -2619,237 +2421,12 @@ impl SessionStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match deleting.iter().find(|other| overlaps(other, &path)) {
-            Some(other) => Err(AgentError::InvalidInput(format!(
+            Some(other) => Err(AgentError::InUse(format!(
                 "{} is being removed",
                 other.display()
             ))),
             None => Ok(()),
         }
-    }
-
-    /// Registers the worktree directory a creation selected, until the returned
-    /// guard drops. This call takes the ownership lock, the same lock a removal
-    /// registers under, so a path seen as free cannot be registered by a
-    /// removal before this creation records what it does with it. A path a
-    /// removal is deleting, or one another creation registered, is refused.
-    pub(crate) async fn begin_worktree_creation(&self, path: &Path) -> Result<WorktreeCreation> {
-        let path = normalized(path).await;
-        let _ownership = self.ownership.lock().await;
-        self.reject_deletion(&path).await?;
-        let mut creating = self
-            .creating
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(other) = creating.iter().find(|other| overlaps(other, &path)) {
-            return Err(AgentError::InvalidInput(format!(
-                "{} is being created",
-                other.display()
-            )));
-        }
-        creating.insert(path.clone());
-        Ok(WorktreeCreation {
-            store: self.clone(),
-            path,
-            handed_over: false,
-        })
-    }
-
-    /// Registers a creation for a data-face caller and returns its id.
-    pub(crate) async fn begin_worktree_creation_handle(
-        &self,
-        path: &Path,
-        caller: String,
-    ) -> Result<uuid::Uuid> {
-        let creation = self.begin_worktree_creation(path).await?;
-        let id = uuid::Uuid::new_v4();
-        self.creation_revoked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
-        self.creation_handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, (caller, creation));
-        Ok(id)
-    }
-
-    /// Releases one handle when its caller row unloads.
-    fn forget_handed_over(&self, id: uuid::Uuid) {
-        let path = self
-            .handed_over_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
-        if let Some(path) = path {
-            self.handed_over
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&path);
-        }
-    }
-
-    /// Forgets a handle without running its cleanup, for the cleanup itself.
-    pub(crate) fn forget_worktree_creation_handle(&self, id: uuid::Uuid) {
-        let _handover = self
-            .handover
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.forget_handed_over(id);
-        let taken = self
-            .creation_handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id)
-            .is_none();
-        self.creation_cleanups
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
-        if taken {
-            self.creation_revoked
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(id);
-        }
-    }
-
-    pub(crate) fn drop_worktree_creation_handle(&self, id: uuid::Uuid) {
-        let cleanup = {
-            let _handover = self
-                .handover
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.forget_handed_over(id);
-            let taken = self
-                .creation_handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id)
-                .is_none();
-            let cleanup = self
-                .creation_cleanups
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
-            if taken {
-                self.creation_revoked
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(id);
-            }
-            cleanup
-        };
-        if let Some(cleanup) = cleanup {
-            cleanup();
-        }
-    }
-
-    /// Hands a caller's creation registration over to the directory removal.
-    pub(crate) fn hand_over_created_worktree(
-        &self,
-        id: uuid::Uuid,
-        caller: &str,
-    ) -> std::result::Result<(), CreationHandoverError> {
-        let _handover = self
-            .handover
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let creation = {
-            let mut handles = self
-                .creation_handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let owner = handles
-                .get(&id)
-                .map(|(owner, _)| owner.clone())
-                .ok_or(CreationHandoverError::Unknown)?;
-            if owner != caller {
-                return Err(CreationHandoverError::NotOwner);
-            }
-            handles
-                .remove(&id)
-                .expect("the checked handle is present")
-                .1
-        };
-        self.creation_cleanups
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
-        let path = creation.path.clone();
-        self.handed_over
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(path.clone(), creation);
-        self.handed_over_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, path);
-        Ok(())
-    }
-
-    /// Registers an existing creation under a data-face id for its caller.
-    pub(crate) fn register_created_worktree(
-        &self,
-        creation: WorktreeCreation,
-        caller: &str,
-        cleanup: Box<dyn FnOnce() + Send>,
-    ) -> uuid::Uuid {
-        let id = uuid::Uuid::new_v4();
-        self.creation_handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, (caller.to_owned(), creation));
-        self.creation_cleanups
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, cleanup);
-        id
-    }
-
-    /// Takes a creation handle for the duration of `store.create`; a failed
-    /// creation returns it to its caller, a successful one adopts it.
-    pub(crate) async fn reserve_created_worktree(
-        &self,
-        id: uuid::Uuid,
-        caller: &str,
-        root: &Path,
-    ) -> Result<CreatedWorktreeReservation> {
-        let expected = normalized(root).await;
-        let _handover = self
-            .handover
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut handles = self
-            .creation_handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (owner, path) = handles
-            .get(&id)
-            .map(|(owner, creation)| (owner.clone(), creation.path.clone()))
-            .ok_or_else(|| AgentError::InvalidInput("unknown worktree creation".into()))?;
-        if owner != caller {
-            return Err(AgentError::InvalidInput(
-                "the worktree creation belongs to another caller".into(),
-            ));
-        }
-        if path != expected {
-            return Err(AgentError::InvalidInput(
-                "the worktree creation belongs to another root".into(),
-            ));
-        }
-        let (owner, creation) = handles.remove(&id).expect("the checked handle is present");
-        let cleanup = self
-            .creation_cleanups
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
-        Ok(CreatedWorktreeReservation {
-            store: self.clone(),
-            id,
-            owner,
-            creation: Some(creation),
-            cleanup,
-        })
     }
 
     /// Lists the Session associations of a recorded directory. An unknown

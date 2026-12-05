@@ -397,6 +397,15 @@ impl RunningServer {
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_unregistered_removal())
     }
+    /// Holds the next recorded worktree removal after it reserved its path, so
+    /// a test can start a creation before the store checks it. Feature
+    /// `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn hold_next_worktree_removal(&self) -> Option<Arc<WorktreeCreationHold>> {
+        self.root
+            .get::<worktrees::ManagedWorktrees>()
+            .map(|managed| managed.hold_next_recorded_removal())
+    }
     /// Names the task id the next managed worktree creation tries first, so a
     /// test can make it meet a path a removal registered. Answers whether the
     /// part is present. Feature `testing` only.

@@ -196,10 +196,12 @@ declare const hubError: EventHubErrorThrown;
 const hubCode: 'invalid_params' | 'invalid_event' | 'invalid_declaration' | 'duplicate_source' | 'no_caller_row' | 'unknown_source' | 'unknown_type' | 'too_large' | 'storage' | 'transport' | 'failed' | 'session_closed' | 'branch_missing' | 'branch_ended' | 'reloading' | 'rejected' | 'ambiguous' | 'publication_unknown' = hubError.code;
 void hubCode;
 void store.title({ sessionId: at.sessionId });
-const created: Promise<WorktreeReply> = managed.create({ source: '/tmp/source' });
-void created.then(reply => managed.discard({ taskId: reply.taskId }));
+const created: Promise<{ worktree: WorktreeReply; result: unknown }> =
+  managed.create({ source: '/tmp/source' }, async worktree => ({ worktree }));
+void created;
 void managed.list({});
 void managed.remove({ taskId: 'abc123', force: false });
+void store.associateWorktree({ sessionId: at.sessionId, repository: '/repo/.git', root: '/worktrees/abc123/repo', subtree: '/worktrees/abc123/repo' });
 const titled: Promise<SessionMetadataResult<{ revision: number }>> = store.setTitle({
   sessionId: at.sessionId, expectedRevision: 0, title: { text: 'Notebook', source: 'manual' } });
 void titled;

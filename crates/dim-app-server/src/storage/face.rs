@@ -37,8 +37,6 @@ enum Request {
     SessionsUnderWorkspace(Root),
     RemoveWorktreeDirectory(Directory),
     WorktreeUsages(Directory),
-    BeginWorktreeCreation(Root),
-    RemoveCreatedWorktree(Created),
     WorktreeOrigins(Sessions),
 }
 #[derive(Deserialize)]
@@ -98,8 +96,6 @@ struct Fork {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Create {
     session_id: String,
-    #[serde(default)]
-    creation_id: Option<uuid::Uuid>,
     config: SessionConfig,
     agent_id: String,
     protocol_version: u32,
@@ -125,11 +121,6 @@ struct Directory {
 #[serde(deny_unknown_fields)]
 struct Root {
     root: String,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Created {
-    creation_id: uuid::Uuid,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -192,7 +183,6 @@ impl HostDispatch for SessionStore {
             "hasRecords":"async", "delete":"async", "fork":"async",
             "sessionConfigText":"async", "create":"async",
             "worktrees":"async", "sessionsUnder":"async",
-            "beginWorktreeCreation":"async", "removeCreatedWorktree":"async",
             "removeWorktreeDirectory":"async", "worktreeUsages":"async", "worktreeOrigins":"async", "removeWorktree":"async",
             "removeUnregisteredDirectory":"async"
         }))
@@ -286,7 +276,6 @@ impl HostDispatch for SessionStore {
         let request: Request = serde_json::from_value(json!({"method":method,"request":request}))
             .map_err(|error| Error::value(error.to_string()))?;
         let owner = self.clone();
-        let caller = rutis_bridge::session::caller_row().map(|row| row.key().to_owned());
         Ok(Value::future(async move {
             let result: dim_agent_runtime::Result<serde_json::Value> = async {
                 Ok(match request {
@@ -362,10 +351,6 @@ impl HostDispatch for SessionStore {
                         json!({"configText":owner.session_config_text(&p.session_id).await?})
                     }
                     Request::CreateOwnedSession(p) => {
-                        let worktree_root = p
-                            .worktree
-                            .as_ref()
-                            .map(|worktree| worktree.root.clone());
                         let worktree = p.worktree.map(|worktree| PreparedWorktree {
                             directory: WorktreeDirectory {
                                 repository: worktree.repository.into(),
@@ -374,22 +359,6 @@ impl HostDispatch for SessionStore {
                             subtree: worktree.subtree.into(),
                             source: worktree.source.into(),
                         });
-                        let reservation = match (p.creation_id, caller.as_deref(), worktree_root) {
-                            (Some(id), Some(caller), Some(root)) => {
-                                let root = std::path::Path::new(&root);
-                                Some(
-                                    owner
-                                        .reserve_created_worktree(id, caller, root)
-                                        .await?,
-                                )
-                            }
-                            (Some(_), _, None) => {
-                                return Err(AgentError::InvalidInput(
-                                    "a creation id needs a worktree root".into(),
-                                ));
-                            }
-                            _ => None,
-                        };
                         owner
                             .create_owned_session(
                                 &p.session_id,
@@ -401,9 +370,6 @@ impl HostDispatch for SessionStore {
                                 worktree,
                             )
                             .await?;
-                        if let Some(reservation) = reservation {
-                            reservation.adopt();
-                        }
                         json!({})
                     }
                     Request::WorktreeDirectories(_) => {
@@ -449,42 +415,6 @@ impl HostDispatch for SessionStore {
                             })
                             .collect();
                         json!({"usages":usages})
-                    }
-                    Request::BeginWorktreeCreation(p) => {
-                        let caller = rutis_bridge::session::caller_row()
-                            .ok_or_else(|| AgentError::InvalidInput("a caller row is required".into()))?;
-                        let id = owner
-                            .begin_worktree_creation_handle(
-                                std::path::Path::new(&p.root),
-                                caller.key().to_owned(),
-                            )
-                            .await?;
-                        let cleanup = owner.clone();
-                        if let Err(error) = caller.ctx().effect(|| async move {
-                            cleanup.drop_worktree_creation_handle(id);
-                            Ok(())
-                        }) {
-                            owner.drop_worktree_creation_handle(id);
-                            return Err(AgentError::Storage(error.to_string()));
-                        }
-                        json!({"creationId":id})
-                    }
-                    Request::RemoveCreatedWorktree(p) => {
-                        let caller = rutis_bridge::session::caller_row()
-                            .ok_or_else(|| AgentError::InvalidInput("a caller row is required".into()))?;
-                        owner
-                            .hand_over_created_worktree(p.creation_id, caller.key())
-                            .map_err(|error| {
-                                AgentError::InvalidInput(match error {
-                                    super::CreationHandoverError::Unknown => {
-                                        "unknown worktree creation".into()
-                                    }
-                                    super::CreationHandoverError::NotOwner => {
-                                        "the worktree creation belongs to another caller".into()
-                                    }
-                                })
-                            })?;
-                        json!({})
                     }
                     Request::WorktreeOrigins(p) => {
                         let cancel = tokio_util::sync::CancellationToken::new();
@@ -538,6 +468,7 @@ fn removal(
 fn failure(error: AgentError) -> Error {
     let code = match &error {
         AgentError::InvalidInput(_) => "invalid",
+        AgentError::InUse(_) => "in_use",
         AgentError::Closed(_) => "closed",
         AgentError::Cancelled(_) => "cancelled",
         _ => "storage",

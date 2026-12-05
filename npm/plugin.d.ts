@@ -90,10 +90,16 @@ export interface ManagedWorktreeView {
   unregistered: boolean;
 }
 
-/** Process owner for the managed worktree root and its Git operations. */
+/** Process owner for the managed worktree root and its Git operations.
+ * `create` builds the worktree and calls `start` with it before releasing the
+ * path; `start` creates the Session and runs its post-checks. A failed `start`
+ * must delete that Session before it rejects, so the owner can roll the
+ * directory and branch back. */
 export interface ManagedWorktrees {
-  create(request: { source: string; base?: string | null; branch?: string | null }): Promise<WorktreeReply>;
-  discard(request: { taskId: string }): Promise<{}>;
+  create(
+    request: { source: string; base?: string | null; branch?: string | null },
+    start: (worktree: WorktreeReply) => Promise<unknown>,
+  ): Promise<{ worktree: WorktreeReply; result: unknown }>;
   list(request: {}): Promise<{ worktrees: ManagedWorktreeView[] }>;
   pruneSelection(request: { olderThanMs?: number | null; keep?: number | null; force: boolean }): Promise<{
     candidates: ManagedWorktreeView[];
@@ -222,8 +228,6 @@ export interface WorktreeRequest {
  * it was created from. */
 export interface WorktreeReply {
   taskId: string;
-  /** The store creation handle a successful adoption consumes. */
-  creationId?: string;
   root: string;
   cwd: string;
   repository: string;
@@ -696,9 +700,8 @@ export interface Store {
   sessionConfigText(request: { sessionId: string }): Promise<{ configText: string | null }>;
   sessionConfig(request: { sessionId: string }): Promise<{ config: SessionConfig | null }>;
   /** Prepare rows after admission, supported-version/configuration checks and protocol feature restrictions; caller initializes/publishes or rolls back. */
-  create(request: { sessionId: string; config: SessionConfig; agentId: string; protocolVersion: number; leaderSessionId: string | null; origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; creationId?: string | null; worktree: (WorktreeDirectory & { subtree: string; source: string }) | null }): Promise<{}>;
-  beginWorktreeCreation(request: { root: string }): Promise<{ creationId: string }>;
-  removeCreatedWorktree(request: { creationId: string }): Promise<{}>;
+  create(request: { sessionId: string; config: SessionConfig; agentId: string; protocolVersion: number; leaderSessionId: string | null; origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; worktree: (WorktreeDirectory & { subtree: string; source: string }) | null }): Promise<{}>;
+  associateWorktree(request: { sessionId: string; repository: string; root: string; subtree: string }): Promise<{}>;
   worktrees(request: {}): Promise<{ directories: (WorktreeDirectory & { lastUsedAtMs: number | null })[] }>;
   sessionsUnder(request: { root: string }): Promise<{ sessionIds: string[] }>;
   removeWorktreeDirectory(request: WorktreeDirectory): Promise<{ removed: boolean }>;

@@ -422,9 +422,9 @@ like `session_file_owners`, so output stays readable after the source is deleted
 | `owns` | async | `{sessionId: string, path: string}` | `{owned: bool}` |
 | `ownedPaths` | async | `{sessionId: string}` | `{paths: string[]}`, a Session file's directory and each output path |
 
-`sessionFiles` is a data face: its catalog entry is shared and SessionStore publishes
-the same `SessionFiles` binding at its Rust type key and `host_key("sessionFiles")`.
-Native calls invoke the owner directly; wire calls decode and invoke the same operations.
+`sessionFiles` is a data face: its catalog entry is shared and SessionStore provides the
+generated `SessionFiles` binding at its Rust type key. Native calls invoke the owner directly;
+wire calls decode and invoke the same operations.
 
 `import` applies the same Session, name, 16 MiB, pending/owned transaction,
 permissions and cancellation rules as `put`. FileStorage pins the source while

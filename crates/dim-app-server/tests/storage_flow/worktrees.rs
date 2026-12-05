@@ -624,7 +624,7 @@ async fn managed_creation_records_use_and_removal_refuses_an_association() {
     let refused = sessions
         .remove_worktree(worktree.clone(), |_| Box::pin(async { Ok(()) }))
         .await;
-    assert!(matches!(refused, Err(AgentError::InvalidInput(_))));
+    assert!(matches!(refused, Err(AgentError::InUse(_))));
     assert_eq!(
         sessions.worktree_directories().await.unwrap()[0].directory,
         worktree
@@ -650,7 +650,7 @@ async fn managed_creation_records_use_and_removal_refuses_an_association() {
         .remove_worktree(worktree.clone(), |_| Box::pin(async { Ok(()) }))
         .await;
     assert!(
-        matches!(&refused, Err(AgentError::InvalidInput(message)) if message.contains("manual")),
+        matches!(&refused, Err(AgentError::InUse(message)) if message.contains("manual")),
         "{refused:?}"
     );
     assert!(sessions.delete_session("manual").await.unwrap());

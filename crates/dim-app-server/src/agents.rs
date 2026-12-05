@@ -4,7 +4,9 @@ use crate::{
     protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
     settings::SettingsService,
     storage::{LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionStore},
-    worktrees::{CreatedWorktree, ManagedWorktrees, WorktreeError},
+    worktrees::{
+        CreateError as WorktreeCreateError, CreatedWorktreeReply, ManagedWorktrees, WorktreeError,
+    },
 };
 use dim_agent_capabilities::{approval::Approval, host::ModelSelectionHost, methods::RpcError};
 use dim_agent_runtime::{
@@ -27,7 +29,7 @@ use rutis_loader::resolve::Build;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     num::NonZeroU64,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -50,12 +52,14 @@ pub use sessions::{
 pub(crate) enum CreateSessionError {
     Agent(AgentError),
     Worktree(WorktreeError),
+    Rpc(RpcError),
 }
 impl From<CreateSessionError> for RpcError {
     fn from(error: CreateSessionError) -> Self {
         match error {
             CreateSessionError::Agent(error) => error.into(),
             CreateSessionError::Worktree(error) => error.rpc(),
+            CreateSessionError::Rpc(error) => error,
         }
     }
 }
@@ -1959,64 +1963,94 @@ impl AgentIndex {
         clippy::too_many_arguments,
         reason = "the owner signature mirrors the fields the Session is created with"
     )]
-    pub(crate) async fn create_with_worktree(
-        &self,
-        host: &AgentHost,
+    pub(crate) async fn create_with_worktree<F>(
+        self: &Arc<Self>,
+        host: &Arc<AgentHost>,
         mut config: SessionConfig,
         version: u32,
         origin: SessionOrigin,
         request: Option<CreateWorktree>,
-        cancel: &CancellationToken,
-        mut launch: Option<LaunchKeyInput>,
-    ) -> Result<(Session, Option<CreatedWorktree>), CreateSessionError> {
-        let managed = self.managed.clone();
-        let worktree = match (request, &managed) {
-            (Some(request), Some(managed)) => Some(
-                managed
-                    .create(
-                        Path::new(&config.cwd),
-                        request.base.as_deref(),
-                        request.branch.as_deref(),
-                        cancel,
-                    )
-                    .await
-                    .map_err(CreateSessionError::Worktree)?,
-            ),
-            (Some(_), None) => {
-                return Err(CreateSessionError::Worktree(WorktreeError::Unavailable(
-                    "This daemon has no managed worktree root".into(),
-                )));
-            }
-            (None, _) => None,
+        launch: Option<LaunchKeyInput>,
+        finish: F,
+    ) -> Result<(Session, Option<CreatedWorktreeReply>), CreateSessionError>
+    where
+        F: FnOnce(Session) -> BoxFuture<'static, Result<(), CreateSessionError>> + Send + 'static,
+    {
+        let Some(request) = request else {
+            let session = self
+                .start_session(host, config, version, origin, None, launch, finish)
+                .await?;
+            return Ok((session, None));
         };
-        if let Some(created) = &worktree {
-            config.cwd = created.prepared.subtree.to_string_lossy().into_owned();
+        let Some(managed) = self.managed.clone() else {
+            return Err(CreateSessionError::Worktree(WorktreeError::Unavailable(
+                "This daemon has no managed worktree root".into(),
+            )));
+        };
+        let source = PathBuf::from(&config.cwd);
+        let index = self.clone();
+        let host = host.clone();
+        let created = managed
+            .create(source, request.base, request.branch, move |created| {
+                let reply = created.reply();
+                let prepared = created.prepared.clone();
+                let index = index.clone();
+                let host = host.clone();
+                Box::pin(async move {
+                    config.cwd = prepared.subtree.to_string_lossy().into_owned();
+                    let mut launch = launch;
+                    if let Some(input) = &mut launch {
+                        input.worktree = serde_json::to_string(&reply).ok();
+                    }
+                    index
+                        .start_session(
+                            &host,
+                            config,
+                            version,
+                            origin,
+                            Some(prepared),
+                            launch,
+                            finish,
+                        )
+                        .await
+                })
+            })
+            .await;
+        match created {
+            Ok((created, session)) => Ok((session, Some(created.reply()))),
+            Err(WorktreeCreateError::Worktree(error)) => Err(CreateSessionError::Worktree(error)),
+            Err(WorktreeCreateError::Start(error)) => Err(error),
         }
-        if let Some(launch) = &mut launch {
-            launch.worktree = worktree
-                .as_ref()
-                .and_then(|created| serde_json::to_string(&created.reply()).ok());
-        }
-        match self
-            .create_session_with_launch(
-                host,
-                config,
-                version,
-                None,
-                origin,
-                worktree.as_ref().map(|created| created.prepared.clone()),
-                launch,
-            )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
+    async fn start_session<F>(
+        &self,
+        host: &Arc<AgentHost>,
+        config: SessionConfig,
+        version: u32,
+        origin: SessionOrigin,
+        worktree: Option<PreparedWorktree>,
+        launch: Option<LaunchKeyInput>,
+        finish: F,
+    ) -> Result<Session, CreateSessionError>
+    where
+        F: FnOnce(Session) -> BoxFuture<'static, Result<(), CreateSessionError>> + Send + 'static,
+    {
+        let session = self
+            .create_session_with_launch(host, config, version, None, origin, worktree, launch)
             .await
-        {
-            Ok(session) => Ok((session, worktree)),
-            Err(error) => {
-                if let (Some(created), Some(managed)) = (&worktree, &managed) {
-                    let _ = managed.discard(created, cancel).await;
-                }
-                Err(CreateSessionError::Agent(error))
+            .map_err(CreateSessionError::Agent)?;
+        if let Err(error) = finish(session.clone()).await {
+            if let Err(delete) = self.delete(session.id()).await {
+                return Err(CreateSessionError::Agent(delete));
             }
+            return Err(error);
         }
+        Ok(session)
     }
 
     pub(crate) async fn reclaim_launch_key(

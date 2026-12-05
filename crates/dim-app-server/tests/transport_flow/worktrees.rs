@@ -1506,7 +1506,7 @@ async fn session_creation_after_an_unregistered_removal_fails_its_workspace_chec
         .unwrap()
         .expect_err("the path being removed is refused");
     assert!(
-        matches!(&refused, AgentError::InvalidInput(message) if message.contains("is being removed")),
+        matches!(&refused, AgentError::InUse(message) if message.contains("is being removed")),
         "{refused:?}"
     );
     release.notify_one();
@@ -1573,10 +1573,10 @@ async fn unregistered_removal_refuses_a_path_that_is_not_absolute_and_normal() {
     server.join().await.unwrap();
 }
 
-/// A removal that passed its content check but enters the ownership lock
-/// after another removal deleted the directory reports not found.
+/// A second removal of a path another removal reserved is refused while that
+/// removal runs; it never reaches the store's own late not-found check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unregistered_remove_reports_not_found_when_another_removal_won() {
+async fn unregistered_remove_refuses_a_path_another_removal_reserved() {
     let work = Work::new();
     let server = host(&work).await;
     let task = unregistered_task(&work, "aaaaaa");
@@ -1593,16 +1593,15 @@ async fn unregistered_remove_reports_not_found_when_another_removal_won() {
     tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
         .await
         .expect("the parked removal reaches the end of its content check");
-    let mut winner = Client::new_version(&server, false, 3).await;
-    assert_ok(
-        &winner
-            .rpc("worktree.remove", json!({"taskId":"aaaaaa","force":true}))
-            .await,
-    );
-    assert!(!task.exists());
+    let mut second = Client::new_version(&server, false, 3).await;
+    let refused = second
+        .rpc("worktree.remove", json!({"taskId":"aaaaaa","force":true}))
+        .await;
+    assert_eq!(refused["error"]["data"]["appError"], "worktree_in_use");
+    assert!(task.exists(), "the reserved removal still owns the path");
     hold.release.notify_one();
-    let late = parked_removal.await.unwrap();
-    assert_eq!(late["error"]["data"]["appError"], "worktree_not_found");
+    assert_ok(&parked_removal.await.unwrap());
+    assert!(!task.exists());
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -1676,7 +1675,7 @@ async fn dropping_the_caller_keeps_the_removal_until_the_deletion_finishes() {
         .unwrap()
         .expect_err("the path being removed is refused");
     assert!(
-        matches!(&refused, AgentError::InvalidInput(message) if message.contains("is being removed")),
+        matches!(&refused, AgentError::InUse(message) if message.contains("is being removed")),
         "{refused:?}"
     );
     release.notify_one();
@@ -1972,7 +1971,7 @@ async fn an_unregistered_removal_refuses_its_path_without_holding_the_lock() {
     .expect("an association does not wait for the removal")
     .expect_err("the path being removed cannot be associated");
     assert!(
-        matches!(&associated, AgentError::InvalidInput(message) if message.contains("is being removed")),
+        matches!(&associated, AgentError::InUse(message) if message.contains("is being removed")),
         "{associated:?}"
     );
 
@@ -2202,7 +2201,6 @@ async fn a_fork_without_a_workspace_is_not_refused_by_an_unrelated_removal() {
 async fn a_creation_does_not_build_at_a_path_a_removal_is_deleting() {
     let work = Work::new();
     let server = host(&work).await;
-    let store = server.service::<SessionStore>().unwrap();
     let mut client = Client::new_version(&server, false, 3).await;
     let created = client
         .rpc("session.create", json!({"cwd": work.repo, "worktree": {}}))
@@ -2214,47 +2212,24 @@ async fn a_creation_does_not_build_at_a_path_a_removal_is_deleting() {
         .unwrap()
         .to_owned();
     let root = PathBuf::from(created["result"]["worktree"]["root"].as_str().unwrap());
-    let repository = PathBuf::from(
-        created["result"]["worktree"]["repository"]
-            .as_str()
-            .unwrap(),
-    );
     assert_ok(
         &client
             .rpc("session.delete", json!({"sessionId": session_id}))
             .await,
     );
-    let removed = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let removal = tokio::spawn({
-        let store = store.clone();
-        let root = root.clone();
-        let removed = removed.clone();
-        let release = release.clone();
-        let removal_repository = repository.clone();
-        async move {
-            store
-                .remove_worktree(WorktreeDirectory { repository, root }, move |path| {
-                    Box::pin(async move {
-                        tokio::task::spawn_blocking(move || {
-                            git(
-                                &removal_repository,
-                                &["worktree", "remove", path.to_str().unwrap()],
-                            );
-                        })
-                        .await
-                        .map_err(|error| AgentError::Storage(error.to_string()))?;
-                        removed.notify_one();
-                        release.notified().await;
-                        Ok(())
-                    })
-                })
-                .await
-        }
+    let hold = server
+        .hold_next_worktree_removal()
+        .expect("the ManagedWorktrees part exists");
+    let mut remover = Client::new_version(&server, false, 3).await;
+    let removing_task = task_id.clone();
+    let removal = tokio::spawn(async move {
+        remover
+            .rpc("worktree.remove", json!({"taskId": removing_task}))
+            .await
     });
-    tokio::time::timeout(Duration::from_secs(30), removed.notified())
+    tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
         .await
-        .expect("the removal deletes the directory");
+        .expect("the removal reserves its path");
     assert!(
         server.prefer_next_worktree_task_id(&task_id),
         "the ManagedWorktrees part exists"
@@ -2275,10 +2250,11 @@ async fn a_creation_does_not_build_at_a_path_a_removal_is_deleting() {
         replacement, root,
         "a creation must not build at the path a removal is deleting"
     );
-    assert!(!root.exists(), "the removed path keeps no directory");
 
-    release.notify_one();
-    assert!(removal.await.unwrap().unwrap());
+    hold.release.notify_one();
+    let removed = removal.await.unwrap();
+    assert_ok(&removed);
+    assert_eq!(removed["result"], json!({"removed": true}));
     assert!(!root.exists());
     server.shutdown();
     server.join().await.unwrap();
@@ -2463,7 +2439,7 @@ async fn dropping_the_caller_keeps_the_removal_and_its_path_refused() {
         .await
         .expect_err("the record of a path being removed cannot be deleted");
     assert!(
-        matches!(&record, AgentError::InvalidInput(message) if message.contains("is being removed")),
+        matches!(&record, AgentError::InUse(message) if message.contains("is being removed")),
         "{record:?}"
     );
     let mut client = Client::new_version(&server, false, 3).await;

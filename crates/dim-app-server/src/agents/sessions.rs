@@ -13,6 +13,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::AgentError;
 use dim_agent_types::{AgentEvent, ModelId, ModelSelection, PermissionPolicy};
 use rutis::Ctx;
+use rutis::host::BoxFuture;
 use rutis_bridge::session::{HostDispatch, Reply, Value, caller_row};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -193,6 +194,9 @@ fn launch_error(error: super::CreateSessionError) -> SessionsError {
         },
         super::CreateSessionError::Worktree(error) => SessionsError::Failed {
             message: format!("{}: {}", error.code(), error.message()),
+        },
+        super::CreateSessionError::Rpc(error) => SessionsError::Failed {
+            message: error.message,
         },
     }
 }
@@ -794,21 +798,27 @@ impl AgentIndex {
         let created = tokio::spawn(async move {
             let _flight = flight;
             let _activity = activity;
-            let created = match index
+            let finish_index = index.clone();
+            let finish = move |session: Session| -> BoxFuture<
+                'static,
+                Result<(), super::CreateSessionError>,
+            > {
+                let index = finish_index.clone();
+                Box::pin(async move {
+                    index.admit_tools(&session, requested.as_deref()).await
+                })
+            };
+            let created = index
                 .create_with_worktree(
                     &host,
                     config,
                     PROTOCOL_VERSION,
                     origin.unwrap_or(SessionOrigin::Internal),
                     request.worktree,
-                    &index.stopping,
                     launch_key.clone(),
+                    finish,
                 )
-                .await
-            {
-                Ok(created) => index.admit_tools(created, requested).await,
-                Err(error) => Err(error),
-            };
+                .await;
             let created = match created {
                 Ok(created) => created,
                 Err(error) => {
@@ -853,7 +863,7 @@ impl AgentIndex {
         Ok(LaunchReply {
             session_id: session.id().to_owned(),
             policy,
-            worktree: worktree.as_ref().map(|created| created.reply()),
+            worktree,
         })
     }
 
@@ -861,23 +871,13 @@ impl AgentIndex {
     /// the Session declares: a name no tool source offers is a mistyped mount
     /// list, so the Session is discarded instead of running without it.
     async fn admit_tools(
-        self: &Arc<Self>,
-        (session, worktree): (Session, Option<crate::worktrees::CreatedWorktree>),
-        requested: Option<Vec<String>>,
-    ) -> Result<(Session, Option<crate::worktrees::CreatedWorktree>), super::CreateSessionError>
-    {
-        let missing = unknown_tools(&session, requested.as_deref()).unwrap_or_default();
+        &self,
+        session: &Session,
+        requested: Option<&[String]>,
+    ) -> Result<(), super::CreateSessionError> {
+        let missing = unknown_tools(session, requested).unwrap_or_default();
         if missing.is_empty() {
-            return Ok((session, worktree));
-        }
-        let _ = self.delete(session.id()).await;
-        if let (Some(created), Some(managed)) = (
-            &worktree,
-            self.ctx
-                .get()
-                .and_then(|ctx| ctx.get::<crate::worktrees::ManagedWorktrees>()),
-        ) {
-            let _ = managed.discard(created, &self.stopping).await;
+            return Ok(());
         }
         Err(super::CreateSessionError::Agent(AgentError::InvalidInput(
             format!("unknown tool: {}", missing.join(", ")),
