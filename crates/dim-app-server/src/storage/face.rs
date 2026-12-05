@@ -1,4 +1,4 @@
-use super::{PreparedWorktree, SessionStore, WorktreeDirectory, WorktreeOrigin};
+use super::{PreparedWorktree, SessionStore, Title, WorktreeDirectory, WorktreeOrigin};
 use crate::protocol::SessionOrigin;
 use dim_agent_runtime::{AgentError, ReplyLanguage, SessionConfig};
 use dim_agent_types::grant::{GrantKind, GrantMode};
@@ -15,6 +15,8 @@ use std::path::PathBuf;
 enum Request {
     SessionConfig(Session),
     Query(Box<Query>),
+    Title(Session),
+    SetTitle(SetTitle),
     AddGrant(Grant),
     RemoveGrant(Path),
     Grants(Session),
@@ -43,6 +45,14 @@ struct Empty {}
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Session {
     session_id: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetTitle {
+    session_id: String,
+    expected_revision: u64,
+    #[serde(deserialize_with = "Option::<Title>::deserialize")]
+    title: Option<Title>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -157,6 +167,7 @@ impl HostDispatch for SessionStore {
     fn methods(&self) -> Option<serde_json::Value> {
         Some(json!({
             "sessionConfig":"async", "query":"async", "catalog":"async",
+            "title":"async", "setTitle":"async",
             "addGrant":"async", "removeGrant":"async", "grants":"async",
             "setLanguage":"async", "creationRecord":"async", "owner":"async",
             "hasRecords":"async", "delete":"async", "fork":"async",
@@ -266,6 +277,20 @@ impl HostDispatch for SessionStore {
                         let result = owner.query(&p.scope, &p.query, page).await?;
                         serde_json::to_value(result)
                             .map_err(|error| AgentError::Storage(error.to_string()))?
+                    }
+                    Request::Title(p) => {
+                        let metadata = owner
+                            .metadata(&p.session_id)
+                            .await
+                            .map_err(|error| AgentError::Storage(error.to_string()))?;
+                        json!({"revision":metadata.revision,"title":metadata.title})
+                    }
+                    Request::SetTitle(p) => {
+                        let revision = owner
+                            .set_title(&p.session_id, p.expected_revision, p.title)
+                            .await
+                            .map_err(|error| AgentError::Storage(error.to_string()))?;
+                        json!({"revision":revision})
                     }
                     Request::AddGrant(p) => {
                         owner
