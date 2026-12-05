@@ -315,6 +315,64 @@ async fn a_stopping_line_keeps_its_turn_until_the_end_clears_it() {
     server.join().await.unwrap();
 }
 
+/// Two turns in a row report their own identities: the second state notice
+/// names the second turn even though `running` stayed true across the switch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adjacent_turns_report_their_own_identities() {
+    let held = HeldTool::default();
+    let (server, _) = launch_with_agent(Arc::new(held.clone()), ServerConfig::default()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", held_session()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+
+    let mut turn = String::new();
+    for round in 0..2 {
+        client.notices.clear();
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId":id,"branchId":"main","text":"tool:hold {}"}),
+                )
+                .await,
+        );
+        held.wait_entered().await;
+        let active = running_notice(&mut client, "main", true).await;
+        let current = active["params"]["turnId"]
+            .as_str()
+            .expect("each turn names itself")
+            .to_owned();
+        if round == 1 {
+            assert_ne!(current, turn, "the second turn has its own identity");
+        }
+        turn = current;
+
+        client.notices.clear();
+        held.release();
+        let ended = loop {
+            let notice = client.notice("session.event").await;
+            let event = &notice["params"]["event"];
+            if event["type"] == json!("turn")
+                && event["name"] == json!("end")
+                && event["data"]["turn_id"] == json!(turn)
+            {
+                break event["data"]["turn_id"].as_str().unwrap().to_owned();
+            }
+        };
+        assert_eq!(ended, turn);
+        let idle = running_notice(&mut client, "main", false).await;
+        assert!(
+            idle["params"].get("turnId").is_none(),
+            "an idle line drops the key: {:?}",
+            idle["params"]
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 /// The v1 and v2 projections keep the exact keys they had: an active turn
 /// adds nothing to either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
