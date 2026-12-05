@@ -1879,6 +1879,13 @@ impl Env {
         self.host.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&self.home);
     }
+
+    /// Closes a harness whose injected owner failure makes the Session close
+    /// report that failure; a case that asserted the failure still cleans up.
+    pub async fn close_failed(self) {
+        let _ = self.host.close().await;
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
 }
 
 /// The `turn/end` fact a case writes.
@@ -2014,4 +2021,117 @@ fn home() -> PathBuf {
 
 pub fn goal_state(objective: Option<&str>, state: Value, evaluator: bool) -> EventKind {
     EventKind::Extension(dim_agent_types::ExtensionEvent::new("goal", "state", serde_json::json!({"schema":"goal-state/v1", "operation":if objective.is_some(){"set"}else{"clear"}, "objective":objective, "state":state, "judge":if evaluator{"evaluator"}else{"model"}, "input_id":null})).unwrap())
+}
+
+/// A store that fails one armed call with the error a case chose, then
+/// delegates to a memory store. A case uses it to put a real owner failure on
+/// a Goal path: the next append, or the next query.
+#[derive(Default)]
+pub struct FailingStore {
+    memory: MemoryTimelineStore,
+    next_append: Mutex<Option<AgentError>>,
+    next_query: Mutex<Option<AgentError>>,
+}
+
+impl FailingStore {
+    /// Makes the next `append` answer `error` and write nothing.
+    pub fn fail_next_append(&self, error: AgentError) {
+        *self.next_append.lock().unwrap() = Some(error);
+    }
+
+    /// Makes the next `query` answer `error`.
+    pub fn fail_next_query(&self, error: AgentError) {
+        *self.next_query.lock().unwrap() = Some(error);
+    }
+}
+
+impl TimelineStore for FailingStore {
+    fn query<'a>(
+        &'a self,
+        scope: &'a dim_agent_runtime::TimelineReadScope,
+        query: &'a dim_agent_runtime::QuerySpec,
+        page: Option<&'a dim_agent_runtime::QueryPage>,
+    ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<dim_agent_runtime::QueryResult>>
+    {
+        if let Some(error) = self.next_query.lock().unwrap().take() {
+            return Box::pin(async move { Err(error) });
+        }
+        self.memory.query(scope, query, page)
+    }
+
+    fn create_session<'a>(
+        &'a self,
+        session_id: &'a str,
+        config: &'a SessionConfig,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.create_session(session_id, config)
+    }
+
+    fn rollback_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.rollback_session(session_id)
+    }
+
+    fn release_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.release_session(session_id)
+    }
+
+    fn session_config<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<Option<SessionConfig>>> {
+        self.memory.session_config(session_id)
+    }
+
+    fn branches<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<Vec<StoredBranch>>> {
+        self.memory.branches(session_id)
+    }
+
+    fn head<'a>(&'a self, key: &'a TimelineKey) -> BoxFuture<'a, dim_agent_runtime::Result<u64>> {
+        self.memory.head(key)
+    }
+
+    fn append(
+        &self,
+        key: TimelineKey,
+        events: Vec<StoredEvent>,
+        publish: PublishCallback,
+    ) -> dim_agent_runtime::Result<()> {
+        if let Some(error) = self.next_append.lock().unwrap().take() {
+            return Err(error);
+        }
+        self.memory.append(key, events, publish)
+    }
+
+    fn batch_end<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        sequence: u64,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.batch_end(key, sequence)
+    }
+
+    fn read_segments<'a>(
+        &'a self,
+        session_id: &'a str,
+        segments: Vec<(String, RangeInclusive<u64>)>,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<Vec<Vec<StoredEvent>>>> {
+        self.memory.read_segments(session_id, segments)
+    }
+
+    fn trace<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        sequence: u64,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<Option<TimelineTrace>>> {
+        self.memory.trace(key, sequence)
+    }
 }

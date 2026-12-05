@@ -2296,3 +2296,183 @@ async fn a_failed_state_record_answers_its_owner_message_once() {
     );
     env.close().await;
 }
+
+/// A store's one-time append failure reaches the `goal_update` tool as the
+/// owner's storage failure, with the message the owner wrote (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_storage_failure_keeps_its_owner_message_on_the_tool_path() {
+    let store = std::sync::Arc::new(FailingStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let set = env.set("make the tests pass").await;
+    env.dispatched("main", set.sequence).await;
+
+    store.fail_next_append(dim_agent_runtime::AgentError::Storage(
+        "fixture write failed".into(),
+    ));
+    let reported = env
+        .tool("main", json!({"status": "blocked", "summary": "still blocked"}))
+        .await;
+    assert_eq!(reported.is_error, Some(true));
+    assert_eq!(
+        tool_text(&reported),
+        "storage: fixture write failed",
+        "the tool states the owner's storage failure once"
+    );
+    env.close_failed().await;
+}
+
+/// A write whose current-work read fails with the owner's storage failure
+/// answers the code and message origin/main answers (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_storage_failure_keeps_its_owner_answer_on_the_write_path() {
+    let store = std::sync::Arc::new(FailingStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let set = env.set("make the tests pass").await;
+    env.dispatched("main", set.sequence).await;
+
+    store.fail_next_query(dim_agent_runtime::AgentError::Storage(
+        "fixture write failed".into(),
+    ));
+    let error = env
+        .goal("set", json!({"objective": "ship it"}))
+        .await
+        .expect_err("the storage failure answers a write");
+    assert_eq!(
+        error.code, -32603,
+        "the write keeps the storage code: {error:?}"
+    );
+    assert!(error.data.is_none(), "the write keeps the wire answer: {error:?}");
+    assert_eq!(
+        error.message, "Session operation failed",
+        "the write keeps the storage answer: {error:?}"
+    );
+    env.close().await;
+}
+
+/// A write whose current-work read fails with the owner's fault answers the
+/// code and message origin/main answers (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_keeps_its_owner_answer_on_the_write_path() {
+    let store = std::sync::Arc::new(FailingStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let set = env.set("make the tests pass").await;
+    env.dispatched("main", set.sequence).await;
+
+    store.fail_next_query(dim_agent_runtime::AgentError::fault(
+        "Goal",
+        "invalid business state",
+    ));
+    let error = env
+        .goal("set", json!({"objective": "ship it"}))
+        .await
+        .expect_err("the fault answers a write");
+    assert_eq!(error.code, -32603, "the write keeps the fault code: {error:?}");
+    assert!(error.data.is_none(), "the write keeps the wire answer: {error:?}");
+    assert_eq!(
+        error.message, "Session operation failed",
+        "the write keeps the fault answer: {error:?}"
+    );
+    env.close().await;
+}
+
+/// A store's one-time append failure reaches the `goal_update` tool as the
+/// owner's fault, with the message the owner wrote (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_keeps_its_owner_message_on_the_tool_path() {
+    let store = std::sync::Arc::new(FailingStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let set = env.set("make the tests pass").await;
+    env.dispatched("main", set.sequence).await;
+
+    store.fail_next_append(dim_agent_runtime::AgentError::fault(
+        "Goal",
+        "invalid business state",
+    ));
+    let reported = env
+        .tool("main", json!({"status": "blocked", "summary": "still blocked"}))
+        .await;
+    assert_eq!(reported.is_error, Some(true));
+    assert_eq!(
+        tool_text(&reported),
+        "Goal: invalid business state",
+        "the tool states the owner's fault once"
+    );
+    env.close_failed().await;
+}
+
+/// A write whose current-work read fails with the owner's build failure answers
+/// its RPC with the code and message origin/main answers (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_failure_keeps_its_owner_answer() {
+    let store = std::sync::Arc::new(FailingStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let set = env.set("make the tests pass").await;
+    env.dispatched("main", set.sequence).await;
+
+    store.fail_next_query(dim_agent_runtime::AgentError::Build(
+        "fixture build failed".into(),
+    ));
+    let error = env
+        .goal("set", json!({"objective": "ship it"}))
+        .await
+        .expect_err("the build failure answers a write");
+    assert_eq!(
+        error.code, -32000,
+        "the write keeps the build code: {error:?}"
+    );
+    assert_eq!(
+        error.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("session_build_failed"),
+        "the write keeps the build code: {error:?}"
+    );
+    assert_eq!(
+        error.message, "Session initialization failed",
+        "the write keeps the build message: {error:?}"
+    );
+    env.close().await;
+}
+
+/// A write whose current-work read fails with a tree refusal answers its RPC
+/// with the refusal's code and message, as origin/main answers (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_refusal_keeps_its_owner_code_and_message() {
+    let store = std::sync::Arc::new(FailingStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let set = env.set("make the tests pass").await;
+    env.dispatched("main", set.sequence).await;
+
+    store.fail_next_query(dim_agent_runtime::AgentError::refused(
+        dim_agent_runtime::BranchRefusal::CannotEnd,
+        "fixture refusal",
+    ));
+    let error = env
+        .goal("set", json!({"objective": "ship it"}))
+        .await
+        .expect_err("the refusal answers a write");
+    assert_eq!(
+        error.code, -32000,
+        "the write keeps the refusal code: {error:?}"
+    );
+    assert_eq!(
+        error.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("branch_cannot_end"),
+        "the write keeps the refusal code: {error:?}"
+    );
+    assert_eq!(
+        error.message, "fixture refusal",
+        "the write keeps the refusal message: {error:?}"
+    );
+    env.close().await;
+}
