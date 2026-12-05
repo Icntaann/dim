@@ -1,8 +1,6 @@
 //! Product events and display items; positions are branch sequences.
 use dim_agent_capabilities::session_broadcast::SessionNotice;
-use dim_agent_runtime::{
-    BranchDirectoryEntry, BranchDirectoryState, BranchStatus, ModelProgress, TimelineInfo,
-};
+use dim_agent_runtime::{BranchDirectoryEntry, BranchDirectoryState, ModelProgress, TimelineInfo};
 use dim_agent_types::{AgentEvent, ApprovalDecision, BranchSource, EventKind, ModelFailureKind};
 use serde::Serialize;
 use std::sync::Arc;
@@ -366,15 +364,10 @@ pub struct BranchState {
     pub branch_id: String,
     pub running: bool,
     pub stopping: bool,
-}
-impl BranchState {
-    pub fn new(branch_id: String, status: &BranchStatus) -> Self {
-        Self {
-            branch_id,
-            running: status.running,
-            stopping: status.stopping,
-        }
-    }
+    /// The active turn's identity, on protocol v3 and later; absent while no
+    /// started turn is running or stopping.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct CreateResult {

@@ -488,7 +488,16 @@ fn state_notice(
     } else {
         Notification::BranchState(wire::StateNotice {
             session_id: session_id.to_owned(),
-            state: wire::BranchState::new(branch_id.to_owned(), status),
+            state: wire::BranchState {
+                branch_id: branch_id.to_owned(),
+                running: status.running,
+                stopping: status.stopping,
+                turn_id: if version >= 3 {
+                    status.turn_id.clone()
+                } else {
+                    None
+                },
+            },
         })
     }
 }
@@ -641,6 +650,7 @@ impl Connection {
         let SessionRecord {
             info: record_info,
             default_branch: record_default,
+            turn_id,
         } = record;
         let generation = self.next_attachment.fetch_add(1, Ordering::Relaxed);
         let cancel = self.closed.child_token();
@@ -785,6 +795,7 @@ impl Connection {
             let reply = AttachResult {
                 session: record,
                 default_branch: record_default,
+                turn_id,
                 model_preferences,
                 capability_snapshot: capability_snapshot.map(Box::new),
                 catalog_provider_id,

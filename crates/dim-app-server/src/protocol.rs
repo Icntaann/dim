@@ -1493,6 +1493,9 @@ pub struct BranchCursor {
 pub struct SessionRecord {
     pub info: SessionInfo,
     pub default_branch: BranchCursor,
+    /// The default line's active turn, on protocol v3 and later; absent while
+    /// no started turn is running or stopping.
+    pub turn_id: Option<String>,
 }
 /// The `session.attach` reply: the attached Session's directory record, as
 /// `session.summaries` gives it, plus the preferences its adopted
@@ -1507,6 +1510,10 @@ pub struct AttachResult {
     /// (design §14, §15).
     #[serde(rename = "defaultBranch")]
     pub default_branch: BranchCursor,
+    /// The active turn of the default line, read with its `running` above
+    /// (#2290); absent while the line is idle or reloading, and on v1/v2.
+    #[serde(rename = "turnId", skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
     #[serde(rename = "catalogProviderId", skip_serializing_if = "Option::is_none")]
     pub catalog_provider_id: Option<String>,
     #[serde(rename = "capabilitySnapshot", skip_serializing_if = "Option::is_none")]
