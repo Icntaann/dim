@@ -306,6 +306,7 @@ impl ImageUnderstanding {
                 ModelSelectionRequest {
                     explicit: Some(target.clone()),
                     cwd: None,
+                    reasoning_effort: None,
                 },
                 cancel.clone(),
             )

@@ -40,7 +40,7 @@ flowchart LR
 
 | 部分 | 作用域 | 依赖 | 提供 |
 | --- | --- | --- | --- |
-| `Modality` | 进程（控制节点） | Provider 的模型选择（`ModelSelectionHost`）与非对话连接解析；`pluginFiles`（UTF-8 与二进制），已打开的读取器使用 `fsHost.readAt/closeRead`；Settings 业务来源 `modality`；按提供方适配器副本、并以家族名副本兜底的按调用读取（[#40](https://github.com/arcships/dim/issues/40) 已决定，A.2）；控制节点的 HostPlatform（OCR）；诊断 | `modalityTasks` 与 `modalityTargets` 进程服务；把 `modality`（`modality.*`）注册到 `managementMethods` |
+| `Modality` | 进程（控制节点） | Provider 的模型选择（`ModelSelectionHost`）与非对话连接解析；`pluginFiles`（UTF-8 与二进制），分页读取使用 `pluginFiles.read`；Settings 业务来源 `modality`；按提供方适配器副本、并以家族名副本兜底的按调用读取（[#40](https://github.com/arcships/dim/issues/40) 已决定，A.2）；控制节点的 HostPlatform（OCR）；诊断 | `modalityTasks` 与 `modalityTargets` 进程服务；把 `modality`（`modality.*`）注册到 `managementMethods` |
 | 适配器插件 | 进程 | 各自的提供方依赖 | `modalityAdapter` 提供方专属副本（以该提供方的 id 为 key）；内置适配器只提供服务没有专属副本的提供方的家族名副本（A.2） |
 | `ModalitySession` | Session | `toolRegistry`、`sessionScope`（cwd 与 Session id）；按调用读取 `fileAccessFacts`；在 apply 时可选读取 `modalityTasks` | 唯一的 `modality` 工具（A.3.1） |
 | `ModalityApproval` | 分支 | `permission`（它注册的建议随该部分结束） | 在 Permission 询问处补充计费与视频不可取消事实的审批建议（A.3.1） |

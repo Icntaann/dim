@@ -1,42 +1,34 @@
 import type { AgentEvent, JsonValue, JsonObject } from "./client-protocol.js";
 export type { AgentEvent, JsonValue, JsonObject } from "./client-protocol.js";
 /** Named services implemented by Dim's App Server. No runtime code is exported. */
-export type FileError = 'closed' | 'exists' | 'invalid_data' | 'invalid_path' | 'internal' | 'io' | 'locked';
-export type FileResult<T> = { ok: true; value: T } | { ok: false; error: FileError };
-
 export type FileKind = 'file' | 'directory' | 'other';
-/** One entry of `FileScope.list`: a path relative to the authorized root, ready
- * for another operation, and what it is without following links. */
+/** One entry of `PluginFiles.list`: a path relative to the authorized root,
+ * ready for another operation, and what it is without following links. */
 export interface FileEntry { name: string; kind: FileKind }
 
-export interface FileLease {
-  read(): Promise<FileResult<string | null>>;
-  replace(text: string): Promise<FileResult<null>>;
-  backup(suffix: string): Promise<FileResult<null>>;
-  /** The raw file, envelope included, up to 8 MiB; null when absent. Text
-   * files are read as their stored envelope bytes. */
-  readBytes(): Promise<FileResult<Uint8Array | null>>;
-  /** Replaces the file with raw bytes, up to 8 MiB, atomically. No envelope. */
-  replaceBytes(bytes: Uint8Array): Promise<FileResult<null>>;
-}
-
-export interface FileScope {
-  writeStream(name: string, next: () => Uint8Array | null | Promise<Uint8Array | null>): Promise<FileResult<null>>;
-  directory(name: string): Promise<FileResult<string>>;
-  openRead(name: string): Promise<FileResult<Awaited<ReturnType<FsHost["openRead"]>> | null>>;
-  withLock<T>(path: string, work: (file: FileLease) => T | Promise<T>, cancelled?: Promise<void>): Promise<FileResult<T>>;
-  /** One level of the directory `prefix`, sorted, never entering a directory
-   * entry and never listing the root itself. */
-  list(prefix: string): Promise<FileResult<FileEntry[]>>;
-  /** Removes a file, or a directory and everything beneath it; `locked` while
-   * a lease holds it or a file beneath it. */
-  remove(name: string): Promise<FileResult<null>>;
-  quiesce(): null;
-  close(): Promise<null>;
-}
-
+/** Process data face `pluginFiles`; errors reject with PluginFileError {code,message}. */
 export interface PluginFiles {
-  open(): Promise<FileScope>;
+  /** Runs `work` on the file's current inner text (`null` when absent) under its
+   * key. `text` writes the next inner text; a missing `text` leaves the file as
+   * it is. Answers the callback's `value`. */
+  withLock(request: { name: string }, work: (text: string | null) =>
+    { text?: string | null; value: BridgeJsonValue } | null |
+    Promise<{ text?: string | null; value: BridgeJsonValue } | null>): Promise<BridgeJsonValue>;
+  /** One page of at most 64 KiB from `offset`, with the file's size and whether
+   * the page reaches its end. An absent file answers `data: null`. */
+  read(request: { name: string; offset: number | bigint; length: number | bigint }):
+    Promise<{ data?: string | null; size: number | bigint; eof: boolean }>;
+  /** The whole file as base64, or null when absent; refuses over 8 MiB. */
+  readBytes(request: { name: string }): Promise<string | null>;
+  /** Replaces the file with base64 bytes, at most 8 MiB, atomically. */
+  replaceBytes(request: { name: string; bytes: string }): Promise<void>;
+  /** Pulls base64 chunks from `source` until it answers null. */
+  write(request: { name: string }, source: () => string | null | Promise<string | null>): Promise<void>;
+  /** Creates `name` and its missing parents and answers the absolute path. */
+  createDirectory(request: { name: string }): Promise<string>;
+  /** One level under `prefix`, sorted by name and named relative to the root. */
+  list(request: { prefix: string }): Promise<FileEntry[]>;
+  remove(request: { name: string }): Promise<void>;
 }
 
 /** JSON data carried by the native bridge. Integers outside JavaScript's safe range
@@ -281,12 +273,16 @@ export interface WorktreeReply {
   base: string;
   branch: string;
 }
-export interface LaunchRequest {
+export interface LaunchModelRequest {
+  cwd: string;
+  agent?: string | null;
+  model?: ModelId | null;
+  /** Requested effort for the selected model. Omission uses the catalog default. */
+  reasoningEffort?: string;
+}
+export interface LaunchRequest extends LaunchModelRequest {
   /** Stable retry key; absent: create every time. */
   launchId?: string | null;
-  agent?: string | null;
-  cwd: string;
-  model?: ModelId | null;
   policy?: Partial<PermissionPolicy> | null;
   starter?: SessionRef | null;
   /** The class of work the launch runs; absent: the caller's own, `internal`. */
@@ -339,6 +335,8 @@ export type SessionsResult<T> = { ok: true; value: T } | { ok: false; error: Ses
 /** Process service `sessions`; these methods are not terminal RPC methods. */
 export interface Sessions {
   launch(request: LaunchRequest): Promise<SessionsResult<LaunchReply>>;
+  /** Validates the selection against the live model catalog without creating a Session. */
+  validateLaunchModel(request: LaunchModelRequest): Promise<SessionsResult<null>>;
   /** Whether the id still exists: absent means deleted, and a closed,
    * restorable Session exists. Reads only; never acquires or restores a
    * Session. */
@@ -830,21 +828,6 @@ export interface TimelineStore {
 }
 
 export type FsEntryName = string | { Unix: number[] } | { Windows: number[] };
-/** Directory operations and pinned reads on the filesystem owner; see resource-faces §4.1. */
-export interface FsHost {
-  stat(request: { path: string }): Promise<{ kind: 'file'; size: number } | { kind: 'directory' | 'other' | 'missing' }>;
-  replace(request: { path: string; bytes: string; permissions?: 'preserve' | 'private' | 'privateReadOnly'; leaseId?: string }): Promise<Record<string, never>>;
-  backup(request: { leaseId: string; suffix: string; permissions?: 'preserve' | 'private' }): Promise<Record<string, never>>;
-  lock(request: { path: string }): Promise<{ leaseId: string }>;
-  unlock(request: { leaseId: string }): Promise<Record<string, never>>;
-  readBytes(request: { path: string; limit: number; leaseId?: string }): Promise<{ size: number; bytes: string }>;
-  createDirectory(request: { path: string }): Promise<Record<string, never>>;
-  list(request: { path: string }): Promise<{ entries: { name: FsEntryName; kind: 'file' | 'directory' | 'other' }[] }>;
-  remove(request: { path: string } | { parent: string; name: FsEntryName }): Promise<Record<string, never>>;
-  openRead(request: { path: string }): Promise<{ readId: string; size: number }>;
-  readAt(request: { readId: string; offset: number; limit: number }): Promise<{ bytes: string }>;
-  closeRead(request: { readId: string }): Promise<Record<string, never>>;
-}
 
 /** One enabled Skill in the current Session view. */
 export type SkillSummary = { id: string; name: string; description: string; userInvocable: boolean };
