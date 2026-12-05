@@ -305,7 +305,7 @@ impl ManagedWorktrees {
 
     /// Creates one worktree and keeps its preparation for `discard`.
     pub async fn create_prepared(
-        &self,
+        self: &Arc<Self>,
         source: &Path,
         base: Option<&str>,
         branch: Option<&str>,
@@ -316,7 +316,15 @@ impl ManagedWorktrees {
         let creation = created
             .take_creation()
             .ok_or_else(|| WorktreeError::Store("the creation registration is gone".into()))?;
-        let creation_id = self.sessions.register_created_worktree(creation, caller);
+        let task_id = created.task_id.clone();
+        let cleanup = {
+            let owner = self.clone();
+            let task_id = task_id.clone();
+            Box::new(move || owner.forget_preparation(&task_id))
+        };
+        let creation_id = self
+            .sessions
+            .register_created_worktree(creation, caller, cleanup);
         let mut reply = created.reply();
         reply.creation_id = Some(creation_id.to_string());
         self.preparations
@@ -342,7 +350,7 @@ impl ManagedWorktrees {
             .remove(task_id);
         if let Some(prepared) = removed {
             self.sessions
-                .drop_worktree_creation_handle(prepared.creation_id);
+                .forget_worktree_creation_handle(prepared.creation_id);
         }
     }
 

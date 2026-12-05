@@ -1463,6 +1463,8 @@ pub struct SessionStore {
     creating: Arc<Mutex<HashSet<PathBuf>>>,
     /// Data-face creations by id, with the caller row that owns the handle.
     creation_handles: Arc<Mutex<HashMap<uuid::Uuid, (String, WorktreeCreation)>>>,
+    /// Cleanups run when a creation handle is settled.
+    creation_cleanups: Arc<Mutex<HashMap<uuid::Uuid, Box<dyn FnOnce() + Send>>>>,
     /// Creations handed over by `removeCreatedWorktree`, taken by the removal.
     handed_over: Arc<Mutex<HashMap<PathBuf, WorktreeCreation>>>,
 }
@@ -1491,11 +1493,15 @@ pub(crate) struct CreatedWorktreeReservation {
     id: uuid::Uuid,
     owner: String,
     creation: Option<WorktreeCreation>,
+    cleanup: Option<Box<dyn FnOnce() + Send>>,
 }
 impl CreatedWorktreeReservation {
     /// Keeps the handle consumed after a committed creation.
     pub(crate) fn adopt(mut self) {
         self.creation = None;
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup();
+        }
     }
 }
 impl Drop for CreatedWorktreeReservation {
@@ -1506,6 +1512,13 @@ impl Drop for CreatedWorktreeReservation {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(self.id, (self.owner.clone(), creation));
+            if let Some(cleanup) = self.cleanup.take() {
+                self.store
+                    .creation_cleanups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(self.id, cleanup);
+            }
         }
     }
 }
@@ -1623,6 +1636,7 @@ impl SessionStore {
             deleting: Arc::new(Mutex::new(HashSet::new())),
             creating: Arc::new(Mutex::new(HashSet::new())),
             creation_handles: Arc::new(Mutex::new(HashMap::new())),
+            creation_cleanups: Arc::new(Mutex::new(HashMap::new())),
             handed_over: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -2607,11 +2621,31 @@ impl SessionStore {
     }
 
     /// Releases one handle when its caller row unloads.
+    /// Forgets a handle without running its cleanup, for the cleanup itself.
+    pub(crate) fn forget_worktree_creation_handle(&self, id: uuid::Uuid) {
+        self.creation_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        self.creation_cleanups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+    }
+
     pub(crate) fn drop_worktree_creation_handle(&self, id: uuid::Uuid) {
         self.creation_handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
+        let cleanup = self
+            .creation_cleanups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        if let Some(cleanup) = cleanup {
+            cleanup();
+        }
     }
 
     /// Hands a caller's creation registration over to the directory removal.
@@ -2635,6 +2669,10 @@ impl SessionStore {
                 .expect("the checked handle is present")
                 .1
         };
+        self.creation_cleanups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
         self.handed_over
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2647,12 +2685,17 @@ impl SessionStore {
         &self,
         creation: WorktreeCreation,
         caller: &str,
+        cleanup: Box<dyn FnOnce() + Send>,
     ) -> uuid::Uuid {
         let id = uuid::Uuid::new_v4();
         self.creation_handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, (caller.to_owned(), creation));
+        self.creation_cleanups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, cleanup);
         id
     }
 
@@ -2684,11 +2727,17 @@ impl SessionStore {
             ));
         }
         let (owner, creation) = handles.remove(&id).expect("the checked handle is present");
+        let cleanup = self
+            .creation_cleanups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
         Ok(CreatedWorktreeReservation {
             store: self.clone(),
             id,
             owner,
             creation: Some(creation),
+            cleanup,
         })
     }
 
