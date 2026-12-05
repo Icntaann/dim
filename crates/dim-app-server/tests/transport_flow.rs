@@ -87,6 +87,9 @@ mod branches;
 #[path = "transport_flow/branch_end.rs"]
 mod branch_end;
 
+#[path = "transport_flow/session_state.rs"]
+mod session_state;
+
 #[path = "transport_flow/model_get.rs"]
 mod model_get;
 
