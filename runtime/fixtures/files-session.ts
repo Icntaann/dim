@@ -37,7 +37,7 @@ export const part = definePlugin({
         if (call.method === 'session.files.too_large') {
           try {
             await files.withLock({ name: 'public-files/state.json' }, async () => ({
-              text: 'x'.repeat(16 * 1024 * 1024),
+              text: 'x'.repeat(16 * 1024 * 1024 + 1),
               value: { ok: true },
             }))
             return { kind: 'value', value: { ok: true } }

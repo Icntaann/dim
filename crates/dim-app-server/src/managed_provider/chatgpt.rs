@@ -441,6 +441,7 @@ impl ChatGpt {
         profile_id: Uuid,
         cancel: &CancellationToken,
     ) -> Result<AccountSnapshot> {
+        let _queue = self.queue.lock().await;
         let mut state = self.read(cancel).await?.ok_or(ManagedError::InvalidInput)?;
         let expected = Some(state.revision());
         let profile = state
@@ -473,6 +474,7 @@ impl ChatGpt {
         migrate_legacy: bool,
         cancel: &CancellationToken,
     ) -> Result<BeginReply> {
+        let _queue = self.queue.lock().await;
         let redirect = Url::parse(redirect_uri).map_err(|_| ManagedError::InvalidInput)?;
         if redirect.scheme() != "http"
             || redirect.host_str() != Some("127.0.0.1")

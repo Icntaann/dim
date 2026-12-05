@@ -886,7 +886,6 @@ fn replace_file(
             temp.set_permissions(permissions)?;
         }
         temp.sync_all()?;
-        owner.check(cancel)?;
         native::replace(&temp, &temporary_directory, name, parent, name)?;
         native::sync_replacement(&temp, &temporary_directory, parent)
             .map_err(FileStorageError::Unsynced)
