@@ -55,7 +55,7 @@ test('packed plugin service types compile the author guide and enforce the publi
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SettingsResult, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, SessionMetadataResult, AuxiliaryModel, AuxiliaryReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
+import type { Settings, SettingsResult, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, SessionMetadataResult, AuxiliaryModel, AuxiliaryReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
 import type { ConfigureUpdate, InitialPromptConfiguration } from 'dimcode/branch-services.js';
 declare const initial: InitialPromptConfiguration;
@@ -76,6 +76,7 @@ declare const settings: Settings;
 declare const sessions: Sessions;
 declare const permissions: SessionPermissions;
 declare const store: Store;
+declare const managed: ManagedWorktrees;
 declare const auxiliary: AuxiliaryModel;
 declare const files: PluginFiles;
 declare const tools: ToolRegistry;
@@ -195,6 +196,10 @@ declare const hubError: EventHubErrorThrown;
 const hubCode: 'invalid_params' | 'invalid_event' | 'invalid_declaration' | 'duplicate_source' | 'no_caller_row' | 'unknown_source' | 'unknown_type' | 'too_large' | 'storage' | 'transport' | 'failed' | 'session_closed' | 'branch_missing' | 'branch_ended' | 'reloading' | 'rejected' | 'ambiguous' | 'publication_unknown' = hubError.code;
 void hubCode;
 void store.title({ sessionId: at.sessionId });
+const created: Promise<WorktreeReply> = managed.create({ source: '/tmp/source' });
+void created.then(reply => managed.discard({ taskId: reply.taskId }));
+void managed.list({});
+void managed.remove({ taskId: 'abc123', force: false });
 const titled: Promise<SessionMetadataResult<{ revision: number }>> = store.setTitle({
   sessionId: at.sessionId, expectedRevision: 0, title: { text: 'Notebook', source: 'manual' } });
 void titled;

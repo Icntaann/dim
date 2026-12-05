@@ -1,5 +1,5 @@
 //! SessionStore title metadata through its public flows (S5b,
-//! design/appserver/session-title-metadata.md §16): the `sessionMetadata`
+//! design/appserver/session-title-metadata.md §16): the `store`
 //! service as a Session part injects it, the way SessionTitle's row does,
 //! title notices on attached v3 clients and the v3 list fields, on
 //! disposable native stores.
@@ -14,7 +14,7 @@ use rutis::host::CtxHost;
 use rutis_bridge::session::{HostDispatch, Reply};
 use std::sync::OnceLock;
 
-/// `sessionMetadata` as a Session part injects it by name. `serve` takes no
+/// `store` as a Session part injects it by name. `serve` takes no
 /// extra process rows, so the part is the test's consumer.
 #[derive(Clone, Default)]
 struct Metadata(Arc<OnceLock<Arc<dyn HostDispatch>>>);
@@ -54,7 +54,7 @@ impl Metadata {
     fn start(&self, method: &str, request: Value) -> Reply {
         self.0
             .get()
-            .expect("a Session injected sessionMetadata")
+            .expect("a Session injected store")
             .invoke(method, json!([request]).into())
     }
     /// The reply envelope.
@@ -80,7 +80,7 @@ async fn envelope(reply: rutis_bridge::session::Value) -> Value {
         rutis_bridge::session::Value::Reference(reply) if reply.is_future() => {
             reply.wait_async().await.unwrap().json().unwrap()
         }
-        reply => panic!("sessionMetadata replies asynchronously: {:?}", reply.json()),
+        reply => panic!("store replies asynchronously: {:?}", reply.json()),
     }
 }
 fn set_request(session: &str, expected: u64, title: Value) -> Value {
@@ -596,7 +596,7 @@ async fn titles_survive_restart_skip_forks_and_go_with_their_session() {
 }
 
 /// §16 item 10: a TypeScript Session row running in Node injects
-/// `sessionMetadata` by name, reads and sets its Session's title, and the
+/// `store` by name, reads and sets its Session's title, and the
 /// attached client receives the notice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]

@@ -362,6 +362,10 @@ impl HostDispatch for SessionStore {
                         json!({"configText":owner.session_config_text(&p.session_id).await?})
                     }
                     Request::CreateOwnedSession(p) => {
+                        let worktree_root = p
+                            .worktree
+                            .as_ref()
+                            .map(|worktree| worktree.root.clone());
                         let worktree = p.worktree.map(|worktree| PreparedWorktree {
                             directory: WorktreeDirectory {
                                 repository: worktree.repository.into(),
@@ -370,9 +374,16 @@ impl HostDispatch for SessionStore {
                             subtree: worktree.subtree.into(),
                             source: worktree.source.into(),
                         });
-                        let reservation = match (p.creation_id, caller.as_deref()) {
-                            (Some(id), Some(caller)) => {
-                                Some(owner.reserve_created_worktree(id, caller)?)
+                        let reservation = match (p.creation_id, caller.as_deref(), worktree_root) {
+                            (Some(id), Some(caller), Some(root)) => Some(
+                                owner
+                                    .reserve_created_worktree(id, caller, std::path::Path::new(&root))
+                                    .await?,
+                            ),
+                            (Some(_), _, None) => {
+                                return Err(AgentError::InvalidInput(
+                                    "a creation id needs a worktree root".into(),
+                                ));
                             }
                             _ => None,
                         };

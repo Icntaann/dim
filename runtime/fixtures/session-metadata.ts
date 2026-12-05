@@ -7,11 +7,11 @@ type Envelope = { ok: boolean; value?: JsonValue; error?: { code: string; messag
 type SessionMetadata = { title(request: unknown): Promise<Envelope>; setTitle(request: unknown): Promise<Envelope> }
 type MethodCall = { method: string; params: { sessionId: string; [key: string]: unknown } }
 
-// Uses `sessionMetadata` as SessionTitle does (session-title-metadata §12):
+// Uses `store` as SessionTitle does (session-title-metadata §12):
 // each method passes its Session's request through and returns the envelope
 // unchanged.
 export const part = definePlugin({
-  name: 'SessionMetadataFixture',
+  name: 'SessionTitleFixture',
   provides,
   inject: ['store', 'sessionMethods'],
   async apply(ctx) {

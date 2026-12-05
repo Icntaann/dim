@@ -987,6 +987,7 @@ async fn node_session_files_reuses_native_storage_and_ownership() {
         json!({"data":STANDARD.encode(chunk),"eof":false})
     );
     assert_eq!(reply["end"], json!({"data":"","eof":true}));
+    assert_eq!(reply["size"], reply["imported"]["bytes"]);
     assert_eq!(reply["owned"], json!({"owned":true}));
     assert!(files.0.owns(owner.into(), output.clone()).await.unwrap());
     let native_paths = files.0.owned_paths(owner.into()).await.unwrap();

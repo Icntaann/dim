@@ -420,7 +420,7 @@ like `session_file_owners`, so output stays readable after the source is deleted
 | `read` | async | `{sessionId: string, fileId: string, offset: u64}` | `{data: string, eof: bool}`; base64 of at most 64 KiB, `eof` exactly when empty |
 | `register` | async | `{sessionId: string, path: string}` (ADR 013) | `{}`; a missing Session is `not_found` |
 | `owns` | async | `{sessionId: string, path: string}` | `{owned: bool}` |
-| `owned_paths` | async | `{sessionId: string}` | `{paths: string[]}`, a Session file's directory and each output path |
+| `ownedPaths` | async | `{sessionId: string}` | `{paths: string[]}`, a Session file's directory and each output path |
 
 `sessionFiles` is a data face: its catalog entry is shared and SessionStore publishes
 the same `SessionFiles` binding at its Rust type key and `host_key("sessionFiles")`.
@@ -435,7 +435,7 @@ Offsets at or beyond EOF return an empty chunk. Dropping a wire call cancels it.
 
 - `path` is absolute on the Session's resource node, the way `read` resolves it for the Session.
   `bytes` is the stored length.
-- `register`, `owns` and `owned_paths` are ADR 013's ownership interface. `register` resolves the
+- `register`, `owns` and `ownedPaths` are ADR 013's ownership interface. `register` resolves the
   path and records it before the caller hands it to the model; `owns` answers from both ownership
   tables, and ADR 014 reads it as the session-owned fact for writes.
 - Cancellation is a protocol action: the caller drops the call or sends the bridge's cancel

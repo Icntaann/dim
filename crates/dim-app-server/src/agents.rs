@@ -2012,7 +2012,7 @@ impl AgentIndex {
             Ok(session) => Ok((session, worktree)),
             Err(error) => {
                 if let (Some(created), Some(managed)) = (&worktree, &managed) {
-                    managed.discard(created, cancel).await;
+                    let _ = managed.discard(created, cancel).await;
                 }
                 Err(CreateSessionError::Agent(error))
             }

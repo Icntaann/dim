@@ -71,6 +71,36 @@ export type SessionMetadataResult<T> = { ok: true; value: T } |
   { ok: false; error: { code: 'conflict' | 'not_found' | 'storage'; message: string } };
 
 
+
+/** One managed worktree in `managedWorktrees.list`. */
+export interface ManagedWorktreeView {
+  taskId: string;
+  repository?: string;
+  sourceCwd?: string;
+  root: string;
+  branch?: string;
+  head?: string;
+  dirty: number;
+  untracked: number;
+  lastUsedAtMs?: number | null;
+  sessions: string[];
+  missing: boolean;
+  gitMissing: boolean;
+  unknown: boolean;
+  unregistered: boolean;
+}
+
+/** Process owner for the managed worktree root and its Git operations. */
+export interface ManagedWorktrees {
+  create(request: { source: string; base?: string | null; branch?: string | null }): Promise<WorktreeReply>;
+  discard(request: { taskId: string }): Promise<{}>;
+  list(request: {}): Promise<{ worktrees: ManagedWorktreeView[] }>;
+  pruneSelection(request: { olderThanMs?: number | null; keep?: number | null; force: boolean }): Promise<{
+    candidates: ManagedWorktreeView[];
+    kept: { worktree: ManagedWorktreeView; reason: string }[];
+  }>;
+  remove(request: { taskId: string; force: boolean }): Promise<{ removed: boolean }>;
+}
 export interface ModelId { providerId: string; modelId: string }
 export interface AuxiliaryRequest {
   system?: string | null;
@@ -607,7 +637,7 @@ export interface CallChannel {
   closed(request: { connectionId: string }): Promise<void>;
 }
 
-/** Process data face `sessionFiles`; errors reject with SessionFileError {code,message}. */
+/** Process data face `sessionFiles`; errors reject with SessionFileFailure {code,message}. */
 export interface SessionFiles {
   put(request: { sessionId: string; name: string; content: string }): Promise<StoredSessionFile>;
   import(request: { sessionId: string; name: string; source: string }): Promise<StoredSessionFile>;

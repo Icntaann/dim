@@ -2337,7 +2337,7 @@ impl Connection {
                     .await
                     .map_err(RpcError::from)?;
                 if let (Some(created), Some(managed)) = (&worktree, &managed) {
-                    managed.discard(created, &self.closed).await;
+                    let _ = managed.discard(created, &self.closed).await;
                 }
                 return Err(error);
             }

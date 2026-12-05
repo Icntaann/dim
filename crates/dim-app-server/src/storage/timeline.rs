@@ -2658,22 +2658,29 @@ impl SessionStore {
 
     /// Takes a creation handle for the duration of `store.create`; a failed
     /// creation returns it to its caller, a successful one adopts it.
-    pub(crate) fn reserve_created_worktree(
+    pub(crate) async fn reserve_created_worktree(
         &self,
         id: uuid::Uuid,
         caller: &str,
+        root: &Path,
     ) -> Result<CreatedWorktreeReservation> {
+        let expected = normalized(root).await;
         let mut handles = self
             .creation_handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let owner = handles
+        let (owner, path) = handles
             .get(&id)
-            .map(|(owner, _)| owner.clone())
+            .map(|(owner, creation)| (owner.clone(), creation.path.clone()))
             .ok_or_else(|| AgentError::InvalidInput("unknown worktree creation".into()))?;
         if owner != caller {
             return Err(AgentError::InvalidInput(
                 "the worktree creation belongs to another caller".into(),
+            ));
+        }
+        if path != expected {
+            return Err(AgentError::InvalidInput(
+                "the worktree creation belongs to another root".into(),
             ));
         }
         let (owner, creation) = handles.remove(&id).expect("the checked handle is present");

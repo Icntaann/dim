@@ -14,6 +14,7 @@ export default definePlugin({
         const { sessionId, otherSessionId, source, output } = call.params
         const put = await files.put({ sessionId, name: 'wire.txt', content: Buffer.from('wire text').toString('base64') })
         const imported = await files.import({ sessionId, name: 'imported.bin', source })
+        const size = await files.size({ sessionId, fileId: imported.fileId })
         const first = await files.read({ sessionId, fileId: imported.fileId, offset: 0 })
         const end = await files.read({ sessionId, fileId: imported.fileId, offset: imported.bytes })
         await files.register({ sessionId, path: output })
@@ -26,7 +27,7 @@ export default definePlugin({
           if (!(error instanceof Error) || !('code' in error) || typeof error.code !== 'string') throw error
           foreignError = error.code
         }
-        return { kind: 'value', value: { put, imported, first, end, owned, paths, foreignError } }
+        return { kind: 'value', value: { put, imported, size, first, end, owned, paths, foreignError } }
       },
     )
   },

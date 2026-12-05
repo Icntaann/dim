@@ -537,17 +537,22 @@ resolve paths, decide permission or create a second Session lifecycle.
 | `addGrant` | `{sessionId,path,kind,mode}` | `{}` |
 | `removeGrant` | `{sessionId,path}` | `{}` |
 | `grants` | `{sessionId}` | `{grants:[{path,kind,mode}]}` |
-| `setSessionLanguage` | `{sessionId,language}` | `{}` |
+| `title` | `{sessionId}` | `{revision,title?}` |
+| `setTitle` | `{sessionId,expectedRevision,title}` | `{revision}` |
+| `associateWorktree` | `{sessionId,repository,root,subtree}` | `{}` |
+| `beginWorktreeCreation` | `{root}` | `{creationId}` |
+| `removeCreatedWorktree` | `{creationId}` | `{}` |
+| `setLanguage` | `{sessionId,language}` | `{}` |
 | `creationRecord` | `{sessionId}` | `{origin,leaderSessionId}` |
 | `owner` | `{sessionId}` | `{agentId}` |
 | `hasRecords` | `{sessionId}` | `{exists}` |
-| `createOwnedSession` | `{sessionId,config,agentId,protocolVersion,leaderSessionId,origin,worktree}` | `{}` |
+| `create` | `{sessionId,config,agentId,protocolVersion,leaderSessionId,origin,worktree}` | `{}` |
 | `sessionConfig` | `{sessionId}` | `{config}` |
 | `sessionConfigText` | `{sessionId}` | `{configText}` |
 | `fork` | `{sourceSessionId,sessionId,at,configText}` | `{}` |
 | `delete` | `{sessionId}` | `{removed}` |
-| `worktreeDirectories` | `{}` | `{directories:[{repository,root,lastUsedAtMs}]}` |
-| `sessionsUnderWorkspace` | `{root}` | `{sessionIds}` |
+| `worktrees` | `{}` | `{directories:[{repository,root,lastUsedAtMs}]}` |
+| `sessionsUnder` | `{root}` | `{sessionIds}` |
 | `worktreeUsages` | `{repository,root}` | `{usages:[{sessionId,subtree}]}` |
 | `removeWorktreeDirectory` | `{repository,root}` | `{removed}` |
 | `removeWorktree` | `{repository,root}`, asynchronous removal callback | `{removed}` |
@@ -559,7 +564,7 @@ These are repository steps, not the client lifecycle workflows `sessions.delete`
 `session.fork`. Trusted plugins may address any Session id; the process face does not apply
 per-caller Session ownership or grant scoping. The lifecycle owner remains responsible for:
 
-- `createOwnedSession`: reserve the creation/admission identity, select a supported protocol,
+- `create`: reserve the creation/admission identity, select a supported protocol,
   validate the configuration and apply that protocol's live feature restrictions before
   persisting it, then initialize/publish the Session or roll the preparation back.
 - `delete`: close the Session and settle its producers before removing its rows and output.
@@ -569,7 +574,7 @@ per-caller Session ownership or grant scoping. The lifecycle owner remains respo
   then initialize the fork under the source Agent/protocol. The repository copies the supplied
   text without applying live protocol exclusions or rebuilding the configuration.
 
-`createOwnedSession` and `fork` targets admit only lowercase ASCII Session ids — one to
+`create` and `fork` targets admit only lowercase ASCII Session ids — one to
 sixty-four characters of `[a-z0-9_-]`, never a Windows reserved device name — rejecting any
 other shape with `invalid` before acquiring ownership or touching rows or output paths. They
 also reject with `invalid` an id that differs from a stored one only by case, and an id that
@@ -595,7 +600,7 @@ resolved root as being removed, then releases it and awaits the callback, which 
 the checked root path; the exclusion is taken again only to delete the directory row after
 the callback returns. No SQL or Timeline commit lock is held while awaiting it. The
 registration ends in the removal's own task, so dropping the caller stops neither the
-deletion nor the registration. While it runs, `createOwnedSession`, `fork`,
+deletion nor the registration. While it runs, `create`, `fork`,
 `store.associateWorktree`, `removeWorktreeDirectory`, `removeWorktree` and
 `removeUnregisteredDirectory` are refused with `invalid` for a path at, under or above the
 registered one, and proceed for unrelated paths. The callback may refuse with `invalid`,
@@ -629,14 +634,14 @@ operation adds a preliminary query or rereads the caller's snapshots.
 Refusals are `{code,message}`: `invalid`, `closed`, `cancelled` or `storage`, preserving
 the owner message. Existing absence behavior is retained: `addGrant` on an unknown Session
 fails `storage` (foreign-key refusal), `removeGrant` succeeds without a matching row, and
-`setSessionLanguage` fails `closed`. Unsupported protocol versions retain the native database
+`setLanguage` fails `closed`. Unsupported protocol versions retain the native database
 `storage` refusal; the lifecycle owner validates versions before preparation. These methods expose storage operations to trusted plugins, not
-new external client entry points. Session files use `sessionFiles`. Metadata consumers call `store.readMetadata` and `store.setTitle`; FileAccess calls `store.associateWorktree`. Retire the catalog entries `sessionMetadata` and `worktreeAssociations` when migrating their callers.
+new external client entry points. Session files use `sessionFiles`. Metadata consumers call `store.title` and `store.setTitle`; FileAccess calls `store.associateWorktree`. The `sessionMetadata` and `worktreeAssociations` entries are retired.
 
 The Rust `Store` binding exposes only these repository operations and directly returns
 the same owner's operation futures. Its typed key and dispatcher share one binding;
 `SessionStore` remains the native bootstrap/implementation owner, not the public `store`
-type. Title reads use `store.readMetadata`. Native shared result types
+type. Title reads use `store.title`. Native shared result types
 and filesystem paths retain their existing lossless Rust representation; only the wire
 boundary serializes paths as data. The existing asynchronous removal callback keeps its
 original path argument and ownership exclusion.

@@ -877,7 +877,7 @@ impl AgentIndex {
                 .get()
                 .and_then(|ctx| ctx.get::<crate::worktrees::ManagedWorktrees>()),
         ) {
-            managed.discard(created, &self.stopping).await;
+            let _ = managed.discard(created, &self.stopping).await;
         }
         Err(super::CreateSessionError::Agent(AgentError::InvalidInput(
             format!("unknown tool: {}", missing.join(", ")),
