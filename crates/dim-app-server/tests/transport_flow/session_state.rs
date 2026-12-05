@@ -360,14 +360,33 @@ async fn frozen_state_projections_keep_their_keys_during_a_turn() {
         "v2 keeps its state shape: {running}"
     );
 
+    for legacy in [&mut v1, &mut v2] {
+        let attached = legacy.rpc("session.attach", json!({"sessionId":id})).await;
+        assert_ok(&attached);
+        assert!(
+            attached["result"].get("turnId").is_none(),
+            "a frozen attach reply names no turn: {attached}"
+        );
+    }
+
     held.release();
-    let idle = v1.notice("session.state").await;
+    let idle = loop {
+        let notice = v1.notice("session.state").await;
+        if notice["params"]["running"] == json!(false) {
+            break notice;
+        }
+    };
     assert_eq!(
         keys(&idle["params"]),
         ["running", "sessionId", "stopping"],
         "v1 keeps its idle shape: {idle}"
     );
-    let idle = v2.notice("session.state").await;
+    let idle = loop {
+        let notice = v2.notice("session.state").await;
+        if notice["params"]["running"] == json!(false) {
+            break notice;
+        }
+    };
     assert_eq!(
         keys(&idle["params"]),
         ["branchId", "running", "sessionId", "stopping"],
