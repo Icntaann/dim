@@ -52,7 +52,10 @@ mod workspace_files;
 mod worktrees;
 
 use agents::{AgentIndex, AgentsPlugin};
-pub use agents::{SessionDeleted, SessionPermissions, SessionRef, SessionsError};
+pub use agents::{
+    LaunchModelRequest, LaunchOrigin, LaunchRequest, SessionDeleted, SessionPermissions,
+    SessionRef, SessionsError,
+};
 use collaboration::CollaborationPlugin;
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 #[cfg(feature = "testing")]
