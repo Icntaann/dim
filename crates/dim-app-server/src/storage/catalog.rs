@@ -317,7 +317,7 @@ impl SessionStore {
     /// The Session's last activity from the catalog projection, when its row
     /// exists. One indexed read; the active picker uses it as the Session's
     /// sort time beside the catalog's Recent rows.
-    pub(crate) async fn catalog_updated_at(&self, session: &str) -> Result<Option<u64>> {
+    pub async fn catalog_updated_at(&self, session: &str) -> Result<Option<u64>> {
         let timeline = match &self.backend {
             SessionBackend::Sqlite(timeline) => timeline,
             SessionBackend::Postgres(timeline) => {
@@ -341,7 +341,7 @@ impl SessionStore {
             .await
     }
 
-    pub(crate) async fn catalog(
+    pub async fn catalog(
         &self,
         request: Catalog,
         agent: Option<String>,
@@ -511,7 +511,7 @@ impl SessionStore {
     /// workspace the counted Sessions, their non-ACP split, the earliest
     /// creation and the newest activity time, ordered by activity and then
     /// workspace path.
-    pub(crate) async fn workspace_summaries(
+    pub async fn workspace_summaries(
         &self,
         request: WorkspaceSummaries,
         version: u32,

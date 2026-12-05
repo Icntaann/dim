@@ -5,7 +5,6 @@ use crate::{
     settings::SettingsService,
     storage::{
         LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionMetadataService, SessionStore,
-        Store,
     },
     worktrees::{CreatedWorktree, ManagedWorktrees, WorktreeError},
 };
@@ -589,7 +588,7 @@ pub struct AgentIndex {
     loader: OnceLock<(Loader, Ctx)>,
     startup_timeout: Duration,
     records: Option<Arc<SessionStore>>,
-    session_store: Option<Arc<Store>>,
+    session_store: Option<Arc<SessionStore>>,
     session_metadata: Option<Arc<SessionMetadataService>>,
     settings: Option<Arc<SettingsService>>,
     stopping: CancellationToken,
@@ -2914,7 +2913,11 @@ impl AgentIndex {
     }
 }
 
-type StoredKeys = (Key<Store>, Key<SessionStore>, Key<SessionMetadataService>);
+type StoredKeys = (
+    Key<SessionStore>,
+    Key<SessionStore>,
+    Key<SessionMetadataService>,
+);
 
 /// Owns every Agent subtree: the process assembly entry.
 pub(crate) struct AgentsPlugin {
