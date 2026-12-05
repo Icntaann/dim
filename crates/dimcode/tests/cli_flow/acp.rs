@@ -4554,7 +4554,7 @@ fn acp_stdio_approvals_name_mcp_sources_and_builtin_tools() {
     assert_eq!(tool(temporary)["risk"], "unclassified", "{temporary}");
     assert_eq!(
         tool(temporary)["mcp"],
-        json!({"source":"temporary","server":"ops","tool":"disk_usage"}),
+        json!({"source":"temporary","server":"ops","tool":"disk_usage","owner":"self"}),
         "{temporary}"
     );
     let user = approvals
