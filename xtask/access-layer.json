@@ -437,11 +437,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/storage/face.rs",
-      "item": "Store"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/storage/metadata.rs",
       "item": "SessionMetadata"
     },
@@ -489,6 +484,16 @@
       "kind": "host-dispatch",
       "file": "crates/dim-oauth/src/session_title.rs",
       "item": "DimOAuth"
+    },
+    {
+      "kind": "host-dispatch",
+      "file": "crates/dim-app-server/src/storage/face.rs",
+      "item": "SessionStore"
+    },
+    {
+      "kind": "host-dispatch",
+      "file": "crates/dim-app-server/src/worktrees.rs",
+      "item": "WorktreeFace"
     }
   ],
   "removed": [
