@@ -48,20 +48,6 @@ fn digest(id: &str, original: &str) -> [u8; 32] {
     hash.finalize().into()
 }
 
-/// The visible server label for one entry: the full id itself for a
-/// configured entry, the server name (the third segment of
-/// `temporary:<uuid>:<name>`) for a temporary binding.
-pub fn display_server(id: &str) -> &str {
-    if let Some(rest) = id.strip_prefix("temporary:") {
-        let mut segments = rest.splitn(2, ':');
-        let _uuid = segments.next();
-        if let Some(name) = segments.next() {
-            return name;
-        }
-    }
-    id
-}
-
 /// `mcp_<server>_<tool>_h<12hex>` within the registry's 64-character ceiling.
 /// The suffix marker `h` is not hexadecimal, so the name never matches the
 /// provider bridge's recovery of its own `<tail>_<sha256hex12>` encodings: a

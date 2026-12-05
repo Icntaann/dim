@@ -812,6 +812,7 @@ async fn discover(
                                 .map(|tool| {
                                     contribution(
                                         &id,
+                                        &id,
                                         tool,
                                         connection.clone(),
                                         owner.stopped.clone(),
@@ -1010,6 +1011,7 @@ fn model_visible(tool: &McpTool) -> bool {
 }
 
 pub(super) fn contribution(
+    display_server: &str,
     id: &str,
     tool: &McpTool,
     connection: Arc<McpConnection>,
@@ -1017,11 +1019,7 @@ pub(super) fn contribution(
     files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
     session_id: String,
 ) -> Arc<ToolContribution> {
-    let name = dim_agent_capabilities::mcp_names::mint(
-        dim_agent_capabilities::mcp_names::display_server(id),
-        id,
-        &tool.name,
-    );
+    let name = dim_agent_capabilities::mcp_names::mint(display_server, id, &tool.name);
     Arc::new(ToolContribution {
         definition: ToolDefinition {
             name,

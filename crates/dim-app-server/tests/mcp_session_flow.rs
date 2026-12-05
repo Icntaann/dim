@@ -100,7 +100,8 @@ struct Remote {
     /// Reaches when both hinted calls are inside the server at once.
     peek_pair: tokio::sync::Barrier,
     /// Name variants for the minting tests: 1 long original names, 2
-    /// unsanitary original names, 3 a malformed repeated original name.
+    /// unsanitary original names, 3 a malformed repeated original name, 4 a
+    /// short original name that pins each entry's display name.
     variants: AtomicUsize,
 }
 impl Remote {
@@ -267,6 +268,9 @@ async fn rpc(
                 }
                 3 => {
                     tools.push(json!({"name":"lookup/item","description":"A malformed repeated name","inputSchema":{"type":"object"}}));
+                }
+                4 => {
+                    tools.push(json!({"name":"ping","description":"A short original name","inputSchema":{"type":"object"}}));
                 }
                 _ => {}
             }
@@ -4501,6 +4505,85 @@ async fn contribution_names_carry_server_and_tool_within_limits() {
         bound.name.starts_with("mcp_client_lookup_item_h"),
         "{}",
         bound.name
+    );
+    env.close().await;
+}
+
+/// A configured entry keeps its whole id as the readable server part, even
+/// when that id starts with `temporary:`, while a temporary binding of a
+/// server named `y` keeps the client's name; each suffix stays the hash of
+/// that entry's own full identity.
+#[tokio::test]
+async fn a_configured_entry_that_looks_temporary_keeps_its_whole_display_name() {
+    let env = Env::with_config(
+        |_, _| {},
+        |url, _| json!({"mcpServers":{"temporary:x:y":configuration(url, "one")}}),
+    )
+    .await;
+    env.remote.variants.store(4, Ordering::SeqCst);
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    ready_server(&session, "temporary:x:y").await;
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    let configured = request
+        .tools
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|tool| {
+            tool.metadata.as_ref().is_some_and(|metadata| {
+                metadata.mcp_server_id.as_deref() == Some("temporary:x:y")
+                    && metadata.mcp_original_tool_name.as_deref() == Some("ping")
+            })
+        })
+        .expect("the configured ping tool")
+        .clone();
+    assert_eq!(
+        configured.name,
+        dim_agent_capabilities::mcp_names::mint("temporary:x:y", "temporary:x:y", "ping"),
+        "the configured entry publishes its whole id"
+    );
+    assert!(
+        configured.name.starts_with("mcp_temporary_x_y_ping_h"),
+        "{}",
+        configured.name
+    );
+
+    let binding = uuid::Uuid::new_v4().to_string();
+    temporary(
+        &session,
+        "session.mcp_temporary.attach",
+        json!({"bindingId":binding,"servers":{"y":configuration(&env.url,"temporary")}}),
+    )
+    .await
+    .unwrap();
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    let native_id = format!("temporary:{binding}:y");
+    let bound = request
+        .tools
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|tool| {
+            tool.metadata.as_ref().is_some_and(|metadata| {
+                metadata.mcp_server_id.as_deref() == Some(&native_id)
+                    && metadata.mcp_original_tool_name.as_deref() == Some("ping")
+            })
+        })
+        .expect("the bound ping tool")
+        .clone();
+    assert_eq!(
+        bound.name,
+        dim_agent_capabilities::mcp_names::mint("y", &native_id, "ping"),
+        "the temporary binding publishes the client's server name"
+    );
+    assert!(bound.name.starts_with("mcp_y_ping_h"), "{}", bound.name);
+    let suffix = |name: &str| name.rsplit_once('_').unwrap().1.to_owned();
+    assert_ne!(
+        suffix(&configured.name),
+        suffix(&bound.name),
+        "each name hashes its own full identity"
     );
     env.close().await;
 }

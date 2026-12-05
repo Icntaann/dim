@@ -43,8 +43,9 @@ Each one maps onto Agents' existing Session creation and admission (`AgentIndex`
 - **Launch.** `launch` creates a non-interactive Session. Its permission policy is the request capped by the
   starter branch's current policy, which is the `PermissionState` folded from `permission/changed` facts. Without a
   starter, the bound is the host's Session defaults and a request that names no policy is read-only. The cap matches
-  spellings exactly. A rule written before the readable minting still meets the tool through the legacy alias at
-  admission, in the child as in the starter, and never meets a contribution that merely occupies the spelling.
+  spellings exactly. A grant written before the readable minting still meets the tool through the legacy alias at
+  admission, in the child as in the starter, and never meets a contribution that merely occupies the spelling; an
+  explicit deny keeps its literal name, so it still matches a registration that literally occupies that spelling.
   Agents applies the cap before creation, through `SessionConfig.permission_policy`.
 - **Input.** Input is the line's own operation, `timelineContext.input`, reached through `sessions.call`
   ([#2027](https://github.com/arcships/dim/issues/2027)). It commits `input/message` and replies

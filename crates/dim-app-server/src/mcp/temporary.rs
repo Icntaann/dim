@@ -419,7 +419,11 @@ impl DynPlugin for BindingPlugin {
                 let service = ctx.get_at(&key).ok_or_else(|| {
                     ErrorKind::PluginFailed("Temporary MCP server did not publish".into())
                 })?;
-                connections.push((id, Arc::new(McpConnection::temporary(service))));
+                connections.push((
+                    id,
+                    name.clone(),
+                    Arc::new(McpConnection::temporary(service)),
+                ));
             }
             let (ready, changed, ctx, session) = (
                 self.ready.clone(),
@@ -436,7 +440,9 @@ impl DynPlugin for BindingPlugin {
                     }
                     let mut watches: Vec<_> = connections
                         .iter()
-                        .map(|(_, connection)| (connection.subscribe(), connection.tool_changes()))
+                        .map(|(_, _, connection)| {
+                            (connection.subscribe(), connection.tool_changes())
+                        })
                         .collect();
                     let mut previous = None;
                     loop {
@@ -447,7 +453,7 @@ impl DynPlugin for BindingPlugin {
                         let lists = try_join_all(
                             connections
                                 .iter()
-                                .map(|(_, connection)| connection.tools(&stop)),
+                                .map(|(_, _, connection)| connection.tools(&stop)),
                         )
                         .await
                         .map_err(|error| failed_because(&error))?;
@@ -455,7 +461,7 @@ impl DynPlugin for BindingPlugin {
                             let next = connections
                                 .iter()
                                 .zip(&lists)
-                                .map(|((id, connection), tools)| {
+                                .map(|((id, display_server, connection), tools)| {
                                     Arc::new(ToolSourceSet {
                                         key: format!("{prefix}:{id}"),
                                         version: uuid::Uuid::new_v4().to_string(),
@@ -463,6 +469,7 @@ impl DynPlugin for BindingPlugin {
                                             .iter()
                                             .map(|tool| {
                                                 contribution(
+                                                    display_server,
                                                     id,
                                                     tool,
                                                     connection.clone(),
