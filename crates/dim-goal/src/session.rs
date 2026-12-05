@@ -4,7 +4,7 @@
 //! reads Goal's state to admit a change. `get` queries the committed Goal fields
 //! independently of the transcript window.
 
-use crate::branch::{Change, TextError};
+use crate::branch::{Change, GoalLineFailure, TextError};
 use crate::text;
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
@@ -252,6 +252,12 @@ async fn goal_line(
             RouteError::NoService { service } if service == "goalLine" => {
                 AgentError::Reloading("Goal".into())
             }
+            RouteError::Owner {
+                data: Some(data), ..
+            } => match serde_json::from_value::<GoalLineFailure>(*data) {
+                Ok(failure) => failure.into_agent(),
+                Err(error) => AgentError::fault("goalLine", error.to_string()),
+            },
             error => AgentError::from(error),
         })
 }

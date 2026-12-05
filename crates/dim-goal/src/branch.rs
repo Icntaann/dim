@@ -138,43 +138,120 @@ pub struct GoalLine {
     owner: Arc<Owner>,
 }
 
-/// What `goalLine` answers when the owner refuses a call: the kind the route
-/// rebuilds and the message the owner wrote. The bridge carries an error's
-/// formatted line and its debug tag; a formatted message would state its
-/// prefix again when the route rebuilds the kind (#2607).
-pub struct GoalLineFailure {
-    code: &'static str,
-    message: String,
+/// What `goalLine` answers when the owner refuses a call: the owner's
+/// `AgentError` as data, so the route restores the same error instead of
+/// rebuilding a kind from its text (#2607). `Framework` keeps a wrapped
+/// `AgentError` as data because the RPC unwraps it while `Display` keeps the
+/// `framework:` prefix.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum GoalLineFailure {
+    InvalidInput(String),
+    Closed(String),
+    UnknownBranch(String),
+    InputBlocked(String),
+    BranchEnded(String),
+    BranchRefused {
+        refusal: dim_agent_runtime::BranchRefusal,
+        message: String,
+    },
+    Storage(String),
+    StorageBusy(String),
+    PublicationUnknown(String),
+    Build(String),
+    Cancelled(String),
+    Reloading(String),
+    AmbiguousSubmission(String),
+    PartialSubmission(String),
+    Fault {
+        component: String,
+        message: String,
+    },
+    Framework {
+        message: String,
+        plugin: Option<Box<GoalLineFailure>>,
+    },
+    Multiple(Vec<GoalLineFailure>),
 }
 
 impl GoalLineFailure {
     fn of(error: AgentError) -> Self {
-        let (code, message) = match error {
-            AgentError::InvalidInput(message) => ("InvalidInput", message),
-            AgentError::Closed(message) => ("Closed", message),
-            AgentError::UnknownBranch(message) => ("UnknownBranch", message),
-            AgentError::BranchEnded(message) => ("BranchEnded", message),
-            AgentError::InputBlocked(message) => ("InputBlocked", message),
-            AgentError::PublicationUnknown(message) => ("PublicationUnknown", message),
-            AgentError::StorageBusy(message) => ("StorageBusy", message),
-            AgentError::Cancelled(message) => ("Cancelled", message),
-            AgentError::Reloading(message) => ("Reloading", message),
-            AgentError::AmbiguousSubmission(message) => ("AmbiguousSubmission", message),
-            other => ("Fault", other.to_string()),
-        };
-        Self { code, message }
+        match error {
+            AgentError::InvalidInput(message) => Self::InvalidInput(message),
+            AgentError::Closed(message) => Self::Closed(message),
+            AgentError::UnknownBranch(message) => Self::UnknownBranch(message),
+            AgentError::InputBlocked(message) => Self::InputBlocked(message),
+            AgentError::BranchEnded(message) => Self::BranchEnded(message),
+            AgentError::BranchRefused { refusal, message } => {
+                Self::BranchRefused { refusal, message }
+            }
+            AgentError::Storage(message) => Self::Storage(message),
+            AgentError::StorageBusy(message) => Self::StorageBusy(message),
+            AgentError::PublicationUnknown(message) => Self::PublicationUnknown(message),
+            AgentError::Build(message) => Self::Build(message),
+            AgentError::Cancelled(message) => Self::Cancelled(message),
+            AgentError::Reloading(message) => Self::Reloading(message),
+            AgentError::AmbiguousSubmission(message) => Self::AmbiguousSubmission(message),
+            AgentError::PartialSubmission(message) => Self::PartialSubmission(message),
+            AgentError::Fault { component, message } => Self::Fault { component, message },
+            AgentError::Framework(kind) => match kind.as_ref() {
+                rutis::host::ErrorKind::PluginFailed(source) => {
+                    match source.downcast_ref::<AgentError>() {
+                        Some(error) => Self::Framework {
+                            message: kind.to_string(),
+                            plugin: Some(Box::new(Self::of(error.clone()))),
+                        },
+                        None => Self::Framework {
+                            message: kind.to_string(),
+                            plugin: None,
+                        },
+                    }
+                }
+                _ => Self::Framework {
+                    message: kind.to_string(),
+                    plugin: None,
+                },
+            },
+            AgentError::Multiple(errors) => {
+                Self::Multiple(errors.into_iter().map(Self::of).collect())
+            }
+        }
     }
-}
 
-impl std::fmt::Debug for GoalLineFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.code)
+    pub(crate) fn into_agent(self) -> AgentError {
+        match self {
+            Self::InvalidInput(message) => AgentError::InvalidInput(message),
+            Self::Closed(message) => AgentError::Closed(message),
+            Self::UnknownBranch(message) => AgentError::UnknownBranch(message),
+            Self::InputBlocked(message) => AgentError::InputBlocked(message),
+            Self::BranchEnded(message) => AgentError::BranchEnded(message),
+            Self::BranchRefused { refusal, message } => {
+                AgentError::BranchRefused { refusal, message }
+            }
+            Self::Storage(message) => AgentError::Storage(message),
+            Self::StorageBusy(message) => AgentError::StorageBusy(message),
+            Self::PublicationUnknown(message) => AgentError::PublicationUnknown(message),
+            Self::Build(message) => AgentError::Build(message),
+            Self::Cancelled(message) => AgentError::Cancelled(message),
+            Self::Reloading(message) => AgentError::Reloading(message),
+            Self::AmbiguousSubmission(message) => AgentError::AmbiguousSubmission(message),
+            Self::PartialSubmission(message) => AgentError::PartialSubmission(message),
+            Self::Fault { component, message } => AgentError::Fault { component, message },
+            Self::Framework { message, plugin } => match plugin {
+                Some(plugin) => AgentError::Framework(Arc::new(
+                    rutis::host::ErrorKind::PluginFailed(Box::new(plugin.into_agent())),
+                )),
+                None => AgentError::fault("framework", message),
+            },
+            Self::Multiple(errors) => {
+                AgentError::Multiple(errors.into_iter().map(Self::into_agent).collect())
+            }
+        }
     }
 }
 
 impl std::fmt::Display for GoalLineFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+        std::fmt::Display::fmt(&self.clone().into_agent(), f)
     }
 }
 
