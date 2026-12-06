@@ -6,14 +6,13 @@ use crate::storage::{
 };
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, AgentError, BranchDirectoryState, TimelineStoreBinding,
-    testing::MinimalHost,
+    AgentBuilder, AgentConfig, BranchDirectoryState, TimelineStoreBinding, testing::MinimalHost,
 };
 use dim_agent_runtime::{StoredEvent, TimelineKey};
 use dim_agent_types::BranchEndedData;
 use dim_agent_types::{
     AgentEvent, BranchCreateAt, BranchCreateData, BranchSource, EventKind, InputMessageData,
-    ProviderToolData, ProviderToolOutput, RecoverySnapshot,
+    RecoverySnapshot,
 };
 
 async fn publish(store: &SqliteTimelineStore, key: &TimelineKey, kinds: Vec<EventKind>) {
@@ -689,10 +688,10 @@ async fn postgres_upgrades_a_format_two_store_written_before_the_title_step() {
         branch_id: "main".into(),
     };
     create_postgres_session(&pg, "format2").await;
-    let provider_tool = EventKind::ProviderTool(ProviderToolData {
+    let provider_tool = EventKind::ProviderTool(dim_agent_types::ProviderToolData {
         turn_id: "t1".into(),
         request_id: "r1".into(),
-        call: ProviderToolOutput {
+        call: dim_agent_types::ProviderToolOutput {
             call_id: "call-1".into(),
             name: "web_search".into(),
             input: serde_json::json!({"query": "rust"})
@@ -863,7 +862,10 @@ async fn postgres_upgrades_a_format_two_store_written_before_the_title_step() {
         .await
         .err()
         .expect("format 4 must be refused");
-    assert!(matches!(&error, AgentError::Storage(_)), "{error:?}");
+    assert!(
+        matches!(&error, dim_agent_runtime::AgentError::Storage(_)),
+        "{error:?}"
+    );
     assert!(
         error
             .to_string()
