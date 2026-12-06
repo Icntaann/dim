@@ -10486,6 +10486,161 @@ async fn a_format_57_store_is_migrated_by_the_title_marker_alone() {
         "a store a newer daemon wrote is refused"
     );
 }
+
+/// A `FORMAT` 58 store, as the daemon before the title step wrote it, is
+/// migrated in place by the v59 marker step (#2000): this daemon opens it,
+/// rewrites no business row, decodes the #1835 events it holds, and names the
+/// child line from the creation prompt a v58 daemon stored without a name.
+#[tokio::test]
+async fn a_format_58_store_written_before_the_title_step_upgrades_in_place() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("v58", &SessionConfig::default())
+        .await
+        .unwrap();
+    let provider_tool = EventKind::ProviderTool(ProviderToolData {
+        turn_id: "t1".into(),
+        request_id: "r1".into(),
+        call: ProviderToolOutput {
+            call_id: "call-1".into(),
+            name: "web_search".into(),
+            input: serde_json::json!({"query": "rust"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            output: serde_json::json!({"status": "completed"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            is_error: false,
+        },
+    });
+    append(
+        &store,
+        key("v58", "main"),
+        vec![
+            record(
+                1,
+                EventKind::InputMessage(InputMessageData::text("content", None)),
+            ),
+            record(
+                2,
+                EventKind::BranchCreate(BranchCreateData {
+                    at: BranchCreateAt::Sequence { sequence: 1 },
+                    source: BranchSource::Host {
+                        operation_id: "open".into(),
+                    },
+                    branch: "line".into(),
+                    prompt: "first line\nsecond line".into(),
+                    title: None,
+                }),
+            ),
+            record(3, provider_tool.clone()),
+        ],
+    )
+    .await
+    .unwrap();
+    append(
+        &store,
+        key("v58", "line"),
+        vec![
+            record(
+                1,
+                EventKind::BranchStart(BranchStartData {
+                    parent: Some("main".into()),
+                    create_event: Some(2),
+                }),
+            ),
+            record(
+                2,
+                EventKind::InputMessage(InputMessageData::text("work", None)),
+            ),
+        ],
+    )
+    .await
+    .unwrap();
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    // The store a v58 daemon wrote: marker 58 with its CHECK, and a directory
+    // row without the name the title step adds.
+    let connection = Connection::open(&database.0).unwrap();
+    connection
+        .execute_batch(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 58));
+             INSERT INTO agent_store_format VALUES (58);",
+        )
+        .unwrap();
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE timeline_branches SET info=json_remove(info,'$.title')
+                 WHERE session_id='v58' AND branch_id='line'",
+                [],
+            )
+            .unwrap(),
+        1,
+        "a v58 row carries no name"
+    );
+    let facts = rows(&connection, "timeline_events");
+    let business: Vec<_> = BUSINESS_TABLES
+        .iter()
+        .map(|table| (*table, rows(&connection, table)))
+        .collect();
+    assert_eq!(marker(&connection), [58]);
+    drop(connection);
+
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert_eq!(db.upgraded_from(), Some(58), "the title marker step ran");
+    db.close().await.unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
+    assert_eq!(
+        rows(&connection, "timeline_events"),
+        facts,
+        "a marker-only step rewrites no event"
+    );
+    for (table, expected) in &business {
+        assert_eq!(
+            rows(&connection, table),
+            *expected,
+            "a marker-only step rewrites no business row in {table}"
+        );
+    }
+    drop(connection);
+
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let main = store.read(&key("v58", "main"), 1..=3).await.unwrap();
+    assert_eq!(main[2].event.kind, provider_tool);
+    let EventKind::BranchCreate(create) = &main[1].event.kind else {
+        panic!("the creation reads back");
+    };
+    assert_eq!(create.title, None);
+    assert_eq!(create.prompt, "first line\nsecond line");
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_agent_capabilities::defaults::mock_hosts(&mut builder);
+    dim_agent_capabilities::defaults::install(&mut builder);
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = agent
+        .restore_session("v58".into(), Default::default())
+        .await
+        .unwrap();
+    let line = session
+        .directory()
+        .into_iter()
+        .find(|entry| entry.info.id == "line")
+        .expect("the open line is kept");
+    assert_eq!(line.info.title.as_deref(), Some("first line"));
+    agent.close().await.unwrap();
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
 /// A `FORMAT` 53 store is migrated in place by the v54 marker-only step
 /// (#2235 PR 1b): this daemon opens it and rewrites only the marker, no
 /// business row moves (design §15, §20.28).

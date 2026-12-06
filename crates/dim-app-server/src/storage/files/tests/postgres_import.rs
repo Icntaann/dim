@@ -6,13 +6,14 @@ use crate::storage::{
 };
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, BranchDirectoryState, TimelineStoreBinding, testing::MinimalHost,
+    AgentBuilder, AgentConfig, AgentError, BranchDirectoryState, TimelineStoreBinding,
+    testing::MinimalHost,
 };
 use dim_agent_runtime::{StoredEvent, TimelineKey};
 use dim_agent_types::BranchEndedData;
 use dim_agent_types::{
     AgentEvent, BranchCreateAt, BranchCreateData, BranchSource, EventKind, InputMessageData,
-    RecoverySnapshot,
+    ProviderToolData, ProviderToolOutput, RecoverySnapshot,
 };
 
 async fn publish(store: &SqliteTimelineStore, key: &TimelineKey, kinds: Vec<EventKind>) {
@@ -669,6 +670,214 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
     drop(reopened);
 }
 
+/// #2550: a format 2 store, as the daemon before the title step wrote it,
+/// opens on this daemon. The title column and its CHECK arrive, every child
+/// line is named from the creation a v2 daemon stored untitled, the #1835
+/// events it holds read back unchanged, and a failed backfill leaves the store
+/// as it was, so the same store upgrades on the next open.
+///
+/// The fixture is main's format 2: `schema.sql` at that step has no `title`
+/// column and records marker 2 (main's `postgres.rs:133`); the downgrade below
+/// removes exactly what this daemon's format 3 adds, so the upgrade runs the
+/// 2-to-3 step alone rather than through a format 1 store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
+async fn postgres_upgrades_a_format_two_store_written_before_the_title_step() {
+    let (pg, schema, url) = schema_fixture("format2").await;
+    let main = TimelineKey {
+        session_id: "format2".into(),
+        branch_id: "main".into(),
+    };
+    create_postgres_session(&pg, "format2").await;
+    let provider_tool = EventKind::ProviderTool(ProviderToolData {
+        turn_id: "t1".into(),
+        request_id: "r1".into(),
+        call: ProviderToolOutput {
+            call_id: "call-1".into(),
+            name: "web_search".into(),
+            input: serde_json::json!({"query": "rust"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            output: serde_json::json!({"status": "completed"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            is_error: false,
+        },
+    });
+    append_postgres(
+        &pg,
+        &main,
+        vec![
+            input_event(),
+            untitled_create(1, "line-a", "first line\nsecond line"),
+            untitled_create(1, "line-b", "另一个名字\nsecond line"),
+            untitled_create(1, "line-c", "third line"),
+            provider_tool.clone(),
+        ],
+    )
+    .await;
+    let store_id = pg.store_id().to_owned();
+    let timeline = PostgresTimelineStore::new(pg.clone());
+    let old_history = timeline.read_page(&main, 0, 100, 5).await.unwrap();
+    timeline.shutdown().await.unwrap();
+    drop(timeline);
+    pg.client()
+        .await
+        .unwrap()
+        .batch_execute(
+            "ALTER TABLE timeline_branches DROP COLUMN title;
+             UPDATE dim_store_format SET version=2",
+        )
+        .await
+        .unwrap();
+    let client = pg.client().await.unwrap();
+    assert_eq!(store_format_version(&client).await, 2);
+    assert_eq!(
+        title_column_count(&client).await,
+        0,
+        "a format 2 store has no title column"
+    );
+    let (session, branch, sequence, source, body): (String, String, i64, i16, Vec<u8>) = {
+        let row = client
+            .query_one(
+                "SELECT p.session_id,p.branch_id,p.sequence,p.source,p.body
+                 FROM timeline_payloads p JOIN timeline_events e
+                   ON e.session_id=p.session_id AND e.branch_id=p.branch_id AND e.sequence=p.sequence
+                 WHERE e.kind='branch/create' AND e.session_id='format2' AND p.sequence=4",
+                &[],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4))
+    };
+    client
+        .execute(
+            "DELETE FROM timeline_payloads WHERE session_id=$1 AND branch_id=$2 AND sequence=$3 AND source=$4",
+            &[&session, &branch, &sequence, &source],
+        )
+        .await
+        .unwrap();
+    drop(client);
+    drop(pg);
+
+    let error = PostgresStorage::open(&url)
+        .await
+        .err()
+        .expect("a child without its creation body aborts the upgrade");
+    assert!(error.to_string().contains("without its branch/create fact"));
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let task = tokio::spawn(connection);
+    assert_eq!(
+        store_format_version(&client).await,
+        2,
+        "a failed backfill publishes no marker"
+    );
+    assert_eq!(
+        title_column_count(&client).await,
+        0,
+        "a failed backfill adds no column"
+    );
+    client
+        .execute(
+            "INSERT INTO timeline_payloads(session_id,branch_id,sequence,source,body) VALUES($1,$2,$3,$4,$5)",
+            &[&session, &branch, &sequence, &source, &body],
+        )
+        .await
+        .unwrap();
+    drop(client);
+    task.await.unwrap().unwrap();
+
+    let upgraded = PostgresStorage::open(&url).await.unwrap();
+    assert_eq!(upgraded.store_id(), store_id);
+    let timeline = PostgresTimelineStore::new(upgraded.clone());
+    let lines = timeline.branches("format2").await.unwrap();
+    for (line, title) in [
+        ("line-a", "first line"),
+        ("line-b", "另一个名字"),
+        ("line-c", "third line"),
+    ] {
+        assert_eq!(directory_title(&lines, line).as_deref(), Some(title));
+    }
+    let client = upgraded.client().await.unwrap();
+    assert_eq!(store_format_version(&client).await, 3);
+    assert_eq!(title_column_count(&client).await, 1);
+    let check: String = client
+        .query_one(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint
+             WHERE conrelid='timeline_branches'::regclass AND conname='timeline_branches_title'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(check.contains("branch_id"), "{check}");
+    assert!(check.contains("title IS NULL"), "{check}");
+    let history = timeline.read_page(&main, 0, 100, 5).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&history).unwrap(),
+        serde_json::to_value(&old_history).unwrap(),
+        "the upgrade keeps every id and fact"
+    );
+    let read_tool = history
+        .iter()
+        .find(|record| matches!(&record.event.kind, EventKind::ProviderTool(_)))
+        .expect("the #1835 event reads back");
+    assert_eq!(read_tool.event.kind, provider_tool);
+    timeline.shutdown().await.unwrap();
+    drop(timeline);
+    let corrupted = client
+        .execute(
+            "UPDATE timeline_payloads p SET body=convert_to('{}','UTF8')
+             FROM timeline_events e
+             WHERE p.session_id=e.session_id AND p.branch_id=e.branch_id AND p.sequence=e.sequence
+               AND e.kind='branch/create' AND e.session_id='format2'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(corrupted as usize, 3, "every creation body is unreadable");
+    drop(client);
+    drop(upgraded);
+
+    let reopened = PostgresStorage::open(&url).await.unwrap();
+    assert_eq!(reopened.store_id(), store_id);
+    let timeline = PostgresTimelineStore::new(reopened.clone());
+    let lines = timeline.branches("format2").await.unwrap();
+    assert_eq!(
+        directory_title(&lines, "line-b").as_deref(),
+        Some("另一个名字"),
+        "a second open reads the backfilled names and no creation body"
+    );
+    timeline.shutdown().await.unwrap();
+    drop(timeline);
+    let client = reopened.client().await.unwrap();
+    client
+        .batch_execute("UPDATE dim_store_format SET version=4")
+        .await
+        .unwrap();
+    let error = PostgresStorage::open(&url)
+        .await
+        .err()
+        .expect("format 4 must be refused");
+    assert!(matches!(&error, AgentError::Storage(_)), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported PostgreSQL Session store format v4"),
+        "{error}"
+    );
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    drop(client);
+    drop(reopened);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
 async fn a_format_one_line_is_named_by_its_prompt_on_a_cold_restore() {
@@ -736,6 +945,27 @@ async fn a_format_one_line_is_named_by_its_prompt_on_a_cold_restore() {
         .await
         .unwrap();
     drop(upgraded);
+}
+
+async fn store_format_version(client: &tokio_postgres::Client) -> i32 {
+    client
+        .query_one("SELECT version FROM dim_store_format WHERE singleton", &[])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+async fn title_column_count(client: &tokio_postgres::Client) -> i64 {
+    client
+        .query_one(
+            "SELECT count(*) FROM information_schema.columns
+             WHERE table_schema=current_schema() AND table_name='timeline_branches'
+               AND column_name='title'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0)
 }
 
 /// The directory name of `line`, as a PostgreSQL store read it back.
