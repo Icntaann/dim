@@ -101,6 +101,100 @@ async fn started(client: &mut Client, id: u64) {
     }
 }
 
+fn managed_config(home: &std::path::Path, parts: SessionTypeScriptConfig) -> ServerConfig {
+    ServerConfig {
+        product_home: Some(home.to_owned()),
+        target_home: Some(home.join("rust")),
+        database_path: Some(home.join("store.sqlite")),
+        session_typescript: Some(parts),
+        ..Default::default()
+    }
+}
+
+fn source_repository(home: &std::path::Path) -> PathBuf {
+    let repo = home.join("source");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "base",
+    ]);
+    repo
+}
+
+/// A real Node process plugin returns the documented `{result, discard}` object
+/// through `managedWorktrees.create`; the result and branch cross back.
+
+/// A real Node plugin reads the same `storageReport` the public client gets
+/// from `storage.report` on one temporary database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_storage_report_matches_the_plugin_face() {
+    let home = home();
+    std::fs::create_dir_all(&home).unwrap();
+    let mut parts = session_typescript::fixture();
+    parts.rows = vec![json!({
+        "id": "storage-report",
+        "name": parts.anchor.parent().unwrap().join("fixtures/storage-report.ts"),
+        "provides": {},
+        "config": {},
+    })];
+    let (server, _, _) = session_typescript::start(managed_config(&home, parts)).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let plugin = files_available(&mut client, "storagereportprobe.report", json!({})).await;
+    let native = client.rpc("storage.report", json!({})).await;
+    assert_ok(&native);
+    assert_eq!(plugin, native["result"]);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_managed_worktree_callback_returns_result() {
+    let home = home();
+    std::fs::create_dir_all(&home).unwrap();
+    let repo = source_repository(&home);
+    let mut parts = session_typescript::fixture();
+    parts.rows = vec![json!({
+        "id": "managed",
+        "name": parts.anchor.parent().unwrap().join("fixtures/managed-worktrees.ts"),
+        "provides": {},
+        "config": {"source": repo},
+    })];
+    let (server, _, _) = session_typescript::start(managed_config(&home, parts)).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = files_available(&mut client, "managedprobe.create", json!({})).await;
+    assert_eq!(created["result"], "fixture-ok");
+    assert!(
+        created["branch"]
+            .as_str()
+            .is_some_and(|branch| branch.starts_with("dim/")),
+        "{created}"
+    );
+    let discards = files_available(&mut client, "managedprobe.discards", json!({})).await;
+    assert_eq!(discards, 0);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_public_plugin_files_process_storage_and_caller_cancel() {
