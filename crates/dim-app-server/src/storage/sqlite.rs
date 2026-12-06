@@ -1,4 +1,4 @@
-use super::{files::FileRecords, reclaim::Reclaimed};
+use super::reclaim::Reclaimed;
 use dim_agent_runtime::{AgentError, Result, panic_message};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use rutis::host::{CtxHost, ErrorKind};
@@ -2990,355 +2990,29 @@ impl SqliteStorage {
     }
 }
 
-struct SqliteDispatch(Arc<SqliteStorage>);
+struct SqliteFace(Arc<SqliteStorage>);
 
-impl HostDispatch for SqliteDispatch {
+impl HostDispatch for SqliteFace {
     fn methods(&self) -> Option<serde_json::Value> {
-        Some(
-            serde_json::json!({"batchEnd":"async","batchEndAt":"async","createSession":"async","sessionConfig":"async","branches":"async","head":"async","commitTimelineRound":"async","storageReport":"async","readUser":"async","importUserIfAbsent":"async","replaceUser":"async","agents":"async","owners":"async","save":"async","delete":"async","members":"async","ledMembers":"async","ownedAgents":"async","memberSessions":"async","agentOwner":"async","unfinishedOwned":"async","readSelection":"async","writeSelection":"async","readPreferences":"async","reserveFile":"async","commitFile":"async","abandonFile":"async","ownsFile":"async","ownsOutput":"async","ownedPaths":"async","registerOutput":"async"}),
-        )
+        Some(serde_json::json!({"storageReport":"async"}))
     }
-
     fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
+        if method != "storageReport" {
+            return Err(BridgeError::value(format!(
+                "unknown sqliteStorage method {method}"
+            )));
+        }
         let [request]: [serde_json::Value; 1] = serde_json::from_value(args.json()?)
             .map_err(|error| BridgeError::value(error.to_string()))?;
-        if !request.is_object() {
+        if !request.as_object().is_some_and(|object| object.is_empty()) {
             return Err(BridgeError::value(
-                "sqliteStorage request must be an object",
+                "sqliteStorage request must be an empty object",
             ));
         }
-        #[derive(Deserialize)]
-        #[serde(
-            tag = "method",
-            content = "request",
-            rename_all = "camelCase",
-            deny_unknown_fields
-        )]
-        enum Request {
-            BatchEnd(dim_agent_runtime::TimelinePositionRequest),
-            BatchEndAt(dim_agent_runtime::TimelinePositionRequest),
-            CreateSession(Box<dim_agent_runtime::TimelineCreateRequest>),
-            SessionConfig(dim_agent_runtime::TimelineSessionRequest),
-            Branches(dim_agent_runtime::TimelineSessionRequest),
-            Head(dim_agent_runtime::TimelineKey),
-            CommitTimelineRound {
-                batches: Vec<dim_agent_runtime::TimelineAppend>,
-            },
-            #[serde(rename_all = "camelCase")]
-            AbandonFile {
-                file_id: String,
-                generation: String,
-            },
-            #[serde(rename_all = "camelCase")]
-            CommitFile {
-                session_id: String,
-                file_id: String,
-                generation: String,
-            },
-            #[serde(rename_all = "camelCase")]
-            ReserveFile {
-                session_id: String,
-                file_id: String,
-                generation: String,
-            },
-            #[serde(rename_all = "camelCase")]
-            OwnsFile {
-                session_id: String,
-                file_id: String,
-            },
-            #[serde(rename_all = "camelCase")]
-            OwnsOutput {
-                session_id: String,
-                path: String,
-            },
-            #[serde(rename_all = "camelCase")]
-            OwnedPaths {
-                session_id: String,
-            },
-            #[serde(rename_all = "camelCase")]
-            RegisterOutput {
-                session_id: String,
-                path: String,
-            },
-
-            ReadSelection {
-                scope: String,
-            },
-            #[serde(rename_all = "camelCase")]
-            WriteSelection {
-                scope: String,
-                expected_version: Option<u32>,
-                selection: dim_agent_types::ModelId,
-            },
-            #[serde(rename_all = "camelCase")]
-            ReadPreferences {
-                provider_id: String,
-                model_id: String,
-            },
-            Agents {},
-            Owners {},
-            Save {
-                id: String,
-                profile: dim_agent_types::AgentProfile,
-                default: bool,
-                owner: Option<String>,
-            },
-            Delete {
-                id: String,
-            },
-            Members {},
-            LedMembers {
-                leader: String,
-            },
-            OwnedAgents {
-                owner: String,
-            },
-            MemberSessions {
-                agent: String,
-            },
-            AgentOwner {
-                agent: String,
-            },
-            UnfinishedOwned {},
-            StorageReport {},
-            ReadUser {
-                source: String,
-            },
-            ImportUserIfAbsent(ImportUser),
-            ReplaceUser(ReplaceUser),
-        }
-        let request =
-            serde_json::from_value(serde_json::json!({"method":method,"request":request}))
-                .map_err(|error| BridgeError::value(error.to_string()))?;
         let db = self.0.clone();
         Ok(BridgeValue::cancellable_future(async move {
-            let value = match request {
-                Request::BatchEnd(p) => {
-                    db.batch_end(
-                        dim_agent_runtime::TimelineKey {
-                            session_id: p.session_id,
-                            branch_id: p.branch_id,
-                        },
-                        p.sequence,
-                    )
-                    .await
-                    .map_err(dim_agent_runtime::timeline_store_failure)?;
-                    serde_json::json!({})
-                }
-                Request::BatchEndAt(p) => {
-                    let sequence = db
-                        .batch_end_at(
-                            dim_agent_runtime::TimelineKey {
-                                session_id: p.session_id,
-                                branch_id: p.branch_id,
-                            },
-                            p.sequence,
-                        )
-                        .await
-                        .map_err(dim_agent_runtime::timeline_store_failure)?;
-                    serde_json::json!({"sequence":sequence})
-                }
-                Request::CreateSession(p) => {
-                    db.create_session(p.session_id, p.config)
-                        .await
-                        .map_err(dim_agent_runtime::timeline_store_failure)?;
-                    serde_json::json!({})
-                }
-                Request::SessionConfig(p) => {
-                    serde_json::json!({"config":db.session_config(p.session_id).await.map_err(dim_agent_runtime::timeline_store_failure)?})
-                }
-                Request::Branches(p) => {
-                    serde_json::json!({"branches":db.branches(p.session_id).await.map_err(dim_agent_runtime::timeline_store_failure)?})
-                }
-                Request::Head(key) => {
-                    serde_json::json!({"sequence":db.head(key).await.map_err(dim_agent_runtime::timeline_store_failure)?})
-                }
-                Request::CommitTimelineRound { batches } => {
-                    let operation = db.admit().map_err(storage_failure)?;
-                    let sessions = tokio::task::spawn_blocking(move || {
-                        let batches: Vec<super::timeline::TimelineBatch> =
-                            batches.into_iter().map(Into::into).collect();
-                        let outcomes = operation.0.commit_timeline_round(
-                            batches.iter(),
-                            super::codec::CONTENT_BUDGET,
-                            true,
-                            #[cfg(feature = "testing")]
-                            None,
-                        );
-                        operation.0.checkpoint();
-                        outcomes
-                            .into_iter()
-                            .map(|(session, result)| {
-                                let result = result.map_err(dim_agent_runtime::CommitFailure::from);
-                                serde_json::json!({"sessionId":session,"result":result})
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .await
-                    .map_err(|failure| storage_failure(storage(failure)))?;
-                    serde_json::json!({"sessions":sessions})
-                }
-                Request::AbandonFile {
-                    file_id,
-                    generation,
-                } => serde_json::json!(
-                    db.abandon_file(file_id, generation)
-                        .await
-                        .map_err(storage_failure)?
-                ),
-                Request::CommitFile {
-                    session_id,
-                    file_id,
-                    generation,
-                } => serde_json::json!(
-                    db.commit_file(session_id, file_id, generation)
-                        .await
-                        .map_err(storage_failure)?
-                ),
-                Request::ReserveFile {
-                    session_id,
-                    file_id,
-                    generation,
-                } => serde_json::json!(
-                    db.reserve_file(session_id, file_id, generation)
-                        .await
-                        .map_err(storage_failure)?
-                ),
-                Request::ReadSelection { scope } => {
-                    serde_json::json!(db.read_selection(scope).await.map_err(storage_failure)?)
-                }
-                Request::OwnsFile {
-                    session_id,
-                    file_id,
-                } => serde_json::json!(
-                    db.owns_file(session_id, file_id)
-                        .await
-                        .map_err(storage_failure)?
-                ),
-                Request::OwnsOutput { session_id, path } => serde_json::json!(
-                    db.owns_output(session_id, path)
-                        .await
-                        .map_err(storage_failure)?
-                ),
-                Request::OwnedPaths { session_id } => {
-                    serde_json::json!(db.owned_paths(session_id).await.map_err(storage_failure)?)
-                }
-                Request::RegisterOutput { session_id, path } => serde_json::json!(
-                    db.register_output(session_id, path)
-                        .await
-                        .map_err(storage_failure)?
-                ),
-                Request::ReadPreferences {
-                    provider_id,
-                    model_id,
-                } => serde_json::json!(
-                    db.read_preferences(provider_id, model_id)
-                        .await
-                        .map_err(storage_failure)?
-                ),
-                Request::WriteSelection {
-                    scope,
-                    expected_version,
-                    selection,
-                } => {
-                    let saved = db
-                        .write_selection(scope, expected_version, selection)
-                        .await
-                        .map_err(|error| {
-                            let code =
-                                if matches!(error, crate::provider::ProviderError::Conflict(_)) {
-                                    "conflict"
-                                } else {
-                                    "storage_unavailable"
-                                };
-                            rutis_bridge::exports::failure(
-                                "StorageError",
-                                code,
-                                error.to_string(),
-                                None,
-                            )
-                        })?;
-                    serde_json::json!(saved)
-                }
-                Request::Agents {} => {
-                    serde_json::json!(db.agents().await.map_err(storage_failure)?)
-                }
-                Request::Owners {} => {
-                    serde_json::json!(db.owners().await.map_err(storage_failure)?)
-                }
-                Request::Save {
-                    id,
-                    profile,
-                    default,
-                    owner,
-                } => {
-                    db.save(&id, &profile, default, owner.as_deref())
-                        .await
-                        .map_err(storage_failure)?;
-                    return Ok(BridgeValue::Undefined);
-                }
-                Request::Delete { id } => {
-                    db.delete(&id).await.map_err(storage_failure)?;
-                    return Ok(BridgeValue::Undefined);
-                }
-                Request::Members {} => {
-                    serde_json::json!(db.members().await.map_err(storage_failure)?)
-                }
-                Request::LedMembers { leader } => {
-                    serde_json::json!(db.led_members(&leader).await.map_err(storage_failure)?)
-                }
-                Request::OwnedAgents { owner } => {
-                    serde_json::json!(db.owned_agents(&owner).await.map_err(storage_failure)?)
-                }
-                Request::MemberSessions { agent } => {
-                    serde_json::json!(db.member_sessions(&agent).await.map_err(storage_failure)?)
-                }
-                Request::AgentOwner { agent } => {
-                    serde_json::json!(db.agent_owner(&agent).await.map_err(storage_failure)?)
-                }
-                Request::UnfinishedOwned {} => {
-                    serde_json::json!(db.unfinished_owned().await.map_err(storage_failure)?)
-                }
-                Request::StorageReport {} => {
-                    serde_json::json!(db.storage_report().await.map_err(storage_failure)?)
-                }
-                Request::ReadUser { source } => {
-                    serde_json::json!(db.read_user(source).await.map_err(storage_failure)?)
-                }
-                Request::ReplaceUser(request) => {
-                    let cancel = CancellationToken::new();
-                    let _guard = cancel.clone().drop_guard();
-                    let version = db
-                        .replace_user(request, cancel.clone(), cancel)
-                        .await
-                        .map_err(storage_failure)?
-                        .map_err(|error| {
-                            let code = match &error {
-                                UserWriteError::Missing => "missing",
-                                UserWriteError::Conflict => "conflict",
-                                UserWriteError::Overflow => "overflow",
-                                UserWriteError::Rejected(_) => "user_only_field",
-                            };
-                            rutis_bridge::exports::failure(
-                                "StorageError",
-                                code,
-                                error.to_string(),
-                                None,
-                            )
-                        })?;
-                    serde_json::json!({"version":version})
-                }
-                Request::ImportUserIfAbsent(request) => {
-                    let cancel = CancellationToken::new();
-                    let _guard = cancel.clone().drop_guard();
-                    serde_json::json!(
-                        db.import_user_if_absent(request, cancel.clone(), cancel)
-                            .await
-                            .map_err(storage_failure)?
-                    )
-                }
-            };
-            Ok(value.into())
+            let report = db.storage_report().await.map_err(storage_failure)?;
+            Ok(serde_json::json!(report).into())
         }))
     }
 }
@@ -3425,7 +3099,7 @@ impl Plugin for SqliteStoragePlugin {
         }
         ctx.provide_at(
             host_key("sqliteStorage"),
-            Arc::new(SqliteDispatch(storage.clone())) as Arc<dyn HostDispatch>,
+            Arc::new(SqliteFace(storage.clone())) as Arc<dyn HostDispatch>,
         )?;
         ctx.provide_as::<SqliteStorage>(storage)?;
         Ok(())

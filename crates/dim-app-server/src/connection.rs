@@ -2313,7 +2313,28 @@ impl Connection {
                 ));
             }
         };
-        let managed = rpc.ctx.get::<crate::worktrees::ManagedWorktrees>();
+        let retain = startup_admission.is_some() || source.is_some();
+        let provider = rpc.ctx.get::<crate::provider::ProviderService>();
+        let finish = move |session: Session| -> BoxFuture<
+            'static,
+            Result<(), crate::agents::CreateSessionError>,
+        > {
+            let provider = provider.clone();
+            let _source = source;
+            Box::pin(async move {
+                if !retain {
+                    return Ok(());
+                }
+                let provider = provider
+                    .ok_or_else(|| crate::agents::CreateSessionError::Rpc(RpcError::reloading()))?;
+                provider
+                    .retain_startup(&session, &session.config().model)
+                    .map_err(|error| {
+                        crate::agents::CreateSessionError::Rpc(provider_error(error))
+                    })?;
+                Ok(())
+            })
+        };
         let (session, worktree) = rpc
             .index
             .create_with_worktree(
@@ -2322,31 +2343,10 @@ impl Connection {
                 self.protocol_version(),
                 origin,
                 params.worktree,
-                &self.closed,
                 None,
+                finish,
             )
             .await?;
-        if startup_admission.is_some() || source.is_some() {
-            let retained = rpc
-                .ctx
-                .get::<crate::provider::ProviderService>()
-                .ok_or_else(RpcError::reloading)
-                .and_then(|provider| {
-                    provider
-                        .retain_startup(&session, &session.config().model)
-                        .map_err(provider_error)
-                });
-            if let Err(error) = retained {
-                rpc.index
-                    .delete(session.id())
-                    .await
-                    .map_err(RpcError::from)?;
-                if let (Some(created), Some(managed)) = (&worktree, &managed) {
-                    managed.discard(created, &self.closed).await;
-                }
-                return Err(error);
-            }
-        }
         rpc.index.retain_versions();
         Ok(Reply::Create(CreateResult {
             session_id: session.id().to_owned(),
@@ -2359,7 +2359,7 @@ impl Connection {
                 session.config().model.metadata.as_ref(),
             ),
             sequence: rpc_line(rpc.index.as_ref(), session.id(), ROOT_BRANCH_ID)?.sequence(),
-            worktree: worktree.as_ref().map(|created| created.reply()),
+            worktree,
             auto_compact_window_elevation,
         }))
     }

@@ -43,9 +43,6 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 /// One file's limit: a put is one message, and storage holds it in memory.
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 
-/// The `sessionFiles` service of one SessionStore generation.
-#[derive(Clone)]
-pub(super) struct SessionFiles(Arc<Files>);
 #[async_trait::async_trait]
 pub(super) trait FileRecords: Send + Sync {
     async fn reserve_file(
@@ -71,8 +68,10 @@ pub(super) trait FileRecords: Send + Sync {
     async fn recorded_files(&self, names: Vec<OsString>) -> StoreResult<Vec<bool>>;
 }
 
-struct Files {
-    db: Box<dyn FileRecords>,
+/// The `sessionFiles` service of one SessionStore generation.
+#[derive(Clone)]
+pub(super) struct Files {
+    db: Arc<dyn FileRecords>,
     database_path: PathBuf,
     /// SessionStore's own context: each call reads the node's FileStorage,
     /// so a FileStorage reload reloads nothing above it.
@@ -88,8 +87,8 @@ struct Files {
     /// A sweep of this generation reached every row and entry. Until then
     /// every put schedules one, so a sweep stopped by an unavailable node is
     /// retried by the next put.
-    swept: AtomicBool,
-    admission: Mutex<()>,
+    swept: Arc<AtomicBool>,
+    admission: Arc<Mutex<()>>,
     stopping: CancellationToken,
     tasks: TaskTracker,
 }
@@ -259,15 +258,15 @@ pub(super) fn release(connection: &Connection, session_id: &str) -> rusqlite::Re
     )
 }
 
-impl SessionFiles {
+impl Files {
     #[cfg(feature = "testing")]
     pub(super) fn generation(&self) -> &str {
-        &self.0.generation
+        &self.generation
     }
 
     pub(super) fn new(db: Arc<SqliteStorage>, ctx: Ctx, root: usize, sweep: Arc<Notify>) -> Self {
         let path = db.path.clone();
-        Self::with_records(path, Box::new(db), ctx, root, sweep)
+        Self::with_records(path, Arc::new(db), ctx, root, sweep)
     }
 
     pub(super) fn with_postgres(
@@ -277,12 +276,12 @@ impl SessionFiles {
         root: usize,
         sweep: Arc<Notify>,
     ) -> Self {
-        Self::with_records(db.path.clone(), Box::new(pg), ctx, root, sweep)
+        Self::with_records(db.path.clone(), Arc::new(pg), ctx, root, sweep)
     }
 
     fn with_records(
         database_path: PathBuf,
-        db: Box<dyn FileRecords>,
+        db: Arc<dyn FileRecords>,
         ctx: Ctx,
         root: usize,
         sweep: Arc<Notify>,
@@ -292,7 +291,7 @@ impl SessionFiles {
             .expect("the native store path names a file")
             .to_os_string();
         directory.push(".session-files");
-        Self(Arc::new(Files {
+        Files {
             db,
             database_path,
             ctx,
@@ -300,18 +299,18 @@ impl SessionFiles {
             directory,
             generation: uuid::Uuid::new_v4().to_string(),
             sweep,
-            swept: AtomicBool::new(false),
-            admission: Mutex::new(()),
+            swept: Arc::new(AtomicBool::new(false)),
+            admission: Arc::new(Mutex::new(())),
             stopping: CancellationToken::new(),
             tasks: TaskTracker::new(),
-        }))
+        }
     }
 
     /// Starts this generation's sweeper, which sweeps the control node
     /// whenever a sweep is scheduled. At most one sweep runs at a time.
     pub(super) fn start(&self) {
-        let files = self.0.clone();
-        self.0.tasks.spawn(async move {
+        let files = self.clone();
+        self.tasks.spawn(async move {
             loop {
                 tokio::select! {
                     () = files.stopping.cancelled() => return,
@@ -329,11 +328,11 @@ impl SessionFiles {
     /// cut short is resumed by a later one.
     pub(super) async fn close(&self) {
         {
-            let _admission = self.0.admission.lock().unwrap();
-            self.0.stopping.cancel();
-            self.0.tasks.close();
+            let _admission = self.admission.lock().unwrap();
+            self.stopping.cancel();
+            self.tasks.close();
         }
-        self.0.tasks.wait().await;
+        self.tasks.wait().await;
     }
 
     /// S5c's delete step: removes every output directory the Session needs
@@ -348,7 +347,6 @@ impl SessionFiles {
     pub(super) async fn remove_output(&self, session_id: &str) -> dim_agent_runtime::Result<()> {
         let session = session_id.to_owned();
         let own = self
-            .0
             .database_path
             .parent()
             .map(|directory| {
@@ -357,13 +355,12 @@ impl SessionFiles {
                     .join(session_id)
             })
             .ok_or_else(|| error("the native store path has no directory"))?;
-        let candidates = self.0.db.removable_outputs(session, own).await?;
+        let candidates = self.db.removable_outputs(session, own).await?;
         let storage = self
-            .0
             .ctx
             .get::<FileStorage>()
             .ok_or_else(|| error("the Session's resource node storage is unavailable"))?;
-        let host = self.0.ctx.get::<HostPlatform>();
+        let host = self.ctx.get::<HostPlatform>();
         for candidate in candidates {
             if let Some(host) = host.as_ref() {
                 match host
@@ -379,7 +376,7 @@ impl SessionFiles {
             }
             let root_path = PathBuf::from(
                 storage
-                    .root_path(RootRef { root: self.0.root })
+                    .root_path(RootRef { root: self.root })
                     .await
                     .map_err(|failure| error(storage_failure(failure)))?
                     .path,
@@ -435,7 +432,6 @@ impl SessionFiles {
             )
         })?;
         let registered = self
-            .0
             .db
             .register_output(session_id, path)
             .await
@@ -462,7 +458,6 @@ impl SessionFiles {
         }
         if let Some(output) = owned_path(&path) {
             let owned = self
-                .0
                 .db
                 .owns_output(session_id.clone(), output.to_string_lossy().into_owned())
                 .await
@@ -472,19 +467,15 @@ impl SessionFiles {
             }
         }
 
-        let storage = self
-            .0
-            .ctx
-            .get::<FileStorage>()
-            .ok_or_else(node_unavailable)?;
+        let storage = self.ctx.get::<FileStorage>().ok_or_else(node_unavailable)?;
         let directory = PathBuf::from(
             storage
-                .root_path(RootRef { root: self.0.root })
+                .root_path(RootRef { root: self.root })
                 .await
                 .map_err(storage_failure)?
                 .path,
         )
-        .join(&self.0.directory);
+        .join(&self.directory);
         let directory = match tokio::fs::canonicalize(&directory).await {
             Ok(directory) => directory,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -499,8 +490,7 @@ impl SessionFiles {
         let Some(file_id) = name.to_str() else {
             return Ok(false);
         };
-        self.0
-            .db
+        self.db
             .owns_file(session_id, file_id.to_owned())
             .await
             .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))
@@ -514,7 +504,6 @@ impl SessionFiles {
     ) -> Result<Vec<PathBuf>, SessionFileError> {
         let directory = self.session_files_directory();
         let (files, outputs) = self
-            .0
             .db
             .owned_paths(session_id)
             .await
@@ -532,14 +521,13 @@ impl SessionFiles {
         file_id: String,
         cancel: &CancellationToken,
     ) -> Result<(String, u64), SessionFileError> {
-        if self.0.stopping.is_cancelled() || cancel.is_cancelled() {
+        if self.stopping.is_cancelled() || cancel.is_cancelled() {
             return Err(cancelled());
         }
         if uuid::Uuid::parse_str(&file_id).is_err() {
             return Err(file_error(SessionFileErrorCode::Invalid, "Invalid file id"));
         }
         let owned = self
-            .0
             .db
             .owns_file(session_id, file_id.clone())
             .await
@@ -550,19 +538,15 @@ impl SessionFiles {
                 "Session file not found",
             ));
         }
-        let storage = self
-            .0
-            .ctx
-            .get::<FileStorage>()
-            .ok_or_else(node_unavailable)?;
+        let storage = self.ctx.get::<FileStorage>().ok_or_else(node_unavailable)?;
         let directory = PathBuf::from(
             storage
-                .root_path(RootRef { root: self.0.root })
+                .root_path(RootRef { root: self.root })
                 .await
                 .map_err(storage_failure)?
                 .path,
         )
-        .join(&self.0.directory)
+        .join(&self.directory)
         .join(&file_id);
         let entries = storage
             .list(PathRequest {
@@ -593,11 +577,11 @@ impl SessionFiles {
     }
 
     fn session_files_directory(&self) -> PathBuf {
-        self.0.database_path.with_file_name(&self.0.directory)
+        self.database_path.with_file_name(&self.directory)
     }
 }
 
-impl SessionFilesService for SessionFiles {
+impl SessionFilesService for Files {
     fn import(
         &self,
         session_id: String,
@@ -630,15 +614,15 @@ impl SessionFilesService for SessionFiles {
             }
             let call = cancel.child_token();
             let task = {
-                let _admission = self.0.admission.lock().unwrap();
-                if self.0.stopping.is_cancelled() {
+                let _admission = self.admission.lock().unwrap();
+                if self.stopping.is_cancelled() {
                     return Err(cancelled());
                 }
-                let files = self.0.clone();
+                let files = self.clone();
                 let call = call.clone();
-                self.0.tasks.spawn(async move {
+                self.tasks.spawn(async move {
                     files
-                        .put(session_id, name, ImportContent::Path(source.into()), call)
+                        .put_import(session_id, name, ImportContent::Path(source.into()), call)
                         .await
                 })
             };
@@ -664,11 +648,7 @@ impl SessionFilesService for SessionFiles {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, SessionFileError>> + Send + '_>> {
         Box::pin(async move {
-            let storage = self
-                .0
-                .ctx
-                .get::<FileStorage>()
-                .ok_or_else(node_unavailable)?;
+            let storage = self.ctx.get::<FileStorage>().ok_or_else(node_unavailable)?;
             let (path, _) = self.owned_file(session_id, file_id, &cancel).await?;
             let reply = storage
                 .read(ReadRequest {
@@ -708,15 +688,15 @@ impl SessionFilesService for SessionFiles {
             }
             let call = cancel.child_token();
             let task = {
-                let _admission = self.0.admission.lock().unwrap();
-                if self.0.stopping.is_cancelled() {
+                let _admission = self.admission.lock().unwrap();
+                if self.stopping.is_cancelled() {
                     return Err(cancelled());
                 }
-                let files = self.0.clone();
+                let files = self.clone();
                 let call = call.clone();
-                self.0.tasks.spawn(async move {
+                self.tasks.spawn(async move {
                     files
-                        .put(session_id, name, ImportContent::Bytes(content), call)
+                        .put_import(session_id, name, ImportContent::Bytes(content), call)
                         .await
                 })
             };
@@ -731,7 +711,7 @@ impl SessionFilesService for SessionFiles {
         session_id: String,
         path: PathBuf,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionFileError>> + Send + '_>> {
-        Box::pin(SessionFiles::register(self, session_id, path))
+        Box::pin(Files::register(self, session_id, path))
     }
 
     fn owns(
@@ -739,14 +719,14 @@ impl SessionFilesService for SessionFiles {
         session_id: String,
         path: PathBuf,
     ) -> Pin<Box<dyn Future<Output = Result<bool, SessionFileError>> + Send + '_>> {
-        Box::pin(SessionFiles::owns(self, session_id, path))
+        Box::pin(Files::owns(self, session_id, path))
     }
 
     fn owned_paths(
         &self,
         session_id: String,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<PathBuf>, SessionFileError>> + Send + '_>> {
-        Box::pin(SessionFiles::owned_paths(self, session_id))
+        Box::pin(Files::owned_paths(self, session_id))
     }
 }
 
@@ -756,8 +736,8 @@ enum ImportContent {
 }
 
 impl Files {
-    async fn put(
-        self: Arc<Self>,
+    async fn put_import(
+        &self,
         session_id: String,
         name: String,
         content: ImportContent,
