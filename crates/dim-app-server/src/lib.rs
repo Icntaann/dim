@@ -413,6 +413,16 @@ impl RunningServer {
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_recorded_removal())
     }
+
+    /// Holds the next successful managed creation after its callback returns
+    /// and before the result is handed to the waiting caller. Feature
+    /// `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn hold_next_worktree_handoff(&self) -> Option<Arc<WorktreeCreationHold>> {
+        self.root
+            .get::<worktrees::ManagedWorktrees>()
+            .map(|managed| managed.hold_next_handoff())
+    }
     /// Names the task id the next managed worktree creation tries first, so a
     /// test can make it meet a path a removal registered. Answers whether the
     /// part is present. Feature `testing` only.

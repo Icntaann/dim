@@ -20,7 +20,9 @@ use dim_agent_capabilities::methods::{
 use dim_agent_runtime::{AgentError, Names};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::{Error as BridgeError, HostDispatch, Value as BridgeValue, host_key};
+use rutis_bridge::session::{
+    Error as BridgeError, HostDispatch, Reference, Value as BridgeValue, host_key,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -58,6 +60,8 @@ pub struct ManagedWorktrees {
     source_hold: std::sync::Mutex<Option<Arc<crate::WorktreeCreationHold>>>,
     #[cfg(feature = "testing")]
     task_id_hold: std::sync::Mutex<Option<String>>,
+    #[cfg(feature = "testing")]
+    handoff_hold: std::sync::Mutex<Option<Arc<crate::WorktreeCreationHold>>>,
 }
 
 #[derive(Default)]
@@ -179,6 +183,48 @@ impl CreationCleanup {
     }
 }
 
+/// A successfully created worktree and the callback's result before the caller
+/// adopts them. Dropping it deletes the result's Session and rolls the worktree
+/// back; `adopt` releases the path registration and returns both.
+pub struct Creation<T: CreationOutcome> {
+    worktree: Option<CreatedWorktree>,
+    value: Option<T>,
+    guard: Option<CreationGuard>,
+}
+
+impl<T: CreationOutcome> Creation<T> {
+    pub fn adopt(mut self) -> (CreatedWorktree, T) {
+        let worktree = self.worktree.take().expect("a creation has one worktree");
+        let value = self.value.take().expect("a creation has one result");
+        if let Some(mut guard) = self.guard.take() {
+            guard.disarm();
+        }
+        (worktree, value)
+    }
+}
+
+impl<T: CreationOutcome> Drop for Creation<T> {
+    fn drop(&mut self) {
+        let Some(value) = self.value.take() else {
+            return;
+        };
+        let Some(guard) = self.guard.take() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            value.discard().await;
+            if let Some(rollback) = guard.rollback()
+                && let Err(join) = rollback.await
+            {
+                tracing::warn!(%join, "the unadopted worktree rollback task failed");
+            }
+        });
+    }
+}
+
 /// Why a managed creation failed: the worktree step, or the callback that
 /// starts the Session and runs its post-checks.
 pub enum CreateError<E> {
@@ -200,12 +246,6 @@ pub trait CreationOutcome: Send + 'static {
 }
 
 impl CreationOutcome for serde_json::Value {
-    fn discard(self) -> BoxFuture<'static, ()> {
-        Box::pin(async {})
-    }
-}
-
-impl CreationOutcome for (CreatedWorktreeReply, serde_json::Value) {
     fn discard(self) -> BoxFuture<'static, ()> {
         Box::pin(async {})
     }
@@ -389,6 +429,8 @@ impl ManagedWorktrees {
             source_hold: std::sync::Mutex::new(None),
             #[cfg(feature = "testing")]
             task_id_hold: std::sync::Mutex::new(None),
+            #[cfg(feature = "testing")]
+            handoff_hold: std::sync::Mutex::new(None),
         }
     }
 
@@ -512,6 +554,18 @@ impl ManagedWorktrees {
         self.task_id_hold.lock().expect("task id hold").take()
     }
 
+    /// Holds the next successful creation after its callback returns and before
+    /// the result is handed to the waiting caller. Feature `testing` only.
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_next_handoff(&self) -> Arc<crate::WorktreeCreationHold> {
+        hold_creation(&self.handoff_hold)
+    }
+
+    #[cfg(feature = "testing")]
+    async fn wait_for_handoff_hold(&self) {
+        wait_creation_hold(&self.handoff_hold).await;
+    }
+
     /// Creates one worktree and calls `start` with it before releasing its
     /// path registration. `start` creates the Session and runs its post-checks;
     /// a failed `start` must delete that Session before returning, so the
@@ -527,7 +581,7 @@ impl ManagedWorktrees {
         base: Option<String>,
         branch: Option<String>,
         start: F,
-    ) -> Result<(CreatedWorktree, T), CreateError<E>>
+    ) -> Result<Creation<T>, CreateError<E>>
     where
         T: CreationOutcome,
         E: Send + 'static,
@@ -560,7 +614,7 @@ impl ManagedWorktrees {
         branch: Option<String>,
         caller: CancellationToken,
         start: F,
-    ) -> Result<(CreatedWorktree, T), CreateError<E>>
+    ) -> Result<Creation<T>, CreateError<E>>
     where
         T: CreationOutcome,
         E: Send + 'static,
@@ -706,7 +760,7 @@ impl ManagedWorktrees {
                 }
                 continue;
             }
-            let mut guard = CreationGuard::armed(
+            let guard = CreationGuard::armed(
                 self.clone(),
                 repository.clone(),
                 directory.clone(),
@@ -776,8 +830,13 @@ impl ManagedWorktrees {
                     )))
                 }
                 Ok(started) => {
-                    guard.disarm();
-                    Ok((created, started))
+                    #[cfg(feature = "testing")]
+                    self.wait_for_handoff_hold().await;
+                    Ok(Creation {
+                        worktree: Some(created),
+                        value: Some(started),
+                        guard: Some(guard),
+                    })
                 }
                 Err(error) => {
                     if let Some(rollback) = guard.rollback()
@@ -1279,13 +1338,13 @@ impl ManagedWorktrees {
                 Box::pin(async move {
                     let exists = path_exists(&checked).await?;
                     if !exists {
-                        let _ = git(
+                        git(
                             &repository,
                             &["worktree", "prune"],
                             &cancel,
                             GIT_READ_TIMEOUT,
                         )
-                        .await;
+                        .await?;
                         return Ok(());
                     }
                     // The record's path may have been redirected since the
@@ -1905,6 +1964,7 @@ async fn cleanup_unregistered_root(
             "the operation was interrupted".into(),
         ));
     }
+    git(repository, &["worktree", "prune"], cancel, GIT_READ_TIMEOUT).await?;
     if !empty {
         tokio::fs::remove_dir_all(root)
             .await
@@ -1914,7 +1974,6 @@ async fn cleanup_unregistered_root(
             .await
             .map_err(|error| WorktreeError::Store(error.to_string()))?;
     }
-    let _ = git(repository, &["worktree", "prune"], cancel, GIT_READ_TIMEOUT).await;
     Ok(())
 }
 
@@ -1990,6 +2049,62 @@ impl CreatedWorktree {
     }
 }
 
+/// The public create callback's result: the reply, the callback's own result,
+/// and an optional cleanup reference it must run before a rollback.
+struct FaceOutcome {
+    reply: CreatedWorktreeReply,
+    result: serde_json::Value,
+    discard: Option<Reference>,
+}
+
+impl CreationOutcome for FaceOutcome {
+    fn discard(self) -> BoxFuture<'static, ()> {
+        let Some(discard) = self.discard else {
+            return Box::pin(async {});
+        };
+        Box::pin(async move {
+            match discard.call_async(BridgeValue::List(Vec::new())).await {
+                Ok(BridgeValue::Reference(reference)) if reference.is_future() => {
+                    if let Err(error) = reference.wait_async().await {
+                        tracing::warn!(%error, "the create callback's discard failed");
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "the create callback's discard could not start");
+                }
+            }
+        })
+    }
+}
+
+/// A public start callback answers `{result, discard?}`. An object without a
+/// `discard` reference is accepted too, so a callback that creates no Session
+/// need not wrap its result for cleanup.
+fn start_result(value: BridgeValue) -> Result<(serde_json::Value, Option<Reference>), BridgeError> {
+    match value {
+        BridgeValue::Record(mut fields) => {
+            let discard = fields
+                .remove("discard")
+                .map(BridgeValue::reference)
+                .transpose()?;
+            let result = fields
+                .remove("result")
+                .ok_or_else(|| BridgeError::value("the start callback must return {result}"))?;
+            Ok((result.json()?, discard))
+        }
+        BridgeValue::Data(serde_json::Value::Object(mut fields)) => {
+            let result = fields
+                .remove("result")
+                .ok_or_else(|| BridgeError::value("the start callback must return {result}"))?;
+            Ok((result, None))
+        }
+        _ => Err(BridgeError::value(
+            "the start callback must return {result}",
+        )),
+    }
+}
+
 /// The `managedWorktrees` data face over one generation's owner.
 struct WorktreeFace(Arc<ManagedWorktrees>);
 
@@ -2055,7 +2170,7 @@ impl HostDispatch for WorktreeFace {
             let call = async move {
                 let start = move |created: CreatedWorktree| -> BoxFuture<
                     'static,
-                    Result<(CreatedWorktreeReply, serde_json::Value), BridgeError>,
+                    Result<FaceOutcome, BridgeError>,
                 > {
                     Box::pin(async move {
                         let reply = created.reply();
@@ -2069,8 +2184,12 @@ impl HostDispatch for WorktreeFace {
                             }
                             value => value,
                         };
-                        let result = value.json()?;
-                        Ok((reply, result))
+                        let (result, discard) = start_result(value)?;
+                        Ok(FaceOutcome {
+                            reply,
+                            result,
+                            discard,
+                        })
                     })
                 };
                 match owner
@@ -2082,9 +2201,13 @@ impl HostDispatch for WorktreeFace {
                     )
                     .await
                 {
-                    Ok((_created, (worktree, result))) => Ok(BridgeValue::from(
-                        serde_json::json!({"worktree":worktree,"result":result}),
-                    )),
+                    Ok(creation) => {
+                        let (_created, outcome) = creation.adopt();
+                        Ok(BridgeValue::from(serde_json::json!({
+                            "worktree": outcome.reply,
+                            "result": outcome.result,
+                        })))
+                    }
                     Err(CreateError::Worktree(error)) => Err(worktree_failure(error)),
                     Err(CreateError::Start(error)) => Err(error),
                 }

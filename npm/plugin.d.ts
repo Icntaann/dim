@@ -92,13 +92,17 @@ export interface ManagedWorktreeView {
 
 /** Process owner for the managed worktree root and its Git operations.
  * `create` builds the worktree and calls `start` with it before releasing the
- * path; `start` creates the Session and runs its post-checks. A failed `start`
- * must delete that Session before it rejects, so the owner can roll the
- * directory and branch back. */
+ * path; `start` creates the Session and runs its post-checks. It answers
+ * `{result, discard?}`: `discard` is awaited before rollback when the caller
+ * leaves, so it must delete the Session the callback created. A rejected
+ * `start` must delete that Session itself before rejecting. */
 export interface ManagedWorktrees {
   create(
     request: { source: string; base?: string | null; branch?: string | null },
-    start: (worktree: WorktreeReply) => Promise<unknown>,
+    start: (worktree: WorktreeReply) => Promise<{
+      result: unknown;
+      discard?: () => Promise<void>;
+    }>,
   ): Promise<{ worktree: WorktreeReply; result: unknown }>;
   list(request: {}): Promise<{ worktrees: ManagedWorktreeView[] }>;
   pruneSelection(request: { olderThanMs?: number | null; keep?: number | null; force: boolean }): Promise<{

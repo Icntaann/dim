@@ -2093,7 +2093,10 @@ impl AgentIndex {
             })
             .await;
         match created {
-            Ok((created, started)) => Ok((started.into_session(), Some(created.reply()))),
+            Ok(creation) => {
+                let (created, started) = creation.adopt();
+                Ok((started.into_session(), Some(created.reply())))
+            }
             Err(WorktreeCreateError::Worktree(error)) => Err(CreateSessionError::Worktree(error)),
             Err(WorktreeCreateError::Start(error)) => Err(error),
         }
