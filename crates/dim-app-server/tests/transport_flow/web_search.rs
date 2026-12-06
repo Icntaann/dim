@@ -651,3 +651,163 @@ async fn a_steer_sets_the_switch_for_the_next_request_of_its_turn() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+struct HeldTurn {
+    server: RunningServer,
+    client: Client,
+    session_id: String,
+    session: dim_agent_runtime::Session,
+    requests: Arc<std::sync::Mutex<Vec<Arc<ModelRequest>>>>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+/// Starts a gated turn and returns once its first request is held, so queued
+/// inputs can be steered before they are applied.
+async fn held_turn(web_search: Option<bool>) -> HeldTurn {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let server = server_with(
+        Arc::new(GateModel {
+            requests: requests.clone(),
+            entered: entered.clone(),
+            release: release.clone(),
+            tool_turn: false,
+        }),
+        Arc::new(CountingTools(Arc::new(AtomicUsize::new(0)))),
+    )
+    .await;
+    let mut client = client_with(&server, &[dim_agent_types::WEB_SEARCH_FEATURE]).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":std::env::temp_dir(),"tools":["echo"],"permissionPolicy":{"preset":"full-access"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":session_id}))
+            .await,
+    );
+    let session = server
+        .agent()
+        .unwrap()
+        .get_session(&session_id)
+        .expect("the session is loaded");
+    session
+        .input(
+            InputMessageData {
+                web_search,
+                ..InputMessageData::text("first", Some(dim_agent_types::InputMode::Queue))
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    let permit = entered.acquire().await.unwrap();
+    permit.forget();
+    HeldTurn {
+        server,
+        client,
+        session_id,
+        session,
+        requests,
+        release,
+    }
+}
+
+/// The adopted Steer input's whole serialized body, and the replacement
+/// request's switch.
+async fn assert_steered(
+    held: &mut HeldTurn,
+    queue_web_search: bool,
+    steer_sequence: bool,
+    expected_web_search: Option<bool>,
+    expected_request: Option<bool>,
+) {
+    let queued = held
+        .client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":held.session_id,"branchId":"main","text":"queued",
+                "webSearch":queue_web_search}),
+        )
+        .await;
+    assert_ok(&queued);
+    let sequence = queued["result"]["event"]["sequence"].as_u64().unwrap();
+    let input_id = queued["result"]["event"]["id"].as_str().unwrap().to_owned();
+    let params = if steer_sequence {
+        json!({"sessionId":held.session_id,"branchId":"main","inputId":input_id,
+            "steerSequence":sequence})
+    } else {
+        json!({"sessionId":held.session_id,"branchId":"main","inputId":input_id,
+            "steer":{"content":[{"type":"text","text":"explicit"}]}})
+    };
+    let reply = held.client.rpc("session.input.withdraw", params).await;
+    assert_ok(&reply);
+    assert_eq!(reply["result"]["status"], "deleted", "{reply}");
+    let adopted = reply["result"]["steer"]["inputId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let events = chain_events(&held.session, "main", ..).await.unwrap();
+    let steer = events
+        .iter()
+        .find(|event| event.id == adopted)
+        .expect("the adopted Steer input is recorded");
+    let dim_agent_types::EventKind::InputMessage(data) = &steer.kind else {
+        panic!("{steer:?}");
+    };
+    let expected = if steer_sequence {
+        json!({
+            "user":{"content":[{"type":"text","text":"queued"}]},
+            "mode":"steer",
+            "web_search":queue_web_search
+        })
+    } else {
+        json!({
+            "user":{"content":[{"type":"text","text":"explicit"}]},
+            "mode":"steer"
+        })
+    };
+    assert_eq!(serde_json::to_value(data).unwrap(), expected);
+    assert_eq!(data.web_search, expected_web_search);
+    held.release.add_permits(1);
+    held.session.idle("main").await.unwrap();
+    let requests = held.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "the steer replaces the held request");
+    assert_eq!(
+        requests[1].metadata.as_ref().unwrap().web_search,
+        expected_request
+    );
+}
+
+/// A queued input's declared search switch survives its conversion to a Steer.
+#[tokio::test]
+async fn a_steer_sequence_carries_a_queued_search_switch() {
+    let mut held = held_turn(None).await;
+    assert_steered(&mut held, true, true, Some(true), Some(true)).await;
+    held.server.shutdown();
+    held.server.join().await.unwrap();
+}
+
+/// The same conversion carries an explicit off switch onto the next request.
+#[tokio::test]
+async fn a_steer_sequence_carries_a_queued_search_off_switch() {
+    let mut held = held_turn(Some(true)).await;
+    assert_steered(&mut held, false, true, Some(false), None).await;
+    held.server.shutdown();
+    held.server.join().await.unwrap();
+}
+
+/// An explicit Steer replacement states no switch, so it keeps the turn's
+/// current value rather than the queued input's.
+#[tokio::test]
+async fn an_explicit_steer_keeps_the_turns_search_switch() {
+    let mut held = held_turn(Some(true)).await;
+    assert_steered(&mut held, false, false, None, Some(true)).await;
+    held.server.shutdown();
+    held.server.join().await.unwrap();
+}

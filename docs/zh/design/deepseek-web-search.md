@@ -21,7 +21,7 @@ DeepChat 经 App Server 接入 Dim，需要一个只作用于单条消息、不�
 
 `session.submit` 新增可选 `webSearch`；daemon 在 `HelloResult.features` 宣告 `session.submit.webSearch`，客户端见到才发送。输入以 `InputMessageData.web_search` 持久化（与该结构其余字段一样用 snake_case）。
 
-Loop 拥有一个回合的值：声明了值的输入替换回合值，供下一次请求使用；未声明则保留。于是回合的首次请求、每个本地工具续轮请求、替换被 steer 请求的下一次请求都带当前值；`turn/end` 结束它，下一回合从自己的输入重新开始（缺省即关闭）。该值写入 `ModelRequest.metadata.webSearch`，`context/prepare`/`model/call` 因而记录每次请求实际用了什么。
+Loop 拥有一个回合的值：声明了值的输入替换回合值，供下一次请求使用；未声明则保留。`steerSequence` 替换携带排队原输入声明的 `web_search`；显式 `steer` 替换只携带内容，因此沿用回合当前值。于是回合的首次请求、每个本地工具续轮请求、替换被 steer 请求的下一次请求都带当前值；`turn/end` 结束它，下一回合从自己的输入重新开始（缺省即关闭）。该值写入 `ModelRequest.metadata.webSearch`，`context/prepare`/`model/call` 因而记录每次请求实际用了什么。
 
 请求边界读取该字段。非官方路由上的 `true` 在发出任何请求前以 `invalid_request` 失败；官方路由上的 `true` 写入 `providerOptions.deepseek.deepseekWebSearch: true`，缺省或 `false` 不声明。与 legacy `web_search` provider tool 同传时由锁定的 provider 在发出前拒绝；Dim 从不发送 provider tool。
 

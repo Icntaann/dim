@@ -57,12 +57,15 @@ parameter only when it sees that feature. The input persists it as
 `InputMessageData.web_search` (snake_case like the rest of that struct).
 
 The Loop owns the value for a turn: an input that states a value replaces the
-turn value for the next request; an input that states none keeps it. The first
-request of a turn, every local-tool continuation request and a request that
-replaces a steered one therefore carry the current value;
-`turn/end` ends it and the next turn starts from its own inputs (absent means
-off). The value is written to `ModelRequest.metadata.webSearch`, so
-`context/prepare`/`model/call` record what each request used.
+turn value for the next request; an input that states none keeps it. A
+`steerSequence` replacement carries the queued input's declared `web_search`;
+an explicit `steer` replacement carries content only and therefore keeps the
+turn's current value. The first request of a turn, every local-tool
+continuation request and a request that replaces a steered one therefore carry
+the current value; `turn/end` ends it and the next turn starts from its own
+inputs (absent means off). The value is written to
+`ModelRequest.metadata.webSearch`, so `context/prepare`/`model/call` record what
+each request used.
 
 The request boundary reads that field. `true` off the official route fails with
 `invalid_request` before any exchange, and `true` on the route adds
