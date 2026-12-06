@@ -250,12 +250,15 @@ pub struct UnregisteredRemovalHold {
 /// picked: after it registered the directory it chose and before it builds
 /// there, after it found the directory free and before it registers it, or in a
 /// failed creation before its rollback removes the worktree. It notifies
-/// `reached` once held and returns once `release` is notified.
+/// `reached` once held and returns once `release` is notified. At the handoff,
+/// `abandon` set before `release` makes the creation's caller leave there, as
+/// a caller that drops its wait does, while the callback's peer stays reachable.
 #[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct WorktreeCreationHold {
     pub reached: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
+    pub abandon: std::sync::atomic::AtomicBool,
 }
 
 /// Feature `testing`: a hold on one subscription's `follow` task. It notifies
@@ -382,6 +385,13 @@ impl RunningServer {
     pub fn service<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.root.get::<T>()
     }
+    /// The managed worktree host face, for a test that must exercise the
+    /// public dispatcher rather than the typed owner. Feature `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn managed_worktrees_face(&self) -> Option<Arc<dyn rutis_bridge::session::HostDispatch>> {
+        let key = rutis_bridge::session::host_key("managedWorktrees");
+        self.root.get_at(&key)
+    }
     /// Emits a Session notice from the process root, standing in for an
     /// owner of process-level state after its commit. Feature `testing` only.
     #[cfg(feature = "testing")]
@@ -400,6 +410,25 @@ impl RunningServer {
         self.root
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_unregistered_removal())
+    }
+    /// Holds the next recorded worktree removal after it reserved its path, so
+    /// a test can start a creation before the store checks it. Feature
+    /// `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn hold_next_worktree_removal(&self) -> Option<Arc<WorktreeCreationHold>> {
+        self.root
+            .get::<worktrees::ManagedWorktrees>()
+            .map(|managed| managed.hold_next_recorded_removal())
+    }
+
+    /// Holds the next successful managed creation after its callback returns
+    /// and before the result is handed to the waiting caller. Feature
+    /// `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn hold_next_worktree_handoff(&self) -> Option<Arc<WorktreeCreationHold>> {
+        self.root
+            .get::<worktrees::ManagedWorktrees>()
+            .map(|managed| managed.hold_next_handoff())
     }
     /// Names the task id the next managed worktree creation tries first, so a
     /// test can make it meet a path a removal registered. Answers whether the
@@ -1732,9 +1761,9 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<storage::SqliteStorage>(catalog, None);
     catalog.register_shared("sqliteStorage");
     register::<storage::SessionStore>(catalog, None);
-    register::<storage::Store>(catalog, None);
     catalog.register_shared("store");
     register::<worktrees::ManagedWorktrees>(catalog, None);
+    catalog.register_shared("managedWorktrees");
     register::<AgentIndex>(catalog, None);
     register::<rutis_loader::Loader>(catalog, None);
     catalog.register_shared(dim_agent_runtime::names::name_of::<
@@ -1747,7 +1776,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<ui_extensions::UiResources>(catalog, Some(SESSION_GROUP));
     register::<settings::SettingsService>(catalog, None);
     register::<settings::Settings>(catalog, None);
-    register::<storage::SessionMetadataService>(catalog, None);
     register::<managed_provider::ManagedSearch>(catalog, None);
     register::<dyn managed_provider::ManagedProvider>(catalog, None);
     register::<codex_oauth::OpenAICodexOAuthService>(catalog, None);
@@ -1771,7 +1799,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         "pluginFiles",
         "processActivity",
         "sessions",
-        "sessionMetadata",
         "sessionFiles",
         "managedSearch",
         "auxiliaryModel",
@@ -1800,7 +1827,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("loader", "owner-api"),
         ("loopState", "hot-path"),
         // Session creation calls it directly; no leaf needs the service.
-        ("managedWorktrees", "hot-path"),
         ("mentionIndex", "host-resource"),
         ("modelHost", "owner-api"),
         ("openAICodexOAuthService", "secret"),

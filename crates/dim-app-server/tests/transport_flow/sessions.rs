@@ -3237,6 +3237,11 @@ async fn model_get_names_the_catalog_provider_of_a_routed_adoption() {
             .await,
     );
 
+    // The move writes its status note on the line after it answers
+    // (default-branch design §5, §20.21); routing admits only a line with no
+    // write in flight, so wait until the note is published and applied.
+    super::default_branch::wait_notes(&mut client, &id, &line, 1).await;
+    session.idle(&line).await.unwrap();
     let mut routed = Client::new_version(&server, false, 4).await;
     assert_ok(
         &routed
