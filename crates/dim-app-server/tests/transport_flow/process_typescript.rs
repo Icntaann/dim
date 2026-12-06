@@ -194,6 +194,167 @@ async fn node_managed_worktree_callback_returns_result() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// A caller that leaves after a real Node callback returned `{result,
+/// discard}` while the plugin stays reachable: the owner reads `discard` from
+/// the Node object and calls it, then removes the checkout and branch
+/// (#2018). A Node caller itself cannot give up its wait (a JS Promise is not
+/// cancelled), so the test makes the caller leave at the handoff hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_managed_worktree_discard_runs_when_the_caller_leaves() {
+    let home = home();
+    std::fs::create_dir_all(&home).unwrap();
+    let repo = source_repository(&home);
+    let mut parts = session_typescript::fixture();
+    parts.rows = vec![json!({
+        "id": "managed",
+        "name": parts.anchor.parent().unwrap().join("fixtures/managed-worktrees.ts"),
+        "provides": {},
+        "config": {"source": repo},
+    })];
+    let (server, _, _) = session_typescript::start(managed_config(&home, parts)).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_eq!(
+        files_available(&mut client, "managedprobe.discards", json!({})).await,
+        0
+    );
+    assert!(server.prefer_next_worktree_task_id("aaaaaa"));
+    let hold = server.hold_next_worktree_handoff().unwrap();
+    hold.abandon
+        .store(true, std::sync::atomic::Ordering::Release);
+    let id = client.send("managedprobe.create", json!({})).await;
+    tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+        .await
+        .expect("the Node callback returns and the creation reaches the handoff");
+    hold.release.notify_one();
+    let reply = client.response(id).await;
+    assert_ok(&reply);
+    assert_eq!(reply["result"]["left"], true, "{reply}");
+    assert_eq!(
+        files_available(&mut client, "managedprobe.discards", json!({})).await,
+        1
+    );
+    let root = home.join("worktrees/aaaaaa/source");
+    let branch = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["rev-parse", "--verify", "--quiet", "refs/heads/dim/aaaaaa"])
+        .status()
+        .unwrap();
+    assert!(!root.exists(), "the checkout is removed");
+    assert!(!branch.success(), "the branch is removed");
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A real Node plugin calls the generated `store` service with its positional
+/// arguments (#2564, #2606): a catalog read selected by one workspace returns
+/// the Rust owner's page, a removal of a directory a Session uses is refused
+/// before its callback runs, and a removal of an unused one runs the plugin's
+/// callback on the checked path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_store_calls_the_generated_service() {
+    use dim_agent_runtime::SessionConfig;
+    use dim_app_server::{
+        protocol::SessionOrigin,
+        storage::{SessionStore, WorktreeDirectory},
+    };
+    let home = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("dim-store-{}", uuid::Uuid::new_v4()));
+    let workspace = home.join("worktree");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let directory = WorktreeDirectory {
+        repository: home.join("repo/.git"),
+        root: workspace.clone(),
+    };
+    let mut parts = session_typescript::fixture();
+    parts.rows = vec![json!({
+        "id": "store",
+        "name": parts.anchor.parent().unwrap().join("fixtures/store.ts"),
+        "provides": {},
+        "config": {},
+    })];
+    let (server, _, _) = session_typescript::start(managed_config(&home, parts)).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    files_available(&mut client, "storeprobe.status", json!({})).await;
+    let store = server.service::<SessionStore>().unwrap();
+    let listed = client.rpc("agent.list", json!({})).await;
+    assert_ok(&listed);
+    let agent = listed["result"][0]["agentId"].as_str().unwrap().to_owned();
+    let config = SessionConfig {
+        cwd: workspace.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    store
+        .create_owned_session(
+            "store-user",
+            &config,
+            &agent,
+            3,
+            None,
+            SessionOrigin::Client,
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .associate_worktree("store-user", directory.clone(), workspace.clone())
+        .await
+        .unwrap();
+
+    let catalog = client
+        .rpc(
+            "storeprobe.catalog",
+            json!({"cwd": workspace, "hosts": [agent]}),
+        )
+        .await;
+    assert_ok(&catalog);
+    assert_eq!(
+        catalog["result"]["rows"],
+        json!([["store-user", workspace]])
+    );
+    let native = store
+        .catalog(
+            serde_json::from_value(json!({"cwd": workspace})).unwrap(),
+            None,
+            3,
+            vec![agent.clone()],
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog["result"]["page"],
+        serde_json::to_value(native).unwrap()
+    );
+
+    let refused = client
+        .rpc("storeprobe.refuse", json!({"directory": directory}))
+        .await;
+    assert_ok(&refused);
+    assert_eq!(refused["result"]["called"], false, "{refused}");
+    assert_eq!(refused["result"]["code"], "InUse", "{refused}");
+    assert!(workspace.is_dir());
+
+    assert!(store.delete_session("store-user").await.unwrap());
+    let removed = client
+        .rpc("storeprobe.remove", json!({"directory": directory}))
+        .await;
+    assert_ok(&removed);
+    assert_eq!(
+        removed["result"],
+        json!({"removed": true, "received": workspace})
+    );
+    assert!(!workspace.exists());
+    assert!(store.worktree_directories().await.unwrap().is_empty());
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_public_plugin_files_process_storage_and_caller_cancel() {

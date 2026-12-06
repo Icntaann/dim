@@ -246,12 +246,15 @@ pub struct UnregisteredRemovalHold {
 /// picked: after it registered the directory it chose and before it builds
 /// there, after it found the directory free and before it registers it, or in a
 /// failed creation before its rollback removes the worktree. It notifies
-/// `reached` once held and returns once `release` is notified.
+/// `reached` once held and returns once `release` is notified. At the handoff,
+/// `abandon` set before `release` makes the creation's caller leave there, as
+/// a caller that drops its wait does, while the callback's peer stays reachable.
 #[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct WorktreeCreationHold {
     pub reached: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
+    pub abandon: std::sync::atomic::AtomicBool,
 }
 
 /// Feature `testing`: a hold on one subscription's `follow` task. It notifies

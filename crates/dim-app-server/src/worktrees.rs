@@ -562,9 +562,18 @@ impl ManagedWorktrees {
         hold_creation(&self.handoff_hold)
     }
 
+    /// Waits at the handoff hold; a hold the test marked `abandon` makes the
+    /// caller leave there.
     #[cfg(feature = "testing")]
-    async fn wait_for_handoff_hold(&self) {
-        wait_creation_hold(&self.handoff_hold).await;
+    async fn wait_for_handoff_hold(&self, caller: &CancellationToken) {
+        let hold = self.handoff_hold.lock().expect("creation hold").take();
+        if let Some(hold) = hold {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+            if hold.abandon.load(std::sync::atomic::Ordering::Acquire) {
+                caller.cancel();
+            }
+        }
     }
 
     /// Creates one worktree and calls `start` with it before releasing its
@@ -815,7 +824,16 @@ impl ManagedWorktrees {
             }
             let start = start.take().expect("a creation starts once");
             return match start(created.clone()).await {
-                Ok(started) if caller.is_cancelled() => {
+                Ok(started) => {
+                    #[cfg(feature = "testing")]
+                    self.wait_for_handoff_hold(&caller).await;
+                    if !caller.is_cancelled() {
+                        return Ok(Creation {
+                            worktree: Some(created),
+                            value: Some(started),
+                            guard: Some(guard),
+                        });
+                    }
                     started.discard().await;
                     if let Some(rollback) = guard.rollback()
                         && let Err(join) = rollback.await
@@ -829,15 +847,6 @@ impl ManagedWorktrees {
                     Err(CreateError::Worktree(WorktreeError::Interrupted(
                         "the caller left the worktree creation".into(),
                     )))
-                }
-                Ok(started) => {
-                    #[cfg(feature = "testing")]
-                    self.wait_for_handoff_hold().await;
-                    Ok(Creation {
-                        worktree: Some(created),
-                        value: Some(started),
-                        guard: Some(guard),
-                    })
                 }
                 Err(error) => {
                     if let Some(rollback) = guard.rollback()

@@ -684,6 +684,59 @@ export interface SqliteStorage {
  * delete applies only the single normal path component check. */
 export type Store = import('./branch-services.js').SessionStore;
 
+/** `store.catalog`'s request (`protocol::Catalog`). Declared by hand because the
+ * generator cannot read its decoding: the optional fields may be omitted but not
+ * `null`, and `cwd` is one workspace path or a non-empty list of them. */
+export type StoreCatalogRequest = {
+  limit?: number;
+  cursor?: string;
+  query?: string;
+  cwd?: string | string[];
+  /** The Sessions this read selects, as a set of ids (#2246). */
+  sessionIds?: string[];
+  withPreview?: boolean;
+  withInternal?: boolean;
+  withAcpSessions?: boolean;
+  withAcpHistory?: boolean;
+  withAutomationSessions?: boolean;
+  includeClosed?: boolean;
+};
+/** A stored Session row's fields (`protocol::SessionInfo`). The title fields are
+ * one flattened group, all present or all absent. */
+export type StoreSessionInfo = {
+  sessionId: string;
+  cwd: string;
+  model: import('./branch-services.js').ModelId;
+  createdAt: number | bigint;
+  running: boolean;
+  sequence: number | bigint;
+  attachedClients: number | bigint;
+  agentId?: string;
+  origin?: import('./branch-services.js').SessionOrigin;
+  parentSessionId?: string;
+} & Partial<{
+  title: string | null;
+  titleSource: 'auto' | 'manual' | null;
+  titleRevision: number | bigint;
+}>;
+/** One `store.catalog` row (`protocol::SessionSummary`): the Session's fields,
+ * the attention counts as a flattened group that is all present or all absent,
+ * and the row's own fields. */
+export type StoreSessionSummary = StoreSessionInfo
+  & Partial<{
+    pendingApprovalCount: number | bigint;
+    pendingQuestionCount: number | bigint;
+    lastAttentionAt: number | bigint;
+  }>
+  & {
+    preview?: string;
+    updatedAt: number | bigint;
+    /** Whether this daemon closed the Session; only a read that asked for closed Sessions lists it. */
+    closed: boolean;
+    /** The canonical source workspace of the managed worktree the Session was created in. */
+    sourceCwd?: string;
+  };
+
 /** Session Timeline storage binding; resource-faces §5. Native append stays beside its state owner. */
 export interface StoredTimelineEvent {
   event: import('./client-protocol.js').AgentEvent;

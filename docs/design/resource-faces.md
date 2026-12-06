@@ -586,8 +586,10 @@ registration ends in the removal's own task, so dropping the caller stops neithe
 deletion nor the registration. While it runs, `createOwnedSession`, `forkSession`,
 `store.associateWorktree`, `removeWorktreeDirectory`, `removeWorktree` and
 `removeUnregisteredDirectory` are refused with `invalid` for a path at, under or above the
-registered one, and proceed for unrelated paths. The callback may refuse with `invalid`,
-`cancelled` or `storage`; unexpected callback or transport failures are `storage`. A
+registered one, and proceed for unrelated paths. A Rust callback may refuse with `invalid`,
+`cancelled` or `storage`; unexpected callback or transport failures are `storage`. A plugin
+callback's failure reaches the store as a bridge call error and is returned as `Framework`,
+whatever the plugin threw (#2564 accepts this: no production plugin calls `store`). A
 callback failure leaves the directory row in place and no registration. The registration
 is the only record of the removal: there is no separate check/remove lease, and a Session
 creation on a directory being removed is refused instead of waiting for it.
@@ -600,7 +602,7 @@ It is the unregistered removal of
 without relative components, and the operation holds the owner exclusion for its
 directory-record and workspace checks and for registering the resolved root, then awaits
 the callback, which re-checks the unregistered filesystem facts before it deletes
-anything. A callback failure is `invalid`, `cancelled` or `storage` as above. The
+anything. A callback failure is classified as above. The
 registration keeps the root refused to the operations above until the same removal task
 clears it, and the deletion itself has no time limit: it covers a recursive `--force`
 deletion of any size. Dropping the caller stops neither the deletion nor the registration.
