@@ -476,8 +476,14 @@ async fn a_non_replaying_model_switch_reads_no_history() {
 /// Runs one manual compaction and waits for its result: the Loop processes
 /// the command on the branch's next publication.
 async fn compact_and_wait(session: &Session) -> ContextCompactionData {
-    let command = compact(&session.line("main").unwrap().service::<AgentLoop>().unwrap())
-        .expect("the manual compaction command");
+    let command = compact(
+        &session
+            .line("main")
+            .unwrap()
+            .service::<AgentLoop>()
+            .unwrap(),
+    )
+    .expect("the manual compaction command");
     let mut published = session
         .publication("main")
         .expect("main is a published line")

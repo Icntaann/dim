@@ -723,9 +723,10 @@ async fn node_session_typescript_broadcast_isolation_fences_and_cleanup() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A Session row's `sessionLifecycle.hold()` (plugin contract R2) is a hold
-/// its row owns: the Session cannot be released while it lasts, `release`
-/// ends it once, and the row's unload ends the holds it still has.
+/// A Session row's `sessionScope.keep(work)` holds the Session against idle
+/// release while `work` runs, then releases the hold when `work` returns, when
+/// only the call is interrupted while the row stays alive, or when the calling
+/// row unloads with a hung callback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
@@ -759,45 +760,125 @@ async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
         reply["result"].clone()
     }
 
+    // 1. Normal completion returns `work`'s value and releases the hold.
     let id = new_session(&mut client, json!(["echo"])).await;
     controls.recv().await.unwrap();
     let session = server.agent().unwrap().get_session(&id).unwrap();
-    let hold = when_served(
+    let _ = when_served(
         &mut client,
-        "session.observer.hold_session",
+        "session.observer.status",
         json!({"sessionId":id}),
     )
-    .await["result"]
-        .clone();
-    assert!(hold.is_u64(), "{hold}");
-    assert!(!session.unload_if_idle().await.unwrap());
-    let release = json!({"sessionId":id, "id":hold});
+    .await;
+    let mut worker = Client::new_version(&server, false, 3).await;
+    let pending = worker
+        .send(
+            "session.observer.keep_session",
+            json!({"sessionId":id, "value":{"kept":42}}),
+        )
+        .await;
     assert_eq!(
         call(
             &mut client,
-            "session.observer.release_session",
-            release.clone()
+            "session.observer.keep_entered",
+            json!({"sessionId":id})
         )
         .await,
         json!(true)
     );
+    assert!(!session.unload_if_idle().await.unwrap());
     assert_eq!(
-        call(&mut client, "session.observer.release_session", release).await,
-        json!(false)
+        call(
+            &mut client,
+            "session.observer.release_keep",
+            json!({"sessionId":id})
+        )
+        .await,
+        json!(true)
+    );
+    let reply = worker.response(pending).await;
+    assert_ok(&reply);
+    assert_eq!(reply["result"], json!({"kept": 42}));
+    drop(worker);
+    super::collaboration::unload(&server.agent().unwrap(), &id).await;
+
+    // 2. Rejecting/interrupting only the call while the observer row stays alive releases the hold.
+    let id = new_session(&mut client, json!(["echo"])).await;
+    controls.recv().await.unwrap();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let before = when_served(
+        &mut client,
+        "session.observer.status",
+        json!({"sessionId":id}),
+    )
+    .await["result"]["generation"]
+        .clone();
+    let mut interrupted = Client::new_version(&server, false, 3).await;
+    let pending = interrupted
+        .send(
+            "session.observer.keep_session",
+            json!({"sessionId":id, "mode":"fail"}),
+        )
+        .await;
+    assert_eq!(
+        call(
+            &mut client,
+            "session.observer.keep_entered",
+            json!({"sessionId":id})
+        )
+        .await,
+        json!(true)
+    );
+    assert!(!session.unload_if_idle().await.unwrap());
+    assert_eq!(
+        call(
+            &mut client,
+            "session.observer.fail_keep",
+            json!({"sessionId":id})
+        )
+        .await,
+        json!(true)
+    );
+    let reply = interrupted.response(pending).await;
+    assert!(
+        reply.get("error").is_some(),
+        "rejected JS work must reject sessionScope.keep: {reply}"
+    );
+    drop(interrupted);
+    assert_eq!(
+        call(
+            &mut client,
+            "session.observer.keep_settled",
+            json!({"sessionId":id})
+        )
+        .await,
+        json!(true)
+    );
+    let after = call(
+        &mut client,
+        "session.observer.status",
+        json!({"sessionId":id}),
+    )
+    .await["generation"]
+        .clone();
+    assert_eq!(
+        before, after,
+        "interrupting one keep call must keep the observer row alive"
     );
     super::collaboration::unload(&server.agent().unwrap(), &id).await;
 
+    // 3. Restarting the calling row releases a hold whose JS callback never settles.
     let id = new_session(&mut client, json!(["echo"])).await;
     let (session_instance, ctx, _, _) = controls.recv().await.unwrap();
     let session = server.agent().unwrap().get_session(&id).unwrap();
-    let hold = when_served(
+    let hung = when_served(
         &mut client,
-        "session.observer.hold_session",
+        "session.observer.keep_hang",
         json!({"sessionId":id}),
     )
     .await["result"]
         .clone();
-    assert!(hold.is_u64(), "{hold}");
+    assert_eq!(hung, json!({"entered": true}));
     assert!(!session.unload_if_idle().await.unwrap());
     let view = session_copy(
         &ctx,
@@ -808,11 +889,6 @@ async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
     guard("the observer fiber restarts", view.restart())
         .await
         .unwrap();
-    let release = json!({"sessionId":id, "id":hold});
-    assert_eq!(
-        call(&mut client, "session.observer.release_session", release).await,
-        json!(false)
-    );
     super::collaboration::unload(&server.agent().unwrap(), &id).await;
     drop(client);
     server.shutdown();

@@ -3,7 +3,6 @@ use crate::{BoxFuture, PublishCallback, SessionConfig, StoredBranch, StoredEvent
 use dim_agent_types::RecoverySnapshot;
 use rutis::Disposer;
 use rutis::{Ctx, Event};
-use rutis_bridge::session::Error;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
@@ -342,7 +341,12 @@ impl std::fmt::Display for StoreFault {
 
 impl From<CommitFailure> for StoreFault {
     fn from(failure: CommitFailure) -> Self {
-        Self::Storage(failure.message)
+        match failure.code.as_str() {
+            "invalid" => Self::Invalid(failure.message),
+            "closed" => Self::Closed(failure.message),
+            "cancelled" => Self::Cancelled(failure.message),
+            _ => Self::Storage(failure.message),
+        }
     }
 }
 
@@ -689,7 +693,4 @@ fn error_code(error: &AgentError) -> &'static str {
         AgentError::Cancelled(_) => "cancelled",
         _ => "storage",
     }
-}
-pub fn failure(error: AgentError) -> Error {
-    rutis_bridge::exports::failure("StoreError", error_code(&error), error.to_string(), None)
 }

@@ -278,12 +278,13 @@ const RELOADING: &str = "Reloading";
 /// cancellation to settle, and a routed call carries data only. The list is
 /// maintained by hand; the generated authoring requests read this same
 /// constant, so the runtime and the declarations cannot disagree.
-pub const LIFECYCLE_METHODS: [(&str, &str); 8] = [
+pub const LIFECYCLE_METHODS: [(&str, &str); 9] = [
     ("dispatcher", "consume"),
     ("dispatcher", "listen"),
     ("permission", "check"),
-    ("toolHost", "execute"),
+    ("timelineStore", "commits"),
     ("timelineTree", "create"),
+    ("toolHost", "execute"),
     ("uiResources", "publishFile"),
     ("uiResources", "withdraw"),
     ("wait", "wait"),
@@ -641,27 +642,43 @@ impl SessionScope {
         }
     }
 
-    /// An activity hold for accepted detached work: while any hold exists, an
-    /// idle release refuses. `hold` belongs to the calling row, so it lasts
-    /// until [`Self::release`] releases it or the row unloads; `None` once the
-    /// Session is closing or its idle release is decided. A hold reports and
-    /// cancels nothing, and never delays or refuses a close.
-    pub fn hold(&self, caller: &Ctx) -> Option<u64> {
-        self.session.upgrade()?.activity.hold(caller)
-    }
-
-    /// Releases a hold [`Self::hold`] returned to this row. A hold another row
-    /// took answers `invalid`, an id already gone answers `false`.
-    pub async fn release(
+    /// Holds this Session against idle release while `work` runs, then releases
+    /// the hold before returning `work`'s reply. Refuses with `Closed` without
+    /// calling `work` once the Session is closing or an idle release has been
+    /// decided. A hold never cancels `work` and never delays or refuses
+    /// `Session::close`; the hold is released on normal return, error, panic,
+    /// dropped call, or caller row unload.
+    pub async fn keep<F>(
         &self,
         caller: &Ctx,
-        id: u64,
-    ) -> std::result::Result<bool, crate::AgentError> {
+        work: F,
+    ) -> std::result::Result<serde_json::Value, crate::AgentError>
+    where
+        F: FnOnce()
+            -> BoxFuture<'static, std::result::Result<serde_json::Value, crate::AgentError>>,
+    {
         let session = self
             .session
             .upgrade()
             .ok_or_else(|| crate::AgentError::Closed(self.session_id.clone()))?;
-        session.activity.release(caller, id).await
+        let hold = session
+            .activity
+            .take_hold()
+            .ok_or_else(|| crate::AgentError::Closed(self.session_id.clone()))?;
+        let caller_cancel = caller.cancellation_token();
+        if caller_cancel.is_cancelled() {
+            drop(hold);
+            return Err(crate::AgentError::Cancelled("caller row unloaded".into()));
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = caller_cancel.cancelled() => {
+                Err(crate::AgentError::Cancelled("caller row unloaded".into()))
+            }
+            result = work() => result,
+        };
+        drop(hold);
+        outcome
     }
     /// This Session as its own scope describes it: identity, whether it was
     /// restored, the configuration it was created with, and the Agent that owns

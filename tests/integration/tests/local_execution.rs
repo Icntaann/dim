@@ -1746,7 +1746,10 @@ async fn stop_and_completion_settle_once_in_dispatch_order() {
             )],
         )
         .await;
-    let events = until(&session, "quick", |events| ended(events).len() == 2).await;
+    let events = until(&session, "quick", |events| {
+        ended(events).len() == 2 && results(events).len() >= 2
+    })
+    .await;
     let quick = task_of(&results(&events)[1]);
     until(&session, "quick wake", |events| {
         notifications(events).iter().any(|(task, _)| *task == quick)
@@ -2336,6 +2339,52 @@ async fn a_reload_or_a_closing_session_refuses_a_start_and_leaves_no_hold() {
     .unwrap();
     assert_eq!(count(&events, "exec/started"), 0);
     harness.shutdown().await;
+}
+
+/// If `exec/started` commit fails after `BackgroundExec::start` took a Session
+/// hold, the hold is released immediately while `BackgroundExec`'s row stays alive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_exec_started_commit_releases_its_session_hold() {
+    use dim_agent_capabilities::workspace_tools::background::{StartError, StartRequest};
+    let harness = Harness::new(platform(&[]).await, Hook::None).await;
+    let session = harness.session().await;
+    session.idle("main").await.unwrap();
+    harness
+        .store
+        .fail_next_exec_started
+        .store(true, Ordering::SeqCst);
+    let background = session
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
+        .unwrap();
+    let err = background
+        .start(StartRequest {
+            turn_id: "t".into(),
+            request_id: "r".into(),
+            call_id: "c".into(),
+            task_id: "exec-failed-commit".into(),
+            host_task_id: "host-failed-commit".into(),
+            description: "failed commit".into(),
+            title: None,
+            output_path: harness
+                .output_root
+                .join(session.id())
+                .join("failed.log")
+                .to_string_lossy()
+                .into_owned(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StartError::Timeline(AgentError::InvalidInput(_))),
+        "expected injected exec/started failure, got {err:?}"
+    );
+    assert_eq!(
+        session.in_use(),
+        None,
+        "a failed exec/started commit must release its Session hold"
+    );
+    let _ = harness.agent.close().await;
 }
 
 /// An end ordered after the branch-close interrupt does not wake, even when

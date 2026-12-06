@@ -16,7 +16,7 @@ working directory, through the Session methods `shell.run`, `shell.stop` and
 | `S:GuideEntries` | Register the shell-input marker's guide entry at Session scope, until this plugin unloads. |
 | `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
 | `S:SessionLifecycle` | `closing()` ends a run without writing. |
-| `S:SessionScope` | `hold()` keeps the Session from an idle unload while a run is registered; `release()` ends that hold when the run is recorded. |
+| `S:SessionScope` | `keep()` keeps the Session from an idle unload while a run is registered and ends the hold once the run is recorded. |
 | `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `S:SessionMethods` | Register the `shell` namespace from `apply`, until this generation unloads. |
 

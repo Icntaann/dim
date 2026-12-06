@@ -6,7 +6,7 @@
 //! registers each branch; `CollaborationTimeline` (branch) binds the branch's
 //! Dispatcher to the business that writes its collaboration facts. Peers are
 //! only reached through their public Session interface, on their main branch.
-//! An open request holds its leader (`sessionScope.hold`) until its
+//! An open request holds its leader (`sessionScope.keep`) until its
 //! `result` is written, so an idle unload never ends it.
 mod approvals;
 mod pending;
@@ -50,8 +50,11 @@ use std::{
     num::NonZeroU64,
     sync::{Arc, Mutex},
 };
-use tokio::sync::watch;
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio::sync::{oneshot, watch};
+use tokio_util::{
+    sync::{CancellationToken, DropGuard},
+    task::TaskTracker,
+};
 
 const AGENT_TOOL: &str = "agent";
 const INTERRUPTED: &str = "interrupted by leader";
@@ -1184,8 +1187,9 @@ struct BranchRecord {
 struct Request {
     _usage: crate::agents::SessionUse,
     /// Keeps the leader from an idle release while the request is open
-    /// (idle unload R4); the leader's row owns it.
-    hold: u64,
+    /// (idle unload R4) via `sessionScope.keep`.
+    hold_release: DropGuard,
+    hold_task: tokio::task::JoinHandle<()>,
     branch: String,
     op: String,
     turn_id: String,
@@ -2437,51 +2441,79 @@ impl CollaborationSession {
                 })
             })
         };
-        let hold = covered
-            .is_none()
-            .then(|| self.scope.hold(&self.ctx))
-            .flatten();
-        let Some(hold) = hold else {
+        if let Some(reason) = covered {
             if new {
                 self.collaboration.remove(&member);
             }
-            return Err(covered.unwrap_or(Refusal::Closed).into());
-        };
+            return Err(reason.into());
+        }
+        let (acquired_tx, acquired_rx) = oneshot::channel::<()>();
+        let release_hold = CancellationToken::new();
+        let wait_hold = release_hold.clone();
+        let hold_release = release_hold.drop_guard();
+        let hold_scope = self.scope.clone();
+        let hold_ctx = self.ctx.clone();
+        let hold_task = self.collaboration.tasks.spawn(async move {
+            let _ = hold_scope
+                .keep(&hold_ctx, move || {
+                    Box::pin(async move {
+                        let _ = acquired_tx.send(());
+                        wait_hold.cancelled().await;
+                        Ok(serde_json::Value::Null)
+                    })
+                })
+                .await;
+        });
+        if acquired_rx.await.is_err() {
+            drop(hold_release);
+            let _ = hold_task.await;
+            if new {
+                self.collaboration.remove(&member);
+            }
+            return Err(Refusal::Closed.into());
+        }
         let working = line_status(self.collaboration.sessions.as_ref(), &peer.session, &line)
             .await
             .is_some_and(|state| state.running);
+        let mut hold = Some((hold_release, hold_task));
         let busy = {
-            let state = self.state.lock().unwrap();
-            !new && (state.requests.contains_key(&member)
-                || state.stopping.contains_key(&member)
-                || working)
+            let mut state = self.state.lock().unwrap();
+            let busy = !new
+                && (state.requests.contains_key(&member)
+                    || state.stopping.contains_key(&member)
+                    || working);
+            if !busy {
+                let (hold_release, hold_task) = hold.take().expect("hold acquired");
+                state.requests.insert(
+                    member.clone(),
+                    Request {
+                        _usage: peer.usage.clone(),
+                        hold_release,
+                        hold_task,
+                        branch: branch_id.to_owned(),
+                        op: event.id.clone(),
+                        turn_id: data.turn_id.clone(),
+                        agent_id: peer.agent_id.clone(),
+                        session: peer.session.clone(),
+                        member_branch: line.clone(),
+                        input_event_id: None,
+                        cancelled_by_client: false,
+                        carrying_out: false,
+                        leader_reason: None,
+                        approvals_open: true,
+                        settle: None,
+                        done: watch::channel(false).0,
+                    },
+                );
+            }
+            busy
         };
         if busy {
-            let _ = self.scope.release(&self.ctx, hold).await;
+            if let Some((hold_release, hold_task)) = hold {
+                drop(hold_release);
+                let _ = hold_task.await;
+            }
             return Err(Refusal::Busy.into());
-        }
-        {
-            let mut state = self.state.lock().unwrap();
-            state.requests.insert(
-                member.clone(),
-                Request {
-                    _usage: peer.usage.clone(),
-                    hold,
-                    branch: branch_id.to_owned(),
-                    op: event.id.clone(),
-                    turn_id: data.turn_id.clone(),
-                    agent_id: peer.agent_id.clone(),
-                    session: peer.session.clone(),
-                    member_branch: line.clone(),
-                    input_event_id: None,
-                    cancelled_by_client: false,
-                    carrying_out: false,
-                    leader_reason: None,
-                    approvals_open: true,
-                    settle: None,
-                    done: watch::channel(false).0,
-                },
-            );
         }
         let input = match line_input(
             self.collaboration.sessions.as_ref(),
@@ -2500,7 +2532,8 @@ impl CollaborationSession {
             Err(error) => {
                 let ended = self.state.lock().unwrap().requests.remove(&member);
                 if let Some(request) = ended {
-                    let _ = self.scope.release(&self.ctx, request.hold).await;
+                    drop(request.hold_release);
+                    let _ = request.hold_task.await;
                 }
                 if new {
                     self.collaboration.remove(&member);
@@ -2727,7 +2760,8 @@ impl CollaborationSession {
         }
         let ended = self.state.lock().unwrap().requests.remove(member);
         if let Some(request) = ended {
-            let _ = self.scope.release(&self.ctx, request.hold).await;
+            drop(request.hold_release);
+            let _ = request.hold_task.await;
             request.done.send_replace(true);
         }
     }

@@ -39,23 +39,25 @@ export const part = definePlugin({
           case 'release': await store.releaseSession({ sessionId: p.target }); break
           case 'read': {
             const key = { sessionId: p.target, branchId: 'main' }
-            await assert.rejects(() => Reflect.apply(store.head, store, [[p.target, 'main']]), /request must be an object/)
-            await assert.rejects(() => Reflect.apply(store.commits, store, [[p.target], () => {}]), /request must be an object/)
-            const { sequence: through } = await store.head(key)
-            const { events } = await store.readPage({ ...key, after: 0, limit: 1, through })
+            await assert.rejects(() => Reflect.apply(store.head, store, ['not a key']))
+            await assert.rejects(() => Reflect.apply(store.commits, store, ['not a session', () => {}]))
+            const through = await store.head(key)
+            const events = await store.readPage({ ...key, after: 0, limit: 1, through })
             assert.ok(events.length > 0)
-            assert.throws(() => store.append({ ...key, batchId: 'foreign-refusal', events }),
+            await assert.rejects(
+              () => store.append({ ...key, batchId: 'foreign-refusal', events }),
               (error: unknown) => error instanceof Error && 'code' in error && error.code === 'invalid'
-                && error.message === 'invalid input: Timeline append must run beside its state owner')
+                && error.message === 'invalid input: Timeline append must run beside its state owner',
+            )
             assert.equal(events.at(-1)?.event.sequence, events.at(-1)?.batchEnd)
             const first = events[0]
             const boundary = await store.batchEndAt({ ...key, sequence: first.event.sequence })
-            assert.equal(boundary.sequence, first.batchEnd)
-            await store.batchEnd({ ...key, sequence: boundary.sequence })
-            const segments = await store.readSegments({ sessionId: p.target, segments: [{ branchId: 'main', from: 1, through: boundary.sequence }] })
-            assert.deepEqual(segments.segments[0], events)
+            assert.equal(boundary, first.batchEnd)
+            await store.batchEnd({ ...key, sequence: boundary })
+            const segments = await store.readSegments({ sessionId: p.target, segments: [{ branchId: 'main', from: 1, through: boundary }] })
+            assert.deepEqual(segments[0], events)
             const trace = await store.trace({ ...key, sequence: first.event.sequence })
-            assert.deepEqual(trace.trace, first.trace)
+            assert.deepEqual(trace, first.trace ?? null)
             const query = await store.query({ scope: {
               key, through, segments: [{ branchId: 'main', from: 1, through, storedThrough: through, tail: [] }],
             }, query: { select: { kind: 'count' } } })
@@ -63,8 +65,8 @@ export const part = definePlugin({
             const last = events[events.length - 1]
             const snapshot = { sequence: last.event.sequence, event_id: last.event.id, interpreter: 'store-fixture', state: '{}' }
             await store.saveSnapshot({ ...key, snapshot })
-            assert.deepEqual(await store.latestSnapshot({ ...key, through, interpreter: 'store-fixture' }), { snapshot })
-            assert.equal((await store.latestSnapshot({ ...key, through, interpreter: 'other-fixture' })).snapshot, null)
+            assert.deepEqual(await store.latestSnapshot({ ...key, through, interpreter: 'store-fixture' }), snapshot)
+            assert.equal(await store.latestSnapshot({ ...key, through, interpreter: 'other-fixture' }), null)
             value = { through, events, branches: await store.branches({ sessionId: p.target }) }
             break
           }

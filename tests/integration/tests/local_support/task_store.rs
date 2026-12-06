@@ -7,6 +7,7 @@ use tokio::sync::{Notify, oneshot};
 pub struct TaskStore {
     memory: MemoryTimelineStore,
     pub fail_next_wake: std::sync::atomic::AtomicUsize,
+    pub fail_next_exec_started: std::sync::atomic::AtomicBool,
     next_query: Mutex<Option<oneshot::Receiver<Result<()>>>>,
     /// A failed Session's error: the store rejects its later batches with it
     /// until the Session is released, as the SQLite store does.
@@ -74,6 +75,17 @@ impl TimelineStore for TaskStore {
     ) -> Result<()> {
         if let Some(failure) = self.failures.lock().unwrap().get(&key.session_id) {
             return Err(failure.clone());
+        }
+        if events
+            .iter()
+            .any(|stored| matches!(stored.event.kind, EventKind::ExecStarted(_)))
+            && self
+                .fail_next_exec_started
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(AgentError::InvalidInput(
+                "injected exec/started failure".into(),
+            ));
         }
         if events.iter().any(|stored| {
             stored.event.tags.iter().flatten().any(|tag| {

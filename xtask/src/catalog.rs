@@ -201,6 +201,18 @@ fn reach(
     }
     // The other direction: a data face the route resolves and the file declares
     // an interface for must be offered, or an author cannot write the call.
+    let exported: std::collections::BTreeSet<&str> = text
+        .find("export interface Services {")
+        .map(|start| {
+            text[start..]
+                .lines()
+                .skip(1)
+                .take_while(|line| line.trim() != "}")
+                .filter_map(|line| line.split(':').next().map(str::trim))
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let mut missing = Vec::new();
     for (name, service) in &table.services {
         let group: &str = match service.group {
@@ -210,12 +222,13 @@ fn reach(
         if service.face != "data" || !dim_agent_runtime::resolves(catalog, faces, name, group) {
             continue;
         }
-        let declared = text.lines().any(|line| {
-            line.strip_prefix("export interface ")
-                .or_else(|| line.strip_prefix("export type "))
-                .and_then(|rest| rest.split([' ', '<', '{', '=']).next())
-                .is_some_and(|ty| dim_agent_runtime::names::name_of_type(ty) == *name)
-        });
+        let declared = exported.contains(name.as_str())
+            || text.lines().any(|line| {
+                line.strip_prefix("export interface ")
+                    .or_else(|| line.strip_prefix("export type "))
+                    .and_then(|rest| rest.split([' ', '<', '{', '=']).next())
+                    .is_some_and(|ty| dim_agent_runtime::names::name_of_type(ty) == *name)
+            });
         if declared && !offered.iter().any(|(offered, _)| *offered == name) {
             missing.push(format!("{name} ({group})"));
         }

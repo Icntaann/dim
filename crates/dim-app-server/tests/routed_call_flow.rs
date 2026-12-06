@@ -198,6 +198,34 @@ async fn an_uninstalled_service_answers_no_service_after_the_line() {
         no_line["error"]["code"], "no_line",
         "the line is selected before the service: {no_line}"
     );
+    let head = rig
+        .call(
+            "call",
+            json!({
+                "sessionId": id,
+                "service": "timelineStore",
+                "method": "head",
+                "args": [{"sessionId": id, "branchId": "main"}],
+            }),
+        )
+        .await;
+    assert_eq!(head["ok"], true, "timelineStore.head routes: {head}");
+    let commits = rig
+        .call(
+            "call",
+            json!({
+                "sessionId": id,
+                "service": "timelineStore",
+                "method": "commits",
+                "args": [{"sessionId": id}],
+            }),
+        )
+        .await;
+    assert_eq!(commits["ok"], false, "{commits}");
+    assert_eq!(
+        commits["error"]["code"], "method_not_routable",
+        "timelineStore.commits takes a listener and is not routable: {commits}"
+    );
     rig.server.shutdown();
     rig.server.join().await.unwrap();
 }

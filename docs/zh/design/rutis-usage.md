@@ -238,7 +238,7 @@ Dim 的部件如何消费总线事件，以及 Dim 定义了哪些公开总线�
 - **考虑过的现有机制：**
   - 在实例中按名字查找贡献，靠 `rutis/service` 事件或目录列表。不采用：所有者要从框架内部（哪些行提供了哪些名字）
     得知贡献方在调用时本来就知道的事。
-  - 向所有者登记已经存在：部件登记处（§2）和 `sessionLifecycle.hold`，后者由 bridge 绑定到发起调用的行
+  - 向所有者登记已经存在：部件登记处（§2）和 `sessionLifecycle.observeFault`，后者由 bridge 绑定到发起调用的行
     （`caller_row`）。经调用方的 `ctx.effect` 做的登记在调用方卸载时撤下；bridge 能把其他语言的函数作为可调用的
     引用传过来（`RemoteFunction`）。
 - **所需机制：**每个所有者为它的贡献提供 `register`：ToolRegistry 管工具和工具来源，PromptRegistry 管提示词来源，
