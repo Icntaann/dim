@@ -323,6 +323,14 @@ pub enum ModelChunk {
         delta: String,
     },
     ToolUse(ToolCall),
+    /// A provider-executed tool call and its result: model output that no
+    /// local executor or approval handles.
+    ProviderTool(ProviderToolOutput),
+    /// A source the model reply cites, with the provider's placement metadata.
+    Source(SourceReference),
+    /// The provider's complete assistant output for this reply, replayed on a
+    /// later request to the same endpoint and model.
+    ProviderResponse(ProviderResponseOutput),
     /// Complete native blocks, including continuation metadata, before MessageStop.
     Content(Vec<MessagePart>),
     MessageStop {
@@ -1380,6 +1388,28 @@ pub trait ContextCounter: Send + Sync {
         tools: Option<&[ToolDefinition]>,
     ) -> ContextContribution;
     fn message(&self, message: &Message) -> ContextContribution;
+    /// The message's plain contribution and, separately, the serialized bytes
+    /// of a provider response record it would hand back on the official route.
+    /// The split keeps persistent usage independent of the route that wrote it;
+    /// a counter whose contribution never varies with the route keeps the
+    /// default and reports no replay bytes.
+    fn message_parts(&self, message: &Message) -> (ContextContribution, u64) {
+        (self.message(message), 0)
+    }
+    /// Whether this counter's message contribution includes the replay bytes
+    /// of provider response records: true only on the route that hands them
+    /// back for this model.
+    fn replays_provider_output(&self) -> bool {
+        false
+    }
+    /// Estimated tokens of one serialized replay byte, so saved replay bytes
+    /// can be folded into a total without recounting messages.
+    fn replay_ratio(&self) -> f64 {
+        self.estimate(ContextContribution {
+            serialized_bytes: 1,
+            images: 0,
+        })
+    }
     fn estimate(&self, contribution: ContextContribution) -> f64;
 }
 /// A strategy's diagnostics: its model calls, their summed usage and its own

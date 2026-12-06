@@ -90,12 +90,23 @@ impl PostgresStorage {
                 )
                 .await
                 .map_err(db_error)?;
-            if row.try_get::<_, i32>(0).map_err(db_error)? != 1 {
+            if !matches!(row.try_get::<_, i32>(0).map_err(db_error)?, 1 | 2) {
                 return Err(AgentError::Storage(
                     "unsupported PostgreSQL Session store format".into(),
                 ));
             }
-            row.try_get(1).map_err(db_error)?
+            let store_id = row.try_get(1).map_err(db_error)?;
+            // v2 is a marker-only step: the event kinds and optional fields
+            // #1835 adds are decoded on read, so an older daemon must refuse
+            // the store at open. The admission transaction rewrites the
+            // marker and keeps every row, the id included.
+            tx.execute(
+                "UPDATE dim_store_format SET version = 2 WHERE singleton AND version = 1",
+                &[],
+            )
+            .await
+            .map_err(db_error)?;
+            store_id
         } else {
             if namespace.get::<_, bool>(1) {
                 return Err(AgentError::Storage("PostgreSQL schema contains existing tables without a Session store format marker".into()));
@@ -119,7 +130,7 @@ impl PostgresStorage {
                 .await
                 .map_err(db_error)?;
             let id = uuid::Uuid::new_v4().to_string();
-            tx.execute("INSERT INTO dim_store_format VALUES (true,1,$1)", &[&id])
+            tx.execute("INSERT INTO dim_store_format VALUES (true,2,$1)", &[&id])
                 .await
                 .map_err(db_error)?;
             id

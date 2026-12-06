@@ -120,6 +120,9 @@ pub struct ServerConfig {
     /// row publishes (#2235 PR 1b). A process serving no compaction-reading
     /// model stack leaves the cell empty and its resolutions are unchanged.
     pub compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsCell,
+    /// The late binding between the Provider row's live route read and the
+    /// context model the host assembles. Empty on a process without the row.
+    pub provider_routes: provider::ProviderRouteCell,
     /// The override `DIM_USER_AGENT` names, read and validated once by the
     /// process that hosts models and passed to this Server's Aimux part.
     /// `None` leaves dim's built-in User-Agent, subject to the `provider`
@@ -181,6 +184,7 @@ impl Default for ServerConfig {
             tool_modes: vec![],
             model_catalog: None,
             compaction_settings: Default::default(),
+            provider_routes: Default::default(),
             user_agent: None,
             file_roots: vec![],
             session_defaults: SessionConfig::default(),
@@ -1145,11 +1149,17 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 )?))
             },
         )?);
-        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(provider::ProviderPlugin::with_session_lifecycle(
-                names,
-            )?))
-        })?);
+        let routes = config.provider_routes.clone();
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(provider::ProviderPlugin::with_session_lifecycle(
+                    names,
+                    routes.clone(),
+                )?))
+            },
+        )?);
     }
     if let Some(home_root) = execution_root.or(product_root) {
         let build = rutis_loader::resolve::Build::default();

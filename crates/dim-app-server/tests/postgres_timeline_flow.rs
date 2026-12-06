@@ -349,3 +349,74 @@ async fn writer_recovers_when_postgres_commits_but_the_connection_loses_its_repl
     pg.shutdown().await.unwrap();
     proxy.abort();
 }
+
+/// The v1-to-v2 step is marker-only: the admission transaction rewrites the
+/// marker, keeps `store_id` and every event, and a v2 daemon then serves it.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn a_v1_store_upgrades_to_v2_keeping_its_id_and_facts() {
+    let url_file = PathBuf::from(
+        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE"),
+    );
+    let url = std::fs::read_to_string(&url_file)
+        .expect("the PostgreSQL URL file")
+        .trim()
+        .to_owned();
+    let postgres = PostgresStorage::open_url_file(&url_file).await.unwrap();
+    let store_id = postgres.store_id().to_owned();
+    let pg = PostgresTimelineStore::new(postgres.clone());
+    let key = TimelineKey {
+        session_id: Uuid::new_v4().to_string(),
+        branch_id: "main".into(),
+    };
+    pg.create_session(&key.session_id, &SessionConfig::default())
+        .await
+        .unwrap();
+    publish(
+        pg.as_ref(),
+        &key,
+        &[event(1, 1, Uuid::new_v4().to_string(), "kept")],
+    )
+    .await
+    .unwrap();
+    drop(pg);
+    drop(postgres);
+
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let downgraded = client
+        .execute(
+            "UPDATE dim_store_format SET version = 1 WHERE singleton",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(downgraded, 1, "the disposable store is taken back to v1");
+    drop(client);
+
+    let reopened = PostgresStorage::open_url_file(&url_file).await.unwrap();
+    assert_eq!(reopened.store_id(), store_id);
+    let store = PostgresTimelineStore::new(reopened.clone());
+    let read = store.read(&key, 1..=1).await.unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].event.sequence, 1);
+    drop(store);
+    drop(reopened);
+
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let version: i32 = client
+        .query_one("SELECT version FROM dim_store_format WHERE singleton", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(version, 2);
+}

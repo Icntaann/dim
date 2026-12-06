@@ -897,6 +897,11 @@ export type InputMessageData = {
   user?: UserInput | null
   blocks?: InputBlock[]
   mode?: InputMode | null
+  /**
+   * The per-turn provider web-search switch this input asks for; absent
+   * leaves the turn's current value.
+   */
+  web_search?: boolean
   handover?: InputHandover | null
 }
 
@@ -1116,6 +1121,11 @@ export type ModelCapabilities = {
   vision: boolean
   audio: boolean
   reasoning: boolean
+  /**
+   * The route executes provider-side web search and accepts a per-turn
+   * search switch. Derived from the route, never a user capability.
+   */
+  providerWebSearch?: boolean
   contextWindow: number | bigint
   maxOutputTokens: number | bigint
   providerState?: import('./plugin.js').BridgeJsonObject | null
@@ -1213,6 +1223,8 @@ export type ModelStartup = {
 export type RequestMetadata = {
   /** Operator message position for this turn, or background when it has no operator input. */
   turnInput?: TurnInput | null
+  /** The turn's provider web-search switch; absent means search is off. */
+  webSearch?: boolean
   sessionId?: string | null
   runId?: string | null
   traceId?: string | null
