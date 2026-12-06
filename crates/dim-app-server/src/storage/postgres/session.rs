@@ -160,10 +160,18 @@ async fn write_worktree(
 
 impl PostgresStorage {
     pub async fn open_url_file(file: &Path) -> Result<Arc<Self>> {
+        Self::connect_url_file(file, true).await
+    }
+
+    pub(crate) async fn prepare_url_file(file: &Path) -> Result<Arc<Self>> {
+        Self::connect_url_file(file, false).await
+    }
+
+    async fn connect_url_file(file: &Path, admit: bool) -> Result<Arc<Self>> {
         let url = tokio::fs::read_to_string(file).await.map_err(|e| {
             AgentError::Storage(format!("cannot read PostgreSQL connection file: {e}"))
         })?;
-        Self::open(url.trim()).await
+        Self::connect(url.trim(), admit).await
     }
 
     #[expect(

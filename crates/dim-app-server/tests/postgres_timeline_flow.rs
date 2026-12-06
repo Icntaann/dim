@@ -430,6 +430,148 @@ async fn previous_formats_convert_payloads_and_traces_atomically() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
+async fn cli_checks_import_target_and_local_binding_before_upgrading_postgres() {
+    async fn snapshot(client: &tokio_postgres::Client) -> String {
+        client.query_one("SELECT json_build_array(
+            (SELECT row_to_json(m) FROM dim_store_format m),
+            to_regclass('timeline_request_content') IS NOT NULL,
+            EXISTS(SELECT FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='timeline_events' AND column_name='request_refs'),
+            (SELECT json_agg(p ORDER BY sequence) FROM timeline_payloads p),
+            (SELECT json_agg(e ORDER BY sequence) FROM timeline_events e),
+            (SELECT json_agg(r) FROM sqlite_import r))::text", &[]).await.unwrap().get(0)
+    }
+    let url =
+        std::fs::read_to_string(std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").unwrap()).unwrap();
+    let (client, connection) = tokio_postgres::connect(url.trim(), tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let schema = format!("cli_admission_{}", Uuid::new_v4().simple());
+    client
+        .batch_execute(&format!("CREATE SCHEMA {schema}; SET search_path={schema}"))
+        .await
+        .unwrap();
+    let mut target = url::Url::parse(url.trim()).unwrap();
+    target
+        .query_pairs_mut()
+        .append_pair("options", &format!("-csearch_path={schema}"));
+    let home = tempfile::tempdir().unwrap();
+    let database = home.path().join("dimcode.sqlite");
+    let marker = home.path().join("dimcode.sqlite.session-store");
+    let mut url_file = tempfile::NamedTempFile::new_in(home.path()).unwrap();
+    std::io::Write::write_all(&mut url_file, target.as_str().as_bytes()).unwrap();
+    let run = |args: &[&str]| {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+            .args(args)
+            .arg("--database")
+            .arg(&database)
+            .env("DIM_SESSION_POSTGRES_URL_FILE", url_file.path())
+            .env("DIMCODE_HOME", home.path())
+            .kill_on_drop(true)
+            .output()
+    };
+    let import = ["--import-postgres"];
+    let sqlite = SqliteStorage::open(database.clone()).unwrap();
+    let local = SqliteTimelineStore::new(sqlite.clone());
+    local
+        .create_session("source", &SessionConfig::default())
+        .await
+        .unwrap();
+    let rows = request_fixture::pair(0);
+    let key = TimelineKey {
+        session_id: "source".into(),
+        branch_id: "main".into(),
+    };
+    publish(local.as_ref(), &key, &rows).await.unwrap();
+    local.close().await.unwrap();
+    sqlite.close().await.unwrap();
+    drop((local, sqlite));
+    // The empty target accepts an import. Its resulting receipt also exercises retry on v2.
+    assert!(run(&import).await.unwrap().status.success());
+    let receipt = client
+        .query_one(
+            "SELECT source_path,fingerprint,session_count FROM sqlite_import",
+            &[],
+        )
+        .await
+        .unwrap();
+    let source: Vec<u8> = receipt.get(0);
+    let digest: String = receipt.get(1);
+    let count: i64 = receipt.get(2);
+    let bound = std::fs::read(&marker).unwrap();
+    request_fixture::legacy_rows(&client, 2, &rows).await;
+    for unrelated_receipt in [false, true] {
+        client
+            .execute("DELETE FROM sqlite_import", &[])
+            .await
+            .unwrap();
+        if unrelated_receipt {
+            client
+                .execute(
+                    "INSERT INTO sqlite_import VALUES(true,$1,'other',1)",
+                    &[&source],
+                )
+                .await
+                .unwrap();
+        }
+        let before = snapshot(&client).await;
+        let refused = run(&import).await.unwrap();
+        assert!(!refused.status.success());
+        let reason = if unrelated_receipt {
+            "different SQLite snapshot"
+        } else {
+            "empty store"
+        };
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(reason),
+            "unexpected import refusal"
+        );
+        assert_eq!(snapshot(&client).await, before);
+        assert_eq!(std::fs::read(&marker).unwrap(), bound);
+    }
+    let before = snapshot(&client).await;
+    let wrong = Uuid::new_v4();
+    std::fs::write(&marker, wrong.as_bytes()).unwrap();
+    let denied = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        run(&["--mock-model", "--ws", "127.0.0.1:0"]),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("originally bound"),
+        "unexpected daemon refusal"
+    );
+    assert_eq!(snapshot(&client).await, before);
+    assert_eq!(std::fs::read(&marker).unwrap(), wrong.as_bytes());
+    std::fs::write(&marker, &bound).unwrap();
+    client
+        .execute(
+            "UPDATE sqlite_import SET source_path=$1,fingerprint=$2,session_count=$3",
+            &[&source, &digest, &count],
+        )
+        .await
+        .unwrap();
+    assert!(run(&import).await.unwrap().status.success());
+    assert_eq!(
+        client
+            .query_one("SELECT version FROM dim_store_format", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        3
+    );
+    assert_eq!(std::fs::read(&marker).unwrap(), bound);
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
 async fn request_queries_observe_content_only_for_referenced_properties() {
     let config = std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").unwrap();
     let url = std::fs::read_to_string(config).unwrap();

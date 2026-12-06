@@ -1,6 +1,5 @@
 use super::*;
-#[path = "../../../../tests/fixtures/postgres_request.rs"]
-mod request_fixture;
+use crate::postgres_request_fixture as request_fixture;
 use crate::storage::{
     PostgresTimelineStore,
     backup::lock_database,
