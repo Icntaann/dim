@@ -2,8 +2,8 @@
 
 Scope: Session (which tools, guide entries and methods a Session mounts), with changes to the
 Collaboration, Goal, Scheduler, EventHub and Questions Session parts.
-Issue: [#2389](https://github.com/arcships/dim/issues/2389). The loop and schedule-unification semantics
-are left to [#2388](https://github.com/arcships/dim/issues/2388). Delivery status belongs in the issue.
+Issue: [#2389](https://github.com/arcships/dim/issues/2389). Scheduler cadence and permission
+semantics are left to [#2388](https://github.com/arcships/dim/issues/2388) and #2559. Delivery status belongs in the issue.
 
 A Session declares every tool every enabled plugin registers, whatever the Session is for. A
 member delegated to survey a crate declares `goal_update`, `schedule`, `loop`, `events`
@@ -72,8 +72,8 @@ This design defines the creation-time mounting rule and the per-part decisions i
 It does not own the mount list contract ([session access A.3](contracts/session-access.md#a3-sessionconfig-fields)),
 ToolRegistry's declaration order and adoption ([tool contributions](../architecture/rust-agent/tool-contributions.md)),
 the part registry ([ADR 006 D3](../adr/006-plugin-contract.md#d3-a-plugin-is-one-row-each-instance-mounts-the-parts-registered-for-it)),
-tool modes ([agent tool modes](agent-tool-modes.md)) or Scheduler's loop and
-single-tool unification semantics (#2388). The affected owners and their decisions are listed in §6.
+tool modes ([agent tool modes](agent-tool-modes.md)) or Scheduler's cadence and
+permission semantics (#2388, #2559). The affected owners and their decisions are listed in §6.
 
 No part this design touches becomes or stops being a Capability. GoalBranch is a Capability and
 stays mounted on every branch (§3.2); every Session part listed here registers tools, guide
@@ -90,8 +90,8 @@ entries or methods and folds no branch facts.
   (tool mode, model), which already invalidates the prefix.
 - **`exec_stop`, `glob`/`grep`, `image_understand`.** Measured but not changed; #2389 keeps them
   for an evaluation.
-- **Scheduler `loop` / `schedule` semantics.** Left to #2388. This design only stops declaring
-  Scheduler's model tools where their handlers refuse.
+- **Scheduler cadence and permission semantics.** Left to #2388 and #2559. This design only stops
+  declaring `schedule` and `loop` where their handlers refuse.
 
 ## 2. The rule
 
@@ -181,7 +181,7 @@ confirmation before implementation.
 | Part (plugin) | Mounts when | Removed where it does not mount | Stays everywhere |
 | --- | --- | --- | --- |
 | `GoalSession` (Goal) | `collaboration_role == leader` | `goal_update`, `session.goal.*` | `GoalBranch`; new `GoalGuide` part: the `dim-goal` entry |
-| `SchedulerTools` (Scheduler) | `interactive && collaboration_role == leader` | `schedule`, `loop` (shipped binding; `loop` alone once #2388 lands) | `SchedulerSession`: the `dim-scheduler` entry and the `session.loop` namespace, whose `session.loop.start` answers `scheduler_unavailable` where the tools do not mount |
+| `SchedulerTools` (Scheduler) | `interactive && collaboration_role == leader` | `schedule`, `loop` | `SchedulerSession`: the `dim-scheduler` entry and the `session.loop` namespace, whose `session.loop.start` answers `scheduler_unavailable` where the tools do not mount |
 | `EventHubSession` (EventHub) | `collaboration_role == leader` | `events` | new `EventHubGuide` part: the `dim-event` / `dim-event-guide` entry |
 | `Questions` (Questions) | `interactive && collaboration_role == leader` | `ask_user`, `session.question.*` | — |
 | Member approval tools (Collaboration, §3.5) | `interactive && collaboration_role == leader` | `member_approval_allow`, `member_approval_reject` and their guide entry | Other Collaboration contributions keep their own registration rules |
@@ -203,10 +203,10 @@ Session (§2). An interactive leader keeps `dim-agent-approval` when its mount l
 
 Its tool handlers already refuse exactly these Sessions (`!interactive || member`,
 [session.rs](../../crates/dim-agent-scheduler/src/session.rs)); the declarations are cost with no
-use. The shipped Rust binding exposes `schedule` and `loop`; Scheduler's target contract under
-#2388 narrows that to `loop` alone ([Scheduler](plugins/Scheduler.md)). `SchedulerTools` targets
-the shipped `schedule` + `loop` surface today, and carries only `loop` once #2388's single-tool
-change lands; one-time wakeups are already retired on `main` and remain only as legacy history.
+use. Scheduler exposes `schedule` and `loop` as two separate tools, matching the current
+[#2388 direction](https://github.com/arcships/dim/issues/2388#issuecomment-7385307204); cadence
+and permission semantics remain in #2388 and #2559, and one-time wakeups are already retired on
+`main` as legacy history.
 
 **One part keeps the guide and the methods.** A `launch` job's Session is non-interactive and
 receives `<dim-scheduler kind="scheduled-run" ...>` from the process part
@@ -217,8 +217,8 @@ Today `SchedulerSession` registers the `dim-scheduler` entry, `schedule` and `lo
 
 - `SchedulerSession` stays unconditional. It keeps the `dim-scheduler` entry and registers the
   `session.loop` namespace whole, because a namespace has one registrar (§2).
-- A new `SchedulerTools` part mounts only in interactive leaders and registers Scheduler's model
-  tools (`schedule` and `loop` in the shipped binding; `loop` alone once #2388 lands).
+- A new `SchedulerTools` part mounts only in interactive leaders and registers `schedule` and
+  `loop`.
 
 **Existing work stays manageable.** Removing the tools in a Session must not remove control of
 work already persisted for it:
@@ -402,7 +402,7 @@ Material uncertainties:
 
 | Rule | Answer |
 | --- | --- |
-| Principles §1 (bounded parts, Capabilities) | Three new Session parts: `GoalGuide` and `EventHubGuide`, each registering only its plugin's guide entry, and `SchedulerTools`, registering only Scheduler's model tools (`schedule` and `loop` in the shipped binding; `loop` alone once #2388 lands). None is a Capability. GoalBranch stays the only Capability involved and is unchanged |
+| Principles §1 (bounded parts, Capabilities) | Three new Session parts: `GoalGuide` and `EventHubGuide`, each registering only its plugin's guide entry, and `SchedulerTools`, registering only Scheduler's `schedule` and `loop` tools. None is a Capability. GoalBranch stays the only Capability involved and is unchanged |
 | §4.1 commands and results | Unchanged: approval still answers through the member branch's Approval |
 | §4.2 handover | Unchanged |
 | §4.3 before callbacks | None added |
@@ -457,9 +457,9 @@ Implement each mounting change once the owners named below accept the contracts 
 
 | Item | Content |
 | --- | --- |
-| Blocked by | Scheduler §5 and §1.3: `schedule` and `loop` (shipped binding; `loop` in #2388 target) stay declared in launched Sessions and refuse. Scheduler §5.2: the `dim-scheduler` entry text. Scheduler §12.6: the `session.loop.*` methods refuse non-interactive and member Sessions, which the code does not do. EventHub: `EventHubSession` registers the tool and the generic entry together. Questions §3.3: `ask_user` stays declared and refuses |
+| Blocked by | Scheduler §5 and §1.3: `schedule` and `loop` stay declared in launched Sessions and refuse. Scheduler §5.2: the `dim-scheduler` entry text. Scheduler §12.6: the `session.loop.*` methods refuse non-interactive and member Sessions, which the code does not do. EventHub: `EventHubSession` registers the tool and the generic entry together. Questions §3.3: `ask_user` stays declared and refuses |
 | Existing mechanisms considered | None; these are the plugins' own contracts |
-| Generic capability | None. Each document states its mount condition from §3. Scheduler moves its model tools (`schedule` and `loop` in the shipped binding; `loop` alone once #2388 lands) to `SchedulerTools`, keeps the entry and the `session.loop` namespace in `SchedulerSession`, gives `session.loop.start` the `scheduler_unavailable` error outside interactive leaders, corrects §12.6, and adds the entry sentence for a Session without the `loop` tool (§3.1). EventHub adds `EventHubGuide` |
+| Generic capability | None. Each document states its mount condition from §3. Scheduler moves `schedule` and `loop` to `SchedulerTools`, keeps the entry and the `session.loop` namespace in `SchedulerSession`, gives `session.loop.start` the `scheduler_unavailable` error outside interactive leaders, corrects §12.6, and adds the entry sentence for a Session without the `loop` tool (§3.1). EventHub adds `EventHubGuide` |
 | Effect on sequence, batch, interrupt, reload | None |
 | Owner and issue | Scheduler, EventHub, Questions; #2389 |
 
