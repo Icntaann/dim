@@ -2387,8 +2387,10 @@ async fn an_upgraded_selection_resolves_on_an_unchanged_route() {
     drop(root);
 }
 
+type TurnCalls = Arc<Mutex<Vec<(Arc<ModelRequest>, ModelConnection)>>>;
+
 struct DriftTurnModel {
-    calls: Arc<Mutex<Vec<(Arc<ModelRequest>, ModelConnection)>>>,
+    calls: TurnCalls,
     record: ProviderResponseOutput,
 }
 
@@ -2435,7 +2437,7 @@ impl ModelDriver for DriftTurnModel {
 /// the owner's live read, as the process row binds it.
 async fn drift_turn_host(
     home: &Path,
-    calls: Arc<Mutex<Vec<(Arc<ModelRequest>, ModelConnection)>>>,
+    calls: TurnCalls,
     record: ProviderResponseOutput,
 ) -> (MinimalHost, Arc<ProviderService>) {
     let root = home.to_path_buf();
