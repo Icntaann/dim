@@ -136,9 +136,6 @@ fn source_repository(home: &std::path::Path) -> PathBuf {
     repo
 }
 
-/// A real Node process plugin returns the documented `{result, discard}` object
-/// through `managedWorktrees.create`; the result and branch cross back.
-
 /// A real Node plugin reads the same `storageReport` the public client gets
 /// from `storage.report` on one temporary database.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -163,6 +160,9 @@ async fn node_storage_report_matches_the_plugin_face() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+/// A real Node process plugin returns the documented `{result, discard}` object
+/// through `managedWorktrees.create`; the result and branch cross back.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
