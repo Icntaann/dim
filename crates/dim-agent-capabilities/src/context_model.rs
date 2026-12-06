@@ -87,33 +87,45 @@ impl ResolveContextModel for ProductContextModel {
         request: Arc<ModelRequest>,
         _: CancellationToken,
     ) -> HostFuture<'_, Arc<dyn ContextModel>> {
-        Box::pin(async move {
-            let snapshot = request.capability_snapshot.as_ref().ok_or_else(|| {
-                HostError::classified(
-                    HostErrorKind::InvalidRequest,
-                    "Model capabilities are not adopted; select the model again",
-                )
-            })?;
-            snapshot
-                .validate_for(&request.provider_id, &request.model_id)
-                .map_err(|message| HostError::classified(HostErrorKind::InvalidRequest, message))?;
-            let allowance = request
-                .config
-                .as_ref()
-                .and_then(|config| config.max_tokens)
-                .ok_or_else(|| {
-                    HostError::classified(
-                        HostErrorKind::InvalidRequest,
-                        "Model output allowance is not adopted; select the model again",
-                    )
-                })?;
-            Ok(window_facts(
-                snapshot.capabilities.context_window,
-                allowance,
-                &request,
-            ))
-        })
+        Box::pin(
+            async move { window_facts_for_request(&request, request_official_route(&request)) },
+        )
     }
+}
+
+/// Window facts for `request` with an explicit route fact: the one place the
+/// adopted capabilities and output allowance are validated. The Provider
+/// owner resolves the live fact for a selection that predates it, so counting
+/// and sending judge one route.
+pub fn window_facts_for_request(
+    request: &ModelRequest,
+    official_route: bool,
+) -> std::result::Result<Arc<dyn ContextModel>, HostError> {
+    let snapshot = request.capability_snapshot.as_ref().ok_or_else(|| {
+        HostError::classified(
+            HostErrorKind::InvalidRequest,
+            "Model capabilities are not adopted; select the model again",
+        )
+    })?;
+    snapshot
+        .validate_for(&request.provider_id, &request.model_id)
+        .map_err(|message| HostError::classified(HostErrorKind::InvalidRequest, message))?;
+    let allowance = request
+        .config
+        .as_ref()
+        .and_then(|config| config.max_tokens)
+        .ok_or_else(|| {
+            HostError::classified(
+                HostErrorKind::InvalidRequest,
+                "Model output allowance is not adopted; select the model again",
+            )
+        })?;
+    Ok(window_facts_for_route(
+        snapshot.capabilities.context_window,
+        allowance,
+        request,
+        official_route,
+    ))
 }
 
 /// Window facts for a model whose adopted output allowance is `output_tokens`:
@@ -253,6 +265,41 @@ impl ContextCounter for WindowFacts {
     }
 
     fn message(&self, message: &Message) -> ContextContribution {
+        let mut contribution = self.content(message);
+        if let Some(output) = &message.response_output
+            && output.replays_on(self.official_route, &self.model_id)
+            && let Ok(bytes) = serde_json::to_vec(output)
+        {
+            contribution.serialized_bytes = contribution.serialized_bytes.max(bytes.len() as u64);
+        }
+        contribution
+    }
+
+    fn message_parts(&self, message: &Message) -> (ContextContribution, u64) {
+        let contribution = self.content(message);
+        let replay = message
+            .response_output
+            .as_ref()
+            .filter(|output| output.replays_on(true, &self.model_id))
+            .and_then(|output| serde_json::to_vec(output).ok())
+            .map_or(0, |bytes| {
+                (bytes.len() as u64).saturating_sub(contribution.serialized_bytes)
+            });
+        (contribution, replay)
+    }
+
+    fn replays_provider_output(&self) -> bool {
+        self.official_route && self.model_id == DEEPSEEK_RESPONSES_MODEL
+    }
+
+    fn estimate(&self, contribution: ContextContribution) -> f64 {
+        contribution.serialized_bytes as f64 / BYTES_PER_TOKEN
+            + contribution.images as f64 * IMAGE_TOKENS
+    }
+}
+
+impl WindowFacts {
+    fn content(&self, message: &Message) -> ContextContribution {
         let mut contribution = ContextContribution::default();
         match &message.content {
             MessageContent::Text(_) => contribution.serialized_bytes += size(message),
@@ -276,22 +323,7 @@ impl ContextCounter for WindowFacts {
                 }
             }
         }
-        if let Some(output) = &message.response_output
-            && output.replays_on(self.official_route, &self.model_id)
-            && let Ok(bytes) = serde_json::to_vec(output)
-        {
-            contribution.serialized_bytes = contribution.serialized_bytes.max(bytes.len() as u64);
-        }
         contribution
-    }
-
-    fn estimate(&self, contribution: ContextContribution) -> f64 {
-        contribution.serialized_bytes as f64 / BYTES_PER_TOKEN
-            + contribution.images as f64 * IMAGE_TOKENS
-    }
-
-    fn replay_route(&self) -> Option<(&str, bool)> {
-        Some((&self.model_id, self.official_route))
     }
 }
 
