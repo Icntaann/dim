@@ -55,7 +55,7 @@ test('packed plugin service types compile the author guide and enforce the publi
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SettingsResult, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, SessionMetadata, SessionMetadataResult, AuxiliaryModel, AuxiliaryReply, FileScope, FileResult, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
+import type { Settings, SettingsResult, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, SessionMetadata, SessionMetadataResult, AuxiliaryModel, AuxiliaryReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
 import type { ConfigureUpdate, InitialPromptConfiguration } from 'dimcode/branch-services.js';
 declare const initial: InitialPromptConfiguration;
@@ -77,7 +77,7 @@ declare const sessions: Sessions;
 declare const permissions: SessionPermissions;
 declare const metadata: SessionMetadata;
 declare const auxiliary: AuxiliaryModel;
-declare const files: FileScope;
+declare const files: PluginFiles;
 declare const tools: ToolRegistry;
 declare const execute: ToolExecute;
 declare const methods: SessionMethods;
@@ -151,6 +151,17 @@ void settings.update({ source: 'web', scope: 'user', document: {} });
 // @ts-expect-error Settings documents are JSON objects.
 void settings.update({ source: 'web', scope: 'user', expectedRevision: 'opaque', document: [] });
 void sessions.launch({ cwd: '/workspace', policy: { preset: 'read-only' } });
+const selection: import('dimcode/plugin').LaunchModelRequest = {
+  cwd: '/workspace', model: { providerId: 'fixture', modelId: 'pinned' }, reasoningEffort: 'high',
+};
+const validated: Promise<import('dimcode/plugin').SessionsResult<null>> = sessions.validateLaunchModel(selection);
+void validated;
+void sessions.launch(selection);
+void sessions.validateLaunchModel({ cwd: '/workspace' });
+// @ts-expect-error native launch accepts an omitted effort or a string.
+void sessions.launch({ cwd: '/workspace', reasoningEffort: null });
+// @ts-expect-error native validation also rejects an explicit null effort.
+void sessions.validateLaunchModel({ cwd: '/workspace', reasoningEffort: null });
 void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'input',
   args: [{ submission_id: 'notebook:unique', mode: 'queue', blocks: [{ type: 'raw', text: 'notebook' }] }] });
 void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'lookup',
@@ -211,16 +222,30 @@ void auxiliary.complete({ providerId: 'provider', modelId: 'title' }, { messages
 void metadata.setTitle({ sessionId: at.sessionId, expectedRevision: 1 });
 // @ts-expect-error a title's source is auto or manual.
 void metadata.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: { text: 'x', source: 'user' } });
-const quiesced: null = files.quiesce();
-const closed: Promise<null> = files.close();
-const transaction: Promise<FileResult<FileResult<string | null>>> = files.withLock('notebook/state', file => file.read());
-void quiesced; void closed; void transaction;
+const page: { data?: string | null; size: number | bigint; eof: boolean } =
+  await files.read({ name: 'notebook/state.json', offset: 0, length: 64 });
+const transaction: Promise<unknown> = files.withLock(
+  { name: 'notebook/state.json' },
+  async text => ({ text: 'next', value: { previous: text } }),
+);
+const streamed: Promise<void> = files.write({ name: 'notebook/blob.bin' }, async () => null);
+const replaced: Promise<void> = files.replaceBytes({ name: 'notebook/blob.bin', bytes: 'AA==' });
+const whole: string | null = await files.readBytes({ name: 'notebook/blob.bin' });
+void [page, transaction, streamed, replaced, whole];
+// @ts-expect-error withLock names its file in a request object.
+void files.withLock('notebook/state.json', async text => ({ text, value: text }));
+// @ts-expect-error withLock's work answers {text, value}.
+void files.withLock({ name: 'notebook/state.json' }, async text => text);
+// @ts-expect-error read takes one request object with offset and length.
+void files.read({ name: 'notebook/state.json' });
+// @ts-expect-error replaceBytes takes base64 text, not a binary array.
+void files.replaceBytes({ name: 'notebook/blob.bin', bytes: new Uint8Array() });
 // @ts-expect-error a line call names the line it reaches.
 void sessions.call({ sessionId: at.sessionId, service: 'timelineContext', method: 'idle', args: [] });
 // @ts-expect-error policy field spelling follows PermissionPolicy.
 void sessions.launch({ cwd: '/workspace', policy: { allowed_tools: [] } });
-// @ts-expect-error lease replacement accepts text, not a host storage envelope.
-void files.withLock('state', file => file.replace({ version: 1, text: 'state' }));
+// @ts-expect-error withLock takes the file request before its work.
+void files.withLock({ name: 'state' }, file => file.replace({ version: 1, text: 'state' }));
 void execute({
   ...at, turnId: 'turn', callId: 'call', arguments: { text: 'hello' },
   config: { permissionPolicy: { preset: 'read-only', allowedTools: [], disallowedTools: [] },
@@ -359,5 +384,42 @@ void panel;
   const checked = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
     ...files, ...promptFixtures, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, uiFixture], { encoding: 'utf8' });
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+});
+
+test('packed web-search switches reject null while omission and booleans compile', (t) => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'dim web search sdk '));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const npmCli = path.join(path.dirname(process.execPath), process.platform === 'win32'
+    ? 'node_modules/npm/bin/npm-cli.js' : '../lib/node_modules/npm/bin/npm-cli.js');
+  const packed = spawnSync(process.execPath, [npmCli, 'pack', path.join(root, 'npm'),
+    '--pack-destination', directory, '--offline', '--ignore-scripts', '--json'], { encoding: 'utf8' });
+  assert.equal(packed.status, 0, packed.stderr);
+  const archive = path.join(directory, JSON.parse(packed.stdout)[0].filename);
+  const packageRoot = path.join(directory, 'node_modules/dimcode');
+  mkdirSync(packageRoot, { recursive: true });
+  const extracted = spawnSync('tar', ['-xzf', archive, '--strip-components=1', '-C', packageRoot], { encoding: 'utf8' });
+  assert.equal(extracted.status, 0, extracted.stderr);
+  cpSync(path.join(root, 'runtime/node_modules/@arcships/rutis'),
+    path.join(directory, 'node_modules/@arcships/rutis'), { recursive: true });
+  const fixture = path.join(directory, 'web-search.mts');
+  writeFileSync(fixture, `
+import type { InputMessageData, RequestMetadata } from 'dimcode/branch-services.js';
+const inputOmitted: InputMessageData = {};
+const inputTrue: InputMessageData = { web_search: true };
+const inputFalse: InputMessageData = { web_search: false };
+// @ts-expect-error Rust rejects an explicit null.
+const inputNull: InputMessageData = { web_search: null };
+const metadataOmitted: RequestMetadata = {};
+const metadataTrue: RequestMetadata = { webSearch: true };
+const metadataFalse: RequestMetadata = { webSearch: false };
+// @ts-expect-error Rust rejects an explicit null.
+const metadataNull: RequestMetadata = { webSearch: null };
+void [inputOmitted, inputTrue, inputFalse, inputNull, metadataOmitted, metadataTrue, metadataFalse, metadataNull];
+`);
+  const compiler = path.join(root, 'runtime/node_modules/typescript/bin/tsc');
+  const checked = spawnSync(process.execPath, [compiler,
+    '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
+    fixture], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr);
 });

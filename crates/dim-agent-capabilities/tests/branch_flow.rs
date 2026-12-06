@@ -57,6 +57,10 @@ async fn patient_for<T>(what: &str, future: impl std::future::Future<Output = T>
         .unwrap_or_else(|_| panic!("branch flow did not complete: {what}"))
 }
 
+/// The mark [`Compact`] writes into its summary when the replaced prefix
+/// already held the answer to the running turn's operator command.
+const ANSWERED_OPERATOR: &str = "the replaced prefix already answered this turn's operator input";
+
 struct FlowModel;
 impl ModelDriver for FlowModel {
     fn invoke(
@@ -115,11 +119,33 @@ impl ModelDriver for FlowModel {
                 });
             }
         }
-        let command = end < messages.len()
-            && end > 0
+        let command = end > 0
             && messages[end - 1].role == Role::User
             && said(&messages[end - 1]).starts_with("tool:");
-        if !command {
+        let current = command && Some(end - 1) == request.operator_message();
+        let answered = if current {
+            let mut earlier = end - 1;
+            let mut summary = None;
+            while earlier > 0 {
+                earlier -= 1;
+                let text = said(&messages[earlier]);
+                if text.starts_with("<dim-digest>") {
+                    continue;
+                }
+                summary = (text.starts_with("<dim-summary>") && text.contains(ANSWERED_OPERATOR))
+                    .then_some(earlier);
+                break;
+            }
+            summary
+        } else {
+            None
+        };
+        if let Some(summary) = answered {
+            let mut echo = (*request).clone();
+            echo.messages.truncate(summary + 1);
+            return EchoModel.invoke(Arc::new(echo), connection, cancel);
+        }
+        if !current {
             return EchoModel.invoke(request, connection, cancel);
         }
         let mut answered = (*request).clone();
@@ -1352,7 +1378,15 @@ struct TestStore {
     seam: Mutex<Seam>,
     /// Wakes the test that waits for a hold to be taken.
     holding: tokio::sync::Notify,
+    /// The Session whose close waits in `release_session` until the test has
+    /// read the captured tree inside the window, with the notifications that
+    /// mark the window open and let the close go.
+    close_window: Mutex<Option<CloseWindow>>,
 }
+
+/// A held Session close: its id, the notification that opens the window, and
+/// the one that lets the close go.
+type CloseWindow = (String, Arc<Notify>, Arc<Notify>);
 
 /// One batch's admission: its events and the callback that answers it.
 type QueuedBatch = (TimelineKey, Vec<StoredEvent>, PublishCallback);
@@ -1573,7 +1607,19 @@ impl TimelineStore for TestStore {
         self.memory.rollback_session(id)
     }
     fn release_session<'a>(&'a self, id: &'a str) -> dim_agent_runtime::BoxFuture<'a, Result<()>> {
-        self.memory.release_session(id)
+        Box::pin(async move {
+            let window = self
+                .close_window
+                .lock()
+                .unwrap()
+                .take()
+                .filter(|(session, _, _)| session == id);
+            if let Some((_, entered, release)) = window {
+                entered.notify_one();
+                release.notified().await;
+            }
+            self.memory.release_session(id).await
+        })
     }
     fn session_config<'a>(
         &'a self,
@@ -4501,7 +4547,7 @@ async fn open_line_from(session: &Session, opener: &str, purpose: &str) -> Strin
     let before = line_ids(session);
     let call = serde_json::json!({"action": "create", "prompt": purpose}).to_string();
     let result = tool_call(session, opener, &call).await;
-    assert_eq!(result.is_error, None, "{:?}", result.content);
+    assert_eq!(result.is_error, None, "{purpose}: {:?}", result.content);
     wait_new_line(session, &before).await
 }
 
@@ -8620,11 +8666,93 @@ impl CompactionStrategy for Compact {
     ) -> HostFuture<'_, StrategyOutcome> {
         Box::pin(async move {
             match input.cut() {
-                Some(cut) => Ok(StrategyOutcome::Completed {
-                    retain_from: cut.retain_from.clone(),
-                    replacement: vec![dim_agent_capabilities::history::summary_message("short")],
-                    diagnostics: diagnostics(),
-                }),
+                Some(cut) => {
+                    let leading = input.checkpoint.as_ref().map_or(0, |checkpoint| {
+                        checkpoint.replacement.len() + checkpoint.context_baseline.len()
+                    });
+                    let answered = if input.prior.is_some() {
+                        let source = input
+                            .request
+                            .operator_message()
+                            .and_then(|index| input.request.messages.get(index));
+                        let checkpoint = input.checkpoint.as_ref();
+                        let carried_mark = checkpoint.is_some_and(|checkpoint| {
+                            let strategy = checkpoint
+                                .replacement_parts
+                                .map_or(checkpoint.replacement.len(), |parts| {
+                                    parts.strategy as usize
+                                });
+                            checkpoint.replacement[..strategy]
+                                .iter()
+                                .any(|message| said(message).contains(ANSWERED_OPERATOR))
+                        });
+                        let pinned = checkpoint.is_some_and(|checkpoint| {
+                            let start = checkpoint
+                                .replacement_parts
+                                .map_or(0, |parts| (parts.strategy + parts.digest) as usize);
+                            checkpoint.replacement[start..]
+                                .iter()
+                                .any(|message| Some(message) == source.map(Arc::as_ref))
+                        });
+                        if carried_mark {
+                            true
+                        } else if pinned {
+                            input.history[..cut.entry].iter().any(|entry| {
+                                matches!(entry.message.role, Role::Assistant | Role::ToolResult)
+                            })
+                        } else {
+                            source
+                                .and_then(|source| {
+                                    input.history.iter().rposition(|entry| {
+                                        entry.operator && entry.message.as_ref() == source.as_ref()
+                                    })
+                                })
+                                .is_some_and(|operator| {
+                                    operator < cut.entry
+                                        && input.history[operator + 1..cut.entry].iter().any(
+                                            |entry| {
+                                                matches!(
+                                                    entry.message.role,
+                                                    Role::Assistant | Role::ToolResult
+                                                )
+                                            },
+                                        )
+                                })
+                        }
+                    } else {
+                        match input.request.operator_message() {
+                            Some(index) if index < leading => {
+                                input.history[..cut.entry].iter().any(|entry| {
+                                    matches!(entry.message.role, Role::Assistant | Role::ToolResult)
+                                })
+                            }
+                            Some(index) => {
+                                let operator = index - leading;
+                                operator < cut.entry
+                                    && operator < input.history.len()
+                                    && input.history[operator + 1..cut.entry].iter().any(|entry| {
+                                        matches!(
+                                            entry.message.role,
+                                            Role::Assistant | Role::ToolResult
+                                        )
+                                    })
+                            }
+                            None => false,
+                        }
+                    };
+                    let summary = if answered {
+                        format!("short\n{ANSWERED_OPERATOR}")
+                    } else {
+                        "short".to_owned()
+                    };
+                    Ok(StrategyOutcome::Completed {
+                        retain_from: cut.retain_from.clone(),
+                        replacement: vec![dim_agent_capabilities::history::summary_message(
+                            &summary,
+                        )],
+                        diagnostics: diagnostics(),
+                    })
+                }
                 None => Ok(StrategyOutcome::Skipped {
                     reason: "nothing_to_compact".into(),
                     diagnostics: diagnostics(),
@@ -10914,6 +11042,7 @@ async fn a_switched_line_keeps_its_identity_after_a_compaction() {
     let line = open_line(&session, "the parser race").await;
     let other = open_line(&session, "the renderer race").await;
     switch(&session, &line).await;
+    owed_notes(&session, &line, 1).await;
     compact_line(&session, &line).await;
     let note = line_block(&chain_events(&session, &line, ..).await.unwrap())
         .expect("the note is the latest block of the key");
@@ -11029,6 +11158,191 @@ async fn a_switched_line_keeps_its_identity_after_a_compaction() {
         "the root holds no `branch:line` block"
     );
     assert_eq!(session.default_branch().unwrap(), "main");
+    let created = local_events(&session, "main")
+        .await
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) => Some(data.prompt.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        created
+            .iter()
+            .filter(|prompt| prompt.as_str() == "the parser race")
+            .count(),
+        1,
+        "the parser create runs once: {created:?}"
+    );
+    assert_eq!(
+        created
+            .iter()
+            .filter(|prompt| prompt.as_str() == "the renderer race")
+            .count(),
+        1,
+        "the renderer create runs once: {created:?}"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// A mid-turn compaction replaces the turn's executed tool exchange and pins
+/// its `tool:branch` input ahead of the replayed roster: the pinned command
+/// must not run again, its turn's next invocation echoes the note, and a later
+/// turn that submits the same text still runs once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pinned_branch_command_is_not_replayed_after_a_compaction() {
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+            MemoryTimelineStore::default(),
+        )))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
+        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
+        .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    defaults::install(&mut builder);
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+
+    let parser = "p".repeat(180);
+    let renderer = "r".repeat(180);
+    let parser_line = open_line(&session, &parser).await;
+    until_events(&session, "main", |events| {
+        blocks_with(events, "<dim-branch-idle")
+            .iter()
+            .any(|text| text.contains(&parser_line))
+    })
+    .await;
+    move_main(&session).await;
+    let renderer_line = open_line(&session, &renderer).await;
+    assert_ne!(
+        parser_line, renderer_line,
+        "the second open makes a new line"
+    );
+    let created = local_events(&session, "main")
+        .await
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) => Some(data.prompt.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        created
+            .iter()
+            .filter(|prompt| prompt.as_str() == parser)
+            .count(),
+        1,
+        "the first line's create runs once: {created:?}"
+    );
+    assert_eq!(
+        created
+            .iter()
+            .filter(|prompt| prompt.as_str() == renderer)
+            .count(),
+        1,
+        "the pinned create does not run again: {created:?}"
+    );
+    assert_eq!(
+        session.branches().len(),
+        3,
+        "the Session holds main and the two opened lines"
+    );
+    let create = format!(
+        "tool:branch {}",
+        serde_json::json!({"action": "create", "prompt": renderer})
+    );
+    let events = local_events(&session, "main").await;
+    let command = events
+        .iter()
+        .find(|event| {
+            let EventKind::InputMessage(data) = &event.kind else {
+                return false;
+            };
+            data.user.as_ref().is_some_and(|user| {
+                user.content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Text { text } if text == &create))
+            })
+        })
+        .map(|event| event.id.clone())
+        .expect("the second create's input is committed");
+    let (turn, replacement) = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id,
+                outcome:
+                    ContextCompactionResult::Completed {
+                        replacement,
+                        pinned_inputs,
+                        ..
+                    },
+                ..
+            }) if pinned_inputs
+                .as_deref()
+                .is_some_and(|ids| ids.contains(&command)) =>
+            {
+                Some((turn_id.as_deref(), replacement))
+            }
+            _ => None,
+        })
+        .expect("the second create's turn committed a compaction pinning its input");
+    assert!(
+        turn.is_some(),
+        "the compaction names the turn that pinned it"
+    );
+    assert!(
+        replacement
+            .iter()
+            .any(|message| said(message).contains(ANSWERED_OPERATOR)),
+        "the compaction marks the pinned input answered: {replacement:?}"
+    );
+    assert!(
+        replacement.iter().any(|message| said(message) == create),
+        "the compaction carries the answered input: {replacement:?}"
+    );
+    let opening = local_events(&session, &parser_line).await;
+    assert!(
+        !opening.iter().any(
+            |event| matches!(&event.kind, EventKind::ToolUse(data) if data.call.name == "branch")
+        ),
+        "a line's opening turn does not run the command it inherited"
+    );
+
+    let call = serde_json::json!({"action": "create", "prompt": renderer}).to_string();
+    let result = tool_call(&session, "main", &call).await;
+    assert_eq!(result.is_error, None, "{:?}", result.content);
+    let created = local_events(&session, "main")
+        .await
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) => Some(data.prompt.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        created
+            .iter()
+            .filter(|prompt| prompt.as_str() == renderer)
+            .count(),
+        2,
+        "a later turn's identical command runs once: {created:?}"
+    );
+    assert_eq!(
+        session.branches().len(),
+        4,
+        "the later turn opens one more line"
+    );
     soon(agent.close()).await.unwrap();
 }
 
@@ -13218,6 +13532,13 @@ async fn a_cancelled_move_whose_publication_fails_keeps_the_tree_until_it_settle
             .is_err(),
         "a second move must wait for the admitted one to settle"
     );
+    // The failed batch faults the Session; its close is where it has settled.
+    // Arm the close window before the failure so the supervisor's close cannot
+    // pass `release_session` first.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *store.close_window.lock().unwrap() =
+        Some((session.id().to_owned(), entered.clone(), release.clone()));
     store.release_failed();
     let failed = soon(&mut next).await;
     assert!(
@@ -13229,13 +13550,64 @@ async fn a_cancelled_move_whose_publication_fails_keeps_the_tree_until_it_settle
         "main",
         "a failed publication changes nothing"
     );
+    let mut closing = Box::pin(session.close());
+    let first_line = first.clone();
+    let read = |line: &str| {
+        let tree = tree.clone();
+        let line = line.to_owned();
+        async move {
+            let head =
+                TreeTestExt::head(tree.as_ref(), &line).expect("the captured tree holds the line");
+            TreeTestExt::line_page(tree.as_ref(), line, 0, LINE_PAGE, head)
+                .await
+                .unwrap()
+        }
+    };
+    let notes = |events: &[Arc<AgentEvent>]| {
+        blocks_with(events, "<dim-branch-line ")
+            .iter()
+            .filter(|text| text.contains(" default=\""))
+            .count()
+    };
+    let intact = |main: &[Arc<AgentEvent>], first: &[Arc<AgentEvent>]| {
+        assert!(
+            main.iter().any(|event| matches!(&event.kind, EventKind::BranchCreate(data) if data.branch == first_line)),
+            "the failed publication kept main's create of line {first_line}"
+        );
+        assert!(
+            first
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::BranchStart(_))),
+            "the failed publication kept line {first_line}'s start"
+        );
+    };
+    tokio::select! {
+        result = &mut closing => panic!("the Session closed before its window: {result:?}"),
+        _ = entered.notified() => {}
+    }
+    let (main_window, first_window) = (read("main").await, read(&first).await);
     assert_eq!(
-        default_notes(&session, &["main", &first]).await,
-        [("main".to_owned(), 0), (first.clone(), 0)],
+        (notes(&main_window), notes(&first_window)),
+        (0, 0),
         "no participant is told about a move that did not commit"
     );
-    // The failed batch faults the Session; its close is where it has settled.
-    let _ = soon(session.close()).await;
+    intact(&main_window, &first_window);
+    release.notify_one();
+    let (main_released, first_released) = (read("main").await, read(&first).await);
+    assert_eq!(
+        (notes(&main_released), notes(&first_released)),
+        (0, 0),
+        "the released close still reads no note"
+    );
+    intact(&main_released, &first_released);
+    let _ = soon(&mut closing).await;
+    let (main_closed, first_closed) = (read("main").await, read(&first).await);
+    assert_eq!(
+        (notes(&main_closed), notes(&first_closed)),
+        (0, 0),
+        "the closed Session's captured tree still reads no note"
+    );
+    intact(&main_closed, &first_closed);
     let _ = soon(agent.close()).await;
 }
 

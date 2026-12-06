@@ -46,7 +46,9 @@ mod fork;
 pub(crate) const SESSION_NAMESPACE: &str = "session.agent";
 
 mod sessions;
-pub use sessions::{SessionPermissions, SessionRef, SessionsError};
+pub use sessions::{
+    LaunchModelRequest, LaunchOrigin, LaunchRequest, SessionPermissions, SessionRef, SessionsError,
+};
 
 pub(crate) enum CreateSessionError {
     Agent(AgentError),
@@ -1612,11 +1614,12 @@ impl AgentIndex {
             },
             _ => (None, None),
         };
-        // The running state and the cursor report the line the Session's
-        // conversation is on, read once; the record's own sequence stays the
-        // root's (design §14, §15).
+        // The running state, the active turn and the cursor report the line
+        // the Session's conversation is on, read once; the record's own
+        // sequence stays the root's (design §14, §15).
         let default = default_line(session)?;
         let line = self.line(session.id(), &default)?;
+        let state = line.context().state().ok();
         Ok(crate::protocol::SessionRecord {
             info: crate::protocol::SessionInfo {
                 session_id: session.id().to_owned(),
@@ -1626,7 +1629,7 @@ impl AgentIndex {
                     model_id: session.config().model.model_id.clone(),
                 },
                 created_at: session.created_at(),
-                running: line.context().state().is_ok_and(|state| state.running),
+                running: state.as_ref().is_some_and(|state| state.running),
                 sequence: self.line(session.id(), ROOT_BRANCH_ID)?.sequence(),
                 attached_clients: 0,
                 agent_id: (version >= 3).then(|| host.agent_id.clone()),
@@ -1637,6 +1640,11 @@ impl AgentIndex {
             default_branch: crate::protocol::BranchCursor {
                 sequence: line.sequence(),
                 branch_id: default,
+            },
+            turn_id: if version >= 3 {
+                state.and_then(|state| state.turn_id)
+            } else {
+                None
             },
         })
     }

@@ -52,7 +52,10 @@ mod workspace_files;
 mod worktrees;
 
 use agents::{AgentIndex, AgentsPlugin};
-pub use agents::{SessionDeleted, SessionPermissions, SessionRef, SessionsError};
+pub use agents::{
+    LaunchModelRequest, LaunchOrigin, LaunchRequest, SessionDeleted, SessionPermissions,
+    SessionRef, SessionsError,
+};
 use collaboration::CollaborationPlugin;
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 #[cfg(feature = "testing")]
@@ -67,6 +70,7 @@ use rutis::Ctx;
 use rutis::host::{CtxHost, FiberView, Key};
 use rutis_loader::runtime::SessionRows;
 use serde_json::Value;
+use session_typescript::{RuntimeState, RuntimeStatus};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -116,6 +120,9 @@ pub struct ServerConfig {
     /// row publishes (#2235 PR 1b). A process serving no compaction-reading
     /// model stack leaves the cell empty and its resolutions are unchanged.
     pub compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsCell,
+    /// The late binding between the Provider row's live route read and the
+    /// context model the host assembles. Empty on a process without the row.
+    pub provider_routes: provider::ProviderRouteCell,
     /// The override `DIM_USER_AGENT` names, read and validated once by the
     /// process that hosts models and passed to this Server's Aimux part.
     /// `None` leaves dim's built-in User-Agent, subject to the `provider`
@@ -177,6 +184,7 @@ impl Default for ServerConfig {
             tool_modes: vec![],
             model_catalog: None,
             compaction_settings: Default::default(),
+            provider_routes: Default::default(),
             user_agent: None,
             file_roots: vec![],
             session_defaults: SessionConfig::default(),
@@ -522,8 +530,14 @@ pub const RESTARTABLE: [&str; 5] = ["Rpc", "Connection", "Transport", "Agents", 
 struct Processes {
     loader: rutis_loader::Loader,
     view: FiberView,
-    runtime_rows: Vec<Key<SessionRows>>,
+    runtime_rows: Vec<RuntimeRow>,
     required: Vec<String>,
+}
+
+/// A runtime's Session rows gate and the connection row that names it.
+struct RuntimeRow {
+    row: &'static str,
+    key: Key<SessionRows>,
 }
 impl Processes {
     /// The loader and required host rows; extension readiness stays local.
@@ -577,10 +591,24 @@ impl Processes {
                     _ => ready = false,
                 }
             }
-            ready &= self
-                .runtime_rows
-                .iter()
-                .all(|key| root.get_at(key).is_some());
+            let mut down = Vec::new();
+            for row in &self.runtime_rows {
+                if root.get_at(&row.key).is_some() {
+                    continue;
+                }
+                ready = false;
+                if let Some(status) = root.get_at(&RuntimeStatus::key(row.row))
+                    && let RuntimeState::Down(reason) = status.state()
+                {
+                    down.push(format!("{}: {reason}", row.row));
+                }
+            }
+            if !down.is_empty() {
+                return Err(AgentError::Build(format!(
+                    "runtime rows are down: {}",
+                    down.join("; ")
+                )));
+            }
             if ready {
                 return Ok(());
             }
@@ -589,12 +617,27 @@ impl Processes {
     }
 
     async fn timed_out(&self, root: &Ctx) -> AgentError {
-        if let Some(key) = self
+        let missing: Vec<_> = self
             .runtime_rows
             .iter()
-            .find(|key| root.get_at(key).is_none())
-        {
-            return AgentError::Build(format!("runtime rows were not released: {:?}", key.erase()));
+            .filter(|row| root.get_at(&row.key).is_none())
+            .map(|row| {
+                let state = match root
+                    .get_at(&RuntimeStatus::key(row.row))
+                    .map(|status| status.state())
+                {
+                    Some(RuntimeState::Down(reason)) => reason,
+                    Some(RuntimeState::Ready) => "ready".to_owned(),
+                    Some(RuntimeState::Starting) | None => "starting".to_owned(),
+                };
+                format!("{}: {state}", row.row)
+            })
+            .collect();
+        if !missing.is_empty() {
+            return AgentError::Build(format!(
+                "runtime rows were not released: {}",
+                missing.join("; ")
+            ));
         }
         wait_active(
             root,
@@ -1106,11 +1149,17 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 )?))
             },
         )?);
-        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(provider::ProviderPlugin::with_session_lifecycle(
-                names,
-            )?))
-        })?);
+        let routes = config.provider_routes.clone();
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(provider::ProviderPlugin::with_session_lifecycle(
+                    names,
+                    routes.clone(),
+                )?))
+            },
+        )?);
     }
     if let Some(home_root) = execution_root.or(product_root) {
         let build = rutis_loader::resolve::Build::default();
@@ -1503,7 +1552,10 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         .iter()
         .filter(|_| acquire.is_none())
         .flat_map(|parts| parts.runtimes())
-        .map(|foreign| SessionRows::key(foreign.row))
+        .map(|foreign| RuntimeRow {
+            row: foreign.row,
+            key: SessionRows::key(foreign.row),
+        })
         .collect();
     let plugin_layer = match &plugins {
         Some(state) => {
@@ -1713,6 +1765,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<runtime_manager::RuntimeService>(catalog, None);
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));
+    register::<plugin_files::PluginFiles>(catalog, None);
     for name in [
         "callChannel",
         "pluginFiles",
@@ -1742,7 +1795,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("contextPreparationOwner", "owner-api"),
         ("contextUsage", "hot-path"),
         ("fileReads", "hot-path"),
-        ("fileStorage", "object"),
         ("grokOAuthService", "secret"),
         ("historyRenderer", "hot-path"),
         ("loader", "owner-api"),

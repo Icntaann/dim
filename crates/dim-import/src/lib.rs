@@ -401,6 +401,7 @@ pub fn facts_at(session: &ImportedSession, now: u64) -> Result<Vec<Fact>, Import
                         turn_id: request.clone(),
                         request_id: request.clone(),
                         content: record.parts.clone(),
+                        response_output: None,
                     }),
                     at,
                     tags.clone(),
@@ -530,6 +531,7 @@ pub fn facts_at(session: &ImportedSession, now: u64) -> Result<Vec<Fact>, Import
                     .content
                     .clone()
                     .unwrap_or_else(|| MessageContent::Parts(record.parts.clone())),
+                response_output: None,
             }),
     );
     let context_source = marking.context_source.as_deref().unwrap_or(&session.source);

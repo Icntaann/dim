@@ -975,6 +975,7 @@ async fn input_replies_after_publication_and_lookup_waits_for_committed_inputs()
                 },
             ],
             mode: Some(dim_agent_types::InputMode::Queue),
+            web_search: None,
             handover: None,
         }
     );
@@ -3583,6 +3584,51 @@ async fn a_launch_does_not_inherit_a_saved_preference() {
         attached["result"]["modelPreferences"],
         json!({"reasoningEffort":"high"}),
         "a launched Session keeps the model's declared default, not the saved low: {attached}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// `timelineContext.state` answers the active turn's identity under the wire
+/// spelling the generated TypeScript declares, and drops it once the line is
+/// idle (#2290).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn line_state_answers_the_active_turns_identity() {
+    let Served {
+        server,
+        agent,
+        sessions,
+        mut client,
+        ..
+    } = serve_sessions(None).await;
+    client_session(&mut client, &agent, host_policy()).await;
+    let session = awaiting_approval(&sessions, &agent).await;
+    let turn = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnStart(data) => Some(data.turn_id.clone()),
+            _ => None,
+        })
+        .expect("the turn started");
+    let at = json!({"sessionId":session.id(),"branchId":"main"});
+    let state = sessions.line(&at, "state", json!([])).await;
+    assert_eq!(state["ok"], json!(true), "{state}");
+    assert_eq!(state["value"]["running"], json!(true));
+    assert_eq!(state["value"]["stopping"], json!(false));
+    assert_eq!(state["value"]["turnId"], json!(turn));
+    assert!(
+        state["value"].get("turn_id").is_none(),
+        "the data face spells the field in camelCase: {state}"
+    );
+
+    sessions.stop(&at).await;
+    let idle = sessions.line(&at, "state", json!([])).await;
+    assert_eq!(idle["ok"], json!(true), "{idle}");
+    assert!(
+        idle["value"].get("turnId").is_none(),
+        "an idle line omits the key: {idle}"
     );
     server.shutdown();
     server.join().await.unwrap();
