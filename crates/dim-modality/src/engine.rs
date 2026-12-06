@@ -15,12 +15,14 @@ use crate::task::{
     self, Executor, Expect, InputFile, ResultFile, TaskError, TaskRecord, TaskResult, TaskState,
     Write,
 };
-use crate::{Evaluation, catalog_category, host_target, is_understand};
+use crate::{
+    Evaluation, OcrLookup, Snapshot, catalog_category, evaluate, host_target, is_understand,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_capabilities::file_storage::EntryKind;
 use dim_agent_capabilities::host::{
-    ModalityConnection, ModalityConnectionHost, ModalityTarget, ModelSelectionHost,
-    SelectableModelsHost,
+    CancelledFn, ModalityConnection, ModalityConnectionHost, ModalityTarget, ModelSelectionHost,
+    SelectableModelsHost, call_until_cancelled,
 };
 use dim_agent_capabilities::host_platform::{
     ConfinedReply, ConfinedRequest, HostPlatform, HostPlatformError, OutputLimits, SystemServices,
@@ -395,7 +397,7 @@ pub struct TaskStatus {
 }
 
 /// `modality.task.list` (A.3).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskList {
     #[serde(default)]
@@ -894,13 +896,14 @@ impl Slot {
 #[derive(Default)]
 pub(crate) struct State {
     slots: BTreeMap<String, Arc<Slot>>,
-    /// `client_task_id` to task id, rebuilt on `apply` (A.3).
-    client_index: HashMap<String, String>,
+    /// `client_task_id` to task id, rebuilt on `apply` (A.3). The key is the
+    /// submitting Session and the id, so two Sessions may use one id.
+    client_index: HashMap<(Option<String>, String), String>,
     /// Tasks the scheduler has picked but not yet written `running` for.
     starting: BTreeSet<String>,
-    /// One lock per client task id, so duplicate submissions serialize; the
-    /// entry goes away when the last submit using it ends.
-    client_locks: HashMap<String, ClientLock>,
+    /// One lock per caller and client task id, so duplicate submissions
+    /// serialize; the entry goes away when the last submit using it ends.
+    client_locks: HashMap<(Option<String>, String), ClientLock>,
     sequence: u64,
 }
 
@@ -912,24 +915,57 @@ struct ClientLock {
     users: usize,
 }
 
-/// Holds a `client_task_id`'s submission lock; dropping the last guard
-/// removes the entry.
+/// Holds a caller's submission lock; dropping the last guard removes the
+/// entry.
 struct ClientGuard {
     shared: Arc<Shared>,
-    client_task_id: String,
+    client_key: (Option<String>, String),
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 impl Drop for ClientGuard {
     fn drop(&mut self) {
         drop(self.guard.take());
         let mut state = self.shared.state.lock().unwrap();
-        if let Some(entry) = state.client_locks.get_mut(&self.client_task_id) {
+        if let Some(entry) = state.client_locks.get_mut(&self.client_key) {
             entry.users = entry.users.saturating_sub(1);
             if entry.users == 0 {
-                state.client_locks.remove(&self.client_task_id);
+                state.client_locks.remove(&self.client_key);
             }
         }
     }
+}
+
+/// Who a `modalityTasks` call serves (Modality A.3, [#2242]). A process
+/// caller — the management methods, the Web entry and another process plugin
+/// — sees every task. A Session sees the tasks it submitted. `Granted` is the
+/// Session tool's call once it has confirmed the caller's file grant on the
+/// task directory; only this crate constructs it.
+///
+/// [#2242]: https://github.com/arcships/dim/issues/2242
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Caller {
+    Process,
+    Session(String),
+    Granted,
+}
+
+impl Caller {
+    /// The caller of `ctx`: its Session when the calling row belongs to one.
+    fn of(ctx: &Ctx) -> Self {
+        match dim_agent_runtime::SessionScope::from_ctx(ctx) {
+            Some(scope) => Self::Session(scope.session_id().clone()),
+            None => Self::Process,
+        }
+    }
+}
+
+/// One input the Session tool opened and verified under the Session's read
+/// boundary (ADR 014): the owner imports this handle instead of reopening a
+/// path, so a swap between the check and the import cannot change the bytes.
+pub(crate) struct AdmittedInput {
+    pub name: String,
+    pub media_type: String,
+    pub file: std::fs::File,
 }
 
 /// The `modalityTasks` process service and the `modality.task.*` methods:
@@ -943,15 +979,59 @@ impl ModalityTasks {
         Self { shared }
     }
 
+    /// The answer a task call of this generation gets once the owner starts
+    /// unloading (A.6).
+    fn stop_error(&self) -> ModalityTasksError {
+        let message = "Modality is reloading; this call was not made. The task methods are available once the new owner is active.";
+        ModalityTasksError::ServiceReloading {
+            message: message.into(),
+        }
+    }
+
+    /// Refuses a call of a generation that is unloading: the scheduler is
+    /// stopping and nothing this call wrote would be scheduled.
+    fn ready(&self) -> Result<(), RpcError> {
+        if self.shared.stop.is_cancelled() {
+            return Err(self.stop_error().into());
+        }
+        Ok(())
+    }
+
+    /// Whether `caller` may read or cancel `record` (A.3, #2242). An
+    /// unauthorized task answers as an unknown one, so a Session cannot learn
+    /// that another Session's task exists.
+    fn visible(caller: &Caller, record: &TaskRecord) -> bool {
+        match caller {
+            Caller::Process | Caller::Granted => true,
+            Caller::Session(id) => record.session_id.as_deref() == Some(id.as_str()),
+        }
+    }
+
+    /// The deduplication key of one submission: a client id is unique within
+    /// its submitting Session, and a management submission is its own bucket.
+    fn client_key(session_id: Option<&str>, client_task_id: &str) -> (Option<String>, String) {
+        (session_id.map(str::to_owned), client_task_id.to_owned())
+    }
+
     /// `modality.task.submit` (A.3): validates the boundary, resolves the
     /// model, writes `queued` and the inputs, and leaves the scheduler to
     /// start it.
-    pub async fn submit(
+    async fn submit_inner(
         &self,
+        caller: &Caller,
         params: TaskSubmit,
+        admitted: Vec<AdmittedInput>,
         cancel: &CancellationToken,
     ) -> Result<TaskReply, RpcError> {
+        self.ready()?;
         let shared = self.shared.clone();
+        let session_id = match caller {
+            Caller::Process => None,
+            Caller::Session(id) => Some(id.clone()),
+            Caller::Granted => {
+                return Err(invalid_input("a granted caller cannot submit"));
+            }
+        };
         let category = catalog_category(&params.category)
             .ok_or_else(|| invalid_input(format!("Unknown category {}", params.category)))?;
         let row = category
@@ -991,14 +1071,18 @@ impl ModalityTasks {
             ));
         }
         // Duplicate `client_task_id`: the lock serializes concurrent submits,
-        // and the index answers with the task that already exists.
-        let _client_guard = self.client_guard(params.client_task_id.as_deref()).await;
+        // and the index answers with the task that already exists. The bucket
+        // is the submitting Session, so two Sessions may use one id.
+        let client_key = params
+            .client_task_id
+            .as_ref()
+            .map(|client_id| Self::client_key(session_id.as_deref(), client_id));
+        let _client_guard = self.client_guard(client_key.as_ref()).await;
         let existing = {
             let state = shared.state.lock().unwrap();
-            params
-                .client_task_id
+            client_key
                 .as_ref()
-                .and_then(|client_id| state.client_index.get(client_id).cloned())
+                .and_then(|key| state.client_index.get(key).cloned())
         };
         if let Some(existing) = existing {
             let slot = shared
@@ -1123,6 +1207,48 @@ impl ModalityTasks {
                 }
             }
         }
+        // Inputs the Session tool opened and verified under its read boundary
+        // (ADR 014): the owner imports these handles, never a path a later open
+        // could resolve to another file. Names, media types and budgets are the
+        // same boundary as the wire inputs above.
+        for input in admitted {
+            if !valid_file_name(&input.name) {
+                return Err(invalid_input(format!(
+                    "{} is not a valid file name",
+                    input.name
+                )));
+            }
+            if !names.insert(input.name.clone()) {
+                return Err(invalid_input(format!("Duplicate file name {}", input.name)));
+            }
+            if !allowed
+                .iter()
+                .any(|prefix| input.media_type.starts_with(prefix))
+            {
+                return Err(invalid_input(format!(
+                    "{} is not an accepted media type for {}",
+                    input.media_type,
+                    row.id(category.name)
+                )));
+            }
+            let metadata = input.file.metadata().map_err(|error| {
+                invalid_input(format!("{} could not be read: {error}", input.name))
+            })?;
+            if !metadata.is_file() {
+                return Err(invalid_input(format!(
+                    "{} is not a regular file",
+                    input.name
+                )));
+            }
+            let bytes = metadata.len();
+            total_bytes += bytes;
+            inputs.push(ResolvedInput {
+                name: input.name,
+                media_type: input.media_type,
+                bytes,
+                source: Box::new(input.file),
+            });
+        }
         if inline_bytes > MAX_INLINE_BYTES {
             return Err(invalid_input(format!(
                 "Inline inputs are at most {MAX_INLINE_BYTES} bytes per submission"
@@ -1143,9 +1269,14 @@ impl ModalityTasks {
         let created = shared.now_text();
         let record_params = params.params.clone();
         let mut record = TaskRecord {
-            version: task::FORMAT_VERSION,
+            version: if session_id.is_some() {
+                task::SESSION_FORMAT_VERSION
+            } else {
+                task::FORMAT_VERSION
+            },
             task_id: task_id.clone(),
             client_task_id: params.client_task_id.clone(),
+            session_id: session_id.clone(),
             revision: 0,
             category: category.name.to_owned(),
             operation: row.operation.to_owned(),
@@ -1244,12 +1375,18 @@ impl ModalityTasks {
         };
         {
             let mut state = shared.state.lock().unwrap();
+            // The unload runs `shutdown` after cancelling `stop`; a record
+            // written into a generation that is stopping would never be
+            // scheduled, so the task is discarded instead of acknowledged.
+            if shared.stop.is_cancelled() {
+                drop(state);
+                let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
+                return Err(self.stop_error().into());
+            }
             state.sequence += 1;
             let slot = Slot::new(state.sequence, record.clone());
-            if let Some(client_id) = &record.client_task_id {
-                state
-                    .client_index
-                    .insert(client_id.clone(), task_id.clone());
+            if let Some(key) = &client_key {
+                state.client_index.insert(key.clone(), task_id.clone());
             }
             state.slots.insert(task_id.clone(), slot);
         }
@@ -1258,18 +1395,31 @@ impl ModalityTasks {
     }
 
     /// `modality.task.status` (A.3).
-    pub async fn status(&self, params: TaskStatus) -> Result<TaskReply, RpcError> {
+    async fn status_inner(
+        &self,
+        caller: &Caller,
+        params: TaskStatus,
+    ) -> Result<TaskReply, RpcError> {
+        self.ready()?;
         let slot = self
             .shared
             .slot(&params.task_id)
             .ok_or_else(|| not_found(format!("Unknown task {}", params.task_id)))?;
-        Ok(TaskReply {
-            task: self.shared.record(&slot),
-        })
+        let record = self.shared.record(&slot);
+        if !Self::visible(caller, &record) {
+            return Err(not_found(format!("Unknown task {}", params.task_id)));
+        }
+        Ok(TaskReply { task: record })
     }
 
-    /// `modality.task.list` (A.3): newest first, one page at a time.
-    pub async fn list(&self, params: TaskList) -> Result<TaskListReply, RpcError> {
+    /// `modality.task.list` (A.3): newest first, one page at a time. A Session
+    /// reads its own tasks; a process caller reads every task.
+    async fn list_inner(
+        &self,
+        caller: &Caller,
+        params: TaskList,
+    ) -> Result<TaskListReply, RpcError> {
+        self.ready()?;
         let limit = match params.limit {
             None => DEFAULT_LIST_LIMIT,
             Some(limit) if limit == 0 || limit > MAX_LIST_LIMIT => {
@@ -1300,6 +1450,11 @@ impl ModalityTasks {
                     .category
                     .as_ref()
                     .is_none_or(|category| &task.category == category)
+                && match caller {
+                    Caller::Process => true,
+                    Caller::Session(id) => task.session_id.as_deref() == Some(id.as_str()),
+                    Caller::Granted => false,
+                }
         });
         tasks.sort_by(|left, right| {
             (right.created_at.as_str(), right.task_id.as_str())
@@ -1326,12 +1481,14 @@ impl ModalityTasks {
 
     /// `modality.task.wait` (A.3): returns the record when it reaches a
     /// terminal state or the timeout; progress goes to the caller's sink.
-    pub async fn wait(
+    async fn wait_inner(
         &self,
+        caller: &Caller,
         params: TaskWait,
         cancel: &CancellationToken,
         progress: Option<&Progress>,
     ) -> Result<TaskReply, RpcError> {
+        self.ready()?;
         let timeout = match params.timeout_ms {
             None => MAX_WAIT_MS,
             Some(timeout) if timeout > MAX_WAIT_MS => {
@@ -1345,6 +1502,10 @@ impl ModalityTasks {
             .shared
             .slot(&params.task_id)
             .ok_or_else(|| not_found(format!("Unknown task {}", params.task_id)))?;
+        let record = self.shared.record(&slot);
+        if !Self::visible(caller, &record) {
+            return Err(not_found(format!("Unknown task {}", params.task_id)));
+        }
         let deadline = Instant::now() + Duration::from_millis(timeout);
         let mut changed = slot.changed.subscribe();
         let mut live = slot.progress.subscribe();
@@ -1374,22 +1535,28 @@ impl ModalityTasks {
                 _ = live.changed() => {}
                 _ = tokio::time::sleep(remaining) => {}
                 _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+                _ = self.shared.stop.cancelled() => return Err(self.stop_error().into()),
             }
         }
     }
 
     /// `modality.task.cancel` (A.3): idempotent; the first terminal write
     /// wins.
-    pub async fn cancel(
+    async fn cancel_inner(
         &self,
+        caller: &Caller,
         params: TaskCancel,
         cancel: &CancellationToken,
     ) -> Result<TaskReply, RpcError> {
+        self.ready()?;
         let slot = self
             .shared
             .slot(&params.task_id)
             .ok_or_else(|| not_found(format!("Unknown task {}", params.task_id)))?;
         let record = self.shared.record(&slot);
+        if !Self::visible(caller, &record) {
+            return Err(not_found(format!("Unknown task {}", params.task_id)));
+        }
         if record.state.is_terminal() {
             return Ok(TaskReply { task: record });
         }
@@ -1435,15 +1602,20 @@ impl ModalityTasks {
         })
     }
 
-    pub async fn export(
+    async fn export_inner(
         &self,
+        caller: &Caller,
         params: TaskExport,
     ) -> Result<dim_agent_types::TaskFileSource, RpcError> {
+        self.ready()?;
         let slot = self
             .shared
             .slot(&params.task_id)
             .ok_or_else(|| not_found("Unknown task"))?;
         let record = self.shared.record(&slot);
+        if !Self::visible(caller, &record) {
+            return Err(not_found("Unknown task"));
+        }
         let file = record
             .result
             .as_ref()
@@ -1470,11 +1642,13 @@ impl ModalityTasks {
 
     /// `modality.task.result` (A.3): a chunk of one result file, read
     /// through the streaming read.
-    pub async fn result(
+    async fn result_inner(
         &self,
+        caller: &Caller,
         params: TaskResultQuery,
         cancel: &CancellationToken,
     ) -> Result<TaskResultReply, RpcError> {
+        self.ready()?;
         if params.length > MAX_RESULT_BYTES {
             return Err(invalid_input(format!(
                 "length is at most {MAX_RESULT_BYTES} bytes"
@@ -1485,6 +1659,9 @@ impl ModalityTasks {
             .slot(&params.task_id)
             .ok_or_else(|| not_found(format!("Unknown task {}", params.task_id)))?;
         let record = self.shared.record(&slot);
+        if !Self::visible(caller, &record) {
+            return Err(not_found(format!("Unknown task {}", params.task_id)));
+        }
         let Some(result) = &record.result else {
             return Err(not_found(format!("Task {} has no result", params.task_id)));
         };
@@ -1492,32 +1669,47 @@ impl ModalityTasks {
             return Err(not_found(format!("Unknown result file {}", params.name)));
         };
         let name = task::result_name(&params.task_id, &params.name);
-        let length = file.bytes;
+        // The first page answers whether the file exists and how large it is;
+        // the record's length is only an upper bound (A.4).
+        let probe = tokio::select! {
+            biased;
+            _ = self.shared.stop.cancelled() => return Err(self.stop_error().into()),
+            _ = cancel.cancelled() => return Err(storage_error("the result read was cancelled")),
+            reply = self.shared.files.read(PluginRead {
+                name: name.clone(),
+                offset: 0,
+                length: 1,
+            }) => reply.map_err(|error| storage_error(error.to_string()))?,
+        };
+        if probe.data.is_none() {
+            return Err(not_found(format!("Unknown result file {}", params.name)));
+        }
+        let mut length = probe.size.min(file.bytes);
         let mut cursor = params.offset;
         let mut data = Vec::new();
         while cursor < length && (data.len() as u64) < params.length {
-            if cancel.is_cancelled() {
-                return Err(storage_error("the result read was cancelled"));
-            }
-            let want = (params.length - data.len() as u64)
-                .min(length - cursor)
-                .min(PAGE_BYTES);
-            let reply = self
-                .shared
-                .files
-                .read(PluginRead {
-                    name: name.clone(),
-                    offset: cursor,
-                    length: want,
-                })
-                .await
-                .map_err(|error| storage_error(error.to_string()))?;
+            let request = PluginRead {
+                name: name.clone(),
+                offset: cursor,
+                length: (params.length - data.len() as u64)
+                    .min(length - cursor)
+                    .min(PAGE_BYTES),
+            };
+            let reply = tokio::select! {
+                biased;
+                _ = self.shared.stop.cancelled() => return Err(self.stop_error().into()),
+                _ = cancel.cancelled() => return Err(storage_error("the result read was cancelled")),
+                reply = self.shared.files.read(request) => {
+                    reply.map_err(|error| storage_error(error.to_string()))?
+                }
+            };
             let Some(page) = reply.data else {
                 return Err(not_found(format!("Unknown result file {}", params.name)));
             };
             let chunk = page
                 .decode()
                 .map_err(|error| storage_error(error.to_string()))?;
+            length = reply.size.min(file.bytes);
             if chunk.is_empty() {
                 break;
             }
@@ -1530,15 +1722,15 @@ impl ModalityTasks {
         })
     }
 
-    /// The per-client submission lock.
-    async fn client_guard(&self, client_task_id: Option<&str>) -> Option<ClientGuard> {
-        let client_task_id = client_task_id?;
+    /// The per-caller submission lock.
+    async fn client_guard(
+        &self,
+        client_key: Option<&(Option<String>, String)>,
+    ) -> Option<ClientGuard> {
+        let client_key = client_key?;
         let lock = {
             let mut state = self.shared.state.lock().unwrap();
-            let entry = state
-                .client_locks
-                .entry(client_task_id.to_owned())
-                .or_default();
+            let entry = state.client_locks.entry(client_key.clone()).or_default();
             entry.users += 1;
             entry.lock.clone()
         };
@@ -1546,11 +1738,380 @@ impl ModalityTasks {
         // still gives its reference back.
         let mut client_guard = ClientGuard {
             shared: self.shared.clone(),
-            client_task_id: client_task_id.to_owned(),
+            client_key: client_key.clone(),
             guard: None,
         };
         client_guard.guard = Some(lock.lock_owned().await);
         Some(client_guard)
+    }
+
+    /// The availability snapshot `modality.capabilities` answers, read at call
+    /// time.
+    async fn capabilities_inner(&self, cancel: &CancellationToken) -> Result<Snapshot, RpcError> {
+        self.ready()?;
+        let shared = &self.shared;
+        let evaluation = tokio::select! {
+            evaluation = evaluate(
+                &shared.settings,
+                &shared.selectable,
+                &shared.selection,
+                &shared.ctx,
+                shared.ocr_helper.as_deref(),
+                cancel,
+                OcrLookup::Read,
+            ) => evaluation?,
+            _ = shared.stop.cancelled() => return Err(self.stop_error().into()),
+        };
+        let (revision, evaluation) = evaluation;
+        Ok(evaluation.snapshot(&revision))
+    }
+}
+
+/// The `modalityTasks` data face (Modality A.3): the task operations and the
+/// availability snapshot as data, served by name to other process plugins and
+/// called directly by Rust readers that hold `Key<ModalityTasks>`. Each method
+/// delegates to the one implementation above; a call that can wait takes the
+/// caller's cancellation function.
+#[rutis::service]
+impl ModalityTasks {
+    /// The snapshot `modality.capabilities` answers.
+    pub async fn capabilities(
+        &self,
+        cancelled: CancelledFn,
+    ) -> Result<Snapshot, ModalityTasksError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(cancelled, cancel.clone(), async {
+            self.capabilities_inner(&cancel)
+                .await
+                .map_err(ModalityTasksError::from)
+        })
+        .await
+    }
+
+    /// `modality.task.submit` (A.3). The submitting Session is recorded in the
+    /// task (format 2); a process caller records none (format 1).
+    pub async fn submit(
+        &self,
+        ctx: &Ctx,
+        request: TaskSubmit,
+        cancelled: CancelledFn,
+    ) -> Result<TaskReply, ModalityTasksError> {
+        submit_as(self, Caller::of(ctx), request, Vec::new(), cancelled).await
+    }
+
+    /// `modality.task.status` (A.3).
+    pub async fn status(
+        &self,
+        ctx: &Ctx,
+        request: TaskStatus,
+    ) -> Result<TaskReply, ModalityTasksError> {
+        self.status_inner(&Caller::of(ctx), request)
+            .await
+            .map_err(ModalityTasksError::from)
+    }
+
+    /// `modality.task.list` (A.3); an omitted request lists the default page.
+    pub async fn list(
+        &self,
+        ctx: &Ctx,
+        request: Option<TaskList>,
+    ) -> Result<TaskListReply, ModalityTasksError> {
+        self.list_inner(&Caller::of(ctx), request.unwrap_or_default())
+            .await
+            .map_err(ModalityTasksError::from)
+    }
+
+    /// `modality.task.wait` (A.3): the record when it reaches a terminal state
+    /// or the timeout. A routed caller reads no progress; the management
+    /// method's sink is its own.
+    pub async fn wait(
+        &self,
+        ctx: &Ctx,
+        request: TaskWait,
+        cancelled: CancelledFn,
+    ) -> Result<TaskReply, ModalityTasksError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(cancelled, cancel.clone(), async {
+            self.wait_inner(&Caller::of(ctx), request, &cancel, None)
+                .await
+                .map_err(ModalityTasksError::from)
+        })
+        .await
+    }
+
+    /// `modality.task.cancel` (A.3).
+    pub async fn cancel(
+        &self,
+        ctx: &Ctx,
+        request: TaskCancel,
+        cancelled: CancelledFn,
+    ) -> Result<TaskReply, ModalityTasksError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(cancelled, cancel.clone(), async {
+            self.cancel_inner(&Caller::of(ctx), request, &cancel)
+                .await
+                .map_err(ModalityTasksError::from)
+        })
+        .await
+    }
+
+    /// `modality.task.export` (A.3): the result file's real path, without
+    /// copying it.
+    pub async fn export(
+        &self,
+        ctx: &Ctx,
+        request: TaskExport,
+    ) -> Result<dim_agent_types::TaskFileSource, ModalityTasksError> {
+        self.export_inner(&Caller::of(ctx), request)
+            .await
+            .map_err(ModalityTasksError::from)
+    }
+
+    /// `modality.task.result` (A.3): a chunk of one result file.
+    pub async fn result(
+        &self,
+        ctx: &Ctx,
+        request: TaskResultQuery,
+        cancelled: CancelledFn,
+    ) -> Result<TaskResultReply, ModalityTasksError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(cancelled, cancel.clone(), async {
+            self.result_inner(&Caller::of(ctx), request, &cancel)
+                .await
+                .map_err(ModalityTasksError::from)
+        })
+        .await
+    }
+}
+
+/// The task directory the Session tool checks a file grant against; `None`
+/// when this generation does not know the task, so an unknown id never creates
+/// a directory.
+pub(crate) async fn task_directory(tasks: &ModalityTasks, task_id: &str) -> Option<PathBuf> {
+    tasks.shared.slot(task_id)?;
+    tasks
+        .shared
+        .files
+        .create_directory(NameRequest {
+            name: task::task_dir(task_id),
+        })
+        .await
+        .ok()
+        .map(PathBuf::from)
+}
+
+/// `modality.task.submit` with inputs the Session tool opened and verified
+/// (ADR 014); the handles are imported as given, never reopened by path.
+pub(crate) async fn submit_as(
+    tasks: &ModalityTasks,
+    caller: Caller,
+    request: TaskSubmit,
+    admitted: Vec<AdmittedInput>,
+    cancelled: CancelledFn,
+) -> Result<TaskReply, ModalityTasksError> {
+    let cancel = CancellationToken::new();
+    let _dropped = cancel.clone().drop_guard();
+    call_until_cancelled(cancelled, cancel.clone(), async {
+        tasks
+            .submit_inner(&caller, request, admitted, &cancel)
+            .await
+            .map_err(ModalityTasksError::from)
+    })
+    .await
+}
+
+/// `modality.task.status` for the Session tool's chosen caller.
+pub(crate) async fn status_as(
+    tasks: &ModalityTasks,
+    caller: Caller,
+    request: TaskStatus,
+) -> Result<TaskReply, ModalityTasksError> {
+    tasks
+        .status_inner(&caller, request)
+        .await
+        .map_err(ModalityTasksError::from)
+}
+
+/// `modality.task.wait` for the Session tool's chosen caller.
+pub(crate) async fn wait_as(
+    tasks: &ModalityTasks,
+    caller: Caller,
+    request: TaskWait,
+    cancelled: CancelledFn,
+) -> Result<TaskReply, ModalityTasksError> {
+    let cancel = CancellationToken::new();
+    let _dropped = cancel.clone().drop_guard();
+    call_until_cancelled(cancelled, cancel.clone(), async {
+        tasks
+            .wait_inner(&caller, request, &cancel, None)
+            .await
+            .map_err(ModalityTasksError::from)
+    })
+    .await
+}
+
+/// `modality.task.cancel` for the Session tool's chosen caller.
+pub(crate) async fn cancel_as(
+    tasks: &ModalityTasks,
+    caller: Caller,
+    request: TaskCancel,
+    cancelled: CancelledFn,
+) -> Result<TaskReply, ModalityTasksError> {
+    let cancel = CancellationToken::new();
+    let _dropped = cancel.clone().drop_guard();
+    call_until_cancelled(cancelled, cancel.clone(), async {
+        tasks
+            .cancel_inner(&caller, request, &cancel)
+            .await
+            .map_err(ModalityTasksError::from)
+    })
+    .await
+}
+
+/// `modality.task.export` for the Session tool's chosen caller.
+pub(crate) async fn export_as(
+    tasks: &ModalityTasks,
+    caller: Caller,
+    request: TaskExport,
+) -> Result<dim_agent_types::TaskFileSource, ModalityTasksError> {
+    tasks
+        .export_inner(&caller, request)
+        .await
+        .map_err(ModalityTasksError::from)
+}
+
+/// `modality.task.wait` for one management call, with its per-call progress
+/// sink: the routed `wait` carries no sink, and this is the management
+/// method's entry into the same implementation.
+pub(crate) async fn wait_with_progress(
+    tasks: &ModalityTasks,
+    caller: &Caller,
+    params: TaskWait,
+    cancel: &CancellationToken,
+    progress: Option<&Progress>,
+) -> Result<TaskReply, RpcError> {
+    tasks.wait_inner(caller, params, cancel, progress).await
+}
+
+/// A `modalityTasks` failure: the owner's code and message, as data. Every
+/// code the owner produces has its own variant; `ModalityFailed` remains the
+/// fallback for a code this type does not know (a future owner code, or an
+/// error with no application code), which it reports as `modality_failed`
+/// with the original message.
+#[derive(Debug, Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ModalityTasksError {
+    InvalidInput { message: String },
+    InvalidParams { message: String },
+    NotFound { message: String },
+    Unavailable { message: String },
+    ModalityUnavailable { message: String },
+    ModalityUnknownOperation { message: String },
+    ModalityInvalidSelection { message: String },
+    ModalityConflict { message: String },
+    ModelUnavailable { message: String },
+    DefaultUnavailable { message: String },
+    NoDefaultModel { message: String },
+    ProviderError { message: String },
+    RealtimeLimit { message: String },
+    StorageError { message: String },
+    OperationInterrupted { message: String },
+    ServiceReloading { message: String },
+    ModalityFailed { message: String },
+}
+impl ModalityTasksError {
+    /// The owner's application code this error reports.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidInput { .. } => "invalid_input",
+            Self::InvalidParams { .. } => "invalid_params",
+            Self::NotFound { .. } => "not_found",
+            Self::Unavailable { .. } => "unavailable",
+            Self::ModalityUnavailable { .. } => "modality_unavailable",
+            Self::ModalityUnknownOperation { .. } => "modality_unknown_operation",
+            Self::ModalityInvalidSelection { .. } => "modality_invalid_selection",
+            Self::ModalityConflict { .. } => "modality_conflict",
+            Self::ModelUnavailable { .. } => "model_unavailable",
+            Self::DefaultUnavailable { .. } => "default_unavailable",
+            Self::NoDefaultModel { .. } => "no_default_model",
+            Self::ProviderError { .. } => "provider_error",
+            Self::RealtimeLimit { .. } => "realtime_limit",
+            Self::StorageError { .. } => "storage_error",
+            Self::OperationInterrupted { .. } => "operation_interrupted",
+            Self::ServiceReloading { .. } => "service_reloading",
+            Self::ModalityFailed { .. } => "modality_failed",
+        }
+    }
+    fn message(&self) -> &str {
+        match self {
+            Self::InvalidInput { message }
+            | Self::InvalidParams { message }
+            | Self::NotFound { message }
+            | Self::Unavailable { message }
+            | Self::ModalityUnavailable { message }
+            | Self::ModalityUnknownOperation { message }
+            | Self::ModalityInvalidSelection { message }
+            | Self::ModalityConflict { message }
+            | Self::ModelUnavailable { message }
+            | Self::DefaultUnavailable { message }
+            | Self::NoDefaultModel { message }
+            | Self::ProviderError { message }
+            | Self::RealtimeLimit { message }
+            | Self::StorageError { message }
+            | Self::OperationInterrupted { message }
+            | Self::ServiceReloading { message }
+            | Self::ModalityFailed { message } => message,
+        }
+    }
+}
+impl std::fmt::Display for ModalityTasksError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+impl std::error::Error for ModalityTasksError {}
+
+impl From<RpcError> for ModalityTasksError {
+    fn from(error: RpcError) -> Self {
+        let code = error
+            .data
+            .as_ref()
+            .map(|data| data.app_error.as_str())
+            .unwrap_or("");
+        let message = error.message;
+        match code {
+            "invalid_input" => Self::InvalidInput { message },
+            "invalid_params" => Self::InvalidParams { message },
+            "not_found" => Self::NotFound { message },
+            "unavailable" => Self::Unavailable { message },
+            "modality_unavailable" => Self::ModalityUnavailable { message },
+            "modality_unknown_operation" => Self::ModalityUnknownOperation { message },
+            "modality_invalid_selection" => Self::ModalityInvalidSelection { message },
+            "modality_conflict" => Self::ModalityConflict { message },
+            "model_unavailable" => Self::ModelUnavailable { message },
+            "default_unavailable" => Self::DefaultUnavailable { message },
+            "no_default_model" => Self::NoDefaultModel { message },
+            "provider_error" => Self::ProviderError { message },
+            "realtime_limit" => Self::RealtimeLimit { message },
+            "storage_error" => Self::StorageError { message },
+            "operation_interrupted" => Self::OperationInterrupted { message },
+            "service_reloading" => Self::ServiceReloading { message },
+            _ => Self::ModalityFailed { message },
+        }
+    }
+}
+impl From<ModalityTasksError> for RpcError {
+    fn from(error: ModalityTasksError) -> Self {
+        let code = if matches!(error.code(), "invalid_input" | "invalid_params") {
+            -32602
+        } else {
+            -32000
+        };
+        RpcError::app(code, error.code(), error.to_string())
     }
 }
 
@@ -1620,7 +2181,17 @@ async fn open_input(path: &str, remaining: u64) -> Result<(std::fs::File, u64), 
         return Err(invalid_input("node_path must be absolute"));
     }
     tokio::task::spawn_blocking(move || {
-        let file = open_without_following(&path)?;
+        let leaf = path
+            .file_name()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "node_path must name a file",
+                )
+            })?
+            .to_owned();
+        let parent = std::fs::canonicalize(path.parent().unwrap_or(Path::new("/")))?;
+        let file = open_leaf(&parent, &leaf)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() > remaining {
             return Err(std::io::Error::new(
@@ -1635,22 +2206,99 @@ async fn open_input(path: &str, remaining: u64) -> Result<(std::fs::File, u64), 
     .map_err(|error| invalid_input(format!("node_path could not be read: {error}")))
 }
 
-/// Opens `path` for reading without following a link in its last component;
-/// the canonical path it is given has no link there, and this keeps a swap
-/// between the check and the open from being followed.
-fn open_without_following(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+/// Opens `parent`/`leaf` for reading without following a link below the root:
+/// `parent` is walked from `/` one directory at a time, and the leaf is opened
+/// without following it. A parent swapped for a link after the path was settled
+/// is refused instead of followed; the leaf must be a regular file.
+pub(crate) fn open_leaf(parent: &Path, leaf: &std::ffi::OsStr) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let mut directory = std::fs::File::open("/")?;
+        for component in parent.components() {
+            match component {
+                std::path::Component::RootDir | std::path::Component::CurDir => {}
+                std::path::Component::Normal(name) => {
+                    let fd = open_at(directory.as_raw_fd(), name, libc::O_DIRECTORY)?;
+                    // SAFETY: `open_at` answered a new descriptor this function owns.
+                    directory = unsafe { std::fs::File::from_raw_fd(fd) };
+                }
+                std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "the directory must be absolute and free of ..",
+                    ));
+                }
+            }
+        }
+        let fd = open_at(directory.as_raw_fd(), leaf, 0)?;
+        // SAFETY: `open_at` answered a new descriptor this function owns.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the path is not a regular file",
+            ));
+        }
+        Ok(file)
     }
     #[cfg(not(unix))]
     {
-        std::fs::File::open(path)
+        std::fs::File::open(parent.join(leaf))
     }
+}
+
+/// Opens a settled path: its parent, then its leaf, without following a link
+/// in either. A Session input uses this where the opened handle's identity can
+/// be compared with the one the read boundary admitted.
+#[cfg(unix)]
+pub(crate) fn open_verified(path: &Path) -> std::io::Result<std::fs::File> {
+    let parent = path.parent().unwrap_or(Path::new("/"));
+    let leaf = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path names no file")
+    })?;
+    open_leaf(parent, leaf)
+}
+
+#[cfg(unix)]
+fn open_at(
+    directory: std::os::unix::io::RawFd,
+    name: &std::ffi::OsStr,
+    flags: libc::c_int,
+) -> std::io::Result<std::os::unix::io::RawFd> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the path holds a NUL byte",
+        )
+    })?;
+    // SAFETY: `directory` is an open directory descriptor owned by the caller,
+    // `name` is NUL-terminated, and `openat` keeps neither after it returns.
+    let fd = unsafe {
+        libc::openat(
+            directory,
+            name.as_ptr(),
+            flags | libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+/// Whether `metadata` names the file `file` holds open: the identity a
+/// verified handle was opened for, checked after the read boundary answered.
+#[cfg(unix)]
+pub(crate) fn same_file(
+    file: &std::fs::File,
+    metadata: &std::fs::Metadata,
+) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let opened = file.metadata()?;
+    Ok((opened.dev(), opened.ino()) == (metadata.dev(), metadata.ino()))
 }
 
 impl Shared {
@@ -1749,9 +2397,10 @@ impl Shared {
             for slot in &slots {
                 let record = slot.record.lock().unwrap().clone();
                 if let Some(client_id) = &record.client_task_id {
-                    state
-                        .client_index
-                        .insert(client_id.clone(), record.task_id.clone());
+                    state.client_index.insert(
+                        (record.session_id.clone(), client_id.clone()),
+                        record.task_id.clone(),
+                    );
                 }
                 if record.state == TaskState::Running {
                     observe.push(slot.clone());
@@ -1938,10 +2587,13 @@ impl Shared {
             }
             let _ = task::remove_task(&self.files, &store_caller(), &task_id).await;
             let mut state = self.state.lock().unwrap();
-            if let Some(slot) = state.slots.remove(&task_id)
-                && let Some(client_id) = &slot.record.lock().unwrap().client_task_id
-            {
-                state.client_index.remove(client_id);
+            if let Some(slot) = state.slots.remove(&task_id) {
+                let record = slot.record.lock().unwrap();
+                if let Some(client_id) = &record.client_task_id {
+                    state
+                        .client_index
+                        .remove(&(record.session_id.clone(), client_id.clone()));
+                }
             }
         }
     }
@@ -3128,5 +3780,48 @@ mod tests {
             stream: ConfinedStream::Stdout,
         };
         assert_eq!(confinement_code(&limit), "executor_error");
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::{ModalityTasksError, RpcError};
+
+    #[test]
+    fn every_owner_code_round_trips_through_the_data_face_error() {
+        for (code, number) in [
+            ("invalid_input", -32602),
+            ("invalid_params", -32602),
+            ("not_found", -32000),
+            ("unavailable", -32000),
+            ("modality_unavailable", -32000),
+            ("modality_unknown_operation", -32000),
+            ("modality_invalid_selection", -32000),
+            ("modality_conflict", -32000),
+            ("model_unavailable", -32000),
+            ("default_unavailable", -32000),
+            ("no_default_model", -32000),
+            ("provider_error", -32000),
+            ("realtime_limit", -32000),
+            ("storage_error", -32000),
+            ("operation_interrupted", -32000),
+            ("service_reloading", -32000),
+            ("modality_failed", -32000),
+        ] {
+            let message = format!("{code} message");
+            let face = ModalityTasksError::from(RpcError::app(number, code, message.clone()));
+            assert_eq!(face.code(), code, "{code}");
+            let back = RpcError::from(face);
+            assert_eq!(back.code, number, "{code}");
+            assert_eq!(back.message, message, "{code}");
+            let data = back.data.expect("the owner's code travels as data");
+            assert_eq!(data.app_error, code, "{code}");
+            assert!(data.details.is_empty(), "{code}");
+            assert!(data.daemon_busy.is_none(), "{code}");
+        }
+        let unknown =
+            ModalityTasksError::from(RpcError::app(-32000, "future_code", "future message"));
+        assert_eq!(unknown.code(), "modality_failed");
+        assert_eq!(unknown.to_string(), "future message");
     }
 }
