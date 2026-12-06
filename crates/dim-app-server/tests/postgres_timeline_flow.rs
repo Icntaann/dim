@@ -388,6 +388,10 @@ async fn a_v1_store_upgrades_to_v2_keeping_its_id_and_facts() {
     tokio::spawn(async move {
         let _ = connection.await;
     });
+    client
+        .execute("ALTER TABLE timeline_branches DROP COLUMN title", &[])
+        .await
+        .unwrap();
     let downgraded = client
         .execute(
             "UPDATE dim_store_format SET version = 1 WHERE singleton",
@@ -418,5 +422,5 @@ async fn a_v1_store_upgrades_to_v2_keeping_its_id_and_facts() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }

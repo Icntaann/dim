@@ -10426,9 +10426,10 @@ async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     );
 }
 
-/// A `FORMAT` 57 store is migrated in place by the v58 marker-only step
-/// (#2000): this daemon opens it and rewrites only the marker, no business
-/// row moves, and a store a newer daemon wrote is refused (design §15).
+/// A `FORMAT` 57 store is migrated in place by the v58 provider web-search
+/// step and the v59 title step (#2000): this daemon opens it and rewrites only
+/// the markers, no business row moves, and a store a newer daemon wrote is
+/// refused (design §15).
 #[tokio::test]
 async fn a_format_57_store_is_migrated_by_the_title_marker_alone() {
     let database = Database::new();
@@ -10833,7 +10834,7 @@ async fn a_response_record_survives_fork_and_export() {
     let header: Value = serde_json::from_str(exported.lines().next().unwrap()).unwrap();
     assert_eq!(header["kind"], "header");
     assert_eq!(header["export"], 1);
-    assert_eq!(header["store_format"], 58);
+    assert_eq!(header["store_format"], 59);
     assert!(
         exported
             .lines()

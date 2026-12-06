@@ -6,7 +6,7 @@ v59 是一条**只升标记**的格式决定 `(58, &[])`：不建表、不改列
 
 `BranchCreateData` 多出可选 `title`（缺省时不序列化，显式 null 被拒），写出的 `branch/create` 行 v58 的 daemon 解不出来：它拒绝未知字段，而启动不解码已存事件，所以 v58 会先接受一个新库，然后在恢复或实时回放第一次解码时失败；升一次标记让它在打开时就干净拒绝并保留数据。降级是单向的：v58 及更早的程序拒读 v59。`timeline_branches`、`timeline_events`、`timeline_snapshots`、`session_catalog` 的形状都不变，已有业务行一行不改。
 
-**验证。** `storage_flow` 核对 v58 库升到 v59 后结构与标记不变、业务行逐行不变，并核对高于 v59 的标记在准入时拒读；`branch_contract` 钉住无 title 的事件序列化字节不变、显式 null 被拒；`transport_flow` 核对重启后无 title 的历史线由 prompt 首行命名。
+**验证。** `storage_flow` 核对 v57 库经 v58 与 v59 两个标记步升到 v59 后结构与标记不变、业务行逐行不变，并核对高于 v59 的标记在准入时拒读；`branch_contract` 钉住无 title 的事件序列化字节不变、显式 null 被拒；`transport_flow` 核对重启后无 title 的历史线由 prompt 首行命名。
 
 ## #1835 v58：provider web search 的事件与字段
 

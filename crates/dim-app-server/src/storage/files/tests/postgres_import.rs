@@ -311,7 +311,7 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
             .await
             .unwrap()
             .get::<_, i32>(0),
-        2
+        3
     );
     let titled = round_trip.read_page(&main, 0, 1000, 132).await.unwrap();
     assert_eq!(
@@ -577,7 +577,7 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
             .await
             .unwrap()
             .get::<_, i32>(0),
-        2
+        3
     );
     let timeline = PostgresTimelineStore::new(upgraded.clone());
     let history = timeline
@@ -652,14 +652,14 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
     timeline.shutdown().await.unwrap();
     let client = reopened.client().await.unwrap();
     client
-        .batch_execute("UPDATE dim_store_format SET version=3")
+        .batch_execute("UPDATE dim_store_format SET version=4")
         .await
         .unwrap();
     let error = PostgresStorage::open(&url)
         .await
         .err()
-        .expect("format 3 must be refused");
-    assert!(error.to_string().contains("v3"));
+        .expect("format 4 must be refused");
+    assert!(error.to_string().contains("v4"));
     assert!(error.to_string().contains("supported formats"));
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -1202,6 +1202,75 @@ async fn sqlite_v57_source_imports_directly() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
+async fn sqlite_v58_source_imports_directly() {
+    let fixture = Fixture::new().await;
+    fixture.session("origin").await;
+    let main = TimelineKey {
+        session_id: "origin".into(),
+        branch_id: "main".into(),
+    };
+    let child = TimelineKey {
+        branch_id: "child".into(),
+        ..main.clone()
+    };
+    publish(
+        &fixture.timeline,
+        &main,
+        vec![
+            input_event(),
+            untitled_create(1, "child", "first line\nsecond line"),
+        ],
+    )
+    .await;
+    publish(&fixture.timeline, &child, vec![input_event()]).await;
+    let head = fixture.timeline.head(&main).await.unwrap();
+    let history = fixture
+        .timeline
+        .read_page(&main, 0, 1000, head)
+        .await
+        .unwrap();
+    fixture.timeline.close().await.unwrap();
+    fixture.db.close().await.unwrap();
+    let database = fixture.home.join("dimcode.sqlite");
+    rewrite_sqlite_format(&database, 58, false);
+    let before = source_hash(&database);
+    let (pg, schema, _) = schema_fixture("v58").await;
+    assert_eq!(import_postgres(&database, &pg).await.unwrap(), 1);
+    assert_eq!(source_hash(&database), before);
+    assert_eq!(
+        SqliteStorage::open_read_only(database.clone()).unwrap().1,
+        58
+    );
+    let round_trip = PostgresTimelineStore::new(pg.clone());
+    let actual = round_trip
+        .read_page(&main, 0, 1000, history.len() as u64)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(actual).unwrap(),
+        serde_json::to_value(history).unwrap()
+    );
+    let child_branch = round_trip
+        .branches("origin")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|branch| branch.info.id == "child")
+        .unwrap();
+    assert_eq!(child_branch.info.title.as_deref(), Some("first line"));
+    round_trip.shutdown().await.unwrap();
+    pg.client()
+        .await
+        .unwrap()
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    drop(pg);
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
 async fn sqlite_v57_pending_import_completes_the_local_binding() {
     let fixture = Fixture::new().await;
     fixture.session("origin").await;
@@ -1302,7 +1371,7 @@ async fn sqlite_other_source_formats_are_rejected_explicitly() {
         .to_string();
     assert!(error.contains("v56"));
     assert!(error.contains("v57"));
-    assert!(error.contains("v58"));
+    assert!(error.contains("v59"));
     assert_eq!(source_hash(&database), before);
     assert_eq!(
         SqliteStorage::open_read_only(database.clone()).unwrap().1,
