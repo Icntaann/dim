@@ -3,11 +3,13 @@ use dim_agent_types::{
     ToolContentBlock,
 };
 use dim_import::{ImportError, RefusalKind, facts, preview};
-use dim_import_openwebui::{ParseError, SOURCE, parse_export};
+use dim_import_openwebui::{MessageError, ParseError, SOURCE, parse_export};
 use serde_json::{Value, json};
 
 const ORDERED: &str = include_str!("fixtures/ordered.json");
 const MEDIA: &str = include_str!("fixtures/media.json");
+const RESOLVED: &str = include_str!("fixtures/provider-function.json");
+const BATCH: &str = include_str!("fixtures/provider-batch.json");
 const WORKSPACE: &str = "/caller-supplied/workspace";
 
 #[test]
@@ -92,6 +94,7 @@ fn two_tool_rounds_reach_facts_and_continuation_in_source_order() {
         "Display-only aggregate",
         "display-only citation",
         "Discarded alternative",
+        "Raw provider trace.",
     ] {
         assert!(!serialized.contains(absent));
     }
@@ -151,49 +154,72 @@ fn typed_tool_images_errors_and_interpreter_text_reach_the_native_facts() {
 
 #[test]
 fn lossy_inputs_identify_the_chat_message_and_reason_before_facts_exist() {
+    let unsettled = |status: &str| MessageError::UnsettledStatus {
+        call: "thumbnail".into(),
+        status: status.into(),
+    };
     for (pointer, bad, reason) in [
-        ("/output/0/status", json!("in_progress"), "in_progress"),
-        ("/output/1/status", json!("incomplete"), "incomplete"),
-        ("/output/0/arguments", json!("{missing"), "arguments"),
-        ("/output/0/arguments", json!("[]"), "arguments"),
+        (
+            "/output/0/status",
+            json!("in_progress"),
+            unsettled("in_progress"),
+        ),
+        (
+            "/output/1/status",
+            json!("incomplete"),
+            unsettled("incomplete"),
+        ),
+        (
+            "/output/0/arguments",
+            json!("{missing"),
+            MessageError::InvalidArguments("thumbnail".into()),
+        ),
+        (
+            "/output/0/arguments",
+            json!("[]"),
+            MessageError::InvalidArguments("thumbnail".into()),
+        ),
         (
             "/output/1/output/1/image_url",
             json!("/api/v1/files/example/content"),
-            "input_image",
+            MessageError::ImageReference,
         ),
         (
             "/output/1/output/1/image_url",
             json!("data:image/png;base64,%%%"),
-            "base64",
+            MessageError::ImageData,
         ),
         (
             "/output/2/output",
             json!({"files": ["plot.png"]}),
-            "code_interpreter",
+            MessageError::InterpreterOutput,
+        ),
+        ("/timestamp", Value::Null, MessageError::MissingTimestamp),
+        (
+            "/timestamp",
+            json!(u64::MAX),
+            MessageError::TimestampOverflow,
         ),
         (
-            "/output/2/type",
-            json!("open_webui:unmapped"),
-            "open_webui:unmapped",
+            "/parentId",
+            json!("missing"),
+            MessageError::BrokenChain("missing".into()),
         ),
-        ("/parentId", json!("missing"), "missing parent missing"),
-        ("/parentId", json!("answer"), "cycle"),
+        ("/parentId", json!("answer"), MessageError::Cycle),
     ] {
         let mut export: Value = serde_json::from_str(MEDIA).unwrap();
         *export[0]["chat"]["history"]["messages"]["answer"]
             .pointer_mut(pointer)
             .unwrap() = bad;
-        let error = parse_export(&export.to_string(), WORKSPACE).unwrap_err();
-        let ParseError::Message {
-            chat,
-            message,
-            reason: detail,
-        } = error
-        else {
-            panic!("unexpected refusal: {error}")
-        };
-        assert_eq!((chat.as_str(), message.as_str()), ("media-chat", "answer"));
-        assert!(detail.contains(reason), "{pointer}: {detail}");
+        assert_eq!(
+            parse_export(&export.to_string(), WORKSPACE).unwrap_err(),
+            ParseError::InvalidMessage {
+                chat: "media-chat".into(),
+                message: "answer".into(),
+                reason
+            },
+            "{pointer}"
+        );
     }
 }
 
@@ -235,6 +261,106 @@ fn an_export_without_a_resolvable_active_message_is_refused() {
             message: "missing".into()
         }
     );
+}
+
+#[test]
+fn resolved_provider_call_and_result_reach_facts_and_continuation() {
+    let session = parse_export(RESOLVED, WORKSPACE).unwrap().remove(0);
+    let argument = json!({"tool":"lookup_shelf", "args":{"query":"card"}});
+    let events = facts(&session).unwrap();
+    let replay: Vec<_> = events
+        .iter()
+        .filter_map(|fact| match &fact.event.kind {
+            EventKind::ToolUse(data) => Some(json!([
+                data.turn_id,
+                data.call.id,
+                data.call.name,
+                data.call.input
+            ])),
+            EventKind::ToolResult(data) => Some(json!([
+                data.turn_id,
+                data.results[0].call_id,
+                data.results[0].result.content
+            ])),
+            EventKind::Text(data) => Some(json!(data.delta)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        replay,
+        [
+            json!(["import:reply%231", "original-id", "dispatch_tool", argument]),
+            json!(["import:reply%231", "original-id", "Shelf B"])
+        ]
+    );
+    let EventKind::ContextCompaction(cut) = &events.last().unwrap().event.kind else {
+        panic!("missing baseline")
+    };
+    let ContextCompactionResult::Completed { replacement, .. } = &cut.outcome else {
+        panic!("missing continuation")
+    };
+    assert_eq!(
+        serde_json::to_value(&replacement[2..]).unwrap(),
+        json!([
+            {"role":"assistant", "content":[{"type":"tool_use","id":"original-id","name":"dispatch_tool","input":argument}]},
+            {"role":"tool_result", "content":[{"type":"tool_result","tool_use_id":"original-id","content":"Shelf B","is_error":false}]}
+        ])
+    );
+}
+
+#[test]
+fn a_provider_batch_with_paired_child_results_is_refused_before_facts_or_context() {
+    assert_eq!(
+        parse_export(BATCH, WORKSPACE).unwrap_err(),
+        ParseError::InvalidMessage {
+            chat: "batch-chat".into(),
+            message: "reply".into(),
+            reason: MessageError::ProviderBatch("batch-id".into()),
+        }
+    );
+}
+
+#[test]
+fn a_failed_call_with_an_explicitly_successful_result_is_refused() {
+    let mut export: Value = serde_json::from_str(RESOLVED).unwrap();
+    export[0]["chat"]["history"]["messages"]["reply#1"]["output"][0]["status"] = json!("failed");
+    assert_eq!(
+        parse_export(&export.to_string(), WORKSPACE).unwrap_err(),
+        ParseError::InvalidMessage {
+            chat: "provider-chat".into(),
+            message: "reply#1".into(),
+            reason: MessageError::ContradictoryStatus("original-id".into()),
+        }
+    );
+}
+
+#[test]
+fn an_unknown_active_output_item_is_refused() {
+    let mut export: Value = serde_json::from_str(RESOLVED).unwrap();
+    export[0]["chat"]["history"]["messages"]["reply#1"]["output"][0]["type"] =
+        json!("open_webui:unmapped");
+    assert!(matches!(
+        parse_export(&export.to_string(), WORKSPACE),
+        Err(ParseError::InvalidMessage {
+            reason: MessageError::InvalidFormat(_),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn empty_structured_output_replays_the_plain_answer() {
+    let mut export: Value = serde_json::from_str(RESOLVED).unwrap();
+    let answer = &mut export[0]["chat"]["history"]["messages"]["reply#1"];
+    answer["output"] = json!([{"type":"message","content":[]}]);
+    answer["content"] = json!("Text-only fallback");
+    let session = parse_export(&export.to_string(), WORKSPACE)
+        .unwrap()
+        .remove(0);
+    let events = facts(&session).unwrap();
+    assert!(events.iter().any(
+        |f| matches!(&f.event.kind, EventKind::Text(data) if data.delta == "Text-only fallback")
+    ));
 }
 
 #[test]

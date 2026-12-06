@@ -5,9 +5,9 @@
       "history": {
         "currentId": "answer",
         "messages": {
-          "question": {"id": "question", "role": "user", "content": "Describe the sample."},
+          "question": {"id": "question", "role": "user", "content": "Describe the sample.", "timestamp": 1700000010},
           "answer": {
-            "id": "answer", "parentId": "question", "role": "assistant", "content": "Rendered HTML copy",
+            "id": "answer", "parentId": "question", "role": "assistant", "content": "Rendered HTML copy", "timestamp": 1700000011,
             "output": [
               {"type": "function_call", "call_id": "thumbnail", "name": "sample", "arguments": "{}", "status": "completed"},
               {"type": "function_call_output", "call_id": "thumbnail", "status": "rejected", "output": [

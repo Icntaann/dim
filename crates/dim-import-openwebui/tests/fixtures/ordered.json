@@ -11,7 +11,7 @@
             "id": "m2", "parentId": "m1", "role": "assistant", "content": "Display-only aggregate with rendered tool details.", "timestamp": 1700000001,
             "sources": [{"name": "display-only citation"}],
             "output": [
-              {"type": "reasoning", "content": [{"type": "output_text", "text": "Erst nachsehen."}]},
+              {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Erst nachsehen."}], "content": [{"type": "output_text", "text": "Raw provider trace."}]},
               {"type": "function_call", "call_id": "lookup", "name": "lookup", "arguments": "{\"grain\":\"rice\"}", "status": "completed"},
               {"type": "function_call_output", "call_id": "lookup", "output": [{"type": "input_text", "text": "Gefunden."}], "status": "completed"},
               {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Noch ein Schritt."}]},

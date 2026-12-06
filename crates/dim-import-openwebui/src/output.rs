@@ -1,5 +1,6 @@
 //! OpenWebUI's structured replay items, in the order they appear in the export.
 
+use crate::MessageError;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_types::{
     ImageSource, ImageSourceType, JsonObject, MessagePart, ToolContent, ToolContentBlock,
@@ -25,8 +26,10 @@ pub(super) enum Output {
     },
     FunctionCall {
         call_id: String,
-        name: String,
-        arguments: Value,
+        #[serde(flatten)]
+        execution: Function,
+        provider_function: Option<Function>,
+        provider_batch: Option<serde::de::IgnoredAny>,
         status: String,
     },
     #[serde(rename = "function_call_output")]
@@ -45,6 +48,37 @@ pub(super) enum Output {
         output: Option<Value>,
         status: Option<String>,
     },
+}
+
+#[derive(Deserialize)]
+pub(super) struct Function {
+    name: String,
+    #[serde(flatten)]
+    arguments: Arguments,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Arguments {
+    Original {
+        #[serde(rename = "original_arguments")]
+        arguments: Value,
+    },
+    Execution {
+        arguments: Value,
+    },
+}
+
+impl Arguments {
+    fn into_object(self, call: &str) -> Result<JsonObject, MessageError> {
+        let (Self::Original { arguments } | Self::Execution { arguments }) = self;
+        match arguments {
+            Value::Object(object) => Ok(object),
+            Value::String(encoded) => serde_json::from_str(&encoded)
+                .map_err(|_| MessageError::InvalidArguments(call.to_owned())),
+            _ => Err(MessageError::InvalidArguments(call.to_owned())),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -73,13 +107,13 @@ impl Output {
     pub(super) fn into_part(
         self,
         failed_calls: &mut HashSet<String>,
-    ) -> Result<MessagePart, String> {
+    ) -> Result<MessagePart, MessageError> {
         match self {
             Self::Message { role, content } => {
                 if let Some(role) = role
                     && role != "assistant"
                 {
-                    return Err(format!("unsupported output message role {role}"));
+                    return Err(MessageError::UnsupportedRole(role));
                 }
                 Ok(text_part(
                     content.into_iter().map(TextChunk::text).collect(),
@@ -92,7 +126,7 @@ impl Output {
                 reasoning_details,
             } => {
                 if encrypted_content.is_some() || reasoning_details.is_some() {
-                    return Err("unsupported provider-specific reasoning metadata".into());
+                    return Err(MessageError::ProviderReasoning);
                 }
                 let chunks = if summary.is_empty() { content } else { summary };
                 Ok(MessagePart::Thinking {
@@ -104,24 +138,22 @@ impl Output {
             }
             Self::FunctionCall {
                 call_id,
-                name,
-                arguments,
+                execution,
+                provider_function,
+                provider_batch,
                 status,
             } => {
+                if provider_batch.is_some() {
+                    return Err(MessageError::ProviderBatch(call_id));
+                }
+                let Function { name, arguments } = provider_function.unwrap_or(execution);
                 if call_id.is_empty() || name.is_empty() {
-                    return Err("empty tool call id or name".into());
+                    return Err(MessageError::MissingCallIdentity);
                 }
                 if failed(&call_id, &status)? {
                     failed_calls.insert(call_id.clone());
                 }
-                let input = match arguments {
-                    Value::Object(object) => Some(object),
-                    Value::String(encoded) => serde_json::from_str::<JsonObject>(&encoded).ok(),
-                    _ => None,
-                }
-                .ok_or_else(|| {
-                    format!("tool call {call_id} arguments must encode a JSON object")
-                })?;
+                let input = arguments.into_object(&call_id)?;
                 Ok(MessagePart::ToolUse {
                     provider_metadata: None,
                     id: call_id,
@@ -138,17 +170,17 @@ impl Output {
                 embeds,
             } => {
                 if call_id.is_empty() {
-                    return Err("empty tool result call id".into());
+                    return Err(MessageError::MissingCallIdentity);
                 }
                 if !files.is_empty() || !embeds.is_empty() {
-                    return Err("unsupported tool result attachments or embeds".into());
+                    return Err(MessageError::Attachments);
                 }
-                let result_failed = status
-                    .as_deref()
-                    .map(|s| failed(&call_id, s))
-                    .transpose()?
-                    .unwrap_or(false);
-                let is_error = failed_calls.remove(&call_id) || result_failed;
+                let call_failed = failed_calls.remove(&call_id);
+                let result_failed = status.as_deref().map(|s| failed(&call_id, s)).transpose()?;
+                if call_failed && result_failed == Some(false) {
+                    return Err(MessageError::ContradictoryStatus(call_id));
+                }
+                let is_error = result_failed.unwrap_or(call_failed);
                 Ok(MessagePart::ToolResult {
                     tool_use_id: call_id,
                     content: tool_content(output)?,
@@ -164,10 +196,8 @@ impl Output {
                 if let Some(status) = status
                     && status != "completed"
                 {
-                    return Err(format!("unsupported code_interpreter status {status}"));
+                    return Err(MessageError::InterpreterStatus(status));
                 }
-                // OpenWebUI replays the code and its output as assistant text. Only carry an object
-                // when all its data fits that replay (e.g. an image or traceback cannot disappear).
                 let output = match output {
                     None | Some(Value::Null) => String::new(),
                     Some(Value::String(text)) => text,
@@ -175,18 +205,18 @@ impl Output {
                         let mut text = String::new();
                         for (key, value) in fields {
                             let Some(value) = value.as_str() else {
-                                return Err("unsupported non-text code_interpreter output".into());
+                                return Err(MessageError::InterpreterOutput);
                             };
                             if !matches!(key.as_str(), "stdout" | "result")
                                 || (!text.is_empty() && !value.is_empty())
                             {
-                                return Err("unsupported compound code_interpreter output".into());
+                                return Err(MessageError::InterpreterOutput);
                             }
                             text.push_str(value);
                         }
                         text
                     }
-                    _ => return Err("unsupported non-text code_interpreter output".into()),
+                    _ => return Err(MessageError::InterpreterOutput),
                 };
                 let mut parts = Vec::new();
                 if !code.is_empty() {
@@ -203,13 +233,14 @@ impl Output {
     }
 }
 
-fn failed(call: &str, status: &str) -> Result<bool, String> {
+fn failed(call: &str, status: &str) -> Result<bool, MessageError> {
     match status {
         "completed" => Ok(false),
         "failed" | "rejected" => Ok(true),
-        _ => Err(format!(
-            "tool call {call} has unfinished or unknown status {status}"
-        )),
+        _ => Err(MessageError::UnsettledStatus {
+            call: call.into(),
+            status: status.into(),
+        }),
     }
 }
 
@@ -222,7 +253,7 @@ pub(super) fn text_part(text: String) -> MessagePart {
     }
 }
 
-fn tool_content(output: Vec<ResultChunk>) -> Result<ToolContent, String> {
+fn tool_content(output: Vec<ResultChunk>) -> Result<ToolContent, MessageError> {
     let mut blocks = Vec::with_capacity(output.len());
     let count = output.len();
     for chunk in output {
@@ -237,9 +268,8 @@ fn tool_content(output: Vec<ResultChunk>) -> Result<ToolContent, String> {
     Ok(ToolContent::Blocks(blocks))
 }
 
-fn image_source(url: &str) -> Result<ImageSource, String> {
-    let unsupported = "input_image requires a base64 image data URL with its media type";
-    let (header, data) = url.split_once(',').ok_or(unsupported)?;
+fn image_source(url: &str) -> Result<ImageSource, MessageError> {
+    let (header, data) = url.split_once(',').ok_or(MessageError::ImageReference)?;
     let media_type = header
         .strip_prefix("data:")
         .and_then(|s| s.strip_suffix(";base64"))
@@ -247,9 +277,9 @@ fn image_source(url: &str) -> Result<ImageSource, String> {
             s.strip_prefix("image/")
                 .is_some_and(|subtype| !subtype.is_empty() && !subtype.contains(';'))
         })
-        .ok_or(unsupported)?;
+        .ok_or(MessageError::ImageReference)?;
     if data.is_empty() || STANDARD.decode(data).is_err() {
-        return Err("invalid input_image base64 data".into());
+        return Err(MessageError::ImageData);
     }
     Ok(ImageSource {
         file_id: None,
