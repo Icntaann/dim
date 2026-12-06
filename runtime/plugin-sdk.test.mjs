@@ -56,6 +56,7 @@ test('packed plugin service types compile the author guide and enforce the publi
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
 import type { Settings, SettingsResult, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, AuxiliaryModel, AuxiliaryReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
+import type { ModalityTasks } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
 import type { ConfigureUpdate, InitialPromptConfiguration } from 'dimcode/branch-services.js';
 declare const initial: InitialPromptConfiguration;
@@ -212,6 +213,14 @@ void rows;
 void store.catalog({ cwd: ['/work', '/other'], limit: 10 }, 'agent', 3, [], [], () => new Promise<void>(() => {}));
 // @ts-expect-error catalog's optional fields are omitted, not null.
 void store.catalog({ limit: null }, null, 3, [], [], () => new Promise<void>(() => {}));
+declare const modality: ModalityTasks;
+void modality.list();
+void modality.list({ state: 'running', limit: 5 });
+void modality.status({ task_id: 'mt_1' });
+const capabilitySnapshot: Promise<unknown> = modality.capabilities(() => Promise.resolve());
+void capabilitySnapshot;
+// @ts-expect-error a call that can wait takes the caller's cancellation function.
+void modality.wait({ task_id: 'mt_1' });
 const titleReply: Promise<AuxiliaryReply> = auxiliary.complete({
   model: { providerId: 'provider', modelId: 'title' },
   request: { messages: [{ role: 'user', content: 'hello' }], maxOutputTokens: 32 },

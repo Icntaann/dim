@@ -7677,3 +7677,308 @@ async fn browser_task_files_are_owned_and_chat_results_survive_task_retention() 
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+/// The shipped batch script waits on the tasks it submitted, keeping each id
+/// with its destination: the shared queue would include other clients' work
+/// and miss this batch's tasks that already started.
+#[test]
+fn the_shipped_batch_waits_on_its_own_submissions() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let skill = std::fs::read_to_string(
+        root.join("../../runtime/plugins/modality/skills/modality/SKILL.md"),
+    )
+    .expect("the shipped Skill");
+    let script = skill
+        .match_indices("```bash")
+        .filter_map(|(start, marker)| skill[start + marker.len()..].split("```").next())
+        .find(|block| block.contains("--no-wait") && block.contains("inputs.tsv"))
+        .expect("the batch script");
+    let directory = std::env::temp_dir().join(format!("dm-batch-{}", uuid::Uuid::new_v4()));
+    let bin = directory.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("dimcode");
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+echo "$*" >> "$STUB_DIR/calls.log"
+case "$*" in
+  *"task list"*) echo "the shipped batch must not list the shared queue" >&2; exit 3 ;;
+esac
+if [ "$1" = "image" ]; then
+  count=$(cat "$STUB_DIR/count" 2>/dev/null || echo 0)
+  count=$((count + 1))
+  echo "$count" > "$STUB_DIR/count"
+  echo "mt_$count"
+  exit 0
+fi
+if [ "$1" = "modality" ] && [ "$2" = "task" ] && [ "$3" = "wait" ]; then
+  id="$4"
+  shift 4
+  out="."
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "--out" ]; then out="$2"; shift 2; continue; fi
+    shift
+  done
+  mkdir -p "$out"
+  printf '%s\n' "$id" > "$out/result.txt"
+  exit 0
+fi
+echo "unexpected call: $*" >&2
+exit 4
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        directory.join("inputs.tsv"),
+        "a boat\tin-1.png\nsecond\tin-2.png\n",
+    )
+    .unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .current_dir(&directory)
+        .env("PATH", path)
+        .env("STUB_DIR", &directory)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let pairs = std::fs::read_to_string(directory.join("tasks.tsv")).unwrap();
+    assert_eq!(pairs, "mt_1\tout/in-1\nmt_2\tout/in-2\n", "{pairs}");
+    for (id, out) in [("mt_1", "in-1"), ("mt_2", "in-2")] {
+        assert_eq!(
+            std::fs::read_to_string(directory.join(format!("out/{out}/result.txt"))).unwrap(),
+            format!("{id}\n"),
+            "the {out} row keeps its own result"
+        );
+    }
+    let calls = std::fs::read_to_string(directory.join("calls.log")).unwrap();
+    assert!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("image "))
+            .count()
+            == 2,
+        "{calls}"
+    );
+    for id in ["mt_1", "mt_2"] {
+        assert!(
+            calls.lines().any(|line| line
+                == format!(
+                    "modality task wait {id} --out out/in-{}",
+                    id.trim_start_matches("mt_")
+                )),
+            "{id} is waited on with its own destination: {calls}"
+        );
+    }
+    assert!(
+        !calls.contains("task list"),
+        "the batch waits on its own submissions: {calls}"
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A result larger than one page reads back byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_read_across_pages_matches_the_file() {
+    let bytes = vec![b'x'; 150_000];
+    let fixture = Arc::new(FixtureAdapter::default());
+    let behavior = Behavior {
+        files: vec![("out.bin".into(), "image/png".into(), bytes.clone())],
+        ..Default::default()
+    };
+    fixture.set_behavior(behavior);
+    let (server, _home) = start(Some(fixture), "dm-result-pages").await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let task = submit_task(
+        &mut client,
+        json!({
+            "category": "image", "operation": "generate",
+            "params": {"prompt": "a cat"},
+            "files": [inline_file("in.png", "image/png", b"inline image")],
+            "client_task_id": "pages-1"
+        }),
+    )
+    .await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+
+    let mut offset = 0u64;
+    let mut data = Vec::new();
+    loop {
+        let reply = client
+            .rpc(
+                "modality.task.result",
+                json!({"task_id": task_id, "name": "out.bin", "offset": offset, "length": 100_000}),
+            )
+            .await;
+        assert_ok(&reply);
+        let chunk = STANDARD
+            .decode(reply["result"]["data_base64"].as_str().unwrap())
+            .unwrap();
+        assert!(
+            !chunk.is_empty() || reply["result"]["eof"] == true,
+            "a page before the end carries bytes: {reply}"
+        );
+        offset += chunk.len() as u64;
+        data.extend(chunk);
+        if reply["result"]["eof"] == true {
+            break;
+        }
+    }
+    assert_eq!(data, bytes);
+}
+
+/// A recorded result file that shrank on disk ends at its real tail instead
+/// of reporting the recorded size with more to come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_read_of_a_shortened_file_ends_at_the_real_tail() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let (server, home) = start(Some(fixture), "dm-result-short").await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let task = submit_task(
+        &mut client,
+        json!({
+            "category": "image", "operation": "generate",
+            "params": {"prompt": "a cat"},
+            "files": [inline_file("in.png", "image/png", b"inline image")],
+            "client_task_id": "short-1"
+        }),
+    )
+    .await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let path = home.join(format!("modality/tasks/{task_id}/result/out.bin"));
+    std::fs::write(&path, b"fixt!").unwrap();
+
+    let first = client
+        .rpc(
+            "modality.task.result",
+            json!({"task_id": task_id, "name": "out.bin", "offset": 0, "length": 100}),
+        )
+        .await;
+    assert_ok(&first);
+    assert_eq!(
+        STANDARD
+            .decode(first["result"]["data_base64"].as_str().unwrap())
+            .unwrap(),
+        b"fixt!",
+        "the shortened file answers its remaining bytes"
+    );
+    assert_eq!(
+        first["result"]["eof"], true,
+        "the real tail is the end of the file: {first}"
+    );
+
+    for offset in [5, 6] {
+        let reply = client
+            .rpc(
+                "modality.task.result",
+                json!({"task_id": task_id, "name": "out.bin", "offset": offset, "length": 10}),
+            )
+            .await;
+        assert_ok(&reply);
+        assert_eq!(
+            STANDARD
+                .decode(reply["result"]["data_base64"].as_str().unwrap())
+                .unwrap(),
+            b"",
+            "offset {offset} is at or beyond the real tail"
+        );
+        assert_eq!(
+            reply["result"]["eof"], true,
+            "offset {offset} is at or beyond the real tail: {reply}"
+        );
+    }
+}
+
+/// A recorded result file that is gone reads as not found even when the
+/// request would not enter the page loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_read_of_a_missing_file_is_not_found_even_without_a_page() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let (server, home) = start(Some(fixture), "dm-result-missing").await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let task = submit_task(
+        &mut client,
+        json!({
+            "category": "image", "operation": "generate",
+            "params": {"prompt": "a cat"},
+            "files": [inline_file("in.png", "image/png", b"inline image")],
+            "client_task_id": "missing-1"
+        }),
+    )
+    .await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let path = home.join(format!("modality/tasks/{task_id}/result/out.bin"));
+    std::fs::remove_file(&path).unwrap();
+
+    for (offset, length) in [(0, 0), (0, 1)] {
+        let reply = client
+            .rpc(
+                "modality.task.result",
+                json!({"task_id": task_id, "name": "out.bin", "offset": offset, "length": length}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&reply),
+            "not_found",
+            "offset {offset}, length {length}: {reply}"
+        );
+    }
+}
+
+/// A recorded result file that is gone reads as not found even when the
+/// request starts at the recorded end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_read_of_a_missing_file_at_the_record_end_is_not_found() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let (server, home) = start(Some(fixture), "dm-result-missing-end").await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let task = submit_task(
+        &mut client,
+        json!({
+            "category": "image", "operation": "generate",
+            "params": {"prompt": "a cat"},
+            "files": [inline_file("in.png", "image/png", b"inline image")],
+            "client_task_id": "missing-end-1"
+        }),
+    )
+    .await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let path = home.join(format!("modality/tasks/{task_id}/result/out.bin"));
+    std::fs::remove_file(&path).unwrap();
+    let end = done["result"]["files"][0]["bytes"].as_u64().unwrap();
+    let reply = client
+        .rpc(
+            "modality.task.result",
+            json!({"task_id": task_id, "name": "out.bin", "offset": end, "length": 1}),
+        )
+        .await;
+    assert_eq!(
+        app_error(&reply),
+        "not_found",
+        "offset {end}, length 1: {reply}"
+    );
+}
