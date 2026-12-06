@@ -13049,6 +13049,9 @@ async fn measure_on_demand_provider_reads() {
 #[path = "provider_flow/indexed.rs"]
 mod indexed;
 
+#[path = "provider_flow/route_context.rs"]
+mod route_context;
+
 #[path = "provider_flow/identity.rs"]
 mod identity;
 

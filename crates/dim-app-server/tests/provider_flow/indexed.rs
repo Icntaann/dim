@@ -1702,7 +1702,7 @@ fn replay_record() -> dim_agent_types::ProviderResponseOutput {
     }
 }
 
-fn replay_request(selection: &dim_agent_types::ModelSelection) -> Arc<ModelRequest> {
+pub(super) fn replay_request(selection: &dim_agent_types::ModelSelection) -> Arc<ModelRequest> {
     let mut request = ModelRequest::new(
         selection.provider_id.clone(),
         selection.model_id.clone(),
@@ -2223,7 +2223,7 @@ async fn a_preference_update_refuses_a_route_fact_edited_after_adoption() {
 /// The serialized selection origin/main wrote for the official route: its
 /// snapshot has no `providerWebSearch` and its metadata names only the
 /// protocol. Generated from origin/main's own serializer, not hand-written.
-const OLD_OFFICIAL_SELECTION: &str = r#"{
+pub(super) const OLD_OFFICIAL_SELECTION: &str = r#"{
   "providerId": "00000000-0000-4000-8000-000000003001",
   "modelId": "deepseek-flash",
   "capabilitySnapshot": {
