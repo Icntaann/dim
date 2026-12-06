@@ -323,6 +323,7 @@ async fn node_store_calls_the_generated_service() {
             3,
             vec![agent.clone()],
             Vec::new(),
+            std::sync::Arc::new(|| Box::pin(std::future::pending())),
         )
         .await
         .unwrap();

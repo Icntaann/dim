@@ -732,7 +732,10 @@ mod tests {
         );
         assert_eq!(
             store
-                .worktree_origins(std::slice::from_ref(&id))
+                .worktree_origins(
+                    std::slice::from_ref(&id),
+                    std::sync::Arc::new(|| Box::pin(std::future::pending()))
+                )
                 .await
                 .unwrap()[0]
                 .source,

@@ -1051,12 +1051,18 @@ impl ManagedWorktrees {
             .flat_map(|view| view.sessions.iter().cloned())
             .collect::<Vec<_>>();
         if !listed.is_empty() {
-            let origins = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(AgentError::Cancelled("storage read".into())),
-                origins = self.sessions.worktree_origins(&listed) => origins,
-            };
-            let origins = match origins {
+            let stop = cancel.clone();
+            let origins = self.sessions.worktree_origins(
+                &listed,
+                Arc::new(move || {
+                    let stop = stop.clone();
+                    Box::pin(async move {
+                        stop.cancelled().await;
+                        Ok(())
+                    })
+                }),
+            );
+            let origins = match origins.await {
                 Ok(origins) => origins,
                 Err(AgentError::Cancelled(reason)) => {
                     return Err(WorktreeError::Interrupted(reason));
@@ -1101,12 +1107,18 @@ impl ManagedWorktrees {
         let Some(root) = managed_root(lookup, cancel).await? else {
             return Ok(Vec::new());
         };
-        let origins = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(AgentError::Cancelled("storage read".into())),
-            origins = self.sessions.worktree_origins(sessions) => origins,
-        };
-        let origins = match origins {
+        let stop = cancel.clone();
+        let origins = self.sessions.worktree_origins(
+            sessions,
+            Arc::new(move || {
+                let stop = stop.clone();
+                Box::pin(async move {
+                    stop.cancelled().await;
+                    Ok(())
+                })
+            }),
+        );
+        let origins = match origins.await {
             Ok(origins) => origins,
             Err(AgentError::Cancelled(reason)) => return Err(WorktreeError::Interrupted(reason)),
             Err(error) => {

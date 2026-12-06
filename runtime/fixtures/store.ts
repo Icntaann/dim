@@ -22,7 +22,7 @@ export default definePlugin({
         const params = call.params
         if (call.method === 'storeprobe.status') return { kind: 'value', value: {} }
         if (call.method === 'storeprobe.catalog') {
-          const page = await store.catalog({ cwd: params.cwd }, null, 3, params.hosts, [])
+          const page = await store.catalog({ cwd: params.cwd }, null, 3, params.hosts, [], () => new Promise<void>(() => {}))
           return {
             kind: 'value',
             value: { page, rows: page.sessions.map(row => [row.sessionId, row.cwd]) },

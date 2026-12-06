@@ -1568,13 +1568,23 @@ impl AgentIndex {
         } else {
             closed.iter().cloned().collect()
         };
-        let mut page = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Err(AgentError::Cancelled("storage read".into()));
-            }
-            page = store.catalog(request, agent, version, hosts, excluded) => page?,
-        };
+        let stop = cancel.clone();
+        let mut page = store
+            .catalog(
+                request,
+                agent,
+                version,
+                hosts,
+                excluded,
+                Arc::new(move || {
+                    let stop = stop.clone();
+                    Box::pin(async move {
+                        stop.cancelled().await;
+                        Ok(())
+                    })
+                }),
+            )
+            .await?;
         for summary in &mut page.sessions {
             summary.closed = closed.contains(&summary.session.session_id);
             let Some((_, session)) = self.session(&summary.session.session_id) else {

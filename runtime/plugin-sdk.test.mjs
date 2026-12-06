@@ -206,12 +206,12 @@ void store.associateWorktree(at.sessionId, { repository: '/repo/.git', root: '/w
 const titled: Promise<number | bigint> = store.setTitle(at.sessionId, 0, { text: 'Notebook', source: 'manual' });
 void titled;
 void store.setTitle(at.sessionId, 1, null);
-const listed = await store.catalog({ cwd: '/work' }, null, 3, [], []);
+const listed = await store.catalog({ cwd: '/work' }, null, 3, [], [], () => new Promise<void>(() => {}));
 const rows: [string, string][] = listed.sessions.map(row => [row.sessionId, row.cwd]);
 void rows;
-void store.catalog({ cwd: ['/work', '/other'], limit: 10 }, 'agent', 3, [], []);
+void store.catalog({ cwd: ['/work', '/other'], limit: 10 }, 'agent', 3, [], [], () => new Promise<void>(() => {}));
 // @ts-expect-error catalog's optional fields are omitted, not null.
-void store.catalog({ limit: null }, null, 3, [], []);
+void store.catalog({ limit: null }, null, 3, [], [], () => new Promise<void>(() => {}));
 const titleReply: Promise<AuxiliaryReply> = auxiliary.complete({
   model: { providerId: 'provider', modelId: 'title' },
   request: { messages: [{ role: 'user', content: 'hello' }], maxOutputTokens: 32 },

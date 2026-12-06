@@ -2892,8 +2892,15 @@ export type WorktreeOrigin = {
 
 /** Session directory service; Agent hosting owns the profile and owner meaning. */
 export interface SessionStore {
-  /** @throws {AgentErrorThrown} */
-  catalog(request: import('./plugin.js').StoreCatalogRequest, agent: string | null, version: number, hosts: string[], closed: string[]): Promise<CatalogResult>
+  /**
+   * One page of the Session catalog. `cancelled` is called once when the
+   * read starts; when what it returns settles, or fails, the SQL is
+   * interrupted and `Cancelled` returns once the SQL has ended (session
+   * catalog §3.6). A caller that never stops the read returns something
+   * that never settles. A dropped call stops the read too.
+   * @throws {AgentErrorThrown}
+   */
+  catalog(request: import('./plugin.js').StoreCatalogRequest, agent: string | null, version: number, hosts: string[], closed: string[], cancelled: () => void | Promise<void>): Promise<CatalogResult>
   /** @throws {AgentErrorThrown} */
   sessionConfig(sessionId: string): Promise<import('./plugin.js').SessionConfig | null>
   /** @throws {AgentErrorThrown} */
@@ -3049,11 +3056,14 @@ export interface SessionStore {
    * The managed-worktree creation each of the given Sessions recorded: its
    * directory and the canonical source workspace it started from. Only a
    * managed creation records a source, so a Session without one has no
-   * origin. The read walks the partial index over recorded sources and
-   * stops when the caller drops the call.
+   * origin. The read walks the partial index over recorded sources.
+   * `cancelled` is called once when the read starts; when what it returns
+   * settles, or fails, the SQL is interrupted and `Cancelled` returns once
+   * the SQL has ended. A caller that never stops the read returns something
+   * that never settles. A dropped call stops the read too.
    * @throws {AgentErrorThrown}
    */
-  worktreeOrigins(sessions: string[]): Promise<WorktreeOrigin[]>
+  worktreeOrigins(sessions: string[], cancelled: () => void | Promise<void>): Promise<WorktreeOrigin[]>
 }
 
 /**

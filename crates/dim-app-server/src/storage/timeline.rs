@@ -2515,24 +2515,34 @@ impl SessionStore {
     /// The managed-worktree creation each of the given Sessions recorded: its
     /// directory and the canonical source workspace it started from. Only a
     /// managed creation records a source, so a Session without one has no
-    /// origin. The read walks the partial index over recorded sources and
-    /// stops when the caller drops the call.
-    pub async fn worktree_origins(&self, sessions: &[String]) -> Result<Vec<WorktreeOrigin>> {
+    /// origin. The read walks the partial index over recorded sources.
+    /// `cancelled` is called once when the read starts; when what it returns
+    /// settles, or fails, the SQL is interrupted and `Cancelled` returns once
+    /// the SQL has ended. A caller that never stops the read returns something
+    /// that never settles. A dropped call stops the read too.
+    pub async fn worktree_origins(
+        &self,
+        sessions: &[String],
+        cancelled: dim_agent_capabilities::host::CancelledFn,
+    ) -> Result<Vec<WorktreeOrigin>> {
         if sessions.is_empty() {
             return Ok(Vec::new());
         }
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let _cancel_on_drop = cancel.clone().drop_guard();
-        let cancel = &cancel;
-        let sqlite = match &self.backend {
-            SessionBackend::Postgres(t) => return t.db.worktree_origins(sessions, cancel).await,
-            SessionBackend::Sqlite(t) => &t.db,
-        };
-        let sessions = serde_json::to_string(sessions).map_err(error)?;
-        let cancel = cancel.clone();
-        sqlite
-            .run_read_cancellable(cancel, move |connection| {
-                connection
+        let token = tokio_util::sync::CancellationToken::new();
+        let _cancel_on_drop = token.clone().drop_guard();
+        let cancel = &token;
+        dim_agent_capabilities::host::call_until_cancelled(cancelled, token.clone(), async move {
+            let sqlite = match &self.backend {
+                SessionBackend::Postgres(t) => {
+                    return t.db.worktree_origins(sessions, cancel).await;
+                }
+                SessionBackend::Sqlite(t) => &t.db,
+            };
+            let sessions = serde_json::to_string(sessions).map_err(error)?;
+            let cancel = cancel.clone();
+            sqlite
+                .run_read_cancellable(cancel, move |connection| {
+                    connection
                     .prepare(
                         "SELECT session_id, repository, root, source_cwd FROM session_worktrees \
                          WHERE session_id IN (SELECT value FROM json_each(?1)) \
@@ -2551,8 +2561,10 @@ impl SessionStore {
                     .map_err(error)?
                     .collect::<rusqlite::Result<_>>()
                     .map_err(error)
-            })
-            .await
+                })
+                .await
+        })
+        .await
     }
 }
 

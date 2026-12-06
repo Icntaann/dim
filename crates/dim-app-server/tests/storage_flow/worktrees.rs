@@ -481,7 +481,10 @@ async fn a_v54_store_upgrades_without_inventing_a_worktree_origin() {
     );
     assert!(
         sessions
-            .worktree_origins(&["historical".into()])
+            .worktree_origins(
+                &["historical".into()],
+                std::sync::Arc::new(|| Box::pin(std::future::pending()))
+            )
             .await
             .unwrap()
             .is_empty(),
@@ -551,7 +554,10 @@ async fn managed_creation_records_use_and_removal_refuses_an_association() {
     let source = worktree.repository.parent().unwrap().to_path_buf();
     assert_eq!(
         sessions
-            .worktree_origins(&["managed".into()])
+            .worktree_origins(
+                &["managed".into()],
+                std::sync::Arc::new(|| Box::pin(std::future::pending()))
+            )
             .await
             .unwrap(),
         [WorktreeOrigin {
@@ -599,7 +605,10 @@ async fn managed_creation_records_use_and_removal_refuses_an_association() {
         .unwrap();
     assert_eq!(
         sessions
-            .worktree_origins(&["managed".into(), "discovered".into()])
+            .worktree_origins(
+                &["managed".into(), "discovered".into()],
+                std::sync::Arc::new(|| Box::pin(std::future::pending()))
+            )
             .await
             .unwrap()
             .len(),

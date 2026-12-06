@@ -623,12 +623,20 @@ unknown Session fails with a storage error (foreign-key refusal), `removeGrant` 
 a matching row, and `setSessionLanguage` fails as closed. Unsupported protocol versions retain the
 native database storage refusal; the lifecycle owner validates versions before preparation.
 A plugin that stops waiting does not cancel a running call; no production plugin calls `store`
-(#2564). These methods expose storage operations to trusted plugins, not
+(#2564). `catalog` and `worktreeOrigins` are the exception: they take the caller's cancellation as
+a function, as data methods do ([service faces §1](service-faces.md#1-规则)), see below. These methods expose storage operations to trusted plugins, not
 new external client entry points. Session files use `sessionFiles`. Metadata consumers call `store.metadata` and `store.setTitle`; FileAccess calls `store.associateWorktree`. The `sessionMetadata` and `worktreeAssociations` public entries are retired; the legacy `WorktreeAssociations` service remains only for the staged FileAccess migration.
 
 Rust callers use `SessionStore` directly and call the same methods. `catalog` and
-`worktreeOrigins` cancel their storage read when the caller drops the call; a Rust caller with
-its own cancellation token selects on it and drops the call. Native shared result types
+`worktreeOrigins` take a last `cancelled` argument (`CancelledFn`): it is called once when the
+read starts, and when what it returns settles or fails the read is cancelled. The SQL is
+interrupted and the call returns `Cancelled` only after it has settled, which keeps the
+PostgreSQL settlement of [session catalog §3.6](appserver/session-catalog.md#36-cancelling-a-read).
+A Rust caller passes a function that waits for its own token. A plugin passes a function whose
+promise settles when it wants the read stopped, or never settles. Dropping the call still stops a
+SQLite read; a dropped PostgreSQL read does not wait for its settlement. A plugin call is dropped
+when the plugin disconnects, because the bridge aborts the call's task; no production plugin calls
+`store`. Native shared result types
 and filesystem paths retain their existing lossless Rust representation; only the wire
 boundary serializes paths as data. The existing asynchronous removal callback keeps its
 original path argument and ownership exclusion.
