@@ -651,6 +651,7 @@ async fn model_materializes_user_and_tool_images_without_mutating_history() {
                     is_error: None,
                 },
             ]),
+            response_output: None,
         }],
     );
     request.metadata = Some(RequestMetadata {
@@ -884,6 +885,7 @@ async fn model_file_budget_rejects_combined_user_and_tool_images() {
                     is_error: None,
                 },
             ]),
+            response_output: None,
         }],
     );
     request.metadata = Some(RequestMetadata {

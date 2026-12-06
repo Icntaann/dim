@@ -832,6 +832,7 @@ pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
                         turn_id: request.clone(),
                         request_id: request.clone(),
                         content: parts,
+                        response_output: None,
                     }),
                     None,
                     now,

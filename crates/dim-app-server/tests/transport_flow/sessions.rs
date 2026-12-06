@@ -1150,6 +1150,7 @@ async fn input_replies_after_publication_and_lookup_waits_for_committed_inputs()
                 },
             ],
             mode: Some(dim_agent_types::InputMode::Queue),
+            web_search: None,
             handover: None,
         }
     );

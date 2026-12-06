@@ -648,7 +648,10 @@ pub fn run_with(
                     &mut builder,
                     Arc::new(
                         dim_agent_capabilities::compaction_settings::CompactionContextModel::new(
-                            Arc::new(ProductContextModel),
+                            Arc::new(crate::provider::RouteContextModel::new(
+                                Arc::new(ProductContextModel),
+                                config.provider_routes.clone(),
+                            )),
                             config.compaction_settings.clone(),
                         ),
                     ),

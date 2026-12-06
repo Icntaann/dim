@@ -732,6 +732,11 @@ impl Connection {
     pub(crate) fn mcp_identity(&self) -> bool {
         self.offers(dim_agent_types::MCP_IDENTITY_FEATURE)
     }
+    /// Whether this connection declared the per-turn provider web-search
+    /// projection (`session.submit.webSearch`).
+    pub(crate) fn web_search_input(&self) -> bool {
+        self.offers(dim_agent_types::WEB_SEARCH_FEATURE)
+    }
     /// The line a call acts on when it omits `branchId`: the root while this
     /// connection's event projection carries the root alone, the Session's
     /// default branch otherwise (design §14, §15, §20.22). A v1 connection

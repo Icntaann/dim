@@ -1121,6 +1121,12 @@ Text and image references do not trigger this rule. The limit travels only
 with the resolved connection and is not a catalog, settings or storage field.
 Aimux applies it at its [HTTP send boundary](../../../crates/dim-agent-aimux/README.md).
 
+`providerWebSearch` is not a declared capability a source or an edit may set: Provider derives it at
+the serving boundary from the route alone — the official DeepSeek Responses endpoint with
+`deepseek-flash` and no `Host` override ([Provider web search §2](../deepseek-web-search.md#2-route-and-capability)).
+It is false and omitted for every other route, and a later base-URL edit moves it without touching
+the stored descriptor or an override.
+
 ### 3.6 Selectable models for process owners
 
 The [target process binding](../contracts/process-owner-operations.md) moves `modelSelectionHost.resolve`, both `selectableModelsHost` reads and `auxiliaryModel.complete` to the data face `providerService` on the configured profile. Consumers switch their injection and retain the operation arguments, results and credential ownership. The separate binding names below describe the pre-migration catalog.

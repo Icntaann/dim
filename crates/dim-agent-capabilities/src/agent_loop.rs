@@ -52,6 +52,16 @@ struct Request {
     /// (model-retry-recovery §6.2).
     chain: Option<FailureChain>,
 }
+/// The work one `step/model-start` hands to the preparation task.
+struct Preparation {
+    through: u64,
+    turn_start: u64,
+    turn_id: String,
+    request_id: String,
+    recovery: Option<ContextPrepareData>,
+    chain: Option<FailureChain>,
+    web_search: bool,
+}
 struct Turn {
     id: String,
     /// `turn/start` was dispatched; before that the turn only guards
@@ -79,6 +89,9 @@ struct Turn {
     /// fails instead of burning more requests on a name the model cannot
     /// correct.
     unoffered_calls: u32,
+    /// The turn's provider web-search switch, adopted from the inputs it
+    /// consumed and kept for every request until `turn/end`.
+    web_search: bool,
 }
 /// Calls to names the request's committed declaration never offered that one
 /// turn may recover from; the next such batch fails the turn instead.
@@ -269,6 +282,7 @@ impl AgentLoop {
             continued: false,
             deferred: None,
             unoffered_calls: 0,
+            web_search: false,
         });
         self.timeline
             .append(EventKind::TurnStart(TurnStartData { turn_id: id }).into())?;
@@ -977,6 +991,7 @@ impl AgentLoop {
                     continued: false,
                     deferred: None,
                     unoffered_calls: 0,
+                    web_search: false,
                 });
                 query.from = Some(TimelinePosition {
                     branch_id: self.branch.clone(),
@@ -1229,20 +1244,20 @@ impl AgentLoop {
         );
         Ok(through)
     }
-    fn start_preparation(
-        self: &Arc<Self>,
-        through: u64,
-        turn_start: u64,
-        turn_id: String,
-        request_id: String,
-        recovery: Option<ContextPrepareData>,
-        chain: Option<FailureChain>,
-    ) -> CancellationToken {
+    fn start_preparation(self: &Arc<Self>, preparation: Preparation) -> CancellationToken {
         let cancel = self.lifecycle.child_token();
         let result_cancel = cancel.clone();
         let owner = self.clone();
-        let mut through = through;
         self.tasks.spawn(async move {
+            let Preparation {
+                mut through,
+                turn_start,
+                turn_id,
+                request_id,
+                recovery,
+                chain,
+                web_search,
+            } = preparation;
             let work = AssertUnwindSafe(async {
                 let tool_mode = owner.binding.effective_mode();
                 through = through.max(owner.timeline.sequence());
@@ -1313,6 +1328,18 @@ impl AgentLoop {
                 };
                 let metadata = settings.metadata.get_or_insert_default();
                 metadata.session_id = Some(owner.session_id.clone());
+                let web_search = entries
+                    .iter()
+                    .rev()
+                    .find_map(|entry| {
+                        entry.web_search.filter(|_| {
+                            entry.operator
+                                && entry.position.branch_id == owner.branch
+                                && entry.position.sequence >= turn_start
+                        })
+                    })
+                    .unwrap_or(web_search);
+                metadata.web_search = web_search.then_some(true);
                 let current = entries.iter().rposition(|entry| {
                     entry.operator && entry.position.branch_id == owner.branch
                         && entry.position.sequence >= turn_start
@@ -1609,6 +1636,19 @@ impl AgentLoop {
             {
                 return Ok(());
             }
+            // The prepared request states the switch its consumed inputs
+            // chose; every later request of the turn keeps it.
+            EventKind::ContextPrepare(data) => {
+                if let Some(turn) = slot.as_mut().filter(|turn| turn.id == data.turn_id) {
+                    turn.web_search = data
+                        .request
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.web_search)
+                        .unwrap_or(false);
+                }
+                return Ok(());
+            }
             _ => {}
         }
         let turn = slot
@@ -1663,14 +1703,15 @@ impl AgentLoop {
                     )?;
                     return Ok(());
                 }
-                request.preparation = Some(self.start_preparation(
-                    event.sequence,
-                    turn.opened_at.expect("only open turns prepare requests"),
-                    turn.id.clone(),
-                    request.id.clone(),
-                    request.source.clone(),
-                    request.chain.clone(),
-                ));
+                request.preparation = Some(self.start_preparation(Preparation {
+                    through: event.sequence,
+                    turn_start: turn.opened_at.expect("only open turns prepare requests"),
+                    turn_id: turn.id.clone(),
+                    request_id: request.id.clone(),
+                    recovery: request.source.clone(),
+                    chain: request.chain.clone(),
+                    web_search: turn.web_search,
+                }));
             }
             EventKind::ToolUseStart(data) if request.stage == Stage::Model => {
                 request.started.push(data.call_id.clone())
@@ -1993,6 +2034,7 @@ impl DynPlugin for LoopPlugin {
                         "step/tool-start",
                         "step/tool-completed",
                         "step/tool-result",
+                        "context/prepare",
                         "context/compact",
                         "context/compaction",
                     ]
