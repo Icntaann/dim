@@ -37,7 +37,10 @@ async fn the_route_context_model_reads_the_live_route_for_a_pre_upgrade_selectio
     let old: dim_agent_types::ModelSelection =
         serde_json::from_str(OLD_OFFICIAL_SELECTION).unwrap();
     let request = replay_request(&old);
-    let facts = model.resolve(request.clone(), cancel.clone()).await.unwrap();
+    let facts = model
+        .resolve(request.clone(), cancel.clone())
+        .await
+        .unwrap();
     assert!(
         facts.count_tokens(&request) > facts.threshold_tokens(),
         "the live route counts the record the pre-upgrade selection hands back"
