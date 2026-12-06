@@ -18,6 +18,7 @@ use crate::task::{
 use crate::{
     Evaluation, OcrLookup, Snapshot, catalog_category, evaluate, host_target, is_understand,
 };
+use base64::read::DecoderReader;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_capabilities::file_storage::EntryKind;
 use dim_agent_capabilities::host::{
@@ -51,10 +52,7 @@ use tokio_util::task::TaskTracker;
 /// At most this many tasks run per category; the rest stay queued in
 /// submission order (A6).
 pub const MAX_RUNNING_PER_CATEGORY: usize = 4;
-/// The inline inputs of one submission, in raw bytes (decision 1): their
-/// base64 fits one 16 MiB frame.
-pub const MAX_INLINE_BYTES: u64 = 8 * 1024 * 1024;
-/// Every file of one submission, in bytes (A5).
+/// Every input of one submission, in raw bytes (A5).
 pub const MAX_SUBMISSION_BYTES: u64 = 100 * 1024 * 1024;
 /// The largest `modality.task.list` page (A.3).
 pub const MAX_LIST_LIMIT: u64 = 100;
@@ -376,8 +374,10 @@ pub struct TaskSubmit {
     pub client_task_id: Option<String>,
 }
 
-/// One input of a submission (decision 1): inline bytes, or the caller's
-/// absolute `node_path`, which Modality reads once and never copies.
+/// One input of a submission (decision 1): inline base64 bytes, or the
+/// caller's absolute `node_path`. Both are admitted against the submission
+/// budget before anything is written and streamed into
+/// `modality/tasks/<task_id>/input/<name>`, hashed while they are copied.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskInput {
@@ -1019,7 +1019,7 @@ impl ModalityTasks {
     async fn submit_inner(
         &self,
         caller: &Caller,
-        params: TaskSubmit,
+        mut params: TaskSubmit,
         admitted: Vec<AdmittedInput>,
         cancel: &CancellationToken,
     ) -> Result<TaskReply, RpcError> {
@@ -1144,11 +1144,10 @@ impl ModalityTasks {
         }
         // Boundary: names, media types and sizes (decision 1, decision 2).
         let allowed = allowed_media_types(category.name, row.operation);
-        let mut inline_bytes: u64 = 0;
         let mut total_bytes: u64 = 0;
         let mut names = BTreeSet::new();
         let mut inputs: Vec<ResolvedInput> = Vec::new();
-        for file in &params.files {
+        for file in params.files.drain(..) {
             if !valid_file_name(&file.name) {
                 return Err(invalid_input(format!(
                     "{} is not a valid file name",
@@ -1168,7 +1167,7 @@ impl ModalityTasks {
                     row.id(category.name)
                 )));
             }
-            match (&file.data_base64, &file.node_path) {
+            match (file.data_base64, file.node_path) {
                 (Some(_), Some(_)) => {
                     return Err(invalid_input(format!(
                         "{} must be inline or a node_path, not both",
@@ -1182,25 +1181,25 @@ impl ModalityTasks {
                     )));
                 }
                 (Some(data), None) => {
-                    let bytes = STANDARD
-                        .decode(data)
-                        .map_err(|_| invalid_input(format!("{} is not valid base64", file.name)))?;
-                    inline_bytes += bytes.len() as u64;
-                    total_bytes += bytes.len() as u64;
+                    let bytes = inline_raw_len(&file.name, &data)?;
+                    admit_bytes(&mut total_bytes, bytes)?;
                     inputs.push(ResolvedInput {
-                        name: file.name.clone(),
-                        media_type: file.media_type.clone(),
-                        bytes: bytes.len() as u64,
-                        source: Box::new(std::io::Cursor::new(bytes)),
+                        name: file.name,
+                        media_type: file.media_type,
+                        bytes,
+                        source: Box::new(DecoderReader::new(
+                            std::io::Cursor::new(data.into_bytes()),
+                            &STANDARD,
+                        )),
                     });
                 }
                 (None, Some(path)) => {
                     let remaining = MAX_SUBMISSION_BYTES.saturating_sub(total_bytes);
-                    let (source, bytes) = open_input(path, remaining).await?;
+                    let (source, bytes) = open_input(&path, remaining).await?;
                     total_bytes += bytes;
                     inputs.push(ResolvedInput {
-                        name: file.name.clone(),
-                        media_type: file.media_type.clone(),
+                        name: file.name,
+                        media_type: file.media_type,
                         bytes,
                         source: Box::new(source),
                     });
@@ -1241,23 +1240,13 @@ impl ModalityTasks {
                 )));
             }
             let bytes = metadata.len();
-            total_bytes += bytes;
+            admit_bytes(&mut total_bytes, bytes)?;
             inputs.push(ResolvedInput {
                 name: input.name,
                 media_type: input.media_type,
                 bytes,
                 source: Box::new(input.file),
             });
-        }
-        if inline_bytes > MAX_INLINE_BYTES {
-            return Err(invalid_input(format!(
-                "Inline inputs are at most {MAX_INLINE_BYTES} bytes per submission"
-            )));
-        }
-        if total_bytes > MAX_SUBMISSION_BYTES {
-            return Err(invalid_input(format!(
-                "Files are at most {MAX_SUBMISSION_BYTES} bytes per submission"
-            )));
         }
         if host_target.is_some() && inputs.len() != 1 {
             return Err(invalid_input(format!(
@@ -1328,39 +1317,34 @@ impl ModalityTasks {
         }
         let mut metadata = Vec::new();
         for input in inputs {
-            let digest = task::Digest::default();
-            let mut source = input.source.take(input.bytes + 1);
-            let mut buffer = vec![0; 64 * 1024];
-            let counted = digest.clone();
-            let mut written = Vec::new();
-            loop {
-                let count = source.read(&mut buffer).unwrap_or(0);
-                if count == 0 {
-                    break;
-                }
-                counted.update(&buffer[..count]);
-                written.extend_from_slice(&buffer[..count]);
-            }
-            let result = task::write_chunks(
+            let result = task::write_input(
                 &shared.files,
                 &store_caller(),
-                task::input_name(&task_id, &input.name),
-                written,
+                &task_id,
+                &input.name,
+                input.source,
             )
             .await;
-            if let Err(error) = result {
-                let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
-                return Err(storage_error(error.to_string()));
-            }
-            if digest.bytes() != input.bytes {
-                let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
-                return Err(invalid_input("Input file changed size during import"));
-            }
+            let (bytes, sha256) = match result {
+                Ok(written) if written.0 == input.bytes => written,
+                Ok(_) => {
+                    let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
+                    return Err(invalid_input("Input file changed size during import"));
+                }
+                Err(task::InputWriteError::Decode) => {
+                    let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
+                    return Err(invalid_input(format!("{} is not valid base64", input.name)));
+                }
+                Err(task::InputWriteError::Store(error)) => {
+                    let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
+                    return Err(storage_error(error.to_string()));
+                }
+            };
             metadata.push(InputFile {
                 name: input.name,
                 media_type: input.media_type,
-                bytes: digest.bytes(),
-                sha256: digest.sha256(),
+                bytes,
+                sha256,
                 node_path: None,
             });
         }
@@ -2173,6 +2157,36 @@ fn valid_file_name(name: &str) -> bool {
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains('\0')
+}
+
+/// The raw bytes a canonical base64 string decodes to, from the string's
+/// length alone: whole 4-byte groups and trailing padding. The bytes are
+/// still validated while they are streamed.
+fn inline_raw_len(name: &str, data: &str) -> Result<u64, RpcError> {
+    let length = data.len();
+    if !length.is_multiple_of(4) {
+        return Err(invalid_input(format!("{name} is not valid base64")));
+    }
+    let padding = if data.ends_with("==") {
+        2
+    } else if data.ends_with('=') {
+        1
+    } else {
+        0
+    };
+    Ok((length as u64 / 4) * 3 - padding)
+}
+
+/// Charges `bytes` to the submission's one raw-byte budget, refusing before
+/// anything is decoded or written when the total would pass it.
+fn admit_bytes(total: &mut u64, bytes: u64) -> Result<(), RpcError> {
+    if bytes > MAX_SUBMISSION_BYTES.saturating_sub(*total) {
+        return Err(invalid_input(format!(
+            "Files are at most {MAX_SUBMISSION_BYTES} bytes per submission"
+        )));
+    }
+    *total += bytes;
+    Ok(())
 }
 
 async fn open_input(path: &str, remaining: u64) -> Result<(std::fs::File, u64), RpcError> {
