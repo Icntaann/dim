@@ -12,6 +12,8 @@ name = "export_flow"
 path = "tests/export_flow.rs"
 
 [dependencies]
+base64 = "0.23.1"
+thiserror.workspace = true
 dim-agent-types.workspace = true
 dim-import.workspace = true
 serde.workspace = true

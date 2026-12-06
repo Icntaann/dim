@@ -1,95 +1,76 @@
-//! Reads an OpenWebUI chat export as a [`dim_import::ImportedSession`] per chat.
-//!
-//! The reader owns one thing: turning a foreign export into the canonical transcript. It writes
-//! nothing; the import face decides what a transcript becomes. Only the active path of each chat is
-//! read — the chain from `currentId` back through `parentId` — because that is the conversation the
-//! user sees.
+//! Reads each OpenWebUI chat's active path into a SessionImport transcript. The caller supplies
+//! `cwd` as data. The reader never opens the workspace or resolves an attachment or URL.
+//! Structured assistant output is the replay source. Plain messages use `content`. Citation
+//! metadata (`sources`) has no `MessagePart` representation and stays outside the transcript.
 
-use dim_agent_types::{MessageContent, MessagePart};
-use dim_import::{ImportedSession, Provenance, Record, Role, TRANSCRIPT_VERSION};
+mod output;
+
+use dim_agent_types::MessagePart;
+use dim_import::{ImportedSession, Record, Role, TRANSCRIPT_VERSION};
+use output::{Output, text_part};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+use thiserror::Error;
 
 /// The source name these transcripts carry.
 pub const SOURCE: &str = "openwebui";
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct Chat {
     id: String,
-    #[serde(default)]
     title: Option<String>,
     chat: Body,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct Body {
     history: History,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct History {
-    #[serde(default)]
     current_id: Option<String>,
-    messages: BTreeMap<String, Message>,
+    messages: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Message {
     id: String,
-    #[serde(default)]
     parent_id: Option<String>,
     role: String,
-    #[serde(default)]
-    content: serde_json::Value,
-    #[serde(default)]
+    content: Option<Value>,
     timestamp: Option<u64>,
     #[serde(default)]
     output: Vec<Output>,
-}
-
-/// One entry of a message's `output`: the model's own work beside its answer.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Output {
-    Reasoning {
-        #[serde(default)]
-        content: Vec<Chunk>,
-    },
-    FunctionCall {
-        call_id: String,
-        name: String,
-        #[serde(default)]
-        arguments: serde_json::Value,
-    },
-    FunctionCallOutput {
-        call_id: String,
-        #[serde(default)]
-        output: Vec<Chunk>,
-    },
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct Chunk {
     #[serde(default)]
-    text: String,
+    files: Vec<Value>,
 }
 
 /// A chat this reader cannot turn into a transcript.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Error)]
 pub enum ParseError {
+    #[error("invalid OpenWebUI export: {0}")]
     InvalidJson(String),
+    #[error("chat {0} names no active message")]
     NoActiveMessage(String),
+    #[error("chat {chat} names an active message {message} it does not contain")]
     UnknownActiveMessage { chat: String, message: String },
+    #[error("chat {chat}, message {message}: {reason}")]
+    Message {
+        chat: String,
+        message: String,
+        reason: String,
+    },
 }
 
-/// Every chat in the export, as transcripts for the import face.
+/// Returns all active transcripts in export order, or one error. Inactive alternatives are ignored.
+/// SessionImport owns call pairing, size limits and fact generation.
 pub fn parse_export(export: &str, cwd: &str) -> Result<Vec<ImportedSession>, ParseError> {
     let chats: Vec<Chat> =
-        serde_json::from_str(export).map_err(|error| ParseError::InvalidJson(error.to_string()))?;
+        serde_json::from_str(export).map_err(|e| ParseError::InvalidJson(e.to_string()))?;
     chats
         .into_iter()
         .map(|chat| transcript(chat, cwd))
@@ -97,163 +78,125 @@ pub fn parse_export(export: &str, cwd: &str) -> Result<Vec<ImportedSession>, Par
 }
 
 fn transcript(chat: Chat, cwd: &str) -> Result<ImportedSession, ParseError> {
-    let active = active_path(&chat)?;
-    let mut records = Vec::with_capacity(active.len());
-    for message in active {
-        let Some(role) = role(&message.role) else {
-            continue;
-        };
-        let at = message.timestamp.unwrap_or(0).saturating_mul(1000);
-        let mut parts = Vec::new();
-        let mut results = Vec::new();
-        for output in &message.output {
-            match output {
-                Output::Reasoning { content } => {
-                    let thinking = join(content);
-                    if !thinking.is_empty() {
-                        parts.push(MessagePart::Thinking {
-                            provider_metadata: None,
-                            thinking,
-                            start_time: None,
-                            end_time: None,
-                        });
-                    }
-                }
-                Output::FunctionCall {
-                    call_id,
-                    name,
-                    arguments,
-                } => parts.push(MessagePart::ToolUse {
-                    provider_metadata: None,
-                    id: call_id.clone(),
-                    name: name.clone(),
-                    input: input_of(arguments),
-                    start_time: None,
-                }),
-                Output::FunctionCallOutput { call_id, output } => {
-                    results.push((call_id.clone(), join(output)));
-                }
-                Output::Other => {}
-            }
+    let history = chat.chat.history;
+    let active = history
+        .current_id
+        .ok_or_else(|| ParseError::NoActiveMessage(chat.id.clone()))?;
+    let error = |message: &str, reason: String| ParseError::Message {
+        chat: chat.id.clone(),
+        message: message.to_owned(),
+        reason,
+    };
+    let Some(mut raw) = history.messages.get(&active) else {
+        return Err(ParseError::UnknownActiveMessage {
+            chat: chat.id,
+            message: active,
+        });
+    };
+    let mut cursor = active;
+    let mut seen = HashSet::new();
+    let mut path = Vec::new();
+    loop {
+        if !seen.insert(cursor.clone()) {
+            return Err(error(&cursor, "cycle in parentId chain".into()));
         }
-        if let Some(text) = message.content.as_str().filter(|text| !text.is_empty()) {
-            parts.push(MessagePart::Text {
-                provider_metadata: None,
-                text: text.to_owned(),
-                start_time: None,
-                end_time: None,
-            });
-        }
-        if !parts.is_empty() {
-            records.push(record(role, at, &message.id, parts));
-        }
-        for (call_id, text) in results {
-            records.push(record(
-                Role::Tool,
-                at,
-                &call_id,
-                vec![MessagePart::ToolResult {
-                    tool_use_id: call_id.clone(),
-                    content: dim_agent_types::ToolContent::Text(text),
-                    structured_content: None,
-                    is_error: Some(false),
-                }],
+        let message = Message::deserialize(raw).map_err(|e| error(&cursor, e.to_string()))?;
+        if message.id != cursor {
+            return Err(error(
+                &cursor,
+                "message id disagrees with its history key".into(),
             ));
         }
+        let parent = message.parent_id.clone();
+        path.push(message);
+        let Some(parent) = parent else { break };
+        raw = history
+            .messages
+            .get(&parent)
+            .ok_or_else(|| error(&cursor, format!("missing parent {parent}")))?;
+        cursor = parent;
+    }
+    let mut records = Vec::new();
+    let mut failed_calls = HashSet::new();
+    for message in path.into_iter().rev() {
+        let id = message.id.clone();
+        append_message(message, &mut records, &mut failed_calls)
+            .map_err(|reason| error(&id, reason))?;
     }
     Ok(ImportedSession {
         version: TRANSCRIPT_VERSION,
         source: SOURCE.into(),
-        source_id: chat.id.clone(),
+        source_id: chat.id,
         cwd: cwd.to_owned(),
         title: chat.title,
         model: None,
-        provenance: Some(Provenance::for_source(SOURCE, &chat.id)),
+        provenance: None,
         records,
     })
 }
 
-fn record(role: Role, at: u64, source_id: &str, parts: Vec<MessagePart>) -> Record {
-    Record {
-        role,
-        at,
-        source_id: source_id.to_owned(),
-        in_context: true,
-        content: Some(MessageContent::Parts(parts.clone())),
-        parts,
-    }
-}
-
-fn join(chunks: &[Chunk]) -> String {
-    chunks
-        .iter()
-        .map(|chunk| chunk.text.as_str())
-        .collect::<Vec<_>>()
-        .join("")
-}
-
-/// A call's arguments, which the export stores as a JSON string.
-fn input_of(arguments: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
-    let parsed = match arguments {
-        serde_json::Value::String(text) => serde_json::from_str(text).ok(),
-        value => Some(value.clone()),
+fn append_message(
+    message: Message,
+    records: &mut Vec<Record>,
+    failed_calls: &mut HashSet<String>,
+) -> Result<(), String> {
+    let role = match message.role.as_str() {
+        "user" => Role::User,
+        "assistant" => Role::Assistant,
+        _ => return Err(format!("unsupported role {}", message.role)),
     };
-    parsed
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_else(|| {
-            [("raw".to_owned(), arguments.clone())]
-                .into_iter()
-                .collect()
-        })
-}
-
-/// The chat's own chain, oldest first: `currentId` back through `parentId`.
-fn active_path(chat: &Chat) -> Result<Vec<Message>, ParseError> {
-    let history = &chat.chat.history;
-    let mut cursor = history
-        .current_id
-        .clone()
-        .ok_or_else(|| ParseError::NoActiveMessage(chat.id.clone()))?;
-    let mut path = Vec::new();
-    while let Some(message) = history.messages.get(&cursor) {
-        path.push(message.clone());
-        match message.parent_id.clone() {
-            Some(parent) => cursor = parent,
-            None => break,
-        }
+    let at = message
+        .timestamp
+        .unwrap_or(0)
+        .checked_mul(1000)
+        .ok_or("timestamp exceeds millisecond range")?;
+    if !message.files.is_empty() {
+        return Err("unsupported message attachments".into());
     }
-    if path.is_empty() {
-        return Err(ParseError::UnknownActiveMessage {
-            chat: chat.id.clone(),
-            message: cursor,
+    // A single source message may contain several model turns. Keep their request ids distinct,
+    // including when an arbitrary source id already contains the segment separator.
+    let source_id = message.id.replace('%', "%25").replace('#', "%23");
+    let first = records.len();
+    let mut emit = |role, parts| {
+        let index = records.len() - first;
+        let source_id = if index == 0 {
+            source_id.clone()
+        } else {
+            format!("{source_id}#{index}")
+        };
+        records.push(Record {
+            role,
+            at,
+            source_id,
+            in_context: true,
+            parts,
+            content: None,
         });
+    };
+    if message.output.is_empty() {
+        let Some(Value::String(text)) = message.content else {
+            return Err("unsupported non-text or missing message content".into());
+        };
+        emit(role, vec![text_part(text)]);
+        return Ok(());
     }
-    path.reverse();
-    Ok(path)
-}
-
-/// The role this transcript carries, or `None` for a message the history does not represent.
-fn role(value: &str) -> Option<Role> {
-    match value {
-        "user" => Some(Role::User),
-        "assistant" => Some(Role::Assistant),
-        _ => None,
+    if role != Role::Assistant {
+        return Err("unsupported structured output on a user message".into());
     }
-}
-
-impl std::fmt::Display for ParseError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidJson(error) => write!(formatter, "the export is not JSON: {error}"),
-            Self::NoActiveMessage(chat) => {
-                write!(formatter, "chat {chat} names no active message")
+    let mut parts = Vec::new();
+    for item in message.output {
+        let part = item.into_part(failed_calls)?;
+        if matches!(part, MessagePart::ToolResult { .. }) {
+            if !parts.is_empty() {
+                emit(Role::Assistant, std::mem::take(&mut parts));
             }
-            Self::UnknownActiveMessage { chat, message } => {
-                write!(
-                    formatter,
-                    "chat {chat} names an active message {message} it does not contain"
-                )
-            }
+            emit(Role::Tool, vec![part]);
+        } else {
+            parts.push(part);
         }
     }
+    if !parts.is_empty() {
+        emit(Role::Assistant, parts);
+    }
+    Ok(())
 }
