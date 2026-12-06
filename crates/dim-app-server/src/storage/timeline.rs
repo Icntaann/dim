@@ -3877,42 +3877,17 @@ async fn holds<S: Send + 'static>(
     state: S,
     step: impl Fn(&Connection, &mut Reader, &mut S) -> Result<bool> + Send + Sync + 'static,
 ) -> Result<S> {
-    holds_in(db, reader, state, false, step).await
-}
-/// [`holds`] on the writer's connection, for a step that writes.
-async fn holds_writing<S: Send + 'static>(
-    db: &Arc<SqliteStorage>,
-    reader: &mut Reader,
-    state: S,
-    step: impl Fn(&Connection, &mut Reader, &mut S) -> Result<bool> + Send + Sync + 'static,
-) -> Result<S> {
-    holds_in(db, reader, state, true, step).await
-}
-async fn holds_in<S: Send + 'static>(
-    db: &Arc<SqliteStorage>,
-    reader: &mut Reader,
-    mut state: S,
-    writing: bool,
-    step: impl Fn(&Connection, &mut Reader, &mut S) -> Result<bool> + Send + Sync + 'static,
-) -> Result<S> {
     let step = Arc::new(step);
+    let mut state = state;
     loop {
         let (step, mut owned) = (step.clone(), std::mem::take(reader));
-        let (result, owned, returned) = if writing {
-            db.run(move |connection| {
+        let (result, owned, returned) = db
+            .run_read(move |connection| {
                 owned.begin_hold();
                 let result = step(connection, &mut owned, &mut state);
                 Ok((result, owned, state))
             })
-            .await?
-        } else {
-            db.run_read(move |connection| {
-                owned.begin_hold();
-                let result = step(connection, &mut owned, &mut state);
-                Ok((result, owned, state))
-            })
-            .await?
-        };
+            .await?;
         *reader = owned;
         state = returned;
         if result? {
@@ -4922,48 +4897,49 @@ impl TimelineStore for SqliteTimelineStore {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let key = key.clone();
-            let mut reader = self.reader(RequestBodies::Rebuild);
-            let sequence = snapshot.sequence;
-            holds_writing(
-                &self.db,
-                &mut reader,
-                None,
-                move |connection, reader, rows: &mut Option<Rows>| {
-                    let rows = match rows {
-                        Some(rows) => rows,
-                        None => {
-                            rows.insert(Rows::fetch(connection, &key, &(sequence..=sequence))?)
-                        }
+            self.db
+                .run(move |connection| {
+                    let sequence = sql_sequence(snapshot.sequence)?;
+                    let anchor_id: Option<String> = connection
+                        .prepare_cached(
+                            "SELECT COALESCE(\
+                                e.event_id, \
+                                (SELECT o.event_id FROM timeline_output_ids o \
+                                 WHERE o.session_id=e.session_id AND o.branch_id=e.branch_id \
+                                   AND o.physical_sequence=e.sequence AND o.logical_sequence=e.sequence)\
+                             ) FROM timeline_events e \
+                             WHERE e.session_id=?1 AND e.branch_id=?2 AND e.sequence=?3",
+                        )
+                        .map_err(error)?
+                        .query_row(params![key.session_id, key.branch_id, sequence], |row| {
+                            row.get(0)
+                        })
+                        .optional()
+                        .map_err(error)?
+                        .flatten();
+                    let Some(anchor_id) = anchor_id else {
+                        return Err(error("snapshot anchor is missing"));
                     };
-                    if !rows.advance(connection, &key.session_id, reader)? {
-                        return Ok(false);
-                    }
-                    let anchor = rows
-                        .records(&(sequence..=sequence), false)?
-                        .pop()
-                        .ok_or_else(|| error("snapshot anchor is missing"))?;
-                    if anchor.event.id != snapshot.event_id {
+                    if anchor_id != snapshot.event_id {
                         return Err(error("snapshot anchor is not the identified event"));
                     }
                     connection
-                        .execute(
+                        .prepare_cached(
                             "INSERT OR REPLACE INTO timeline_snapshots VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                            params![
-                                key.session_id,
-                                key.branch_id,
-                                sql_sequence(snapshot.sequence)?,
-                                snapshot.interpreter,
-                                snapshot.event_id,
-                                snapshot.state
-                            ],
                         )
+                        .map_err(error)?
+                        .execute(params![
+                            key.session_id,
+                            key.branch_id,
+                            sequence,
+                            snapshot.interpreter,
+                            snapshot.event_id,
+                            snapshot.state
+                        ])
                         .map_err(error)?;
-                    Ok(true)
-                },
-            )
-            .await?;
-            self.finish(reader);
-            Ok(())
+                    Ok(())
+                })
+                .await
         })
     }
     fn latest_snapshot<'a>(

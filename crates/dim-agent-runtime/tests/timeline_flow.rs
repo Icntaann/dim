@@ -975,6 +975,65 @@ async fn a_checkpoint_resumes_at_the_event_its_id_names() {
         (resume.id.as_str(), resume.sequence),
         "the resume event the id names is resolved, not the stored position"
     );
+    store.queries.lock().unwrap().clear();
+    let historical = reader
+        .checkpoint(anchor.sequence, "test/anchor", checkpoint_resume_by_id)
+        .await
+        .unwrap()
+        .expect("historical checkpoint");
+    assert_eq!(historical.resume.sequence, resume.sequence);
+    assert!(
+        store
+            .queries
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, _, query_through)| *query_through <= anchor.sequence),
+        "historical checkpoint resume lookup must stay bounded by through"
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_at_unpublished_through_bounds_resume_lookup_to_published_head() {
+    let store = Arc::new(ControlledFailureStore::default());
+    store
+        .create_session("checkpoint-tail", &SessionConfig::default())
+        .await
+        .unwrap();
+    let key = TimelineKey {
+        session_id: "checkpoint-tail".into(),
+        branch_id: "main".into(),
+    };
+    let timeline = Timeline::new(Ctx::root().unwrap(), key, vec![], store.clone());
+    let resume = timeline.append(input("resume")).unwrap();
+    let anchor = timeline.append(input("anchor")).unwrap();
+    timeline
+        .save_snapshot(RecoverySnapshot {
+            sequence: anchor.sequence,
+            event_id: anchor.id.clone(),
+            interpreter: "test/anchor".into(),
+            state: format!("{}:1", resume.id),
+        })
+        .await
+        .unwrap();
+    *store.mode.lock().unwrap() = AppendBehavior::Hold(None);
+    let pending = timeline.append(input("unpublished")).unwrap();
+    assert_eq!(timeline.sequence(), anchor.sequence);
+    assert_eq!(timeline.committed(), pending.sequence);
+
+    let checkpoint = timeline
+        .checkpoint(pending.sequence, "test/anchor", checkpoint_resume_by_id)
+        .await
+        .unwrap()
+        .expect("checkpoint remains usable while newer events are publishing");
+    assert_eq!(checkpoint.resume.event_id, resume.id);
+    assert_eq!(checkpoint.resume.sequence, resume.sequence);
+
+    let callback = match &mut *store.mode.lock().unwrap() {
+        AppendBehavior::Hold(slot) => slot.take().expect("held publish callback"),
+        _ => unreachable!(),
+    };
+    callback(Ok(()));
 }
 
 /// A resume id no stored event carries leaves the recorded position in use.

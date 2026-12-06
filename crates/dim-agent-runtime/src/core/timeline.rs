@@ -17,7 +17,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     num::NonZeroU64,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
@@ -91,8 +94,8 @@ pub struct ContextHistory {
 pub struct Timeline(Arc<Inner>);
 struct Inner {
     ctx: Ctx,
-    /// The branch instance that names the private before-commit channel.
-    instance: InstanceId,
+    before_name: String,
+    before_hooks: Arc<AtomicUsize>,
     key: TimelineKey,
     ancestors: Vec<(String, u64)>,
     store: Arc<dyn TimelineStore>,
@@ -138,6 +141,37 @@ impl Data {
     /// every allocated event is published.
     fn accepts_appends(&self) -> bool {
         !self.closing && self.failure.is_none() && self.allocated == self.published
+    }
+
+    fn hot_get(&self, sequence: u64) -> Option<&StoredEvent> {
+        let first = self.hot.front()?.event.sequence;
+        let offset = usize::try_from(sequence.checked_sub(first)?).ok()?;
+        let record = self.hot.get(offset)?;
+        debug_assert_eq!(record.event.sequence, sequence);
+        Some(record)
+    }
+
+    fn hot_tail(&self, after: u64, through: u64) -> Vec<Arc<AgentEvent>> {
+        if through <= after {
+            return Vec::new();
+        }
+        let Some(first) = self.hot.front().map(|r| r.event.sequence) else {
+            return Vec::new();
+        };
+        let last = self.hot.back().map_or(0, |r| r.event.sequence);
+        let start_seq = after.saturating_add(1).max(first);
+        let end_seq = through.min(last);
+        if start_seq > end_seq {
+            return Vec::new();
+        }
+        let start = usize::try_from(start_seq - first).unwrap_or(self.hot.len());
+        let count = usize::try_from(end_seq - start_seq + 1).unwrap_or(0);
+        self.hot
+            .iter()
+            .skip(start)
+            .take(count)
+            .map(|record| record.event.clone())
+            .collect()
     }
 }
 /// The reply from one reply per segment: facts in chain order and then
@@ -199,7 +233,8 @@ impl Timeline {
     ) -> Self {
         Self(Arc::new(Inner {
             ctx,
-            instance,
+            before_name: format!("dim/timeline/{instance}/before"),
+            before_hooks: Arc::new(AtomicUsize::new(0)),
             key,
             ancestors,
             store,
@@ -560,29 +595,42 @@ impl Timeline {
             }
             data.allocated + 1
         };
-        let mut records = Vec::new();
-        let mut events = Vec::new();
+        let has_before = self.0.before_hooks.load(Ordering::Acquire) > 0;
+        let mut records = Vec::with_capacity(originals.len());
+        let mut events = Vec::with_capacity(originals.len());
         for original in originals {
-            let offered = Arc::new(BeforeCommit {
-                name: self.before_name(),
-                draft: original.clone(),
-                steps: Mutex::default(),
-            });
-            let result = self
-                .0
-                .ctx
-                .waterfall(offered.clone())
-                .sync(|offered| Ok(Some(offered.draft.clone())));
-            let (mut original, mut draft, mut steps) = match result {
-                Ok(Some(draft)) => {
-                    let steps = std::mem::take(&mut *offered.steps.lock().unwrap());
-                    (original, draft, steps)
+            let (original, mut draft, mut steps) = if !has_before {
+                (None, original, Vec::new())
+            } else {
+                let offered = Arc::new(BeforeCommit {
+                    name: self.0.before_name.clone(),
+                    draft: original.clone(),
+                    steps: Mutex::default(),
+                });
+                let result = self
+                    .0
+                    .ctx
+                    .waterfall(offered.clone())
+                    .sync(|offered| Ok(Some(offered.draft.clone())));
+                match result {
+                    Ok(Some(draft)) => {
+                        let steps = std::mem::take(&mut *offered.steps.lock().unwrap());
+                        (Some(original), draft, steps)
+                    }
+                    Ok(None) => (None, original, Vec::new()),
+                    Err(error) => {
+                        tracing::warn!(
+                            branch = %self.0.key.branch_id,
+                            error = %error,
+                            "timeline before hook failed; committing original event"
+                        );
+                        (None, original, Vec::new())
+                    }
                 }
-                Ok(None) | Err(_) => (original.clone(), original, Vec::new()),
             };
             let event_id = draft
                 .id
-                .or_else(|| original.id.clone())
+                .or_else(|| original.as_ref().and_then(|o| o.id.clone()))
                 .unwrap_or_else(|| Uuid::now_v7().to_string());
             let create_at = create_at.unwrap_or_else(unix_millis);
             if let Some(kind) = draft.kind.commit_companion(&event_id) {
@@ -608,6 +656,7 @@ impl Timeline {
                 kind: draft.kind,
             });
             let trace = (!steps.is_empty()).then(|| {
+                let mut original = original.expect("trace steps require original draft");
                 // Trace drafts use the same v57 display blocks, including changes
                 // that a later middleware step removed from the committed input.
                 original.kind.commit_companion(&event.id);
@@ -791,11 +840,7 @@ impl Timeline {
     async fn anchor(&self, branch: &str, sequence: u64) -> Result<Option<Arc<AgentEvent>>> {
         if branch == self.0.key.branch_id {
             let hot = self.0.data.lock().unwrap();
-            if let Some(record) = hot
-                .hot
-                .iter()
-                .find(|record| record.event.sequence == sequence)
-            {
+            if let Some(record) = hot.hot_get(sequence) {
                 return Ok(Some(record.event.clone()));
             }
         }
@@ -885,14 +930,7 @@ impl Timeline {
                 from: 1,
                 through,
                 stored_through: data.published.min(through),
-                tail: data
-                    .hot
-                    .iter()
-                    .filter(|record| {
-                        record.event.sequence > data.published && record.event.sequence <= through
-                    })
-                    .map(|record| record.event.clone())
-                    .collect(),
+                tail: data.hot_tail(data.published, through),
             });
             crate::TimelineReadScope {
                 key: self.0.key.clone(),
@@ -946,11 +984,7 @@ impl Timeline {
         }
         {
             let data = self.0.data.lock().unwrap();
-            if let Some(record) = data
-                .hot
-                .iter()
-                .find(|record| record.event.sequence == sequence)
-            {
+            if let Some(record) = data.hot_get(sequence) {
                 return Ok(record.batch_end);
             }
         }
@@ -1021,7 +1055,10 @@ impl Timeline {
             let Some(mut checkpoint) = decode(&snapshot, &anchor) else {
                 continue;
             };
-            if let Some(position) = self.resume_position(&checkpoint.resume).await? {
+            if let Some(position) = self
+                .resume_position(&checkpoint.resume, through.min(self.sequence()))
+                .await?
+            {
                 checkpoint.resume.branch_id = position.branch_id;
                 checkpoint.resume.sequence = position.sequence;
             }
@@ -1043,13 +1080,17 @@ impl Timeline {
     }
     /// The stored position of the checkpoint's resume event, if it still exists.
     #[service(skip)]
-    async fn resume_position(&self, resume: &ResumePoint) -> Result<Option<TimelinePosition>> {
+    async fn resume_position(
+        &self,
+        resume: &ResumePoint,
+        through: u64,
+    ) -> Result<Option<TimelinePosition>> {
         let reply = self
             .query(TimelineQuery {
                 scope: TimelineQueryScope::Chain,
                 include_publishing: false,
                 from: None,
-                through: None,
+                through: Some(through),
                 query: QuerySpec {
                     filter: Some(QueryFilter::In {
                         value: QueryOperand::Field { path: "id".into() },
@@ -1193,9 +1234,18 @@ impl Timeline {
         keys: &[&str],
         handler: impl Fn(EventDraft) -> Result<EventDraft> + Send + Sync + 'static,
     ) -> Result<Disposer> {
+        struct BeforeGuard(Arc<AtomicUsize>);
+        impl Drop for BeforeGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         let name = name.into();
         let keys = KeyFilter::new(keys)?;
+        self.0.before_hooks.fetch_add(1, Ordering::AcqRel);
+        let guard = BeforeGuard(self.0.before_hooks.clone());
         let middleware = move |offered: Arc<BeforeCommit>, next: SyncCall<'_, BeforeCommit>| {
+            let _keep = &guard;
             let draft = next.next()?.ok_or_else(|| {
                 rutis::Error::from(ErrorKind::PluginFailed(
                     "the before chain returned no draft".into(),
@@ -1219,13 +1269,8 @@ impl Timeline {
         };
         Ok(ctx
             .listen::<BeforeCommit>()
-            .name(self.before_name())
+            .name(self.0.before_name.clone())
             .on_sync(middleware)?)
-    }
-    /// The branch's private channel: the bus is flat, so the name carries the
-    /// branch instance. Only the Timeline builds it.
-    fn before_name(&self) -> String {
-        format!("dim/timeline/{}/before", self.0.instance)
     }
 }
 
@@ -1252,9 +1297,7 @@ impl EventReader {
                 }
                 if self.next <= data.published {
                     let event = data
-                        .hot
-                        .iter()
-                        .find(|r| r.event.sequence == self.next)
+                        .hot_get(self.next)
                         .expect("dispatcher event remains in hot window")
                         .event
                         .clone();
