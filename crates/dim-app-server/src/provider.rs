@@ -1375,6 +1375,64 @@ fn credential_header_name(auth: &StaticAuth) -> Option<&str> {
     }
 }
 
+/// The extension key carrying the route fact an adopted selection was
+/// admitted on: whether it reaches the official DeepSeek Responses route. It
+/// lives in the existing open metadata map, like `providerProtocol`, and is
+/// never projected to a client.
+const PROVIDER_WEB_SEARCH: &str = "providerWebSearch";
+
+/// Whether a static Provider record reaches the official DeepSeek Responses
+/// route for `model_id`: the one route predicate the catalog, adoption,
+/// preference updates and connection resolution share.
+fn static_official_route(record: &StaticProviderRecord, model_id: &str) -> bool {
+    record.routes.get(model_id).is_some_and(|protocol| {
+        dim_agent_types::deepseek_responses_base_url(
+            *protocol,
+            &record.base_url,
+            model_id,
+            record
+                .headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("host"))
+                || credential_header_name(&record.auth)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("host")),
+        )
+        .is_some()
+    })
+}
+
+/// The route fact an adopted selection records: the extension key for a
+/// selection adopted after the split, or the capability bit when a same-build
+/// selection adopted before the key carried it. `None` is a selection from
+/// before the feature, which has no recorded fact.
+fn adopted_route(
+    metadata: Option<&dim_agent_types::RequestMetadata>,
+    snapshot: Option<&ModelCapabilitySnapshot>,
+) -> Option<bool> {
+    metadata
+        .and_then(|metadata| metadata.extensions.get(PROVIDER_WEB_SEARCH))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            snapshot
+                .filter(|snapshot| snapshot.capabilities.provider_web_search)
+                .map(|_| true)
+        })
+}
+
+/// The live route fact, refusing an adopted selection whose recorded fact no
+/// longer matches. A selection with no recorded fact predates the route bit
+/// and is admitted on the live fact; counting reads that same fact through the
+/// context model wrapper, so the two sides still agree.
+fn admitted_route(adopted: Option<bool>, live: bool) -> Result<bool, HostError> {
+    if adopted.is_some_and(|adopted| adopted != live) {
+        return Err(HostError::classified(
+            HostErrorKind::InvalidRequest,
+            "Model route changed; select the model again",
+        ));
+    }
+    Ok(live)
+}
+
 fn static_models_from_entries(
     record: &StaticProviderRecord,
     account_available: bool,
@@ -1386,21 +1444,7 @@ fn static_models_from_entries(
         .into_iter()
         .zip(names)
         .map(|(mut entry, name)| {
-            entry.capabilities.provider_web_search =
-                record.routes.get(&entry.model_id).is_some_and(|protocol| {
-                    dim_agent_types::deepseek_responses_base_url(
-                        *protocol,
-                        &record.base_url,
-                        &entry.model_id,
-                        record
-                            .headers
-                            .keys()
-                            .any(|name| name.eq_ignore_ascii_case("host"))
-                            || credential_header_name(&record.auth)
-                                .is_some_and(|name| name.eq_ignore_ascii_case("host")),
-                    )
-                    .is_some()
-                });
+            entry.capabilities.provider_web_search = static_official_route(record, &entry.model_id);
             entry.resolve_service_tier(record.routes.get(&entry.model_id).copied());
             let missing_limits = entry.capabilities.missing_limits();
             let status_unavailable =
@@ -3083,10 +3127,13 @@ impl ProviderService {
                     capability_snapshot: Some(snapshot),
                     config: Some(config),
                     metadata: Some(dim_agent_types::RequestMetadata {
-                        extensions: serde_json::Map::from_iter([(
-                            "providerProtocol".into(),
-                            serde_json::json!(protocol),
-                        )]),
+                        extensions: serde_json::Map::from_iter([
+                            ("providerProtocol".into(), serde_json::json!(protocol)),
+                            (
+                                PROVIDER_WEB_SEARCH.into(),
+                                serde_json::json!(model.capabilities.provider_web_search),
+                            ),
+                        ]),
                         ..Default::default()
                     }),
                 },
@@ -3121,7 +3168,7 @@ impl ProviderService {
             .as_ref()
             .and_then(|metadata| metadata.startup.as_ref())
             .and_then(|startup| startup.connection.as_ref());
-        let (protocol, declared, snapshot) = if let Some(source) = source {
+        let (protocol, declared, snapshot, live_route) = if let Some(source) = source {
             self.startup_connection(source)?;
             (
                 source.api_format,
@@ -3130,6 +3177,7 @@ impl ProviderService {
                     .capability_snapshot
                     .clone()
                     .ok_or_else(|| failure("Model capabilities are not adopted"))?,
+                None,
             )
         } else {
             let mut catalog = self
@@ -3174,6 +3222,7 @@ impl ProviderService {
                     },
                 )
                 .map_err(|error| failure(error.to_string()))?,
+                Some(model.capabilities.provider_web_search),
             )
         };
         if current
@@ -3186,6 +3235,15 @@ impl ProviderService {
                 HostErrorKind::InvalidRequest,
                 "Model route changed; select the model again",
             ));
+        }
+        if let Some(live) = live_route {
+            admitted_route(
+                adopted_route(
+                    current.metadata.as_ref(),
+                    current.capability_snapshot.as_ref(),
+                ),
+                live,
+            )?;
         }
         let declared = preferences::catalog_defaults(&declared, &snapshot, protocol);
         let mut base = current.config.clone().unwrap_or_default();
@@ -3212,7 +3270,15 @@ impl ProviderService {
             } else {
                 Some(config)
             },
-            metadata: current.metadata.clone(),
+            metadata: match live_route {
+                Some(live) => current.metadata.clone().map(|mut metadata| {
+                    metadata
+                        .extensions
+                        .insert(PROVIDER_WEB_SEARCH.into(), live.into());
+                    metadata
+                }),
+                None => current.metadata.clone(),
+            },
         })
     }
 }
@@ -3319,6 +3385,37 @@ struct Resolution {
 }
 
 impl ProviderService {
+    /// The live route fact of a static Provider record, for the context model
+    /// the host assembles. No credential is read and nothing is cached; a read
+    /// failure leaves the caller on its previous resolution.
+    pub async fn official_route(
+        self: &Arc<Self>,
+        provider_id: &str,
+        model_id: &str,
+        cancel: &CancellationToken,
+    ) -> Option<bool> {
+        let lookup = provider_id.to_owned();
+        let target = model_id.to_owned();
+        let db = self.db.clone();
+        self.owned(cancel, move |_| {
+            Box::pin(async move {
+                db.run_read(move |connection| {
+                    Ok(match read_model_record(connection, &lookup, &target)? {
+                        Some(PersistedProviderRecord::Static(record)) => {
+                            Some(static_official_route(&record, &target))
+                        }
+                        _ => None,
+                    })
+                })
+                .await
+                .map_err(failure)
+            })
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// The one resolution both connection ports run: the static vs managed
     /// (OAuth) split, the record read, the catalog build, selection and the
     /// managed credential lease. `use_` decides the selectability rule; the
@@ -3356,9 +3453,11 @@ impl ProviderService {
                 .await?
                 .ok_or_else(|| failure("Provider not found"))?;
             self.check(cancel)?;
-            // The adopted snapshot is the Session's route fact; this record is
-            // the route sending uses. Refuse a drifted record, as the protocol
-            // guard below does, so counting and sending cannot disagree.
+            // The adopted fact is the Session's route fact; this record is the
+            // route sending uses. Refuse a drifted record, as the protocol
+            // guard below does, so counting and sending cannot disagree. A
+            // selection from before the fact existed is admitted on the live
+            // route.
             if let ConnectionUse::Chat(request) = use_
                 && request
                     .metadata
@@ -3366,30 +3465,15 @@ impl ProviderService {
                     .and_then(|metadata| metadata.startup.as_ref())
                     .and_then(|startup| startup.connection.as_ref())
                     .is_none()
-                && let Some(protocol) = record.routes.get(model_id).copied()
             {
-                let live = dim_agent_types::deepseek_responses_base_url(
-                    protocol,
-                    &record.base_url,
-                    model_id,
-                    record
-                        .headers
-                        .keys()
-                        .any(|name| name.eq_ignore_ascii_case("host"))
-                        || credential_header_name(&record.auth)
-                            .is_some_and(|name| name.eq_ignore_ascii_case("host")),
-                )
-                .is_some();
-                let adopted = request
-                    .capability_snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.capabilities.provider_web_search);
-                if live != adopted {
-                    return Err(HostError::classified(
-                        HostErrorKind::InvalidRequest,
-                        "Model route changed; select the model again",
-                    ));
-                }
+                let live = static_official_route(&record, model_id);
+                admitted_route(
+                    adopted_route(
+                        request.metadata.as_ref(),
+                        request.capability_snapshot.as_ref(),
+                    ),
+                    live,
+                )?;
             }
             let mut catalog = static_catalog(&self.bundled, provider_id, &record, true, None);
             if let Some((window, output)) = use_.startup_limits() {
@@ -3641,6 +3725,87 @@ fn chatgpt_requires_client_session() -> HostError {
         HostErrorKind::InvalidRequest,
         "ChatGPT plan usage requires an interactive Dim session",
     )
+}
+
+pub type ProviderRouteHost = Arc<
+    dyn Fn(String, String, CancellationToken) -> BoxFuture<'static, Option<bool>> + Send + Sync,
+>;
+
+/// The late binding between the Provider owner's live route read and the
+/// context model the host assembles. A process whose Provider row has not
+/// loaded keeps an empty cell and resolves as before.
+#[derive(Clone, Default)]
+pub struct ProviderRouteCell {
+    host: Arc<Mutex<Option<ProviderRouteHost>>>,
+}
+
+impl ProviderRouteCell {
+    pub fn set(&self, host: ProviderRouteHost) {
+        *self.host.lock().unwrap() = Some(host);
+    }
+
+    pub fn clear(&self) {
+        *self.host.lock().unwrap() = None;
+    }
+
+    pub async fn official_route(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        cancel: &CancellationToken,
+    ) -> Option<bool> {
+        let host = self.host.lock().unwrap().clone()?;
+        host(provider_id.to_owned(), model_id.to_owned(), cancel.clone()).await
+    }
+}
+
+impl std::fmt::Debug for ProviderRouteCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProviderRouteCell")
+    }
+}
+
+/// Resolves the context model of a request whose adopted selection predates the
+/// route fact: for the one model that can replay provider output, it reads the
+/// Provider record's live route so counting and sending judge one route. Every
+/// other request goes to the inner resolver.
+pub struct RouteContextModel {
+    inner: Arc<dyn ResolveContextModel>,
+    routes: ProviderRouteCell,
+}
+
+impl RouteContextModel {
+    pub fn new(inner: Arc<dyn ResolveContextModel>, routes: ProviderRouteCell) -> Self {
+        Self { inner, routes }
+    }
+}
+
+impl ResolveContextModel for RouteContextModel {
+    fn resolve(
+        &self,
+        request: Arc<ModelRequest>,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+        Box::pin(async move {
+            if request.model_id == dim_agent_types::DEEPSEEK_RESPONSES_MODEL
+                && request
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.startup.as_ref())
+                    .and_then(|startup| startup.connection.as_ref())
+                    .is_none()
+                && let Some(live) = self
+                    .routes
+                    .official_route(&request.provider_id, &request.model_id, &cancel)
+                    .await
+            {
+                return dim_agent_capabilities::context_model::window_facts_for_request(
+                    &request, live,
+                );
+            }
+            self.inner.resolve(request, cancel).await
+        })
+    }
 }
 
 struct ProductResolver(Arc<ProviderService>);
@@ -3947,6 +4112,7 @@ pub struct ProviderPlugin {
     secret_host: Option<Key<ProviderSecretHost>>,
     host: Key<ModelHost>,
     methods: Key<crate::methods::ManagementMethods>,
+    routes: ProviderRouteCell,
 }
 impl ProviderPlugin {
     /// The Provider part without a ProviderSecretHost.
@@ -3957,8 +4123,13 @@ impl ProviderPlugin {
     pub fn with_secret_host(names: &Names<'_>) -> rutis::Result<Self> {
         Self::keyed(names, true, false)
     }
-    pub(crate) fn with_session_lifecycle(names: &Names<'_>) -> rutis::Result<Self> {
-        Self::keyed(names, false, true)
+    pub(crate) fn with_session_lifecycle(
+        names: &Names<'_>,
+        routes: ProviderRouteCell,
+    ) -> rutis::Result<Self> {
+        let mut plugin = Self::keyed(names, false, true)?;
+        plugin.routes = routes;
+        Ok(plugin)
     }
     fn keyed(names: &Names<'_>, secret_host: bool, lifecycle: bool) -> rutis::Result<Self> {
         Ok(Self {
@@ -3971,6 +4142,7 @@ impl ProviderPlugin {
             secret_host: secret_host.then(|| names.key()).transpose()?,
             host: names.key()?,
             methods: names.key()?,
+            routes: ProviderRouteCell::default(),
         })
     }
 }
@@ -4058,6 +4230,34 @@ impl DynPlugin for ProviderPlugin {
             })?;
             service.activate_source().await.map_err(|error| {
                 rutis::Error::from(ErrorKind::PluginFailed(error.to_string().into()))
+            })?;
+            let route_db = service.db.clone();
+            self.routes
+                .set(Arc::new(move |provider_id, model_id, cancel| {
+                    let db = route_db.clone();
+                    Box::pin(async move {
+                        if cancel.is_cancelled() {
+                            return None;
+                        }
+                        db.run_read(move |connection| {
+                            Ok(
+                                match read_model_record(connection, &provider_id, &model_id)? {
+                                    Some(PersistedProviderRecord::Static(record)) => {
+                                        Some(static_official_route(&record, &model_id))
+                                    }
+                                    _ => None,
+                                },
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    })
+                }));
+            let cell = self.routes.clone();
+            ctx.effect(move || async move {
+                cell.clear();
+                Ok(())
             })?;
             let resolver = Arc::new(ProductResolver(service.clone()));
             ctx.provide(ProviderConnectionResolver(resolver.clone()))?;

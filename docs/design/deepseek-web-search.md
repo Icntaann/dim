@@ -125,10 +125,15 @@ credential header named `Host`. A configured model file reads its entry's
 protocol, base URL and headers, as the adapter resolves the connection from
 them. Counting and sending therefore judge one connection the same way, and a
 credential header named `Host` is off the route for both. A Provider catalog
-record is the adopted fact itself: a later edit that changes its route fact (its
+selection records the route fact it was adopted on in its internal metadata
+(`providerWebSearch`); a later edit that changes the record's route fact (its
 base URL, headers or a credential header) is refused when the Session's request
 resolves, with the existing route-change error, until the model is selected
-again; an edit that leaves the route fact alone resolves as before.
+again. An edit that leaves the route fact alone resolves as before. A selection
+saved before the fact existed has no `providerWebSearch`, so it is admitted on
+the record's live route: an unchanged route resolves its ordinary turn, and the
+count reads that same live route. Selecting the model again records the fact,
+and a later route edit is refused.
 
 When a message carries a record, the context budget counts the larger of its
 plain content bytes and the record's compact JSON bytes only when that request
@@ -142,12 +147,14 @@ not charged for it either; turning search off does not omit the record on the
 official route.
 
 The usage a Session reports and the budget of its next request are one
-accumulated count. When a later configuration judges records by another route —
-another model, or a connection off the official route — the Session recounts its
-retained history under that route instead of carrying the count of records it no
-longer sends, so the reported usage is the new route's full count and the next
-request is not pushed into compaction by a record it omits. Selecting the
-official route again recounts the records back in.
+accumulated count. Plain content and record bytes are accumulated separately:
+the saved count keeps the message content, and a second number keeps the record
+bytes this history would hand back on the official route. Each read folds that
+second number in only when the route it resolves now hands the record back, so
+the reported usage and the next budget are the current route's count without
+recounting history or replacing the saved epoch. A different model or a
+connection off the official route drops the record bytes; selecting the official
+route again adds them back.
 
 ## 6. Client compatibility
 

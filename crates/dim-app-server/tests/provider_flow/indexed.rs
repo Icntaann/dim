@@ -2066,3 +2066,305 @@ async fn an_edited_static_route_is_refused_until_the_model_is_selected_again() {
     }
     drop(root);
 }
+
+/// An adoption records the route fact it was admitted on, so a later edit is
+/// compared with the fact the Session actually adopted.
+#[tokio::test]
+async fn an_adopted_selection_records_its_route_fact() {
+    let home = temp_home("route-fact-recorded");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    for (id, base, official) in [
+        (
+            "00000000-0000-4000-8000-000000002001",
+            "https://api.deepseek.com",
+            true,
+        ),
+        (
+            "00000000-0000-4000-8000-000000002002",
+            "https://api.deepseek.com/v1",
+            false,
+        ),
+    ] {
+        let mut config = input(id, base, StaticAuth::Anonymous, None, "route-fact", 100);
+        config.connection.driver_kind = "openai-responses".into();
+        let mut entry = model("deepseek-flash", 100);
+        entry.capabilities.context_window = Some(4_000);
+        config.models = vec![entry];
+        provider.create(config, &cancel).await.unwrap();
+        let selection = provider
+            .configuration(
+                Some(ModelId {
+                    provider_id: id.into(),
+                    model_id: "deepseek-flash".into(),
+                }),
+                None,
+                ModelPreferences::default(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let fact = selection
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.extensions.get("providerWebSearch"))
+            .and_then(Value::as_bool);
+        assert_eq!(
+            fact,
+            Some(official),
+            "{id}: the adopted selection records the route fact it was admitted on"
+        );
+    }
+    drop(root);
+}
+
+/// A preference update is not a new adoption: it must refuse a record whose
+/// route fact changed after the selection was adopted, exactly as a turn does.
+#[tokio::test]
+async fn a_preference_update_refuses_a_route_fact_edited_after_adoption() {
+    use dim_agent_capabilities::host::HostErrorKind;
+    use dim_app_server::protocol::{ModelPreferenceUpdate, PreferenceUpdate};
+
+    let home = temp_home("route-fact-preferences");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    let id = "00000000-0000-4000-8000-000000002003";
+    let mut config = input(
+        id,
+        "https://api.deepseek.com/v1",
+        StaticAuth::Anonymous,
+        None,
+        "preferences",
+        100,
+    );
+    config.connection.driver_kind = "openai-responses".into();
+    config.models = Vec::new();
+    provider.create(config, &cancel).await.unwrap();
+    let version = provider
+        .management(id.into(), None, &cancel)
+        .await
+        .unwrap()
+        .providers[0]
+        .info
+        .version
+        .unwrap();
+    let mut entry = model("deepseek-flash", 100);
+    entry.capabilities.context_window = Some(4_000);
+    provider
+        .create_model(id.into(), version, entry, &cancel)
+        .await
+        .unwrap();
+    let selection = provider
+        .configuration(
+            Some(ModelId {
+                provider_id: id.into(),
+                model_id: "deepseek-flash".into(),
+            }),
+            None,
+            ModelPreferences::default(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let current = dim_agent_types::ModelConfiguration {
+        provider_id: selection.provider_id.clone(),
+        model_id: selection.model_id.clone(),
+        capability_snapshot: selection.capability_snapshot.clone(),
+        tools: None,
+        tool_sources: Vec::new(),
+        config: selection.config.clone(),
+        metadata: selection.metadata.clone(),
+    };
+    let edit = |provider: &Arc<ProviderService>, patch: Value| {
+        let provider = provider.clone();
+        let cancel = cancel.clone();
+        async move {
+            let version = provider
+                .management(id.into(), None, &cancel)
+                .await
+                .unwrap()
+                .providers[0]
+                .info
+                .version
+                .unwrap();
+            provider
+                .update(
+                    id.into(),
+                    version,
+                    serde_json::from_value(patch).unwrap(),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+        }
+    };
+    edit(
+        &provider,
+        json!({"enabled": false, "baseUrl": "https://api.deepseek.com"}),
+    )
+    .await;
+    edit(&provider, json!({"enabled": true})).await;
+    let update = ModelPreferenceUpdate {
+        reasoning_effort: Some(PreferenceUpdate::Value("high".into())),
+        service_tier: None,
+    };
+    let error = provider
+        .apply_preferences(&current, &update, &cancel)
+        .await
+        .expect_err("an edited route fact must be selected again before preferences apply");
+    let HostError::Failed { kind, message, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(*kind, HostErrorKind::InvalidRequest, "{error:?}");
+    assert_eq!(message, "Model route changed; select the model again");
+    drop(root);
+}
+
+/// The serialized selection origin/main wrote for the official route: its
+/// snapshot has no `providerWebSearch` and its metadata names only the
+/// protocol. Generated from origin/main's own serializer, not hand-written.
+const OLD_OFFICIAL_SELECTION: &str = r#"{
+  "providerId": "00000000-0000-4000-8000-000000003001",
+  "modelId": "deepseek-flash",
+  "capabilitySnapshot": {
+    "target": {
+      "providerId": "00000000-0000-4000-8000-000000003001",
+      "modelId": "deepseek-flash"
+    },
+    "capabilities": {
+      "modalities": ["text"],
+      "toolCalling": true,
+      "streaming": true,
+      "structuredOutput": true,
+      "vision": false,
+      "audio": false,
+      "reasoning": true,
+      "contextWindow": 4000,
+      "maxOutputTokens": 100
+    },
+    "reasoning": {
+      "supported": true,
+      "defaultEnabled": true,
+      "effortOptions": ["low", "high", "max"],
+      "interleaved": true,
+      "summaries": true,
+      "visibility": "summary",
+      "continuation": ["thinking_blocks"],
+      "off": {"kind": "thinking_type", "value": "disabled"}
+    }
+  },
+  "config": {"maxTokens": 100.0},
+  "metadata": {"providerProtocol": "openai-responses"}
+}"#;
+
+/// A Session saved before the route fact existed resolves an ordinary turn on
+/// an unchanged official route without asking for a new selection; a fresh
+/// selection records the fact, and a later route edit is refused again.
+#[tokio::test]
+async fn an_upgraded_selection_resolves_on_an_unchanged_route() {
+    use dim_agent_capabilities::host::HostErrorKind;
+
+    let home = temp_home("upgraded-selection");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    let id = "00000000-0000-4000-8000-000000003001";
+    let mut config = input(
+        id,
+        "https://api.deepseek.com",
+        StaticAuth::Anonymous,
+        None,
+        "upgrade",
+        100,
+    );
+    config.connection.driver_kind = "openai-responses".into();
+    let mut entry = model("deepseek-flash", 100);
+    entry.capabilities.context_window = Some(4_000);
+    config.models = vec![entry];
+    provider.create(config, &cancel).await.unwrap();
+    let old: dim_agent_types::ModelSelection =
+        serde_json::from_str(OLD_OFFICIAL_SELECTION).unwrap();
+    let resolver = root.get::<ProviderConnectionResolver>().unwrap();
+    let resolved = resolver
+        .0
+        .resolve(replay_request(&old), cancel.clone())
+        .await
+        .expect("an unchanged official route resolves a pre-upgrade selection");
+    assert!(
+        replay_send_route(&resolved.connection, "deepseek-flash"),
+        "the pre-upgrade selection keeps its official sending connection"
+    );
+
+    let reselected = provider
+        .configuration(
+            Some(ModelId {
+                provider_id: id.into(),
+                model_id: "deepseek-flash".into(),
+            }),
+            None,
+            ModelPreferences::default(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reselected
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.extensions.get("providerWebSearch"))
+            .and_then(Value::as_bool),
+        Some(true),
+        "selecting the model again records the fact"
+    );
+    let version = provider
+        .management(id.into(), None, &cancel)
+        .await
+        .unwrap()
+        .providers[0]
+        .info
+        .version
+        .unwrap();
+    provider
+        .update(
+            id.into(),
+            version,
+            serde_json::from_value(json!({
+                "enabled": false,
+                "baseUrl": "https://api.deepseek.com/v1"
+            }))
+            .unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let version = provider
+        .management(id.into(), None, &cancel)
+        .await
+        .unwrap()
+        .providers[0]
+        .info
+        .version
+        .unwrap();
+    provider
+        .update(
+            id.into(),
+            version,
+            serde_json::from_value(json!({"enabled": true})).unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let error = match resolver
+        .0
+        .resolve(replay_request(&reselected), cancel.clone())
+        .await
+    {
+        Ok(_) => panic!("a re-adopted selection refuses an edited route fact"),
+        Err(error) => error,
+    };
+    let HostError::Failed { kind, message, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(*kind, HostErrorKind::InvalidRequest, "{error:?}");
+    assert_eq!(message, "Model route changed; select the model again");
+    drop(root);
+}
