@@ -101,6 +101,261 @@ async fn started(client: &mut Client, id: u64) {
     }
 }
 
+fn managed_config(home: &std::path::Path, parts: SessionTypeScriptConfig) -> ServerConfig {
+    ServerConfig {
+        product_home: Some(home.to_owned()),
+        database_path: Some(home.join("store.sqlite")),
+        session_typescript: Some(parts),
+        ..Default::default()
+    }
+}
+
+fn source_repository(home: &std::path::Path) -> PathBuf {
+    let repo = home.join("source");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "base",
+    ]);
+    repo
+}
+
+/// A real Node plugin reads the same `storageReport` the public client gets
+/// from `storage.report` on one temporary database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_storage_report_matches_the_plugin_face() {
+    let home = home();
+    std::fs::create_dir_all(&home).unwrap();
+    let mut parts = session_typescript::fixture();
+    parts.rows = vec![json!({
+        "id": "storage-report",
+        "name": parts.anchor.parent().unwrap().join("fixtures/storage-report.ts"),
+        "provides": {},
+        "config": {},
+    })];
+    let (server, _, _) = session_typescript::start(managed_config(&home, parts)).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let plugin = files_available(&mut client, "storagereportprobe.report", json!({})).await;
+    let native = client.rpc("storage.report", json!({})).await;
+    assert_ok(&native);
+    assert_eq!(plugin, native["result"]);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A real Node process plugin returns the documented `{result, discard}` object
+/// through `managedWorktrees.create`; the result and branch cross back.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_managed_worktree_callback_returns_result() {
+    let home = home();
+    std::fs::create_dir_all(&home).unwrap();
+    let repo = source_repository(&home);
+    let mut parts = session_typescript::fixture();
+    parts.rows = vec![json!({
+        "id": "managed",
+        "name": parts.anchor.parent().unwrap().join("fixtures/managed-worktrees.ts"),
+        "provides": {},
+        "config": {"source": repo},
+    })];
+    let (server, _, _) = session_typescript::start(managed_config(&home, parts)).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = files_available(&mut client, "managedprobe.create", json!({})).await;
+    assert_eq!(created["result"], "fixture-ok");
+    assert!(
+        created["branch"]
+            .as_str()
+            .is_some_and(|branch| branch.starts_with("dim/")),
+        "{created}"
+    );
+    let discards = files_available(&mut client, "managedprobe.discards", json!({})).await;
+    assert_eq!(discards, 0);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A caller that leaves after a real Node callback returned `{result,
+/// discard}` while the plugin stays reachable: the owner reads `discard` from
+/// the Node object and calls it, then removes the checkout and branch
+/// (#2018). A Node caller itself cannot give up its wait (a JS Promise is not
+/// cancelled), so the test makes the caller leave at the handoff hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_managed_worktree_discard_runs_when_the_caller_leaves() {
+    let home = home();
+    std::fs::create_dir_all(&home).unwrap();
+    let repo = source_repository(&home);
+    let mut parts = session_typescript::fixture();
+    parts.rows = vec![json!({
+        "id": "managed",
+        "name": parts.anchor.parent().unwrap().join("fixtures/managed-worktrees.ts"),
+        "provides": {},
+        "config": {"source": repo},
+    })];
+    let (server, _, _) = session_typescript::start(managed_config(&home, parts)).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_eq!(
+        files_available(&mut client, "managedprobe.discards", json!({})).await,
+        0
+    );
+    assert!(server.prefer_next_worktree_task_id("aaaaaa"));
+    let hold = server.hold_next_worktree_handoff().unwrap();
+    hold.abandon
+        .store(true, std::sync::atomic::Ordering::Release);
+    let id = client.send("managedprobe.create", json!({})).await;
+    tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+        .await
+        .expect("the Node callback returns and the creation reaches the handoff");
+    hold.release.notify_one();
+    let reply = client.response(id).await;
+    assert_ok(&reply);
+    assert_eq!(reply["result"]["left"], true, "{reply}");
+    assert_eq!(
+        files_available(&mut client, "managedprobe.discards", json!({})).await,
+        1
+    );
+    let root = home.join("worktrees/aaaaaa/source");
+    let branch = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["rev-parse", "--verify", "--quiet", "refs/heads/dim/aaaaaa"])
+        .status()
+        .unwrap();
+    assert!(!root.exists(), "the checkout is removed");
+    assert!(!branch.success(), "the branch is removed");
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A real Node plugin calls the generated `store` service with its positional
+/// arguments (#2564, #2606): a catalog read selected by one workspace returns
+/// the Rust owner's page, a removal of a directory a Session uses is refused
+/// before its callback runs, and a removal of an unused one runs the plugin's
+/// callback on the checked path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_store_calls_the_generated_service() {
+    use dim_agent_runtime::SessionConfig;
+    use dim_app_server::{
+        protocol::SessionOrigin,
+        storage::{SessionStore, WorktreeDirectory},
+    };
+    let home = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("dim-store-{}", uuid::Uuid::new_v4()));
+    let workspace = home.join("worktree");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let directory = WorktreeDirectory {
+        repository: home.join("repo/.git"),
+        root: workspace.clone(),
+    };
+    let mut parts = session_typescript::fixture();
+    parts.rows = vec![json!({
+        "id": "store",
+        "name": parts.anchor.parent().unwrap().join("fixtures/store.ts"),
+        "provides": {},
+        "config": {},
+    })];
+    let (server, _, _) = session_typescript::start(managed_config(&home, parts)).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    files_available(&mut client, "storeprobe.status", json!({})).await;
+    let store = server.service::<SessionStore>().unwrap();
+    let listed = client.rpc("agent.list", json!({})).await;
+    assert_ok(&listed);
+    let agent = listed["result"][0]["agentId"].as_str().unwrap().to_owned();
+    let config = SessionConfig {
+        cwd: workspace.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    store
+        .create_owned_session(
+            "store-user",
+            &config,
+            &agent,
+            3,
+            None,
+            SessionOrigin::Client,
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .associate_worktree("store-user", directory.clone(), workspace.clone())
+        .await
+        .unwrap();
+
+    let catalog = client
+        .rpc(
+            "storeprobe.catalog",
+            json!({"cwd": workspace, "hosts": [agent]}),
+        )
+        .await;
+    assert_ok(&catalog);
+    assert_eq!(
+        catalog["result"]["rows"],
+        json!([["store-user", workspace]])
+    );
+    let native = store
+        .catalog(
+            serde_json::from_value(json!({"cwd": workspace})).unwrap(),
+            None,
+            3,
+            vec![agent.clone()],
+            Vec::new(),
+            std::sync::Arc::new(|| Box::pin(std::future::pending())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog["result"]["page"],
+        serde_json::to_value(native).unwrap()
+    );
+
+    let refused = client
+        .rpc("storeprobe.refuse", json!({"directory": directory}))
+        .await;
+    assert_ok(&refused);
+    assert_eq!(refused["result"]["called"], false, "{refused}");
+    assert_eq!(refused["result"]["code"], "InUse", "{refused}");
+    assert!(workspace.is_dir());
+
+    assert!(store.delete_session("store-user").await.unwrap());
+    let removed = client
+        .rpc("storeprobe.remove", json!({"directory": directory}))
+        .await;
+    assert_ok(&removed);
+    assert_eq!(
+        removed["result"],
+        json!({"removed": true, "received": workspace})
+    );
+    assert!(!workspace.exists());
+    assert!(store.worktree_directories().await.unwrap().is_empty());
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_public_plugin_files_process_storage_and_caller_cancel() {
@@ -987,6 +1242,7 @@ async fn node_session_files_reuses_native_storage_and_ownership() {
         json!({"data":STANDARD.encode(chunk),"eof":false})
     );
     assert_eq!(reply["end"], json!({"data":"","eof":true}));
+    assert_eq!(reply["size"], reply["imported"]["bytes"]);
     assert_eq!(reply["owned"], json!({"owned":true}));
     assert!(files.0.owns(owner.into(), output.clone()).await.unwrap());
     let native_paths = files.0.owned_paths(owner.into()).await.unwrap();
@@ -1001,552 +1257,6 @@ async fn node_session_files_reuses_native_storage_and_ownership() {
         denied.code,
         dim_agent_capabilities::host::SessionFileErrorCode::NotFound
     );
-    server.shutdown();
-    server.join().await.unwrap();
-    std::fs::remove_dir_all(home).unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
-async fn node_store_preserves_repository_results_and_worktree_removal_exclusion() {
-    use dim_agent_runtime::{AgentError, SessionConfig};
-    use dim_app_server::{
-        protocol::SessionOrigin,
-        storage::{SessionStore, Store, WorktreeDirectory},
-    };
-    let home = std::fs::canonicalize(std::env::temp_dir())
-        .unwrap()
-        .join(format!("dim-store-{}", uuid::Uuid::new_v4()));
-    let workspace = home.join("worktree");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let directory = WorktreeDirectory {
-        repository: home.join("repo/.git"),
-        root: workspace.clone(),
-    };
-    let mut parts = session_typescript::fixture();
-    parts.rows = vec![
-        json!({"id":"store", "name":parts.anchor.parent().unwrap().join("fixtures/store.ts"),"provides":{},"config":{}}),
-    ];
-    let (server, _, _) = session_typescript::start(config(&home, parts)).await;
-    let mut client = Client::new_version(&server, false, 3).await;
-    files_available(&mut client, "storefixture.status", json!({})).await;
-    let wire = client.rpc("storefixture.report", json!({})).await;
-    let native = client.rpc("storage.report", json!({})).await;
-    assert_ok(&wire);
-    assert_ok(&native);
-    assert_eq!(wire["result"], native["result"]);
-    let missing = client
-        .rpc(
-            "storefixture.read_user",
-            json!({"source":"missing-fixture"}),
-        )
-        .await;
-    assert_ok(&missing);
-    assert!(missing["result"].is_null());
-    for text in [r#"{"value":1}"#, r#"{"value":2}"#] {
-        let winner = client
-            .rpc(
-                "storefixture.import_user",
-                json!({"source":"fixture-import","document":text,"importedRevision":"fixture"}),
-            )
-            .await;
-        assert_ok(&winner);
-        assert_eq!(
-            winner["result"],
-            json!({"version":1,"document":r#"{"value":1}"#})
-        );
-    }
-    let persisted = client
-        .rpc("storefixture.read_user", json!({"source":"fixture-import"}))
-        .await;
-    assert_ok(&persisted);
-    assert_eq!(
-        persisted["result"],
-        json!({"version":1,"document":r#"{"value":1}"#})
-    );
-    let replaced = client.rpc("storefixture.replace_user", json!({})).await;
-    assert_ok(&replaced);
-    assert_eq!(replaced["result"], json!({"version":2}));
-    let selected = client.rpc("storefixture.selection", json!({})).await;
-    assert_ok(&selected);
-    assert_eq!(
-        selected["result"],
-        json!({"provider_id":"fixture","model_id":"first","version":1})
-    );
-    let store = server.service::<Store>().unwrap();
-    let listed = client.rpc("agent.list", json!({})).await;
-    assert_ok(&listed);
-    let agent_id = listed["result"][0]["agentId"].as_str().unwrap().to_owned();
-    let config = SessionConfig {
-        cwd: workspace.to_string_lossy().into_owned(),
-        ..Default::default()
-    };
-    let exec_root = server
-        .service::<dim_agent_capabilities::host_platform::HostPlatform>()
-        .unwrap()
-        .exec_root()
-        .unwrap();
-    let protected = PathBuf::from(exec_root).join("store-face-protected");
-    std::fs::create_dir_all(&protected).unwrap();
-    let marker = protected.join("keep");
-    std::fs::write(&marker, "untouched").unwrap();
-    for id in [
-        protected.to_str().unwrap(),
-        "../escape",
-        "nested/id",
-        "",
-        ".",
-        "..",
-    ] {
-        let refused = client
-            .rpc(
-                "storefixture.invalid_id",
-                json!({"create": {
-                    "sessionId":id, "config":config, "agentId":agent_id, "protocolVersion":3,
-                    "leaderSessionId":null, "origin":"client", "worktree":null
-                }}),
-            )
-            .await;
-        assert_ok(&refused);
-        assert_eq!(refused["result"]["errors"].as_array().unwrap().len(), 3);
-        assert!(!store.has_records(id).await.unwrap());
-        assert!(matches!(
-            store.delete_session(id).await,
-            Err(AgentError::InvalidInput(_))
-        ));
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "untouched");
-    }
-    let raw = server.service::<SessionStore>().unwrap().timeline_store();
-    raw.create_session("round-a", &config).await.unwrap();
-    let created = client
-        .rpc(
-            "storefixture.timeline_directory",
-            json!({"sessionId":"round-b","config":config}),
-        )
-        .await;
-    assert_ok(&created);
-    assert_eq!(created["result"]["sequence"], 0);
-    assert_eq!(
-        created["result"]["config"],
-        serde_json::to_value(&config).unwrap()
-    );
-    assert_eq!(
-        created["result"]["branches"],
-        serde_json::to_value(raw.branches("round-b").await.unwrap()).unwrap()
-    );
-    let batch_with_text = |session: &str, seq: u64, text: &str| {
-        let id = format!("{session}-{seq}");
-        let record = dim_agent_runtime::StoredEvent {
-            event: Arc::new(dim_agent_types::AgentEvent {
-                id: id.clone(),
-                sequence: seq,
-                create_at: seq,
-                tags: None,
-                parent_call_id: None,
-                kind: dim_agent_types::EventKind::InputMessage(
-                    dim_agent_types::InputMessageData::text(text, None),
-                ),
-            }),
-            trace: None,
-            batch_end: seq,
-        };
-        json!({"sessionId":session,"branchId":"main","batchId":id,"events":[record]})
-    };
-    let batch = |session: &str, seq: u64| batch_with_text(session, seq, "saved");
-    let grouped = client
-        .rpc(
-            "storefixture.commit_round",
-            json!({"batches":[batch("round-b",1),batch("round-a",1),batch("round-b",2)]}),
-        )
-        .await;
-    assert_ok(&grouped);
-    let committed = |session: &str| json!({"sessionId":session,"result":{"Ok":null}});
-    assert_eq!(
-        grouped["result"]["sessions"],
-        json!([committed("round-a"), committed("round-b")])
-    );
-    let fallback = client
-        .rpc(
-            "storefixture.commit_round",
-            json!({"batches":[batch("round-a",2),batch("round-b",3),batch("round-a",4)]}),
-        )
-        .await;
-    assert_ok(&fallback);
-    let sessions = fallback["result"]["sessions"].as_array().unwrap();
-    assert_eq!(sessions.len(), 2);
-    assert_eq!(sessions[0]["sessionId"], "round-a");
-    assert_eq!(sessions[0]["result"]["Err"]["code"], "storage");
-    assert_eq!(sessions[1], committed("round-b"));
-    raw.create_session("round-wal", &config).await.unwrap();
-    let wal_generation = || {
-        use std::io::Read;
-        let mut header = [0; 16];
-        std::fs::File::open(home.join("rust/dimcode.sqlite-wal"))
-            .unwrap()
-            .read_exact(&mut header)
-            .unwrap();
-        u32::from_be_bytes(header[12..16].try_into().unwrap())
-    };
-    let initial = wal_generation();
-    let text = "w".repeat(512 * 1024);
-    for seq in 1..=24 {
-        let result = client
-            .rpc(
-                "storefixture.commit_round",
-                json!({"batches":[batch_with_text("round-wal",seq,&text)]}),
-            )
-            .await;
-        assert_ok(&result);
-        assert_eq!(
-            result["result"]["sessions"],
-            json!([committed("round-wal")])
-        );
-        if wal_generation() != initial {
-            break;
-        }
-    }
-    assert_ne!(
-        wal_generation(),
-        initial,
-        "wire commits recycle the SQLite write-ahead log"
-    );
-    raw.rollback_session("round-wal").await.unwrap();
-    for (session, expected) in [("round-a", 1), ("round-b", 3)] {
-        let key = dim_agent_runtime::TimelineKey {
-            session_id: session.into(),
-            branch_id: "main".into(),
-        };
-        assert_eq!(raw.head(&key).await.unwrap(), expected);
-        let directory = client
-            .rpc(
-                "storefixture.timeline_directory",
-                json!({"sessionId":session}),
-            )
-            .await;
-        assert_ok(&directory);
-        assert_eq!(directory["result"]["sequence"], expected);
-        assert_eq!(
-            directory["result"]["branches"],
-            serde_json::to_value(raw.branches(session).await.unwrap()).unwrap()
-        );
-        raw.rollback_session(session).await.unwrap();
-    }
-    {
-        let seeding = rusqlite::Connection::open(home.join("rust/dimcode.sqlite")).unwrap();
-        seeding
-            .execute(
-                "INSERT INTO agent_sessions (session_id, config, created_at_ms, origin) \
-                 VALUES (?1, ?2, 0, 'client')",
-                rusqlite::params![
-                    protected.to_str().unwrap(),
-                    serde_json::to_string(&SessionConfig::default()).unwrap()
-                ],
-            )
-            .unwrap();
-    }
-    let refused = client
-        .rpc(
-            "storefixture.invalid_id",
-            json!({"create": {
-                "sessionId":protected, "config":config, "agentId":agent_id, "protocolVersion":3,
-                "leaderSessionId":null, "origin":"client", "worktree":null
-            }}),
-        )
-        .await;
-    assert_ok(&refused);
-    assert!(
-        store
-            .has_records(protected.to_str().unwrap())
-            .await
-            .unwrap()
-    );
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "untouched");
-    raw.rollback_session(protected.to_str().unwrap())
-        .await
-        .unwrap();
-    let created = client.rpc("storefixture.create", json!({"create": {
-        "sessionId":"wire-source", "config":config, "agentId":agent_id, "protocolVersion":3,
-        "leaderSessionId":null, "origin":"client",
-        "worktree":{"repository":directory.repository,"root":directory.root,"subtree":workspace,"source":workspace}
-    }})).await;
-    assert_ok(&created);
-    assert!(store.has_records("wire-source").await.unwrap());
-    let exec_root = server
-        .service::<dim_agent_capabilities::host_platform::HostPlatform>()
-        .unwrap()
-        .exec_root()
-        .unwrap();
-    let output = PathBuf::from(exec_root)
-        .join("fixture-owned-output")
-        .join("stdout");
-    std::fs::create_dir_all(output.parent().unwrap()).unwrap();
-    let file_id = uuid::Uuid::new_v4().to_string();
-    let owner = server.service::<SessionStore>().unwrap();
-    let file = json!({"sessionId":"wire-source","fileId":file_id,"generation":owner.file_writer_generation()});
-    let reserved = client
-        .rpc("storefixture.reserve_file", json!({"file":file}))
-        .await;
-    assert_ok(&reserved);
-    assert_eq!(reserved["result"], true);
-    let files_directory = home.join("rust/dimcode.sqlite.session-files");
-    let pending = files_directory.join(&file_id).join("sample");
-    std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
-    std::fs::write(&pending, b"pending bytes").unwrap();
-    let orphan = files_directory.join(uuid::Uuid::new_v4().to_string());
-    std::fs::create_dir(&orphan).unwrap();
-    raw.create_session("trigger-sweep", &config).await.unwrap();
-    store.delete_session("trigger-sweep").await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while orphan.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("SessionFiles sweeps the unregistered directory");
-    assert_ok(
-        &client
-            .rpc(
-                "storefixture.file_ownership",
-                json!({"file":file,"path":output}),
-            )
-            .await,
-    );
-    assert_eq!(std::fs::read(&pending).unwrap(), b"pending bytes");
-    assert!(
-        server
-            .service::<dim_agent_capabilities::host::SessionFiles>()
-            .unwrap()
-            .0
-            .owned_paths("wire-source".to_owned())
-            .await
-            .unwrap()
-            .contains(&output)
-    );
-    let agents = client
-        .rpc(
-            "storefixture.agent_records",
-            json!({"agent":"fixture-owned","leader":"wire-source"}),
-        )
-        .await;
-    assert_ok(&agents);
-    assert_eq!(agents["result"], json!({"leaderAgent":agent_id}));
-
-    let reply = client
-        .rpc(
-            "storefixture.cycle",
-            json!({"sessionId":"wire-source","forkId":"wire-fork","grant":workspace}),
-        )
-        .await;
-    assert_ok(&reply);
-    assert_eq!(
-        reply["result"]["grants"],
-        json!({"grants":[{"path":workspace,"kind":"dir","mode":"write"}]})
-    );
-    assert_eq!(
-        reply["result"]["config"]["configText"],
-        store
-            .session_config_text("wire-source")
-            .await
-            .unwrap()
-            .unwrap()
-    );
-    assert_eq!(
-        store
-            .session_config("wire-source")
-            .await
-            .unwrap()
-            .unwrap()
-            .language,
-        Some(dim_agent_runtime::ReplyLanguage::SimplifiedChinese)
-    );
-    assert!(
-        rutis_bridge::session::HostDispatch::invoke(
-            &*store,
-            "setSessionLanguage",
-            json!([{"sessionId":"wire-source"}]).into()
-        )
-        .is_err()
-    );
-    assert_eq!(
-        store
-            .session_config("wire-source")
-            .await
-            .unwrap()
-            .unwrap()
-            .language,
-        Some(dim_agent_runtime::ReplyLanguage::SimplifiedChinese)
-    );
-    assert!(store.grants("wire-source").await.unwrap().is_empty());
-    assert_eq!(
-        reply["result"]["origin"],
-        json!({"origin":"client","leaderSessionId":null})
-    );
-    assert_eq!(
-        reply["result"]["catalog"],
-        serde_json::to_value(
-            store
-                .catalog(
-                    serde_json::from_value(json!({})).unwrap(),
-                    None,
-                    3,
-                    vec![agent_id.clone()],
-                    Vec::new(),
-                    CancellationToken::new(),
-                )
-                .await
-                .unwrap()
-        )
-        .unwrap()
-    );
-    assert_eq!(
-        reply["result"]["owner"],
-        json!({"agentId":store.owner("wire-source").await.unwrap()})
-    );
-    assert_eq!(reply["result"]["fork"], json!({"exists":true}));
-    assert_eq!(reply["result"]["removed"], json!({"removed":true}));
-    assert_eq!(reply["result"]["absent"], json!({"exists":false}));
-    assert!(!store.has_records("wire-fork").await.unwrap());
-    let missing = store
-        .set_session_language("wire-missing", None)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        reply["result"]["missing"],
-        json!({"code":"closed","message":missing.to_string()})
-    );
-    store.delete_session("wire-source").await.unwrap();
-    let unregistered = home.join("unregistered");
-    std::fs::create_dir_all(&unregistered).unwrap();
-    let used_config = SessionConfig {
-        cwd: unregistered.to_string_lossy().into_owned(),
-        ..Default::default()
-    };
-    raw.create_session("unregistered-user", &used_config)
-        .await
-        .unwrap();
-    let refused = client
-        .rpc(
-            "storefixture.unregistered_refuse",
-            json!({"root": unregistered}),
-        )
-        .await;
-    assert_ok(&refused);
-    assert_eq!(refused["result"]["code"], "invalid");
-    assert_eq!(refused["result"]["called"], false);
-    assert!(unregistered.is_dir());
-    raw.rollback_session("unregistered-user").await.unwrap();
-
-    let held = home.join("unregistered-held");
-    std::fs::create_dir_all(&held).unwrap();
-    let ready = home.join("unregistered-ready");
-    let removal = client
-        .send(
-            "storefixture.unregistered_remove",
-            json!({"root": held, "ready": ready}),
-        )
-        .await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !ready.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&ready).unwrap(),
-        held.to_string_lossy()
-    );
-    let held_config = SessionConfig {
-        cwd: held.to_string_lossy().into_owned(),
-        ..Default::default()
-    };
-    let concurrent_creation = {
-        let store = store.clone();
-        let agent_id = agent_id.clone();
-        tokio::spawn(async move {
-            store
-                .create_owned_session(
-                    "unregistered-late",
-                    &held_config,
-                    &agent_id,
-                    3,
-                    None,
-                    SessionOrigin::Client,
-                    None,
-                )
-                .await
-        })
-    };
-    let refused = tokio::time::timeout(Duration::from_secs(10), concurrent_creation)
-        .await
-        .expect("the path being removed is refused without waiting")
-        .unwrap()
-        .expect_err("the path being removed is refused");
-    assert!(
-        matches!(&refused, AgentError::InvalidInput(message) if message.contains("is being removed")),
-        "{refused:?}"
-    );
-    assert_ok(&client.rpc("storefixture.release", json!({})).await);
-    let removed = client.response(removal).await;
-    assert_ok(&removed);
-    assert_eq!(removed["result"], json!({"removed":true}));
-    assert!(!held.exists());
-    let refused = client
-        .rpc(
-            "storefixture.refuse",
-            json!({"directory":{"repository":directory.repository,"root":directory.root}}),
-        )
-        .await;
-    assert_ok(&refused);
-    assert_eq!(refused["result"]["code"], "invalid");
-    assert!(workspace.exists());
-    assert_eq!(store.worktree_directories().await.unwrap().len(), 1);
-
-    let ready = home.join("removal-ready");
-    let removal = client.send("storefixture.remove", json!({"directory":{"repository":directory.repository,"root":directory.root},"ready":ready})).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !ready.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&ready).unwrap(),
-        workspace.to_string_lossy()
-    );
-    let concurrent_creation = {
-        let store = store.clone();
-        tokio::spawn(async move {
-            store
-                .create_owned_session(
-                    "late",
-                    &config,
-                    &agent_id,
-                    3,
-                    None,
-                    SessionOrigin::Client,
-                    None,
-                )
-                .await
-        })
-    };
-    let refused = tokio::time::timeout(Duration::from_secs(10), concurrent_creation)
-        .await
-        .expect("the path being removed is refused without waiting")
-        .unwrap()
-        .expect_err("the path being removed is refused");
-    assert!(
-        matches!(&refused, AgentError::InvalidInput(message) if message.contains("is being removed")),
-        "{refused:?}"
-    );
-    assert_ok(&client.rpc("storefixture.release", json!({})).await);
-    let removed = client.response(removal).await;
-    assert_ok(&removed);
-    assert_eq!(removed["result"], json!({"removed":true}));
-    assert!(!workspace.exists());
-    assert!(store.worktree_directories().await.unwrap().is_empty());
-    assert!(!store.has_records("late").await.unwrap());
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

@@ -631,6 +631,11 @@ Session 保留已采用的能力快照。模型变为未声明的 Session 仍可
 是引入它的格式决定，§6 说明升级对既有记录做了什么：清单投影的模型在 `metadata.raw` 中保留它来自的清单项目，
 因此该项目声明的上限即使存储条目没有标记也仍是声明，只删除没有任何来源声明的上限。
 
+`providerWebSearch` 不是来源或编辑可以声明的能力：Provider 在服务边界只按路由派生它——官方
+DeepSeek Responses 端点、`deepseek-flash`、且没有覆盖 `Host`
+（[Provider web search §2](../deepseek-web-search.md#2-路由与能力)）。其他路由一律为
+false 且省略；之后改 base URL 会让它随之变化，而不触碰已存描述或覆盖项。
+
 ### 3.6 供进程 owner 读取的可选模型
 
 按模型能力路由工作的进程 owner 不能自留一份它路由到的模型的可用性规则。下面的端口在每个

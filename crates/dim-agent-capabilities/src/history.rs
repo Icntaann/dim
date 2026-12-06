@@ -252,6 +252,8 @@ fn runs<'a>(
 pub struct HistoryEntry {
     /// This entry carries the operator content of an adopted input.
     pub operator: bool,
+    /// The per-turn provider web-search switch its input stated, if any.
+    pub web_search: Option<bool>,
     pub id: String,
     pub message: Arc<Message>,
     pub tool_context: bool,
@@ -849,6 +851,9 @@ pub(crate) struct ProjectionEntry {
     operator: bool,
     pub(crate) id: String,
     pub(crate) message: Arc<Message>,
+    /// The per-turn provider web-search switch this input states, when it
+    /// carries the operator's words.
+    web_search: Option<bool>,
     state: Option<(String, Option<ContextBaselineEntry>)>,
 }
 
@@ -867,6 +872,7 @@ pub(crate) fn render_input<'a>(
             ProjectionEntry {
                 operator: false,
                 id: format!("{consumed_id}:block:{index}"),
+                web_search: None,
                 state: key.as_ref().map(|key| {
                     (
                         key.clone(),
@@ -884,6 +890,7 @@ pub(crate) fn render_input<'a>(
             operator: true,
             id: consumed_id.to_owned(),
             message: Arc::new(user_message(user)),
+            web_search: input.web_search,
             state: None,
         }))
 }
@@ -929,6 +936,7 @@ pub(crate) fn user_message(user: &UserInput) -> Message {
                 })
                 .collect(),
         ),
+        response_output: None,
     }
 }
 
@@ -1040,6 +1048,7 @@ fn replay(
     let mut delivered_state: Vec<ContextBaselineEntry> = restored.delivered;
     let mut open_tools = restored.open_tools;
     let mut output_open = restored.output_open;
+    let mut response_output = restored.response_output;
     let mut configuration = restored.configuration;
     for (event_index, event) in events.iter().enumerate() {
         let previous_length = history.len();
@@ -1062,6 +1071,7 @@ fn replay(
             }
             EventKind::BranchStart(_) => {
                 output.clear();
+                response_output = None;
                 open_tools.clear();
                 output_open = false;
             }
@@ -1092,6 +1102,9 @@ fn replay(
             | EventKind::Text(_)
             | EventKind::ToolUse(_)
             | EventKind::ModelContent(_) => {
+                if let EventKind::ModelContent(data) = &event.kind {
+                    response_output.clone_from(&data.response_output);
+                }
                 fold_output_parts(&mut output, &event.kind)?;
             }
             EventKind::ToolUseStart(data) => {
@@ -1103,6 +1116,7 @@ fn replay(
                 history.extend(
                     settled_output_message(
                         output,
+                        response_output.take(),
                         matches!(data.outcome, ModelOutputOutcome::Completed { .. }),
                     )
                     .map(|message| {
@@ -1114,7 +1128,12 @@ fn replay(
             EventKind::ToolResult(data) => {
                 if data.call_event_id.is_none() && output_open {
                     history.extend(
-                        settled_output_message(std::mem::take(&mut output), false).map(|message| {
+                        settled_output_message(
+                            std::mem::take(&mut output),
+                            response_output.take(),
+                            false,
+                        )
+                        .map(|message| {
                             entry(event.id.clone(), Arc::new(message), false, baseline.clone())
                         }),
                     );
@@ -1182,6 +1201,7 @@ fn replay(
             },
             configuration,
             output,
+            response_output,
             open_tools,
             output_open,
         },
@@ -1729,8 +1749,13 @@ pub async fn validate_context_boundary_at(
 }
 
 /// Completed output keeps all parts, including an empty assistant message.
-/// Interrupted output discards thinking and omits an empty message.
-pub(crate) fn settled_output_message(output: Vec<MessagePart>, completed: bool) -> Option<Message> {
+/// Interrupted output discards thinking and omits an empty message. The
+/// provider's replay record is kept only on a completed assistant message.
+pub(crate) fn settled_output_message(
+    output: Vec<MessagePart>,
+    response_output: Option<ProviderResponseOutput>,
+    completed: bool,
+) -> Option<Message> {
     let parts = if completed {
         output
     } else {
@@ -1742,6 +1767,7 @@ pub(crate) fn settled_output_message(output: Vec<MessagePart>, completed: bool) 
     (completed || !parts.is_empty()).then_some(Message {
         role: Role::Assistant,
         content: MessageContent::Parts(parts),
+        response_output: response_output.filter(|_| completed),
     })
 }
 
@@ -1758,6 +1784,7 @@ pub(crate) fn tool_result_message(
             structured_content: None,
             is_error,
         }]),
+        response_output: None,
     }
 }
 
@@ -1769,6 +1796,7 @@ fn entry(
 ) -> HistoryEntry {
     HistoryEntry {
         operator: false,
+        web_search: None,
         id,
         message,
         tool_context,
@@ -1803,6 +1831,7 @@ fn apply(
         baseline(delivered_state),
     );
     entry.operator = projection.operator;
+    entry.web_search = projection.web_search;
     history.push(entry);
 }
 

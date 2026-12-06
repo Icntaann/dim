@@ -666,7 +666,7 @@ mod tests {
                 &member_config,
                 &agent,
                 4,
-                Some(&id),
+                Some(id.clone()),
                 SessionOrigin::Internal,
                 None,
             )
@@ -732,7 +732,10 @@ mod tests {
         );
         assert_eq!(
             store
-                .worktree_origins(std::slice::from_ref(&id), &CancellationToken::new())
+                .worktree_origins(
+                    std::slice::from_ref(&id),
+                    std::sync::Arc::new(|| Box::pin(std::future::pending()))
+                )
                 .await
                 .unwrap()[0]
                 .source,

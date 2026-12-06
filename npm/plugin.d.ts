@@ -65,18 +65,48 @@ export interface Settings {
 
 export type TitleSource = 'auto' | 'manual';
 export interface Title { text: string; source: TitleSource }
-/** `revision` counts committed title writes; 0 means never written. */
-export interface SessionMetadataSnapshot { revision: number; title: Title | null }
-export type SessionMetadataResult<T> = { ok: true; value: T } |
-  { ok: false; error: { code: 'conflict' | 'not_found' | 'storage'; message: string } };
-/** Process service `sessionMetadata`, provided by SessionStore. `setTitle` is handed over
- * when the host receives it: a lost reply neither cancels nor undoes it, so read again. */
-export interface SessionMetadata {
-  read(request: { sessionId: string }): Promise<SessionMetadataResult<SessionMetadataSnapshot>>;
-  setTitle(request: { sessionId: string; expectedRevision: number; title: Title | null }):
-    Promise<SessionMetadataResult<{ revision: number }>>;
+
+
+
+/** One managed worktree in `managedWorktrees.list`. */
+export interface ManagedWorktreeView {
+  taskId: string;
+  repository?: string;
+  sourceCwd?: string;
+  root: string;
+  branch?: string;
+  head?: string;
+  dirty: number;
+  untracked: number;
+  lastUsedAtMs?: number | null;
+  sessions: string[];
+  missing: boolean;
+  gitMissing: boolean;
+  unknown: boolean;
+  unregistered: boolean;
 }
 
+/** Process owner for the managed worktree root and its Git operations.
+ * `create` builds the worktree and calls `start` with it before releasing the
+ * path. `start` creates the Session and answers `{result, discard?}`; `discard`
+ * is the callback's own cleanup, awaited before a dropped caller's rollback.
+ * A rejected `start` must delete its Session itself. The owner never deletes a
+ * Session, so a disconnected callback leaves its Session and the worktree. */
+export interface ManagedWorktrees {
+  create(
+    request: { source: string; base?: string | null; branch?: string | null },
+    start: (worktree: WorktreeReply) => Promise<{
+      result: unknown;
+      discard?: () => Promise<void>;
+    }>,
+  ): Promise<{ worktree: WorktreeReply; result: unknown }>;
+  list(request: {}): Promise<{ worktrees: ManagedWorktreeView[] }>;
+  pruneSelection(request: { olderThanMs?: number | null; keep?: number | null; force: boolean }): Promise<{
+    candidates: ManagedWorktreeView[];
+    kept: { worktree: ManagedWorktreeView; reason: string }[];
+  }>;
+  remove(request: { taskId: string; force: boolean }): Promise<{ removed: boolean }>;
+}
 export interface ModelId { providerId: string; modelId: string }
 export interface AuxiliaryRequest {
   system?: string | null;
@@ -677,15 +707,15 @@ export interface CallChannel {
   closed(request: { connectionId: string }): Promise<void>;
 }
 
-/** Process data face `sessionFiles`; errors reject with SessionFileError {code,message}. */
+/** Process data face `sessionFiles`; errors reject with SessionFileFailure {code,message}. */
 export interface SessionFiles {
   put(request: { sessionId: string; name: string; content: string }): Promise<StoredSessionFile>;
   import(request: { sessionId: string; name: string; source: string }): Promise<StoredSessionFile>;
   read(request: { sessionId: string; fileId: string; offset: number }): Promise<{ data: string; eof: boolean }>;
   size(request: { sessionId: string; fileId: string }): Promise<number | bigint>;
-  register(request: { sessionId: string; path: string }): Promise<Record<string, never>>;
+  register(request: { sessionId: string; path: string }): Promise<{}>;
   owns(request: { sessionId: string; path: string }): Promise<{ owned: boolean }>;
-  owned_paths(request: { sessionId: string }): Promise<{ paths: string[] }>;
+  ownedPaths(request: { sessionId: string }): Promise<{ paths: string[] }>;
 }
 export interface StoredSessionFile { fileId: string; path: string; bytes: number }
 
@@ -709,68 +739,69 @@ export type StoredAgentProfile = {
   name: string; description: string; systemPrompt: string; tools?: string[]; model?: ModelId;
 };
 export type StoredProviderSelection = { provider_id: string; model_id: string; version: number };
-export interface SqliteStorage extends Pick<TimelineStore, "createSession" | "sessionConfig" | "branches" | "head" | "batchEnd" | "batchEndAt"> {
-  commitTimelineRound(request: { batches: TimelineAppend[] }): Promise<{ sessions: { sessionId: string; result: { Ok: null } | { Err: { code: string; message: string } } }[] }>;
-  readSelection(request: { scope: string }): Promise<StoredProviderSelection | null>;
-  writeSelection(request: { scope: string; expectedVersion?: number | null; selection: ModelId }): Promise<StoredProviderSelection>;
-  /** Plugins write through sessionFiles. Only the SessionFiles owner supplies its active generation for reserve, commit and abandon. */
-  reserveFile(request: { sessionId: string; fileId: string; generation: string }): Promise<boolean>;
-  commitFile(request: { sessionId: string; fileId: string; generation: string }): Promise<"owned" | "sessionGone" | "superseded">;
-  abandonFile(request: { fileId: string; generation: string }): Promise<number>;
-  ownsFile(request: { sessionId: string; fileId: string }): Promise<boolean>;
-  ownsOutput(request: { sessionId: string; path: string }): Promise<boolean>;
-  ownedPaths(request: { sessionId: string }): Promise<[string[], string[]]>;
-  /** Supply a resolved absolute UTF-8 path under the Session command-output directory or a persistent shell output directory below the host execution root. */
-  registerOutput(request: { sessionId: string; path: string }): Promise<boolean>;
-  readPreferences(request: { providerId: string; modelId: string }): Promise<{ reasoningEffort?: string; serviceTier?: string } | null>;
-  agents(request: Record<string, never>): Promise<{ id: string; profile: { Ok: StoredAgentProfile } | { Err: string }; default: boolean; owner: string | null }[]>;
-  owners(request: Record<string, never>): Promise<{ sessionId: string; owner: [string, number] | null; error: string | null }[]>;
-  save(request: { id: string; profile: StoredAgentProfile; default: boolean; owner?: string | null }): Promise<void>;
-  delete(request: { id: string }): Promise<void>;
-  members(request: Record<string, never>): Promise<[string, string][]>;
-  ledMembers(request: { leader: string }): Promise<string[]>;
-  ownedAgents(request: { owner: string }): Promise<string[]>;
-  memberSessions(request: { agent: string }): Promise<string[]>;
-  agentOwner(request: { agent: string }): Promise<string | null>;
-  unfinishedOwned(request: Record<string, never>): Promise<{ incomplete: string[]; orphaned: string[] }>;
-  replaceUser(request: { source: string; expectedVersion: number | bigint; decision: { kind: 'write'; document: string } | { kind: 'reject'; field: string } }): Promise<{ version: number | bigint }>;
-  importUserIfAbsent(request: { source: string; document: string; importedRevision: string }): Promise<{ version: number | bigint; document: string }>;
-  readUser(request: { source: string }): Promise<{ version: number | bigint; document: string } | null>;
+export interface SqliteStorage {
   storageReport(request: Record<string, never>): Promise<{ databaseBytes: number; walBytes: number; reclaimableBytes: number }>;
 }
 
-/** Process repository operations for trusted plugins; ids are not scoped to the caller. Create/fork admit only lowercase ASCII ids — one to sixty-four characters of `[a-z0-9_-]`, never a Windows reserved device name — and reject an id that differs from a stored one only by case or would share its output directory with a stored legacy id under a supported filesystem's identity rules; delete applies only the single normal path component check. */
-export interface Store {
-  query(request: { scope: TimelineReadScope; query: import('./branch-services.js').QuerySpec; page?: import('./branch-services.js').QueryPage | null }): Promise<{ result: import('./branch-services.js').QueryOutput; next: import('./branch-services.js').QueryCursor | null }>;
-  /** Stored page: database sequence and closed=false; the lifecycle owner supplies live enrichment. */
-  catalog(request: { request: { limit?: number; cursor?: string; query?: string; cwd?: string | string[]; withPreview?: boolean; withInternal?: boolean; withAcpSessions?: boolean; withAutomationSessions?: boolean; includeClosed?: boolean }; agent?: string | null; version: number; hosts: string[]; closed: string[] }): Promise<{ sessions: import('./client-protocol.js').SessionSummary[]; nextCursor?: string }>;
+/** Process repository operations for trusted plugins, generated from SessionStore's
+ * methods: Rust callers and other languages call the same operations. Ids are not
+ * scoped to the caller. Create/fork admit only lowercase ASCII ids — one to
+ * sixty-four characters of `[a-z0-9_-]`, never a Windows reserved device name;
+ * delete applies only the single normal path component check. */
+export type Store = import('./branch-services.js').SessionStore;
 
-  addGrant(request: { sessionId: string; path: string; kind: 'file' | 'dir'; mode: 'read' | 'write' }): Promise<{}>;
-  removeGrant(request: { sessionId: string; path: string }): Promise<{}>;
-  grants(request: { sessionId: string }): Promise<{ grants: { path: string; kind: 'file' | 'dir'; mode: 'read' | 'write' }[] }>;
-  setSessionLanguage(request: { sessionId: string; language: import('./branch-services.js').ReplyLanguage | null }): Promise<{}>;
-  creationRecord(request: { sessionId: string }): Promise<{ origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; leaderSessionId: string | null }>;
-  owner(request: { sessionId: string }): Promise<{ agentId: string | null }>;
-  hasRecords(request: { sessionId: string }): Promise<{ exists: boolean }>;
-  /** Storage removal after the lifecycle owner has closed the Session and settled its producers. */
-  delete(request: { sessionId: string }): Promise<{ removed: boolean }>;
-  /** Prepared row copy after role/cut/context/rest validation; configText is source text with initialTitle removed. */
-  fork(request: { sourceSessionId: string; sessionId: string; at: number; configText: string }): Promise<{}>;
-  sessionConfigText(request: { sessionId: string }): Promise<{ configText: string | null }>;
-  sessionConfig(request: { sessionId: string }): Promise<{ config: SessionConfig | null }>;
-  /** Prepare rows after admission, supported-version/configuration checks and protocol feature restrictions; caller initializes/publishes or rolls back. */
-  createOwnedSession(request: { sessionId: string; config: SessionConfig; agentId: string; protocolVersion: number; leaderSessionId: string | null; origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; worktree: (WorktreeDirectory & { subtree: string; source: string }) | null }): Promise<{}>;
-  worktreeDirectories(request: {}): Promise<{ directories: (WorktreeDirectory & { lastUsedAtMs: number | null })[] }>;
-  sessionsUnderWorkspace(request: { root: string }): Promise<{ sessionIds: string[] }>;
-  removeWorktreeDirectory(request: WorktreeDirectory): Promise<{ removed: boolean }>;
-  worktreeUsages(request: WorktreeDirectory): Promise<{ usages: { sessionId: string; subtree: string }[] }>;
-  /** Each given Session's recorded managed-worktree creation, with its canonical source workspace; Sessions without one are absent. */
-  worktreeOrigins(request: { sessionIds: string[] }): Promise<{ origins: WorktreeOrigin[] }>;
-  /** The root is checked and registered under the native ownership mutex, then the callback runs outside it; creation, fork, association, directory-record deletion and removal at, under or above the root stay refused until it returns. */
-  removeWorktree(request: WorktreeDirectory, remove: (path: string) => Promise<void>): Promise<{ removed: boolean }>;
-  /** Removes an unregistered directory after the final workspace check; the callback runs outside the native ownership mutex and the path stays refused as above until it returns. */
-  removeUnregisteredDirectory(request: { root: string }, remove: (path: string) => Promise<void>): Promise<{ removed: boolean }>;
-}
+/** `store.catalog`'s request (`protocol::Catalog`). Declared by hand because the
+ * generator cannot read its decoding: the optional fields may be omitted but not
+ * `null`, and `cwd` is one workspace path or a non-empty list of them. */
+export type StoreCatalogRequest = {
+  limit?: number;
+  cursor?: string;
+  query?: string;
+  cwd?: string | string[];
+  /** The Sessions this read selects, as a set of ids (#2246). */
+  sessionIds?: string[];
+  withPreview?: boolean;
+  withInternal?: boolean;
+  withAcpSessions?: boolean;
+  withAcpHistory?: boolean;
+  withAutomationSessions?: boolean;
+  includeClosed?: boolean;
+};
+/** A stored Session row's fields (`protocol::SessionInfo`). The title fields are
+ * one flattened group, all present or all absent. */
+export type StoreSessionInfo = {
+  sessionId: string;
+  cwd: string;
+  model: import('./branch-services.js').ModelId;
+  createdAt: number | bigint;
+  running: boolean;
+  sequence: number | bigint;
+  attachedClients: number | bigint;
+  agentId?: string;
+  origin?: import('./branch-services.js').SessionOrigin;
+  parentSessionId?: string;
+} & Partial<{
+  title: string | null;
+  titleSource: 'auto' | 'manual' | null;
+  titleRevision: number | bigint;
+}>;
+/** One `store.catalog` row (`protocol::SessionSummary`): the Session's fields,
+ * the attention counts as a flattened group that is all present or all absent,
+ * and the row's own fields. */
+export type StoreSessionSummary = StoreSessionInfo
+  & Partial<{
+    pendingApprovalCount: number | bigint;
+    pendingQuestionCount: number | bigint;
+    lastAttentionAt: number | bigint;
+  }>
+  & {
+    preview?: string;
+    updatedAt: number | bigint;
+    /** Whether this daemon closed the Session; only a read that asked for closed Sessions lists it. */
+    closed: boolean;
+    /** The canonical source workspace of the managed worktree the Session was created in. */
+    sourceCwd?: string;
+  };
 
 /** Session Timeline storage binding; resource-faces §5. Native append stays beside its state owner. */
 export interface StoredTimelineEvent {
@@ -819,7 +850,7 @@ export interface TimelineStore {
   head(request: { sessionId: string; branchId: string }): Promise<{ sequence: number }>;
   readPage(request: { sessionId: string; branchId: string; after: number; limit: number; through: number }): Promise<{ events: StoredTimelineEvent[] }>;
   readSegments(request: { sessionId: string; segments: { branchId: string; from: number; through: number }[] }): Promise<{ segments: StoredTimelineEvent[][] }>;
-  query: Store['query'];
+  query(request: { scope: TimelineReadScope; query: import('./branch-services.js').QuerySpec; page?: import('./branch-services.js').QueryPage | null }): Promise<{ result: import('./branch-services.js').QueryOutput; next: import('./branch-services.js').QueryCursor | null }>;
   trace(request: { sessionId: string; branchId: string; sequence: number }): Promise<{ trace: TimelineTrace | null }>;
   batchEnd(request: { sessionId: string; branchId: string; sequence: number }): Promise<{}>;
   batchEndAt(request: { sessionId: string; branchId: string; sequence: number }): Promise<{ sequence: number }>;

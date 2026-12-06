@@ -742,6 +742,7 @@ impl Source {
                 message: Message {
                     role,
                     content: MessageContent::Parts(parts),
+                    response_output: None,
                 },
                 in_context,
             });
