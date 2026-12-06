@@ -567,6 +567,12 @@ impl ContextUsage {
                         request_identity: identity,
                         control_identity: Some(control_identity(&request, counter.algorithm())?),
                         configured_tools: Some(request.tools.is_some()),
+                        replay_route: counter.replay_route().map(|(model_id, official)| {
+                            ReplayRoute {
+                                model_id: model_id.to_owned(),
+                                official,
+                            }
+                        }),
                         algorithm: counter.algorithm().into(),
                         fixed,
                         limits,
@@ -576,6 +582,58 @@ impl ContextUsage {
         };
         machine.model = Some(model);
         Ok(configuration)
+    }
+
+    /// Recounts the retained history under a configuration whose route judges
+    /// provider response records differently: the accumulated totals of the
+    /// configuration it replaces are dropped, and the fresh totals replace the
+    /// numeric epoch.
+    async fn recount(
+        &self,
+        machine: &mut Machine,
+        position: TimelinePosition,
+        configuration: Configuration,
+    ) -> Result<()> {
+        let Some(counter) = machine
+            .model
+            .as_ref()
+            .and_then(|model| model.contribution_counter())
+        else {
+            return Err(fault("missing usage counter for a route change"));
+        };
+        let streamed = crate::history::HistoryRenderer::default()
+            .rendered_stream(&self.timeline, position.sequence, 256)
+            .await?;
+        let mut summary = history_summary(
+            &streamed.history,
+            streamed.compaction.as_deref(),
+            streamed.compaction_cut.as_ref(),
+            &machine.state.branches,
+            counter,
+        )?;
+        summary.configuration = Some(configuration);
+        summary.local = Some(counter.estimate(total(&summary)?));
+        let at = machine.state.key(&position)?;
+        let branches = machine.state.branches.clone();
+        let epoch = Uuid::new_v4().to_string();
+        machine.numeric.take_pending();
+        machine.numeric = Numeric::new(
+            self.timeline.clone(),
+            self.timeline.sequence(),
+            epoch.clone(),
+            None,
+            at,
+        );
+        machine.state = State {
+            epoch,
+            branches,
+            initialized: at,
+            legacy_result: None,
+            current: None,
+        };
+        machine.state.current = Some(machine.numeric.append(None, Entry { at, summary }).await?);
+        machine.unavailable = None;
+        Ok(())
     }
 
     fn uninitialized(&self, through: u64, branches: Vec<String>, configured: bool) -> Machine {
@@ -776,6 +834,16 @@ impl ContextUsage {
                 _ => previous.as_ref() == Some(&next),
             } {
                 return Ok(());
+            }
+            let route_changed = match (&previous, &next) {
+                (
+                    Some(Configuration::Ready { counter: previous }),
+                    Configuration::Ready { counter: next },
+                ) => previous.replay_route != next.replay_route,
+                _ => false,
+            };
+            if route_changed {
+                return self.recount(machine, position, next).await;
             }
             return self
                 .record(

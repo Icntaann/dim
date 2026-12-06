@@ -141,6 +141,14 @@ the turn fails. Another model or endpoint does not replay the record, so it is
 not charged for it either; turning search off does not omit the record on the
 official route.
 
+The usage a Session reports and the budget of its next request are one
+accumulated count. When a later configuration judges records by another route —
+another model, or a connection off the official route — the Session recounts its
+retained history under that route instead of carrying the count of records it no
+longer sends, so the reported usage is the new route's full count and the next
+request is not pushed into compaction by a record it omits. Selecting the
+official route again recounts the records back in.
+
 ## 6. Client compatibility
 
 `input/message` is the only projected member change. A connection receives

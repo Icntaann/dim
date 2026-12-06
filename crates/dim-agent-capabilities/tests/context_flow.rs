@@ -922,6 +922,9 @@ mod manual_compaction;
 #[path = "context_flow/provider_output.rs"]
 mod provider_output;
 
+#[path = "context_flow/provider_route_usage.rs"]
+mod provider_route_usage;
+
 #[path = "context_flow/pinning.rs"]
 mod pinning;
 #[path = "context_flow/product_summary.rs"]

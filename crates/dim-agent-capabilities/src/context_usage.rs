@@ -137,6 +137,13 @@ struct Limits {
     threshold: f64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayRoute {
+    model_id: String,
+    official: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CounterConfiguration {
@@ -146,6 +153,10 @@ struct CounterConfiguration {
     control_identity: Option<String>,
     #[serde(default)]
     configured_tools: Option<bool>,
+    /// The route the counter counts provider response records by. Absent in
+    /// statistics written before a route-varying counter recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay_route: Option<ReplayRoute>,
     algorithm: String,
     fixed: Contribution,
     limits: Limits,
@@ -515,6 +526,71 @@ fn reading(
     })
 }
 
+/// The usage of the retained history under one counter: every entry's
+/// contribution and the replacement of the compaction in effect. The caller
+/// adds the configuration's fixed contribution and the request estimate.
+fn history_summary(
+    history: &[crate::history::HistoryEntry],
+    compaction: Option<&AgentEvent>,
+    compaction_cut: Option<&TimelinePosition>,
+    branches: &[String],
+    counter: &dyn crate::host::ContextCounter,
+) -> Result<Summary> {
+    let key = |position: &TimelinePosition| -> Result<Key> {
+        Ok(Key {
+            branch: branches
+                .iter()
+                .position(|branch| *branch == position.branch_id)
+                .ok_or_else(|| fault("usage source outside branch chain"))?
+                as u32,
+            sequence: position.sequence,
+        })
+    };
+    let empty = counter.fixed(None, None);
+    let mut summary = Summary::default();
+    for entry in history {
+        sources::message(
+            &mut summary,
+            counter,
+            (empty, counter.estimate(empty)),
+            &entry.message,
+        )?;
+        summary.last_entry = Some(LastEntry {
+            at: key(&entry.position)?,
+            id: Some(entry.id.clone()),
+        });
+    }
+    if let Some(event) = compaction {
+        let EventKind::ContextCompaction(data) = &event.kind else {
+            unreachable!("completed compaction")
+        };
+        let ContextCompactionResult::Completed {
+            replacement,
+            context_baseline,
+            ..
+        } = &data.outcome
+        else {
+            unreachable!("completed compaction")
+        };
+        let mut contribution = Contribution::default();
+        for message in replacement
+            .iter()
+            .chain(context_baseline.iter().map(|entry| entry.message.as_ref()))
+        {
+            contribution = add(contribution, counter.message(message))?;
+        }
+        summary.compression = Some(Compression {
+            event_id: event.id.clone(),
+            cut: key(compaction_cut.expect("resolved compaction cut"))?,
+            removed: Contribution::default(),
+            replacement: contribution,
+            removed_messages: Some(0),
+            replacement_messages: Some((replacement.len() + context_baseline.len()) as u64),
+        });
+    }
+    Ok(summary)
+}
+
 impl ContextUsage {
     pub(crate) async fn count_initial_history(
         &self,
@@ -532,65 +608,14 @@ impl ContextUsage {
         let Some(counter) = model.contribution_counter() else {
             return Ok(None);
         };
-        let mut summary = Summary::default();
-        let key = |position: &TimelinePosition| -> Result<Key> {
-            Ok(Key {
-                branch: source
-                    .branches
-                    .iter()
-                    .position(|branch| *branch == position.branch_id)
-                    .ok_or_else(|| fault("initial usage source outside branch chain"))?
-                    as u32,
-                sequence: position.sequence,
-            })
-        };
-        let empty = counter.fixed(None, None);
-        for entry in history {
-            sources::message(
-                &mut summary,
-                counter,
-                (empty, counter.estimate(empty)),
-                &entry.message,
-            )
-            .map_err(|error| HostError::failed(error.to_string()))?;
-            summary.last_entry = Some(LastEntry {
-                at: key(&entry.position).map_err(|error| HostError::failed(error.to_string()))?,
-                id: Some(entry.id.clone()),
-            });
-        }
-        if let Some(event) = source.compaction.as_deref() {
-            let EventKind::ContextCompaction(data) = &event.kind else {
-                unreachable!("completed compaction")
-            };
-            let ContextCompactionResult::Completed {
-                replacement,
-                context_baseline,
-                ..
-            } = &data.outcome
-            else {
-                unreachable!("completed compaction")
-            };
-            let mut contribution = Contribution::default();
-            for message in replacement
-                .iter()
-                .chain(context_baseline.iter().map(|entry| entry.message.as_ref()))
-            {
-                contribution = add(contribution, counter.message(message))
-                    .map_err(|error| HostError::failed(error.to_string()))?;
-            }
-            summary.compression = Some(Compression {
-                event_id: event.id.clone(),
-                cut: key(source
-                    .compaction_cut
-                    .as_ref()
-                    .expect("resolved compaction cut"))
-                .map_err(|error| HostError::failed(error.to_string()))?,
-                removed: Contribution::default(),
-                replacement: contribution,
-                removed_messages: Some(0),
-                replacement_messages: Some((replacement.len() + context_baseline.len()) as u64),
-            });
-        }
+        let summary = history_summary(
+            history,
+            source.compaction.as_deref(),
+            source.compaction_cut.as_ref(),
+            &source.branches,
+            counter,
+        )
+        .map_err(|error| HostError::failed(error.to_string()))?;
         let fixed = counter.fixed(
             request.system.as_deref(),
             request.tools.as_deref().map(Vec::as_slice),

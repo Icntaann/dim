@@ -289,6 +289,10 @@ impl ContextCounter for WindowFacts {
         contribution.serialized_bytes as f64 / BYTES_PER_TOKEN
             + contribution.images as f64 * IMAGE_TOKENS
     }
+
+    fn replay_route(&self) -> Option<(&str, bool)> {
+        Some((&self.model_id, self.official_route))
+    }
 }
 
 struct SerializedSize(u64);

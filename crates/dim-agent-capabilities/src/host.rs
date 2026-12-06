@@ -1389,6 +1389,14 @@ pub trait ContextCounter: Send + Sync {
     ) -> ContextContribution;
     fn message(&self, message: &Message) -> ContextContribution;
     fn estimate(&self, contribution: ContextContribution) -> f64;
+    /// The route this counter judges a provider response record by: the model
+    /// id and whether the request reaches the official route that hands the
+    /// record back. A counter whose message contribution varies with the route
+    /// states it, so persistent usage can recount history when the route
+    /// changes; `None` counts every message the same way.
+    fn replay_route(&self) -> Option<(&str, bool)> {
+        None
+    }
 }
 /// A strategy's diagnostics: its model calls, their summed usage and its own
 /// record.
