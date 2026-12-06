@@ -184,8 +184,9 @@ impl CreationCleanup {
 }
 
 /// A successfully created worktree and the callback's result before the caller
-/// adopts them. Dropping it deletes the result's Session and rolls the worktree
-/// back; `adopt` releases the path registration and returns both.
+/// adopts them. Dropping it lets the result discard what it owns and then runs
+/// the worktree rollback; `adopt` releases the path registration and returns
+/// both.
 pub struct Creation<T: CreationOutcome> {
     worktree: Option<CreatedWorktree>,
     value: Option<T>,
@@ -2086,10 +2087,21 @@ impl CreationOutcome for FaceOutcome {
     }
 }
 
-/// Decodes the SDK's `{result, discard?}` reply, including an object whose
-/// `discard` field is a function reference. A single argument array around the
-/// reply is accepted too.
-fn start_result(value: BridgeValue) -> Result<(serde_json::Value, Option<Reference>), BridgeError> {
+/// Decodes the SDK's `{result, discard?}` reply. A Node object with a function
+/// member crosses as an object reference; a purely data object crosses as a
+/// record or data object. All three are accepted.
+async fn start_result(
+    value: BridgeValue,
+) -> Result<(serde_json::Value, Option<Reference>), BridgeError> {
+    async fn settle(value: BridgeValue) -> Result<serde_json::Value, BridgeError> {
+        let value = match value {
+            BridgeValue::Reference(reference) if reference.is_future() => {
+                reference.wait_async().await?
+            }
+            value => value,
+        };
+        value.json()
+    }
     let value = match value {
         BridgeValue::List(mut values) if values.len() == 1 => values.remove(0),
         value => value,
@@ -2103,13 +2115,21 @@ fn start_result(value: BridgeValue) -> Result<(serde_json::Value, Option<Referen
             let result = fields
                 .remove("result")
                 .ok_or_else(|| BridgeError::value("the start callback must return {result}"))?;
-            Ok((result.json()?, discard))
+            Ok((settle(result).await?, discard))
         }
         BridgeValue::Data(serde_json::Value::Object(mut fields)) => {
             let result = fields
                 .remove("result")
                 .ok_or_else(|| BridgeError::value("the start callback must return {result}"))?;
             Ok((result, None))
+        }
+        BridgeValue::Reference(reference) if reference.is_object() => {
+            let result = settle(reference.get("result")?).await?;
+            let discard = match reference.get("discard") {
+                Ok(BridgeValue::Reference(discard)) if discard.is_function() => Some(discard),
+                Ok(_) | Err(_) => None,
+            };
+            Ok((result, discard))
         }
         _ => Err(BridgeError::value(
             "the start callback must return {result}",
@@ -2196,7 +2216,7 @@ impl HostDispatch for WorktreeFace {
                             }
                             value => value,
                         };
-                        let (result, discard) = start_result(value)?;
+                        let (result, discard) = start_result(value).await?;
                         Ok(FaceOutcome {
                             reply,
                             result,
