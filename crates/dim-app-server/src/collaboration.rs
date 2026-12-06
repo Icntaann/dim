@@ -2207,6 +2207,7 @@ impl CollaborationSession {
             config: adopted.config,
             metadata: adopted.metadata.map(|metadata| RequestMetadata {
                 turn_input: None,
+                web_search: None,
                 session_id: None,
                 run_id: None,
                 trace_id: None,

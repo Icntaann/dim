@@ -17,7 +17,7 @@ use crate::task::{
 };
 use crate::{Evaluation, catalog_category, host_target, is_understand};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use dim_agent_capabilities::file_storage::{EntryKind, FsHost, OpenRead};
+use dim_agent_capabilities::file_storage::EntryKind;
 use dim_agent_capabilities::host::{
     ModalityConnection, ModalityConnectionHost, ModalityTarget, ModelSelectionHost,
     SelectableModelsHost,
@@ -27,7 +27,7 @@ use dim_agent_capabilities::host_platform::{
 };
 use dim_agent_capabilities::methods::{Progress, RpcError};
 use dim_agent_types::ModelId;
-use dim_app_server::plugin_files::FileScope;
+use dim_app_server::plugin_files::{NameRequest, PAGE_BYTES, PluginFiles, Read as PluginRead};
 use dim_app_server::settings::SettingsService;
 use jiff::{SignedDuration, Timestamp};
 use rutis::Ctx;
@@ -462,11 +462,17 @@ pub struct TaskResultReply {
     pub eof: bool,
 }
 
+/// The store caller for plugin-owned task records. These writes belong to the
+/// loaded generation, not to the request that started the task, so they keep
+/// settling while a caller is gone.
+fn store_caller() -> Ctx {
+    Ctx::root().expect("task storage runs inside the runtime")
+}
+
 /// The plugin's shared state: everything the scheduler, the methods and the
 /// running tasks read.
 pub(crate) struct Shared {
-    pub(crate) files: Arc<FileScope>,
-    fs: Arc<FsHost>,
+    pub(crate) files: Arc<PluginFiles>,
     pub(crate) settings: Arc<SettingsService>,
     pub(crate) selection: Arc<ModelSelectionHost>,
     pub(crate) selectable: Arc<SelectableModelsHost>,
@@ -485,14 +491,56 @@ pub(crate) struct Shared {
     pub(crate) artifacts: Arc<dyn ArtifactHook>,
 }
 
+struct PagedReader {
+    files: Arc<PluginFiles>,
+    name: String,
+    offset: u64,
+    page: Vec<u8>,
+    at: usize,
+    handle: tokio::runtime::Handle,
+}
+
+impl Read for PagedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.at == self.page.len() {
+            let reply = self
+                .handle
+                .block_on(self.files.read(PluginRead {
+                    name: self.name.clone(),
+                    offset: self.offset,
+                    length: PAGE_BYTES,
+                }))
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let Some(data) = reply.data else {
+                return Ok(0);
+            };
+            let page = data
+                .decode()
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            if page.is_empty() {
+                return Ok(0);
+            }
+            self.offset += page.len() as u64;
+            self.page = page;
+            self.at = 0;
+        }
+        let count = buf.len().min(self.page.len() - self.at);
+        buf[..count].copy_from_slice(&self.page[self.at..self.at + count]);
+        self.at += count;
+        Ok(count)
+    }
+}
+
 impl Shared {
     #[expect(
         clippy::too_many_arguments,
         reason = "one parameter per host handle the modality part is assembled from"
     )]
     pub(crate) fn new(
-        files: Arc<FileScope>,
-        fs: Arc<FsHost>,
+        files: Arc<PluginFiles>,
         settings: Arc<SettingsService>,
         selection: Arc<ModelSelectionHost>,
         selectable: Arc<SelectableModelsHost>,
@@ -503,7 +551,6 @@ impl Shared {
     ) -> Self {
         Self {
             files,
-            fs,
             settings,
             selection,
             selectable,
@@ -576,7 +623,7 @@ impl Shared {
                 ExpectKind::Queued => Expect::Queued(expected),
                 ExpectKind::NonTerminal => Expect::NonTerminal(expected),
             };
-            match task::write(&self.files, next, expect).await {
+            match task::write(&self.files, &store_caller(), next, expect).await {
                 Ok(Write::Written(record)) => {
                     self.observe(slot, record.clone());
                     return Write::Written(record);
@@ -613,7 +660,14 @@ impl Shared {
             let mut next = current.clone();
             change(&mut next);
             next.updated_at = self.now_text();
-            match task::write(&self.files, next, Expect::NonTerminal(base)).await {
+            match task::write(
+                &self.files,
+                &store_caller(),
+                next,
+                Expect::NonTerminal(base),
+            )
+            .await
+            {
                 Ok(Write::Written(record)) => {
                     // Retention runs after every terminal write, before the
                     // terminal state becomes visible to `wait`/`status`
@@ -653,7 +707,7 @@ impl Shared {
         message: impl Into<String>,
     ) {
         let record = self.record(slot);
-        let _ = task::remove_work(&self.files, &record.task_id).await;
+        let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
         self.fail(slot, code, message).await;
     }
 
@@ -668,7 +722,7 @@ impl Shared {
     ) {
         if cap.is_some() {
             let record = self.record(slot);
-            let _ = task::remove_work(&self.files, &record.task_id).await;
+            let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
         }
         self.fail(slot, code, message).await;
     }
@@ -1124,31 +1178,51 @@ impl ModalityTasks {
             updated_at: created,
             finished_at: None,
         };
-        if let Err(error) = shared.files.directory(&task::task_dir(&task_id)).await {
+        if let Err(error) = shared
+            .files
+            .create_directory(NameRequest {
+                name: task::task_dir(&task_id),
+            })
+            .await
+        {
             return Err(storage_error(error.to_string()));
         }
         if !inputs.is_empty() {
             let _ = shared
                 .files
-                .directory(&task::input_dir_name(&task_id))
+                .create_directory(NameRequest {
+                    name: task::input_dir_name(&task_id),
+                })
                 .await;
         }
         let mut metadata = Vec::new();
         for input in inputs {
             let digest = task::Digest::default();
-            let result = shared
-                .files
-                .write_stream(
-                    &task::input_name(&task_id, &input.name),
-                    digest.reader(input.source.take(input.bytes + 1)),
-                )
-                .await;
+            let mut source = input.source.take(input.bytes + 1);
+            let mut buffer = vec![0; 64 * 1024];
+            let counted = digest.clone();
+            let mut written = Vec::new();
+            loop {
+                let count = source.read(&mut buffer).unwrap_or(0);
+                if count == 0 {
+                    break;
+                }
+                counted.update(&buffer[..count]);
+                written.extend_from_slice(&buffer[..count]);
+            }
+            let result = task::write_chunks(
+                &shared.files,
+                &store_caller(),
+                task::input_name(&task_id, &input.name),
+                written,
+            )
+            .await;
             if let Err(error) = result {
-                let _ = task::remove_task(&shared.files, &task_id).await;
+                let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
                 return Err(storage_error(error.to_string()));
             }
             if digest.bytes() != input.bytes {
-                let _ = task::remove_task(&shared.files, &task_id).await;
+                let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
                 return Err(invalid_input("Input file changed size during import"));
             }
             metadata.push(InputFile {
@@ -1161,10 +1235,10 @@ impl ModalityTasks {
         }
         record.params["files"] =
             serde_json::to_value(metadata).expect("input metadata is serializable");
-        let record = match task::create(&shared.files, record).await {
+        let record = match task::create(&shared.files, &store_caller(), record).await {
             Ok(record) => record,
             Err(error) => {
-                let _ = task::remove_task(&shared.files, &task_id).await;
+                let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
                 return Err(storage_error(error.to_string()));
             }
         };
@@ -1375,12 +1449,15 @@ impl ModalityTasks {
             .as_ref()
             .and_then(|result| result.files.iter().find(|file| file.name == params.name))
             .ok_or_else(|| not_found("Unknown task result file"))?;
-        let directory = self
-            .shared
-            .files
-            .directory(&task::result_dir_name(&params.task_id))
-            .await
-            .map_err(|error| storage_error(error.to_string()))?;
+        let directory = PathBuf::from(
+            self.shared
+                .files
+                .create_directory(NameRequest {
+                    name: task::result_dir_name(&params.task_id),
+                })
+                .await
+                .map_err(|error| storage_error(error.to_string()))?,
+        );
         Ok(dim_agent_types::TaskFileSource {
             path: directory
                 .join(&file.name)
@@ -1414,43 +1491,43 @@ impl ModalityTasks {
         let Some(file) = result.files.iter().find(|file| file.name == params.name) else {
             return Err(not_found(format!("Unknown result file {}", params.name)));
         };
-        let Some(reader) = self
-            .shared
-            .files
-            .open_read(&task::result_name(&params.task_id, &params.name))
-            .await
-            .map_err(|error| storage_error(error.to_string()))?
-        else {
-            return Err(not_found(format!("Unknown result file {}", params.name)));
-        };
-        let result: Result<TaskResultReply, RpcError> = async {
-            let length = reader.size.min(file.bytes);
-            let mut cursor = params.offset;
-            let mut data = Vec::new();
-            while cursor < length && (data.len() as u64) < params.length {
-                let want = (params.length - data.len() as u64).min(length - cursor);
-                let chunk = self
-                    .shared
-                    .fs
-                    .read_at(reader.read_id.clone(), cursor, want as usize, cancel)
-                    .await
-                    .map_err(|error| storage_error(error.to_string()))?;
-                if chunk.is_empty() {
-                    break;
-                }
-                cursor += chunk.len() as u64;
-                data.extend(chunk);
+        let name = task::result_name(&params.task_id, &params.name);
+        let length = file.bytes;
+        let mut cursor = params.offset;
+        let mut data = Vec::new();
+        while cursor < length && (data.len() as u64) < params.length {
+            if cancel.is_cancelled() {
+                return Err(storage_error("the result read was cancelled"));
             }
-            Ok(TaskResultReply {
-                data_base64: STANDARD.encode(&data),
-                eof: cursor >= length,
-            })
+            let want = (params.length - data.len() as u64)
+                .min(length - cursor)
+                .min(PAGE_BYTES);
+            let reply = self
+                .shared
+                .files
+                .read(PluginRead {
+                    name: name.clone(),
+                    offset: cursor,
+                    length: want,
+                })
+                .await
+                .map_err(|error| storage_error(error.to_string()))?;
+            let Some(page) = reply.data else {
+                return Err(not_found(format!("Unknown result file {}", params.name)));
+            };
+            let chunk = page
+                .decode()
+                .map_err(|error| storage_error(error.to_string()))?;
+            if chunk.is_empty() {
+                break;
+            }
+            cursor += chunk.len() as u64;
+            data.extend(chunk);
         }
-        .await;
-        let closed = self.shared.fs.close_read(reader.read_id).await;
-        let reply = result?;
-        closed.map_err(|error| storage_error(error.to_string()))?;
-        Ok(reply)
+        Ok(TaskResultReply {
+            data_base64: STANDARD.encode(&data),
+            eof: cursor >= length,
+        })
     }
 
     /// The per-client submission lock.
@@ -1597,8 +1674,19 @@ impl Shared {
     /// cannot continue, and observe the running tasks a stored handle can
     /// still resume. A `queued` task never starts after a restart (A11).
     pub(crate) async fn recover(self: &Arc<Self>) {
-        let _ = self.files.directory(task::TASKS_DIR).await;
-        let entries = match self.files.list(task::TASKS_DIR).await {
+        let _ = self
+            .files
+            .create_directory(NameRequest {
+                name: task::TASKS_DIR.into(),
+            })
+            .await;
+        let entries = match self
+            .files
+            .list(dim_app_server::plugin_files::ListRequest {
+                prefix: task::TASKS_DIR.into(),
+            })
+            .await
+        {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::warn!(%error, "task records could not be listed");
@@ -1614,7 +1702,7 @@ impl Shared {
             let Some(task_id) = entry_task_id(&entry.name) else {
                 continue;
             };
-            match task::load(&self.files, &task_id).await {
+            match task::load(&self.files, &store_caller(), &task_id).await {
                 Ok(Some(record)) if record.task_id == task_id => records.push(record),
                 Ok(_) => {}
                 Err(error) => {
@@ -1647,7 +1735,7 @@ impl Shared {
         .into_iter()
         .collect();
         for task_id in &expired {
-            let _ = task::remove_task(&self.files, task_id).await;
+            let _ = task::remove_task(&self.files, &store_caller(), task_id).await;
             dim_agent_runtime::opening_advanced(&self.ctx);
         }
         settled.retain(|record| !expired.contains(&record.task_id));
@@ -1762,7 +1850,14 @@ impl Shared {
             });
         }
         let expected = record.revision;
-        match task::write(&self.files, next, Expect::Revision(expected)).await {
+        match task::write(
+            &self.files,
+            &store_caller(),
+            next,
+            Expect::Revision(expected),
+        )
+        .await
+        {
             Ok(Write::Written(record)) => record,
             Ok(Write::Discarded(Some(current))) => current,
             _ => {
@@ -1841,7 +1936,7 @@ impl Shared {
             if keep == Some(task_id.as_str()) {
                 continue;
             }
-            let _ = task::remove_task(&self.files, &task_id).await;
+            let _ = task::remove_task(&self.files, &store_caller(), &task_id).await;
             let mut state = self.state.lock().unwrap();
             if let Some(slot) = state.slots.remove(&task_id)
                 && let Some(client_id) = &slot.record.lock().unwrap().client_task_id
@@ -1981,10 +2076,12 @@ impl Shared {
         };
         let work_dir = match self
             .files
-            .directory(&task::work_name(&record.task_id))
+            .create_directory(NameRequest {
+                name: task::work_name(&record.task_id),
+            })
             .await
         {
-            Ok(path) => path,
+            Ok(path) => PathBuf::from(path),
             Err(error) => {
                 if !slot.cancel_requested() {
                     self.fail(slot, "storage_error", error.to_string()).await;
@@ -2368,7 +2465,7 @@ impl Shared {
         let outcome = platform.spawn_confined(request, cancelled).await;
         if slot.cancel_requested() {
             // The helper was killed: nothing it wrote is published (A.2.1).
-            let _ = task::remove_work(&self.files, &record.task_id).await;
+            let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
             return;
         }
         let output = match outcome {
@@ -2377,7 +2474,7 @@ impl Shared {
                 output
             }
             Err(HostPlatformError::Cancelled) => {
-                let _ = task::remove_work(&self.files, &record.task_id).await;
+                let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
                 return;
             }
             Err(error) => {
@@ -2409,18 +2506,27 @@ impl Shared {
         let task_dir = task::task_dir(&record.task_id);
         let work = self
             .files
-            .directory(&task::work_name(&record.task_id))
+            .create_directory(NameRequest {
+                name: task::work_name(&record.task_id),
+            })
             .await
+            .map(PathBuf::from)
             .map_err(|error| error.to_string())?;
         let tmp = self
             .files
-            .directory(&format!("{task_dir}/tmp"))
+            .create_directory(NameRequest {
+                name: format!("{task_dir}/tmp"),
+            })
             .await
+            .map(PathBuf::from)
             .map_err(|error| error.to_string())?;
         let cache = self
             .files
-            .directory(task::OCR_CACHE_DIR)
+            .create_directory(NameRequest {
+                name: task::OCR_CACHE_DIR.into(),
+            })
             .await
+            .map(PathBuf::from)
             .map_err(|error| error.to_string())?;
         Ok((work, tmp, cache))
     }
@@ -2501,7 +2607,13 @@ impl Shared {
     async fn publish_host(self: &Arc<Self>, slot: &Arc<Slot>) {
         let record = self.record(slot);
         let work_name = task::work_name(&record.task_id);
-        let listed = match self.files.list(&work_name).await {
+        let listed = match self
+            .files
+            .list(dim_app_server::plugin_files::ListRequest {
+                prefix: work_name.clone(),
+            })
+            .await
+        {
             Ok(entries) => entries,
             Err(error) => {
                 self.fail_host(slot, "executor_error", error.to_string())
@@ -2548,20 +2660,6 @@ impl Shared {
         .await;
     }
 
-    /// Opens one file of the task's work directory through the plugin files
-    /// storage: `None` when it is absent, an error when it is a link, not a
-    /// regular file or unreadable. Nothing is followed and nothing blocks.
-    async fn open_work_file(
-        &self,
-        work_name: &str,
-        name: &str,
-    ) -> Result<Option<OpenRead>, String> {
-        self.files
-            .open_read(&format!("{work_name}/{name}"))
-            .await
-            .map_err(|error| error.to_string())
-    }
-
     /// Streams an adapter's output files into `result/` and writes the
     /// terminal `succeeded` record (decision 7). A file outside the work
     /// directory fails the task with `provider_error` and writes no result.
@@ -2604,10 +2702,12 @@ impl Shared {
         let base = record.revision;
         let work = match self
             .files
-            .directory(&task::work_name(&record.task_id))
+            .create_directory(NameRequest {
+                name: task::work_name(&record.task_id),
+            })
             .await
         {
-            Ok(path) => path,
+            Ok(path) => PathBuf::from(path),
             Err(error) => {
                 self.fail_settled(slot, cap, "provider_error", error.to_string())
                     .await;
@@ -2617,7 +2717,9 @@ impl Shared {
         let work_name = task::work_name(&record.task_id);
         if let Err(error) = self
             .files
-            .directory(&task::result_dir_name(&record.task_id))
+            .create_directory(NameRequest {
+                name: task::result_dir_name(&record.task_id),
+            })
             .await
         {
             let _ = error;
@@ -2657,29 +2759,8 @@ impl Shared {
                 .await;
                 return;
             }
-            let source = match file.source {
-                OutputSource::Work => match self.open_work_file(&work_name, &file.name).await {
-                    Ok(Some(reader)) => reader,
-                    Ok(None) => {
-                        // A helper that exits 0 without its document files is
-                        // named for what is missing; any other artifact name
-                        // (a page image) keeps the generic refusal.
-                        let message = match file.name.as_str() {
-                            dim_ocr::RESULT_FILE => "The OCR helper wrote no readable result",
-                            dim_ocr::TEXT_FILE => "The OCR helper wrote no text",
-                            _ => "The OCR artifacts cannot be read",
-                        };
-                        self.discard_results(&record.task_id, &written).await;
-                        self.fail_settled(slot, cap, "executor_error", message)
-                            .await;
-                        return;
-                    }
-                    Err(error) => {
-                        self.discard_results(&record.task_id, &written).await;
-                        self.fail_settled(slot, cap, "executor_error", error).await;
-                        return;
-                    }
-                },
+            let (source_name, adapter_path) = match file.source {
+                OutputSource::Work => (format!("{work_name}/{}", file.name), false),
                 OutputSource::Path(path) => {
                     let Some(relative) = work_relative_name(&work, &path) else {
                         self.discard_results(&record.task_id, &written).await;
@@ -2692,31 +2773,92 @@ impl Shared {
                         .await;
                         return;
                     };
-                    match self.open_work_file(&work_name, &relative).await {
-                        Ok(Some(source)) => source,
-                        Ok(None) => {
-                            self.discard_results(&record.task_id, &written).await;
-                            self.fail_settled(
-                                slot,
-                                cap,
-                                "provider_error",
-                                "The adapter returned a file outside its work directory",
-                            )
+                    (format!("{work_name}/{relative}"), true)
+                }
+            };
+            let first = match self
+                .files
+                .read(PluginRead {
+                    name: source_name.clone(),
+                    offset: 0,
+                    length: PAGE_BYTES,
+                })
+                .await
+            {
+                Ok(reply) => reply,
+                Err(error) => {
+                    self.discard_results(&record.task_id, &written).await;
+                    if adapter_path {
+                        self.fail_settled(
+                            slot,
+                            cap,
+                            "provider_error",
+                            "The adapter returned a file outside its work directory",
+                        )
+                        .await;
+                    } else {
+                        self.fail_settled(slot, cap, "executor_error", error.to_string())
                             .await;
-                            return;
-                        }
-                        Err(error) => {
-                            self.discard_results(&record.task_id, &written).await;
-                            self.fail_settled(slot, cap, "provider_error", error).await;
-                            return;
-                        }
                     }
+                    return;
+                }
+            };
+            if first.data.is_none() {
+                self.discard_results(&record.task_id, &written).await;
+                if adapter_path {
+                    self.fail_settled(
+                        slot,
+                        cap,
+                        "provider_error",
+                        "The adapter returned a file outside its work directory",
+                    )
+                    .await;
+                } else {
+                    let message = match file.name.as_str() {
+                        dim_ocr::RESULT_FILE => "The OCR helper wrote no readable result",
+                        dim_ocr::TEXT_FILE => "The OCR helper wrote no text",
+                        _ => "The OCR artifacts cannot be read",
+                    };
+                    self.fail_settled(slot, cap, "executor_error", message)
+                        .await;
+                }
+                return;
+            }
+            if let Some(limit) = cap
+                && total.saturating_add(first.size) > limit
+            {
+                self.discard_results(&record.task_id, &written).await;
+                self.fail_settled(
+                    slot,
+                    cap,
+                    "executor_error",
+                    format!("The OCR artifacts exceed {limit} bytes"),
+                )
+                .await;
+                return;
+            }
+            let remaining = cap.map(|limit| limit.saturating_sub(total));
+            let staged = match task::stage_result_from(
+                &self.files,
+                &store_caller(),
+                &record.task_id,
+                &source_name,
+                remaining,
+            )
+            .await
+            {
+                Ok(staged) => staged,
+                Err(error) => {
+                    self.discard_results(&record.task_id, &written).await;
+                    self.fail_settled(slot, cap, "storage_error", error.to_string())
+                        .await;
+                    return;
                 }
             };
             if let Some(limit) = cap {
-                total = total.saturating_add(source.size);
+                total = total.saturating_add(staged.bytes);
                 if total > limit {
-                    let _ = self.fs.close_read(source.read_id).await;
+                    task::discard_staged_result(&self.files, &store_caller(), &staged).await;
                     self.discard_results(&record.task_id, &written).await;
                     self.fail_settled(
                         slot,
@@ -2727,37 +2869,29 @@ impl Shared {
                     .await;
                     return;
                 }
-                self.artifacts.after_count(&work, &file.name);
             }
-            let read_id = source.read_id;
-            let result = task::write_result(
+            self.artifacts.after_count(&work, &file.name);
+            if let Err(error) = task::commit_staged_result(
                 &self.files,
+                &store_caller(),
                 &record.task_id,
                 &file.name,
-                ReaderSource::new(self.fs.clone(), read_id.clone()),
+                &staged,
             )
-            .await;
-            if result.is_ok() {
-                written.push(file.name.clone());
-            }
-            let closed = self.fs.close_read(read_id).await;
-            let (bytes, sha256) = match result
-                .map_err(|e| e.to_string())
-                .and_then(|result| closed.map(|()| result).map_err(|e| e.to_string()))
+            .await
             {
-                Ok(result) => result,
-                Err(error) => {
-                    self.discard_results(&record.task_id, &written).await;
-                    self.fail_settled(slot, cap, "storage_error", error.to_string())
-                        .await;
-                    return;
-                }
-            };
+                task::discard_staged_result(&self.files, &store_caller(), &staged).await;
+                self.discard_results(&record.task_id, &written).await;
+                self.fail_settled(slot, cap, "storage_error", error.to_string())
+                    .await;
+                return;
+            }
+            written.push(file.name.clone());
             results.push(ResultFile {
                 name: file.name,
                 media_type: file.media_type,
-                bytes,
-                sha256,
+                bytes: staged.bytes,
+                sha256: staged.sha256,
             });
         }
         let data = match data {
@@ -2772,7 +2906,7 @@ impl Shared {
                 }
             },
         };
-        let _ = task::remove_work(&self.files, &record.task_id).await;
+        let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
         let result = TaskResult {
             files: results,
             data,
@@ -2810,22 +2944,23 @@ impl Shared {
     /// parsed from the published file with the same text budget, so the record
     /// describes exactly the bytes it names (decision 8).
     async fn published_result_pages(&self, task_id: &str) -> Result<Value, String> {
+        let files = self.files.clone();
         let name = task::result_name(task_id, dim_ocr::RESULT_FILE);
-        let reader = self
-            .files
-            .open_read(&name)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "The OCR helper wrote no readable result".to_owned())?;
-        let read_id = reader.read_id;
-        let source = ReaderSource::new(self.fs.clone(), read_id.clone());
-        let parsed =
-            tokio::task::spawn_blocking(move || dim_ocr::read_pages(source, MAX_DATA_TEXT_BYTES))
-                .await;
-        self.fs
-            .close_read(read_id)
-            .await
-            .map_err(|e| e.to_string())?;
+        let handle = tokio::runtime::Handle::current();
+        let parsed = tokio::task::spawn_blocking(move || {
+            dim_ocr::read_pages(
+                PagedReader {
+                    files,
+                    name,
+                    offset: 0,
+                    page: Vec::new(),
+                    at: 0,
+                    handle,
+                },
+                MAX_DATA_TEXT_BYTES,
+            )
+        })
+        .await;
         let Ok(Ok(pages)) = parsed else {
             return Err("The OCR helper wrote no readable result".to_owned());
         };
@@ -2838,7 +2973,7 @@ impl Shared {
 
     async fn discard_results(&self, task_id: &str, names: &[String]) {
         for name in names {
-            let _ = task::remove_result(&self.files, task_id, name).await;
+            let _ = task::remove_result(&self.files, &store_caller(), task_id, name).await;
         }
     }
 
@@ -2855,8 +2990,11 @@ impl Shared {
             .unwrap_or_default();
         let input_dir = self
             .files
-            .directory(&format!("{}/input", task::task_dir(&record.task_id)))
+            .create_directory(NameRequest {
+                name: format!("{}/input", task::task_dir(&record.task_id)),
+            })
             .await
+            .map(PathBuf::from)
             .map_err(|error| error.to_string())?;
         Ok(metadata
             .into_iter()
@@ -2959,50 +3097,6 @@ enum OutputSource {
 enum OutputData {
     Given(Option<Value>),
     ResultJson,
-}
-
-/// A synchronous [`Read`] over a pinned file: each read blocks the
-/// calling thread on the storage's asynchronous read. Only used inside
-/// `spawn_blocking`, never on a runtime worker.
-struct ReaderSource {
-    fs: Arc<FsHost>,
-    read_id: String,
-    handle: tokio::runtime::Handle,
-    cancel: CancellationToken,
-    offset: u64,
-}
-
-impl ReaderSource {
-    fn new(fs: Arc<FsHost>, read_id: String) -> Self {
-        Self {
-            fs,
-            read_id,
-            handle: tokio::runtime::Handle::current(),
-            cancel: CancellationToken::new(),
-            offset: 0,
-        }
-    }
-}
-
-impl Read for ReaderSource {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        let chunk = self
-            .handle
-            .block_on(self.fs.read_at(
-                self.read_id.clone(),
-                self.offset,
-                buffer.len(),
-                &self.cancel,
-            ))
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-        let count = chunk.len().min(buffer.len());
-        buffer[..count].copy_from_slice(&chunk[..count]);
-        self.offset += count as u64;
-        Ok(count)
-    }
 }
 
 /// The tail of a helper's standard error, for a failure message.

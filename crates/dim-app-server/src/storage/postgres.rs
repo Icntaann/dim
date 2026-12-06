@@ -24,9 +24,10 @@ pub use timeline::PostgresTimelineStore;
 pub(crate) use timeline::{append_batch, fork_timeline, insert_root, save_snapshot};
 
 /// The PostgreSQL Session store format this daemon creates and opens. Opening
-/// a format 1 store adds the branch title column and fills it from the stored
-/// creations in the same transaction before marking format 2.
-const FORMAT: i32 = 2;
+/// a format 2 store adds the branch title column and fills it from the stored
+/// creations in the same transaction before marking format 3; a format 1
+/// store first passes the marker-only v2 step.
+const FORMAT: i32 = 3;
 
 pub struct PostgresStorage {
     pool: Pool,
@@ -47,7 +48,7 @@ pub(crate) fn db_error(error: tokio_postgres::Error) -> AgentError {
 }
 
 /// Fills every child's directory title from its stored `branch/create` while a
-/// format 1 store opens, inside the caller's startup transaction. Bodies are
+/// format 2 store opens, inside the caller's startup transaction. Bodies are
 /// read a page at a time and written back as arrays, so the upgrade spends
 /// bounded memory and one round trip per page instead of one per child.
 async fn backfill_branch_titles(tx: &tokio_postgres::Transaction<'_>) -> Result<u64> {
@@ -190,7 +191,22 @@ impl PostgresStorage {
                 .await
                 .map_err(db_error)?;
             let version = row.try_get::<_, i32>(0).map_err(db_error)?;
-            if version == 1 {
+            let version = if version == 1 {
+                // v2 is a marker-only step: the event kinds and optional fields
+                // #1835 adds are decoded on read, so an older daemon must refuse
+                // the store at open. The admission transaction rewrites the
+                // marker and keeps every row, the id included.
+                tx.execute(
+                    "UPDATE dim_store_format SET version = 2 WHERE singleton AND version = 1",
+                    &[],
+                )
+                .await
+                .map_err(db_error)?;
+                2
+            } else {
+                version
+            };
+            if version == 2 {
                 tx.batch_execute(
                     "ALTER TABLE timeline_branches ADD COLUMN title BYTEA;
                      ALTER TABLE timeline_branches ADD CONSTRAINT timeline_branches_title
@@ -207,7 +223,7 @@ impl PostgresStorage {
                 .map_err(db_error)?;
             } else if version != FORMAT {
                 return Err(AgentError::Storage(format!(
-                    "unsupported PostgreSQL Session store format v{version}; supported formats are 1 (upgraded on open) and {FORMAT}"
+                    "unsupported PostgreSQL Session store format v{version}; supported formats are 1 and 2 (upgraded on open) and {FORMAT}"
                 )));
             }
             row.try_get(1).map_err(db_error)?

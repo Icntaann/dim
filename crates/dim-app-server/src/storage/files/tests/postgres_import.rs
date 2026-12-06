@@ -358,7 +358,7 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
     ).await.unwrap().get(0);
     assert!(preserved);
 
-    let files = SessionFiles::with_postgres(
+    let files = Files::with_postgres(
         fixture.db.clone(),
         pg.clone(),
         fixture.root.clone(),
@@ -393,13 +393,13 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
     files.remove_output("fork").await.unwrap();
     round_trip.rollback_session("fork").await.unwrap();
     assert!(log.is_file());
-    assert!(files.0.sweep().await);
+    assert!(files.sweep().await);
     assert!(attachment.path.is_file());
     assert!(!new_file.path.exists());
     files.remove_output("origin").await.unwrap();
     round_trip.rollback_session("origin").await.unwrap();
     assert!(!log.exists());
-    assert!(files.0.sweep().await);
+    assert!(files.sweep().await);
     assert!(!attachment.path.exists() && !new_file.path.exists());
     files.close().await;
     round_trip.shutdown().await.unwrap();

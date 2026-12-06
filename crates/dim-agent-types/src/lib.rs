@@ -15,6 +15,7 @@ mod permission;
 mod profile;
 pub mod projection;
 mod prompt;
+mod provider_output;
 mod question;
 pub mod skill_token;
 mod tool;
@@ -34,6 +35,7 @@ pub mod native_files;
 pub use profile::*;
 pub use projection::*;
 pub use prompt::*;
+pub use provider_output::*;
 pub use question::*;
 pub use tool::*;
 pub use tool_mode::*;
@@ -41,6 +43,10 @@ pub use tool_mode::*;
 /// Open JSON object fields at external extension boundaries.
 pub type JsonObject = serde_json::Map<String, serde_json::Value>;
 pub const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// An optional boolean whose absence is distinct from `false`: explicit null is
+/// rejected, as [`optional_non_null`] does at deserialization.
+pub type NonNullBool = Option<bool>;
 
 /// Preserve absence while rejecting explicit null for optional typed fields.
 pub fn optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>

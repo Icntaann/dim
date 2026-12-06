@@ -874,16 +874,19 @@ impl DynPlugin for InputMethodsPlugin {
                             return pending::read(&tree, value, &cancel).await;
                         }
                         let p: WithdrawParams = params(value)?;
-                        let user = match (p.steer, p.steer_sequence) {
+                        let (user, web_search) = match (p.steer, p.steer_sequence) {
                             (Some(_), Some(_)) => return Err(RpcError::invalid("steer and steerSequence are mutually exclusive")),
-                            (None, Some(sequence)) => Some(tokio::select! {
-                                biased;
-                                _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                                result = pending::original_user(
-                                    &tree, &p.branch_id, &p.input_id, sequence,
-                                ) => result?,
-                            }),
-                            (user, None) => user,
+                            (None, Some(sequence)) => {
+                                let original = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+                                    result = pending::original_input(
+                                        &tree, &p.branch_id, &p.input_id, sequence,
+                                    ) => result?,
+                                };
+                                (original.user, original.web_search)
+                            }
+                            (user, None) => (user, None),
                         };
                         if let Some(user) = &user {
                             SessionFiles::validate_uploads(
@@ -893,6 +896,7 @@ impl DynPlugin for InputMethodsPlugin {
                         let steer = user.map(|user| InputMessageData {
                             user: Some(user),
                             mode: Some(InputMode::Steer),
+                            web_search,
                             ..Default::default()
                         });
                         // The owner runs the submit checks for a Steer

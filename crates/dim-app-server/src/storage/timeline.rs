@@ -5,7 +5,7 @@ use super::{
         WireEvent,
     },
     files,
-    metadata::{self, Titles},
+    metadata::Titles,
     postgres::{PostgresStorage, PostgresTimelineStore},
     sqlite::{LaunchKeyInput, error, record_launch_key},
 };
@@ -28,7 +28,6 @@ use dim_agent_types::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rutis::Ctx;
 use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::{HostDispatch, host_key};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
@@ -1438,7 +1437,7 @@ pub struct SessionStore {
     binding: Arc<TimelineStoreBinding>,
     /// The file steps on the Session's resource node: Session files and the
     /// command output a delete removes.
-    files: files::SessionFiles,
+    files: files::Files,
     /// Title metadata (S5b): its one writer.
     pub(super) titles: Titles,
     /// Serializes output ownership across Sessions: a delete's shared-owner
@@ -1454,13 +1453,6 @@ pub struct SessionStore {
     /// mid-removal leaves a partly deleted directory, which the same removal
     /// removes again.
     deleting: Arc<Mutex<HashSet<PathBuf>>>,
-    /// The normalized directories a worktree creation is building now. A
-    /// creation registers its chosen directory under the ownership lock before
-    /// it builds there and holds it until its Session row is written or its
-    /// rollback hands the path over to a deletion, so a removal of the same
-    /// path meets this registration instead of deleting a worktree that is
-    /// still being created.
-    creating: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 /// A path a removal registered as being deleted. The removal's own task owns
@@ -1469,6 +1461,13 @@ pub struct SessionStore {
 struct Deleting {
     store: SessionStore,
     path: PathBuf,
+}
+
+/// A worktree removal's outcome: the store checks, or the caller's deletion
+/// step, which keeps its own error category.
+pub(crate) enum RemovalError<E> {
+    Store(AgentError),
+    Step(E),
 }
 
 impl Drop for Deleting {
@@ -1481,44 +1480,10 @@ impl Drop for Deleting {
     }
 }
 
-/// A directory a creation registered as being built. The creation's own task
-/// owns this: dropping it is what clears the path, so a caller that stops
-/// waiting for the creation does not clear it before the creation is over.
-pub(crate) struct WorktreeCreation {
-    store: SessionStore,
-    path: PathBuf,
-    /// Whether the rollback's removal took this registration over as the
-    /// path's deletion registration. A registration ends once, so the drop
-    /// that follows the hand-over cannot clear a registration another
-    /// creation made for the same path.
-    handed_over: bool,
-}
-
-impl std::fmt::Debug for WorktreeCreation {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("WorktreeCreation")
-            .field("path", &self.path)
-            .finish()
-    }
-}
-
-impl Drop for WorktreeCreation {
-    fn drop(&mut self) {
-        if self.handed_over {
-            return;
-        }
-        self.store
-            .creating
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.path);
-    }
-}
-
 /// A Session's verified subtree in one recorded worktree. The association
 /// survives close, is removed by deletion, and is not copied by a fork.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorktreeUsage {
     pub session_id: String,
     pub subtree: PathBuf,
@@ -1527,7 +1492,8 @@ pub struct WorktreeUsage {
 /// A recorded worktree directory and the time its last association was
 /// written or removed. `None` is a store that recorded the directory before
 /// the column existed; the time is advisory, not a proof of use.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorktreeDirectoryRecord {
     pub directory: WorktreeDirectory,
     pub last_used_at_ms: Option<i64>,
@@ -1536,7 +1502,8 @@ pub struct WorktreeDirectoryRecord {
 /// The directory a Session creation records in its own transaction, with the
 /// subtree the new Session starts in and the canonical source workspace the
 /// creation started from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreparedWorktree {
     pub directory: WorktreeDirectory,
     pub subtree: PathBuf,
@@ -1556,14 +1523,15 @@ pub struct WorktreeOrigin {
     pub source: PathBuf,
 }
 
+#[rutis::service(name = "store")]
 impl SessionStore {
     /// `ctx` is SessionStore's own context, from which each file step reads
     /// the node's FileStorage; `files_root` is the FileStorage root of the
     /// database directory.
+    #[rutis::service(skip)]
     pub fn new(db: Arc<SqliteStorage>, ctx: Ctx, files_root: usize) -> Self {
         let timeline = SqliteTimelineStore::new(db.clone());
-        let files =
-            files::SessionFiles::new(db, ctx.clone(), files_root, timeline.sweep_files.clone());
+        let files = files::Files::new(db, ctx.clone(), files_root, timeline.sweep_files.clone());
         Self::assemble(SessionBackend::Sqlite(timeline), files, ctx)
     }
 
@@ -1574,17 +1542,12 @@ impl SessionStore {
         root: usize,
     ) -> Self {
         let timeline = PostgresTimelineStore::new(pg.clone());
-        let files = files::SessionFiles::with_postgres(
-            local,
-            pg,
-            ctx.clone(),
-            root,
-            timeline.sweep_files.clone(),
-        );
+        let files =
+            files::Files::with_postgres(local, pg, ctx.clone(), root, timeline.sweep_files.clone());
         Self::assemble(SessionBackend::Postgres(timeline), files, ctx)
     }
 
-    fn assemble(backend: SessionBackend, files: files::SessionFiles, ctx: Ctx) -> Self {
+    fn assemble(backend: SessionBackend, files: files::Files, ctx: Ctx) -> Self {
         let binding = TimelineStoreBinding::new(match &backend {
             SessionBackend::Sqlite(store) => store.clone(),
             SessionBackend::Postgres(store) => store.clone(),
@@ -1598,20 +1561,22 @@ impl SessionStore {
             titles,
             ownership: Arc::new(tokio::sync::Mutex::new(())),
             deleting: Arc::new(Mutex::new(HashSet::new())),
-            creating: Arc::new(Mutex::new(HashSet::new())),
         }
     }
+    #[rutis::service(skip)]
     pub fn timeline_store(&self) -> Arc<TimelineStoreBinding> {
         self.binding.clone()
     }
 
     #[cfg(feature = "testing")]
+    #[rutis::service(skip)]
     pub fn file_writer_generation(&self) -> &str {
         self.files.generation()
     }
 
     /// Native query counters for product-flow verification.
     #[cfg(feature = "testing")]
+    #[rutis::service(skip)]
     pub fn timeline_diagnostics(&self) -> &SqliteTimelineStore {
         match &self.backend {
             SessionBackend::Sqlite(timeline) => timeline,
@@ -1681,6 +1646,7 @@ impl SessionStore {
     /// Writes the Session's reply language into its config record as one JSON
     /// member; the rest of the record is unchanged. A missing Session is
     /// `Closed`.
+    #[rutis::service(skip)]
     pub async fn set_session_tool_mode(
         &self,
         session_id: &str,
@@ -1798,6 +1764,7 @@ impl SessionStore {
     /// ADR 013 D2: records `path` as output owned by `session_id` before the
     /// tool result hands it to the model. A repeated path is a no-op; a
     /// missing Session fails.
+    #[rutis::service(skip)]
     pub async fn register(&self, session_id: &str, path: PathBuf) -> Result<()> {
         self.files
             .register(session_id.to_owned(), path)
@@ -1806,6 +1773,7 @@ impl SessionStore {
     }
     /// ADR 013 D3: whether `session_id` owns the resolved `path` through
     /// either ownership table.
+    #[rutis::service(skip)]
     pub async fn owns(&self, session_id: &str, path: PathBuf) -> Result<bool> {
         self.files
             .owns(session_id.to_owned(), path)
@@ -1814,6 +1782,7 @@ impl SessionStore {
     }
     /// ADR 013 D3: the Session file directories and output paths the Session
     /// owns.
+    #[rutis::service(skip)]
     pub async fn owned_paths(&self, session_id: &str) -> Result<Vec<PathBuf>> {
         self.files
             .owned_paths(session_id.to_owned())
@@ -2001,7 +1970,7 @@ impl SessionStore {
         config: &SessionConfig,
         agent_id: &str,
         protocol_version: u32,
-        leader: Option<&str>,
+        leader: Option<String>,
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
     ) -> Result<()> {
@@ -2010,7 +1979,7 @@ impl SessionStore {
             config,
             agent_id,
             protocol_version,
-            leader,
+            leader.as_deref(),
             origin,
             worktree,
             None,
@@ -2310,7 +2279,7 @@ impl SessionStore {
                     )
                     .map_err(error)?;
                 if used {
-                    return Err(AgentError::InvalidInput(
+                    return Err(AgentError::InUse(
                         "the worktree directory still has Session associations".into(),
                     ));
                 }
@@ -2340,62 +2309,74 @@ impl SessionStore {
         directory: WorktreeDirectory,
         remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
     ) -> Result<bool> {
-        self.remove_registered_worktree(directory, None, remove)
-            .await
+        match self.remove_worktree_with(directory, remove).await {
+            Ok(removed) => Ok(removed),
+            Err(RemovalError::Store(error)) => Err(error),
+            Err(RemovalError::Step(error)) => Err(error),
+        }
     }
 
-    /// Removes the worktree a failed creation built, as its rollback: inside
-    /// the ownership lock this removal takes the creation's own registration
-    /// over as the path's deletion registration, so neither a creation nor a
-    /// removal registers that path in between. Otherwise the same as
-    /// [`Self::remove_worktree`].
-    pub(crate) async fn remove_created_worktree(
+    /// The same removal with the caller's deletion step keeping its own error
+    /// category. ManagedWorktrees uses this to answer `worktree_git_failed` and
+    /// `worktree_interrupted` instead of folding them into the store error.
+    pub(crate) async fn remove_worktree_with<E, F>(
         &self,
         directory: WorktreeDirectory,
-        creation: WorktreeCreation,
-        remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
-    ) -> Result<bool> {
-        self.remove_registered_worktree(directory, Some(creation), remove)
-            .await
-    }
-
-    async fn remove_registered_worktree(
-        &self,
-        directory: WorktreeDirectory,
-        creation: Option<WorktreeCreation>,
-        remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
-    ) -> Result<bool> {
-        let repository = stored_worktree_path(&directory.repository)?.to_owned();
-        let root = stored_worktree_path(&directory.root)?.to_owned();
+        remove: F,
+    ) -> std::result::Result<bool, RemovalError<E>>
+    where
+        E: Send + 'static,
+        F: FnOnce(PathBuf) -> BoxFuture<'static, std::result::Result<(), E>> + Send + 'static,
+    {
+        let repository =
+            stored_worktree_path(&directory.repository).map_err(RemovalError::Store)?;
+        let root = stored_worktree_path(&directory.root).map_err(RemovalError::Store)?;
+        let repository = repository.to_owned();
+        let root = root.to_owned();
         let path = PathBuf::from(&root);
         let store = self.clone();
         tokio::spawn(async move {
             let deleting = {
                 let _ownership = store.ownership.lock().await;
-                if !store.worktree_usages(directory).await?.is_empty() {
-                    return Err(AgentError::InvalidInput(
+                if !store
+                    .worktree_usages(directory)
+                    .await
+                    .map_err(RemovalError::Store)?
+                    .is_empty()
+                {
+                    return Err(RemovalError::Store(AgentError::InUse(
                         "the worktree directory still has Session associations".into(),
-                    ));
-                }
-                let sessions = store.sessions_under_workspace(&path).await?;
-                if let Some(session) = sessions.first() {
-                    return Err(AgentError::InvalidInput(format!(
-                        "Session {session} uses this worktree"
                     )));
                 }
-                match creation {
-                    Some(creation) => store.begin_deletion_of_creation(creation),
-                    None => store.begin_deletion(&path).await?,
+                let sessions = store
+                    .sessions_under_workspace(&path)
+                    .await
+                    .map_err(RemovalError::Store)?;
+                if let Some(session) = sessions.first() {
+                    return Err(RemovalError::Store(AgentError::InUse(format!(
+                        "Session {session} uses this worktree"
+                    ))));
                 }
+                store
+                    .begin_deletion(&path)
+                    .await
+                    .map_err(RemovalError::Store)?
             };
-            remove(path).await?;
+            remove(path).await.map_err(RemovalError::Step)?;
             let _ownership = store.ownership.lock().await;
-            let removed = store.forget_worktree(repository, root).await?;
+            let removed = store
+                .forget_worktree(repository, root)
+                .await
+                .map_err(RemovalError::Store)?;
             drop(deleting);
             Ok(removed)
         })
         .await
-        .map_err(|error| AgentError::Storage(format!("the removal task failed: {error}")))?
+        .map_err(|error| {
+            RemovalError::Store(AgentError::Storage(format!(
+                "the removal task failed: {error}"
+            )))
+        })?
     }
 
     /// Removes an unregistered directory: the ownership lock is held for the
@@ -2430,14 +2411,14 @@ impl SessionStore {
                     .iter()
                     .find(|record| record.directory.root.starts_with(&path))
                 {
-                    return Err(AgentError::InvalidInput(format!(
+                    return Err(AgentError::InUse(format!(
                         "{} is a recorded worktree directory; remove it by task id",
                         record.directory.root.display()
                     )));
                 }
                 let sessions = store.sessions_under_workspace(&path).await?;
                 if let Some(session) = sessions.first() {
-                    return Err(AgentError::InvalidInput(format!(
+                    return Err(AgentError::InUse(format!(
                         "Session {session} uses {}",
                         path.display()
                     )));
@@ -2457,25 +2438,15 @@ impl SessionStore {
     /// registration are one step for every operation that looks at the same
     /// lock. A path that is itself, above or below a path already being
     /// removed is refused, which also refuses a second removal of the same
-    /// worktree, and so is one a creation registered as being built.
+    /// worktree.
     async fn begin_deletion(&self, path: &Path) -> Result<Deleting> {
         let path = normalized(path).await;
         let mut deleting = self
             .deleting
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let creating = self
-            .creating
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(other) = creating.iter().find(|other| overlaps(other, &path)) {
-            return Err(AgentError::InvalidInput(format!(
-                "{} is being created",
-                other.display()
-            )));
-        }
         if let Some(other) = deleting.iter().find(|other| overlaps(other, &path)) {
-            return Err(AgentError::InvalidInput(format!(
+            return Err(AgentError::InUse(format!(
                 "{} is being removed",
                 other.display()
             )));
@@ -2485,30 +2456,6 @@ impl SessionStore {
             store: self.clone(),
             path,
         })
-    }
-
-    /// Registers `creation`'s path as being deleted in the same lock hold that
-    /// ends the creation's own registration. The caller holds the ownership
-    /// lock, so no creation or removal registers this path in between: it is
-    /// registered as being created until this call and as being deleted from
-    /// before the creation's registration ends until the returned guard drops.
-    fn begin_deletion_of_creation(&self, mut creation: WorktreeCreation) -> Deleting {
-        let path = creation.path.clone();
-        let mut deleting = self
-            .deleting
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut creating = self
-            .creating
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        creation.handed_over = true;
-        creating.remove(&path);
-        deleting.insert(path.clone());
-        Deleting {
-            store: self.clone(),
-            path,
-        }
     }
 
     /// Refuses a workspace or root that a removal is deleting now. The caller
@@ -2524,39 +2471,12 @@ impl SessionStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match deleting.iter().find(|other| overlaps(other, &path)) {
-            Some(other) => Err(AgentError::InvalidInput(format!(
+            Some(other) => Err(AgentError::InUse(format!(
                 "{} is being removed",
                 other.display()
             ))),
             None => Ok(()),
         }
-    }
-
-    /// Registers the worktree directory a creation selected, until the returned
-    /// guard drops. This call takes the ownership lock, the same lock a removal
-    /// registers under, so a path seen as free cannot be registered by a
-    /// removal before this creation records what it does with it. A path a
-    /// removal is deleting, or one another creation registered, is refused.
-    pub(crate) async fn begin_worktree_creation(&self, path: &Path) -> Result<WorktreeCreation> {
-        let path = normalized(path).await;
-        let _ownership = self.ownership.lock().await;
-        self.reject_deletion(&path).await?;
-        let mut creating = self
-            .creating
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(other) = creating.iter().find(|other| overlaps(other, &path)) {
-            return Err(AgentError::InvalidInput(format!(
-                "{} is being created",
-                other.display()
-            )));
-        }
-        creating.insert(path.clone());
-        Ok(WorktreeCreation {
-            store: self.clone(),
-            path,
-            handed_over: false,
-        })
     }
 
     /// Lists the Session associations of a recorded directory. An unknown
@@ -2595,25 +2515,34 @@ impl SessionStore {
     /// The managed-worktree creation each of the given Sessions recorded: its
     /// directory and the canonical source workspace it started from. Only a
     /// managed creation records a source, so a Session without one has no
-    /// origin. The read walks the partial index over recorded sources and
-    /// honors `cancel`.
+    /// origin. The read walks the partial index over recorded sources.
+    /// `cancelled` is called once when the read starts; when what it returns
+    /// settles, or fails, the SQL is interrupted and `Cancelled` returns once
+    /// the SQL has ended. A caller that never stops the read returns something
+    /// that never settles. A dropped call stops the read too.
     pub async fn worktree_origins(
         &self,
         sessions: &[String],
-        cancel: &tokio_util::sync::CancellationToken,
+        cancelled: dim_agent_capabilities::host::CancelledFn,
     ) -> Result<Vec<WorktreeOrigin>> {
         if sessions.is_empty() {
             return Ok(Vec::new());
         }
-        let sqlite = match &self.backend {
-            SessionBackend::Postgres(t) => return t.db.worktree_origins(sessions, cancel).await,
-            SessionBackend::Sqlite(t) => &t.db,
-        };
-        let sessions = serde_json::to_string(sessions).map_err(error)?;
-        let cancel = cancel.clone();
-        sqlite
-            .run_read_cancellable(cancel, move |connection| {
-                connection
+        let token = tokio_util::sync::CancellationToken::new();
+        let _cancel_on_drop = token.clone().drop_guard();
+        let cancel = &token;
+        dim_agent_capabilities::host::call_until_cancelled(cancelled, token.clone(), async move {
+            let sqlite = match &self.backend {
+                SessionBackend::Postgres(t) => {
+                    return t.db.worktree_origins(sessions, cancel).await;
+                }
+                SessionBackend::Sqlite(t) => &t.db,
+            };
+            let sessions = serde_json::to_string(sessions).map_err(error)?;
+            let cancel = cancel.clone();
+            sqlite
+                .run_read_cancellable(cancel, move |connection| {
+                    connection
                     .prepare(
                         "SELECT session_id, repository, root, source_cwd FROM session_worktrees \
                          WHERE session_id IN (SELECT value FROM json_each(?1)) \
@@ -2632,8 +2561,10 @@ impl SessionStore {
                     .map_err(error)?
                     .collect::<rusqlite::Result<_>>()
                     .map_err(error)
-            })
-            .await
+                })
+                .await
+        })
+        .await
     }
 }
 
@@ -2681,7 +2612,7 @@ fn config_cwd(config: &str) -> Option<PathBuf> {
 }
 
 /// The Session directory, the `sessionFiles` service and the
-/// `sessionMetadata` service. Session files live below the FileStorage root
+/// `store` title operations. Session files live below the FileStorage root
 /// `files_root`, which is the database directory.
 pub struct SessionStorePlugin {
     pub(crate) postgres: Option<Arc<PostgresStorage>>,
@@ -2728,9 +2659,6 @@ impl DynPlugin for SessionStorePlugin {
             })?;
             files.start();
             ctx.provide_as::<SessionStore>(store.clone())?;
-            let binding = Arc::new(super::Store(store.clone()));
-            ctx.provide_as::<super::Store>(binding.clone())?;
-            ctx.provide_at(host_key("store"), binding as Arc<dyn HostDispatch>)?;
             let associations = store.clone();
             ctx.provide_as::<WorktreeAssociations>(Arc::new(WorktreeAssociations::new(Arc::new(
                 move |request: WorktreeAssociation| {
@@ -2750,17 +2678,7 @@ impl DynPlugin for SessionStorePlugin {
                 },
             ))))?;
             let binding = Arc::new(SessionFiles(Arc::new(files)));
-            ctx.provide_at(
-                host_key("sessionFiles"),
-                binding.clone() as Arc<dyn HostDispatch>,
-            )?;
             ctx.provide_as::<SessionFiles>(binding)?;
-            let metadata = Arc::new(metadata::SessionMetadataService(store));
-            ctx.provide_as::<metadata::SessionMetadataService>(metadata.clone())?;
-            ctx.provide_at(
-                host_key("sessionMetadata"),
-                metadata as Arc<dyn HostDispatch>,
-            )?;
             Ok(Effect::Done)
         })
     }
