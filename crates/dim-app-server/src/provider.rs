@@ -3767,8 +3767,10 @@ impl std::fmt::Debug for ProviderRouteCell {
 
 /// Resolves the context model of a request whose adopted selection predates the
 /// route fact: for the one model that can replay provider output, it reads the
-/// Provider record's live route so counting and sending judge one route. Every
-/// other request goes to the inner resolver.
+/// Provider record's live route and applies the same adopted-route check the
+/// sending side does before any window facts exist. A selection without the
+/// fact is admitted on the live route, so counting and sending judge one route.
+/// Every other request goes to the inner resolver.
 pub struct RouteContextModel {
     inner: Arc<dyn ResolveContextModel>,
     routes: ProviderRouteCell,
@@ -3799,8 +3801,15 @@ impl ResolveContextModel for RouteContextModel {
                     .official_route(&request.provider_id, &request.model_id, &cancel)
                     .await
             {
+                let route = admitted_route(
+                    adopted_route(
+                        request.metadata.as_ref(),
+                        request.capability_snapshot.as_ref(),
+                    ),
+                    live,
+                )?;
                 return dim_agent_capabilities::context_model::window_facts_for_request(
-                    &request, live,
+                    &request, route,
                 );
             }
             self.inner.resolve(request, cancel).await

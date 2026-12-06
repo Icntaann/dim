@@ -1112,7 +1112,7 @@ pub struct RequestMetadata {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::optional_non_null"
     )]
-    pub web_search: Option<bool>,
+    pub web_search: NonNullBool,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

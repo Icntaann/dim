@@ -1,5 +1,23 @@
 use super::*;
-use dim_app_server::provider::{ManagementPageRequest, ModelQuery, UpdateReplyKind};
+use dim_agent_capabilities::{
+    adapters::{DefaultPrepareModelPlugin, MockTools},
+    compaction_settings::{CompactionContextModel, CompactionSettingsCell},
+    context_model::ProductContextModel,
+    defaults,
+    history::HistoryRenderer,
+    host::{HostFuture, IdentityContext, ModelDriver, ModelStream, PrepareContextHost},
+    summary_strategy::ProductSummaryStrategyConfig,
+};
+use dim_agent_runtime::{
+    AgentBuilder, AgentConfig, ConfigureUpdate, Feature, SessionConfig, SessionLines,
+    testing::{MinimalHost, chain_events},
+};
+use dim_agent_types::{
+    EventKind, InputMode, MessagePart, ModelOutputOutcome, ProviderResponseOutput, TurnOutcome,
+};
+use dim_app_server::provider::{
+    ManagementPageRequest, ModelQuery, ProviderRouteCell, RouteContextModel, UpdateReplyKind,
+};
 
 #[tokio::test]
 async fn indexed_names_match_full_catalog_across_pages_and_enrichment() {
@@ -2367,4 +2385,431 @@ async fn an_upgraded_selection_resolves_on_an_unchanged_route() {
     assert_eq!(*kind, HostErrorKind::InvalidRequest, "{error:?}");
     assert_eq!(message, "Model route changed; select the model again");
     drop(root);
+}
+
+struct DriftTurnModel {
+    calls: Arc<Mutex<Vec<(Arc<ModelRequest>, ModelConnection)>>>,
+    record: ProviderResponseOutput,
+}
+
+impl ModelDriver for DriftTurnModel {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        Box::pin(async move {
+            let first = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push((request, connection));
+                calls.len() == 1
+            };
+            let mut chunks = vec![Ok(ModelChunk::MessageStart {
+                message_id: "reply".into(),
+            })];
+            if first {
+                chunks.push(Ok(ModelChunk::ProviderResponse(self.record.clone())));
+            }
+            let text = if first { "first" } else { "next" };
+            chunks.push(Ok(ModelChunk::Text(text.into())));
+            chunks.push(Ok(ModelChunk::TextEnd));
+            chunks.push(Ok(ModelChunk::Content(vec![MessagePart::Text {
+                provider_metadata: None,
+                text: text.into(),
+                start_time: None,
+                end_time: None,
+            }])));
+            chunks.push(Ok(ModelChunk::MessageStop {
+                message_id: "reply".into(),
+                reason: ModelStopReason::EndTurn,
+            }));
+            Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+        })
+    }
+}
+
+/// The product's in-process model stack over a Provider owner of the test's
+/// own: the real `ProviderPlugin`, the compaction decorator around
+/// `RouteContextModel`, and the summary strategy. The route cell is bound to
+/// the owner's live read, as the process row binds it.
+async fn drift_turn_host(
+    home: &Path,
+    calls: Arc<Mutex<Vec<(Arc<ModelRequest>, ModelConnection)>>>,
+    record: ProviderResponseOutput,
+) -> (MinimalHost, Arc<ProviderService>) {
+    let root = home.to_path_buf();
+    let database = home.join("native.sqlite");
+    let routes = ProviderRouteCell::default();
+    let context = Arc::new(CompactionContextModel::new(
+        Arc::new(RouteContextModel::new(
+            Arc::new(ProductContextModel),
+            routes.clone(),
+        )),
+        CompactionSettingsCell::default(),
+    ));
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    defaults::install_compaction(
+        &mut builder,
+        context,
+        ProductSummaryStrategyConfig::default(),
+    );
+    defaults::tool_host(&mut builder, Arc::new(MockTools));
+    defaults::install_with_process_model(&mut builder);
+    builder
+        .plugin(move |_| {
+            Ok(Box::new(FileStoragePlugin::new(vec![root.clone()])) as Box<dyn DynPlugin>)
+        })
+        .plugin(move |_| {
+            Ok(Box::new(SqliteStoragePlugin::new(database.clone())) as Box<dyn DynPlugin>)
+        })
+        .plugin(|_| {
+            Ok(Box::new(
+                dim_app_server::methods::ManagementMethodsPlugin::typed(&dim_app_server::catalog())
+                    .unwrap(),
+            ) as Box<dyn DynPlugin>)
+        })
+        .plugin(|_| Ok(Box::new(ManagedProvidersPlugin::new(None)) as Box<dyn DynPlugin>))
+        .plugin(|_| {
+            Ok(Box::new(
+                dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap(),
+            ) as Box<dyn DynPlugin>)
+        })
+        .plugin(|_| {
+            Ok(
+                Box::new(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap())
+                    as Box<dyn DynPlugin>,
+            )
+        })
+        .plugin(|_| Ok(Box::new(ProviderPlugin::new(&names()).unwrap()) as Box<dyn DynPlugin>));
+    let host = MinimalHost::start_with(&builder, move |root, _| {
+        let driver: Arc<dyn ModelDriver> = Arc::new(DriftTurnModel { calls, record });
+        root.provide(ModelHost(driver))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let provider = host.root().get::<ProviderService>().unwrap();
+    let owner = provider.clone();
+    routes.set(Arc::new(move |provider_id, model_id, cancel| {
+        let owner = owner.clone();
+        Box::pin(async move { owner.official_route(&provider_id, &model_id, &cancel).await })
+    }));
+    (host, provider)
+}
+
+fn route_fact(selection: &dim_agent_types::ModelSelection) -> Option<bool> {
+    selection
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.extensions.get("providerWebSearch"))
+        .and_then(Value::as_bool)
+}
+
+fn budget_events(events: &[Arc<dim_agent_types::AgentEvent>]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(&event.kind, EventKind::ContextBudget(_)))
+        .count()
+}
+
+fn compaction_starts(events: &[Arc<dim_agent_types::AgentEvent>]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(&event.kind, EventKind::ContextCompactionStart(_)))
+        .count()
+}
+
+/// A static record edited after adoption is refused before counting,
+/// compaction or a model call; selecting again counts the record and hands it
+/// back on the official connection.
+#[tokio::test]
+async fn a_drifted_static_route_stops_before_budgeting_and_replays_after_reselecting() {
+    async fn create_static(
+        provider: &Arc<ProviderService>,
+        id: &str,
+        base: &str,
+        window: u64,
+        cancel: &CancellationToken,
+    ) {
+        let mut config = input(id, base, StaticAuth::Anonymous, None, "drift-turn", 100);
+        config.connection.driver_kind = "openai-responses".into();
+        config.models = Vec::new();
+        provider.create(config, cancel).await.unwrap();
+        let version = provider
+            .management(id.into(), None, cancel)
+            .await
+            .unwrap()
+            .providers[0]
+            .info
+            .version
+            .unwrap();
+        let mut entry = model("deepseek-flash", 100);
+        entry.capabilities.context_window = Some(window);
+        provider
+            .create_model(id.into(), version, entry, cancel)
+            .await
+            .unwrap();
+    }
+
+    async fn selection(
+        provider: &Arc<ProviderService>,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> dim_agent_types::ModelSelection {
+        provider
+            .configuration(
+                Some(ModelId {
+                    provider_id: id.into(),
+                    model_id: "deepseek-flash".into(),
+                }),
+                None,
+                ModelPreferences::default(),
+                cancel,
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn edit_endpoint(
+        provider: &Arc<ProviderService>,
+        id: &str,
+        base: &str,
+        cancel: &CancellationToken,
+    ) {
+        let version = provider
+            .management(id.into(), None, cancel)
+            .await
+            .unwrap()
+            .providers[0]
+            .info
+            .version
+            .unwrap();
+        provider
+            .update(
+                id.into(),
+                version,
+                serde_json::from_value(json!({"enabled": false, "baseUrl": base})).unwrap(),
+                cancel,
+            )
+            .await
+            .unwrap();
+        let version = provider
+            .management(id.into(), None, cancel)
+            .await
+            .unwrap()
+            .providers[0]
+            .info
+            .version
+            .unwrap();
+        provider
+            .update(
+                id.into(),
+                version,
+                serde_json::from_value(json!({"enabled": true})).unwrap(),
+                cancel,
+            )
+            .await
+            .unwrap();
+    }
+
+    const OFFICIAL: &str = "00000000-0000-4000-8000-000000004001";
+    const DRIFTED: &str = "00000000-0000-4000-8000-000000004002";
+    let home = temp_home("drift-turn");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let record = replay_record();
+    let (host, provider) = drift_turn_host(&home, calls.clone(), record.clone()).await;
+    let cancel = CancellationToken::new();
+    create_static(
+        &provider,
+        OFFICIAL,
+        "https://api.deepseek.com",
+        32_000,
+        &cancel,
+    )
+    .await;
+    create_static(
+        &provider,
+        DRIFTED,
+        "https://api.deepseek.com/v1",
+        4_000,
+        &cancel,
+    )
+    .await;
+
+    let official = selection(&provider, OFFICIAL, &cancel).await;
+    assert_eq!(route_fact(&official), Some(true));
+    let session = host
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    session
+        .configure(
+            ConfigureUpdate {
+                sources: Vec::new(),
+                model: Some(official),
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    session
+        .submit("first".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "the first turn calls the model once");
+        assert!(
+            replay_send_route(&calls[0].1, "deepseek-flash"),
+            "the first turn runs on the official connection"
+        );
+    }
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let stored = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ModelContent(data) => data.response_output.clone(),
+            _ => None,
+        })
+        .expect("the first turn stores its record");
+    assert_eq!(stored, record, "the stored record is the driver's");
+
+    let drifted = selection(&provider, DRIFTED, &cancel).await;
+    assert_eq!(route_fact(&drifted), Some(false));
+    session
+        .configure(
+            ConfigureUpdate {
+                sources: Vec::new(),
+                model: Some(drifted),
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    edit_endpoint(&provider, DRIFTED, "https://api.deepseek.com", &cancel).await;
+
+    let before = chain_events(&session, "main", ..).await.unwrap();
+    let (budgets_before, starts_before) = (budget_events(&before), compaction_starts(&before));
+    let calls_before = calls.lock().unwrap().len();
+    session
+        .submit("after the edit".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        calls_before,
+        "the drifted route never reaches the model"
+    );
+    let after = chain_events(&session, "main", ..).await.unwrap();
+    assert_eq!(
+        budget_events(&after),
+        budgets_before,
+        "the drifted route records no context budget"
+    );
+    assert_eq!(
+        compaction_starts(&after),
+        starts_before,
+        "the drifted route starts no compaction"
+    );
+    let failed = after
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ModelOutputEnd(data) => match &data.outcome {
+                ModelOutputOutcome::Failed { error, .. } => Some(error.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the drifted turn fails before a model call");
+    assert!(
+        failed.contains("Model route changed; select the model again"),
+        "{failed}"
+    );
+    let ended = after
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnEnd(data) => Some(data.outcome.clone()),
+            _ => None,
+        })
+        .expect("the turn ends");
+    assert!(
+        matches!(&ended, TurnOutcome::Failed { error } if error.contains("Model route changed")),
+        "{ended:?}"
+    );
+
+    let official = selection(&provider, OFFICIAL, &cancel).await;
+    assert_eq!(route_fact(&official), Some(true));
+    session
+        .configure(
+            ConfigureUpdate {
+                sources: Vec::new(),
+                model: Some(official),
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    session
+        .submit("after the reselect".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            calls_before + 1,
+            "the reselected turn makes one model call"
+        );
+        let (request, connection) = calls.last().unwrap();
+        assert!(
+            replay_send_route(connection, "deepseek-flash"),
+            "the reselected turn runs on the official connection"
+        );
+        let assistant = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            .expect("the earlier answer is in the request");
+        assert_eq!(
+            assistant.response_output.as_ref(),
+            Some(&record),
+            "the official connection hands the record back"
+        );
+    }
+    let after_reselect = chain_events(&session, "main", ..).await.unwrap();
+    assert_eq!(
+        compaction_starts(&after_reselect),
+        starts_before,
+        "counting the record stays below the official window's trigger"
+    );
+    let budget = after_reselect
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ContextBudget(data) => Some(data.estimated_input_tokens),
+            _ => None,
+        })
+        .expect("the reselected turn records its budget");
+    let record_tokens = serde_json::to_vec(&record).unwrap().len() as f64 / 4.;
+    assert!(
+        budget > record_tokens,
+        "the budget counts the replay record: {budget} <= {record_tokens}"
+    );
+    host.close().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
 }

@@ -129,11 +129,14 @@ selection records the route fact it was adopted on in its internal metadata
 (`providerWebSearch`); a later edit that changes the record's route fact (its
 base URL, headers or a credential header) is refused when the Session's request
 resolves, with the existing route-change error, until the model is selected
-again. An edit that leaves the route fact alone resolves as before. A selection
-saved before the fact existed has no `providerWebSearch`, so it is admitted on
-the record's live route: an unchanged route resolves its ordinary turn, and the
-count reads that same live route. Selecting the model again records the fact,
-and a later route edit is refused.
+again. The context model the host resolves for that request applies the same
+admission check before it builds the window facts, so a drifted record is
+refused before any context budget is counted or auto-compaction starts. An
+edit that leaves the route fact alone resolves as before. A selection saved
+before the fact existed has no `providerWebSearch`, so it is admitted on the
+record's live route: an unchanged route resolves its ordinary turn, and the
+context model and the sending connection read that same live route. Selecting
+the model again records the fact, and a later route edit is refused.
 
 When a message carries a record, the context budget counts the larger of its
 plain content bytes and the record's compact JSON bytes only when that request

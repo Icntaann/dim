@@ -386,3 +386,40 @@ void panel;
     ...files, ...promptFixtures, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, uiFixture], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr);
 });
+
+test('packed web-search switches reject null while omission and booleans compile', (t) => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'dim web search sdk '));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const npmCli = path.join(path.dirname(process.execPath), process.platform === 'win32'
+    ? 'node_modules/npm/bin/npm-cli.js' : '../lib/node_modules/npm/bin/npm-cli.js');
+  const packed = spawnSync(process.execPath, [npmCli, 'pack', path.join(root, 'npm'),
+    '--pack-destination', directory, '--offline', '--ignore-scripts', '--json'], { encoding: 'utf8' });
+  assert.equal(packed.status, 0, packed.stderr);
+  const archive = path.join(directory, JSON.parse(packed.stdout)[0].filename);
+  const packageRoot = path.join(directory, 'node_modules/dimcode');
+  mkdirSync(packageRoot, { recursive: true });
+  const extracted = spawnSync('tar', ['-xzf', archive, '--strip-components=1', '-C', packageRoot], { encoding: 'utf8' });
+  assert.equal(extracted.status, 0, extracted.stderr);
+  cpSync(path.join(root, 'runtime/node_modules/@arcships/rutis'),
+    path.join(directory, 'node_modules/@arcships/rutis'), { recursive: true });
+  const fixture = path.join(directory, 'web-search.mts');
+  writeFileSync(fixture, `
+import type { InputMessageData, RequestMetadata } from 'dimcode/branch-services.js';
+const inputOmitted: InputMessageData = {};
+const inputTrue: InputMessageData = { web_search: true };
+const inputFalse: InputMessageData = { web_search: false };
+// @ts-expect-error Rust rejects an explicit null.
+const inputNull: InputMessageData = { web_search: null };
+const metadataOmitted: RequestMetadata = {};
+const metadataTrue: RequestMetadata = { webSearch: true };
+const metadataFalse: RequestMetadata = { webSearch: false };
+// @ts-expect-error Rust rejects an explicit null.
+const metadataNull: RequestMetadata = { webSearch: null };
+void [inputOmitted, inputTrue, inputFalse, inputNull, metadataOmitted, metadataTrue, metadataFalse, metadataNull];
+`);
+  const compiler = path.join(root, 'runtime/node_modules/typescript/bin/tsc');
+  const checked = spawnSync(process.execPath, [compiler,
+    '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
+    fixture], { encoding: 'utf8' });
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+});

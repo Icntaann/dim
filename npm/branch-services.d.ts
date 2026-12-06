@@ -901,7 +901,7 @@ export type InputMessageData = {
    * The per-turn provider web-search switch this input asks for; absent
    * leaves the turn's current value.
    */
-  web_search?: boolean | null
+  web_search?: boolean
   handover?: InputHandover | null
 }
 
@@ -1224,7 +1224,7 @@ export type RequestMetadata = {
   /** Operator message position for this turn, or background when it has no operator input. */
   turnInput?: TurnInput | null
   /** The turn's provider web-search switch; absent means search is off. */
-  webSearch?: boolean | null
+  webSearch?: boolean
   sessionId?: string | null
   runId?: string | null
   traceId?: string | null
