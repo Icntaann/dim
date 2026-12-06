@@ -3169,10 +3169,9 @@ async fn finished_exec_pages_cover_tails_ended_lines_and_sparse_rows() {
             .into(),
         )
         .unwrap();
-    let mut published = timeline.watch();
     settled(
         "the orphan end publishes",
-        published.wait_for(|(sequence, closed)| *sequence >= orphan.sequence || *closed),
+        timeline.published(orphan.sequence),
     )
     .await
     .unwrap();

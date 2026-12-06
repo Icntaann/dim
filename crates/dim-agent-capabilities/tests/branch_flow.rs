@@ -14883,14 +14883,14 @@ async fn closing_after_create_dispatch_records_cancellation_not_failure() {
     let (_tree, dispatcher, root) = ports.lock().unwrap().take().unwrap();
     let closing = session.clone();
     dispatcher
-        .subscribe(
+        .listen(
             &root,
-            "close during create dispatch",
-            &["branch/create"],
-            move |_| {
+            "close during create dispatch".to_owned(),
+            vec!["branch/create".to_owned()],
+            Arc::new(move |_| {
                 drop(closing.close());
                 Box::pin(async { Ok(()) })
-            },
+            }),
         )
         .unwrap();
     let create = soon(session.branch("main".into(), 0, options("closed while opening"))).await;

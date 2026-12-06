@@ -9208,7 +9208,7 @@ impl DynPlugin for ExtensionWriterBranch {
                 tokio::select! {
                     _ = stop.cancelled() => {},
                     _ = async move {
-                        if !lifecycle.activated().await || lifecycle.branch_id() != "main" {
+                        if !lifecycle.activated().await || lifecycle.identity().branch_id != "main" {
                             return;
                         }
                         let drafts = events

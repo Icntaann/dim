@@ -502,7 +502,7 @@ impl TimelineTree {
             .nodes
             .get(id)
             .and_then(|node| match &*node.ready.borrow() {
-                Some(Ok(branch)) => Some(branch.dispatch_watch().borrow().sequence),
+                Some(Ok(branch)) => Some(branch.dispatch().sequence),
                 _ => None,
             })
             .ok_or_else(|| AgentError::UnknownBranch(id.into()))

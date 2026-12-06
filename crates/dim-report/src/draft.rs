@@ -223,7 +223,7 @@ impl Reports {
 
         match method.rsplit('.').next() {
             Some("prepare") => self.prepare(caller, value).await,
-            Some("plan") => self.plan(caller.id(), value).await,
+            Some("plan") => self.plan(caller.id(), value),
             Some("generate") => self.generate(caller.id(), params(value)?).await,
             Some("cancel") => self.cancel(caller.id(), params(value)?).await,
             _ => unreachable!("registered report method"),
