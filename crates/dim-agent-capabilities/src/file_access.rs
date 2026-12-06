@@ -26,7 +26,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// A canonical Git common directory and worktree root. This records a
 /// repository relationship, not permission, creation or deletion authority.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorktreeDirectory {
     pub repository: PathBuf,
     pub root: PathBuf,

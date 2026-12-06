@@ -767,6 +767,7 @@ fn declarations(root: &Path) -> Result<String> {
             "import('./plugin.js').FsEntryName",
         )
         .declared("serde_json::Value", "import('./plugin.js').BridgeJsonValue")
+        .declared("dim_app_server::protocol::SessionIds", "string[]")
         .declared("serde_json::Map", "import('./plugin.js').BridgeJsonObject")
         .declared(
             "dim_agent_types::PermissionPolicy",

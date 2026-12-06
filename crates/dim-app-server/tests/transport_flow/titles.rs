@@ -49,22 +49,49 @@ impl rutis::host::DynPlugin for MetadataConsumer {
     }
 }
 impl Metadata {
-    /// Starts a call with one request object: the reply future, or the
-    /// bridge error of a malformed call.
+    /// Starts a call: the reply future, or the bridge error of a malformed
+    /// call. The tests name the read `title` and pass request objects; the
+    /// generated `store` methods take positional arguments (#2564), so a
+    /// request object is spread into them here.
     fn start(&self, method: &str, request: Value) -> Reply {
+        let (method, args) = match method {
+            "title" => ("metadata", json!([request["sessionId"]])),
+            "setTitle" => {
+                let mut args = vec![
+                    request["sessionId"].clone(),
+                    request["expectedRevision"].clone(),
+                ];
+                if let Some(title) = request.get("title") {
+                    args.push(title.clone());
+                }
+                ("setTitle", Value::Array(args))
+            }
+            method => (method, json!([request])),
+        };
         self.0
             .get()
             .expect("a Session injected store")
-            .invoke(method, json!([request]).into())
+            .invoke(method, args.into())
     }
-    /// The reply envelope.
+    /// The reply envelope. A call the bridge refuses before it starts (the
+    /// generated service once its caller context is closing) is a failed
+    /// envelope with the bridge's code.
     async fn call(&self, method: &str, request: Value) -> Value {
-        envelope(self.start(method, request).unwrap()).await
+        match self.start(method, request) {
+            Ok(reply) => envelope(reply).await,
+            Err(error) => failure(&error),
+        }
     }
     /// Starts a call and awaits its envelope in a task of its own, as a
     /// client awaits a reply.
     fn spawn(&self, method: &str, request: Value) -> tokio::task::JoinHandle<Value> {
-        tokio::spawn(envelope(self.start(method, request).unwrap()))
+        let start = self.start(method, request);
+        tokio::spawn(async move {
+            match start {
+                Ok(reply) => envelope(reply).await,
+                Err(error) => failure(&error),
+            }
+        })
     }
     async fn read(&self, session: &str) -> Value {
         self.call("title", json!({"sessionId": session})).await
@@ -75,13 +102,29 @@ impl Metadata {
     }
 }
 /// Awaits a started call's reply future: the envelope.
+/// The reply as the tests read it: `{ok:true,value}` with `setTitle`'s new
+/// revision as `{revision}`, or `{ok:false,error:{code,message}}` with the
+/// thrown `MetadataError`'s code.
 async fn envelope(reply: rutis_bridge::session::Value) -> Value {
     match reply {
         rutis_bridge::session::Value::Reference(reply) if reply.is_future() => {
-            reply.wait_async().await.unwrap().json().unwrap()
+            match reply.wait_async().await {
+                Ok(value) => match value.json().unwrap() {
+                    Value::Number(revision) => ok(json!({"revision": revision})),
+                    value => ok(value),
+                },
+                Err(error) => failure(&error),
+            }
         }
         reply => panic!("store replies asynchronously: {:?}", reply.json()),
     }
+}
+/// A failed envelope: the error's code and its message without the thrown
+/// error's type name.
+fn failure(error: &rutis_bridge::session::Error) -> Value {
+    let message = error.to_string();
+    let message = message.strip_prefix("MetadataError: ").unwrap_or(&message);
+    json!({"ok": false, "error": {"code": error.code(), "message": message}})
 }
 fn set_request(session: &str, expected: u64, title: Value) -> Value {
     json!({"sessionId": session, "expectedRevision": expected, "title": title})
@@ -223,7 +266,6 @@ async fn set_title_commits_revisions_and_announces_each_commit_once() {
             "not_found"
         );
         for (method, request) in [
-            ("setTitle", json!({"sessionId": sid, "expectedRevision": 4})),
             (
                 "setTitle",
                 json!({"sessionId": sid, "expectedRevision": 4, "title": {"text": "x"}}),
@@ -489,7 +531,7 @@ async fn closing_settles_admitted_title_writes_and_refuses_later_ones() {
         )
         .await
         .expect("a call after closing starts fails at once");
-        assert_eq!(code(&late), "storage");
+        assert_eq!(code(&late), "unavailable");
         assert!(!running.is_finished() && !waiting.is_finished());
         assert!(!stopped.is_finished(), "shutdown waits for admitted writes");
 
@@ -503,7 +545,7 @@ async fn closing_settles_admitted_title_writes_and_refuses_later_ones() {
         let admitted = codes.iter().take_while(|code| *code == "not_found").count();
         assert!(admitted < codes.len(), "{codes:?}");
         assert!(
-            codes[admitted..].iter().all(|code| code == "storage"),
+            codes[admitted..].iter().all(|code| code == "unavailable"),
             "{codes:?}"
         );
         stopped.await.unwrap().unwrap();

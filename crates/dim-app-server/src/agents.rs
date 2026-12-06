@@ -1568,9 +1568,13 @@ impl AgentIndex {
         } else {
             closed.iter().cloned().collect()
         };
-        let mut page = store
-            .catalog(request, agent, version, hosts, excluded, cancel.clone())
-            .await?;
+        let mut page = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(AgentError::Cancelled("storage read".into()));
+            }
+            page = store.catalog(request, agent, version, hosts, excluded) => page?,
+        };
         for summary in &mut page.sessions {
             summary.closed = closed.contains(&summary.session.session_id);
             let Some((_, session)) = self.session(&summary.session.session_id) else {
@@ -1946,10 +1950,7 @@ impl AgentIndex {
                 tail: vec![],
             }],
         };
-        Ok(store
-            .query(&scope, &query.query, query.page.as_ref())
-            .await?
-            .result)
+        Ok(store.query(&scope, &query.query, query.page).await?.result)
     }
 
     fn event_timestamp(row: &QueryRow) -> u64 {

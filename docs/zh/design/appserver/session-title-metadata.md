@@ -1,6 +1,6 @@
 # SessionStore 标题元数据
 
-目标绑定为 `store.title` 和 `store.setTitle`。SessionTitle 与重命名调用方一起使用 `store`；旧的 `sessionMetadata` 服务已移除。下文的操作和生命周期就是 `store` 面的合同。
+目标绑定为 `store.metadata` 和 `store.setTitle`。SessionTitle 与重命名调用方一起使用 `store`；旧的 `sessionMetadata` 服务已移除。下文的操作和生命周期就是 `store` 面的合同。
 
 状态：已在路线图 S5b 实现（[#60](https://github.com/arcships/dim/issues/60)，[#96](https://github.com/arcships/dim/pull/96)），在 C6（[#49](https://github.com/arcships/dim/issues/49)，[#85](https://github.com/arcships/dim/pull/85)）之后；实现与本设计一致。评审细化了写入何时被接纳、卸载如何了结它（§6、D14）。需求：[SessionTitle](../plugins/SessionTitle.md) §2、§4 与 [A.2](../plugins/SessionTitle.md#a2-依赖的形状由所有者定义)。总览：[附录 B.2](../overview.md#b2-app-server-进程插件) 的 SessionStore 与 Rpc 行。范围：[ADR 002](../../adr/002-plugin-scope.md) 进程作用域，在既有 SessionStore 插件内，外加三个 Rpc 列表字段。使用方：SessionTitle。
 
@@ -9,7 +9,7 @@
 SessionStore 为每个 Session 保存一个标题和一个按 Session 计数的修订号。标题只能通过 `setTitle` 修改，这是一次带修订号检查的写入。每次变更提交后，SessionStore 在该 Session 的广播频道上宣布新标题（[C6](session-notices.md)），Rpc 在协议 v3 的 Session 列表里显示标题。
 
 - **数据。** 一个修订号计数（0 表示从未写过），以及无标题或标题 `{text, source}`，`source` 为 `auto` 或 `manual`。清除时保留计数，所以修订号不会重复。
-- **写入。** `setTitle {sessionId, expectedRevision, title | null}` 提交修订号 `expectedRevision + 1`，或者失败为 `conflict`、`not_found`、`storage`。调用即交接：除非 SessionStore 正在关闭，它在收到调用时接纳写入，并由自己了结；放弃调用只会丢掉回复。
+- **写入。** `setTitle(sessionId, expectedRevision, title?)` 提交修订号 `expectedRevision + 1`，或者失败为 `conflict`、`not_found`、`storage`。调用即交接：除非 SessionStore 正在关闭，它在收到调用时接纳写入，并由自己了结；放弃调用只会丢掉回复。
 - **通知。** 每次提交后发出 `{source: "SessionStore", kind: "title", data: {title, titleSource, titleRevision}}`，按提交顺序。
 - **列表。** 协议 v3 的 `session.summaries` 条目带 `title`、`titleSource`、`titleRevision`。
 - **绑定。** 进程服务 `store`（`title`、`setTitle`）由 SessionStore 提供，经既有服务目录到达 TypeScript，与 `sessions`、`settings` 相同。
@@ -24,7 +24,7 @@ SessionStore 为每个 Session 保存一个标题和一个按 Session 计数的�
  Session 作用域                          进程作用域（控制节点）
  ----------------------------           --------------------------------------------------------------
  SessionTitle（Session 部分）           SessionStore（既有插件）
-   inject 'store'                         store（HostDispatch）
+   inject 'store'                         store（生成服务）
      title ------------------------->       title    -> metadata()   ------------------+
      setTitle ---------------------->       setTitle -> set_title()                    |
                                                           |                            v
@@ -64,15 +64,16 @@ SessionStore 为每个 Session 保存一个标题和一个按 Session 计数的�
 
 `store`，进程作用域，只在控制节点，没有实例键，由 SessionStore 提供。
 
-| 方法 | 模式 | 请求 | 回复值 | 错误 |
-| --- | --- | --- | --- | --- |
-| `read` | async | `{sessionId}` | `{revision, title: {text, source} \| null}` | `not_found`、`storage` |
-| `setTitle` | async | `{sessionId, expectedRevision, title: {text, source: "auto" \| "manual"} \| null}` | `{revision}`：提交后的修订号 | `conflict`、`not_found`、`storage` |
+这两个方法就是 SessionStore 自己的 `#[rutis::service(name = "store")]` 方法：Rust 和其他语言调用同一个 `metadata` 与 `set_title`（#2564）。
 
-- 回复使用同一个信封：`{ok: true, value}` 或 `{ok: false, error: {code, message}}`，与 `settings` 相同。
-- 两个方法都不装载 Session。`read` 读取已提交的状态，不等待标题写入者（§5）。
-- `setTitle` 必须带 `title`；`null` 表示清除。缺少 `title` 的请求被拒绝，而不是当作清除，这样调用方的遗漏不会抹掉用户的标题。
-- 格式错误的调用（未知方法、不是恰好一个请求对象、未知字段、类型错误或缺字段）是桥接错误，与 `settings` 相同：这是调用方的编程错误，不是写入的结果。
+| 方法 | 模式 | 参数 | 回复 | 错误 |
+| --- | --- | --- | --- | --- |
+| `metadata` | async | `sessionId` | `{revision, title?: {text, source} \| null}` | `not_found`、`storage` |
+| `setTitle` | async | `sessionId, expectedRevision, title: {text, source: "auto" \| "manual"} \| null` | 提交后的修订号 | `conflict`、`not_found`、`storage` |
+
+- 失败时抛出 `MetadataError`，`code` 是 `conflict`、`not_found` 或 `storage`。
+- 两个方法都不装载 Session。`metadata` 读取已提交的状态，不等待标题写入者（§5）。
+- `setTitle` 里 `null` 表示清除。跨语言时这个参数可省略，省略也表示清除，所以只改名的调用方要显式传入标题。
 
 | 代码 | 何时 | 之后的状态 |
 | --- | --- | --- |
@@ -80,10 +81,11 @@ SessionStore 为每个 Session 保存一个标题和一个按 Session 计数的�
 | `conflict` | `expectedRevision` 不是当前修订号 | 不变，没有通知。重新读取 |
 | `storage` | 事务失败，或调用在 SessionStore 开始关闭之后到达（§6） | 不变，没有通知 |
 
+App Server 停用调用方上下文之后，插件的调用在到达 SessionStore 之前就被桥以 `unavailable` 拒绝，不写入。
+
 ### 4.2 Rust
 
-Rust 使用方直接使用 `SessionStore::metadata` 和 `SessionStore::set_title`；线面是 `store.title` 与
-`store.setTitle`。两者直接调用同一个 SessionStore owner；既有回复类型 `SessionMetadata` 不变。
+Rust 使用方调用 `SessionStore::metadata` 和 `SessionStore::set_title`，`store` 服务以 `metadata`、`setTitle` 提供的就是这两个方法。既有回复类型 `SessionMetadata` 不变。
 
 `set_title` 是返回 owner 等待 future 的普通函数。调用时就接纳写入，无需先轮询 future；丢弃 future
 只丢弃回复。绑定不在接纳前增加异步包装，也不增加取消点、读取或第二个标题写入者。
@@ -226,7 +228,7 @@ CREATE TABLE session_metadata (session_id TEXT NOT NULL PRIMARY KEY REFERENCES a
 
 | 项 | 规则 |
 | --- | --- |
-| 身份 | 由 SessionStore 提供、位于 `host_key("store")` 的 `dyn HostDispatch`；App Server 服务目录中的 `register_shared("store")`，与 `sessions`、`settings` 并列 |
+| 身份 | 由 SessionStore 方法经 `#[rutis::service(name = "store")]` 生成的服务；App Server 服务目录中的 `register_shared("store")`，与 `sessions`、`settings` 并列 |
 | 使用 | C4 Session 部分声明 `inject: ['store']` 并调用 `ctx.use('store')`，与 Session 部分使用 `settings` 的路径相同（[settings-owner 夹具](../../../../runtime/fixtures/settings-owner.ts)）。类型在 [npm/plugin.d.ts](../../../../npm/plugin.d.ts) |
 | 模式 | `title` 与 `setTitle` 都是 `async` |
 | 写入者 | 服务不携带调用方身份，与 `settings` 相同（AGENTS.md 第 11 条）。按设计 SessionTitle 是标题唯一的写入者（[SessionTitle §2](../plugins/SessionTitle.md#2-数据与状态)）；其他包只读取 |
@@ -299,7 +301,7 @@ CREATE TABLE session_metadata (session_id TEXT NOT NULL PRIMARY KEY REFERENCES a
 | D5 | 通知 `data` 为 `{title, titleSource, titleRevision}` | A.2 的 `{sessionId, title, titleSource, revision}` | 频道已经代表 Session（C6 D4）；列表条目和通知用同一组字段，客户端合并时无需映射 |
 | D6 | v3 列表条目带 `titleRevision` | 只带 `title` 与 `titleSource` | 没有它，客户端无法给列表回复和通知排序（§8） |
 | D7 | 列表字段只用于协议 v3 | 所有协议版本 | v1 与 v2 没有 Session 列表，也收不到标题通知 |
-| D8 | `store` 面提供 `title` 与 `setTitle`；Rust binding 使用 `metadata` 与 `set_title` | 单独的 `sessionMetadata` 服务 | 一份 Session 行面；`title` 命名读取而不重复服务名 |
+| D8 | `store` 服务提供 SessionStore 自己的 `metadata` 与 `setTitle`（#2564） | 单独的 `sessionMetadata` 服务；线上名与 Rust 方法不同 | 一份 Session 行面，Rust 和其他语言用同一个方法 |
 | D9 | 错误 `conflict`、`not_found`、`storage` 作为数据；格式错误的调用是桥接错误 | 像 `sessions` 那样的 `rejected` 代码 | 三个代码是写入的结果；格式错误是编程错误，与 `settings` 相同 |
 | D10 | 存储里没有的 Session 返回 `not_found` | `session_closed` | 维护者的决定；这是 SessionStore 的用语，SessionTitle 把它映射为 `session_not_found` |
 | D11 | SessionStore 原样保存文本 | 校验长度和字符 | 标题规则属于 SessionTitle，由它校验；再查一次会重复合同 |

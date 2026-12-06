@@ -90,7 +90,10 @@ impl From<SessionMetadata> for TitleFields {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// Serialized in snake case, so other languages see the codes `conflict`,
+/// `not_found` and `storage`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MetadataError {
     /// `expectedRevision` is not the current revision.
     #[error("the title revision changed")]
@@ -100,15 +103,6 @@ pub enum MetadataError {
     NotFound,
     #[error("{0}")]
     Storage(String),
-}
-impl MetadataError {
-    pub(crate) fn code(&self) -> &'static str {
-        match self {
-            Self::Conflict => "conflict",
-            Self::NotFound => "not_found",
-            Self::Storage(_) => "storage",
-        }
-    }
 }
 impl From<AgentError> for MetadataError {
     fn from(error: AgentError) -> Self {
@@ -199,6 +193,7 @@ impl TitleWriter {
     }
 }
 
+#[rutis::service(name = "store")]
 impl SessionStore {
     /// The Session's title and revision. Never loads the Session.
     pub async fn metadata(&self, session_id: &str) -> Result<SessionMetadata, MetadataError> {

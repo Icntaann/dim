@@ -1,6 +1,6 @@
 # SessionStore title metadata
 
-The [target repository binding](../contracts/resource-owner-operations.md) serves SessionTitle and rename callers through `store.title` and `store.setTitle`; the former `sessionMetadata` catalog entry is gone. The operations and lifecycle below are the `store` face's contract.
+The [target repository binding](../contracts/resource-owner-operations.md) serves SessionTitle and rename callers through `store.metadata` and `store.setTitle`; the former `sessionMetadata` catalog entry is gone. The operations and lifecycle below are the `store` face's contract.
 
 Status: Implemented in roadmap item S5b ([#60](https://github.com/arcships/dim/issues/60),
 [#96](https://github.com/arcships/dim/pull/96)), after C6 ([#49](https://github.com/arcships/dim/issues/49),
@@ -19,7 +19,7 @@ channel ([C6](session-notices.md)), and Rpc shows the title in protocol v3 Sessi
 
 - **Data.** A revision counter (0 means never written) and either no title or a title `{text, source}` with source
   `auto` or `manual`. Clearing keeps the counter, so a revision never repeats.
-- **Write.** `setTitle {sessionId, expectedRevision, title | null}` commits revision `expectedRevision + 1` or fails
+- **Write.** `setTitle(sessionId, expectedRevision, title?)` commits revision `expectedRevision + 1` or fails
   `conflict`, `not_found` or `storage`. The call is the handover: SessionStore admits the write when called, unless it
   is closing, and settles it itself; dropping the call only loses the reply.
 - **Notice.** After each commit, `{source: "SessionStore", kind: "title", data: {title, titleSource,
@@ -41,7 +41,7 @@ protocol version.
  Session scope                          Process scope (control node)
  ----------------------------           --------------------------------------------------------------
  SessionTitle (Session part)          SessionStore (existing plugin)
-   inject 'store'                         store (HostDispatch)
+   inject 'store'                         store (generated service)
      title ------------------------->       title    -> metadata()   ------------------+
      setTitle ---------------------->       setTitle -> set_title()                    |
                                                           |                            v
@@ -86,17 +86,18 @@ protocol version.
 
 `store`, process scope, control node only, no instance key, provided by SessionStore.
 
-| Method | Mode | Request | Reply value | Errors |
-| --- | --- | --- | --- | --- |
-| `title` | async | `{sessionId}` | `{revision, title: {text, source} \| null}` | `not_found`, `storage` |
-| `setTitle` | async | `{sessionId, expectedRevision, title: {text, source: "auto" \| "manual"} \| null}` | `{revision}`: the committed revision | `conflict`, `not_found`, `storage` |
+The two methods are SessionStore's own `#[rutis::service(name = "store")]` methods: Rust and other
+languages call the same `metadata` and `set_title` (#2564).
 
-- Replies use one envelope, `{ok: true, value}` or `{ok: false, error: {code, message}}`, as `settings` does.
-- Neither method loads the Session. `title` reads committed state and does not wait for the title writer (§5).
-- `title` is required in `setTitle`; `null` clears. A request without `title` is rejected rather than read as a
-  clear, so a caller's omission never erases a user's title.
-- A malformed call (unknown method, not exactly one request object, an unknown field, a wrong type or a missing
-  field) is a bridge error, as for `settings`: it is a caller's programming error, not an outcome of the write.
+| Method | Mode | Arguments | Reply | Errors |
+| --- | --- | --- | --- | --- |
+| `metadata` | async | `sessionId` | `{revision, title?: {text, source} \| null}` | `not_found`, `storage` |
+| `setTitle` | async | `sessionId, expectedRevision, title: {text, source: "auto" \| "manual"} \| null` | the committed revision | `conflict`, `not_found`, `storage` |
+
+- A failure throws `MetadataError`; its `code` is `conflict`, `not_found` or `storage`.
+- Neither method loads the Session. `metadata` reads committed state and does not wait for the title writer (§5).
+- In `setTitle`, `null` clears. Across languages the argument is optional and an omitted one also clears, so a
+  caller that only renames passes the title explicitly.
 
 | Code | When | State after |
 | --- | --- | --- |
@@ -104,11 +105,12 @@ protocol version.
 | `conflict` | `expectedRevision` is not the current revision | Unchanged, no notice. Read again |
 | `storage` | The transaction failed, or the call arrived after SessionStore started closing (§6) | Unchanged, no notice |
 
+A plugin call made after the App Server has deactivated the caller context is refused by the bridge with `unavailable` before it reaches SessionStore; nothing is written.
+
 ### 4.2 Rust
 
-Rust consumers use `SessionStore::metadata` and `SessionStore::set_title`; the wire face is
-`store.title` and `store.setTitle`. The face and the Rust binding delegate directly to the same
-SessionStore owner, and the title reply type is unchanged.
+Rust consumers call `SessionStore::metadata` and `SessionStore::set_title`, the same methods the
+`store` service serves as `metadata` and `setTitle`. The title reply type is unchanged.
 
 `set_title` is a regular function returning the owner's wait future. Calling it admits the write
 immediately, before that future is polled; dropping the future loses only the reply. The binding
@@ -210,7 +212,7 @@ Rpc never calls `setTitle` and gains no method. How each error reaches clients:
 | --- | --- |
 | Session created | None, revision 0; no row is written |
 | Load, unload, close, restart | Unchanged: the title is stored with the Session's rows, not with its instance. `read` and `setTitle` work on a Session that is not loaded; their notices are dropped, as nobody listens |
-| `session.delete` (S5c) | Removed in S5c's single delete transaction, before the Session record. Afterwards `title` and `setTitle` fail `not_found` |
+| `session.delete` (S5c) | Removed in S5c's single delete transaction, before the Session record. Afterwards `metadata` and `setTitle` fail `not_found` |
 | Creation rollback | The same transaction as a delete; it removes a row that a racing write committed |
 | `session.fork` (S5c) | Not copied ([SessionTitle A7](../plugins/SessionTitle.md#appendix-e-assumptions)): the fork starts untitled at revision 0 |
 | SessionStore or SqliteStorage reload | Settles as in §6. Consumers of `store` reload with SessionStore ([ADR 002](../../adr/002-plugin-scope.md) D3), which SessionTitle §1 accepts. SessionStore reloads only with SqliteStorage, which has no dependencies |
@@ -277,7 +279,7 @@ after the upgrade commits (S5a's log line, with the version the store came from)
 
 | Item | Rule |
 | --- | --- |
-| Identity | `dyn HostDispatch` at `host_key("store")`, provided by SessionStore; `register_shared("store")` in App Server's service catalog, beside `sessions` and `settings` |
+| Identity | The `#[rutis::service(name = "store")]` service generated from SessionStore's methods; `register_shared("store")` in App Server's service catalog, beside `sessions` and `settings` |
 | Use | A C4 Session part declares `inject: ['store']` and calls `ctx.use('store')`, the path `settings` takes from a Session part ([settings-owner fixture](../../../runtime/fixtures/settings-owner.ts)). Types are in [npm/plugin.d.ts](../../../npm/plugin.d.ts) |
 | Modes | `read` and `setTitle` are both `async` |
 | Writer | The service carries no caller identity, as for `settings` (AGENTS.md rule 11). SessionTitle is the title's one writer by design ([SessionTitle §2](../plugins/SessionTitle.md#2-data-and-state)); other packages only read |
@@ -331,7 +333,7 @@ None. S5b uses C6's `notify`, the existing service catalog and `HostDispatch`, a
    title fields. A conflict and an unknown Session announce nothing.
 2. Concurrent writers: every commit is announced once, in increasing `titleRevision` order.
 3. A clear (`null`) commits a revision with no title and announces nulls.
-4. `title` and `setTitle` of a Session that was never created, or was deleted: `not_found`.
+4. `metadata` and `setTitle` of a Session that was never created, or was deleted: `not_found`.
 5. A failed transaction (a disposable store with a failing trigger): `storage`, no notice, state unchanged; the next
    write at the same revision commits.
 6. A `setTitle` call whose caller awaits the reply and then drops it, while the write is held before its transaction,
@@ -368,7 +370,7 @@ fixture](../../../runtime/fixtures/session-metadata.ts); items 6 and 12 hold the
 | D5 | Notice `data` is `{title, titleSource, titleRevision}` | A.2's `{sessionId, title, titleSource, revision}` | The channel already names the Session (C6 D4); one field set for list entries and notices lets clients merge without mapping |
 | D6 | `titleRevision` in v3 list entries | `title` and `titleSource` only | Without it a client cannot order a list reply against a notice (§8) |
 | D7 | List fields for protocol v3 only | All protocol versions | v1 and v2 are frozen and receive no title notices |
-| D8 | The `store` face serves `title` and `setTitle`; the Rust binding uses `metadata` and `set_title` | A separate `sessionMetadata` service | One Session-row face; `title` names the read without repeating the service name |
+| D8 | The `store` service serves SessionStore's own `metadata` and `setTitle` (#2564) | A separate `sessionMetadata` service; a wire name different from the Rust method | One Session-row face, one method for Rust and other languages |
 | D9 | Errors `conflict`, `not_found`, `storage` as data; malformed calls are bridge errors | A `rejected` code as in `sessions` | The three codes are the write's outcomes; a malformed call is a programming error, as in `settings` |
 | D10 | `not_found` for a Session the store does not hold | `session_closed` | Maintainer decision; it is SessionStore's vocabulary, and SessionTitle maps it to `session_not_found` |
 | D11 | SessionStore stores text as given | Validating length and characters | SessionTitle owns the title rules and validates them; checking again would duplicate the contract |

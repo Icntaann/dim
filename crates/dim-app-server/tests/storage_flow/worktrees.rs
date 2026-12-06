@@ -383,7 +383,6 @@ async fn a_v32_store_upgrades_without_inventing_worktree_usage() {
 /// the association facts, and leaves the historical origin unknown.
 #[tokio::test]
 async fn a_v54_store_upgrades_without_inventing_a_worktree_origin() {
-    use tokio_util::sync::CancellationToken;
     let database = Database::new();
     let connection = Connection::open(&database.0).unwrap();
     let mut statements = schema_of(54);
@@ -482,7 +481,7 @@ async fn a_v54_store_upgrades_without_inventing_a_worktree_origin() {
     );
     assert!(
         sessions
-            .worktree_origins(&["historical".into()], &CancellationToken::new())
+            .worktree_origins(&["historical".into()])
             .await
             .unwrap()
             .is_empty(),
@@ -501,7 +500,6 @@ async fn a_v54_store_upgrades_without_inventing_a_worktree_origin() {
 /// Git removal succeeded.
 #[tokio::test]
 async fn managed_creation_records_use_and_removal_refuses_an_association() {
-    use tokio_util::sync::CancellationToken;
     let database = Database::new();
     let directory = database.0.parent().unwrap().canonicalize().unwrap();
     let worktree = WorktreeDirectory {
@@ -553,7 +551,7 @@ async fn managed_creation_records_use_and_removal_refuses_an_association() {
     let source = worktree.repository.parent().unwrap().to_path_buf();
     assert_eq!(
         sessions
-            .worktree_origins(&["managed".into()], &CancellationToken::new())
+            .worktree_origins(&["managed".into()])
             .await
             .unwrap(),
         [WorktreeOrigin {
@@ -581,14 +579,6 @@ async fn managed_creation_records_use_and_removal_refuses_an_association() {
             .any(|step| step.contains("session_worktrees_origins")),
         "the origins read walks only the rows that recorded a source: {plan:?}"
     );
-    let cancelled = CancellationToken::new();
-    cancelled.cancel();
-    assert!(matches!(
-        sessions
-            .worktree_origins(&["managed".into()], &cancelled)
-            .await,
-        Err(AgentError::Cancelled(_))
-    ));
 
     // A discovery association records no source, so the Session has no origin.
     sessions
@@ -609,10 +599,7 @@ async fn managed_creation_records_use_and_removal_refuses_an_association() {
         .unwrap();
     assert_eq!(
         sessions
-            .worktree_origins(
-                &["managed".into(), "discovered".into()],
-                &CancellationToken::new()
-            )
+            .worktree_origins(&["managed".into(), "discovered".into()])
             .await
             .unwrap()
             .len(),

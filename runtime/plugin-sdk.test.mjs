@@ -55,7 +55,7 @@ test('packed plugin service types compile the author guide and enforce the publi
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SettingsResult, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, SessionMetadataResult, AuxiliaryModel, AuxiliaryReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
+import type { Settings, SettingsResult, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, AuxiliaryModel, AuxiliaryReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
 import type { ConfigureUpdate, InitialPromptConfiguration } from 'dimcode/branch-services.js';
 declare const initial: InitialPromptConfiguration;
@@ -195,17 +195,17 @@ void hub.publish({ source: 'example', type: 'example.ping', id: 'ping-3' });
 declare const hubError: EventHubErrorThrown;
 const hubCode: 'invalid_params' | 'invalid_event' | 'invalid_declaration' | 'duplicate_source' | 'no_caller_row' | 'unknown_source' | 'unknown_type' | 'too_large' | 'storage' | 'transport' | 'failed' | 'session_closed' | 'branch_missing' | 'branch_ended' | 'reloading' | 'rejected' | 'ambiguous' | 'publication_unknown' = hubError.code;
 void hubCode;
-void store.title({ sessionId: at.sessionId });
+const stored: Promise<{ revision: number | bigint; title?: { text: string; source: 'auto' | 'manual' } | null }> = store.metadata(at.sessionId);
+void stored;
 const created: Promise<{ worktree: WorktreeReply; result: unknown }> =
   managed.create({ source: '/tmp/source' }, async worktree => ({ result: { worktree } }));
 void created;
 void managed.list({});
 void managed.remove({ taskId: 'abc123', force: false });
-void store.associateWorktree({ sessionId: at.sessionId, repository: '/repo/.git', root: '/worktrees/abc123/repo', subtree: '/worktrees/abc123/repo' });
-const titled: Promise<SessionMetadataResult<{ revision: number }>> = store.setTitle({
-  sessionId: at.sessionId, expectedRevision: 0, title: { text: 'Notebook', source: 'manual' } });
+void store.associateWorktree(at.sessionId, { repository: '/repo/.git', root: '/worktrees/abc123/repo' }, '/worktrees/abc123/repo');
+const titled: Promise<number | bigint> = store.setTitle(at.sessionId, 0, { text: 'Notebook', source: 'manual' });
 void titled;
-void store.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: null });
+void store.setTitle(at.sessionId, 1, null);
 const titleReply: Promise<AuxiliaryReply> = auxiliary.complete({
   model: { providerId: 'provider', modelId: 'title' },
   request: { messages: [{ role: 'user', content: 'hello' }], maxOutputTokens: 32 },
@@ -225,10 +225,8 @@ void auxiliary.complete({ model: { providerId: 'provider', modelId: 'title' }, r
 void auxiliary.complete({ request: { messages: [] } });
 // @ts-expect-error the binding accepts one call object, not positional arguments.
 void auxiliary.complete({ providerId: 'provider', modelId: 'title' }, { messages: [] });
-// @ts-expect-error an omitted title is not a clear.
-void store.setTitle({ sessionId: at.sessionId, expectedRevision: 1 });
 // @ts-expect-error a title's source is auto or manual.
-void store.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: { text: 'x', source: 'user' } });
+void store.setTitle(at.sessionId, 1, { text: 'x', source: 'user' });
 const page: { data?: string | null; size: number | bigint; eof: boolean } =
   await files.read({ name: 'notebook/state.json', offset: 0, length: 64 });
 const transaction: Promise<unknown> = files.withLock(

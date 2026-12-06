@@ -7,7 +7,7 @@
 ## 1. 结构与所有权
 
 SessionStore 在进程名 `store` 下提供[仓储数据接口](../../design/resource-faces.md#52-session-rows)。
-Rust named binding 与 HostDispatch 持有同一个 owner；grant、语言、创建、分叉、删除、目录查询及
+`store` 服务由 SessionStore 的 `#[rutis::service(name = "store")]` 方法生成，Rust 与其他语言调用同一组方法（#2564）；grant、语言、创建、分叉、删除、目录查询及
 worktree 清理都调用原实现。AgentBuilder 使用的 TimelineStore 端口仍由该 owner 提供，
 同一 backend 在其 provider 创建时绑定 Session 数据面 `timelineStore`：Rust 端口与 HostDispatch 共用该 binding，读操作直接委托后端；完成观察由原 publish callback 接入 rutis 的异步事件队列。原生发布仍同步，writer 与关闭排空没有增加第二套实现。`sessionFiles`、`store` 和
 `store.associateWorktree` 保持各自的现有接口。

@@ -28,7 +28,6 @@ use dim_agent_types::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rutis::Ctx;
 use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::{HostDispatch, host_key};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
@@ -1483,7 +1482,8 @@ impl Drop for Deleting {
 
 /// A Session's verified subtree in one recorded worktree. The association
 /// survives close, is removed by deletion, and is not copied by a fork.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorktreeUsage {
     pub session_id: String,
     pub subtree: PathBuf,
@@ -1492,7 +1492,8 @@ pub struct WorktreeUsage {
 /// A recorded worktree directory and the time its last association was
 /// written or removed. `None` is a store that recorded the directory before
 /// the column existed; the time is advisory, not a proof of use.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorktreeDirectoryRecord {
     pub directory: WorktreeDirectory,
     pub last_used_at_ms: Option<i64>,
@@ -1501,7 +1502,8 @@ pub struct WorktreeDirectoryRecord {
 /// The directory a Session creation records in its own transaction, with the
 /// subtree the new Session starts in and the canonical source workspace the
 /// creation started from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreparedWorktree {
     pub directory: WorktreeDirectory,
     pub subtree: PathBuf,
@@ -1521,10 +1523,12 @@ pub struct WorktreeOrigin {
     pub source: PathBuf,
 }
 
+#[rutis::service(name = "store")]
 impl SessionStore {
     /// `ctx` is SessionStore's own context, from which each file step reads
     /// the node's FileStorage; `files_root` is the FileStorage root of the
     /// database directory.
+    #[rutis::service(skip)]
     pub fn new(db: Arc<SqliteStorage>, ctx: Ctx, files_root: usize) -> Self {
         let timeline = SqliteTimelineStore::new(db.clone());
         let files = files::Files::new(db, ctx.clone(), files_root, timeline.sweep_files.clone());
@@ -1559,17 +1563,20 @@ impl SessionStore {
             deleting: Arc::new(Mutex::new(HashSet::new())),
         }
     }
+    #[rutis::service(skip)]
     pub fn timeline_store(&self) -> Arc<TimelineStoreBinding> {
         self.binding.clone()
     }
 
     #[cfg(feature = "testing")]
+    #[rutis::service(skip)]
     pub fn file_writer_generation(&self) -> &str {
         self.files.generation()
     }
 
     /// Native query counters for product-flow verification.
     #[cfg(feature = "testing")]
+    #[rutis::service(skip)]
     pub fn timeline_diagnostics(&self) -> &SqliteTimelineStore {
         match &self.backend {
             SessionBackend::Sqlite(timeline) => timeline,
@@ -1639,6 +1646,7 @@ impl SessionStore {
     /// Writes the Session's reply language into its config record as one JSON
     /// member; the rest of the record is unchanged. A missing Session is
     /// `Closed`.
+    #[rutis::service(skip)]
     pub async fn set_session_tool_mode(
         &self,
         session_id: &str,
@@ -1756,6 +1764,7 @@ impl SessionStore {
     /// ADR 013 D2: records `path` as output owned by `session_id` before the
     /// tool result hands it to the model. A repeated path is a no-op; a
     /// missing Session fails.
+    #[rutis::service(skip)]
     pub async fn register(&self, session_id: &str, path: PathBuf) -> Result<()> {
         self.files
             .register(session_id.to_owned(), path)
@@ -1764,6 +1773,7 @@ impl SessionStore {
     }
     /// ADR 013 D3: whether `session_id` owns the resolved `path` through
     /// either ownership table.
+    #[rutis::service(skip)]
     pub async fn owns(&self, session_id: &str, path: PathBuf) -> Result<bool> {
         self.files
             .owns(session_id.to_owned(), path)
@@ -1772,6 +1782,7 @@ impl SessionStore {
     }
     /// ADR 013 D3: the Session file directories and output paths the Session
     /// owns.
+    #[rutis::service(skip)]
     pub async fn owned_paths(&self, session_id: &str) -> Result<Vec<PathBuf>> {
         self.files
             .owned_paths(session_id.to_owned())
@@ -1959,7 +1970,7 @@ impl SessionStore {
         config: &SessionConfig,
         agent_id: &str,
         protocol_version: u32,
-        leader: Option<&str>,
+        leader: Option<String>,
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
     ) -> Result<()> {
@@ -1968,7 +1979,7 @@ impl SessionStore {
             config,
             agent_id,
             protocol_version,
-            leader,
+            leader.as_deref(),
             origin,
             worktree,
             None,
@@ -2505,15 +2516,14 @@ impl SessionStore {
     /// directory and the canonical source workspace it started from. Only a
     /// managed creation records a source, so a Session without one has no
     /// origin. The read walks the partial index over recorded sources and
-    /// honors `cancel`.
-    pub async fn worktree_origins(
-        &self,
-        sessions: &[String],
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<Vec<WorktreeOrigin>> {
+    /// stops when the caller drops the call.
+    pub async fn worktree_origins(&self, sessions: &[String]) -> Result<Vec<WorktreeOrigin>> {
         if sessions.is_empty() {
             return Ok(Vec::new());
         }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let cancel = &cancel;
         let sqlite = match &self.backend {
             SessionBackend::Postgres(t) => return t.db.worktree_origins(sessions, cancel).await,
             SessionBackend::Sqlite(t) => &t.db,
@@ -2637,7 +2647,6 @@ impl DynPlugin for SessionStorePlugin {
             })?;
             files.start();
             ctx.provide_as::<SessionStore>(store.clone())?;
-            ctx.provide_at(host_key("store"), store.clone() as Arc<dyn HostDispatch>)?;
             let associations = store.clone();
             ctx.provide_as::<WorktreeAssociations>(Arc::new(WorktreeAssociations::new(Arc::new(
                 move |request: WorktreeAssociation| {

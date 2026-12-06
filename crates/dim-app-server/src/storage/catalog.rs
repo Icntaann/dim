@@ -313,10 +313,12 @@ pub(super) fn backfill(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+#[rutis::service(name = "store")]
 impl SessionStore {
     /// The Session's last activity from the catalog projection, when its row
     /// exists. One indexed read; the active picker uses it as the Session's
     /// sort time beside the catalog's Recent rows.
+    #[rutis::service(skip)]
     pub async fn catalog_updated_at(&self, session: &str) -> Result<Option<u64>> {
         let timeline = match &self.backend {
             SessionBackend::Sqlite(timeline) => timeline,
@@ -348,8 +350,10 @@ impl SessionStore {
         version: u32,
         hosts: Vec<String>,
         closed: Vec<String>,
-        cancel: tokio_util::sync::CancellationToken,
     ) -> Result<CatalogResult> {
+        // The read stops when the caller drops the call.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _cancel_on_drop = cancel.clone().drop_guard();
         let digest = format!(
             "{:x}",
             Sha256::digest(
@@ -511,6 +515,7 @@ impl SessionStore {
     /// workspace the counted Sessions, their non-ACP split, the earliest
     /// creation and the newest activity time, ordered by activity and then
     /// workspace path.
+    #[rutis::service(skip)]
     pub async fn workspace_summaries(
         &self,
         request: WorkspaceSummaries,
