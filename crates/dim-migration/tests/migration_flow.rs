@@ -817,7 +817,7 @@ async fn migration_keeps_large_images_as_files_without_rejecting_session_history
     use dim_agent_types::{ContextCompactionResult, MessageContent, MessagePart};
 
     for (small_size, large_size) in [
-        (1024 * 1024, 7 * 1024 * 1024),
+        (8 * 1024 * 1024 + 1, 16 * 1024 * 1024),
         (3 * 1024 * 1024, 3 * 1024 * 1024),
     ] {
         let directory = tempfile::tempdir().unwrap();
@@ -1022,7 +1022,7 @@ async fn offline_import_reopens_with_unchanged_native_consumers_and_preserves_co
              DROP TABLE timeline_member_origins;
              DROP TABLE timeline_member_terminals;
              DROP TABLE timeline_member_nodes;
-             DROP TABLE agent_store_format;
+             DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 23));
              INSERT INTO agent_store_format VALUES (23);",
         )

@@ -919,6 +919,12 @@ mod digest;
 mod evidence_visibility;
 #[path = "context_flow/manual_compaction.rs"]
 mod manual_compaction;
+#[path = "context_flow/provider_output.rs"]
+mod provider_output;
+
+#[path = "context_flow/provider_route_usage.rs"]
+mod provider_route_usage;
+
 #[path = "context_flow/pinning.rs"]
 mod pinning;
 #[path = "context_flow/product_summary.rs"]
@@ -1061,21 +1067,21 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    session
-        .service::<dim_agent_capabilities::prompt::Prompt>("main")
-        .unwrap()
-        .configure_loaded(
-            Some(ModelSelection {
-                provider_id: "test".into(),
-                model_id: "test".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+    dim_agent_capabilities::prompt::configure_loaded(
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(ModelSelection {
+            provider_id: "test".into(),
+            model_id: "test".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        }),
+        vec![],
+    )
+    .await
+    .unwrap();
     session
         .submit("first".into(), InputMode::Queue, "main")
         .await

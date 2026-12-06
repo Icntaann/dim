@@ -175,6 +175,14 @@ pub struct InputMessageData {
         deserialize_with = "crate::optional_non_null"
     )]
     pub mode: Option<InputMode>,
+    /// The per-turn provider web-search switch this input asks for; absent
+    /// leaves the turn's current value.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub web_search: NonNullBool,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -183,7 +191,111 @@ pub struct InputMessageData {
     pub handover: Option<InputHandover>,
 }
 
+/// File-backed text committed alongside its input. `block_index` addresses the
+/// display text in the input's original block order, including images.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InputAttachmentRef {
+    pub block_index: usize,
+    pub file_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReferencedAttachments {
+    pub input_id: String,
+    pub attachments: Vec<InputAttachmentRef>,
+}
+
+impl ReferencedAttachments {
+    /// Reads the companion immediately preceding an adopted input on its line.
+    pub fn preceding(
+        input: &AgentEvent,
+        preceding: Option<&AgentEvent>,
+    ) -> serde_json::Result<Option<Self>> {
+        let Some(event) = preceding else {
+            return Ok(None);
+        };
+        let EventKind::Extension(ext) = &event.kind else {
+            return Ok(None);
+        };
+        if !matches!(input.kind, EventKind::InputMessage(_))
+            || input.sequence.checked_sub(1) != Some(event.sequence)
+            || ext.key() != "attachments/referenced"
+        {
+            return Ok(None);
+        }
+        let refs: Self = serde_json::from_value(ext.data().clone())?;
+        Ok((refs.input_id == input.id).then_some(refs))
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SteerCandidateAttachments {
+    pub withdraw_id: String,
+    pub attachments: Vec<InputAttachmentRef>,
+}
+
 impl InputMessageData {
+    /// Splits the v57 display blocks from their file identities at commit.
+    fn take_attachment_refs(&mut self) -> Option<Vec<InputAttachmentRef>> {
+        let mut refs = Vec::new();
+        for (block_index, block) in self.user.as_mut()?.content.iter_mut().enumerate() {
+            if let ContentBlock::Attachment {
+                text,
+                file_id,
+                name,
+                media_type,
+                bytes,
+            } = block
+            {
+                refs.push(InputAttachmentRef {
+                    block_index,
+                    file_id: std::mem::take(file_id),
+                    name: std::mem::take(name),
+                    media_type: media_type.take(),
+                    bytes: *bytes,
+                });
+                *block = ContentBlock::Text {
+                    text: std::mem::take(text),
+                };
+            }
+        }
+        (!refs.is_empty()).then_some(refs)
+    }
+
+    /// Reconstitutes a withdrawal candidate before InputQueue adopts it.
+    pub fn restore_attachment_refs(
+        &mut self,
+        refs: Vec<InputAttachmentRef>,
+    ) -> Result<(), &'static str> {
+        for reference in refs {
+            let Some(block) = self
+                .user
+                .as_mut()
+                .and_then(|user| user.content.get_mut(reference.block_index))
+            else {
+                return Err("attachment index is outside the withdrawal candidate");
+            };
+            let ContentBlock::Text { text } = block else {
+                return Err("attachment index must address a text block");
+            };
+            *block = ContentBlock::Attachment {
+                text: std::mem::take(text),
+                file_id: reference.file_id,
+                name: reference.name,
+                media_type: reference.media_type,
+                bytes: reference.bytes,
+            };
+        }
+        Ok(())
+    }
+
     pub fn text(text: impl Into<String>, mode: Option<InputMode>) -> Self {
         let text = text.into();
         Self {
@@ -598,6 +710,25 @@ pub struct ToolUseData {
     pub turn_id: String,
     pub request_id: String,
     pub call: ToolCall,
+}
+
+/// A provider-executed tool call and its provider-reported result, as model
+/// output. It is not a local tool call: no executor or approval reads it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderToolData {
+    pub turn_id: String,
+    pub request_id: String,
+    pub call: crate::ProviderToolOutput,
+}
+
+/// One source cited by a model reply.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceData {
+    pub turn_id: String,
+    pub request_id: String,
+    pub source: crate::SourceReference,
 }
 
 /// What a failed model request calls for, decided where the provider error is
@@ -1366,6 +1497,14 @@ pub struct ModelContentData {
     pub turn_id: String,
     pub request_id: String,
     pub content: Vec<MessagePart>,
+    /// The provider's complete assistant output for this reply, when the route
+    /// reports one; replayed unchanged on the same endpoint and model.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub response_output: Option<crate::ProviderResponseOutput>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1403,6 +1542,8 @@ pub enum EventKind {
     ToolUse(ToolUseData),
     ModelContent(ModelContentData),
     ModelOutputEnd(ModelOutputEndData),
+    ProviderTool(ProviderToolData),
+    Source(SourceData),
     ToolCall(ToolCallData),
     ToolStart(ToolStartData),
     ToolCompleted(ToolCompletedData),
@@ -1467,6 +1608,46 @@ struct ExtensionWire {
     context_render: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     context_state: bool,
+}
+
+impl EventKind {
+    /// Lowers accepted file-backed input to the v57 event contract. The
+    /// companion precedes this event within the same atomic commit.
+    pub fn commit_companion(&mut self, event_id: &str) -> Option<Self> {
+        let (name, data) = match self {
+            Self::InputMessage(input) => {
+                let attachments = input.take_attachment_refs()?;
+                (
+                    "referenced",
+                    serde_json::to_value(ReferencedAttachments {
+                        input_id: event_id.into(),
+                        attachments,
+                    }),
+                )
+            }
+            Self::InputWithdraw(InputWithdrawData {
+                steer: Some(input), ..
+            }) => {
+                let attachments = input.take_attachment_refs()?;
+                (
+                    "steer-candidate",
+                    serde_json::to_value(SteerCandidateAttachments {
+                        withdraw_id: event_id.into(),
+                        attachments,
+                    }),
+                )
+            }
+            _ => return None,
+        };
+        Some(Self::Extension(
+            ExtensionEvent::new(
+                "attachments",
+                name,
+                data.expect("serializable attachment references"),
+            )
+            .expect("attachment extension key"),
+        ))
+    }
 }
 
 impl ExtensionEvent {
@@ -1629,6 +1810,8 @@ impl EventKind {
             Self::ToolUse(_) => "step/tool-use",
             Self::ModelContent(_) => "step/model-content",
             Self::ModelOutputEnd(_) => "step/model-output-end",
+            Self::ProviderTool(_) => "step/provider-tool",
+            Self::Source(_) => "step/source",
             Self::ToolCall(_) => "step/tool-call",
             Self::ToolStart(_) => "step/tool-start",
             Self::ToolCompleted(_) => "step/tool-completed",
@@ -1827,6 +2010,10 @@ pub enum StepEvent {
     ModelContent(ModelContentData),
     #[serde(rename = "model-output-end")]
     ModelOutputEnd(ModelOutputEndData),
+    #[serde(rename = "provider-tool")]
+    ProviderTool(ProviderToolData),
+    #[serde(rename = "source")]
+    Source(SourceData),
     #[serde(rename = "tool-call")]
     ToolCall(ToolCallData),
     #[serde(rename = "tool-start")]
@@ -2011,6 +2198,8 @@ impl From<TaggedEvent> for EventKind {
             TaggedEvent::Step(StepEvent::Text(data)) => Self::Text(data),
             TaggedEvent::Step(StepEvent::ToolUseStart(data)) => Self::ToolUseStart(data),
             TaggedEvent::Step(StepEvent::ToolUse(data)) => Self::ToolUse(data),
+            TaggedEvent::Step(StepEvent::ProviderTool(data)) => Self::ProviderTool(data),
+            TaggedEvent::Step(StepEvent::Source(data)) => Self::Source(data),
             TaggedEvent::Step(StepEvent::ModelContent(data)) => Self::ModelContent(data),
             TaggedEvent::Step(StepEvent::ModelOutputEnd(data)) => Self::ModelOutputEnd(data),
             TaggedEvent::Step(StepEvent::ToolCall(data)) => Self::ToolCall(data),
@@ -2210,6 +2399,16 @@ impl Serialize for EventKind {
             Self::ModelContent(data) => {
                 state.serialize_field("type", "step")?;
                 state.serialize_field("name", "model-content")?;
+                state.serialize_field("data", data)?;
+            }
+            Self::ProviderTool(data) => {
+                state.serialize_field("type", "step")?;
+                state.serialize_field("name", "provider-tool")?;
+                state.serialize_field("data", data)?;
+            }
+            Self::Source(data) => {
+                state.serialize_field("type", "step")?;
+                state.serialize_field("name", "source")?;
                 state.serialize_field("data", data)?;
             }
             Self::ModelOutputEnd(data) => {

@@ -24,10 +24,56 @@ use tokio::{
 };
 
 #[derive(Deserialize)]
+pub(crate) struct Picker {
+    pub devices: Vec<Device>,
+    pub methods: Vec<String>,
+}
+
+pub(crate) fn link_label(kind: &str) -> &str {
+    match kind {
+        "lan" => "LAN",
+        "tailscale" => "Tailscale",
+        "rcp" => crate::ui::i18n::t("Dim account remote access"),
+        other => other,
+    }
+}
+
+pub(crate) fn display_ip(endpoint: &str) -> Option<&str> {
+    if endpoint.chars().any(char::is_control) {
+        return None;
+    }
+    let host = if let Some(bracketed) = endpoint.strip_prefix('[') {
+        bracketed.split_once(']')?.0
+    } else if endpoint.matches(':').count() == 1 {
+        endpoint.split_once(':')?.0
+    } else {
+        endpoint
+    };
+    let ip = host.split_once('%').map_or(host, |(ip, _)| ip);
+    ip.parse::<std::net::IpAddr>().ok().map(|_| host)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DeviceRoute {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub endpoint: String,
+}
+
+impl DeviceRoute {
+    pub fn address(&self) -> String {
+        format!("{}://{}", self.kind, self.endpoint)
+    }
+}
+
+#[derive(Deserialize)]
 pub(crate) struct Device {
-    pub name: String,
-    pub addresses: Vec<String>,
+    pub label: String,
+    pub routes: Vec<DeviceRoute>,
     pub verified: bool,
+    #[serde(default, rename = "localPairing")]
+    pub local_pairing: bool,
+    pub identity: Option<String>,
 }
 
 #[derive(Clone)]
@@ -139,9 +185,9 @@ impl Devices {
         }
     }
 
-    pub async fn list(&self, discover: bool) -> Result<Vec<Device>> {
+    pub async fn list(&self, discover: bool) -> Result<Picker> {
         let output = Command::from(sharing::command(&self.options.home)?)
-            .arg(if discover { "discover" } else { "known" })
+            .args([if discover { "discover" } else { "known" }, "--picker"])
             .kill_on_drop(true)
             .output()
             .await?;
@@ -151,18 +197,31 @@ impl Devices {
         Ok(serde_json::from_slice(&output.stdout)?)
     }
 
+    pub async fn forget(&self, identity: &str) -> Result<()> {
+        let output = Command::from(sharing::command(&self.options.home)?)
+            .args(["forget", &format!("id://{identity}")])
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        Ok(())
+    }
+
     pub async fn connect(
         &self,
         address: Option<String>,
-        token: String,
+        code: String,
         remember: bool,
+        identity: Option<String>,
     ) -> Result<Arc<Target>> {
         let mut options = self.options.clone();
         let mut lifetime = None;
         let (name, id, route, workspace, endpoint) = if let Some(address) = address {
             #[derive(Serialize)]
             struct Pair {
-                token: String,
+                identity: Option<String>,
+                code: String,
                 remember: bool,
             }
             let mut child = Command::from(sharing::command(&options.home)?)
@@ -172,7 +231,11 @@ impl Devices {
                 .stderr(Stdio::piped())
                 .spawn()?;
             let mut input = child.stdin.take().expect("piped input");
-            let mut bytes = serde_json::to_vec(&Pair { token, remember })?;
+            let mut bytes = serde_json::to_vec(&Pair {
+                code,
+                remember,
+                identity,
+            })?;
             bytes.push(b'\n');
             input.write_all(&bytes).await?;
             let out = child.stdout.take().expect("piped output");

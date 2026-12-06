@@ -17,6 +17,7 @@ use futures_util::{
     future::{AbortHandle, Abortable},
 };
 use rutis::Disposer;
+use rutis::host::CtxHost;
 use rutis::{Ctx, Plugin};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -30,6 +31,43 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixStream};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
+
+/// Holds one FileStorage file's key until the returned task is aborted: a
+/// write pulls its source only after taking the key, and never yields a chunk.
+fn hold_file(
+    storage: &Arc<FileStorage>,
+    path: String,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let storage = storage.clone();
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = Arc::new(Mutex::new(Some(entered)));
+    let task = tokio::spawn(async move {
+        let entered = entered;
+        let _ = storage
+            .write(
+                &Ctx::root().unwrap(),
+                dim_agent_capabilities::file_storage::WriteRequest {
+                    path,
+                    permissions: dim_agent_capabilities::file_storage::Permissions::Preserve,
+                },
+                move || {
+                    let entered = entered.clone();
+                    Box::pin(async move {
+                        if let Some(entered) = entered.lock().unwrap().take() {
+                            let _ = entered.send(());
+                        }
+                        std::future::pending::<()>().await;
+                        Ok(None)
+                    })
+                },
+            )
+            .await;
+    });
+    (task, entered_rx)
+}
 
 enum Transport {
     Unix(BufReader<UnixStream>),
@@ -297,6 +335,16 @@ async fn until(activity: &Activity, what: &str, mut ready: impl FnMut() -> bool)
 struct FixtureAdapter {
     /// Model id to the operation ids it serves; `None` serves all three.
     served: Mutex<Option<BTreeMap<String, BTreeSet<String>>>>,
+    /// The categories this binding declares when it serves no operation for
+    /// the model under test, as a specialized copy does.
+    declares: Mutex<Option<Vec<String>>>,
+    /// Model ids whose video generation only a Gemini protocol answer serves.
+    gemini_only: Mutex<BTreeSet<String>>,
+    /// Model id to the protocols its video generation answer drops.
+    unserved_protocols: Mutex<BTreeMap<String, Vec<dim_agent_types::ModelProtocol>>>,
+    /// Every `operations` question as (model id, qualified operation,
+    /// protocol), in call order.
+    protocols: Mutex<Vec<(String, String, Option<dim_agent_types::ModelProtocol>)>>,
     /// Operation id to its parameter schema.
     schemas: Mutex<BTreeMap<String, Value>>,
     available: AtomicBool,
@@ -323,6 +371,10 @@ impl Default for FixtureAdapter {
     fn default() -> Self {
         Self {
             served: Mutex::new(None),
+            declares: Mutex::new(None),
+            gemini_only: Mutex::new(BTreeSet::new()),
+            unserved_protocols: Mutex::new(BTreeMap::new()),
+            protocols: Mutex::new(Vec::new()),
             schemas: Mutex::new(BTreeMap::new()),
             available: AtomicBool::new(true),
             behavior: Mutex::new(Behavior::default()),
@@ -357,6 +409,35 @@ impl FixtureAdapter {
                 })
                 .collect(),
         );
+    }
+    /// Declares categories this copy implements while serving none of their
+    /// operations for the candidate model.
+    fn declare_categories(&self, categories: &[&str]) {
+        *self.declares.lock().unwrap() = Some(
+            categories
+                .iter()
+                .map(|category| (*category).to_owned())
+                .collect(),
+        );
+    }
+    /// `model`'s video generation answers only a Gemini protocol; a
+    /// protocol-free or other protocol's answer drops it.
+    fn serve_video_only_for_gemini(&self, model: &str) {
+        self.gemini_only.lock().unwrap().insert(model.to_owned());
+    }
+    /// `model`'s video generation leaves the answer this protocol carries,
+    /// as a family without a media binding does.
+    fn drop_video_for_protocol(&self, model: &str, protocol: dim_agent_types::ModelProtocol) {
+        self.unserved_protocols
+            .lock()
+            .unwrap()
+            .entry(model.to_owned())
+            .or_default()
+            .push(protocol);
+    }
+    /// Every `operations` question in call order.
+    fn protocols(&self) -> Vec<(String, String, Option<dim_agent_types::ModelProtocol>)> {
+        self.protocols.lock().unwrap().clone()
     }
     fn set_available(&self, available: bool) {
         self.available.store(available, Ordering::SeqCst);
@@ -444,15 +525,60 @@ impl ModalityAdapter for FixtureAdapter {
     fn available(&self) -> bool {
         self.available.load(Ordering::SeqCst)
     }
-    fn operations(&self, model: &ModelId) -> Vec<AdapterOperation> {
+    fn categories(&self) -> Vec<String> {
+        if let Some(categories) = self.declares.lock().unwrap().clone() {
+            return categories;
+        }
         let served = self.served.lock().unwrap();
-        let operations: BTreeSet<String> = match served.as_ref() {
+        let mut categories = BTreeSet::new();
+        match served.as_ref() {
+            Some(served) => {
+                for id in served.values().flatten() {
+                    let category = id.split_once('.').map_or("image", |(category, _)| category);
+                    categories.insert(category.to_owned());
+                }
+            }
+            None => {
+                categories.insert("image".to_owned());
+            }
+        }
+        categories.into_iter().collect()
+    }
+    fn operations(
+        &self,
+        model: &ModelId,
+        protocol: Option<dim_agent_types::ModelProtocol>,
+    ) -> Vec<AdapterOperation> {
+        let served = self.served.lock().unwrap();
+        let mut operations: BTreeSet<String> = match served.as_ref() {
             Some(served) => served.get(&model.model_id).cloned().unwrap_or_default(),
             None => ["generate", "edit", "enhance"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
         };
+        drop(served);
+        if self.gemini_only.lock().unwrap().contains(&model.model_id)
+            && protocol != Some(dim_agent_types::ModelProtocol::Gemini)
+        {
+            operations.remove("video.generate");
+        }
+        if let Some(protocol) = protocol
+            && self
+                .unserved_protocols
+                .lock()
+                .unwrap()
+                .get(&model.model_id)
+                .is_some_and(|dropped| dropped.contains(&protocol))
+        {
+            operations.remove("video.generate");
+        }
+        let operations: Vec<String> = operations.into_iter().collect();
+        self.protocols.lock().unwrap().extend(
+            operations
+                .iter()
+                .map(|id| (model.model_id.clone(), id.clone(), protocol)),
+        );
         let schemas = self.schemas.lock().unwrap();
         operations
             .into_iter()
@@ -703,18 +829,21 @@ impl ModalityAdapter for FixtureAdapter {
     }
 }
 
-struct ProviderFixturePlugin(Arc<FixtureAdapter>);
+struct ProviderFixturePlugin {
+    provider: &'static str,
+    adapter: Arc<FixtureAdapter>,
+}
 impl Plugin for ProviderFixturePlugin {
     type Deps = ();
     fn name(&self) -> &str {
-        "ModalityProviderFixture"
+        self.provider
     }
     async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
         let disposer = ctx.provide_at(
-            adapter_key(PROVIDER),
-            Arc::new(ModalityAdapterService(self.0.clone())),
+            adapter_key(self.provider),
+            Arc::new(ModalityAdapterService(self.adapter.clone())),
         )?;
-        *self.0.disposer.lock().unwrap() = Some(disposer);
+        *self.adapter.disposer.lock().unwrap() = Some(disposer);
         Ok(())
     }
 }
@@ -844,6 +973,23 @@ async fn create_provider_with(client: &mut Client, models: Vec<Value>) {
     );
 }
 
+async fn create_provider_at(client: &mut Client, provider_id: &str, models: Vec<Value>) {
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": provider_id,
+                    "displayName": "Fixture",
+                    "connection": {"driverKind": "openai-compatible", "baseUrl": "http://127.0.0.1:1/v1", "auth": {"type": "anonymous"}},
+                    "models": models,
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+}
+
 async fn start(
     fixture: Option<Arc<FixtureAdapter>>,
     prefix: &str,
@@ -883,8 +1029,50 @@ async fn start_with_copies(
         let family = family.clone();
         let provider = provider.clone();
         builder.plugin(move |_| Ok(Box::new(FixturePlugin(family.clone()))));
-        builder.plugin(move |_| Ok(Box::new(ProviderFixturePlugin(provider.clone()))));
+        builder.plugin(move |_| {
+            Ok(Box::new(ProviderFixturePlugin {
+                provider: PROVIDER,
+                adapter: provider.clone(),
+            }))
+        });
     })
+    .await
+}
+
+/// [`start_in`] with a family adapter and one binding copy per provider, so a
+/// candidate's own copy decides what it serves.
+async fn start_with_bindings(
+    home: std::path::PathBuf,
+    family: Arc<FixtureAdapter>,
+    providers: Vec<(&'static str, Arc<FixtureAdapter>)>,
+) -> RunningServer {
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("native")),
+        ..Default::default()
+    };
+    launch_with(
+        Arc::new(MockTools),
+        config,
+        Some(InstallOptions {
+            realtime: RealtimeLimits {
+                sessions: 64,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        move |builder| {
+            builder.plugin(move |_| Ok(Box::new(FixturePlugin(family.clone()))));
+            for (provider, adapter) in providers {
+                builder.plugin(move |_| {
+                    Ok(Box::new(ProviderFixturePlugin {
+                        provider,
+                        adapter: adapter.clone(),
+                    }))
+                });
+            }
+        },
+    )
     .await
 }
 
@@ -1287,6 +1475,44 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// An explicit target for a declared operation whose binding refuses it names
+/// the binding, not a configuration fact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_target_names_the_binding_that_declines_the_operation() {
+    let home = home("dm-target-declined");
+    let observed = Arc::new(OnceLock::new());
+    let probe = observed.clone();
+    let fixture = Arc::new(FixtureAdapter::default());
+    fixture.serve(&[("image-media", &["image.generate"])]);
+    let adapter = fixture.clone();
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("native")),
+        ..Default::default()
+    };
+    let server = launch_with(Arc::new(MockTools), config, None, move |builder| {
+        builder.plugin(move |_| Ok(Box::new(TargetProbe(probe.clone()))));
+        builder.plugin(move |_| Ok(Box::new(FixturePlugin(adapter.clone()))));
+    })
+    .await;
+    let ctx = observed.get().unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_provider_with(&mut client, vec![media("image-media", &["image.edit"])]).await;
+    assert_eq!(
+        resolve_target(
+            ctx,
+            json!({"category":"image", "operation":"edit", "model": model("image-media")})
+        )
+        .await,
+        json!({"status":"unavailable", "reasons":[
+            {"dimension":"adapter", "detail":"No available adapter serves the model"}]})
+    );
+    assert_eq!(fixture.submits(), 0, "a target read executes nothing");
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capabilities_and_configure_resolve_defaults_through_the_fixture_adapter() {
     let fixture = Arc::new(FixtureAdapter::default());
@@ -1630,10 +1856,10 @@ async fn a_declared_media_model_served_by_the_adapter_is_an_option() {
     );
     let edit = operation(&snapshot, "edit");
     assert_eq!(edit["available"], false);
-    assert_eq!(edit["reasons"][0]["dimension"], "adapter");
+    assert_eq!(edit["reasons"][0]["dimension"], "configuration");
     assert_eq!(
         operation(&snapshot, "enhance")["reasons"][0]["dimension"],
-        "adapter"
+        "configuration"
     );
     server.shutdown();
     server.join().await.unwrap();
@@ -2317,6 +2543,25 @@ fn sha256(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// The created provider with a Gemini route (12.1): one video model the
+/// family resolution answers through the Gemini protocol.
+async fn create_gemini_video_provider(client: &mut Client) {
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": PROVIDER,
+                    "displayName": "Fixture",
+                    "connection": {"driverKind": "gemini", "baseUrl": "http://127.0.0.1:1/v1beta", "auth": {"type": "anonymous"}},
+                    "models": [media("clip", &["video.generate"])],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
 }
 
 /// A provider whose models declare the image adapter operations, with the
@@ -3380,15 +3625,14 @@ async fn progress_is_streamed_to_wait_and_written_at_most_once_per_second() {
     )
     .await;
     let storage = server.service::<FileStorage>().unwrap();
-    let cancel = CancellationToken::new();
-    let root = storage
-        .register_root(home.canonicalize().unwrap(), &cancel)
-        .await
-        .unwrap();
-    let path = storage
-        .path(root, format!("modality/tasks/{task_id}/task.json"))
-        .unwrap();
-    let lease = storage.lock(&path, &cancel).await.unwrap();
+    let path = home
+        .canonicalize()
+        .unwrap()
+        .join(format!("modality/tasks/{task_id}/task.json"))
+        .to_string_lossy()
+        .into_owned();
+    let (hold, entered) = hold_file(&storage, path);
+    entered.await.unwrap();
     let id = client
         .send(
             "modality.task.wait",
@@ -3424,7 +3668,7 @@ async fn progress_is_streamed_to_wait_and_written_at_most_once_per_second() {
         reply["result"]["task"]["progress"].is_null(),
         "live progress does not wait for the record lock: {reply}"
     );
-    drop(lease);
+    hold.abort();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let record = loop {
         let record = task_status(&mut client, &task_id).await;
@@ -3618,9 +3862,13 @@ async fn operations_that_are_not_tasks_answer_for_themselves() {
 /// A non-chat model that declares one realtime operation, and its transport
 /// unless `declared` is false.
 fn realtime_model(model_id: &str, operation: &str, declared: bool) -> Value {
+    realtime_model_on(model_id, operation, declared, "/realtime")
+}
+
+fn realtime_model_on(model_id: &str, operation: &str, declared: bool, path: &str) -> Value {
     let mut raw = json!({"modalityCapabilities": [format!("realtime.{operation}")]});
     if declared {
-        raw["realtime"] = json!({"protocol": "openai-realtime", "path": "/realtime"});
+        raw["realtime"] = json!({"protocol": "openai-realtime", "path": path});
     }
     json!({
         "modelId": model_id, "displayName": model_id, "status": "active",
@@ -3995,6 +4243,39 @@ async fn realtime_capabilities_name_the_unserved_operations() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// A specialized provider copy that serves no realtime operation leaves the
+/// declared model in the options, as the transport declarations say, while
+/// the operation reports that the adapter does not serve it (#2241).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_specialized_copy_that_serves_no_realtime_reports_the_adapter_reason() {
+    let family = Arc::new(FixtureAdapter::default());
+    family.serve(&[("family-voice", &["realtime.voice"])]);
+    let provider = Arc::new(FixtureAdapter::default());
+    provider.serve(&[]);
+    let home = home("dm-realtime-specialized");
+    let server = start_with_copies(home.clone(), family, provider).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_realtime_provider(&mut client, vec![realtime_model("voice", "voice", true)]).await;
+    let snapshot = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&snapshot);
+    let voice = operation_in(&snapshot, "realtime", "voice");
+    assert_eq!(
+        voice["options"],
+        json!([{"providerId": PROVIDER, "modelId": "voice", "available": false,
+            "reason": {"dimension": "adapter", "detail": "No available adapter serves the model"}}]),
+        "the declared model stays in the transport-driven list, unavailable for this binding: {voice}"
+    );
+    assert_eq!(voice["available"], false, "{voice}");
+    assert_eq!(voice["reasons"][0]["dimension"], "adapter");
+    assert_eq!(
+        voice["reasons"][0]["detail"],
+        "No available adapter serves realtime.voice"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_realtime_model_without_a_declaration_cannot_open() {
     let fixture = realtime_fixture();
@@ -4092,6 +4373,509 @@ async fn a_direct_realtime_session_passes_its_connection_through_and_expires() {
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The two provider ids a binding table uses. Each candidate gets its own
+/// provider copy, so one binding can decline or be unavailable while the other
+/// serves.
+const PROVIDER_LEFT: &str = "018ec73f-0000-7000-8000-0000000000d1";
+const PROVIDER_RIGHT: &str = "018ec73f-0000-7000-8000-0000000000d2";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Binding {
+    Serves,
+    Declines,
+    Offline,
+}
+
+impl Binding {
+    fn available(self) -> bool {
+        matches!(self, Self::Serves)
+    }
+    fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Serves => None,
+            Self::Declines => Some("adapter"),
+            Self::Offline => Some("runtime"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admission {
+    Task,
+    Realtime,
+}
+
+/// One operation family the table drives: its catalog ids and how a fixture
+/// binding expresses each state for it.
+#[derive(Clone, Copy)]
+struct Family {
+    category: &'static str,
+    operation: &'static str,
+    /// The operation a declining copy serves instead, when the category has
+    /// another one; without it the copy declares the category and serves
+    /// nothing for the candidate.
+    sibling: Option<&'static str>,
+    admission: Admission,
+}
+
+fn provider_of(index: usize) -> &'static str {
+    if index == 0 {
+        PROVIDER_LEFT
+    } else {
+        PROVIDER_RIGHT
+    }
+}
+
+fn model_of(index: usize) -> &'static str {
+    if index == 0 { "a" } else { "b" }
+}
+
+fn family_model(family: &Family, index: usize) -> Value {
+    match family.admission {
+        Admission::Realtime => realtime_model_on(
+            model_of(index),
+            family.operation,
+            true,
+            &format!("/realtime-{}", model_of(index)),
+        ),
+        Admission::Task => {
+            let declared = format!("{}.{}", family.category, family.operation);
+            media(model_of(index), &[declared.as_str()])
+        }
+    }
+}
+
+/// What the contract says one table row reports and resolves to.
+struct Expected {
+    available: bool,
+    reason: Option<&'static str>,
+    effective: Option<usize>,
+    default_available: Option<bool>,
+    default_reason: Option<&'static str>,
+    outcome: Result<usize, &'static str>,
+}
+
+fn expected(bindings: [Binding; 2], default: Option<usize>, admission: Admission) -> Expected {
+    let available = bindings.iter().any(|binding| binding.available());
+    let reason = if available {
+        None
+    } else if bindings
+        .iter()
+        .any(|binding| binding.reason() == Some("runtime"))
+    {
+        Some("runtime")
+    } else {
+        Some("adapter")
+    };
+    let effective = if !available {
+        None
+    } else {
+        match default {
+            Some(index) if bindings[index].available() => Some(index),
+            Some(_) => None,
+            None => bindings.iter().position(|binding| binding.available()),
+        }
+    };
+    let outcome = match admission {
+        Admission::Task if !available => Err("unavailable"),
+        Admission::Task => match default {
+            Some(index) if !bindings[index].available() => Err("default_unavailable"),
+            _ => Ok(effective.expect("an available operation resolves a model")),
+        },
+        Admission::Realtime => match default {
+            Some(index) if !bindings[index].available() => Err("default_unavailable"),
+            None if !available => Err("no_default_model"),
+            Some(index) => Ok(index),
+            None => Ok(effective.expect("an available operation resolves a model")),
+        },
+    };
+    Expected {
+        available,
+        reason,
+        effective,
+        default_available: default.map(|index| bindings[index].available()),
+        default_reason: default.and_then(|index| bindings[index].reason()),
+        outcome,
+    }
+}
+
+/// One family's table: two candidates with their own binding copies and one
+/// server, so a row changes what each binding serves rather than starting a
+/// process.
+struct BindingTable {
+    family: Family,
+    home: std::path::PathBuf,
+    server: RunningServer,
+    client: Client,
+    left: Arc<FixtureAdapter>,
+    right: Arc<FixtureAdapter>,
+    revision: String,
+}
+
+impl BindingTable {
+    async fn start(family: Family) -> Self {
+        let label = format!("dm-binding-{}-{}", family.category, family.operation);
+        let home = home(&label);
+        let left = Arc::new(FixtureAdapter::default());
+        let right = Arc::new(FixtureAdapter::default());
+        left.declare_categories(&[family.category]);
+        right.declare_categories(&[family.category]);
+        let server = start_with_bindings(
+            home.clone(),
+            Arc::new(FixtureAdapter::default()),
+            vec![
+                (PROVIDER_LEFT, left.clone()),
+                (PROVIDER_RIGHT, right.clone()),
+            ],
+        )
+        .await;
+        let mut client = Client::new_version(&server, false, 3).await;
+        create_provider_at(&mut client, PROVIDER_LEFT, vec![family_model(&family, 0)]).await;
+        create_provider_at(&mut client, PROVIDER_RIGHT, vec![family_model(&family, 1)]).await;
+        let initial = client.rpc("modality.capabilities", json!({})).await;
+        assert_ok(&initial);
+        Self {
+            family,
+            home,
+            server,
+            client,
+            left,
+            right,
+            revision: initial["result"]["revision"].as_str().unwrap().to_owned(),
+        }
+    }
+
+    fn binding(&self, index: usize) -> &FixtureAdapter {
+        if index == 0 { &self.left } else { &self.right }
+    }
+
+    fn apply(&self, bindings: [Binding; 2]) {
+        for (index, binding) in bindings.into_iter().enumerate() {
+            let adapter = self.binding(index);
+            let model = model_of(index);
+            let operation = format!("{}.{}", self.family.category, self.family.operation);
+            adapter.set_available(true);
+            match binding {
+                Binding::Serves => adapter.serve(&[(model, &[operation.as_str()])]),
+                Binding::Declines => match self.family.sibling {
+                    Some(sibling) => {
+                        let sibling = format!("{}.{}", self.family.category, sibling);
+                        adapter.serve(&[(model, &[sibling.as_str()])]);
+                    }
+                    None => adapter.serve(&[(model, &[])]),
+                },
+                Binding::Offline => {
+                    adapter.serve(&[(model, &[operation.as_str()])]);
+                    adapter.set_available(false);
+                }
+            }
+        }
+    }
+
+    /// Sets the saved default (or clears it) and returns the reply snapshot.
+    async fn default(&mut self, default: Option<usize>) -> Value {
+        let model = match default {
+            Some(index) => json!({"providerId": provider_of(index), "modelId": model_of(index)}),
+            None => Value::Null,
+        };
+        let reply = self
+            .client
+            .rpc(
+                "modality.configure",
+                json!({
+                    "expectedRevision": self.revision,
+                    "category": self.family.category,
+                    "operation": self.family.operation,
+                    "model": model
+                }),
+            )
+            .await;
+        assert_ok(&reply);
+        self.revision = reply["result"]["revision"].as_str().unwrap().to_owned();
+        reply
+    }
+
+    /// Runs one row: binding states, an optional saved default, then the
+    /// listing and the admission without an explicit model.
+    async fn run(&mut self, bindings: [Binding; 2], default: Option<usize>) {
+        let want = expected(bindings, default, self.family.admission);
+        self.apply(bindings);
+        let snapshot = self.default(default).await;
+        let options =
+            operation_in(&snapshot, self.family.category, self.family.operation)["options"]
+                .as_array()
+                .unwrap()
+                .clone();
+        assert_eq!(
+            options.len(),
+            2,
+            "{bindings:?} default={default:?}: {options:?}"
+        );
+        for (index, option) in options.iter().enumerate() {
+            assert_eq!(
+                option["providerId"],
+                provider_of(index),
+                "{bindings:?}: {option}"
+            );
+            assert_eq!(option["modelId"], model_of(index), "{bindings:?}: {option}");
+            assert_eq!(
+                option["available"],
+                bindings[index].available(),
+                "{bindings:?}: {option}"
+            );
+            match bindings[index].reason() {
+                None => assert!(option.get("reason").is_none(), "{option}"),
+                Some(dimension) => assert_eq!(
+                    option["reason"]["dimension"], dimension,
+                    "{bindings:?}: {option}"
+                ),
+            }
+        }
+        assert_listing(&snapshot, self.family, &want, bindings, default);
+        assert_admission(
+            &mut self.client,
+            self.family,
+            &want,
+            &self.left,
+            &self.right,
+        )
+        .await;
+    }
+
+    async fn finish(self) {
+        self.server.shutdown();
+        self.server.join().await.unwrap();
+        std::fs::remove_dir_all(self.home).unwrap();
+    }
+}
+
+fn assert_listing(
+    snapshot: &Value,
+    family: Family,
+    want: &Expected,
+    bindings: [Binding; 2],
+    default: Option<usize>,
+) {
+    let entry = operation_in(snapshot, family.category, family.operation);
+    assert_eq!(
+        entry["available"], want.available,
+        "{bindings:?} default={default:?}: {entry}"
+    );
+    match want.reason {
+        None => assert_eq!(entry["reasons"], json!([]), "{entry}"),
+        Some(dimension) => {
+            assert_eq!(
+                entry["reasons"].as_array().map(Vec::len),
+                Some(1),
+                "{entry}"
+            );
+            assert_eq!(entry["reasons"][0]["dimension"], dimension, "{entry}");
+        }
+    }
+    match want.effective {
+        None => assert!(entry["effective"].is_null(), "{entry}"),
+        Some(index) => {
+            assert_eq!(
+                entry["effective"]["providerId"],
+                provider_of(index),
+                "{entry}"
+            );
+            assert_eq!(entry["effective"]["modelId"], model_of(index), "{entry}");
+            assert_eq!(
+                entry["effective"]["source"],
+                if default.is_some() {
+                    "default"
+                } else {
+                    "automatic"
+                },
+                "{entry}"
+            );
+        }
+    }
+    match default {
+        None => assert!(entry["default"].is_null(), "{entry}"),
+        Some(index) => {
+            assert_eq!(
+                entry["default"]["providerId"],
+                provider_of(index),
+                "{entry}"
+            );
+            assert_eq!(entry["default"]["modelId"], model_of(index), "{entry}");
+            assert_eq!(
+                entry["default"]["available"],
+                want.default_available.unwrap(),
+                "{entry}"
+            );
+            match want.default_reason {
+                None => assert!(entry["default"].get("reason").is_none(), "{entry}"),
+                Some(dimension) => assert_eq!(
+                    entry["default"]["reason"]["dimension"], dimension,
+                    "{entry}"
+                ),
+            }
+        }
+    }
+}
+
+async fn assert_admission(
+    client: &mut Client,
+    family: Family,
+    want: &Expected,
+    left: &Arc<FixtureAdapter>,
+    right: &Arc<FixtureAdapter>,
+) {
+    match family.admission {
+        Admission::Task => {
+            let reply = client
+                .rpc(
+                    "modality.task.submit",
+                    json!({"category": family.category, "operation": family.operation,
+                        "params": {"prompt": "binding table"}}),
+                )
+                .await;
+            match want.outcome {
+                Ok(index) => {
+                    assert!(reply.get("error").is_none(), "{reply}");
+                    let task = &reply["result"]["task"];
+                    assert_eq!(
+                        task["executor"]["provider"]["providerId"],
+                        provider_of(index),
+                        "{reply}"
+                    );
+                    assert_eq!(
+                        task["executor"]["provider"]["modelId"],
+                        model_of(index),
+                        "{reply}"
+                    );
+                }
+                Err(code) => assert_eq!(app_error(&reply), code, "{reply}"),
+            }
+        }
+        Admission::Realtime => {
+            let reply = client
+                .rpc(
+                    "modality.realtime.open",
+                    json!({"operation": family.operation, "params": {}}),
+                )
+                .await;
+            match want.outcome {
+                Ok(index) => {
+                    assert!(reply.get("error").is_none(), "{reply}");
+                    assert_eq!(reply["result"]["transport"], "relay", "{reply}");
+                    let opened = if index == 0 {
+                        left.realtime_open()
+                    } else {
+                        right.realtime_open()
+                    };
+                    let path = format!("/realtime-{}", model_of(index));
+                    assert_eq!(
+                        opened.3.as_deref(),
+                        Some(path.as_str()),
+                        "the open selected {}",
+                        model_of(index)
+                    );
+                }
+                Err(code) => assert_eq!(app_error(&reply), code, "{reply}"),
+            }
+        }
+    }
+}
+
+/// Every realtime row: two candidates, each binding state pair, each saved
+/// default. The listing's available, reason dimension and effective model must
+/// agree with the open that names no model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn realtime_availability_follows_each_candidate_binding() {
+    let family = Family {
+        category: "realtime",
+        operation: "voice",
+        sibling: None,
+        admission: Admission::Realtime,
+    };
+    let mut table = BindingTable::start(family).await;
+    for left in [Binding::Serves, Binding::Declines, Binding::Offline] {
+        for right in [Binding::Serves, Binding::Declines, Binding::Offline] {
+            for default in [None, Some(0), Some(1)] {
+                table.run([left, right], default).await;
+            }
+        }
+    }
+    table.finish().await;
+}
+
+/// The image operation branch under the same table; `image.edit` names the
+/// candidate list per operation, and a declaring copy that serves `generate`
+/// alone is the live binding that declines it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_availability_follows_each_candidate_binding() {
+    let family = Family {
+        category: "image",
+        operation: "edit",
+        sibling: Some("generate"),
+        admission: Admission::Task,
+    };
+    let mut table = BindingTable::start(family).await;
+    for left in [Binding::Serves, Binding::Declines, Binding::Offline] {
+        for right in [Binding::Serves, Binding::Declines, Binding::Offline] {
+            for default in [None, Some(0), Some(1)] {
+                table.run([left, right], default).await;
+            }
+        }
+    }
+    table.finish().await;
+}
+
+/// The declared-operation branch every adapter-backed task family without its
+/// own arm shares; `video.generate` drives it in full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_task_family_follows_each_candidate_binding() {
+    let family = Family {
+        category: "video",
+        operation: "generate",
+        sibling: None,
+        admission: Admission::Task,
+    };
+    let mut table = BindingTable::start(family).await;
+    for left in [Binding::Serves, Binding::Declines, Binding::Offline] {
+        for right in [Binding::Serves, Binding::Declines, Binding::Offline] {
+            for default in [None, Some(0), Some(1)] {
+                table.run([left, right], default).await;
+            }
+        }
+    }
+    table.finish().await;
+}
+
+/// The remaining declared families reach the same branch through their own
+/// catalog ids and declaration parsing; the rows below pin that mapping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_declared_family_keeps_the_candidate_binding_rule() {
+    for (category, operation) in [
+        ("speech", "synthesize"),
+        ("speech", "transcribe"),
+        ("music", "generate"),
+        ("audio", "generate"),
+        ("asset", "generate"),
+        ("motion", "generate"),
+    ] {
+        let family = Family {
+            category,
+            operation,
+            sibling: None,
+            admission: Admission::Task,
+        };
+        let mut table = BindingTable::start(family).await;
+        for (bindings, default) in [
+            ([Binding::Declines, Binding::Serves], None),
+            ([Binding::Declines, Binding::Serves], Some(0)),
+            ([Binding::Offline, Binding::Serves], Some(1)),
+        ] {
+            table.run(bindings, default).await;
+        }
+        table.finish().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4312,6 +5096,127 @@ async fn a_restart_interrupts_queued_and_unresumable_tasks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_start_asks_serving_with_the_connections_protocol() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    fixture.serve(&[("clip", &["video.generate"])]);
+    fixture.serve_video_only_for_gemini("clip");
+    let (server, home) = start(Some(fixture.clone()), "dm-protocol-submit").await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_gemini_video_provider(&mut client).await;
+    let task = submit_task(
+        &mut client,
+        json!({"category": "video", "operation": "generate",
+            "params": {"prompt": "a cat"}, "model": model("clip")}),
+    )
+    .await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let finished = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&finished), "succeeded", "{finished}");
+    assert_eq!(
+        fixture.submits(),
+        1,
+        "the connection's Gemini route serves the adapter's answer"
+    );
+    let questions = fixture.protocols();
+    assert!(
+        questions.contains(&(
+            "clip".to_owned(),
+            "video.generate".to_owned(),
+            Some(dim_agent_types::ModelProtocol::Gemini)
+        )),
+        "the serving check reads the connection's protocol: {questions:?}"
+    );
+    assert!(
+        !questions.contains(&("clip".to_owned(), "video.generate".to_owned(), None)),
+        "no question about this model answers protocol-free: {questions:?}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_resumes_a_video_task_it_never_re_reads_the_route_for() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let gate = CancellationToken::new();
+    fixture.set_behavior(Behavior {
+        gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    fixture.serve(&[("clip", &["video.generate"])]);
+    fixture.drop_video_for_protocol("clip", dim_agent_types::ModelProtocol::Anthropic);
+    let home = home("dm-recovery-video");
+    // A crash leaves the record `running` with its handle; the provider of
+    // the created route still exists.
+    let server = start_in(home.clone(), Some(fixture.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_gemini_video_provider(&mut client).await;
+    server.shutdown();
+    server.join().await.unwrap();
+    let task_id = "mt_video_crashed";
+    // The adapter keeps the job it submitted, so its wait can resume on the
+    // stored handle.
+    std::fs::create_dir_all(task_dir(&home, task_id).join("work")).unwrap();
+    fixture.jobs.lock().unwrap().insert(
+        task_id.to_owned(),
+        Job {
+            task_id: task_id.to_owned(),
+            category: "video".into(),
+            operation: "generate".into(),
+            model: ModelId {
+                provider_id: PROVIDER.into(),
+                model_id: "clip".into(),
+            },
+            params: json!({"prompt": "seed"}),
+            files: Vec::new(),
+            work_dir: task_dir(&home.canonicalize().unwrap(), task_id).join("work"),
+        },
+    );
+    fixture
+        .handles
+        .lock()
+        .unwrap()
+        .insert("handle-seeded".to_owned(), task_id.to_owned());
+    let mut record = seed_record(task_id, "running", "2026-11-06T00:00:00Z");
+    record["category"] = json!("video");
+    record["operation"] = json!("generate");
+    record["executor"]["provider"] = json!({"providerId": PROVIDER, "modelId": "clip"});
+    record["remote_handle"] = json!("handle-seeded");
+    write_task_record(&home, &record);
+
+    let server = start_in(home.clone(), Some(fixture.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let running = task_status(&mut client, task_id).await;
+    assert_eq!(
+        state_of(&running),
+        "running",
+        "a video task whose record the adapter serves stays running: {running}"
+    );
+    until(
+        &fixture.activity(),
+        "the adapter to be asked to wait",
+        || fixture.waits() >= 1,
+    )
+    .await;
+    assert_eq!(
+        fixture.submits(),
+        0,
+        "observation of the stored handle never submits again"
+    );
+    let questions = fixture.protocols();
+    assert!(
+        questions.contains(&("clip".to_owned(), "video.generate".to_owned(), None)),
+        "recovery asks serving without re-reading the route: {questions:?}"
+    );
+    gate.cancel();
+    let finished = wait_terminal(&mut client, task_id).await;
+    assert_eq!(state_of(&finished), "succeeded", "{finished}");
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retention_deletes_terminal_tasks_past_thirty_days() {
     let now = "2026-11-06T00:00:00Z".parse::<Timestamp>().unwrap();
     let recent = now - SignedDuration::from_hours(10 * 24);
@@ -4381,18 +5286,23 @@ async fn retention_keeps_the_newest_two_hundred_terminal_tasks() {
         .await
         .unwrap();
     let storage = root.get::<FileStorage>().unwrap();
-    let mut leases = Vec::new();
+    let mut holds = Vec::new();
     for index in [0, 100, 199] {
-        let path = storage
-            .path(0, format!("modality/tasks/{}/task.json", ids[index]))
-            .unwrap();
-        leases.push(storage.lock(&path, &cancel).await.unwrap());
+        let path = home
+            .canonicalize()
+            .unwrap()
+            .join(format!("modality/tasks/{}/task.json", ids[index]))
+            .to_string_lossy()
+            .into_owned();
+        let (hold, entered) = hold_file(&storage, path);
+        entered.await.unwrap();
+        holds.push(hold);
     }
     let started = std::time::Instant::now();
     let release = tokio::spawn(async move {
-        for lease in leases {
+        for hold in holds {
             tokio::time::sleep(Duration::from_secs(6)).await;
-            drop(lease);
+            hold.abort();
         }
     });
     let fixture = Arc::new(FixtureAdapter::default());
@@ -4806,6 +5716,13 @@ case "$name" in
     printf '%s' "$text" > "$artifacts/text.txt"
     printf '%s\n' '{"ok":true,"pageCount":3}'
     exit 0 ;;
+  huge.png)
+    text=$(yes a | tr -d '\n' | head -c 17000000)
+    printf '{"text":"%s","pageCount":1,"pages":[{"page":1,"text":"%s","width":10,"height":10,"regions":[]}]}' \
+      "$text" "$text" > "$artifacts/result.json"
+    printf '%s' "$text" > "$artifacts/text.txt"
+    printf '%s\n' '{"ok":true,"pageCount":1}'
+    exit 0 ;;
   fifo.png)
     mkfifo "$artifacts/result.json"
     printf '%s\n' '{"ok":true,"pageCount":1}'
@@ -5084,6 +6001,36 @@ async fn data_carries_at_most_one_mebibyte_of_page_text() {
     // The whole text is still in text.txt.
     let text = result_bytes(&mut client, &task_id, "text.txt", 1_048_576).await;
     assert_eq!(text.len(), 600_000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(not(target_os = "macos"), ignore = "expects a host with Apple Vision")]
+async fn a_result_document_above_sixteen_mebibytes_still_projects() {
+    let home = home("dm-ocr");
+    let helper = fake_helper(&home);
+    let server = start_with_helper(home, helper).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let task = submit_task(&mut client, ocr_submit("huge.png", "text")).await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let data = &done["result"]["data"];
+    assert_eq!(data["textTruncated"], true, "{data}");
+    assert_eq!(data["pages"][0]["page"], 1, "{data}");
+    assert!(
+        data["pages"][0].get("text").is_none(),
+        "a page above the text budget keeps its number without text: {data}"
+    );
+    let document = done["result"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["name"] == "result.json")
+        .expect("the task lists result.json");
+    assert!(
+        document["bytes"].as_u64().unwrap() > 16 * 1024 * 1024,
+        "{document}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5530,6 +6477,9 @@ async fn ocr_is_absent_when_the_build_starts_no_helper() {
         )),
         "the refusal carries the listing's reason: {message}"
     );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(_home).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -5538,7 +6488,6 @@ async fn ocr_is_absent_when_the_build_starts_no_helper() {
 // test code. No plugin package, engine or downloaded file is involved.
 // ---------------------------------------------------------------------------
 
-use rutis::host::CtxHost;
 use rutis_bridge::session::{HostDispatch, Reply, Value as ServiceValue, host_key};
 
 const PP_OCR_MODEL: &str = "pp-ocr";
@@ -5921,6 +6870,9 @@ async fn ocr_lists_a_plugin_target_and_runs_its_helper() {
     }
     assert!(!work_of(&home, &task_id).exists(), "{done}");
     assert!(fixture.describes() >= 2, "submit and start each describe");
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

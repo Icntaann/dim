@@ -3,34 +3,35 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/ed25519"
-	"crypto/tls"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"maps"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/term"
 )
 
-func tokenInput() (string, error) {
-	fmt.Fprint(os.Stderr, "Sharing token: ")
+func readPairingCode() (string, error) {
+	fmt.Fprint(os.Stderr, "Pairing code: ")
 	if term.IsTerminal(int(os.Stdin.Fd())) {
 		bytes, err := term.ReadPassword(int(os.Stdin.Fd()))
 		fmt.Fprintln(os.Stderr)
 		return string(bytes), err
 	}
-	var token strings.Builder
+	var input strings.Builder
 	var byteIn [1]byte
-	for token.Len() <= 128 {
+	for input.Len() <= 128 {
 		_, err := io.ReadFull(os.Stdin, byteIn[:])
 		if errors.Is(err, io.EOF) || byteIn[0] == '\n' {
 			break
@@ -38,15 +39,18 @@ func tokenInput() (string, error) {
 		if err != nil {
 			return "", err
 		}
-		token.WriteByte(byteIn[0])
+		input.WriteByte(byteIn[0])
 	}
-	return token.String(), nil
+	return input.String(), nil
 }
 
-var errPairingRequired = errors.New("Enter the sharing token shown on the other computer")
+const connectTimeout = 22 * time.Second
+
+var errPairingRequired = errors.New("Enter the pairing code shown on the other computer")
 
 type tunnelRequest struct {
-	Token    string `json:"token"`
+	Identity string `json:"identity,omitempty"`
+	Code     string `json:"code"`
 	Remember bool   `json:"remember"`
 }
 type tunnelReady struct {
@@ -69,201 +73,226 @@ func tunnel(ctx context.Context, dir, address string) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	go func() { _, _ = io.Copy(io.Discard, input); stop() }()
-	err = connect(ctx, dir, address, request.Remember, request.Token != "", nil, &request)
-	if errors.Is(err, errPairingRequired) || errors.Is(err, errCredential) {
+	err = connect(ctx, dir, address, request.Remember, request.Code != "", nil, &request)
+	if errors.Is(err, errPairingRequired) || errors.Is(err, errCredential) || errors.Is(err, errPairingCode) {
+		if errors.Is(err, errCredential) {
+			err = errCredential
+		} else if errors.Is(err, errPairingCode) {
+			err = errPairingCode
+		}
 		return json.NewEncoder(os.Stdout).Encode(struct {
 			Pairing string `json:"pairing"`
 		}{err.Error()})
 	}
 	return err
 }
-func connect(ctx context.Context, dir, address string, saveToken, fresh bool, args []string, request *tunnelRequest) error {
+func connect(ctx context.Context, dir, address string, rememberDevice, fresh bool, args []string, request *tunnelRequest) error {
+	if id, ok := strings.CutPrefix(address, "rcp://"); ok {
+		pin := ""
+		if request != nil {
+			pin = request.Identity
+		}
+		return connectAccount(ctx, dir, id, pin, args, request)
+	}
 	known, err := readKnown(dir)
 	if err != nil {
 		return err
 	}
-	var identity string
-	var routes []string
-	for id, computer := range known.Tokens {
-		if computer.Name == address && known.Routes[address] == "" {
-			if identity != "" {
-				return errors.New("multiple saved computers have this name; enter an address")
-			}
-			identity = id
-		}
+	st, err := readSettings(dir)
+	if err != nil {
+		return err
 	}
-	if identity != "" {
-		for route, id := range known.Routes {
-			if id == identity {
-				routes = append(routes, route)
-			}
-		}
-		sort.Strings(routes)
-		if len(routes) == 0 {
-			return errors.New("no saved address for this computer")
-		}
-		address = routes[0]
+	devices := savedDevices(known)
+	selectedPin := ""
+	if request != nil {
+		selectedPin = request.Identity
 	}
-	if _, _, err := net.SplitHostPort(address); err != nil {
-		address = net.JoinHostPort(strings.Trim(address, "[]"), "7443")
+	kind, host, qualified := strings.Cut(address, "://")
+	if !qualified {
+		kind, host = "lan", address
 	}
+	ip, ipErr := netip.ParseAddr(strings.Trim(host, "[]"))
+	if ipErr == nil && selectedPin == "" {
+		found, err := availableDevices(ctx, dir, st, devices, true)
+		if err != nil {
+			return err
+		}
+		devices = found.Devices
+	}
+	confirmed, routes, err := resolveTarget(address, devices, selectedPin)
+	if err != nil {
+		return err
+	}
+	manualLAN := len(routes) == 0 && kind == "lan" && ipErr == nil && selectedPin == ""
 	if len(routes) == 0 {
-		routes = []string{address}
-		if id := known.Routes[address]; id != "" {
-			for other, owner := range known.Routes {
-				if other != address && owner == id {
-					routes = append(routes, other)
-				}
-			}
-			sort.Strings(routes[1:])
+		driver, ok := sharingMethods[kind]
+		if !ok || host == "" {
+			return errors.New("unknown connection method or empty address")
 		}
-	}
-	var token string
-	var cred credential
-	confirmed := identity
-	if confirmed == "" {
-		confirmed = known.Routes[address]
-	}
-	if !fresh {
-		token = known.Tokens[confirmed].Token
-	}
-	if token == "" && !fresh && confirmed == "" && len(known.Tokens) > 0 {
-		raw, err := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp", address)
+		endpoint, err := driver.endpoint(host)
 		if err != nil {
 			return err
 		}
-		probe := tls.Client(raw, &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{protocol}, InsecureSkipVerify: true, VerifyConnection: func(state tls.ConnectionState) error {
-			if len(state.PeerCertificates) == 1 {
-				if key, ok := state.PeerCertificates[0].PublicKey.(ed25519.PublicKey); ok {
-					token = known.Tokens[encoding.EncodeToString(fingerprint(key))].Token
-				}
-			}
-			return errors.New("identity lookup complete")
-		}})
-		probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		_ = probe.HandshakeContext(probeCtx)
-		cancel()
-		raw.Close()
+		routes = []route{{kind, endpoint}}
 	}
-	if request != nil && fresh {
-		token = request.Token
-	}
-	if token == "" && request != nil {
-		return errPairingRequired
-	}
-	if token == "" {
-		token, err = tokenInput()
-		if err != nil {
-			return err
+	if selectedPin != "" {
+		if confirmed != "" && confirmed != selectedPin {
+			return errors.New("the selected computer identity changed; reopen Computers")
 		}
+		confirmed = selectedPin
 	}
-	cred, err = parseCredential(token)
-	if err != nil {
-		return err
-	}
-	if confirmed != "" && confirmed != encoding.EncodeToString(cred.pin) && !fresh {
-		return errors.New("the computer at this address changed; use --pair to confirm its new token")
-	}
-	tlsConn, info, address, err := dialTarget(ctx, routes, cred)
-	if err != nil {
-		return err
-	}
-	defer tlsConn.Close()
-	if saveToken {
-		if err = remember(dir, address, cred.token(), info.Name, cred); err != nil {
-			return err
-		}
-	}
-	tmp, err := os.MkdirTemp("", "dim-link-")
+	tmp, endpoint, err := tunnelEndpoint()
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmp)
+	routes = slices.DeleteFunc(slices.Clone(routes), func(r route) bool { return !r.supported() })
+	if len(routes) == 0 {
+		return errors.New("no available connection method for this computer")
+	}
+	cfg := terminalSessionConfig{Endpoint: endpoint, ClientDir: dir, clientOptions: st.methodOptions}
+	var pair devicePairing
+	var link *linkHost
+	var info targetInfo
+	var selected route
+	deadline := time.Now().Add(connectTimeout)
+	if !fresh && known.Devices[confirmed].Credential.Pin != nil {
+		pair = known.Devices[confirmed].devicePairing
+		link, info, selected, err = dialRoutes(ctx, deadline, tmp, routes, cfg, &pair)
+	} else if !fresh && confirmed == "" {
+		pins := slices.Sorted(maps.Keys(known.Devices))
+		for index, pin := range pins {
+			computer := known.Devices[pin]
+			if !slices.ContainsFunc(computer.Routes, route.supported) {
+				continue
+			}
+			pair = computer.devicePairing
+			pinDeadline := time.Now().Add(time.Until(deadline) / time.Duration(len(pins)-index))
+			link, info, selected, err = dialRoutes(ctx, pinDeadline, tmp, routes, cfg, &pair)
+			if err == nil || !errors.Is(err, errPinMismatch) {
+				break
+			}
+		}
+		var unreachable unreachableLAN
+		defaultUnavailable := manualLAN && ctx.Err() == nil && (errors.As(err, &unreachable) || errors.Is(err, context.DeadlineExceeded))
+		if errors.Is(err, errPinMismatch) || defaultUnavailable {
+			err = nil
+		}
+	}
+	if err != nil {
+		if request == nil && errors.Is(err, errCredential) {
+			return fmt.Errorf("reconnect with --pair and a new pairing code: %w", err)
+		}
+		return err
+	}
+	if link == nil {
+		var entered string
+		if request != nil {
+			entered = request.Code
+			if entered == "" {
+				return errPairingRequired
+			}
+		} else {
+			entered, err = readPairingCode()
+			if err != nil {
+				return err
+			}
+		}
+		code, port, err := parsePairingCode(entered)
+		if err != nil {
+			return err
+		}
+		if manualLAN && port != 0 {
+			routes[0].Endpoint = netip.AddrPortFrom(ip, port).String()
+		}
+		input := &pairInput{Code: code}
+		if confirmed != "" {
+			input.Expected, err = encoding.DecodeString(confirmed)
+			if err != nil || len(input.Expected) != pinSize {
+				return errors.New("invalid selected computer identity")
+			}
+		}
+		pair = devicePairing{Input: input}
+		link, info, selected, err = dialRoutes(ctx, time.Now().Add(connectTimeout), tmp, routes, cfg, &pair)
+		if err != nil {
+			return err
+		}
+	}
+	defer link.close()
+	if info.Link != "" && info.Link != selected.Type {
+		return errors.New("shared computer reported a different link kind")
+	}
+	info.Link = selected.Type
+	endpoint = link.endpoint
+	if rememberDevice {
+		if err = known.remember(dir, selected, info.Name, pair); err != nil {
+			return err
+		}
+	}
+	address = selected.address()
+	id := encoding.EncodeToString(pair.Credential.Pin)
+	return useTunnel(ctx, link, tunnelReady{info, endpoint, id, address}, args, request)
+}
+
+func tunnelEndpoint() (string, string, error) {
+	tmp := filepath.Join(os.TempDir(), "dim-link-"+rand.Text()[:12])
+	if err := mkdirPrivate(tmp); err != nil {
+		return "", "", err
+	}
 	endpoint := filepath.Join(tmp, "rpc.sock")
 	if runtime.GOOS == "windows" {
 		suffix, err := randomBytes(24)
 		if err != nil {
-			return err
+			os.RemoveAll(tmp)
+			return "", "", err
 		}
 		endpoint = `\\.\pipe\dim-link-` + encoding.EncodeToString(suffix)
 	}
-	ready := filepath.Join(tmp, "ready")
-	link, stop := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() { done <- runPeer(link, tlsConn, sibling("dim-terminal-transport"), "connect", endpoint, ready) }()
-	defer func() { stop(); tlsConn.Close(); <-done }()
-	deadline := time.NewTimer(15 * time.Second)
-	defer deadline.Stop()
-	tick := time.NewTicker(30 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		if _, err = os.Stat(ready); err == nil {
-			break
-		}
-		select {
-		case err := <-done:
-			done <- err
-			return fmt.Errorf("terminal transport unavailable: %v", err)
-		case <-deadline.C:
-			return errors.New("terminal transport startup timed out")
-		case <-tick.C:
-		}
-	}
-	id := encoding.EncodeToString(cred.pin)
+	return tmp, endpoint, nil
+}
+func useTunnel(ctx context.Context, link *linkHost, ready tunnelReady, args []string, request *tunnelRequest) error {
 	if request != nil {
-		if err := json.NewEncoder(os.Stdout).Encode(tunnelReady{info, endpoint, id, address}); err != nil {
+		if err := json.NewEncoder(os.Stdout).Encode(ready); err != nil {
 			return err
 		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case err := <-done:
-			done <- err
-			return err
+		case <-link.done:
+			return link.err
 		}
 	}
 	cmd := exec.CommandContext(ctx, sibling("dimcode"), args...)
-	cmd.Env = append(os.Environ(), "DIMCODE_TERMINAL_PROXY="+endpoint, "DIMCODE_TERMINAL_WORKSPACE="+info.WorkingDirectory, "DIMCODE_TERMINAL_NAME="+info.Name, "DIMCODE_TERMINAL_ID="+id, "DIMCODE_TERMINAL_ADDRESS="+address)
+	cmd.Env = append(os.Environ(), "DIMCODE_TERMINAL_PROXY="+ready.Endpoint, "DIMCODE_TERMINAL_WORKSPACE="+ready.WorkingDirectory, "DIMCODE_TERMINAL_NAME="+ready.Name, "DIMCODE_TERMINAL_ID="+ready.Identity, "DIMCODE_TERMINAL_ADDRESS="+ready.Address)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
 }
 
-func dialTarget(ctx context.Context, routes []string, cred credential) (net.Conn, targetInfo, string, error) {
-	cfg := &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{protocol}, InsecureSkipVerify: true, VerifyConnection: cred.verify}
+func dialRoutes(ctx context.Context, deadline time.Time, dir string, routes []route, cfg terminalSessionConfig, pair *devicePairing) (*linkHost, targetInfo, route, error) {
 	var failures []error
-	for _, route := range routes {
+	for index, address := range routes {
 		if ctx.Err() != nil {
-			return nil, targetInfo{}, "", ctx.Err()
+			return nil, targetInfo{}, route{}, ctx.Err()
 		}
-		conn, info, err := dialRoute(ctx, route, cfg, cred)
+		attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(routes)-index))
+		candidate := cfg
+		candidate.Link = address.Type
+		if runtime.GOOS == "windows" {
+			candidate.Endpoint += "-" + strconv.Itoa(index)
+		} else {
+			candidate.Endpoint = filepath.Join(dir, strconv.Itoa(index)+".sock")
+		}
+		dial := sharingMethods[address.Type].dial
+		link, info, err := dial(ctx, attempt, dir, address.Endpoint, candidate, pair)
+		cancel()
 		if err == nil {
-			return conn, info, route, nil
+			return link, info, address, nil
+		}
+		var refusal admissionRefusal
+		if errors.As(err, &refusal) {
+			return nil, targetInfo{}, route{}, err
 		}
 		failures = append(failures, err)
 	}
-	return nil, targetInfo{}, "", errors.Join(failures...)
-}
-
-func dialRoute(ctx context.Context, route string, cfg *tls.Config, cred credential) (net.Conn, targetInfo, error) {
-	raw, err := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp", route)
-	if err != nil {
-		return nil, targetInfo{}, err
-	}
-	conn, err := authenticate(ctx, raw, cfg, false, cred.secret)
-	if err != nil {
-		raw.Close()
-		return nil, targetInfo{}, fmt.Errorf("sharing authentication failed (use --pair after a token reset): %w", err)
-	}
-	var info targetInfo
-	if err = conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err == nil {
-		info, err = readTarget(conn)
-	}
-	if err == nil {
-		err = conn.SetReadDeadline(time.Time{})
-	}
-	if err != nil {
-		raw.Close()
-		return nil, targetInfo{}, err
-	}
-	return conn, info, nil
+	return nil, targetInfo{}, route{}, errors.Join(failures...)
 }

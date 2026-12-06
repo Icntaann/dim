@@ -137,6 +137,7 @@ async fn execute(owner: &Migration, task: &mut TaskState) -> Result<()> {
     let target = Native::open(owner.ledger.files.clone(), &owner.native_directory).await?;
     let source = Source::open(
         owner.ledger.files.clone(),
+        owner.roots.clone(),
         task.source_home.clone(),
         0,
         &owner.stopping,
@@ -381,7 +382,7 @@ async fn session(
                     ToolContent::Text(text) => remap(text, &data.blobs, &paths, source),
                     ToolContent::Blocks(blocks) => {
                         for block in blocks {
-                            if let ContentBlock::Text { text } = block {
+                            if let ToolContentBlock::Text { text } = block {
                                 remap(text, &data.blobs, &paths, source);
                             }
                         }

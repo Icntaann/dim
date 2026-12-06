@@ -4,6 +4,7 @@
 //! ([#2127](https://github.com/arcships/dim/issues/2127)).
 
 use dim_agent_capabilities::defaults;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::testing::{MinimalHost, hold_close};
 use dim_agent_runtime::*;
 use dim_agent_types::{BranchSource, InputMessageData, InputMode};
@@ -66,7 +67,7 @@ impl Rig {
             ("timeline", "branch"),
             ("timelineContext", "branch"),
             ("sessionConfig", "session"),
-            ("treeCommands", "session"),
+            ("timelineTree", "session"),
             ("uiResources", "session"),
             ("sessionLoader", "session"),
             // The mechanism names the product also shares: a route refuses them
@@ -388,7 +389,7 @@ async fn a_closing_session_answers_session_closing_for_its_lines_too() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_closed_line_answers_no_line_and_the_sessions_other_calls_still_arrive() {
+async fn a_closed_line_answers_line_ended_and_the_sessions_other_calls_still_arrive() {
     let rig = Rig::start().await;
     let session = rig.open().await;
     let id = session.id().to_owned();
@@ -420,7 +421,10 @@ async fn a_closed_line_answers_no_line_and_the_sessions_other_calls_still_arrive
         let answer = scope
             .line_call(LineCall::new(&line_id, "timeline", "sequence", vec![]))
             .await;
-        if matches!(answer, Err(RouteError::NoLine { .. })) {
+        if matches!(
+            answer,
+            Err(RouteError::NoLine { .. } | RouteError::LineEnded { .. })
+        ) {
             break;
         }
         assert!(
@@ -661,13 +665,14 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
     );
     assert_eq!(
         scope
-            .call(SessionCall::new("treeCommands", "create", vec![]))
+            .call(SessionCall::new("timelineTree", "create", vec![]))
             .await
             .unwrap_err(),
         RouteError::MethodNotRoutable {
-            service: "treeCommands".into(),
+            service: "timelineTree".into(),
             method: "create".into()
-        }
+        },
+        "a creation carries the caller's cancellation, so it is direct-only"
     );
     assert_eq!(
         scope
@@ -968,7 +973,7 @@ async fn an_input_racing_a_close_is_refused_by_the_line() {
             scope
                 .line_call(LineCall::new(&line_id, "timeline", "sequence", vec![]))
                 .await,
-            Err(RouteError::NoLine { .. })
+            Err(RouteError::NoLine { .. } | RouteError::LineEnded { .. })
         ),
         "the route does not select a closing line"
     );

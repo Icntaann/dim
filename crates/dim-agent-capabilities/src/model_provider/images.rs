@@ -139,16 +139,16 @@ impl ImageRoute<'_> {
                 } => {
                     let mut replacements = Vec::new();
                     for (index, block) in blocks.iter().enumerate() {
-                        let ContentBlock::Image { source } = block else {
+                        let ToolContentBlock::Image { source } = block else {
                             continue;
                         };
                         match self.route(source, budget.as_deref_mut(), required).await? {
                             Routed::Keep => {}
                             Routed::Resolved(source) => {
-                                replacements.push((index, ContentBlock::Image { source }));
+                                replacements.push((index, ToolContentBlock::Image { source }));
                             }
                             Routed::Text(text) => {
-                                replacements.push((index, ContentBlock::Text { text }));
+                                replacements.push((index, ToolContentBlock::Text { text }));
                             }
                         }
                     }
@@ -168,6 +168,7 @@ impl ImageRoute<'_> {
         Ok((!replacements.is_empty()).then(|| Message {
             role: message.role,
             content: MessageContent::Parts(replace_selected(parts, replacements)),
+            response_output: message.response_output.clone(),
         }))
     }
 
@@ -354,6 +355,7 @@ mod tests {
                         source: file_image("second"),
                     },
                 ]),
+                response_output: None,
             }],
         );
         request.capability_snapshot = Some(ModelCapabilitySnapshot {

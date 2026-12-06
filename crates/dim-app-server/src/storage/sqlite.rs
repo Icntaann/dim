@@ -1,4 +1,4 @@
-use super::reclaim::Reclaimed;
+use super::{files::FileRecords, reclaim::Reclaimed};
 use dim_agent_runtime::{AgentError, Result, panic_message};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use rutis::host::{CtxHost, ErrorKind};
@@ -8,7 +8,7 @@ use rutis_bridge::session::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::Write,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -19,7 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// The native store format this daemon creates and opens.
-pub const FORMAT: u32 = 56;
+pub const FORMAT: u32 = 58;
 /// The oldest schema the startup transaction upgrades: the first step of
 /// `UPGRADES`, which is ordered oldest first.
 const MIN_FORMAT: u32 = UPGRADES[0].0;
@@ -95,7 +95,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 56))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 58))",
     ),
     (
         "settings_documents",
@@ -176,6 +176,10 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "session_owners",
         "CREATE TABLE session_owners(session_id TEXT PRIMARY KEY REFERENCES agent_sessions(session_id), agent_id TEXT NOT NULL REFERENCES agents(agent_id), protocol_version INTEGER NOT NULL CHECK(protocol_version IN (1, 2, 3, 4)))",
+    ),
+    (
+        "session_launch_keys",
+        "CREATE TABLE session_launch_keys (launch_id TEXT NOT NULL PRIMARY KEY, fingerprint TEXT NOT NULL, session_id TEXT, policy TEXT, worktree TEXT, published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0, 1)), created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0))",
     ),
     (
         "timeline_branches",
@@ -369,7 +373,7 @@ const V55_COLUMNS: &str = "ALTER TABLE session_worktrees ADD COLUMN source_cwd T
 /// The one-way upgrade steps, oldest first: the format a step starts from
 /// and the `SCHEMA` entries it adds, which are created in `SCHEMA` order,
 /// tables before their indexes. An upgrade also replaces the marker table.
-const UPGRADES: [(u32, &[&str]); 42] = [
+const UPGRADES: [(u32, &[&str]); 44] = [
     (
         13,
         &[
@@ -543,6 +547,14 @@ const UPGRADES: [(u32, &[&str]); 42] = [
     // #2245: the workspace aggregate reads one workspace's catalog rows at a
     // time; the index only, no row is rewritten.
     (55, &["session_catalog_by_workspace"]),
+    // #2417: durable idempotency keys for sessions.launch.
+    (56, &["session_launch_keys"]),
+    // #1835: two model-output event kinds (`step/provider-tool`, `step/source`)
+    // and optional fields (`input/message.web_search`, `step/model-content`'s
+    // provider response record) that a v57 daemon cannot decode; the marker
+    // only. Startup decodes no stored event, so without this a v57 daemon
+    // would accept the store and fail on the first such row it decodes.
+    (57, &[]),
 ];
 
 fn format_table(version: u32) -> String {
@@ -756,8 +768,14 @@ fn markers(connection: &Connection) -> Result<Vec<i64>> {
         .map_err(storage)
 }
 
-fn storage(error: impl std::fmt::Display) -> AgentError {
-    AgentError::Storage(error.to_string())
+pub(super) fn storage(error: impl std::fmt::Display + 'static) -> AgentError {
+    let sqlite = (&error as &dyn std::any::Any).downcast_ref::<rusqlite::Error>();
+    match sqlite.and_then(rusqlite::Error::sqlite_error_code) {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            AgentError::StorageBusy(error.to_string())
+        }
+        _ => AgentError::Storage(error.to_string()),
+    }
 }
 
 /// The rows `PRAGMA foreign_key_check` reports, counted by `(table, parent)`.
@@ -1307,6 +1325,67 @@ pub fn take_upgrade_steps(database: &Path) -> Vec<(&'static str, u64)> {
     steps
 }
 
+/// One durable `sessions.launch` idempotency record. `session_id` is absent
+/// while a launch owns the reservation but has not committed its Session.
+#[derive(Clone)]
+pub(crate) struct LaunchKeyInput {
+    pub launch_id: String,
+    pub fingerprint: String,
+    pub policy: String,
+    pub worktree: Option<String>,
+    pub reserved_at_ms: i64,
+}
+
+pub(crate) struct LaunchKeyRecord {
+    pub launch_id: String,
+    pub fingerprint: String,
+    pub session_id: Option<String>,
+    pub policy: Option<String>,
+    pub worktree: Option<String>,
+    pub published: bool,
+    pub created_at_ms: i64,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the record carries the creation transaction fields"
+)]
+pub(super) fn record_launch_key(
+    connection: &Connection,
+    launch_id: &str,
+    fingerprint: &str,
+    session_id: &str,
+    policy: &str,
+    worktree: Option<&str>,
+    reserved_at_ms: i64,
+    now_ms: i64,
+) -> Result<()> {
+    let changed = connection
+        .execute(
+            "INSERT INTO session_launch_keys \
+             (launch_id, fingerprint, session_id, policy, worktree, created_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(launch_id) DO UPDATE SET session_id=excluded.session_id, \
+             fingerprint=excluded.fingerprint, policy=excluded.policy, worktree=excluded.worktree \
+             WHERE session_launch_keys.session_id IS NULL \
+             AND session_launch_keys.created_at_ms=?7",
+            rusqlite::params![
+                launch_id,
+                fingerprint,
+                session_id,
+                policy,
+                worktree,
+                now_ms,
+                reserved_at_ms
+            ],
+        )
+        .map_err(error)?;
+    if changed != 1 {
+        return Err(AgentError::Reloading("launch creation".into()));
+    }
+    Ok(())
+}
+
 /// The process connection and maintenance admission. Business modules never
 /// open a second connection to this database.
 pub struct SqliteStorage {
@@ -1317,6 +1396,7 @@ pub struct SqliteStorage {
     admission: Mutex<Admission>,
     idle: tokio::sync::Notify,
     pub(super) path: PathBuf,
+    pub(super) launch_flights: Arc<Mutex<HashMap<String, u64>>>,
     /// The root Session output directories join under (session files §3.1):
     /// `<database directory>/command-output`, or the root an embedding host
     /// names through [`SqliteStorage::open_with_output_root`] when its
@@ -1516,14 +1596,18 @@ impl Drop for Operation {
 }
 impl SqliteStorage {
     pub fn open(path: PathBuf) -> Result<Arc<Self>> {
-        Self::open_reporting(path, None, None)
+        Self::open_reporting(path, None, None, None)
     }
     /// Opens the store with the output root its Sessions write under, when
     /// the host's command-output layout is not `<database directory>/command-output`.
     /// The admission boundary compares resolved output directories against
     /// this root (#2204); every write path of the store shares it.
     pub fn open_with_output_root(path: PathBuf, output_root: PathBuf) -> Result<Arc<Self>> {
-        Self::open_reporting(path, None, Some(output_root))
+        Self::open_reporting(path, None, Some(output_root), None)
+    }
+
+    pub(crate) fn launch_flights(&self) -> Arc<Mutex<HashMap<String, u64>>> {
+        self.launch_flights.clone()
     }
     /// Opens the store; with `ctx`, a format upgrade reports its progress to
     /// that plugin's opening and keeps the CLI's progress note current.
@@ -1531,6 +1615,7 @@ impl SqliteStorage {
         path: PathBuf,
         ctx: Option<&Ctx>,
         output_root: Option<PathBuf>,
+        session_postgres_store: Option<&str>,
     ) -> Result<Arc<Self>> {
         let parent = path
             .parent()
@@ -1575,6 +1660,7 @@ impl SqliteStorage {
             std::fs::TryLockError::Error(error) => storage(error),
         })?;
         let admission = DatabaseLease(admission);
+        let needs_binding = super::binding::needs_binding(&path, session_postgres_store)?;
         let mut connection = Connection::open(&path).map_err(storage)?;
         functions(&connection)?;
         connection.busy_handler(Some(busy)).map_err(storage)?;
@@ -1912,7 +1998,13 @@ impl SqliteStorage {
             )));
         }
         advance(progress.as_ref(), "references");
+        if needs_binding {
+            super::binding::require_empty_sessions(&connection)?;
+        }
         connection.execute_batch("COMMIT").map_err(storage)?;
+        if let Some(id) = session_postgres_store.filter(|_| needs_binding) {
+            super::binding::claim(&path, id)?;
+        }
         advance(progress.as_ref(), "commit");
         if upgraded_from.is_some() {
             connection
@@ -1968,6 +2060,7 @@ impl SqliteStorage {
                     .unwrap_or_else(|| PathBuf::from(super::COMMAND_OUTPUT_DIRECTORY))
             }),
             path,
+            launch_flights: Arc::new(Mutex::new(HashMap::new())),
             upgraded_from,
             #[cfg(feature = "testing")]
             converted,
@@ -2023,6 +2116,7 @@ impl SqliteStorage {
                     .map(|directory| directory.join(super::COMMAND_OUTPUT_DIRECTORY))
                     .unwrap_or_else(|| PathBuf::from(super::COMMAND_OUTPUT_DIRECTORY)),
                 path,
+                launch_flights: Arc::new(Mutex::new(HashMap::new())),
                 upgraded_from: None,
                 #[cfg(feature = "testing")]
                 converted: None,
@@ -2049,20 +2143,7 @@ impl SqliteStorage {
         self: &Arc<Self>,
         operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let admitted = self.admit()?;
-        tokio::task::spawn_blocking(move || {
-            let mut guard = admitted
-                .0
-                .connection
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let connection = guard
-                .as_mut()
-                .ok_or_else(|| storage("SQLite storage is closed"))?;
-            guarded(connection, operation)
-        })
-        .await
-        .map_err(storage)?
+        self.run_connection(false, operation).await
     }
     /// Runs a read on a read-only connection (#599), opening a reader when the
     /// read needs one. A read sees the last commit when its statement starts
@@ -2074,22 +2155,54 @@ impl SqliteStorage {
         self: &Arc<Self>,
         operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.run_connection(true, operation).await
+    }
+    async fn run_connection<T: Send + 'static>(
+        self: &Arc<Self>,
+        read_only: bool,
+        operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let admitted = self.admit()?;
+        let queued =
+            tracing::enabled!(target: "dim_app_server::startup_timing", tracing::Level::TRACE)
+                .then(Instant::now);
         tokio::task::spawn_blocking(move || {
-            if admitted.0.readers.demand {
-                return admitted.0.readers.run(&admitted.0.path, |connection| {
-                    guarded(connection, operation)
-                });
+            let started = queued.map(|_| Instant::now());
+            let mut acquired = None;
+            let mut held_us = None;
+            let run = |connection: &mut Connection| {
+                acquired = started.map(|_| Instant::now());
+                let result = guarded(connection, operation);
+                if let Some(acquired) = acquired {
+                    held_us = Some(acquired.elapsed().as_micros());
+                }
+                result
+            };
+            let (access, result) = if read_only && admitted.0.readers.demand {
+                ("read", admitted.0.readers.run(&admitted.0.path, run))
+            } else {
+                let mut guard = admitted
+                    .0
+                    .connection
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let connection = guard
+                    .as_mut()
+                    .ok_or_else(|| storage("SQLite storage is closed"))?;
+                (
+                    if read_only { "read_export" } else { "write" },
+                    run(connection),
+                )
+            };
+            if let (Some(queued), Some(started), Some(acquired)) = (queued, started, acquired) {
+                tracing::trace!(target: "dim_app_server::startup_timing", parent: None,
+                    access, queue_us = (started - queued).as_micros(),
+                    acquire_us = (acquired - started).as_micros(),
+                    hold_us = held_us.unwrap_or_else(|| acquired.elapsed().as_micros()),
+                    "sqlite.connection"
+                );
             }
-            let mut guard = admitted
-                .0
-                .connection
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let connection = guard
-                .as_mut()
-                .ok_or_else(|| storage("SQLite storage is closed"))?;
-            guarded(connection, operation)
+            result
         })
         .await
         .map_err(storage)?
@@ -2107,6 +2220,198 @@ impl SqliteStorage {
         admission.running += 1;
         Ok(Operation(self.clone()))
     }
+    pub(crate) async fn launch_key(
+        self: &Arc<Self>,
+        launch_id: String,
+    ) -> Result<Option<LaunchKeyRecord>> {
+        self.run_read(move |connection| {
+            connection
+                .query_row(
+                    "SELECT launch_id, fingerprint, session_id, policy, worktree, published, created_at_ms \
+                     FROM session_launch_keys WHERE launch_id=?1",
+                    [launch_id],
+                    |row| {
+                        Ok(LaunchKeyRecord {
+                            launch_id: row.get(0)?,
+                            fingerprint: row.get(1)?,
+                            session_id: row.get(2)?,
+                            policy: row.get(3)?,
+                            worktree: row.get(4)?,
+                            published: row.get(5)?,
+                            created_at_ms: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(storage)
+        })
+        .await
+    }
+
+    pub(crate) async fn reserve_launch_key(
+        self: &Arc<Self>,
+        launch_id: String,
+        fingerprint: String,
+        now_ms: i64,
+    ) -> Result<Option<LaunchKeyRecord>> {
+        self.run(move |connection| {
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(storage)?;
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO session_launch_keys \
+                     (launch_id, fingerprint, session_id, policy, worktree, created_at_ms) \
+                     VALUES (?1, ?2, NULL, NULL, NULL, ?3)",
+                    rusqlite::params![launch_id, fingerprint, now_ms],
+                )
+                .map_err(storage)?;
+            let row = if inserted == 0 {
+                tx.query_row(
+                    "SELECT launch_id, fingerprint, session_id, policy, worktree, published, created_at_ms \
+                     FROM session_launch_keys WHERE launch_id=?1",
+                    [&launch_id],
+                    |row| {
+                        Ok(LaunchKeyRecord {
+                            launch_id: row.get(0)?,
+                            fingerprint: row.get(1)?,
+                            session_id: row.get(2)?,
+                            policy: row.get(3)?,
+                            worktree: row.get(4)?,
+                            published: row.get(5)?,
+                            created_at_ms: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(storage)?
+            } else {
+                None
+            };
+            tx.commit().map_err(storage)?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub(crate) async fn reclaim_launch_key(
+        self: &Arc<Self>,
+        launch_id: String,
+        fingerprint: String,
+        expected_created_at_ms: i64,
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> Result<Option<LaunchKeyRecord>> {
+        self.run(move |connection| {
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(storage)?;
+            tx.execute(
+                "DELETE FROM session_launch_keys WHERE launch_id=?1 AND session_id IS NULL \
+                 AND fingerprint=?2 AND created_at_ms=?3 AND created_at_ms<?4",
+                rusqlite::params![
+                    launch_id,
+                    fingerprint,
+                    expected_created_at_ms,
+                    now_ms.saturating_sub(lease_ms)
+                ],
+            )
+            .map_err(storage)?;
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO session_launch_keys \
+                     (launch_id, fingerprint, session_id, policy, worktree, created_at_ms) \
+                     VALUES (?1, ?2, NULL, NULL, NULL, ?3)",
+                    rusqlite::params![launch_id, fingerprint, now_ms],
+                )
+                .map_err(storage)?;
+            let row = if inserted == 0 {
+                tx.query_row(
+                    "SELECT launch_id, fingerprint, session_id, policy, worktree, published, created_at_ms \
+                     FROM session_launch_keys WHERE launch_id=?1",
+                    [&launch_id],
+                    |row| {
+                        Ok(LaunchKeyRecord {
+                            launch_id: row.get(0)?,
+                            fingerprint: row.get(1)?,
+                            session_id: row.get(2)?,
+                            policy: row.get(3)?,
+                            worktree: row.get(4)?,
+                            published: row.get(5)?,
+                            created_at_ms: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(storage)?
+            } else {
+                None
+            };
+            tx.commit().map_err(storage)?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub(crate) async fn delete_launch_key(
+        self: &Arc<Self>,
+        launch_id: String,
+        session_id: String,
+        created_at_ms: i64,
+    ) -> Result<()> {
+        self.run(move |connection| {
+            connection
+                .execute(
+                    "DELETE FROM session_launch_keys WHERE launch_id=?1 AND session_id=?2 \
+                     AND created_at_ms=?3 AND published=0",
+                    rusqlite::params![launch_id, session_id, created_at_ms],
+                )
+                .map_err(storage)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn set_launch_published(
+        self: &Arc<Self>,
+        launch_id: String,
+        session_id: String,
+    ) -> Result<()> {
+        self.run(move |connection| {
+            let changed = connection
+                .execute(
+                    "UPDATE session_launch_keys SET published=1 WHERE launch_id=?1 AND session_id=?2",
+                    rusqlite::params![launch_id, session_id],
+                )
+                .map_err(storage)?;
+            if changed != 1 {
+                return Err(AgentError::PublicationUnknown(
+                    "the launch mapping was discarded before publication".into(),
+                ));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn release_launch_key(
+        self: &Arc<Self>,
+        launch_id: String,
+        reserved_at_ms: i64,
+    ) -> Result<()> {
+        self.run(move |connection| {
+            connection
+                .execute(
+                    "DELETE FROM session_launch_keys WHERE launch_id=?1 AND session_id IS NULL \
+                     AND created_at_ms=?2",
+                    rusqlite::params![launch_id, reserved_at_ms],
+                )
+                .map_err(storage)?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Runs a copy or cleanup on its own write connection (#599). The chunks
     /// of such an operation commit one transaction at a time, so the writer's
     /// commits and publications run between them, and foreign keys stay off
@@ -2496,6 +2801,7 @@ pub fn vacuum_store(path: PathBuf) -> Result<Vacuumed> {
         std::fs::TryLockError::Error(error) => storage(error),
     })?;
     let _lease = DatabaseLease(admission);
+    super::binding::needs_binding(&path, None)?;
     let mut connection = Connection::open(&path).map_err(storage)?;
     connection
         .busy_timeout(Duration::from_secs(5))
@@ -3047,6 +3353,7 @@ fn storage_failure(error: AgentError) -> BridgeError {
 
 pub struct SqliteStoragePlugin {
     path: PathBuf,
+    session_postgres_store: Option<String>,
     output_root: Option<PathBuf>,
     assembly: Option<Arc<AssemblyProgress>>,
 }
@@ -3054,9 +3361,14 @@ impl SqliteStoragePlugin {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            session_postgres_store: None,
             output_root: None,
             assembly: None,
         }
+    }
+    pub(crate) fn with_session_postgres_store(mut self, id: String) -> Self {
+        self.session_postgres_store = Some(id);
+        self
     }
     /// The output root the host's Sessions write under, when it is not
     /// `<database directory>/command-output` (#2204): the admission boundary
@@ -3082,8 +3394,14 @@ impl Plugin for SqliteStoragePlugin {
         let path = self.path.clone();
         let reports = ctx.clone();
         let output_root = self.output_root.clone();
+        let session_postgres_store = self.session_postgres_store.clone();
         let storage = tokio::task::spawn_blocking(move || {
-            SqliteStorage::open_reporting(path, Some(&reports), output_root)
+            SqliteStorage::open_reporting(
+                path,
+                Some(&reports),
+                output_root,
+                session_postgres_store.as_deref(),
+            )
         })
         .await
         .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))??;
@@ -3114,6 +3432,4 @@ impl Plugin for SqliteStoragePlugin {
     }
 }
 
-pub(super) fn error(error: impl std::fmt::Display) -> AgentError {
-    storage(error)
-}
+pub(super) use storage as error;

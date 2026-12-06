@@ -1,5 +1,34 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "完了",
+        "Account sharing changed." => "アカウントの共有状態が変わりました。",
+        "Dim account remote access" => "Dim アカウントのリモートアクセス",
+        "Add device" => "デバイスを追加",
+        "Authorized devices" => "許可済みデバイス",
+        "Allow connections" => "接続を許可",
+        "Revoke all local pairings" => "ローカルのペアリングをすべて解除",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "LAN と Tailscale の端末を切断して再ペアリングを求めますか？"
+        }
+        "Account sharing is unavailable in this build." => {
+            "このビルドではアカウント共有を利用できません。"
+        }
+        "Authorize and enable" => "許可して有効化",
+        "Enable a connection method first." => "先に接続方法を有効にしてください。",
+        "No authorized devices" => "許可済みデバイスはありません",
+        "Revoke access" => "許可を取り消す",
+        "Device authorization" => "デバイスの許可",
+        "Revoke access?" => "許可を取り消しますか？",
+        "Show QR code" => "QR コードを表示",
+        "Account invitation" => "アカウントの招待",
+        "Generate a new code" => "コードを再生成",
+        "Device authorized" => "デバイスを許可しました",
+        "Enlarge the terminal to show the QR code." => {
+            "QR コードを表示するには端末を広げてください。"
+        }
+        "Space toggle · Enter open · Esc back" => "Space 切替 · Enter 詳細 · Esc 戻る",
+        "↑↓ move · Enter select · Esc back" => "↑↓ 移動 · Enter 選択 · Esc 戻る",
+        "Sharing helper stopped." => "共有プロセスが停止しました。",
         "Your Dim plan has expired; Dim-hosted models are unavailable" => {
             "Dim プランの有効期限が切れたため、Dim がホストするモデルは利用できません。"
         }
@@ -8,9 +37,42 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "{name} に再接続",
         "Resume this view" => "この画面に戻る",
         "Current" => "現在",
+        "Ctrl+X forget pairing" => "Ctrl+X ペアリングを削除",
+        "Forget the saved pairing for {name}?" => "{name} との保存済みのペアリングを削除しますか？",
         "Remembered" => "保存済み",
-        "Token required" => "トークンが必要",
+        "Pairing required" => "ペアリングが必要",
+        "New pairing code" => "新しいペアリングコード",
+        "Pairing code" => "ペアリングコード",
+        "Revoke all pairings" => "すべてのペアリングを解除",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "すべての共有端末を切断し、再ペアリングを要求しますか？"
+        }
+        "Valid for five minutes and one computer." => {
+            "5 分間有効で、1 台のコンピューターに使用できます。"
+        }
+        "Pairing code expired." => "ペアリングコードの有効期限が切れました。",
+        "Enter the pairing code shown on the other computer" => {
+            "もう一方のコンピューターに表示されたペアリングコードを入力してください"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "コードが無効か期限切れです。もう一方のコンピューターで新しいコードを発行してください。"
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "ペアリングがリセットされました。もう一方のコンピューターで新しいコードを発行してください。"
+        }
         "Add by address…" => "アドレスで追加…",
+        "Connection method" => "接続方式",
+        "Backend" => "バックエンド",
+        "Allowed node or tag" => "許可するノードまたはタグ",
+        "Backend (system or node hostname)" => "バックエンド（system またはノードのホスト名）",
+        "Pairing" => "ペアリング",
+        "Terminal" => "端末",
+        "Ready" => "利用可能",
+        "Starting…" => "起動中…",
+        "Tailscale is not running" => "Tailscale が停止しています",
+        "Sign in to Tailscale" => "Tailscale にログインしてください",
+        "Tailscale node key expired" => "Tailscale のノードキーの有効期限が切れました",
+        "Choose an allowed node or tag" => "許可するノードまたはタグを選択してください",
         "LAN or Tailscale" => "LAN または Tailscale",
         "Connecting…" => "接続中…",
         "New session…" => "新しいセッション…",
@@ -30,12 +92,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "リモートアクセス",
         "Allow connections to this computer" => "このコンピューターへの接続を許可",
         "Computer name" => "コンピューター名",
-        "Sharing token" => "共有トークン",
         "Addresses" => "アドレス",
-        "Reset sharing token" => "共有トークンをリセット",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "すべてのリモート端末を切断し、新しいトークンを発行しますか？"
-        }
         "y confirm · Esc cancel" => "y 確定 · Esc キャンセル",
         "Enter save · Esc cancel" => "Enter 保存 · Esc キャンセル",
         "Loading…" => "読み込み中…",
@@ -60,6 +117,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "+{count} 件 · {hint}",
         "steer or delete queued messages" => "キューのメッセージを steer または削除",
         "export this conversation" => "この会話をエクスポート",
+        "copy the last assistant message as Markdown" => {
+            "直近のアシスタントメッセージを Markdown としてコピー"
+        }
+        "No assistant message to copy." => "コピーできるアシスタントメッセージがありません。",
+        "Copied the last assistant message as Markdown." => {
+            "直近のアシスタントメッセージを Markdown としてコピーしました。"
+        }
+        "Copy request sent to terminal." => "コピー要求を端末に送信しました。",
+        "Could not copy: clipboard unavailable." => {
+            "クリップボードを利用できないためコピーできませんでした。"
+        }
+        "Usage: /copy" => "使い方: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "/copy の実行前に表示先が変わったため、コピーしませんでした。"
+        }
         "That message has already left the queue." => {
             "そのメッセージはすでにキューから外れています。"
         }
@@ -162,6 +234,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "rename this session" => "このセッションの名前を変更",
         "Renamed to {title}" => "{title} に名前を変更しました",
         "The Session is now untitled." => "セッションはタイトルなしになりました。",
+        "The report preview expired. Prepare it again." => {
+            "レポートのプレビューが期限切れです。もう一度準備してください。"
+        }
         "This daemon does not support renaming Sessions" => {
             "このデーモンはセッションの名前変更に対応していません"
         }
@@ -766,8 +841,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Draft a GitHub issue" => "GitHub Issue を下書き",
         "Email the ZIP to {email}" => "ZIP を {email} にメール送信",
         "Enter apply · Esc back" => "Enter 適用 · Esc 戻る",
-        "Error diagnostics only; no session text is available." => {
-            "エラー診断情報のみ。セッション本文は取得できません。"
+        "This report contains error diagnostics only; session text is unavailable." => {
+            "このレポートにはエラー診断情報のみが含まれます。セッション本文は利用できません。"
         }
         "Esc back · x stop agent · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc 戻る · x エージェントを停止 · ↑↓ PgUp PgDn スクロール · Home/End 移動"
@@ -782,16 +857,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline read failed" => "証拠 · タイムラインを読み取れません",
         "Evidence · Timeline unavailable" => "証拠 · タイムラインは利用できません",
         "Generate report" => "レポートを生成",
-        "Generate/save never uploads. Share manually after saving." => {
-            "生成・保存はアップロードしません。保存後に手動で共有してください。"
+        "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
+            "何もアップロードされません。ZIP は共有するまでこのコンピューターに残ります。"
         }
         "Generating report…" => "レポートを生成しています…",
         "Give feedback on Discord" => "Discord でフィードバック",
         "Input" => "入力",
         "Invalid report ZIP" => "レポート ZIP が無効です",
-        "Local generation makes zero model requests." => {
-            "ローカル生成ではモデルへのリクエストは発生しません。"
-        }
+        "Local generation does not call a model." => "ローカル生成ではモデルを呼び出しません。",
         "Model · Generate locally" => "モデル · ローカルで生成",
         "New" => "新規",
         "No content changes." => "内容の変更はありません。",
@@ -815,15 +888,15 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Read-only: you can watch this agent or stop it." => {
             "読み取り専用：このエージェントを観察するか停止できます。"
         }
-        "Redact [ ]" => "秘匿 [ ]",
-        "Redact [x]" => "秘匿 [x]",
+        "[x] Redact" => "[x] 秘匿",
+        "[ ] Redact" => "[ ] 秘匿",
         "Redact is off. The ZIP may contain sensitive text from recent messages." => {
             "秘匿はオフです。ZIP に最近のメッセージの機密テキストが含まれる可能性があります。"
         }
         "Refresh report plan" => "レポート計画を更新",
         "Report ready" => "レポートの準備ができました",
-        "Report this error" => "このエラーを報告",
-        "Report this session" => "このセッションを報告",
+        "Create an error report" => "エラーレポートを作成",
+        "Create a session report" => "セッションレポートを作成",
         "Resetting {field}; the old text is kept in {path}" => {
             "{field} をリセットしています。元のテキストは {path} に保持されます"
         }
@@ -832,7 +905,72 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Running…" => "実行中…",
         "Save ZIP" => "ZIP を保存",
         "Saved ZIP" => "ZIP を保存しました",
-        "Session model" => "セッションモデル",
+        "Only diagnostics are included. No chat text." => {
+            "診断情報のみが含まれます。チャット本文は含まれません。"
+        }
+        "This report has no chat text." => "このレポートにはチャット本文が含まれていません。",
+        "Conversation included; redaction does not remove all sensitive text." => {
+            "会話を含みます。秘匿してもすべての機密テキストは除去されません。"
+        }
+        "Conversation included without redaction." => "会話を秘匿なしで含みます。",
+        "Conversation requested; check the updated preview." => {
+            "会話が要求されました。更新されたプレビューを確認してください。"
+        }
+        "Report plan included conversation without permission." => {
+            "レポート計画に許可なく会話が含まれていました。"
+        }
+        "[ ] Include conversation" => "[ ] 会話を含める",
+        "[x] Include conversation" => "[x] 会話を含める",
+        "Review the ZIP before sharing; it may contain sensitive text." => {
+            "共有する前に ZIP を確認してください。機密情報が含まれている可能性があります。"
+        }
+        "Preview ZIP files" => "ZIP 内のファイルをプレビュー",
+        "Preview pending" => "プレビュー待機中",
+        "Preview unavailable" => "プレビューを利用できません",
+        "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn スクロール · Esc 戻る",
+        "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
+            "PgUp/PgDn 詳細 · ↑↓ 移動 · Enter 選択 · Esc 閉じる"
+        }
+        "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
+            "PgUp/PgDn 詳細 · ↑↓ 移動 · Enter/Space 選択 · Esc 閉じる"
+        }
+        "Generated files differ from the plan preview. Email is unavailable." => {
+            "生成されたファイルがレポート計画のプレビューと一致しません。メールは利用できません。"
+        }
+        "Email unavailable without matching plan and ZIP previews." => {
+            "レポート計画と ZIP のプレビューが一致しないとメールを利用できません。"
+        }
+        "(o) Investigation only" => "(o) 調査のみ",
+        "( ) Investigation only" => "( ) 調査のみ",
+        "(o) Allow team-internal regression testing" => "(o) チーム内部での回帰テストを許可",
+        "( ) Allow team-internal regression testing" => "( ) チーム内部での回帰テストを許可",
+        "Preview report files" => "レポートファイルをプレビュー",
+        "Email is for investigating this report only, not regression testing." => {
+            "このメールはこのレポートの調査専用で、回帰テストには使用しません。"
+        }
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "この ZIP はチーム内部の回帰テストに使用できます。外部プロバイダーへの提供、トレーニングへの使用、公開は行いません。"
+        }
+        "Open email draft" => "メールの下書きを開く",
+        "Email details" => "メールの詳細",
+        "To: {email}" => "宛先: {email}",
+        "Subject: {subject}" => "件名: {subject}",
+        "Attach the saved ZIP manually. If no draft opens, use these details. Nothing was sent." => {
+            "保存した ZIP を手動で添付してください。下書きが開かない場合は、この詳細を使用してください。何も送信されていません。"
+        }
+        "Could not launch email. Compose manually and attach the saved ZIP." => {
+            "メールを開けませんでした。手動で作成し、保存した ZIP を添付してください。"
+        }
+        "Compose manually and attach the saved ZIP. Nothing was sent." => {
+            "手動で作成し、保存した ZIP を添付してください。何も送信されていません。"
+        }
+        "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
+            "保存した ZIP が見つからないか、読み取れないか、変更されています。新しいコピーを保存してください。"
+        }
+        "Current model" => "現在のモデル",
+        "Mail purpose · email text only; it does not change the ZIP" => {
+            "メールの目的 · メール本文のみに記載され、ZIP の内容は変わりません"
+        }
         "Skills instructions" => "スキル指示",
         "Some options were unsupported." => "一部のオプションはサポートされていません。",
         "Tab also picks tool headers · Enter/Space toggle the focused tool" => {
@@ -851,7 +989,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "agent result" => "エージェント結果",
         "built-in" => "組み込み",
         "custom" => "カスタム",
-        "report the current session" => "現在のセッションを報告",
+        "create a local report for this session" => "このセッションのローカルレポートを作成",
         "skills replaces the marker and call shape; the skill tool and list stay · r reset" => {
             "skills はマーカーと呼び出し形式を置き換えます。スキルツールと一覧はそのまま · r リセット"
         }
@@ -926,7 +1064,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y allow · a always · n reject · ←→/Tab move · Enter confirm" => {
             "y 許可 · a 常に許可 · n 拒否 · ←→/Tab 移動 · Enter 確定"
         }
-        "{count} in background · /tasks" => "バックグラウンド {count} 件 · /tasks",
+        "1 subagent" => "サブエージェント 1 件",
+        "{count} subagents" => "サブエージェント {count} 件",
+        "1 loop" => "ループ 1 件",
+        "{count} loops" => "ループ {count} 件",
+        "Loops unavailable" => "ループの状態を取得できません",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}：{error} 入力したテキストは {path} に保持されています"
         }
@@ -937,6 +1079,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "通常",
         "Code Mode" => "コードモード",
         "Shell" => "シェル",
+        "Paused" => "一時停止中",
+        "Pausing" => "一時停止しています",
+        "Resuming" => "再開しています",
+        "Activities" => "アクティビティ",
+        "Only the first page of activities is shown" => {
+            "アクティビティの最初のページのみ表示しています"
+        }
+        "Final result" => "最終結果",
+        "The preview is cut; the run archive holds the whole result" => {
+            "プレビューは切り詰められています。実行アーカイブに完全な結果があります"
+        }
+        "No result yet" => "結果はまだありません",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p 一時停止 · r 再開 · x ワークフロー停止 · Esc 戻る"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p 一時停止 · r 再開 · x ワークフロー停止 · Esc 閉じる"
+        }
         _ => return None,
     })
 }

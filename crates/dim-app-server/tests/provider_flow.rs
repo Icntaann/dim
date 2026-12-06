@@ -3332,6 +3332,292 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// Entries without an explicit `modalityCapabilities` list are recognized for
+/// video, speech and transcription by their kind — normalized as the catalog
+/// normalizes it, so `video_generation` is `video-generation` and `model` is
+/// unspecified — or, when the kind is conversational or absent, by a
+/// video-only or audio-only output or a whole-word `seedance`/`minimax-h3`
+/// id. An explicit generation kind wins over the output and id guesses and
+/// answers by its own rule alone: a malformed row like the zenmux video
+/// entries declares `image-generation` with a video output and serves
+/// nothing, a stale image marker adds no image operation to a transcription
+/// entry, and `imageGeneration: false` wins over every inferred image
+/// operation, an `image-edit` kind's included.
+#[tokio::test]
+async fn selectable_modality_models_recognize_video_speech_and_transcription() {
+    let home =
+        std::env::temp_dir().join(format!("provider-modality-video-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let root = Ctx::root().unwrap();
+    root.plugin(
+        dim_app_server::methods::ManagementMethodsPlugin::typed(&dim_app_server::catalog())
+            .unwrap(),
+    );
+    root.plugin(FileStoragePlugin::new(vec![home.clone()]));
+    root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
+    root.plugin(ManagedProvidersPlugin::new(None));
+    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_agent_aimux::AimuxPlugin::default());
+    let view = root.plugin(provider_part(ProviderPlugin::new));
+    tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
+        .await
+        .unwrap();
+    let provider = root.get::<ProviderService>().unwrap();
+    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let cancel = CancellationToken::new();
+    const MINE: &str = "00000000-0000-4000-8000-000000000045";
+    let undeclared = |id: &str, raw: Value| -> ModelEntry {
+        serde_json::from_value(json!({
+            "modelId": id, "displayName": id, "status": "active",
+            "capabilities":{"modalities":["image"],"toolCalling":false,"streaming":true,
+                "structuredOutput":false,"vision":false,"audio":false,"reasoning":false},
+            "metadata":{"raw": raw}
+        }))
+        .unwrap()
+    };
+    let mut mine = input(
+        MINE,
+        "http://127.0.0.1:1/v1",
+        StaticAuth::Bearer,
+        Some("modality-video-key"),
+        "modality-video",
+        1000,
+    );
+    // One row per recognition rule; the `modalities` object is the
+    // entry's declared inputs and outputs, not a capability of its own.
+    mine.models = vec![
+        // Kind rules, each in every spelling dim's catalogs carry.
+        undeclared(
+            "video-kind",
+            json!({"type":"video","modalities":{"input":["text","image"],"output":["video"]}}),
+        ),
+        undeclared(
+            "video-generation-kind",
+            json!({"type":"video-generation","modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        undeclared("speech-kind", json!({"type":"speech"})),
+        undeclared("speech-synthesis-kind", json!({"type":"speech-synthesis"})),
+        undeclared("tts-kind", json!({"type":"tts"})),
+        undeclared("transcription-kind", json!({"type":"transcription"})),
+        undeclared(
+            "speech-transcription-kind",
+            json!({"type":"speech-transcription"}),
+        ),
+        undeclared("stt-kind", json!({"type":"stt"})),
+        // A kind alone answers, whatever the output says.
+        undeclared(
+            "video-kind-text-output",
+            json!({"type":"video-generation","modalities":{"input":["text"],"output":["text"]}}),
+        ),
+        // Neutral rows: no kind or a conversational kind leaves the output
+        // and the id to speak.
+        undeclared(
+            "video-output-only",
+            json!({"modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        undeclared(
+            "chat-video-output",
+            json!({"type":"chat","modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        undeclared(
+            "audio-output-only",
+            json!({"modalities":{"input":["text"],"output":["audio"]}}),
+        ),
+        undeclared(
+            "minimax-h3-max",
+            json!({"type":"chat","modalities":{"input":["text","image"]}}),
+        ),
+        undeclared(
+            "doubao-seedance-1-0-pro-250528",
+            json!({"type":"chat","modalities":{"input":["text","image"],"output":["text"]}}),
+        ),
+        undeclared(
+            "bytedance/seedance-2.0",
+            json!({"type":"chat","modalities":{"input":["text","image"]}}),
+        ),
+        // `imageGeneration: false` negates the image operations alone,
+        // never the video, speech or transcription ones.
+        undeclared(
+            "video-with-image-off",
+            json!({"type":"video-generation","imageGeneration":false,
+                "modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        // The id rule stops at the image variants, which the output rule
+        // recognizes as image models instead.
+        undeclared(
+            "minimax-h3-image-free",
+            json!({"modalities":{"input":["text","image"],"output":["image"]}}),
+        ),
+        // An explicit declaration is the whole answer even when it is empty.
+        undeclared(
+            "declared-empty-video-kind",
+            json!({"type":"video-generation","modalityCapabilities":[],
+                "modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        // A declared generation kind wins over the output and the id: the
+        // zenmux video rows state `image-generation` with a video output,
+        // and no rule infers a use that contradicts the row's own kind.
+        undeclared(
+            "zenmux-malformed",
+            json!({"type":"image-generation","modalities":{"input":["text","image","audio","video"],"output":["video"]}}),
+        ),
+        undeclared(
+            "speech-kind-video-output",
+            json!({"type":"speech","modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        undeclared(
+            "audio-kind",
+            json!({"type":"audio","modalities":{"input":["audio"],"output":["audio"]}}),
+        ),
+        undeclared(
+            "plain-chat",
+            json!({"type":"chat","modalities":{"input":["text"],"output":["text"]}}),
+        ),
+        // The catalog's kind normalization (`_` as `-`, `model` as
+        // unspecified) answers for the recognizer too.
+        undeclared(
+            "video-underscore-kind",
+            json!({"type":"video_generation","modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        undeclared(
+            "speech-underscore-kind",
+            json!({"type":"speech_synthesis","modalities":{"input":["text"],"output":["audio"]}}),
+        ),
+        undeclared(
+            "model-kind-image-output",
+            json!({"type":"model","modalities":{"input":["text"],"output":["image"]}}),
+        ),
+        undeclared(
+            "model-kind-video-output",
+            json!({"type":"model","modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        // `imageGeneration: false` opts the entry out of image generation:
+        // it wins over the inferred image operations of a declared image
+        // kind, an `image-edit` one included.
+        undeclared(
+            "image-edit-kind",
+            json!({"type":"image-edit","modalities":{"input":["image","text"],"output":["image"]}}),
+        ),
+        undeclared(
+            "image-edit-optout",
+            json!({"type":"image-edit","imageGeneration":false,
+                "modalities":{"input":["image","text"],"output":["image"]}}),
+        ),
+        undeclared(
+            "image-edit-underscore-optout",
+            json!({"type":"image_edit","imageGeneration":false,
+                "modalities":{"input":["image","text"],"output":["image"]}}),
+        ),
+        undeclared(
+            "image-kind-optout",
+            json!({"type":"image-generation","imageGeneration":false,
+                "modalities":{"input":["text","image"],"output":["image"]}}),
+        ),
+        // A declared non-image kind answers by its own rule alone: a stale
+        // image marker adds no image operation to it.
+        undeclared(
+            "stt-stale-image-flag",
+            json!({"type":"stt","imageGeneration":true,
+                "modalities":{"input":["audio"],"output":["text"]}}),
+        ),
+        undeclared(
+            "doubao-seedream-transcriber",
+            json!({"type":"stt","modalities":{"input":["audio"],"output":["text"]}}),
+        ),
+        undeclared(
+            "stt-with-image-off",
+            json!({"type":"stt","imageGeneration":false,
+                "modalities":{"input":["audio"],"output":["text"]}}),
+        ),
+        // The id rules read whole words: `seedancechat` and `minimax-h3max`
+        // name no family, while the catalog's alias spellings do.
+        undeclared(
+            "seedancechat",
+            json!({"type":"chat","modalities":{"input":["text"],"output":["text"]}}),
+        ),
+        undeclared(
+            "minimax-h3max",
+            json!({"type":"chat","modalities":{"input":["text"],"output":["text"]}}),
+        ),
+        // An explicit non-empty declaration is the whole answer too.
+        undeclared(
+            "video-kind-declares-transcribe",
+            json!({"type":"video-generation","modalityCapabilities":["speech.transcribe"],
+                "modalities":{"input":["text"],"output":["video"]}}),
+        ),
+    ];
+    provider.create(mine, &cancel).await.unwrap();
+
+    let modality = selectable
+        .selectable_for_modality(cancel.clone())
+        .await
+        .unwrap()
+        .models;
+    let operations_of = |id: &str| -> Option<Vec<String>> {
+        modality
+            .iter()
+            .find(|model| model.target.provider_id == MINE && model.target.model_id == id)
+            .map(|model| model.operations.clone())
+    };
+    let cases: &[(&str, Option<&[&str]>)] = &[
+        ("video-kind", Some(&["video.generate"])),
+        ("video-generation-kind", Some(&["video.generate"])),
+        ("video-kind-text-output", Some(&["video.generate"])),
+        ("video-output-only", Some(&["video.generate"])),
+        ("chat-video-output", Some(&["video.generate"])),
+        ("minimax-h3-max", Some(&["video.generate"])),
+        ("doubao-seedance-1-0-pro-250528", Some(&["video.generate"])),
+        ("bytedance/seedance-2.0", Some(&["video.generate"])),
+        ("video-with-image-off", Some(&["video.generate"])),
+        ("speech-kind", Some(&["speech.synthesize"])),
+        ("speech-synthesis-kind", Some(&["speech.synthesize"])),
+        ("tts-kind", Some(&["speech.synthesize"])),
+        ("audio-output-only", Some(&["speech.synthesize"])),
+        ("transcription-kind", Some(&["speech.transcribe"])),
+        ("speech-transcription-kind", Some(&["speech.transcribe"])),
+        ("stt-kind", Some(&["speech.transcribe"])),
+        ("speech-kind-video-output", Some(&["speech.synthesize"])),
+        (
+            "minimax-h3-image-free",
+            Some(&["image.generate", "image.edit"]),
+        ),
+        ("declared-empty-video-kind", None),
+        ("zenmux-malformed", None),
+        ("audio-kind", None),
+        ("plain-chat", None),
+        ("video-underscore-kind", Some(&["video.generate"])),
+        ("speech-underscore-kind", Some(&["speech.synthesize"])),
+        ("model-kind-image-output", Some(&["image.generate"])),
+        ("model-kind-video-output", Some(&["video.generate"])),
+        ("image-edit-kind", Some(&["image.edit"])),
+        ("image-edit-optout", None),
+        ("image-edit-underscore-optout", None),
+        ("image-kind-optout", None),
+        ("stt-stale-image-flag", Some(&["speech.transcribe"])),
+        ("doubao-seedream-transcriber", Some(&["speech.transcribe"])),
+        ("stt-with-image-off", Some(&["speech.transcribe"])),
+        ("seedancechat", None),
+        ("minimax-h3max", None),
+        (
+            "video-kind-declares-transcribe",
+            Some(&["speech.transcribe"]),
+        ),
+    ];
+    for (id, expected) in cases {
+        let expected: Option<Vec<String>> = expected.map(|operations| {
+            operations
+                .iter()
+                .map(|operation| (*operation).to_owned())
+                .collect()
+        });
+        assert_eq!(operations_of(id), expected, "{id} declares {expected:?}");
+    }
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// A process adapter resolves one modality model's connection and reaches the
 /// stub with the resolved base URL and credential; a model the modality read
 /// would not serve fails before any request.
@@ -6239,6 +6525,7 @@ async fn vendor_routes_agree_across_selection_and_actual_http_execution() {
                         file_id: None,
                     },
                 }]),
+                response_output: None,
             }],
         );
         request.capability_snapshot = selection.capability_snapshot;
@@ -6385,6 +6672,7 @@ async fn the_builtin_xai_route_takes_only_the_native_xai_image_formats() {
                 },
                 dim_agent_types::MessagePart::Image { source: png },
             ]),
+            response_output: None,
         }],
     );
     request.capability_snapshot = selection.capability_snapshot;
@@ -6439,6 +6727,7 @@ async fn the_builtin_xai_route_takes_only_the_native_xai_image_formats() {
                     content: dim_agent_types::MessageContent::Parts(vec![
                         dim_agent_types::MessagePart::Image { source: gif },
                     ]),
+                    response_output: None,
                 }],
                 max_output_tokens: None,
             },
@@ -10903,7 +11192,7 @@ async fn a_v25_seed_upgrades_to_the_fresh_bundle_record() {
                  DROP TABLE events_rows;
                  CREATE INDEX timeline_events_by_id ON timeline_events(session_id, event_id) WHERE event_id IS NOT NULL;
                  CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
-                 DROP TABLE agent_store_format;
+                 DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
                  CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 25));
                  INSERT INTO agent_store_format VALUES (25);",
             )
@@ -12760,5 +13049,128 @@ async fn measure_on_demand_provider_reads() {
 #[path = "provider_flow/indexed.rs"]
 mod indexed;
 
+#[path = "provider_flow/route_context.rs"]
+mod route_context;
+
 #[path = "provider_flow/identity.rs"]
 mod identity;
+
+/// #1928: the bundled catalog's MiniMax H3 entries carry an explicit
+/// `modalityCapabilities` declaration, so the recognition reads it as the
+/// whole answer; the legacy media ids declare their own narrower list, and
+/// none of them gains an operation through the id or output guesses.
+#[tokio::test]
+async fn selectable_modality_models_read_the_minimax_h3_catalog_entries() {
+    let home = std::env::temp_dir().join(format!("provider-modality-h3-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let root = Ctx::root().unwrap();
+    root.plugin(
+        dim_app_server::methods::ManagementMethodsPlugin::typed(&dim_app_server::catalog())
+            .unwrap(),
+    );
+    root.plugin(FileStoragePlugin::new(vec![home.clone()]));
+    root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
+    root.plugin(ManagedProvidersPlugin::new(None));
+    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_agent_aimux::AimuxPlugin::default());
+    let view = root.plugin(provider_part(ProviderPlugin::new));
+    tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
+        .await
+        .unwrap();
+    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let cancel = CancellationToken::new();
+
+    let provider = root.get::<ProviderService>().unwrap();
+    for provider_id in [
+        "minimax",
+        "minimax-cn",
+        "minimax-coding-plan",
+        "minimax-cn-coding-plan",
+    ] {
+        let version = provider
+            .management(provider_id.into(), None, &cancel)
+            .await
+            .unwrap()
+            .providers
+            .remove(0)
+            .info
+            .version
+            .unwrap();
+        provider
+            .update(
+                provider_id.into(),
+                version,
+                serde_json::from_value(json!({
+                    "credential": {"action": "set", "value": "mm-key"},
+                    "enabled": true
+                }))
+                .unwrap(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+
+    let modality = selectable
+        .selectable_for_modality(cancel.clone())
+        .await
+        .unwrap()
+        .models;
+    let operations_of = |provider_id: &str, model_id: &str| -> Option<Vec<String>> {
+        modality
+            .iter()
+            .find(|model| {
+                model.target.provider_id == provider_id && model.target.model_id == model_id
+            })
+            .map(|model| model.operations.clone())
+    };
+    let video = ["video.generate".to_owned()];
+    // The H3 image models read no input file, so their entries declare
+    // generate alone and image.edit never joins the list.
+    let image = ["image.generate".to_owned()];
+    for provider_id in [
+        "minimax",
+        "minimax-cn",
+        "minimax-coding-plan",
+        "minimax-cn-coding-plan",
+    ] {
+        for model_id in [
+            "MiniMax-H3",
+            "MiniMax-H3-Highspeed",
+            "MiniMax-H3-Lite",
+            "MiniMax-H3-Max",
+        ] {
+            assert_eq!(
+                operations_of(provider_id, model_id),
+                Some(video.to_vec()),
+                "{provider_id}/{model_id} declares video.generate alone"
+            );
+        }
+        for model_id in ["MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed"] {
+            assert_eq!(
+                operations_of(provider_id, model_id),
+                Some(image.to_vec()),
+                "{provider_id}/{model_id} declares the image operations alone"
+            );
+        }
+        // The legacy ids keep the declarations their entries carry — the
+        // catalog states what the model serves, and the binding narrowing
+        // that makes them unusable is pinned by the adapter and the
+        // capabilities tests.
+        if provider_id == "minimax" {
+            assert_eq!(
+                operations_of(provider_id, "image-01"),
+                Some(vec!["image.generate".to_owned()]),
+                "minimax/image-01 keeps its declared generation"
+            );
+            assert_eq!(
+                operations_of(provider_id, "video-01"),
+                Some(vec!["video.generate".to_owned()]),
+                "minimax/video-01 keeps its declared generation"
+            );
+        }
+    }
+    cancel.cancel();
+}

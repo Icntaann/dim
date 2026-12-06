@@ -198,7 +198,7 @@ fn reachable(schema: &Value, pointer: &str) -> bool {
 }
 
 impl SettingsService {
-    fn declared(&self, source: &str, scope: SettingsScope) -> Result<(Arc<Declared>, FilePath)> {
+    fn declared(&self, source: &str, scope: SettingsScope) -> Result<(Arc<Declared>, String)> {
         let declared = self
             .sources
             .get(source)
@@ -303,7 +303,7 @@ impl SettingsError {
             | SettingsError::Invalid(_) => "invalid_document",
             SettingsError::UserOnlyField(_) => "user_only_field",
             SettingsError::Conflict => "conflict",
-            SettingsError::Storage(FileStorageError::Unsynced(_)) => "unsynced",
+            SettingsError::Storage(FileError::Unsynced { .. }) => "unsynced",
             SettingsError::Closed => "closed",
             SettingsError::Cancelled => "cancelled",
             SettingsError::Storage(_) | SettingsError::Persistence | SettingsError::Worker(_) => {
@@ -353,6 +353,17 @@ impl Settings {
     /// Registers a declared source until the calling owner unloads.
     pub fn register(&self, owner: &Ctx, declaration: SourceDeclaration) -> rutis::Result<()> {
         self.0.register_declared(owner, declaration)
+    }
+
+    /// Registers a declared source with its typed reader's admission check.
+    pub fn register_checked(
+        &self,
+        owner: &Ctx,
+        declaration: SourceDeclaration,
+        check: DocumentCheck,
+    ) -> rutis::Result<()> {
+        self.0
+            .register_declared_checked(owner, declaration, Some(check))
     }
 
     /// Reads a declared source, using its defaults when no document exists.

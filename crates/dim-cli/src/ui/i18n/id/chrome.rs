@@ -1,5 +1,34 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "Selesai",
+        "Account sharing changed." => "Status berbagi akun berubah.",
+        "Dim account remote access" => "Akses jarak jauh akun Dim",
+        "Add device" => "Tambah perangkat",
+        "Authorized devices" => "Perangkat yang diizinkan",
+        "Allow connections" => "Izinkan koneksi",
+        "Revoke all local pairings" => "Cabut semua pemasangan lokal",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "Putuskan terminal LAN dan Tailscale dan wajibkan pemasangan ulang?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "Akses jarak jauh akun tidak tersedia dalam versi ini."
+        }
+        "Authorize and enable" => "Izinkan dan aktifkan",
+        "Enable a connection method first." => "Aktifkan metode koneksi terlebih dahulu.",
+        "No authorized devices" => "Belum ada perangkat yang diizinkan",
+        "Revoke access" => "Cabut akses",
+        "Device authorization" => "Izin perangkat",
+        "Revoke access?" => "Cabut akses?",
+        "Show QR code" => "Tampilkan kode QR",
+        "Account invitation" => "Undangan akun",
+        "Generate a new code" => "Buat kode baru",
+        "Device authorized" => "Perangkat diizinkan",
+        "Enlarge the terminal to show the QR code." => {
+            "Perbesar terminal untuk menampilkan kode QR."
+        }
+        "Space toggle · Enter open · Esc back" => "Spasi alihkan · Enter buka · Esc kembali",
+        "↑↓ move · Enter select · Esc back" => "↑↓ pindah · Enter pilih · Esc kembali",
+        "Sharing helper stopped." => "Proses berbagi berhenti.",
         "Your Dim plan has expired; Dim-hosted models are unavailable" => {
             "Paket Dim Anda telah kedaluwarsa. Model yang dihosting Dim tidak tersedia."
         }
@@ -8,9 +37,40 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "Sambungkan kembali ke {name}",
         "Resume this view" => "Lanjutkan tampilan ini",
         "Current" => "Saat ini",
+        "Ctrl+X forget pairing" => "Ctrl+X lupakan pemasangan",
+        "Forget the saved pairing for {name}?" => "Lupakan pemasangan yang tersimpan untuk {name}?",
         "Remembered" => "Tersimpan",
-        "Token required" => "Token diperlukan",
+        "Pairing required" => "Perlu pemasangan",
+        "New pairing code" => "Kode pemasangan baru",
+        "Pairing code" => "Kode pemasangan",
+        "Revoke all pairings" => "Cabut semua pemasangan",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "Putuskan semua terminal bersama dan wajibkan pemasangan ulang?"
+        }
+        "Valid for five minutes and one computer." => "Berlaku lima menit untuk satu komputer.",
+        "Pairing code expired." => "Kode pemasangan kedaluwarsa.",
+        "Enter the pairing code shown on the other computer" => {
+            "Masukkan kode pemasangan yang ditampilkan di komputer lain"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "Kode tidak valid atau kedaluwarsa. Buat kode baru di komputer lain."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "Pemasangan telah direset. Buat kode baru di komputer lain."
+        }
         "Add by address…" => "Tambahkan lewat alamat…",
+        "Connection method" => "Metode koneksi",
+        "Backend" => "Backend",
+        "Allowed node or tag" => "Node atau tag yang diizinkan",
+        "Backend (system or node hostname)" => "Backend (system atau nama host node)",
+        "Pairing" => "Pemasangan",
+        "Terminal" => "Terminal",
+        "Ready" => "Siap",
+        "Starting…" => "Memulai…",
+        "Tailscale is not running" => "Tailscale tidak berjalan",
+        "Sign in to Tailscale" => "Masuk ke Tailscale",
+        "Tailscale node key expired" => "Kunci node Tailscale kedaluwarsa",
+        "Choose an allowed node or tag" => "Pilih node atau tag yang diizinkan",
         "LAN or Tailscale" => "LAN atau Tailscale",
         "Connecting…" => "Menyambungkan…",
         "New session…" => "Sesi baru…",
@@ -30,12 +90,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "Akses jarak jauh",
         "Allow connections to this computer" => "Izinkan koneksi ke komputer ini",
         "Computer name" => "Nama komputer",
-        "Sharing token" => "Token berbagi",
         "Addresses" => "Alamat",
-        "Reset sharing token" => "Atur ulang token berbagi",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "Putuskan semua terminal jarak jauh dan buat token baru?"
-        }
         "y confirm · Esc cancel" => "y konfirmasi · Esc batal",
         "Enter save · Esc cancel" => "Enter simpan · Esc batal",
         "Loading…" => "Memuat…",
@@ -60,6 +115,19 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "+{count} lagi · {hint}",
         "steer or delete queued messages" => "steer atau hapus pesan dalam antrean",
         "export this conversation" => "ekspor percakapan ini",
+        "copy the last assistant message as Markdown" => {
+            "salin pesan terakhir asisten sebagai Markdown"
+        }
+        "No assistant message to copy." => "Tidak ada pesan asisten untuk disalin.",
+        "Copied the last assistant message as Markdown." => {
+            "Pesan terakhir asisten telah disalin sebagai Markdown."
+        }
+        "Copy request sent to terminal." => "Permintaan salin telah dikirim ke terminal.",
+        "Could not copy: clipboard unavailable." => "Gagal menyalin: papan klip tidak tersedia.",
+        "Usage: /copy" => "Penggunaan: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "Tampilan berubah sebelum /copy dijalankan. Tidak ada yang disalin."
+        }
         "That message has already left the queue." => "Pesan itu sudah keluar dari antrean.",
         "Exported {format}: {path}" => "{format} diekspor: {path}",
         // tui.rs
@@ -162,6 +230,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "rename this session" => "ganti nama sesi ini",
         "Renamed to {title}" => "Diganti namanya menjadi {title}",
         "The Session is now untitled." => "Sesi ini sekarang tanpa judul.",
+        "The report preview expired. Prepare it again." => {
+            "Pratinjau laporan sudah kedaluwarsa. Siapkan ulang."
+        }
         "This daemon does not support renaming Sessions" => {
             "Daemon ini tidak mendukung penggantian nama Sesi"
         }
@@ -788,8 +859,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Draft a GitHub issue" => "Buat draf issue GitHub",
         "Email the ZIP to {email}" => "Kirim ZIP ke {email} lewat email",
         "Enter apply · Esc back" => "Enter terapkan · Esc kembali",
-        "Error diagnostics only; no session text is available." => {
-            "Hanya diagnostik galat; tidak ada teks sesi yang tersedia."
+        "This report contains error diagnostics only; session text is unavailable." => {
+            "Laporan ini hanya berisi diagnostik error; teks sesi tidak tersedia."
         }
         "Esc back · x stop agent · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc kembali · x hentikan agen · ↑↓ PgUp PgDn gulir · Home/End lompat"
@@ -804,16 +875,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline read failed" => "Bukti · Gagal membaca linimasa",
         "Evidence · Timeline unavailable" => "Bukti · Linimasa tidak tersedia",
         "Generate report" => "Buat laporan",
-        "Generate/save never uploads. Share manually after saving." => {
-            "Membuat dan menyimpan tidak pernah mengunggah. Bagikan sendiri setelah menyimpan."
+        "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
+            "Tidak ada yang diunggah. ZIP tetap di komputer ini sampai kamu membagikannya."
         }
         "Generating report…" => "Membuat laporan…",
         "Give feedback on Discord" => "Beri masukan di Discord",
         "Input" => "Masukan",
         "Invalid report ZIP" => "ZIP laporan tidak valid",
-        "Local generation makes zero model requests." => {
-            "Pembuatan lokal tidak mengirim permintaan model."
-        }
+        "Local generation does not call a model." => "Pembuatan lokal tidak memanggil model.",
         "Model · Generate locally" => "Model · Buat secara lokal",
         "New" => "Baru",
         "No content changes." => "Tidak ada perubahan isi.",
@@ -835,15 +904,15 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Read-only: you can watch this agent or stop it." => {
             "Hanya baca: Anda bisa memantau agen ini atau menghentikannya."
         }
-        "Redact [ ]" => "Samarkan [ ]",
-        "Redact [x]" => "Samarkan [x]",
+        "[x] Redact" => "[x] Samarkan",
+        "[ ] Redact" => "[ ] Samarkan",
         "Redact is off. The ZIP may contain sensitive text from recent messages." => {
             "Penyamaran nonaktif. ZIP bisa memuat teks sensitif dari pesan terbaru."
         }
         "Refresh report plan" => "Segarkan rencana laporan",
         "Report ready" => "Laporan siap",
-        "Report this error" => "Laporkan galat ini",
-        "Report this session" => "Laporkan sesi ini",
+        "Create an error report" => "Buat laporan error",
+        "Create a session report" => "Buat laporan sesi",
         "Resetting {field}; the old text is kept in {path}" => {
             "Mengatur ulang {field}; teks lama disimpan di {path}"
         }
@@ -852,7 +921,76 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Running…" => "Berjalan…",
         "Save ZIP" => "Simpan ZIP",
         "Saved ZIP" => "ZIP tersimpan",
-        "Session model" => "Model sesi",
+        "Only diagnostics are included. No chat text." => {
+            "Hanya diagnostik yang disertakan. Tanpa teks percakapan."
+        }
+        "This report has no chat text." => "Laporan ini tidak berisi teks percakapan.",
+        "Conversation included; redaction does not remove all sensitive text." => {
+            "Percakapan disertakan; penyamaran tidak menghapus semua teks sensitif."
+        }
+        "Conversation included without redaction." => "Percakapan disertakan tanpa penyamaran.",
+        "Conversation requested; check the updated preview." => {
+            "Percakapan diminta; periksa pratinjau yang diperbarui."
+        }
+        "Report plan included conversation without permission." => {
+            "Rencana laporan menyertakan percakapan tanpa izin."
+        }
+        "[ ] Include conversation" => "[ ] Sertakan percakapan",
+        "[x] Include conversation" => "[x] Sertakan percakapan",
+        "Review the ZIP before sharing; it may contain sensitive text." => {
+            "Periksa ZIP sebelum membagikannya; file ini mungkin berisi teks sensitif."
+        }
+        "Preview ZIP files" => "Pratinjau file ZIP",
+        "Preview pending" => "Pratinjau tertunda",
+        "Preview unavailable" => "Pratinjau tidak tersedia",
+        "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn gulir · Esc kembali",
+        "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
+            "PgUp/PgDn detail · ↑↓ pindah · Enter pilih · Esc tutup"
+        }
+        "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
+            "PgUp/PgDn detail · ↑↓ pindah · Enter/Spasi pilih · Esc tutup"
+        }
+        "Generated files differ from the plan preview. Email is unavailable." => {
+            "File yang dihasilkan berbeda dari pratinjau rencana. Email tidak tersedia."
+        }
+        "Email unavailable without matching plan and ZIP previews." => {
+            "Email tidak tersedia tanpa pratinjau rencana dan ZIP yang cocok."
+        }
+        "(o) Investigation only" => "(o) Hanya investigasi",
+        "( ) Investigation only" => "( ) Hanya investigasi",
+        "(o) Allow team-internal regression testing" => {
+            "(o) Izinkan pengujian regresi internal tim"
+        }
+        "( ) Allow team-internal regression testing" => {
+            "( ) Izinkan pengujian regresi internal tim"
+        }
+        "Preview report files" => "Pratinjau file laporan",
+        "Email is for investigating this report only, not regression testing." => {
+            "Email hanya untuk menyelidiki laporan ini, bukan pengujian regresi."
+        }
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "ZIP ini boleh dipakai untuk pengujian regresi internal tim. ZIP ini tidak akan diberikan kepada penyedia eksternal, digunakan untuk pelatihan, atau dipublikasikan."
+        }
+        "Open email draft" => "Buka draf email",
+        "Email details" => "Detail email",
+        "To: {email}" => "Kepada: {email}",
+        "Subject: {subject}" => "Subjek: {subject}",
+        "Attach the saved ZIP manually. If no draft opens, use these details. Nothing was sent." => {
+            "Lampirkan ZIP yang tersimpan secara manual. Jika draf tidak terbuka, gunakan detail ini. Tidak ada yang dikirim."
+        }
+        "Could not launch email. Compose manually and attach the saved ZIP." => {
+            "Tidak dapat membuka email. Tulis pesan secara manual dan lampirkan ZIP yang tersimpan."
+        }
+        "Compose manually and attach the saved ZIP. Nothing was sent." => {
+            "Tulis pesan secara manual dan lampirkan ZIP yang tersimpan. Tidak ada yang dikirim."
+        }
+        "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
+            "ZIP yang tersimpan hilang, tidak dapat dibaca, atau berubah. Simpan salinan baru."
+        }
+        "Current model" => "Model saat ini",
+        "Mail purpose · email text only; it does not change the ZIP" => {
+            "Tujuan email · hanya teks email; tidak mengubah ZIP"
+        }
         "Skills instructions" => "Instruksi skill",
         "Some options were unsupported." => "Sebagian opsi tidak didukung.",
         "Tab also picks tool headers · Enter/Space toggle the focused tool" => {
@@ -871,7 +1009,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "agent result" => "hasil agen",
         "built-in" => "bawaan",
         "custom" => "kustom",
-        "report the current session" => "laporkan sesi saat ini",
+        "create a local report for this session" => "buat laporan lokal untuk sesi ini",
         "skills replaces the marker and call shape; the skill tool and list stay · r reset" => {
             "skills mengganti penanda dan bentuk pemanggilan; tool skill dan daftarnya tetap · r atur ulang"
         }
@@ -948,7 +1086,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y allow · a always · n reject · ←→/Tab move · Enter confirm" => {
             "y izinkan · a selalu · n tolak · ←→/Tab pindah · Enter konfirmasi"
         }
-        "{count} in background · /tasks" => "{count} di latar belakang · /tasks",
+        "1 subagent" => "1 subagen",
+        "{count} subagents" => "{count} subagen",
+        "1 loop" => "1 perulangan",
+        "{count} loops" => "{count} perulangan",
+        "Loops unavailable" => "Perulangan tidak tersedia",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}: {error} Teks Anda disimpan di {path}"
         }
@@ -959,6 +1101,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "Normal",
         "Code Mode" => "Mode kode",
         "Shell" => "Shell",
+        "Paused" => "Dijeda",
+        "Pausing" => "Menjeda",
+        "Resuming" => "Melanjutkan",
+        "Activities" => "Aktivitas",
+        "Only the first page of activities is shown" => {
+            "Hanya halaman pertama aktivitas yang ditampilkan"
+        }
+        "Final result" => "Hasil akhir",
+        "The preview is cut; the run archive holds the whole result" => {
+            "Pratinjau dipotong; arsip proses menyimpan hasil lengkap"
+        }
+        "No result yet" => "Belum ada hasil",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p jeda · r lanjutkan · x hentikan alur kerja · Esc kembali"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p jeda · r lanjutkan · x hentikan alur kerja · Esc tutup"
+        }
         _ => return None,
     })
 }

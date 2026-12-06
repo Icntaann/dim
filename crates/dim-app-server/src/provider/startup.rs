@@ -1,4 +1,5 @@
 use super::*;
+use crate::session_tree::lines;
 use dim_agent_runtime::Session;
 use dim_agent_types::{ModelConfiguration, StartupAuth, StartupConnectionSource};
 
@@ -444,6 +445,7 @@ impl ProviderService {
                 cancel,
             )
             .await?
+            .0
         };
         let snapshot = model
             .capability_snapshot
@@ -616,7 +618,7 @@ impl ProviderService {
         if let Err(error @ HostError::Cancelled(_)) = effective {
             return Err(error);
         }
-        if let Ok(effective) = effective {
+        if let Ok((effective, _)) = effective {
             let catalog = self
                 .catalog_target(
                     effective.provider_id.clone(),
@@ -727,7 +729,11 @@ impl ProviderService {
                 .entry(source.id.clone())
                 .or_default()
                 .insert(session.id().to_owned());
-            for branch in session.branches().into_iter().filter(|_| !scoped) {
+            for branch in lines(session)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|_| !scoped)
+            {
                 if let Ok(Some(state)) =
                     session.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch.id)
                     && let Some(previous) = state
@@ -764,7 +770,7 @@ impl ProviderService {
 
     pub(super) fn restore_startup(self: &Arc<Self>, session: Session) {
         let mut bindings = self.startup.lock().unwrap();
-        for branch in session.branches() {
+        for branch in lines(&session).unwrap_or_default() {
             if let Ok(Some(state)) =
                 session.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch.id)
                 && let Some(source) = state

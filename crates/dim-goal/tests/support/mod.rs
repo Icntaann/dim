@@ -2,6 +2,7 @@
     dead_code,
     reason = "shared Goal test fixture keeps unused helper hooks"
 )]
+use dim_agent_capabilities::timeline_tree::TreeTestExt;
 pub mod parts;
 pub mod texts;
 use dim_agent_capabilities::{
@@ -529,8 +530,8 @@ async fn branch_facts(
         Err(AgentError::BranchEnded(_)) => {
             let through = session.sequence(branch)?;
             session
-                .session_service::<dim_agent_capabilities::timeline_tree::TreeCommands>()?
-                .page(branch.to_owned(), 0, 4096, through)
+                .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
+                .line_page(branch.to_owned(), 0, 4096, through)
                 .await
         }
         Err(error) => Err(error),

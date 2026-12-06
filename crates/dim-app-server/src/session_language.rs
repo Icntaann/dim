@@ -6,9 +6,9 @@ use crate::storage::Store;
 use dim_agent_capabilities::{
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
     prompt_sources::{self, PromptSourcesBranch},
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
 };
-use dim_agent_runtime::{AgentError, Names, ReplyLanguage};
+use dim_agent_runtime::{LineCall, Names, ReplyLanguage, RouteError, SessionScope};
 use dim_agent_types::ROOT_BRANCH_ID;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -23,7 +23,8 @@ const FAILED: &str = "language_failed";
 
 /// The Session's two reply-language methods; one per Session instance.
 pub(crate) struct SessionLanguagePlugin {
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
+    scope: Key<SessionScope>,
     methods: Key<SessionMethods>,
     /// Native storage, when the assembly has it: the record carries the value.
     store: Option<Key<Store>>,
@@ -32,6 +33,7 @@ impl SessionLanguagePlugin {
     pub(crate) fn new(names: &Names<'_>, stored: bool) -> Result<Self, Error> {
         Ok(Self {
             tree: names.key()?,
+            scope: names.key()?,
             methods: names.key()?,
             store: stored.then(|| names.key()).transpose()?,
         })
@@ -42,7 +44,7 @@ impl DynPlugin for SessionLanguagePlugin {
         "SessionLanguage"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        let mut injects = vec![self.tree.erase(), self.methods.erase()];
+        let mut injects = vec![self.tree.erase(), self.scope.erase(), self.methods.erase()];
         if let Some(store) = &self.store {
             injects.push(store.erase());
         }
@@ -51,6 +53,7 @@ impl DynPlugin for SessionLanguagePlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let tree = ctx.require_at(&self.tree)?;
+            let scope = ctx.require_at(&self.scope)?;
             let methods = ctx.require_at(&self.methods)?;
             let store = match &self.store {
                 Some(key) => Some(ctx.require_at(key)?),
@@ -65,12 +68,13 @@ impl DynPlugin for SessionLanguagePlugin {
                 ],
                 Arc::new(move |call, cancel, _| {
                     let tree = tree.clone();
+                    let scope = scope.clone();
                     let store = store.clone();
                     let MethodCall { method, params, .. } = call;
                     Box::pin(async move {
                         match method.as_str() {
-                            "session.language.get" => read(&tree).await,
-                            _ => change(&tree, store.as_deref(), params, cancel).await,
+                            "session.language.get" => read(&scope).await,
+                            _ => change(&tree, &scope, store.as_deref(), params, cancel).await,
                         }
                     })
                 }),
@@ -82,8 +86,8 @@ impl DynPlugin for SessionLanguagePlugin {
 
 /// `session.language.get`: the value the Session holds now, `null` when the
 /// operator selected none.
-async fn read(tree: &TreeCommands) -> Result<Value, RpcError> {
-    let language = cell(tree)?.language();
+async fn read(scope: &SessionScope) -> Result<Value, RpcError> {
+    let language = cell(scope)?.language();
     let _guard = language.gate().await;
     Ok(language_value(language.get().language))
 }
@@ -91,7 +95,8 @@ async fn read(tree: &TreeCommands) -> Result<Value, RpcError> {
 /// `session.language.update`: writes the record, replaces the live cell and
 /// has Prompt adopt the source, all under the Session's language gate.
 async fn change(
-    tree: &TreeCommands,
+    tree: &TimelineTree,
+    scope: &SessionScope,
     store: Option<&Store>,
     value: Value,
     cancel: CancellationToken,
@@ -128,8 +133,7 @@ async fn change(
         }) => None,
         Change::Code(code) => Some(code),
     };
-    let branch = tree.get(ROOT_BRANCH_ID).map_err(RpcError::from)?;
-    let language_cell = cell(tree)?.language();
+    let language_cell = cell(scope)?.language();
     let _guard = language_cell.gate().await;
     // A failure before this write leaves the value unchanged; once the record
     // is written and the cell replaced, a later failure or a cancellation
@@ -142,10 +146,10 @@ async fn change(
             .map_err(|error| RpcError::app(-32000, FAILED, error.to_string()))?;
     }
     let applied = language_cell.replace(language);
-    let adoption = branch.configure(prompt_sources::language_update());
+    let adoption = adopt_language(scope, ROOT_BRANCH_ID);
     let outcome = tokio::select! {
         result = adoption => {
-            crate::connection::configuration_outcome(result.map_err(RpcError::from)?)?
+            crate::connection::configuration_outcome(result?)?
         }
         _ = cancel.cancelled() => return Err(RpcError::interrupted()),
     };
@@ -154,22 +158,19 @@ async fn change(
     // gains a state entry and no turn. A cancellation abandons the remaining
     // branches to the periodic check, as on main. Unloaded branches read the
     // value when they load, and the periodic check remains the fallback.
-    for info in tree.list() {
-        if info.id == ROOT_BRANCH_ID {
+    for info in tree.directory().lines {
+        if info.info.id == ROOT_BRANCH_ID {
             continue;
         }
-        let Ok(side) = tree.get(&info.id) else {
-            continue;
-        };
-        let adoption = side.configure(prompt_sources::language_update());
+        let adoption = adopt_language(scope, &info.info.id);
         let result = tokio::select! {
             result = adoption => result,
             _ = cancel.cancelled() => return Err(RpcError::interrupted()),
         };
         if let Err(error) = result {
             tracing::warn!(
-                %error,
-                branch = %info.id,
+                error = ?error,
+                branch = %info.info.id,
                 "the reply language was not adopted on a loaded branch"
             );
         }
@@ -182,17 +183,48 @@ async fn change(
 /// The branch service that carries the Session's cell. An assembly without
 /// PromptSources has none, which is an explicit unavailable result and never a
 /// default language.
-fn cell(tree: &TreeCommands) -> Result<Arc<PromptSourcesBranch>, RpcError> {
-    let branch = tree.get(ROOT_BRANCH_ID).map_err(RpcError::from)?;
-    match branch.service::<PromptSourcesBranch>() {
+fn cell(scope: &SessionScope) -> Result<Arc<PromptSourcesBranch>, RpcError> {
+    match dim_agent_runtime::line_owner::<PromptSourcesBranch>(scope, ROOT_BRANCH_ID) {
         Ok(service) => Ok(service),
-        Err(AgentError::Closed(_)) => Err(RpcError::closed()),
+        Err(RouteError::SessionClosing(_)) => Err(RpcError::closed()),
         Err(_) => Err(RpcError::app(
             -32000,
             UNAVAILABLE,
             "This Session's prompt sources are unavailable",
         )),
     }
+}
+
+/// Has `line`'s Prompt adopt the Session's language source, through the
+/// line's own face.
+async fn adopt_language(
+    scope: &SessionScope,
+    line: &str,
+) -> Result<dim_agent_runtime::ConfigureOutcome, RpcError> {
+    let update = prompt_sources::language_update();
+    let language = cell(scope)?.language();
+    let value = language.get().language;
+    let adoption = dim_agent_capabilities::prompt::PromptAdoption {
+        model: update.model,
+        sources: update
+            .sources
+            .into_iter()
+            .map(|target| {
+                let entry = prompt_sources::language_entry(value, target.scope.clone());
+                dim_agent_capabilities::prompt::PromptSourceAdoption { target, entry }
+            })
+            .collect(),
+    };
+    let reply = scope
+        .line_call(LineCall::new(
+            line,
+            "prompt",
+            "adoptSources",
+            vec![serde_json::to_value(&adoption).expect("an adoption is data")],
+        ))
+        .await?;
+    serde_json::from_value(reply.unwrap_or_default())
+        .map_err(|error| RpcError::app(-32603, "configure", error.to_string()))
 }
 
 fn language_value(language: Option<ReplyLanguage>) -> Value {

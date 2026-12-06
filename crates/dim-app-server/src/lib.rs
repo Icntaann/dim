@@ -15,6 +15,7 @@ pub mod hooks_settings;
 mod managed_oauth;
 pub mod managed_provider;
 pub mod mcp;
+mod mcp_identity;
 pub mod methods;
 pub mod model_catalog;
 pub mod model_log;
@@ -33,6 +34,7 @@ pub mod runtime_manager;
 pub mod session_grants;
 pub mod session_language;
 mod session_tool_mode;
+mod session_tree;
 pub mod session_typescript;
 pub mod settings;
 pub mod settings_methods;
@@ -50,7 +52,10 @@ mod workspace_files;
 mod worktrees;
 
 use agents::{AgentIndex, AgentsPlugin};
-pub use agents::{SessionDeleted, SessionPermissions, SessionRef, SessionsError};
+pub use agents::{
+    LaunchModelRequest, LaunchOrigin, LaunchRequest, SessionDeleted, SessionPermissions,
+    SessionRef, SessionsError,
+};
 use collaboration::CollaborationPlugin;
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 #[cfg(feature = "testing")]
@@ -65,6 +70,7 @@ use rutis::Ctx;
 use rutis::host::{CtxHost, FiberView, Key};
 use rutis_loader::runtime::SessionRows;
 use serde_json::Value;
+use session_typescript::{RuntimeState, RuntimeStatus};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -83,6 +89,8 @@ pub struct ServerConfig {
     pub pipe_name: Option<String>,
     pub websocket_address: Option<SocketAddr>,
     pub database_path: Option<PathBuf>,
+    /// Daemon-owned file containing the PostgreSQL connection URL for Session storage.
+    pub session_postgres_url_file: Option<PathBuf>,
     /// The root Session output directories join under, when it is not
     /// `<database directory>/command-output` (session files §3.1): a host
     /// whose command-output layout moves away from the database — the CLI's
@@ -112,6 +120,9 @@ pub struct ServerConfig {
     /// row publishes (#2235 PR 1b). A process serving no compaction-reading
     /// model stack leaves the cell empty and its resolutions are unchanged.
     pub compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsCell,
+    /// The late binding between the Provider row's live route read and the
+    /// context model the host assembles. Empty on a process without the row.
+    pub provider_routes: provider::ProviderRouteCell,
     /// The override `DIM_USER_AGENT` names, read and validated once by the
     /// process that hosts models and passed to this Server's Aimux part.
     /// `None` leaves dim's built-in User-Agent, subject to the `provider`
@@ -161,6 +172,7 @@ impl Default for ServerConfig {
             pipe_name: None,
             websocket_address: Some(([127, 0, 0, 1], 0).into()),
             database_path: None,
+            session_postgres_url_file: None,
             output_root: None,
             target_home: None,
             product_home: None,
@@ -172,6 +184,7 @@ impl Default for ServerConfig {
             tool_modes: vec![],
             model_catalog: None,
             compaction_settings: Default::default(),
+            provider_routes: Default::default(),
             user_agent: None,
             file_roots: vec![],
             session_defaults: SessionConfig::default(),
@@ -517,8 +530,14 @@ pub const RESTARTABLE: [&str; 5] = ["Rpc", "Connection", "Transport", "Agents", 
 struct Processes {
     loader: rutis_loader::Loader,
     view: FiberView,
-    runtime_rows: Vec<Key<SessionRows>>,
+    runtime_rows: Vec<RuntimeRow>,
     required: Vec<String>,
+}
+
+/// A runtime's Session rows gate and the connection row that names it.
+struct RuntimeRow {
+    row: &'static str,
+    key: Key<SessionRows>,
 }
 impl Processes {
     /// The loader and required host rows; extension readiness stays local.
@@ -572,10 +591,24 @@ impl Processes {
                     _ => ready = false,
                 }
             }
-            ready &= self
-                .runtime_rows
-                .iter()
-                .all(|key| root.get_at(key).is_some());
+            let mut down = Vec::new();
+            for row in &self.runtime_rows {
+                if root.get_at(&row.key).is_some() {
+                    continue;
+                }
+                ready = false;
+                if let Some(status) = root.get_at(&RuntimeStatus::key(row.row))
+                    && let RuntimeState::Down(reason) = status.state()
+                {
+                    down.push(format!("{}: {reason}", row.row));
+                }
+            }
+            if !down.is_empty() {
+                return Err(AgentError::Build(format!(
+                    "runtime rows are down: {}",
+                    down.join("; ")
+                )));
+            }
             if ready {
                 return Ok(());
             }
@@ -584,12 +617,27 @@ impl Processes {
     }
 
     async fn timed_out(&self, root: &Ctx) -> AgentError {
-        if let Some(key) = self
+        let missing: Vec<_> = self
             .runtime_rows
             .iter()
-            .find(|key| root.get_at(key).is_none())
-        {
-            return AgentError::Build(format!("runtime rows were not released: {:?}", key.erase()));
+            .filter(|row| root.get_at(&row.key).is_none())
+            .map(|row| {
+                let state = match root
+                    .get_at(&RuntimeStatus::key(row.row))
+                    .map(|status| status.state())
+                {
+                    Some(RuntimeState::Down(reason)) => reason,
+                    Some(RuntimeState::Ready) => "ready".to_owned(),
+                    Some(RuntimeState::Starting) | None => "starting".to_owned(),
+                };
+                format!("{}: {state}", row.row)
+            })
+            .collect();
+        if !missing.is_empty() {
+            return AgentError::Build(format!(
+                "runtime rows were not released: {}",
+                missing.join("; ")
+            ));
         }
         wait_active(
             root,
@@ -739,6 +787,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         config.database_path = Some(home.join("dimcode.sqlite"));
         config.file_roots.push(home.clone());
         config.target_home = Some(home);
+    }
+    if config.session_postgres_url_file.is_some() && config.database_path.is_none() {
+        return Err(ServerError::Configuration(
+            "PostgreSQL Session storage requires a local database or target home".into(),
+        ));
     }
     let mut file_roots = Vec::new();
     for root in &config.file_roots {
@@ -969,6 +1022,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         )?);
     }
     if let (Some(path), Some(files_root)) = (&config.database_path, session_files_root) {
+        let postgres = match &config.session_postgres_url_file {
+            Some(file) => Some(storage::PostgresStorage::open_url_file(file).await?),
+            None => None,
+        };
+        let postgres_id = postgres.as_ref().map(|pg| pg.store_id().to_owned());
         let path = path.clone();
         let assembly_progress = assembly_progress.clone();
         let output_root = config.output_root.clone();
@@ -980,6 +1038,10 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     Some(output_root) => storage::SqliteStoragePlugin::new(path.clone())
                         .with_output_root(output_root.clone()),
                     None => storage::SqliteStoragePlugin::new(path.clone()),
+                };
+                let plugin = match &postgres_id {
+                    Some(id) => plugin.with_session_postgres_store(id.clone()),
+                    None => plugin,
                 };
                 Ok(Box::new(match &assembly_progress {
                     Some(assembly_progress) => {
@@ -996,9 +1058,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(storage::SessionStorePlugin::new(
-                    names, files_root,
-                )?))
+                let mut plugin = storage::SessionStorePlugin::new(names, files_root)?;
+                plugin.postgres = postgres.clone();
+                Ok(Box::new(plugin))
             },
         )?);
     }
@@ -1087,11 +1149,17 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 )?))
             },
         )?);
-        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(provider::ProviderPlugin::with_session_lifecycle(
-                names,
-            )?))
-        })?);
+        let routes = config.provider_routes.clone();
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(provider::ProviderPlugin::with_session_lifecycle(
+                    names,
+                    routes.clone(),
+                )?))
+            },
+        )?);
     }
     if let Some(home_root) = execution_root.or(product_root) {
         let build = rutis_loader::resolve::Build::default();
@@ -1292,7 +1360,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     let session_parts = config
         .session_typescript
         .as_ref()
-        .map(|parts| session_typescript::Parts::new(parts, &mut builder, &config.file_roots))
+        .map(|parts| session_typescript::Parts::new(parts, &mut builder))
         .transpose()?;
     if let Some(state) = &plugins {
         let state = state.clone();
@@ -1484,7 +1552,10 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         .iter()
         .filter(|_| acquire.is_none())
         .flat_map(|parts| parts.runtimes())
-        .map(|foreign| SessionRows::key(foreign.row))
+        .map(|foreign| RuntimeRow {
+            row: foreign.row,
+            key: SessionRows::key(foreign.row),
+        })
         .collect();
     let plugin_layer = match &plugins {
         Some(state) => {
@@ -1694,6 +1765,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<runtime_manager::RuntimeService>(catalog, None);
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));
+    register::<plugin_files::PluginFiles>(catalog, None);
     for name in [
         "callChannel",
         "pluginFiles",
@@ -1715,16 +1787,14 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
     for (name, reason) in [
         ("promptSourcesBranch", "hot-path"),
         ("agentIndex", "owner-api"),
-        ("agentLoop", "hot-path"),
         ("compactionStrategyHost", "hot-path"),
         ("configurationPublisher", "hot-path"),
         ("configureControl", "hot-path"),
         ("connectionHub", "control"),
         ("contextModelHost", "hot-path"),
-        ("contextPreparation", "hot-path"),
+        ("contextPreparationOwner", "owner-api"),
         ("contextUsage", "hot-path"),
         ("fileReads", "hot-path"),
-        ("fileStorage", "object"),
         ("grokOAuthService", "secret"),
         ("historyRenderer", "hot-path"),
         ("loader", "owner-api"),
@@ -1736,16 +1806,12 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("openAICodexOAuthService", "secret"),
         ("prepareContextHost", "hot-path"),
         ("prepareModelHost", "hot-path"),
-        ("prompt", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
         ("providerService", "secret"),
         ("serverControl", "control"),
         ("sessionStore", "owner-api"),
         ("settingsService", "owner-api"),
-        ("shellSession", "control"),
         ("timelineFactory", "control"),
-        ("timelineTree", "owner-api"),
-        ("timelineTreeControl", "owner-api"),
         ("toolBinding", "hot-path"),
         ("toolExecutor", "hot-path"),
         ("uiExtensions", "control"),

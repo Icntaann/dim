@@ -334,8 +334,8 @@ These requirements concern how Dim uses rutis. They follow
     a Session with one declares those it names. Session creation does not refuse a named tool that
     nothing has registered; ToolRegistry reports it when the tools are read.
   - Pre-registration, the `toolContribution:*`, `sessionMethods:*` and `managementMethods:*` names,
-    the sidecar token and the App Server's translation of a foreign row's `provides` go. ExternalAgent's
-    designed `collaborationMembers:<kind>` registers with Collaboration the same way when it is built.
+    the sidecar token and the App Server's translation of a foreign row's `provides` go. The proposed [external member provider](plugins/ExternalAgent.md#92-collaboration-member-providers)
+    follows the same registration rule.
 - **Effect:** none on the Timeline. Tool sampling keeps ToolBinding's existing per-turn rule.
 - **Owner:** Dim runtime (ToolRegistry, PromptRegistry) and App Server (Rpc),
   [#382](https://github.com/arcships/dim/issues/382). Implemented: tools, tool sources and prompt
@@ -541,7 +541,7 @@ chain, resolves the rows of both runtimes: `py:<module>` on the `py` session, ev
 name on `session-node`, where the Node runtime resolves npm names. It is attached to the loader
 before the loader mounts (`attach`), and follows each runtime row once the loader runs
 (`follow_row`). Dim's `SnapshotResolver` wraps it only for what rutis does not do: it checks each row
-against its `provides` snapshot and hands `workflowFiles` rows their packages. With configured runtime paths,
+against its `provides` snapshot. With configured runtime paths,
 admission waits for each runtime's rows (`SessionRows::key(row)`); a runtime RuntimeManager acquires
 is optional, so startup never waits for a download. `plugin.reload` is `Loader::reload(row)`; there
 is no resolver cache.
@@ -595,7 +595,7 @@ async def apply_branch(ctx, config):
     identity = await ctx.use("timelineContext").identity()
     ...
 
-branch = define_plugin(apply_branch, inject=["dispatcher", "timelineContext", "treeCommands"])
+branch = define_plugin(apply_branch, inject=["dispatcher", "timelineContext", "timelineTree"])
 
 inject = ["partRegistry"]
 provides = {}

@@ -2,7 +2,7 @@ use dim_agent_capabilities::{
     host::{AuxiliaryModel, AuxiliaryRequest},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
     session_broadcast::{SessionBroadcast, SessionBroadcastEvent, session_channel},
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
     AgentBuilder, CollaborationRole, Names, PartRegistry, PartScope, QueryFilter, QueryOperand,
@@ -138,7 +138,7 @@ impl DynPlugin for SessionTitlePlugin {
 
 struct SessionTitle {
     settings: Key<Settings>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     store: Key<SessionMetadataService>,
     auxiliary: Key<AuxiliaryModel>,
     identity: Key<SessionScope>,
@@ -293,7 +293,7 @@ struct Owner {
     ctx: Ctx,
     id: String,
     settings: Arc<Settings>,
-    tree: Arc<TreeCommands>,
+    tree: Arc<TimelineTree>,
     store: Arc<SessionMetadataService>,
     auxiliary: Arc<AuxiliaryModel>,
     state: Mutex<State>,
@@ -400,7 +400,7 @@ impl Owner {
             );
             let operator = self
                 .tree
-                .query(ROOT_BRANCH_ID.into(), operator_query)
+                .read(ROOT_BRANCH_ID.into(), operator_query)
                 .await
                 .map_err(|_| ())?;
             let through = operator.through;
@@ -442,7 +442,7 @@ impl Owner {
             );
             let first = self
                 .tree
-                .query(ROOT_BRANCH_ID.into(), first_query)
+                .read(ROOT_BRANCH_ID.into(), first_query)
                 .await
                 .map_err(|_| ())?;
             let QueryOutput::Rows { rows } = first.result else {
@@ -471,7 +471,7 @@ impl Owner {
             );
             let input = self
                 .tree
-                .query(ROOT_BRANCH_ID.into(), input_query)
+                .read(ROOT_BRANCH_ID.into(), input_query)
                 .await
                 .map_err(|_| ())?;
             let QueryOutput::Rows { rows } = input.result else {
@@ -515,7 +515,7 @@ impl Owner {
             );
             let configured = self
                 .tree
-                .query(ROOT_BRANCH_ID.into(), configured_query)
+                .read(ROOT_BRANCH_ID.into(), configured_query)
                 .await
                 .map_err(|_| ())?;
             let QueryOutput::Rows { rows } = configured.result else {

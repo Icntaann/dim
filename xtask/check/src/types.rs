@@ -762,8 +762,13 @@ fn catalog_name(type_name: &str) -> String {
 
 fn declarations(root: &Path) -> Result<String> {
     let services = rutis_types::Exports::new()
+        .declared(
+            "dim_agent_capabilities::file_storage::Name",
+            "import('./plugin.js').FsEntryName",
+        )
         .declared("serde_json::Value", "import('./plugin.js').BridgeJsonValue")
         .declared("serde_json::Map", "import('./plugin.js').BridgeJsonObject")
+        .declared("dim_agent_types::NonNullBool", "boolean")
         .declared(
             "dim_agent_types::PermissionPolicy",
             "import('./plugin.js').PermissionPolicy",

@@ -13,7 +13,7 @@ The feature is one plugin with two parts, split by the owner of their state:
 | Part | Scope | State it owns | Depends on | Provides |
 | --- | --- | --- | --- | --- |
 | `PromptSuggestionSettings` | Process (App Server) | The `prompt-suggestion` Settings source | `P:Settings` | `P:PromptSuggestionSettingsHost` |
-| `PromptSuggestion` | Session | The latest completed turn's request and content, the offer in flight, the shown offer, the unused count | `S:SessionIdentity`, `S:SessionConfig`, `S:SessionLifecycle`, `S:SessionMethods`, `S:TreeCommands`, `P:ModelHost`, `P:ProviderConnectionResolver` in the product's process-model mode, and, when the assembly binds it, `P:PromptSuggestionSettingsHost` | `session.suggestion` with `sessionMethods` |
+| `PromptSuggestion` | Session | The latest completed turn's request and content, the offer in flight, the shown offer, the unused count | `S:SessionIdentity`, `S:SessionConfig`, `S:SessionLifecycle`, `S:SessionMethods`, `S:TimelineTree`, `P:ModelHost`, `P:ProviderConnectionResolver` in the product's process-model mode, and, when the assembly binds it, `P:PromptSuggestionSettingsHost` | `session.suggestion` with `sessionMethods` |
 
 The process part declares the source where every other business source of this daemon lives, next to `ExecutionSettings` and `ModelLog`; the source is process state shared by Sessions, so it is not a Session part ([ADR 002 D1](../../adr/002-plugin-scope.md)). The source itself is read by the Session part through the host port at each decision ([ADR 002 D4](../../adr/002-plugin-scope.md)): changing `enabled` or `maxChars` never reloads a part.
 
@@ -115,7 +115,7 @@ pub fn suggestion_request(
 | --- | --- |
 | Clone | The turn's last `ModelCall` `request`, with `provider_id`, `model_id`, `capability_snapshot`, `system`, `tools`, every earlier message and the whole `config` unchanged |
 | Append | `Message { role: Assistant, content: Parts(content.clone()) }`, exactly as history builds a completed output's message, then `Message::text(User, instruction)` |
-| Identity | `metadata.turnId` and `metadata.extensions.requestId` gain the `/suggestion` suffix, so a model recording names the suggestion apart from the turn's call; nothing else in `metadata` changes |
+| Identity | `metadata.turnId` and `metadata.extensions.requestId` gain the `/suggestion` suffix, so a model recording names the suggestion apart from the turn's call; the finished turn's one-turn provider web-search switch is cleared, because `turn/end` ended it and the suggestion is not a request of that turn; nothing else in `metadata` changes |
 | Unchanged | `max_tokens`, reasoning, tool choice, service tier and every other configuration member |
 
 The configuration is left as it is, including `max_tokens`: the output is bounded by the reader of §6, which stops once the reply can no longer be offered, and by the 30 s deadline, not by a per-request cap. Each configuration member participates in the cache key on at least one protocol or is constrained by another (Anthropic requires the output cap to exceed a thinking budget), so changing one would defeat the purpose of cloning the request.
@@ -134,7 +134,7 @@ You predict the next message the user will send in this conversation. Reply with
 
 The model sees the conversation as it last saw it, then its own assistant answer, then the instruction: exactly the shape of the next real turn, with the instruction in place of the user's actual next message. A mid-conversation system message is not portable across protocols and would break that shape.
 
-The stream is read to its end unless the reply can no longer be offered under §6's rule, then dropped, which cancels the request. A tool call, an error or a cancellation means no offer. The whole request runs under a 30 s deadline.
+The stream is read to its end unless the reply can no longer be offered under §6's rule, then dropped, which cancels the request. A tool call — including a provider-executed one — an error or a cancellation means no offer. The whole request runs under a 30 s deadline.
 
 The reply is validated in this order; any failure clears with `invalid`, and there are no retries:
 
@@ -306,7 +306,7 @@ None ([principles §4 rule 8](../../architecture/rust-agent/principles.md)). The
 | `ModelHost` | `invoke` | async | `{request, connection, cancel}` | A stream of `ModelChunk` |
 | `ProviderConnectionResolver` | `resolve` | async | `{request, cancel}` | `{connection, failurePolicy, recovery}` (process models only; a local model sends `ModelConnection::Local`, and its assembly installs the part with `install_local` instead of `install`) |
 | `SessionMethods` | `register` | sync | namespace `session.suggestion`, two declarations | The registrations end with this part's generation |
-| `TreeCommands` | `get` | sync | `main` | The branch, whose `ContextPreparation::usage` the context gate reads |
+| `TimelineTree` | `get` | sync | `main` | The branch, whose `ContextPreparation::usage` the context gate reads |
 | Session broadcast | record on `session/{sessionId}` | bus event | - | `Event {branchId, event}`, `Notice`, `Fence`, `Closed` |
 | Settings source `prompt-suggestion` | `read` | async | user scope | `{enabled, maxChars}` |
 

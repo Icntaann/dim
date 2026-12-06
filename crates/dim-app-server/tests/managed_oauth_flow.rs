@@ -915,7 +915,7 @@ async fn grok_device_flow_observes_slowdown_expiry_cancellation_and_uri_trust() 
         begin.verification_uri.as_str(),
         format!("{}/activate", f.base)
     );
-    tokio::time::timeout(Duration::from_secs(12), async {
+    tokio::time::timeout(SETTLE, async {
         loop {
             match grok.attempt_status(begin.attempt_id).await.unwrap() {
                 AttemptStatus::Pending => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -1830,6 +1830,7 @@ async fn the_managed_grok_route_takes_only_the_native_xai_image_formats() {
                             },
                         },
                     ]),
+                    response_output: None,
                 }],
                 max_output_tokens: None,
             },

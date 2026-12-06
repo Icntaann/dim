@@ -1,15 +1,26 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/arcships/rutis-network/link/tcp"
 )
 
 func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
@@ -22,270 +33,578 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	original := before.Identity.token()
-	proof, err := parseCredential(original)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dial := func(server identity, offered credential) error {
-		cert, err := server.certificate()
-		if err != nil {
-			t.Fatal(err)
-		}
-		a, b := net.Pipe()
-		ctx := t.Context()
-		go func() {
-			defer b.Close()
-			admitted, err := authenticate(ctx, b, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, NextProtos: []string{protocol}}, true, server.Secret)
-			if err == nil {
-				var end [1]byte
-				_, _ = admitted.Read(end[:])
-			}
-		}()
-		defer a.Close()
-		_, err = authenticate(ctx, a, &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{protocol}, InsecureSkipVerify: true, VerifyConnection: offered.verify}, false, offered.secret)
-		return err
-	}
-	if err = dial(before.Identity, proof); err != nil {
-		t.Fatal(err)
-	}
-	for _, route := range []string{"office.local:7443", "office.test:7443"} {
-		if err = remember(client, route, original, "Office", proof); err != nil {
+	proof := before.Identity.credential()
+	for _, endpoint := range []string{"office.local:7443", "office.test:7443"} {
+		if err = (known{}).remember(client, route{"lan", endpoint}, "Office", devicePairing{Credential: proof}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	saved, err := readKnown(client)
-	if err != nil || len(saved.Tokens) != 1 || len(saved.Routes) != 2 {
+	if err != nil || len(saved.Devices) != 1 || len(saved.Devices[encoding.EncodeToString(proof.Pin)].Routes) != 2 {
 		t.Fatal("two verified routes must share one credential", err)
 	}
 	renamed, err := mutate(server, "rename", "Desk")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if renamed.Identity.token() != original {
+	if !bytes.Equal(renamed.Identity.Secret, proof.Secret) {
 		t.Fatal("renaming changed the credential")
-	}
-	replacement, err := newIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = dial(replacement, proof); err == nil || errors.Is(err, errCredential) {
-		t.Fatal("replacement at the same address must fail certificate verification")
 	}
 	reset, err := mutate(server, "reset", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = dial(reset.Identity, proof); !errors.Is(err, errCredential) {
-		t.Fatal("old secret must fail after reset", err)
-	}
-	current, err := parseCredential(reset.Identity.token())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = dial(reset.Identity, current); err != nil {
-		t.Fatal(err)
+	newCred := reset.Identity.credential()
+	if !bytes.Equal(proof.Pin, newCred.Pin) || bytes.Equal(proof.Secret, newCred.Secret) {
+		t.Fatal("reset must rotate the secret and retain the identity", err)
 	}
 }
 
-func TestSavedRoutesAuthenticateTheComputerBeforeSelectingAnAddress(t *testing.T) {
-	drive := func(id identity) string {
-		t.Helper()
-		cert, err := id.certificate()
-		if err != nil {
-			t.Fatal(err)
-		}
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { listener.Close() })
-		go func() {
-			raw, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			defer raw.Close()
-			conn, err := authenticate(t.Context(), raw, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, NextProtos: []string{protocol}}, true, id.Secret)
-			if err == nil {
-				_ = (targetInfo{Name: "Fixture", WorkingDirectory: "/project"}).write(conn)
-			}
-		}()
-		return listener.Addr().String()
-	}
-	stranger, err := newIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	saved, err := newIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cred, err := parseCredential(saved.token())
-	if err != nil {
-		t.Fatal(err)
-	}
-	first, second := drive(stranger), drive(saved)
-	conn, info, route, err := dialTarget(t.Context(), []string{first, second}, cred)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	if route != second || info.Name != "Fixture" {
-		t.Fatal("the second route must serve the saved identity")
-	}
-}
-
-func TestSupervisorRevokesALiveLinkAndWithdrawsTheListener(t *testing.T) {
+func TestReassignedAddressResolvesToItsCurrentComputer(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("DIMCODE_SHARING_LISTEN", "127.0.0.1:0")
-	ctx, stop := context.WithCancel(t.Context())
-	owner := make(chan error, 1)
-	go func() { owner <- sharing(ctx, dir, filepath.Join(dir, "daemon.sock")) }()
-	defer func() {
-		stop()
-		if err := <-owner; err != nil {
-			t.Error(err)
+	r := route{"lan", "desk:7443"}
+	pair := func(k known) devicePairing {
+		t.Helper()
+		id, err := newIdentity()
+		if err != nil {
+			t.Fatal(err)
 		}
-	}()
+		p := devicePairing{Credential: id.credential()}
+		if err := k.remember(dir, r, "Desk", p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	original := pair(known{})
+	before, err := readKnown(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := forget(dir, "desk:7443"); err != nil {
+		t.Fatal(err)
+	}
+	if err := before.remember(dir, r, "Desk", original); err == nil {
+		t.Fatal("an in-flight reconnect restored a forgotten computer")
+	}
+	replacement := pair(known{})
+	if err := before.remember(dir, r, "Desk", original); err == nil {
+		t.Fatal("a stale connection replaced the new association")
+	}
+	k, err := readKnown(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, _, err := resolveTarget("Desk", savedDevices(k), "")
+	if err != nil || pin != encoding.EncodeToString(replacement.Credential.Pin) || len(k.Devices) != 1 {
+		t.Fatalf("name must select the current address owner: %q, %v", pin, err)
+	}
+}
+
+func TestDiscoveredAddressesStaySeparateUntilPairing(t *testing.T) {
+	candidates := []device{
+		{Name: "office", Routes: []route{{"lan", "192.0.2.8:9100"}}},
+		{Name: "office", Routes: []route{{"tailscale", "100.64.1.1"}}},
+		{Name: "office-1", Routes: []route{{"lan", "192.0.2.9:9200"}}},
+	}
+	labelDevices(candidates)
+	if candidates[0].Label != "office-2" || candidates[1].Label != "office-3" || candidates[2].Label != "office-1" {
+		t.Fatal("numbered names must preserve the advertised name of the third computer")
+	}
+	pin, routes, err := resolveTarget("192.0.2.8", candidates, "")
+	if err != nil || pin != "" || len(routes) != 1 || routes[0] != candidates[0].Routes[0] {
+		t.Fatalf("manual IP must select only the discovered endpoint, without granting identity: %v %v", routes, err)
+	}
+	candidates = append(candidates, device{Name: "another", Routes: []route{{"lan", "192.0.2.8:9200"}}})
+	if _, _, err = resolveTarget("192.0.2.8", candidates, ""); err == nil {
+		t.Fatal("a shared IP selected one of two unpaired instances")
+	}
+}
+
+func TestForgetRequiresOneSavedIdentityAcrossNamesAndMethods(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, "sharing")
+	if err := mkdirPrivate(dir); err != nil {
+		t.Fatal(err)
+	}
+	remember := func(name string, r route) string {
+		t.Helper()
+		id, err := newIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cred := id.credential()
+		if err := (known{}).remember(dir, r, name, devicePairing{Credential: cred}); err != nil {
+			t.Fatal(err)
+		}
+		return encoding.EncodeToString(cred.Pin)
+	}
+	first := remember("office", route{"lan", "192.0.2.1:9000"})
+	second := remember("workstation", route{"lan", "office:7443"})
+	saved, err := readKnown(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saved.remember(dir, route{"example", "office"}, "workstation", saved.Devices[second].devicePairing); err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(dir, "devices.json")
+	before, err := os.ReadFile(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{"forget", "connect"} {
+		err := run(t.Context(), []string{"--home", home, cmd, "office"})
+		if err == nil || !strings.Contains(err.Error(), "multiple computers match") || !strings.Contains(err.Error(), "workstation") || strings.Contains(err.Error(), ":9000") {
+			t.Fatalf("%s: %v", cmd, err)
+		}
+	}
+	after, err := os.ReadFile(store)
+	if err != nil || !bytes.Equal(after, before) {
+		t.Fatal("ambiguous selection modified a pairing", err)
+	}
+	if err := run(t.Context(), []string{"--home", home, "forget", "192.0.2.1"}); err != nil {
+		t.Fatal(err)
+	}
+	k, err := readKnown(dir)
+	if err != nil || len(k.Devices) != 1 || k.Devices[second].Name != "workstation" {
+		t.Fatalf("forget by IP did not remove only %s: %v", first, err)
+	}
+	if err := run(t.Context(), []string{"--home", home, "forget", "example://office"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAmbiguousOrUnrecognizedRememberedDevicesCannotBeUsedOrOverwritten(t *testing.T) {
+	id, err := newIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := id.credential()
+	wire, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for label, data := range map[string]string{
+		"repeated route":      fmt.Sprintf(`{"version":3,"devices":{%q:{"name":"Desk","credential":%s,"routes":[{"type":"lan","endpoint":"desk:7443"},{"type":"lan","endpoint":"desk:7443"}]}}}`, encoding.EncodeToString(c.Pin), wire),
+		"wrong stored pin":    fmt.Sprintf(`{"version":3,"devices":{"wrong":{"name":"Desk","credential":%s}}}`, wire),
+		"unsupported version": `{"version":4,"devices":{}}`,
+	} {
+		t.Run(label, func(t *testing.T) {
+			home := t.TempDir()
+			dir := filepath.Join(home, "sharing")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "devices.json")
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(t.Context(), []string{"--home", home, "known"}); err == nil {
+				t.Fatal("invalid stored identities became available")
+			}
+			if err := (known{}).remember(dir, route{"lan", "desk:7443"}, "Desk", devicePairing{Credential: c}); err == nil {
+				t.Fatal("a new pairing overwrote an unreadable store")
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || string(after) != data {
+				t.Fatal("invalid stored identities were modified", err)
+			}
+		})
+	}
+}
+
+func TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections(t *testing.T) {
+	dir := t.TempDir()
 	s, err := mutate(dir, "enable", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := localStatus(dir, s, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	endpoint := st.Addresses[0]
-	raw, err := net.Dial("tcp", endpoint)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	if _, err = raw.Write([]byte{22, 3}); err != nil {
-		t.Fatal(err)
-	}
-	s, err = mutate(dir, "reset", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = localStatus(dir, s, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = bufio.NewReader(raw).ReadByte(); err == nil {
-		t.Fatal("old connection stayed open")
-	}
-	s, err = mutate(dir, "disable", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, err = localStatus(dir, s, true)
-	if err != nil || len(st.Addresses) != 0 || st.Token != "" {
-		t.Fatal("disabled listener still visible", err)
-	}
-	if conn, err := net.Dial("tcp", endpoint); err == nil {
-		conn.Close()
-		t.Fatal("withdrawn listener accepted a connection")
-	}
-	if err = load(filepath.Join(dir, "sharing.json"), &s); err != nil {
-		t.Fatal(err)
-	}
-	if s.Enabled {
-		t.Fatal("disabled state must survive a restart")
-	}
-}
-
-func TestParseCredentialAcceptsTheGroupedTokenTheSettingsPageShows(t *testing.T) {
-	created, err := newIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	compact := created.token()
-	grouped := groupToken(compact)
-	expected, err := parseCredential(compact)
-	if err != nil {
-		t.Fatal(err)
-	}
-	actual, err := parseCredential(grouped)
-	if err != nil {
-		t.Fatalf("grouped token: %v", err)
-	}
-	if !bytes.Equal(expected.pin, actual.pin) || !bytes.Equal(expected.secret, actual.secret) {
-		t.Fatal("the grouped form must name the same credential")
-	}
-	if _, err := parseCredential(grouped + "A"); err == nil {
-		t.Fatal("a token of the wrong length must be rejected")
-	}
-}
-
-// TestRememberedTokensStayInTheCompactFormat keeps a remembered computer
-// readable by versions that only split the token on hyphens: what the panel
-// shows may be grouped, what is stored may not.
-func TestRememberedTokensStayInTheCompactFormat(t *testing.T) {
-	created, err := newIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	compact := created.token()
-	grouped := groupToken(compact)
-	if compact == grouped {
-		t.Fatal("the grouped form must differ from the compact one")
-	}
-	for _, entered := range []string{compact, grouped} {
-		dir := t.TempDir()
-		cred, err := parseCredential(entered)
-		if err != nil {
-			t.Fatalf("%q: %v", entered, err)
+	gen := s.Identity.generation()
+	start := func(code string) (*pairOfferState, pairProof) {
+		t.Helper()
+		offer, session, err := offerPairing(dir, gen, "lan")
+		if err != nil || offer.Error != "" {
+			t.Fatalf("offer: %s %v", offer.Error, err)
 		}
-		if err = remember(dir, "192.0.2.10:7443", cred.token(), "office-pc", cred); err != nil {
-			t.Fatal(err)
-		}
-		known, err := readKnown(dir)
+		proof, _, err := (pairInput{Code: code}).answer(offer)
 		if err != nil {
 			t.Fatal(err)
 		}
-		saved := known.Tokens[encoding.EncodeToString(cred.pin)].Token
-		if saved != compact {
-			t.Fatalf("entered %q, saved %q, want %q", entered, saved, compact)
-		}
-		previous, err := parseCompactCredential(saved)
-		if err != nil {
-			t.Fatalf("a previous version cannot reopen %q: %v", saved, err)
-		}
-		if !bytes.Equal(previous.pin, cred.pin) || !bytes.Equal(previous.secret, cred.secret) {
-			t.Fatal("the saved token must name the same credential")
-		}
+		return session, proof
 	}
-}
-
-// groupToken is the grouped form the settings page draws.
-func groupToken(compact string) string {
-	var grouped strings.Builder
-	for index, part := range strings.Split(compact, "-") {
-		if index > 0 {
-			grouped.WriteByte('-')
+	issue := func() string {
+		t.Helper()
+		c, err := issuePairingCode(dir)
+		if err != nil {
+			t.Fatal(err)
 		}
-		for start := 0; start < len(part); start += 4 {
-			if start > 0 {
-				grouped.WriteByte('-')
+		return c.Code
+	}
+	old, oldProof := start(issue())
+	code := issue()
+	if r, err := old.redeem(oldProof); err != nil || r.Error != "pairing-code-invalid" {
+		t.Fatal("replaced offer remained valid", err)
+	}
+	first, p1 := start(code)
+	second, p2 := start(code)
+	observed := make(chan error, 1)
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		for range 32 {
+			settings, err := readSettings(dir)
+			if err != nil {
+				observed <- err
+				return
 			}
-			grouped.WriteString(part[start:min(start+4, len(part))])
+			if settings.Grant != nil && settings.Grant.Code != code {
+				observed <- errors.New("observed a different grant during redemption")
+				return
+			}
+		}
+		observed <- nil
+	}()
+	<-started
+	results := make(chan pairReply, 2)
+	for pending, proof := range map[*pairOfferState]pairProof{first: p1, second: p2} {
+		go func() {
+			reply, err := pending.redeem(proof)
+			if err != nil {
+				t.Error(err)
+			}
+			results <- reply
+		}()
+	}
+	a, b := <-results, <-results
+	if (len(a.Sealed) > 0) == (len(b.Sealed) > 0) {
+		t.Fatal("exactly one of two clients must claim the code")
+	}
+	if err := <-observed; err != nil {
+		t.Fatal("reading settings during redemption", err)
+	}
+	stored, err := readSettings(dir)
+	if err != nil || stored.Grant != nil {
+		t.Fatal("a new reader must see that the pairing code was spent", err)
+	}
+	t.Run("a failed directory sync does not release the credential", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires unprivileged Unix directory permissions")
+		}
+		pending, proof := start(issue())
+		if err := os.Chmod(dir, 0300); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Error(err)
+			}
+		})
+		reply, err := pending.redeem(proof)
+		if !errors.Is(err, os.ErrPermission) || len(reply.Sealed) != 0 {
+			t.Fatal("redemption must withhold the credential when persistence fails", err)
+		}
+		stored, err := readSettings(dir)
+		if err != nil || stored.Grant != nil {
+			t.Fatal("expected the spent state to have been renamed before the sync failed", err)
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		expired, proof := start(issue())
+		time.Sleep(time.Until(expired.grant.ExpiresAt))
+		if r, err := expired.redeem(proof); err != nil || r.Error != "pairing-code-invalid" {
+			t.Fatal("expired exchange was accepted", err)
+		}
+		if o, _, err := offerPairing(dir, gen, "lan"); err != nil || o.Error != "pairing-code-invalid" {
+			t.Fatal("expired code started a new exchange", err)
+		}
+	})
+	code = issue()
+	normalized, port, err := parsePairingCode(strings.ToLower(strings.ReplaceAll(code, "-", "")))
+	if err != nil || normalized != code || port != 0 {
+		t.Fatal("typed code must accept lowercase and optional separators")
+	}
+	wrong := "0000-0000-0000"
+	if code == wrong {
+		wrong = "1111-1111-1111"
+	}
+	for range 8 {
+		pending, proof := start(wrong)
+		r, err := pending.redeem(proof)
+		if err != nil || r.Error != "pairing-code-invalid" {
+			t.Fatal("invalid code was accepted", err)
 		}
 	}
-	return grouped.String()
+	if o, _, err := offerPairing(dir, gen, "lan"); err != nil || o.Error != "pairing-code-invalid" {
+		t.Fatal("attempt limit did not invalidate code", err)
+	}
 }
 
-// parseCompactCredential is the format a previous version reads: exactly three
-// hyphen-separated parts.
-func parseCompactCredential(text string) (credential, error) {
-	parts := strings.Split(text, "-")
-	if len(parts) != 3 || parts[0] != "DIM1" {
-		return credential{}, errCredential
+func TestMethodSwitchPreservesTheOtherListenerAndFencesOldReaders(t *testing.T) {
+	dir := t.TempDir()
+	old, err := mutate(dir, "enable", "")
+	if err != nil || old.Version != 2 {
+		t.Fatal("expected a legacy shared switch")
 	}
-	pin, e1 := encoding.DecodeString(parts[1])
-	secret, e2 := encoding.DecodeString(parts[2])
-	if e1 != nil || e2 != nil || len(pin) != pinSize || len(secret) != secretSize {
-		return credential{}, errCredential
+	generation := old.Identity.generation()
+	if _, err = issuePairingCode(dir); err != nil {
+		t.Fatal(err)
 	}
-	return credential{pin, secret}, nil
+	updated, err := mutate(dir, "method-off", "lan")
+	if err != nil || updated.Version != 3 || updated.admissionError(generation, "lan") != "sharing-disabled" || updated.admissionError(generation, "tailscale") != "" {
+		t.Fatal("method switch did not preserve Tailscale access")
+	}
+	offer, _, err := offerPairing(dir, generation, "lan")
+	if err != nil || offer.Error != "sharing-disabled" {
+		t.Fatal("disabled LAN accepted enrollment")
+	}
+	offer, _, err = offerPairing(dir, generation, "tailscale")
+	if err != nil || offer.Error != "" {
+		t.Fatal("enabled Tailscale lost the pending pairing")
+	}
+}
+
+func TestUpgradingSharingRequiresFreshPairingAndKeepsTheComputerIdentity(t *testing.T) {
+	dir := t.TempDir()
+	old, err := newIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := struct {
+		Identity identity `json:"identity"`
+		Enabled  bool     `json:"enabled"`
+		Name     string   `json:"name"`
+	}{old, true, "Office"}
+	if err = save(filepath.Join(dir, "sharing.json"), legacy); err != nil {
+		t.Fatal(err)
+	}
+	before := old.credential()
+	token := "DIM1-" + encoding.EncodeToString(before.Pin) + "-" + encoding.EncodeToString(before.Secret)
+	if _, _, err = parsePairingCode(token); !errors.Is(err, errCredential) {
+		t.Fatal("legacy token must prompt for a new pairing code", err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, "devices.json"), []byte(`{"version":2,"devices":{"old":{"token":"DIM1-legacy"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	devices, err := readKnown(dir)
+	if err != nil || len(devices.Devices) != 0 {
+		t.Fatal("legacy devices must be rediscovered", err)
+	}
+	if _, err = os.Stat(filepath.Join(dir, "devices.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("legacy credentials still on disk", err)
+	}
+	s, err := readSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := s.Identity.credential()
+	if !bytes.Equal(before.Pin, after.Pin) || bytes.Equal(before.Secret, after.Secret) || !s.Enabled || s.Name != "Office" {
+		t.Fatal("upgrade must preserve the computer and revoke its old credential")
+	}
+	reloaded, err := readSettings(dir)
+	if err != nil || !bytes.Equal(reloaded.Identity.Secret, after.Secret) {
+		t.Fatal("upgrade must rotate the credential once", err)
+	}
+}
+
+func TestLANEnrollmentChecksProofKeyIssuerAndReset(t *testing.T) {
+	server := t.TempDir()
+	s, err := mutate(server, "enable", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := s.Identity.lanIssuer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := enrollmentRequest{Operation: "enroll", Secret: s.Identity.Secret, CSR: csr}
+	var binding *tcp.ChannelBinding
+	issue := func(r enrollmentRequest) enrollmentReply {
+		t.Helper()
+		reply, err := s.Identity.enroll(r, ca.cert.Raw, binding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	reply := issue(request)
+	client := lanCertificate{Issuer: reply.Issuer, Leaf: reply.Certificate, Seed: key.Seed()}
+	if err := client.validate(); err != nil {
+		t.Fatal(err)
+	}
+	other := client
+	other.Seed = make([]byte, ed25519.SeedSize)
+	if other.validate() == nil {
+		t.Fatal("client accepted a certificate for another key")
+	}
+	damaged := request
+	damaged.CSR = bytes.Clone(csr)
+	damaged.CSR[len(csr)-1] ^= 1
+	if issue(damaged).Error != "admission-malformed" {
+		t.Fatal("invalid CSR was accepted")
+	}
+	bound := enrollmentRequest{Operation: boundEnrollment, CSR: csr}
+	dir := t.TempDir()
+	dial := registrationSessions{row: t.Context(), cfg: registrationConfig{ExchangeDir: dir}}
+	pending := enrollmentRequest{Operation: boundEnrollment, Secret: s.Identity.Secret, CSR: csr}
+	for _, binding = range []*tcp.ChannelBinding{nil, {Type: "other", Data: make([]byte, 32)}, {Type: "tls-exporter", Data: make([]byte, 31)}} {
+		if err := save(filepath.Join(dir, "request.json"), pending); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dial.Open(t.Context(), tcp.Far{ChannelBinding: binding}); !errors.Is(err, admissionRefusal("channel-binding-unavailable")) {
+			t.Fatalf("client opened bound enrollment without a usable exporter: %v", err)
+		}
+		if issue(bound).Error != "channel-binding-unavailable" {
+			t.Fatal("bound enrollment requires the RFC 9266 exporter")
+		}
+	}
+	binding = &tcp.ChannelBinding{Type: "tls-exporter", Data: make([]byte, 32)}
+	if err := save(filepath.Join(dir, "request.json"), pending); err != nil {
+		t.Fatal(err)
+	}
+	bound = enrollmentRequest{}
+	near, err := dial.Open(t.Context(), tcp.Far{ChannelBinding: binding, Send: func(frame []byte) error {
+		return json.Unmarshal(frame, &bound)
+	}, Close: func(tcp.CloseReason) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer near.End(t.Context(), tcp.CloseReason{})
+	if bound.Operation != boundEnrollment || len(bound.Secret) != 0 || len(issue(bound).Certificate) == 0 {
+		t.Fatal("client must authorize the CSR with a connection proof alone")
+	}
+	bound.CSR = damaged.CSR
+	if issue(bound).Error != "admission-denied" {
+		t.Fatal("enrollment proof must cover the submitted CSR")
+	}
+	bound.CSR = csr
+	bound.Secret = s.Identity.Secret
+	if issue(bound).Error != "admission-denied" {
+		t.Fatal("bound enrollment accepted a reusable secret")
+	}
+	s, err = mutate(server, "reset", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err = s.Identity.lanIssuer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issue(request).Error != "admission-denied" {
+		t.Fatal("old credential could still enroll")
+	}
+	client.Issuer = ca.cert.Raw
+	if client.validate() == nil {
+		t.Fatal("new issuer accepted an old certificate")
+	}
+}
+
+func TestTerminalHandoffRejectsPublishedEndpointAfterExitOrDeadline(t *testing.T) {
+	dir := t.TempDir()
+	if err := save(filepath.Join(dir, "target.json"), terminalAdmission{Target: &targetInfo{Name: "Desk", WorkingDirectory: dir}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ready"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := linkHost{dir: dir, done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := h.waitForTerminal(ctx, dir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expired route accepted: %v", err)
+	}
+	close(h.done)
+	if _, err := h.waitForTerminal(t.Context(), dir); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("closed route accepted: %v", err)
+	}
+}
+
+type liveRegistrationRow struct {
+	context.Context
+	done chan struct{}
+}
+
+func (row liveRegistrationRow) Done() <-chan struct{} { return row.done }
+
+func TestRegistrationSessionsReleaseResourcesWhileTheRowRemainsLive(t *testing.T) {
+	dir := t.TempDir()
+	st, err := mutate(dir, "enable", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		row := liveRegistrationRow{context.Background(), make(chan struct{})}
+		s := registrationSessions{row: row, cfg: registrationConfig{Method: "lan", SettingsDir: dir, Generation: st.Identity.generation(), Port: 7444}, pending: make(map[*registrationPeer]struct{})}
+		open := func() (net.Conn, <-chan error) {
+			t.Helper()
+			peer, listener := net.Pipe()
+			done, err := tcp.Open(row, listener, tcp.Sessions{Open: s.Open})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return peer, done
+		}
+		exchange := func(peer net.Conn, request enrollmentRequest) enrollmentReply {
+			t.Helper()
+			frame, err := json.Marshal(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = peer.Write(binary.BigEndian.AppendUint32(nil, uint32(len(frame)))); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = peer.Write(frame); err != nil {
+				t.Fatal(err)
+			}
+			var size uint32
+			if err := binary.Read(peer, binary.BigEndian, &size); err != nil {
+				t.Fatal(err)
+			}
+			reply := enrollmentReply{}
+			if err := json.NewDecoder(io.LimitReader(peer, int64(size))).Decode(&reply); err != nil {
+				t.Fatal(err)
+			}
+			return reply
+		}
+		idle, expired := open()
+		defer idle.Close()
+		left, ended := open()
+		left.Close()
+		if err := <-ended; err != nil {
+			t.Fatal(err)
+		}
+		rejected, ended := open()
+		if reply := exchange(rejected, enrollmentRequest{Operation: "enroll"}); reply.Error != "admission-denied" || reply.Port != 0 {
+			t.Fatalf("unexpected enrollment refusal: %+v", reply)
+		}
+		rejected.Close()
+		if err := <-ended; err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(9 * time.Second)
+		other, ended := open()
+		time.Sleep(2 * time.Second)
+		select {
+		case err := <-expired:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("idle enrollment stayed open after its deadline")
+		}
+		if reply := exchange(other, enrollmentRequest{Operation: "locate"}); reply.Error != "" || reply.Port != 7444 {
+			t.Fatalf("another enrollment was interrupted: %+v", reply)
+		}
+		other.Close()
+		if err := <-ended; err != nil {
+			t.Fatal(err)
+		}
+	})
 }

@@ -10,16 +10,19 @@ This index is navigation. Delivery status lives in issues, not here.
 - [CLI feature list](feature-list.md)
 - [在两台电脑之间切换 Dim Alpha](design/research/native-terminal-targets.md)（中文，#2269）
 - [远程共享：连接方式、身份与凭据](design/remote-sharing.md)（中文，提案）：连接方式由 rutis 链路插件拥有、两层职责与连接安全、首次连接与凭据、迁移与分期
+- [手机会话与 App Server v4 的读写转换](design/research/mobile-appserver-protocol.md) · [手机远控的生命周期与网络恢复](design/research/mobile-remote-lifecycle.md)（中文，协议与接入需求）
 - [Model preferences and Agent configuration](design/model-configuration.md)
 - [Model startup](design/model-startup.md): temporary model, effort and multi-protocol connections with branch/member/compaction inheritance
 - [Agent tool modes](design/agent-tool-modes.md) (#2135): normal, codemode and shell as one choice per Session, the visible and delegated tool surfaces, and the shell tool's place in the product assembly
 - [Tool surface by Session kind](design/tool-surface.md) (#2389): each plugin mounts its tool part from the creation-time Session kind (`collaborationRole`, `interactive`), keeping guide entries wherever their markers arrive and the controls of persisted work in every Session
+- [Provider web search on the official DeepSeek Responses route](design/deepseek-web-search.md)（[中文](zh/design/deepseek-web-search.md)）: the route, per-turn switch, provider-output events, replay record and storage step (#1835)
 - [Model failures](design/model-failures.md)（[中文](zh/design/model-failures.md)）: the failure kind, the fact on the terminal event, who words the line, and retry (#1197)
 - [模型请求重试与任务续接方案](design/research/model-retry-recovery.md)（中文，#1210）：请求重试的可见性、独立恢复能力的边界及所有者合同需求
 - [服务面：跨语言形状的策略、盘点与第一批改造](design/service-faces.md)（中文，Draft）
 - [插件远程化：可行性与落地路径](design/research/remote-plugins.md)（中文，研究稿）：rutis 链路能跨什么、HostPlatform/exec/基础工具/存储各自能不能远程化、推荐拓扑与分阶段
 - [HostPlatform 任务所有者重构](design/research/1295-host-platform-task-owner.md)（English research draft）：#1295 的单一 task record、状态机、输出/错误契约、事件流删除与迁移步骤
 - [Resource and store services](design/resource-faces.md) (Draft): `hostPlatform`, `fsHost` and `store` service methods as the public contracts for processes, files and Session state (#1295, #1296, #1297, #1298); no separate face object
+- [Execution endpoints: a server kernel with multiple execution environments](design/execution-environments.md): the endpoint object, context representation, module ownership and multi-endpoint rules; the kernel runs on a server while execution happens on the user's computer, VPSes and sandboxes (#2366)
 - [Watch：任务观察与 side branch](design/research/side-eval.md)（中文，设计提案）：Watch 与 Pursuit 的用户边界、分支切点、订阅与 prompt 的组合、管理与关注、采样开销
 - [Overall design for undesigned features](design/overview.md)（[中文](zh/design/overview.md)）
 - [Plugin designs index](design/plugins/README.md)（[中文](zh/design/plugins/README.md)）
@@ -99,6 +102,9 @@ This index is navigation. Delivery status lives in issues, not here.
 - [CLI background command output](design/background-task-output.md) (#324)
 - [Commands and members in the background-task list](design/background-task-list.md) (#324)
 - [Workflows in the CLI task view](design/workflow-task-view.md) (#264)
+- [Workflow: script-only decision](design/research/workflow-script-only-decision.md)（中文，已接受）：删除 steps、v1/v2 兼容和 DSL；script 直接执行 + 快照 + activity journal
+- [Workflow script module design](design/research/workflow-script-module-design.md)（中文，设计草案）：脚本管理、运行、运行档案三块模块，技术选型、取舍和持久化文件结构
+- [Workflow script implementation contract](design/research/workflow-script-implementation-contract.md)（中文，设计草案）：工具和管理接口、脚本格式、运行协议、文件写入与崩溃恢复、控制、下游、提示词、审批和删除 steps 计划
 - [App Server and public provider bridge](../crates/dim-app-server/README.md)
 - [TypeScript plugin authoring and named-service types](typescript-plugin-authoring.md)
 - [Upgrading to rutis 0.19.3](design/rutis-0.19-upgrade.md): host, runtimes, leaf and TypeScript plugins in one step, runtimes as connection rows, the leaf as a session（[中文](zh/design/rutis-0.19-upgrade.md)）
@@ -132,13 +138,17 @@ This index is navigation. Delivery status lives in issues, not here.
 - [Session broadcast notices](design/appserver/session-notices.md)（[中文](zh/design/appserver/session-notices.md)）
 - [Bounded latest-turn history window](design/appserver/session-history-window.md) (#712)
 - [Keyed blocks: the session.keys read](design/appserver/keyed-blocks.md) (#958)（[中文](zh/design/appserver/keyed-blocks.md)）
+- [PostgreSQL Session storage and SQLite import](design/appserver/postgres-session-storage.md) (#2415)
 - [SessionStore title metadata](design/appserver/session-title-metadata.md)（[中文](zh/design/appserver/session-title-metadata.md)）
+- [Thread overview inventories](design/appserver/thread-overview-inventories.md) (#2514): bounded source/output and finished delegation reads
 - [Restore-scoped shared history read](design/appserver/restore-shared-read.md) (#193)（[中文](zh/design/appserver/restore-shared-read.md)）
 - [Native Session restore read boundary](design/appserver/restore-validation.md) (#1320): directory admission and validation of selected content
 - [Cold first session.attach](design/appserver/cold-attach-profile.md) (#713)
 - [Idle Session unload](design/appserver/idle-unload.md) (#126, #331)（[中文](zh/design/appserver/idle-unload.md)）
 - [Request delta storage](design/appserver/request-delta-storage.md) (#193)（[中文](zh/design/appserver/request-delta-storage.md)）
 - [Timeline export](design/appserver/timeline-export.md) (ADR 005 D3, #275)（[中文](zh/design/appserver/timeline-export.md)）
+- [Badcase 评测流水线](eval/usercases-pipeline.md)（中文，#1701）：用户提交、dogfood 与公开 issue 三个来源的证据包与授权、分诊去向、区分度证明、按根案例读结果、闭环与撤回
+- [证据包打包](eval/evidence-pack.md)（中文，#1701）：Timeline 进证据包之前在本机的分级披露、标识替换与输出校验
 - [Release packaging and self-hosted workflows](release/README.md)
 - [Container image release](release/docker-image.md) (Draft): the proposed ghcr.io image for the Linux executable, its volumes, clients, build from original release archives and security boundary
 - [Tool origin read](design/tool-origin-read.md) — point lookup for tool arguments outside a transcript window.

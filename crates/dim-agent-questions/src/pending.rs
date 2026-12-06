@@ -17,7 +17,7 @@ struct Params {
 }
 
 pub(super) async fn read(
-    tree: &TreeCommands,
+    tree: &TimelineTree,
     value: Value,
     cancel: &CancellationToken,
 ) -> Result<Value, RpcError> {
@@ -31,7 +31,7 @@ pub(super) async fn read(
         right: QueryOperand::Value { value },
     };
     let selected = tree
-        .query(
+        .read(
             p.branch_id.clone(),
             TimelineQuery {
                 scope: TimelineQueryScope::Branch,
@@ -115,7 +115,7 @@ pub(super) async fn read(
             .map(|(index, _)| format!("data.calls[{index}]"))
             .collect();
         let body = tree
-            .query(
+            .read(
                 p.branch_id.clone(),
                 TimelineQuery {
                     scope: TimelineQueryScope::Branch,

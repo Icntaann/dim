@@ -173,7 +173,8 @@ impl Extension {
         Ok(Self {
             barrier,
             dispatcher: names.key()?,
-            context_preparation: names.key()?,
+            context_preparation: rutis::host::Key::of()
+                .instance(names.instance(dim_agent_runtime::BRANCH_GROUP).unwrap()),
             model_progress: names.state_cell()?,
             tool_executor: names.key()?,
         })
@@ -1643,9 +1644,12 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
 
     // Another id names no open turn: nothing is written.
     assert_eq!(
-        control
-            .stop_turn("not-the-open-turn", "operator stop".into())
-            .unwrap(),
+        dim_agent_capabilities::agent_loop::stop_turn(
+            &control,
+            "not-the-open-turn",
+            "operator stop".into(),
+        )
+        .unwrap(),
         None
     );
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1656,10 +1660,10 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
     );
 
     // The open turn is stopped, and its model call is cancelled.
-    let sequence = control
-        .stop_turn(&turn, "operator stop".into())
-        .unwrap()
-        .expect("the open turn is stopped");
+    let sequence =
+        dim_agent_capabilities::agent_loop::stop_turn(&control, &turn, "operator stop".into())
+            .unwrap()
+            .expect("the open turn is stopped");
     soon(cancel.cancelled()).await;
     drop(chunks);
     let events = until_events(&session, |events| {
@@ -1692,9 +1696,12 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
         .filter(|event| matches!(&event.kind, EventKind::StopInterrupt(_)))
         .count();
     assert_eq!(
-        control
-            .stop_turn(&turn, "operator stop again".into())
-            .unwrap(),
+        dim_agent_capabilities::agent_loop::stop_turn(
+            &control,
+            &turn,
+            "operator stop again".into(),
+        )
+        .unwrap(),
         None
     );
     let events = chain_events(&session, "main", ..).await.unwrap();

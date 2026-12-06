@@ -1,11 +1,11 @@
 //! The loop file `scheduler/loops.json`: one inner v1 JSON document inside the
 //! host's `{version, text}` envelope, kept by the same
-//! [`FileScope`](dim_app_server::plugin_files::FileScope) withLock and replace transactions as the run
-//! history and the wakeups (design §12). A loop is a session-scoped record
+//! [`pluginFiles`](dim_app_server::plugin_files::PluginFiles) withLock transactions as the run
+//! history (design §12). A loop is a session-scoped record
 //! whose rounds are ordinary `input/message` inputs of one branch.
 //!
 //! A fixed cadence skips a due window while its previous round is still pending
-//! in the target branch, which it reads through `sessions.pending`; a skipped
+//! in the target branch, which it reads through `inputQueue.pending`; a skipped
 //! window writes nothing and the next one is computed again (design 12.2).
 use crate::{
     document::{MAX_PROMPT_BYTES, canonical_instant, format_instant},
@@ -19,7 +19,9 @@ use crate::{
 };
 use dim_agent_capabilities::session_broadcast::{SessionNotice, notify};
 use dim_agent_types::markup::escaped;
+use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
 use jiff::{SignedDuration, Timestamp};
+use rutis::{Ctx, host::CtxHost};
 use rutis_bridge::session::{Error as BridgeError, HostDispatch, Reply, Value as BridgeValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -162,7 +164,7 @@ pub struct Loop {
     pub created_at: String,
     /// The input id of the last delivered round, while it may still be
     /// pending in the target branch. Fixed cadence reads
-    /// `sessions.pending` for it before a window delivers again (§12.5).
+    /// `inputQueue.pending` for it before a window delivers again (§12.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -296,33 +298,109 @@ fn encode(loops: Vec<Loop>) -> String {
 
 /// Reads the records. A file that is not valid v1 is an error, not an empty
 /// list.
-pub async fn read(
-    files: &dim_app_server::plugin_files::FileScope,
-) -> Result<Vec<Loop>, SchedulerError> {
-    files
-        .with_lock(LOOPS_FILE, |current| (None, decode(current)))
-        .await?
+pub async fn read(files: &PluginFiles) -> Result<Vec<Loop>, SchedulerError> {
+    let caller =
+        Ctx::root().map_err(|_| SchedulerError::new("storage", "scheduler has no runtime"))?;
+    let value = files
+        .with_lock(
+            &caller,
+            WithLock {
+                name: LOOPS_FILE.into(),
+            },
+            move |current| {
+                Box::pin(async move {
+                    match decode(current.as_deref()) {
+                        Ok(loops) => Ok(Some(WithLockChange {
+                            text: None,
+                            value: serde_json::to_value(loops)
+                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                        })),
+                        Err(error) => Err(PluginFileError::Rejected {
+                            reason: "scheduler".into(),
+                            message: error.to_string(),
+                        }),
+                    }
+                })
+            },
+        )
+        .await
+        .map_err(scheduler_error)?;
+    serde_json::from_value(value).map_err(|error| SchedulerError::invalid_data(error.to_string()))
+}
+
+fn scheduler_error(error: PluginFileError) -> SchedulerError {
+    match error {
+        PluginFileError::Rejected { reason, message } => SchedulerError::new(
+            match reason.as_str() {
+                "loop_limit" => "loop_limit",
+                "loop_not_found" => "loop_not_found",
+                _ => "invalid_data",
+            },
+            message,
+        ),
+        PluginFileError::InvalidData => {
+            SchedulerError::invalid_data("the loop records are not a version 1 record")
+        }
+        other => SchedulerError::invalid_data(other.to_string()),
+    }
 }
 
 /// Applies `change` to the records under the file lock. `change` returns
 /// whether it modified them; an unmodified list is not written back.
 async fn update<R: Send + 'static>(
-    files: &dim_app_server::plugin_files::FileScope,
+    files: &PluginFiles,
     change: impl FnOnce(&mut Vec<Loop>) -> Result<(bool, R), SchedulerError> + Send + 'static,
 ) -> Result<R, SchedulerError> {
+    let result: std::sync::Arc<std::sync::Mutex<Option<R>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = result.clone();
+    let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
+    let caller =
+        Ctx::root().map_err(|_| SchedulerError::new("storage", "scheduler has no runtime"))?;
     files
-        .with_lock(LOOPS_FILE, move |current| {
-            let mut loops = match decode(current) {
-                Ok(loops) => loops,
-                Err(error) => return (None, Err(error)),
-            };
-            match change(&mut loops) {
-                Ok((true, value)) => (Some(encode(loops)), Ok(value)),
-                Ok((false, value)) => (None, Ok(value)),
-                Err(error) => (None, Err(error)),
-            }
-        })
-        .await?
+        .with_lock(
+            &caller,
+            WithLock {
+                name: LOOPS_FILE.into(),
+            },
+            move |current| {
+                let slot = slot.clone();
+                let change = change.lock().unwrap().take().expect("one loop change");
+                Box::pin(async move {
+                    let mut loops = match decode(current.as_deref()) {
+                        Ok(loops) => loops,
+                        Err(error) => {
+                            return Err(PluginFileError::Rejected {
+                                reason: "scheduler".into(),
+                                message: error.to_string(),
+                            });
+                        }
+                    };
+                    let (text, value) = match change(&mut loops) {
+                        Ok((true, value)) => (Some(encode(loops)), value),
+                        Ok((false, value)) => (None, value),
+                        Err(error) => {
+                            return Err(PluginFileError::Rejected {
+                                reason: "scheduler".into(),
+                                message: error.to_string(),
+                            });
+                        }
+                    };
+                    *slot.lock().unwrap() = Some(value);
+                    Ok(Some(WithLockChange {
+                        text,
+                        value: serde_json::Value::Null,
+                    }))
+                })
+            },
+        )
+        .await
+        .map_err(scheduler_error)?;
+    Ok(result
+        .lock()
+        .unwrap()
+        .take()
+        .expect("one loop change value"))
 }
 
 fn stamp(instant: Timestamp) -> String {
@@ -361,9 +439,7 @@ const LOOP_NOT_FOUND: &str = "loop_not_found";
 /// `loop_limit` is the per-Session bound (§12.5).
 const LOOP_LIMIT: &str = "loop_limit";
 
-/// The process-side service the Session part forwards to: the same shape as
-/// [`Wakeups`](crate::wakeups::Wakeups), keyed by the Session part with
-/// `names.key()`.
+/// Process owner of the loop records used by the Session tool and methods.
 pub struct Loops {
     pub(crate) shared: Arc<Shared>,
 }
@@ -696,15 +772,17 @@ enum Pending {
 }
 
 /// Asks the owner whether a round's input is still pending, through the
-/// public `sessions.pending` read. Scheduler reads no Timeline (design §5), so
-/// the branch's own InputQueue answers (design 12.2).
+/// branch's own `inputQueue.pending` operation. Scheduler reads no Timeline
+/// (design §5), so the branch's InputQueue answers (design 12.2).
 async fn pending(service: &dyn HostDispatch, record: &Loop, input_id: &str) -> Pending {
     let request = json!({
         "sessionId": record.session_id,
-        "branchId": record.branch_id,
-        "inputId": input_id,
+        "lineId": record.branch_id,
+        "service": "inputQueue",
+        "method": "pending",
+        "args": [{"inputId": input_id}],
     });
-    match sessions(service, "pending", request).await {
+    match sessions(service, "call", request).await {
         Ok(Ok(Some(reply))) => {
             if reply.get("pending").and_then(|pending| pending.as_bool()) == Some(true) {
                 Pending::Held
@@ -771,10 +849,10 @@ fn merge(left: Lookup, right: Lookup) -> Lookup {
 }
 
 impl Loops {
-    /// One pass of the timer over the loops, in the same one-second pass that
-    /// serves the jobs and the wakeups (design §12.3): a running loop whose
-    /// `next_at` is due delivers its round, a loop past `expires_at` settles
-    /// `expired`, and a settled record past the retention window is removed.
+    /// Evaluates loops on the same one-second timer as scheduled jobs (§12.3).
+    /// A running loop whose `next_at` is due delivers its round, a loop past
+    /// `expires_at` settles `expired`, and a settled record past the retention
+    /// window is removed.
     ///
     /// The pass reads the file once, takes one clock reading and writes at most
     /// once over the records it changed. It holds `shared.loops` across the
@@ -1220,5 +1298,21 @@ impl HostDispatch for LoopsFace {
             }
         };
         Ok(operation)
+    }
+}
+
+#[cfg(test)]
+mod code_tests {
+    use super::*;
+
+    #[test]
+    fn business_codes_survive_the_store_rejection() {
+        for code in [LOOP_LIMIT, LOOP_NOT_FOUND] {
+            let error = scheduler_error(PluginFileError::Rejected {
+                reason: code.into(),
+                message: "business refusal".into(),
+            });
+            assert_eq!(error.code, code);
+        }
     }
 }

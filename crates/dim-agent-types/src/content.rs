@@ -34,15 +34,61 @@ pub struct ImageSource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContentBlock {
+    Text {
+        text: String,
+    },
+    /// A user-visible attachment reference whose display text is preserved.
+    Attachment {
+        text: String,
+        #[serde(rename = "fileId")]
+        file_id: String,
+        name: String,
+        #[serde(
+            rename = "mediaType",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::optional_non_null"
+        )]
+        media_type: Option<String>,
+        bytes: u64,
+    },
+    Image {
+        source: ImageSource,
+    },
+}
+
+impl ContentBlock {
+    /// The text shown in a transcript or sent to a text-only model.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text { text } | Self::Attachment { text, .. } => Some(text),
+            Self::Image { .. } => None,
+        }
+    }
+}
+
+/// A text or image block returned by a tool to the model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ToolContentBlock {
     Text { text: String },
     Image { source: ImageSource },
+}
+
+impl ToolContentBlock {
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text { text } => Some(text),
+            Self::Image { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ToolContent {
     Text(String),
-    Blocks(Vec<ContentBlock>),
+    Blocks(Vec<ToolContentBlock>),
 }
 
 impl From<String> for ToolContent {
@@ -234,6 +280,14 @@ pub enum Role {
 pub struct Message {
     pub role: Role,
     pub content: MessageContent,
+    /// The provider's complete output for this assistant message, replayed
+    /// unchanged on a later request to the same endpoint and model.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub response_output: Option<crate::ProviderResponseOutput>,
 }
 
 impl Message {
@@ -241,6 +295,7 @@ impl Message {
         Self {
             role,
             content: MessageContent::Text(text.into()),
+            response_output: None,
         }
     }
 }

@@ -99,7 +99,6 @@ type and reads the reply as that operation's reply type.
 | Read current branch permissions or host defaults | `sessionPermissions`, process | Generated from Agents: `permission({sessionId, branchId})` and `permissionDefaults({})`. |
 | Read or set a Session's title | `sessionMetadata`, process | Implemented by SessionStore: `read` and the revision-checked `setTitle` ([title metadata](design/appserver/session-title-metadata.md)). SessionTitle is the title's one writer; other plugins only read. |
 | Read/update business configuration | `settings`, process | Owner registration, read/write and Settings event delivery implemented; a row registers its sources with `register` in its `apply`. |
-| Read/save Workflow definition files | `workflowFiles`, process | Generated `read/list/replace/createDirectory`; fixed project directories and the calling row's read-only packages ([contract](design/p6-p7-bindings.md#3-workflow-definition-files)). |
 | Offer model tools | `toolRegistry`, Session | A Session part registers each tool with `register` ([Session tools](#session-tools-and-client-methods)). |
 | Offer client methods | `sessionMethods`, Session | A Session part registers each method namespace with `register` ([Session tools](#session-tools-and-client-methods)). |
 | Explain a marker you write | `guideEntries`, Session | A Session part registers the input guide's entry for each marker it writes, with `register(scope, entry)`, for as long as its row is loaded ([Prompt §6.1](design/plugins/Prompt.md#61-the-plugin-bridge)). |
@@ -108,7 +107,7 @@ type and reads the reply as that operation's reply type.
 | Register Session and branch parts | `partRegistry`, process | `registerDefinition(scope, name, definition)` ([One row per plugin](#one-row-per-plugin)). |
 | Know this Session and its phases | `sessionScope`, `sessionLifecycle`, Session | `describe()` returns `{sessionId, restored, config, agent}`; `activated()`, `closing()`, `hold()` and `release(id)` ([Session observation](#session-observation)). |
 | Observe this Session | the `session/{sessionId}` channel | Listen with `ctx.on` ([Session observation](#session-observation)). |
-| Consume branch events in order or act on branches | `dispatcher`, `branchLifecycle`, `timelineContext`, branch; `treeCommands`, Session | Use `Services` from the SDK. |
+| Consume branch events in order or act on branches | `dispatcher`, `branchLifecycle`, `timelineContext`, branch; `timelineTree`, Session | Use `Services` from the SDK. |
 | Write events of your own domain | `timeline`, branch | Implemented ([extension events](#extension-events)); subscribe and read them through `dispatcher` like any event. |
 
 See [Session TypeScript bindings](design/session-typescript.md) and
@@ -325,8 +324,8 @@ See the [process binding](design/process-typescript.md) for validation and lifet
 
 Use `pluginFiles` for durable process-owned state rather than constructing a path
 under the application home or importing native SQLite internals. The host chooses
-the storage root. Paths passed to a scope are relative; namespace them by your
-plugin's stable identity.
+the storage root. Paths are relative; namespace them by your plugin's stable
+identity.
 
 The embedding host must supply an authorized product root and create the
 `notebook/` parent directory before enabling this example. Without a product root,
@@ -343,53 +342,50 @@ export default definePlugin({
   inject: ['pluginFiles'],
   provides: { notebook: { read: 'async', replace: 'async' } },
   async apply(ctx) {
-    const files = await ctx.use<PluginFiles>('pluginFiles').open();
-    ctx.effect(() => files.close());
+    const files = ctx.use<PluginFiles>('pluginFiles');
     ctx.provide('notebook', {
       async read() {
-        return files.withLock('notebook/state.json', file => file.read());
+        return files.withLock({ name: 'notebook/state.json' }, async text => ({ value: text }));
       },
       async replace(text: string) {
-        return files.withLock('notebook/state.json', file => file.replace(text));
+        return files.withLock({ name: 'notebook/state.json' }, async () => ({ text, value: null }));
       },
     });
   },
 });
 ```
 
-`withLock` holds the native file lease through its complete async callback. The
-outer `FileResult` is the transaction result; a callback returning a `FileResult`
-produces a nested result. Check each result rather than treating failure as empty
-state. `read()` returns `null` only when the file is absent. `replace` atomically
-writes and flushes the host's v1 envelope around your opaque text; keep your own
-payload schema/version inside that text. Invalid, unversioned or unknown storage
-records return `invalid_data` and preserve the original bytes.
+`withLock({name}, work)` runs `work` under the file's key with the current inner
+text (`null` when the file is absent). `work` returns `{text, value}`: a missing
+`text` writes nothing, and the call answers `value`. A failed call rejects with
+`PluginFileError`; do not treat a rejection as empty state. `readBytes({name})`
+returns `null` only when the file is absent. A write atomically replaces the
+host's v1 envelope around your opaque text; keep your own payload schema/version
+inside that text. There is no scope object and no scope close: a row drains its
+own work on unload.
+Invalid, unversioned or unknown storage records return `invalid_data` and
+preserve the original bytes.
 
-Do not retain a lease after its callback. `backup` uses a fresh alphanumeric/hyphen
-suffix and never overwrites a backup; a retained partial backup is not proof of a
-successful copy. Quiesce stops new acquisition; close joins admitted work. An
-optional cancellation Promise cancels acquisition when it settles. Settle it on
-ordinary completion too, so it cannot hold runtime drain open. rutis does
-not encode an `AbortSignal` as this argument.
+There is no lease to retain and no `backup`; a transaction is one `withLock`.
+There is no quiesce or close on the face: the host owns generation close, and a
+row drains its own work on unload.
 
-`readBytes()` and `replaceBytes(bytes)` use the same names and lease for raw
+`readBytes({name})` and `replaceBytes({name, bytes})` use the same names for raw
 bytes: no text envelope is involved, a text file's bytes are its stored
-envelope, and a file over 8 MiB fails `invalid_data` before it is read. The
-scope's `list(prefix)` returns one level of a directory, sorted, with each
-entry's name relative to the authorized root and its kind; a name is the stored
-components joined by `/`, ready to pass to another operation, and on Unix a
-backslash is part of a name while on Windows it is a separator. `remove(name)`
-removes a file or a directory tree and returns `locked` while a lease holds it
-or a file beneath it. Use `scope.openRead(name)` for larger files. A missing file returns null;
-a present file returns its size and a pinned reader ID for `fsHost.readAt` and
-`fsHost.closeRead`. The opening row's unload closes outstanding readers.
-`scope.writeStream(name, next)` pulls chunks until null and preserves the old file
-on failure or cancellation. `scope.directory(name)` creates the work directory
-and returns its node-local path. A text `replace` whose serialized record would
-exceed the runtime's 16 MiB frame fails that call with a `BindingError` coded
-`bad-value`; the file is unchanged. rutis 0.23 chunks a larger call frame up to
-the deployment's `max_transfer`, so the runtime no longer refuses a call at the
-16 MiB boundary; limits that a Dim face does not enforce are not guaranteed.
+envelope, and a file over 8 MiB fails `invalid_data`. `list({prefix})` returns
+one level of a directory, sorted, with each entry's name relative to the
+authorized root and its kind; a name is the stored components joined by `/`,
+ready to pass to another operation, and on Unix a backslash is part of a name
+while on Windows it is a separator. `remove({name})` removes a file or a
+directory tree, waits for a writer's key, and answers `cancelled` when the wait
+ends. Use `read({name, offset, length})` for larger files: it returns at most
+64 KiB with the file's size and whether the page reached its end, an absent
+file answers `data: null`, and there is no reader id to release.
+`write({name}, next)` pulls chunks of at most 8 MiB until null and preserves the old file on
+failure or cancellation. `createDirectory({name})` creates the work directory
+and returns its node-local path. A text replacement whose inner text would
+exceed the 16 MiB limit fails that call; the file is
+unchanged.
 
 Native storage locking and durability do not make remote side effects atomic.
 After an uncertain external outcome, use that system's reconciliation contract
@@ -505,7 +501,7 @@ The caller does not own or close the Session by dropping a handle.
 | `input` | Write marked model-facing blocks and optional user content; reply confirms publication. The branch accepts each `submissionId` once: a resubmission writes nothing and replies the first receipt. |
 | `lookup` | Read the input with a `submissionId` without writing. |
 | `history` | Page local events through a fixed published prefix; carry `through` across pages. |
-| `withdraw` | Withdraw a held input; `notHeld` means nothing was deleted. |
+| `withdraw` (line operation) | Call `sessions.call` with `service: "inputQueue"`, `method: "withdraw"`, `args: [{input_id, reason?}]`; `notHeld` means nothing was deleted. |
 | `stop` | Interrupt the branch and wait for settlement. |
 | `idle` | Wait for the first idle point; pending approval can keep it waiting. |
 | `delete` | Close and delete the Session through its existing owner. |
@@ -536,17 +532,6 @@ Versions retain `number | bigint`. These generated methods return values
 directly and throw `SessionsErrorThrown` with the owner's code, message and serde
 data; they do not return the legacy `sessions` envelope. Neither read grants
 permissions or makes a later Settings write or input atomic with that read.
-
-Process rows using `workflowFiles` declare it in `inject` and use
-`ctx.use<WorkflowFiles>('workflowFiles')`. Their structural `config.packages`
-contains `{id, root}` entries; every root must exactly name a canonical absolute
-root already authorized by the host in `ServerConfig.file_roots`. Package ids
-are unique per row. Omitting the list means no installed packages. Only
-Settings-authorized project cwd selectors are accepted. Generated methods return
-Uint8Array, typed directory entries or void and throw `WorkflowFilesErrorThrown`,
-without native root indices or caller context arguments. Mutating methods decode
-package selectors but refuse them as `invalid_path` before I/O. Project enablement
-and definition semantics remain with Settings and the Workflow package.
 
 ## Publishing events
 
@@ -724,7 +709,7 @@ Return `{kind: 'value', value}`, return a failure as data, `{code, message}`, or
 rethrow the service error you received. An omitted value becomes JSON null. Rpc maps a failure to
 the wire error: `code` becomes `appError`, with JSON-RPC code -32602 for `invalid_params` and
 -32000 for the others, and a rethrown native error (such as an `AgentErrorThrown` from
-`treeCommands.input`) maps as it does for built-in methods. Do not choose JSON-RPC codes yourself; a
+`timelineContext.input`) maps as it does for built-in methods. Do not choose JSON-RPC codes yourself; a
 throw without a `code` is a binding failure. Handoff is not provided by this
 binding; connection-bound notifications are
 ([Connection-bound notifications](#connection-bound-notifications)). On unload, C1 stops
@@ -919,7 +904,7 @@ parts.
 | Service | Contract |
 | --- | --- |
 | `dispatcher` | `consume(name, keys, rebuild, handler)` registers an ordered consumer on the calling part's context. It subscribes first and holds the matching facts, calls `rebuild` once — the part reads the facts it folds through `timeline.query` including its publishing facts and returns the cutoff that read took — then delivers the held facts above the cutoff and each later matching fact, in sequence order, and none twice. `listen(name, keys, handler)` registers a live consumer only, for a part that does not rebuild. A handler's throw/rejection follows the native branch failure path. `committed()` returns the committed cutoff; read facts and properties through `timeline.query`. `notify/sequence/changed` expose native dispatch progress and wakeups, not an ordered event subscription. |
-| `treeCommands` | Session directory `list/info`, validated `input` by branch id and `create`. These are the Rust data methods, not the process `sessions` request envelopes. |
+| `timelineTree` | The Session's lines: `directory()`, `line(id)`, and one bounded `read(line, query)` of a line's own facts or its inherited chain. These are the Rust data methods, not the process `sessions` request envelopes. A line's own input is `timelineContext.input`. |
 | `branchLifecycle` | Background work waits for `activated()` and releases its resources when `closing()` resolves. Never wait for activation inside a Dispatcher callback. `activated()` resolves after the branch is published, so it cannot delay or refuse the opening; pre-publication opening receipts are Rust-only. |
 | `timelineContext` | `identity()` returns the original Session and branch ids. |
 
@@ -982,8 +967,8 @@ nothing may use `listen` instead, which delivers live facts only. The [real Node
 
 Callbacks can run on opening facts before publication. Register long work in the part's owned
 tasks and return; do not wait for dispatch, activation or a child creation whose progress depends
-on this callback returning. `treeCommands.input` commits validated input to the Timeline tail;
-its reply does not prove dispatch or adoption. `treeCommands.create(parent, at, options, cancelled)` takes a by-reference callback whose
+on this callback returning. `timelineContext.input` commits validated input to this line's Timeline tail;
+its reply does not prove dispatch or adoption. `timelineTree.create(line, cancelled)` takes the parent, the cut and the opening options plus a by-reference callback whose
 Promise completes when the caller cancels. Complete it during the part's cleanup; the native call owns
 and ends the wait when creation completes. Cancellation before acceptance stops admission;
 after the creation anchor commits, TimelineTree finishes the branch or records `branch/create-failed`,
@@ -1019,7 +1004,7 @@ it.
 The core's domains (`input`, `turn`, `step`, `context` and the others its events use) decode only
 through their typed contracts, so a malformed event there is rejected. Which events a part writes
 is otherwise the events' contract, as for native capabilities: core facts belong to their owners,
-so ask them through their commands, such as input through `treeCommands.input`, rather than
+so ask them through their commands, such as input through `timelineContext.input`, rather than
 appending their events. The branch's Timeline is closed by the branch itself, so `timeline` has no
 `close`.
 

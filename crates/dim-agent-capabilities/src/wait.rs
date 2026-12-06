@@ -11,14 +11,13 @@
 //! as TS only commits inputs of a running turn.
 use crate::{
     host::{CancelledFn, HostError, HostFuture, ToolExecutionContext, call_until_cancelled},
-    timeline_tree::TreeCommands,
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
     workspace_tools::background::{WAKE_TASK_TAG, tagged},
 };
 use dim_agent_runtime::{
-    AgentBuilder, CAPABILITY_RELOADING, Dispatcher, Names, QueryFilter, QueryOperand, QueryOutput,
-    QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Timeline, TimelineQuery,
-    TimelineQueryScope,
+    AgentBuilder, CAPABILITY_RELOADING, Dispatcher, LineCall, Names, QueryFilter, QueryOperand,
+    QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, SessionScope, Timeline,
+    TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use rutis::Ctx;
@@ -56,7 +55,7 @@ enum Arrival {
     Steer,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(
     tag = "reason",
     rename_all = "snake_case",
@@ -123,6 +122,16 @@ impl State {
     }
 }
 
+/// What one `wait` call asks: the task it waits for, and the longest it may
+/// wait.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WaitRequest {
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub timeout_ms: u64,
+}
+
 pub struct Wait {
     state: Mutex<State>,
     arrived: Notify,
@@ -143,6 +152,19 @@ impl Wait {
     /// caller must signal `cancelled` before abandoning its reply. An ended
     /// service generation refuses new calls and ends active calls with
     /// [`WaitCallError::Reloading`].
+    /// [`Self::wait`] for a caller that reaches this line by id: the same wait,
+    /// cancelled when the caller drops the call rather than by a callback.
+    pub async fn wait_for(&self, request: WaitRequest) -> Result<WaitResult, WaitCallError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        self.arrival(
+            request.task_id.as_deref(),
+            Duration::from_millis(request.timeout_ms),
+            cancel,
+        )
+        .await
+    }
+
     pub async fn wait(
         &self,
         task_id: Option<String>,
@@ -388,7 +410,9 @@ fn wait_definition() -> ToolDefinition {
     definition
 }
 
-struct WaitTool(Arc<TreeCommands>);
+struct WaitTool {
+    scope: Arc<SessionScope>,
+}
 impl WaitTool {
     async fn run(
         &self,
@@ -419,26 +443,37 @@ impl WaitTool {
                 }
             },
         };
-        let wait = self
-            .0
-            .get(&context.branch_id)
-            .and_then(|branch| branch.service::<Wait>())
-            .map_err(HostError::from_agent)?;
-        let result = match wait
-            .arrival(
-                task_id.as_deref(),
-                Duration::from_millis(timeout_ms),
-                cancel,
-            )
-            .await
-        {
+        let request = WaitRequest {
+            task_id,
+            timeout_ms,
+        };
+        let call = self.scope.line_call(LineCall::new(
+            context.branch_id.clone(),
+            "wait",
+            "waitFor",
+            vec![serde_json::to_value(&request).expect("a wait request is data")],
+        ));
+        let started = std::time::Instant::now();
+        let result = match tokio::select! {
+            reply = call => match reply {
+                Ok(reply) => serde_json::from_value::<WaitResult>(reply.unwrap_or_default())
+                    .map_err(|error| HostError::failed(error.to_string())),
+                Err(error) => Err(HostError::failed(error.to_string())),
+            },
+            // A cancelled wait answers the same result a stopped one does, so a
+            // caller reads one shape however it ended.
+            _ = cancel.cancelled() => Ok(WaitResult::Interrupted {
+                waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            }),
+        } {
             Ok(result) => result,
-            Err(WaitCallError::AlreadyWaiting) => {
+            Err(error) if error.to_string() == WaitCallError::AlreadyWaiting.to_string() => {
                 return Ok(ToolResult::error(WaitCallError::AlreadyWaiting.to_string()));
             }
-            Err(WaitCallError::Reloading) => {
+            Err(error) if error.to_string() == WaitCallError::Reloading.to_string() => {
                 return Err(HostError::Cancelled(CAPABILITY_RELOADING.into()));
             }
+            Err(error) => return Err(error),
         };
         let content = match &result {
             WaitResult::Notification { task_ids, .. } => {
@@ -480,13 +515,13 @@ impl ToolHandler for WaitTool {
 }
 
 pub struct WaitPlugin {
-    tree: Key<TreeCommands>,
+    scope: Key<SessionScope>,
     tools: Key<ToolRegistry>,
 }
 impl WaitPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
-            tree: names.key()?,
+            scope: names.key()?,
             tools: names.key()?,
         })
     }
@@ -496,17 +531,17 @@ impl DynPlugin for WaitPlugin {
         "Wait"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.tree.erase(), self.tools.erase()]
+        vec![self.scope.erase(), self.tools.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let tree = ctx.require_at(&self.tree)?;
+            let scope = ctx.require_at(&self.scope)?;
             let tools = ctx.require_at(&self.tools)?;
             tools.register(
                 ctx,
                 ToolContribution {
                     definition: wait_definition(),
-                    handler: Arc::new(WaitTool(tree)),
+                    handler: Arc::new(WaitTool { scope }),
                 },
             )?;
             Ok(Effect::Done)
@@ -583,6 +618,13 @@ impl DynPlugin for WaitBranchPlugin {
                     }),
                 )
                 .await?;
+            // The same face in the instance this copy runs in: the exposer
+            // serves a service type there as its name, which a `lineCall`
+            // reaches.
+            ctx.provide_at(
+                rutis::host::Key::<Wait>::of().instance(rutis::host::CtxHost::instance(ctx)),
+                wait.clone(),
+            )?;
             ctx.provide_at(self.wait.clone(), wait)?;
             Ok(Effect::Done)
         })

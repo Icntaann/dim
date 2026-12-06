@@ -1,8 +1,9 @@
 //! Branch TypeScript parts on the exported branch services
 //! (branch-typescript.md): a row that injects `dispatcher` runs in every
 //! branch, follows its committed events in order and writes input through
-//! `treeCommands`.
+//! `timelineTree`.
 use super::*;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::Timeline;
 use dim_agent_runtime::testing::branch_events;
@@ -89,12 +90,13 @@ async fn assert_line_state(
     let line = session
         .service::<dim_agent_capabilities::timeline_tree::BranchLine>(branch)
         .unwrap();
+    let view = line.view().await.unwrap();
     let state: serde_json::Value =
         serde_json::from_str(marker.split_once("/>").unwrap().1).unwrap();
     assert_eq!(
         state,
         json!({
-            "resolved": line.resolved(), "ending": line.ending(), "cursor": line.cursor("main").await.unwrap(),
+            "resolved": [view.role, view.parent], "ending": view.ending, "cursor": view.cursors.get("main").copied(),
         })
     );
     assert_eq!(
@@ -319,7 +321,7 @@ impl rutis::host::DynPlugin for HoldBuild {
     }
 }
 
-/// `treeCommands.create` takes the caller's cancellation as an explicit
+/// `timelineTree.create` takes the caller's cancellation as an explicit
 /// argument, as C4's `cancelled` does: one that never completes lets the
 /// child be created; one that has completed ends the call `Cancelled`. A
 /// creation already committed is a fact TimelineTree finishes.

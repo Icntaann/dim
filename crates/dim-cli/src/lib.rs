@@ -1,9 +1,11 @@
 mod args;
+mod atomic;
 mod attachments;
 mod browser;
 mod client;
 mod clipboard;
 mod composer;
+mod config;
 mod configure;
 mod devices;
 mod display;
@@ -867,9 +869,12 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     let locale = crate::ui::i18n::interface_locale(&options.home);
     crate::ui::i18n::set(locale);
     if let Action::Share(arguments) = &options.action {
+        if arguments.first().is_some_and(|arg| arg == "account") {
+            return sharing::account::run(&options, locale, &arguments[1..]).await;
+        }
         if matches!(
             arguments.first().map(String::as_str),
-            Some("enable" | "reset" | "rename")
+            Some("enable" | "reset" | "rename" | "method")
         ) {
             let mut local = options.clone();
             local.action = Action::Chat;
@@ -1230,6 +1235,9 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
                 path.as_deref(),
             )
             .await
+        }
+        Action::WorkflowControl { run_id, action } => {
+            management_command::control(&mut client, run_id, action).await
         }
         Action::Recording { enabled } => recording::run(&mut client, &options, *enabled).await,
         Action::Realtime { operation } => {

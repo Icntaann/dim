@@ -2,7 +2,7 @@
 //! References resolve only within the calling branch's published history.
 mod history;
 
-use dim_agent_capabilities::timeline_tree::TreeCommands;
+use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_capabilities::{
     auxiliary_model::require_sendable_image,
     host::{
@@ -82,7 +82,7 @@ impl Drop for Flight {
 }
 
 struct ImageUnderstanding {
-    tree: Arc<TreeCommands>,
+    tree: Arc<TimelineTree>,
     files: Arc<SessionFiles>,
     identity: Arc<SessionScope>,
     targets: Arc<ModalityTargets>,
@@ -204,6 +204,7 @@ impl ImageUnderstanding {
                         messages: vec![Message {
                             role: Role::User,
                             content: MessageContent::Parts(parts),
+                            response_output: None,
                         }],
                         max_output_tokens: Some(2048),
                     };
@@ -306,6 +307,7 @@ impl ImageUnderstanding {
                 ModelSelectionRequest {
                     explicit: Some(target.clone()),
                     cwd: None,
+                    reasoning_effort: None,
                 },
                 cancel.clone(),
             )
@@ -354,7 +356,7 @@ impl ToolHandler for ImageUnderstanding {
 /// The Session part contributes `image_understand` and its reference guide.
 pub struct ImageUnderstandingPlugin {
     tools: Key<ToolRegistry>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     files: Key<SessionFiles>,
     identity: Key<SessionScope>,
     targets: Key<ModalityTargets>,

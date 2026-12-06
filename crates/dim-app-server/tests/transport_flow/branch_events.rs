@@ -1,4 +1,5 @@
 use super::*;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::BranchOptions;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;

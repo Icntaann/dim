@@ -1,5 +1,34 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "Concluir",
+        "Account sharing changed." => "O compartilhamento da conta mudou.",
+        "Dim account remote access" => "Acesso remoto pela conta Dim",
+        "Add device" => "Adicionar dispositivo",
+        "Authorized devices" => "Dispositivos autorizados",
+        "Allow connections" => "Permitir conexões",
+        "Revoke all local pairings" => "Revogar todos os pareamentos locais",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "Desconectar os terminais LAN e Tailscale e exigir novo pareamento?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "O acesso pela conta está indisponível nesta versão."
+        }
+        "Authorize and enable" => "Autorizar e ativar",
+        "Enable a connection method first." => "Ative primeiro um método de conexão.",
+        "No authorized devices" => "Nenhum dispositivo autorizado",
+        "Revoke access" => "Revogar acesso",
+        "Device authorization" => "Autorização do dispositivo",
+        "Revoke access?" => "Revogar acesso?",
+        "Show QR code" => "Mostrar código QR",
+        "Account invitation" => "Convite da conta",
+        "Generate a new code" => "Gerar novo código",
+        "Device authorized" => "Dispositivo autorizado",
+        "Enlarge the terminal to show the QR code." => {
+            "Amplie o terminal para mostrar o código QR."
+        }
+        "Space toggle · Enter open · Esc back" => "Espaço alternar · Enter abrir · Esc voltar",
+        "↑↓ move · Enter select · Esc back" => "↑↓ mover · Enter selecionar · Esc voltar",
+        "Sharing helper stopped." => "O processo de compartilhamento parou.",
         "Your Dim plan has expired; Dim-hosted models are unavailable" => {
             "Seu plano Dim expirou. Os modelos hospedados pela Dim estão indisponíveis."
         }
@@ -8,9 +37,42 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "Reconectar a {name}",
         "Resume this view" => "Retomar esta tela",
         "Current" => "Atual",
+        "Ctrl+X forget pairing" => "Ctrl+X esquecer pareamento",
+        "Forget the saved pairing for {name}?" => "Esquecer o pareamento salvo com {name}?",
         "Remembered" => "Salvo",
-        "Token required" => "Token necessário",
+        "Pairing required" => "Pareamento necessário",
+        "New pairing code" => "Novo código de pareamento",
+        "Pairing code" => "Código de pareamento",
+        "Revoke all pairings" => "Revogar todos os pareamentos",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "Desconectar todos os terminais compartilhados e exigir novo pareamento?"
+        }
+        "Valid for five minutes and one computer." => {
+            "Válido por cinco minutos para um computador."
+        }
+        "Pairing code expired." => "O código de pareamento expirou.",
+        "Enter the pairing code shown on the other computer" => {
+            "Digite o código de pareamento exibido no outro computador"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "O código é inválido ou expirou. Gere um novo código no outro computador."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "O pareamento foi redefinido. Gere um novo código no outro computador."
+        }
         "Add by address…" => "Adicionar por endereço…",
+        "Connection method" => "Método de conexão",
+        "Backend" => "Backend",
+        "Allowed node or tag" => "Nó ou tag permitidos",
+        "Backend (system or node hostname)" => "Backend (system ou nome do host do nó)",
+        "Pairing" => "Pareamento",
+        "Terminal" => "Terminal",
+        "Ready" => "Disponível",
+        "Starting…" => "Iniciando…",
+        "Tailscale is not running" => "O Tailscale não está em execução",
+        "Sign in to Tailscale" => "Entre no Tailscale",
+        "Tailscale node key expired" => "A chave do nó do Tailscale expirou",
+        "Choose an allowed node or tag" => "Escolha um nó ou uma tag permitidos",
         "LAN or Tailscale" => "LAN ou Tailscale",
         "Connecting…" => "Conectando…",
         "New session…" => "Nova sessão…",
@@ -30,12 +92,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "Acesso remoto",
         "Allow connections to this computer" => "Permitir conexões com este computador",
         "Computer name" => "Nome do computador",
-        "Sharing token" => "Token de compartilhamento",
         "Addresses" => "Endereços",
-        "Reset sharing token" => "Redefinir o token de compartilhamento",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "Desconectar todos os terminais remotos e gerar um novo token?"
-        }
         "y confirm · Esc cancel" => "y confirmar · Esc cancelar",
         "Enter save · Esc cancel" => "Enter salvar · Esc cancelar",
         "Loading…" => "Carregando…",
@@ -60,6 +117,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "+{count} mais · {hint}",
         "steer or delete queued messages" => "fazer steer com mensagens da fila ou excluí-las",
         "export this conversation" => "exportar esta conversa",
+        "copy the last assistant message as Markdown" => {
+            "copiar a última mensagem do assistente em Markdown"
+        }
+        "No assistant message to copy." => "Não há mensagens do assistente para copiar.",
+        "Copied the last assistant message as Markdown." => {
+            "A última mensagem do assistente foi copiada em Markdown."
+        }
+        "Copy request sent to terminal." => "Solicitação de cópia enviada ao terminal.",
+        "Could not copy: clipboard unavailable." => {
+            "Não foi possível copiar: a área de transferência está indisponível."
+        }
+        "Usage: /copy" => "Uso: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "A conversa mudou antes da execução de /copy. Nada foi copiado."
+        }
         "That message has already left the queue." => "Essa mensagem já saiu da fila.",
         "Exported {format}: {path}" => "Exportado em {format}: {path}",
         // tui.rs
@@ -164,6 +236,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "rename this session" => "renomear esta sessão",
         "Renamed to {title}" => "Renomeada para {title}",
         "The Session is now untitled." => "A sessão agora está sem título.",
+        "The report preview expired. Prepare it again." => {
+            "A prévia do relatório expirou. Prepare novamente."
+        }
         "This daemon does not support renaming Sessions" => {
             "Este daemon não aceita renomear sessões"
         }
@@ -800,8 +875,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Draft a GitHub issue" => "Criar rascunho de issue no GitHub",
         "Email the ZIP to {email}" => "Enviar o ZIP por e-mail para {email}",
         "Enter apply · Esc back" => "Enter aplicar · Esc voltar",
-        "Error diagnostics only; no session text is available." => {
-            "Apenas diagnóstico de erro; não há texto de sessão disponível."
+        "This report contains error diagnostics only; session text is unavailable." => {
+            "Este relatório contém apenas diagnóstico de erro; o texto da sessão não está disponível."
         }
         "Esc back · x stop agent · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc voltar · x parar agente · ↑↓ PgUp PgDn rolar · Home/End saltar"
@@ -816,16 +891,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline read failed" => "Evidências · Falha ao ler a linha do tempo",
         "Evidence · Timeline unavailable" => "Evidências · Linha do tempo indisponível",
         "Generate report" => "Gerar relatório",
-        "Generate/save never uploads. Share manually after saving." => {
-            "Gerar e salvar nunca enviam nada. Compartilhe manualmente depois de salvar."
+        "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
+            "Nada é enviado. O ZIP fica neste computador até você compartilhá-lo."
         }
         "Generating report…" => "Gerando relatório…",
         "Give feedback on Discord" => "Dar feedback no Discord",
         "Input" => "Entrada",
         "Invalid report ZIP" => "ZIP de relatório inválido",
-        "Local generation makes zero model requests." => {
-            "A geração local não faz nenhuma requisição ao modelo."
-        }
+        "Local generation does not call a model." => "A geração local não chama um modelo.",
         "Model · Generate locally" => "Modelo · Gerar localmente",
         "New" => "Novo",
         "No content changes." => "Sem alterações de conteúdo.",
@@ -847,15 +920,15 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Read-only: you can watch this agent or stop it." => {
             "Somente leitura: você pode acompanhar este agente ou pará-lo."
         }
-        "Redact [ ]" => "Ocultar [ ]",
-        "Redact [x]" => "Ocultar [x]",
+        "[x] Redact" => "[x] Ocultar",
+        "[ ] Redact" => "[ ] Ocultar",
         "Redact is off. The ZIP may contain sensitive text from recent messages." => {
             "Ocultar está desligado. O ZIP pode conter texto sensível de mensagens recentes."
         }
         "Refresh report plan" => "Atualizar o plano do relatório",
         "Report ready" => "Relatório pronto",
-        "Report this error" => "Relatar este erro",
-        "Report this session" => "Relatar esta sessão",
+        "Create an error report" => "Criar um relatório de erro",
+        "Create a session report" => "Criar um relatório da sessão",
         "Resetting {field}; the old text is kept in {path}" => {
             "Redefinindo {field}; o texto antigo é mantido em {path}"
         }
@@ -864,7 +937,76 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Running…" => "Executando…",
         "Save ZIP" => "Salvar ZIP",
         "Saved ZIP" => "ZIP salvo",
-        "Session model" => "Modelo da sessão",
+        "Only diagnostics are included. No chat text." => {
+            "Somente diagnóstico é incluído. Sem texto de conversa."
+        }
+        "This report has no chat text." => "Este relatório não inclui texto de conversa.",
+        "Conversation included; redaction does not remove all sensitive text." => {
+            "Conversa incluída; Ocultar não remove todo o texto sensível."
+        }
+        "Conversation included without redaction." => "Conversa incluída sem Ocultar.",
+        "Conversation requested; check the updated preview." => {
+            "Conversa solicitada; confira a prévia atualizada."
+        }
+        "Report plan included conversation without permission." => {
+            "O plano do relatório incluiu conversa sem permissão."
+        }
+        "[ ] Include conversation" => "[ ] Incluir conversa",
+        "[x] Include conversation" => "[x] Incluir conversa",
+        "Review the ZIP before sharing; it may contain sensitive text." => {
+            "Revise o ZIP antes de compartilhar; ele pode conter texto sensível."
+        }
+        "Preview ZIP files" => "Pré-visualizar arquivos do ZIP",
+        "Preview pending" => "Prévia pendente",
+        "Preview unavailable" => "Prévia indisponível",
+        "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn rolar · Esc voltar",
+        "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
+            "PgUp/PgDn detalhes · ↑↓ mover · Enter selecionar · Esc fechar"
+        }
+        "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
+            "PgUp/PgDn detalhes · ↑↓ mover · Enter/Espaço selecionar · Esc fechar"
+        }
+        "Generated files differ from the plan preview. Email is unavailable." => {
+            "Os arquivos gerados diferem da prévia do plano. O e-mail não está disponível."
+        }
+        "Email unavailable without matching plan and ZIP previews." => {
+            "O e-mail não está disponível sem prévias correspondentes do plano e do ZIP."
+        }
+        "(o) Investigation only" => "(o) Somente investigação",
+        "( ) Investigation only" => "( ) Somente investigação",
+        "(o) Allow team-internal regression testing" => {
+            "(o) Permitir testes de regressão internos da equipe"
+        }
+        "( ) Allow team-internal regression testing" => {
+            "( ) Permitir testes de regressão internos da equipe"
+        }
+        "Preview report files" => "Pré-visualizar arquivos do relatório",
+        "Email is for investigating this report only, not regression testing." => {
+            "O e-mail serve apenas para investigar este relatório, não para testes de regressão."
+        }
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "Este ZIP pode ser usado para testes de regressão internos da equipe. Não será compartilhado com provedores externos, usado para treinamento nem publicado."
+        }
+        "Open email draft" => "Abrir rascunho de e-mail",
+        "Email details" => "Detalhes do e-mail",
+        "To: {email}" => "Para: {email}",
+        "Subject: {subject}" => "Assunto: {subject}",
+        "Attach the saved ZIP manually. If no draft opens, use these details. Nothing was sent." => {
+            "Anexe o ZIP salvo manualmente. Se nenhum rascunho abrir, use estes detalhes. Nada foi enviado."
+        }
+        "Could not launch email. Compose manually and attach the saved ZIP." => {
+            "Não foi possível abrir o e-mail. Escreva a mensagem manualmente e anexe o ZIP salvo."
+        }
+        "Compose manually and attach the saved ZIP. Nothing was sent." => {
+            "Escreva a mensagem manualmente e anexe o ZIP salvo. Nada foi enviado."
+        }
+        "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
+            "O ZIP salvo está ausente, ilegível ou foi alterado. Salve uma nova cópia."
+        }
+        "Current model" => "Modelo atual",
+        "Mail purpose · email text only; it does not change the ZIP" => {
+            "Finalidade do e-mail · apenas o texto do e-mail; não altera o ZIP"
+        }
         "Skills instructions" => "Instruções de skills",
         "Some options were unsupported." => "Algumas opções não são suportadas.",
         "Tab also picks tool headers · Enter/Space toggle the focused tool" => {
@@ -885,7 +1027,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "agent result" => "resultado do agente",
         "built-in" => "integrado",
         "custom" => "personalizado",
-        "report the current session" => "relatar a sessão atual",
+        "create a local report for this session" => "criar um relatório local desta sessão",
         "skills replaces the marker and call shape; the skill tool and list stay · r reset" => {
             "skills substitui o marcador e a forma de chamada; a ferramenta skill e a lista continuam · r redefinir"
         }
@@ -966,7 +1108,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y allow · a always · n reject · ←→/Tab move · Enter confirm" => {
             "y permitir · a sempre · n negar · ←→/Tab mover · Enter confirmar"
         }
-        "{count} in background · /tasks" => "{count} em segundo plano · /tasks",
+        "1 subagent" => "1 subagente",
+        "{count} subagents" => "{count} subagentes",
+        "1 loop" => "1 repetição",
+        "{count} loops" => "{count} repetições",
+        "Loops unavailable" => "Repetições indisponíveis",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}: {error} Seu texto é mantido em {path}"
         }
@@ -977,6 +1123,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "Normal",
         "Code Mode" => "Modo código",
         "Shell" => "Shell",
+        "Paused" => "Em pausa",
+        "Pausing" => "Pausando",
+        "Resuming" => "Retomando",
+        "Activities" => "Atividades",
+        "Only the first page of activities is shown" => {
+            "Apenas a primeira página de atividades é mostrada"
+        }
+        "Final result" => "Resultado final",
+        "The preview is cut; the run archive holds the whole result" => {
+            "A prévia está cortada; o arquivo da execução guarda o resultado completo"
+        }
+        "No result yet" => "Ainda sem resultado",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p pausar · r continuar · x parar fluxo · Esc voltar"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p pausar · r continuar · x parar fluxo · Esc fechar"
+        }
         _ => return None,
     })
 }

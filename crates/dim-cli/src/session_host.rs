@@ -15,7 +15,7 @@ use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dim_agent_types::{
-    ApprovalCallData, ApprovalDecision, DEFAULT_BRANCH_ID, ModelId, ModelPreferences,
+    ApprovalCallView, ApprovalDecision, DEFAULT_BRANCH_ID, ModelId, ModelPreferences,
     ROOT_BRANCH_ID,
 };
 use serde::Deserialize;
@@ -38,7 +38,8 @@ use crate::model::session::{
     SubagentModelPolicy, SuggestionSetting, SwitchKind, Update, Usage, stored_title,
 };
 use crate::model::view::{
-    Earlier, LineState, LineView, SideLine, TaskOutputState, TaskTarget, WorkflowInventory,
+    Earlier, LineState, LineView, LoopCount, SideLine, TaskOutputState, TaskTarget,
+    WorkflowInventory,
 };
 use crate::projection::Projection;
 use crate::wire::{
@@ -124,6 +125,11 @@ struct AccountStatus {
     #[serde(flatten)]
     generation: AccountGeneration,
     account: Option<Account>,
+}
+
+enum AccountRead {
+    Providers(String),
+    Status(String),
 }
 /// `provider.update`'s answer to what it did with the record's models when
 /// the patch changed its connection.
@@ -337,6 +343,10 @@ struct Worker {
     cursors: std::collections::HashMap<String, u64>,
     tool_origins: std::collections::VecDeque<(String, String, String)>,
     projection_id: u64,
+    /// Bumped when an `/earlier` page prepends older rows: a duplicated row's
+    /// head is rewritten in place, so streaming planners can no longer trust
+    /// the bytes they already consumed (`ViewSnapshot::stream_revision`).
+    stream_revision: u64,
     /// The line the Session's conversation is on: the target a request that
     /// names no line reaches, and the line the top bar folds (design §4, §14).
     default_branch: String,
@@ -354,6 +364,9 @@ struct Worker {
     model_through: u64,
     task_stops: Option<StopBatch>,
     workflow: WorkflowReads,
+    active_loops: LoopCount,
+    loop_stale: bool,
+    loop_request: Option<u64>,
     members: Members,
     compaction: compaction::CompactionReads,
     output: Option<OutputWatch>,
@@ -361,6 +374,7 @@ struct Worker {
     output_request: Option<(u64, bool)>,
     repository_request: Option<(u64, uuid::Uuid)>,
     catalog_request: Option<(u64, String, bool, SessionsScope, bool)>,
+    account_read: Option<(u64, AccountRead)>,
     account_expiration_request: Option<(u64, Instant, tokio::sync::oneshot::Sender<()>)>,
     expired_account: Option<AccountGeneration>,
     /// When the next snapshot goes out; set by the first unpublished change.
@@ -509,6 +523,7 @@ async fn prepare_draft(
     session: &str,
     parts: &mut [DraftPart],
     remote: bool,
+    source_references: bool,
 ) -> crate::Result<()> {
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -516,17 +531,13 @@ async fn prepare_draft(
         session_id: &'a str,
         text: &'a str,
     }
-    #[derive(Deserialize)]
-    struct Stored {
-        path: String,
-    }
     let mut pastes = 0;
     for part in parts {
         match part {
             DraftPart::Text(_) => {}
             DraftPart::Paste(text) => {
                 pastes += 1;
-                let stored: Stored = client
+                let stored: dim_agent_types::native_files::ImportedFile = client
                     .typed(
                         "attachment.put",
                         serde_json::to_value(Put {
@@ -541,10 +552,17 @@ async fn prepare_draft(
                     stored.path,
                     text.lines().count()
                 );
-                *part = if remote {
-                    DraftPart::Block(dim_agent_types::ContentBlock::Text { text })
-                } else {
-                    DraftPart::Text(text)
+                let block = stored.into_content(
+                    text,
+                    "paste.txt".into(),
+                    Some("text/plain".into()),
+                    source_references,
+                );
+                *part = match block {
+                    dim_agent_types::ContentBlock::Text { text } if !remote => {
+                        DraftPart::Text(text)
+                    }
+                    block => DraftPart::Block(block),
                 };
             }
             DraftPart::File {
@@ -552,9 +570,15 @@ async fn prepare_draft(
                 label,
                 target_image,
             } => {
-                let block =
-                    crate::attachments::resolve_file(client, session, path, label, *target_image)
-                        .await?;
+                let block = crate::attachments::resolve_file(
+                    client,
+                    session,
+                    path,
+                    label,
+                    *target_image,
+                    source_references,
+                )
+                .await?;
                 *part = DraftPart::Block(block);
             }
             DraftPart::Block(block) => {
@@ -623,6 +647,7 @@ async fn run(
         }
         worker.poll_task_stops().await;
         worker.poll_workflow().await;
+        worker.poll_loops().await;
         worker.poll_context().await;
         worker.poll_compaction().await;
         let workflow_poll = worker.workflow.next_at.filter(|_| worker.workflow_ready());
@@ -697,6 +722,7 @@ async fn run(
                     let line = worker.focus.clone();
                     let config = worker.client.connection_config().clone();
                     let instance = worker.client.instance_id().to_owned();
+                    let source_references = worker.methods.contains("session.sources");
                     preparation.spawn(async move {
                         let prepare = async {
                             if !parts.iter().any(DraftPart::needs_preparation) {
@@ -706,7 +732,9 @@ async fn run(
                             if client.instance_id() != instance {
                                 return Err("Target changed during attachment preparation".into());
                             }
-                            prepare_draft(&mut client, &session, &mut parts, true).await
+                            prepare_draft(
+                                &mut client, &session, &mut parts, true, source_references,
+                            ).await
                         };
                         let result = tokio::select! {
                             result = prepare => result,
@@ -887,7 +915,7 @@ struct ApprovalNotice {
     session_id: String,
     branch_id: String,
     request_id: String,
-    call: ApprovalCallData,
+    call: ApprovalCallView,
     reason: String,
 }
 
@@ -912,7 +940,19 @@ impl Worker {
     }
 
     async fn read_tool_mode(&mut self) {
-        if self.session_id.is_empty() || !self.client.supports(&["session.tool_mode"]) {
+        if self.session_id.is_empty() {
+            let mode = configure::saved_tool_mode(&self.options.home)
+                .unwrap_or_else(|| "normal".to_owned());
+            let available = self.tool_modes();
+            self.send(Update::ToolMode {
+                effective: mode.clone(),
+                mode,
+                available,
+                saved: false,
+            });
+            return;
+        }
+        if !self.client.supports(&["session.tool_mode"]) {
             return;
         }
         let params = json!({"sessionId": self.session_id});
@@ -960,6 +1000,7 @@ impl Worker {
             cursors: Default::default(),
             tool_origins: Default::default(),
             projection_id: 0,
+            stream_revision: 0,
             default_branch: ROOT_BRANCH_ID.into(),
             focus: DEFAULT_BRANCH_ID.into(),
             side: None,
@@ -972,12 +1013,16 @@ impl Worker {
             model_through: 0,
             task_stops: None,
             workflow: WorkflowReads::default(),
+            active_loops: LoopCount::Hidden,
+            loop_stale: false,
+            loop_request: None,
             members: Members::default(),
             compaction: Default::default(),
             output: None,
             output_request: None,
             repository_request: None,
             catalog_request: None,
+            account_read: None,
             account_expiration_request: None,
             expired_account: None,
             publish_at: None,
@@ -1327,6 +1372,7 @@ impl Worker {
         // The method table is read once per Session, before anything can ask
         // for an offer or probe the settings source: a Session that does not
         // list the methods is never asked.
+        self.methods.clear();
         let offered = self.suggestion_offered().await;
         self.suggestion_methods = Some(offered);
         self.send(Update::SuggestionMethods(offered));
@@ -1381,6 +1427,7 @@ impl Worker {
         // reads it starts belong to this generation (design §14).
         self.moves += 1;
         self.focus = self.default_branch.clone();
+        self.reset_loops();
         let conversation_line = self.focus.clone();
         self.discover_branch(&conversation_line);
         let conversation_cursor = dim_client::wire::resume_cursor(
@@ -1698,6 +1745,7 @@ impl Worker {
             &self.session_id,
             &mut parts,
             self.options.endpoint.is_some(),
+            self.methods.contains("session.sources"),
         )
         .await
         {
@@ -1845,7 +1893,13 @@ impl Worker {
                 None,
                 "The centre moved before /usage ran; no report was printed",
             ),
-            Command::Earlier { line, session } => (
+            Command::Copy { line, session } => (
+                session,
+                Some(line),
+                None,
+                "The centre moved before /copy ran; nothing was copied",
+            ),
+            Command::Earlier { line, session, .. } => (
                 session,
                 Some(line),
                 None,
@@ -1856,6 +1910,12 @@ impl Worker {
                 Some(line),
                 None,
                 "The session or line moved before the permission change ran; nothing was changed",
+            ),
+            Command::SetToolMode { session, .. } => (
+                session,
+                None,
+                None,
+                "The session moved before the tool mode change ran; nothing was changed",
             ),
             Command::Stop { session, .. } => (
                 session,
@@ -2298,6 +2358,33 @@ impl Worker {
             }
             Command::Compact { line, .. } => self.compact(&line).await,
             Command::Report(request) => self.report_request(request).await,
+            Command::Copy { .. } => {
+                let text = match self.last_assistant_message().await {
+                    Ok(Some(text)) => text,
+                    Ok(None) => {
+                        self.send(Update::Notice("No assistant message to copy.".into()));
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        self.report(error.to_string(), true);
+                        return Ok(());
+                    }
+                };
+                if let Some(writer) = crate::clipboard::native_writer() {
+                    let written = tokio::task::spawn_blocking(move || {
+                        crate::clipboard::write_native(writer, &text)
+                    })
+                    .await;
+                    let notice = if written.is_ok_and(|result| result.is_ok()) {
+                        "Copied the last assistant message as Markdown."
+                    } else {
+                        "Could not copy: clipboard unavailable."
+                    };
+                    self.send(Update::Notice(notice.into()));
+                } else {
+                    self.send(Update::CopyToTerminal(text));
+                }
+            }
             Command::Export(format) => {
                 let extension = match format {
                     crate::export::Format::Markdown => "md",
@@ -2319,8 +2406,10 @@ impl Worker {
                 }
             }
             Command::Rename(title) => self.rename(title).await,
-            Command::Earlier { line, .. } => {
-                self.earlier(&line);
+            Command::Earlier {
+                line, report_start, ..
+            } => {
+                self.earlier(&line, report_start);
                 if self.earlier_view() == Earlier::Reading {
                     self.publish();
                 }
@@ -2387,8 +2476,23 @@ impl Worker {
                 self.send_models(query, after, 1).await;
             }
             Command::ReadToolMode => self.read_tool_mode().await,
-            Command::SetToolMode { mode } => {
-                if !self.session_id.is_empty() && self.client.supports(&["session.tool_mode"]) {
+            Command::SetToolMode { mode, .. } => {
+                if self.session_id.is_empty() {
+                    match configure::save_tool_mode(&self.options.home, &mode) {
+                        None => {
+                            let available = self.tool_modes();
+                            self.send(Update::ToolMode {
+                                effective: mode.clone(),
+                                mode,
+                                available,
+                                saved: false,
+                            });
+                        }
+                        Some(error) => {
+                            self.send(Update::Notice(format!("Tool mode not saved: {error}")));
+                        }
+                    }
+                } else if self.client.supports(&["session.tool_mode"]) {
                     let params = json!({"sessionId": self.session_id, "mode": mode});
                     match self
                         .client
@@ -2778,11 +2882,7 @@ impl Worker {
                     .await;
             }
             Command::LoginStatus(provider_id) => {
-                let account = self
-                    .account(&provider_id)
-                    .await
-                    .map_err(|error| error.to_string());
-                self.send(Update::Login(account));
+                self.read_account(provider_id).await;
             }
             Command::ChatGptProfiles => self.chatgpt_profiles().await,
             Command::SelectChatGptProfile {
@@ -2846,11 +2946,7 @@ impl Worker {
                     Err(error) => format!("Sign-out failed: {error}"),
                 }));
                 if target.namespace == ACCOUNT_NAMESPACE {
-                    let account = self
-                        .account(&target.provider_id)
-                        .await
-                        .map_err(|error| error.to_string());
-                    self.send(Update::Login(account));
+                    self.read_account(target.provider_id).await;
                 } else {
                     let providers = self.providers().await;
                     self.send(Update::Providers(providers));
@@ -3113,11 +3209,15 @@ impl Worker {
                     self.discover_workflows();
                 }
             }
-            Command::StopWorkflow {
+            Command::WorkflowControl {
                 session_id,
                 projection_id,
                 run_id,
-            } => self.stop_workflow(session_id, projection_id, run_id).await,
+                action,
+            } => {
+                self.control_workflow(session_id, projection_id, run_id, action)
+                    .await;
+            }
             Command::StopTasks {
                 session_id,
                 projection_id,
@@ -3149,7 +3249,7 @@ impl Worker {
                     }
                     return Ok(());
                 }
-                let Some(user) = self.shown().held_input(&input_id).cloned() else {
+                let Some((sequence, user)) = self.shown().held_input(&input_id) else {
                     return Ok(());
                 };
                 let mut params = json!({
@@ -3158,8 +3258,13 @@ impl Worker {
                     "inputId": input_id,
                 });
                 if action == "steer" {
-                    params["steer"] = json!(user);
+                    if self.methods.contains("session.sources") {
+                        params["steerSequence"] = json!(sequence);
+                    } else {
+                        params["steer"] = json!(user);
+                    }
                 }
+                let recalled = (action == "withdraw").then(|| user.clone());
                 #[derive(Deserialize)]
                 struct Withdrawn {
                     status: String,
@@ -3175,15 +3280,15 @@ impl Worker {
                     self.retired_inputs
                         .insert(input_id, withdrawn.status == "notHeld");
                 }
-                match result {
-                    Ok(withdrawn) if withdrawn.status == "notHeld" => {
+                match (result, recalled) {
+                    (Ok(withdrawn), _) if withdrawn.status == "notHeld" => {
                         self.send(Update::Notice(QUEUE_LEFT.into()))
                     }
-                    Ok(withdrawn) if withdrawn.status == "deleted" && action == "withdraw" => {
+                    (Ok(withdrawn), Some(user)) if withdrawn.status == "deleted" => {
                         self.send(Update::Withdrawn(user));
                     }
-                    Ok(_) => {}
-                    Err(error) => self.send(Update::Notice(error.to_string())),
+                    (Ok(_), _) => {}
+                    (Err(error), _) => self.send(Update::Notice(error.to_string())),
                 }
             }
         }
@@ -3371,10 +3476,31 @@ impl Worker {
         }
     }
 
-    /// `/loop`: show the shown line's loops, start one, or stop one, and print
-    /// the owner's answer into the transcript. The pattern is `goal` above:
-    /// the command calls a session method and the report is one transcript
-    /// line.
+    fn reset_loops(&mut self) {
+        self.loop_request = None;
+        self.active_loops = LoopCount::Hidden;
+        self.loop_stale = !self.session_id.is_empty() && self.methods.contains("session.loop.list");
+    }
+
+    async fn poll_loops(&mut self) {
+        if self.loop_stale && self.loop_request.is_none() {
+            self.loop_stale = false;
+            self.loop_request = self
+                .client
+                .send(
+                    "session.loop.list",
+                    crate::loop_command::list_request(&self.session_id, &self.focus),
+                )
+                .await
+                .ok();
+            if self.loop_request.is_none() && self.active_loops != LoopCount::Unavailable {
+                self.active_loops = LoopCount::Unavailable;
+                self.changed();
+            }
+        }
+    }
+
+    /// Executes `/loop` on the shown line and prints the owner's report.
     async fn loop_command(&mut self, request: crate::loop_view::Request) {
         if self.session_id.is_empty() {
             self.report(format!("Loop: {NO_SESSION}"), true);
@@ -3695,6 +3821,21 @@ impl Worker {
                         .remove_approval(&notice.branch_id, &notice.request_id);
                     self.changed();
                 }
+            }
+            "session.notice"
+                if params["sessionId"] == self.session_id
+                    && params["source"] == "workflow"
+                    && params["kind"] == "event" =>
+            {
+                self.workflow_notice(&params["data"]);
+            }
+            "session.notice"
+                if params["sessionId"] == self.session_id
+                    && params["source"] == "Scheduler"
+                    && params["kind"] == "loop"
+                    && params["data"]["branchId"] == self.focus =>
+            {
+                self.loop_stale = true;
             }
             "session.notice"
                 if params["sessionId"] == self.session_id
@@ -5004,30 +5145,67 @@ impl Worker {
         Ok(())
     }
 
-    /// The signed-in account of a managed provider, or none when signed out.
-    async fn account(&mut self, provider_id: &str) -> crate::Result<Option<Account>> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Provider {
-            provider_id: String,
+    async fn read_account(&mut self, provider_id: String) {
+        self.account_read = None;
+        match self.client.send("account.providers", json!({})).await {
+            Ok(id) => self.account_read = Some((id, AccountRead::Providers(provider_id))),
+            Err(error) => self.send(Update::Login(Err(error.to_string()))),
         }
-        let providers: Vec<Provider> = match self.client.typed("account.providers", json!({})).await
-        {
-            Err(error)
-                if error.downcast_ref::<client::RpcError>().and_then(app_error)
-                    == Some("unknown_method") =>
-            {
-                return Err(PLUGIN_MISSING.into());
+    }
+
+    async fn account_reply(&mut self, read: AccountRead, result: Result<Value, client::RpcError>) {
+        let account = match read {
+            AccountRead::Providers(provider_id) => {
+                let request = async {
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct Provider {
+                        provider_id: String,
+                    }
+                    let value = result.map_err(|error| {
+                        if app_error(&error) == Some("unknown_method") {
+                            PLUGIN_MISSING.to_owned()
+                        } else {
+                            error.to_string()
+                        }
+                    })?;
+                    let providers: Vec<Provider> = serde_json::from_value(value)
+                        .map_err(|_| "Invalid account.providers response".to_owned())?;
+                    if !providers
+                        .iter()
+                        .any(|entry| entry.provider_id == provider_id)
+                    {
+                        return Err(PLUGIN_MISSING.to_owned());
+                    }
+                    let id = self
+                        .client
+                        .send(
+                            "account.status",
+                            crate::login::target(ACCOUNT_NAMESPACE, &provider_id),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok(id)
+                }
+                .await;
+                match request {
+                    Ok(id) => self.account_read = Some((id, AccountRead::Status(provider_id))),
+                    Err(message) => self.send(Update::Login(Err(message))),
+                }
+                return;
             }
-            result => result?,
+            AccountRead::Status(provider_id) => {
+                result.map_err(|error| error.to_string()).and_then(|value| {
+                    let snapshot = serde_json::from_value(value)
+                        .map_err(|_| "Invalid account.status response".to_owned())?;
+                    Ok(self.adopt_account(&provider_id, snapshot))
+                })
+            }
         };
-        if !providers
-            .iter()
-            .any(|provider| provider.provider_id == provider_id)
-        {
-            return Err(PLUGIN_MISSING.into());
-        }
-        let snapshot = self.account_status(provider_id).await?;
+        self.send(Update::Login(account));
+    }
+
+    fn adopt_account(&mut self, provider_id: &str, snapshot: AccountStatus) -> Option<Account> {
         if provider_id == DIM_OAUTH_ID
             && (snapshot.account.is_none()
                 || self
@@ -5037,12 +5215,12 @@ impl Worker {
         {
             self.clear_account_expiration();
         }
-        Ok(snapshot.account.map(|account| Account {
+        snapshot.account.map(|account| Account {
             issuer: account.issuer,
             subject: crate::sanitize::safe(&account.subject),
             email: account.email.as_deref().map(crate::sanitize::safe),
             name: account.name.as_deref().map(crate::sanitize::safe),
-        }))
+        })
     }
 
     async fn account_status(&mut self, provider_id: &str) -> crate::Result<AccountStatus> {
@@ -5397,6 +5575,32 @@ impl Worker {
         id: u64,
         result: Result<serde_json::Value, client::RpcError>,
     ) -> crate::Result<()> {
+        if self
+            .account_read
+            .as_ref()
+            .is_some_and(|(request, _)| *request == id)
+        {
+            let (_, read) = self.account_read.take().unwrap();
+            self.account_reply(read, result).await;
+            return Ok(());
+        }
+        if self.loop_request == Some(id) {
+            self.loop_request = None;
+            if !self.loop_stale {
+                let active = result.as_ref().map_or(LoopCount::Unavailable, |reply| {
+                    LoopCount::Known(
+                        crate::loop_command::read_loops(reply)
+                            .filter(crate::loop_view::Loop::is_live)
+                            .count(),
+                    )
+                });
+                if active != self.active_loops {
+                    self.active_loops = active;
+                    self.changed();
+                }
+            }
+            return Ok(());
+        }
         if let Some((request, picker)) = self.repository_request
             && request == id
         {
@@ -5628,8 +5832,13 @@ impl Worker {
             self.workflow_reply(result);
             return Ok(());
         }
-        if let Some(index) = self.workflow.stops.iter().position(|stop| stop.id == id) {
-            self.workflow_stop_reply(index, result);
+        if let Some(index) = self
+            .workflow
+            .controls
+            .iter()
+            .position(|control| control.id == id)
+        {
+            self.workflow_control_reply(index, result);
             return Ok(());
         }
         if self
@@ -6034,7 +6243,10 @@ impl Worker {
         if line != ROOT_BRANCH_ID {
             self.line_projection(&line);
         }
-        self.focus = line;
+        if self.focus != line {
+            self.focus = line;
+            self.reset_loops();
+        }
         self.side = None;
         self.publish();
         if self.focus != ROOT_BRANCH_ID && self.client.supports(&["session.branch.get"]) {
@@ -6053,6 +6265,66 @@ impl Worker {
                 Err(error) => self.send(Update::Notice(format!("Branch details: {error}"))),
             }
         }
+    }
+
+    async fn last_assistant_message(&mut self) -> crate::Result<Option<String>> {
+        let branch = &self.focus;
+        // A bounded window can omit the newest body or start halfway through it.
+        // Read backward at a fixed head, replaying one turn at a time without
+        // changing the shown window. Only the facts that form assistant rows
+        // need to travel across page boundaries.
+        let mut window = dim_client::window::Window::default();
+        let display = self
+            .client
+            .supports(&["session.history.display", "session.history.detail"]);
+        let indexed = self.client.offers("session.history.display.transcript");
+        let mut turn = Vec::new();
+        loop {
+            let params = window.params_with_display(&self.session_id, branch, false, indexed);
+            let (page, at_start): (dim_client::wire::HistoryWindow, bool) = if display {
+                let page: dim_client::wire::DisplayPage =
+                    self.client.typed("session.history.display", params).await?;
+                let at_start = indexed && page.done();
+                (page.into(), at_start)
+            } else {
+                (self.client.typed("session.history", params).await?, false)
+            };
+            let before = page.next(window.before, window.through)?;
+            for value in page.events.into_iter().rev() {
+                let event: Event = serde_json::from_value(value)?;
+                match &event.content {
+                    EventContent::Text(_)
+                    | EventContent::ToolUse(_)
+                    | EventContent::ModelEnd(_) => turn.push(event),
+                    EventContent::TurnEnd(_)
+                        if let Some(text) = Self::assistant_in_turn(branch, &mut turn) =>
+                    {
+                        return Ok(Some(text));
+                    }
+                    _ => {}
+                }
+            }
+            let Some(before) = before.filter(|_| !at_start) else {
+                return Ok(Self::assistant_in_turn(branch, &mut turn));
+            };
+            window = dim_client::window::Window::earlier(before, page.through);
+        }
+    }
+
+    fn assistant_in_turn(branch: &str, reversed: &mut Vec<Event>) -> Option<String> {
+        let mut projection = Projection::for_branch(branch);
+        for event in reversed.drain(..).rev() {
+            projection.replay(branch, &event);
+        }
+        projection
+            .rows()
+            .iter()
+            .rev()
+            .find(|row| {
+                row.kind == crate::model::view::RowKind::AssistantMessage
+                    && !row.text.trim().is_empty()
+            })
+            .map(|row| row.text.clone())
     }
 
     /// The transcript the screen shows: the focused line's, or `main`'s.
@@ -6084,6 +6356,7 @@ impl Worker {
                     .any(|line| line.projection.held_input(id).is_some())
         });
         let mut snapshot = self.shown().snapshot();
+        snapshot.active_loops = self.active_loops;
         snapshot.lines = self.line_views();
         snapshot.unread_lines = snapshot
             .lines
@@ -6118,6 +6391,7 @@ impl Worker {
         }
         snapshot.session_id = self.session_id.clone();
         snapshot.projection_id = self.projection_id;
+        snapshot.stream_revision = self.stream_revision;
         let shown = self.task_history.get(&self.focus);
         snapshot.history_complete = shown.is_some_and(|branch| branch.window_complete);
         snapshot.window_error = shown.and_then(|branch| branch.window_error.clone());
@@ -6136,7 +6410,7 @@ impl Worker {
         snapshot.workflow = self
             .workflow
             .inventory(self.client.supports(&["workflow.status"]));
-        snapshot.workflow_stop = self.client.supports(&["workflow.stop"]);
+        snapshot.workflow_control = self.client.supports(&["workflow.control"]);
         self.send(Update::Snapshot(Box::new(snapshot)));
         self.publish_member();
     }
@@ -6855,6 +7129,43 @@ async fn test_worker_compaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_approval_notice_with_mcp_identity_decodes() {
+        let notice: ApprovalNotice = serde_json::from_value(json!({
+            "sessionId": "s",
+            "branchId": "main",
+            "requestId": "r",
+            "call": {
+                "name": "mcp_docs_lookup",
+                "input": {"q": "x"},
+                "mcp": {"serverId": "docs", "toolName": "lookup/item"}
+            },
+            "reason": "needs approval"
+        }))
+        .expect("an approval with call.mcp decodes");
+        assert_eq!(notice.call.name, "mcp_docs_lookup");
+        assert_eq!(notice.call.input["q"], "x");
+        let call = serde_json::to_value(&notice.call).expect("the decoded call serializes");
+        assert_eq!(call["mcp"]["serverId"], "docs");
+        assert_eq!(call["mcp"]["toolName"], "lookup/item");
+    }
+
+    #[test]
+    fn an_approval_notice_without_mcp_identity_still_decodes() {
+        let notice: ApprovalNotice = serde_json::from_value(json!({
+            "sessionId": "s",
+            "branchId": "main",
+            "requestId": "r",
+            "call": {"name": "exec", "input": {"command": "printf hi"}},
+            "reason": "needs approval"
+        }))
+        .expect("an approval without call.mcp decodes");
+        assert_eq!(notice.call.name, "exec");
+        assert_eq!(notice.call.input["command"], "printf hi");
+        let call = serde_json::to_value(&notice.call).expect("the decoded call serializes");
+        assert!(call.get("mcp").is_none(), "no mcp was invented: {call}");
+    }
 
     /// The `prompt-suggestion` document is the capability's own type: a
     /// missing or malformed document, or a missing member, is an error rather
@@ -7887,5 +8198,132 @@ mod tests {
             Some(json!(["/repo/app"]))
         );
         assert_eq!(scope_cwd("/repo/app", &SessionsScope::All), None);
+    }
+
+    /// Home reads the mode the client saved for new Sessions, not a Session's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_home_tool_mode_read_reports_the_saved_choice() {
+        let features: Vec<&str> = TEST_FEATURES
+            .iter()
+            .copied()
+            .chain(["session.tool_mode.codemode"])
+            .collect();
+        let (mut worker, updates, _sent) = test_worker(&features).await;
+        assert_eq!(
+            crate::ui::config::write(&worker.options.home, "tool_mode", "codemode".into()),
+            None
+        );
+        worker
+            .command(Command::ReadToolMode)
+            .await
+            .expect("the command is handled");
+        match updates.recv().expect("an update") {
+            Update::ToolMode {
+                mode,
+                effective,
+                available,
+                saved,
+            } => {
+                assert_eq!(mode, "codemode");
+                assert_eq!(effective, "codemode");
+                assert_eq!(available, vec!["normal".to_owned(), "codemode".to_owned()]);
+                assert!(!saved, "a read does not rewrite the client's memory");
+            }
+            _ => panic!("the tool mode is reported"),
+        }
+    }
+
+    /// A Home selection is saved before the host acknowledges it; no
+    /// `session.tool_mode` request is sent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_home_tool_mode_command_saves_before_acknowledging() {
+        let (mut worker, updates, sent) = test_worker(&TEST_FEATURES).await;
+        worker
+            .command(Command::SetToolMode {
+                mode: "shell".into(),
+                session: Origin::Home,
+            })
+            .await
+            .expect("the command is handled");
+        assert_eq!(
+            crate::configure::saved_tool_mode(&worker.options.home),
+            Some("shell".to_owned()),
+            "the command saves before it acknowledges"
+        );
+        match updates.recv().expect("an update") {
+            Update::ToolMode {
+                mode,
+                effective,
+                available,
+                saved,
+            } => {
+                assert_eq!(mode, "shell");
+                assert_eq!(effective, "shell");
+                assert_eq!(available, vec!["normal".to_owned()]);
+                assert!(!saved, "the host already saved the choice");
+            }
+            _ => panic!("the tool mode is echoed"),
+        }
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "no Session means no session.tool_mode request"
+        );
+    }
+
+    /// A Home save failure is reported and not acknowledged, so the row keeps
+    /// the old choice.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_home_tool_mode_save_failure_is_not_acknowledged() {
+        let (mut worker, updates, sent) = test_worker(&TEST_FEATURES).await;
+        std::fs::write(worker.options.home.join("config.json"), "{").unwrap();
+        worker
+            .command(Command::SetToolMode {
+                mode: "shell".into(),
+                session: Origin::Home,
+            })
+            .await
+            .expect("the command is handled");
+        match updates.recv().expect("a notice") {
+            Update::Notice(text) => assert!(
+                text.contains("Tool mode not saved"),
+                "the failure is named: {text}"
+            ),
+            _ => panic!("the failure is reported as a notice"),
+        }
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "no Session means no session.tool_mode request"
+        );
+    }
+
+    /// A Home keypress that waited while a Session attached is cancelled at
+    /// the origin check instead of writing that Session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_home_tool_mode_command_does_not_reach_a_just_attached_session() {
+        let (mut worker, updates, sent) = test_worker(&TEST_FEATURES).await;
+        worker.session_id = "s2".into();
+        let command = Command::SetToolMode {
+            mode: "codemode".into(),
+            session: Origin::Home,
+        };
+        assert!(
+            worker.typed_command(command).is_none(),
+            "the stale Home command is cancelled"
+        );
+        match updates.recv().expect("a notice") {
+            Update::Notice(text) => assert!(
+                text.contains("session moved before the tool mode change"),
+                "the cancellation is named: {text}"
+            ),
+            _ => panic!("the cancellation is reported as a notice"),
+        }
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "no session.tool_mode.update reaches the attached Session"
+        );
     }
 }

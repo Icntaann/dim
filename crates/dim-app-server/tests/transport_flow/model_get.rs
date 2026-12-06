@@ -2,6 +2,7 @@
 //! cutoff.
 use super::*;
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::{BranchLifecycle, ConfigureUpdate, Dispatcher, Timeline};
 use dim_agent_types::{
@@ -10,6 +11,7 @@ use dim_agent_types::{
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, DynPlugin, Effect, Key, TypeKey};
+use std::num::NonZeroU64;
 
 fn create() -> Value {
     json!({
@@ -706,10 +708,7 @@ async fn a_closing_line_answers_at_its_published_cutoff() {
         builder,
         ServerConfig {
             database_path: Some(directory.join("dimcode.sqlite")),
-            unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-                "dim-model-get-published-{}/server.sock",
-                uuid::Uuid::new_v4()
-            ))),
+            unix_path: Some(directory.join("server.sock")),
             websocket_address: None,
             ..Default::default()
         },
@@ -1027,13 +1026,16 @@ async fn a_reloading_active_line_keeps_its_error() {
     defaults::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     tools.install(&mut builder, Arc::new(MockTools));
+    use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-model-get-reload-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-                "dim-model-get-reload-{}/server.sock",
-                uuid::Uuid::new_v4()
-            ))),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             websocket_address: None,
             ..Default::default()
         },
@@ -1074,6 +1076,180 @@ async fn a_reloading_active_line_keeps_its_error() {
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
+}
+
+/// A rebuild cancelled because its line is closing is not a build failure:
+/// the close supersedes the remount, so the shutdown must join without an
+/// error. The remount captures its restore cutoff before it reaches the
+/// rebuild hold, so the change it replays into a recovery write is committed
+/// before the reload is released; the close is then held past its Closing
+/// phase while the remount is parked, so the write and its publication land
+/// in a line that is already closing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rebuild_cancelled_by_shutdown_is_not_an_error() {
+    let tools = ToolReload::default();
+    let probe = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+        dim_agent_runtime::MemoryTimelineStore::default(),
+    )));
+    defaults::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    tools.install(&mut builder, Arc::new(MockTools));
+    timeline_probe(probe.clone())(&mut builder);
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-model-get-rebuild-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(socket_dir.path().join("ipc/server.sock")),
+            websocket_address: None,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    adopt(&session, "main", "alpha").await;
+
+    let gate = tools.hold_next();
+    let restart = tokio::spawn({
+        let tools = tools.clone();
+        async move { tools.restart().await }
+    });
+    let mut reloading = None;
+    for _ in 0..64 {
+        let reply = read(&mut client, &id, "main", None).await;
+        if let Some(error) = reply.get("error") {
+            reloading = Some(error.clone());
+            break;
+        }
+    }
+    let reloading = reloading.expect("a read observed the reload");
+    assert_eq!(
+        reloading["data"]["appError"], "service_reloading",
+        "{reloading}"
+    );
+    let mut held = dim_agent_capabilities::prompt::testing::hold_rebuild(&id, "main");
+    let mut held_close = dim_agent_runtime::testing::hold_close(&id, "main");
+    let timeline = probe
+        .lock()
+        .unwrap()
+        .get("main")
+        .cloned()
+        .expect("the line's Timeline");
+    // The change the remount's restore replays. Capture happens after the
+    // provider start the gate holds, so the fact must be durable before the
+    // gate opens; publication is what the restore's replay reads.
+    let change = pending_prompt_change(&timeline, "main");
+    let mut publication = timeline.watch();
+    if tokio::time::timeout(FLOW_GUARD, async {
+        while publication.borrow_and_update().0 < change.sequence {
+            publication
+                .changed()
+                .await
+                .expect("the line's publication feed");
+        }
+    })
+    .await
+    .is_err()
+    {
+        gate.notify_one();
+        held.release();
+        held_close.release();
+        panic!("the line's publication never advanced past the replayed change");
+    }
+
+    gate.notify_one();
+    restart.await.unwrap();
+    if tokio::time::timeout(FLOW_GUARD, held.arrived())
+        .await
+        .is_err()
+    {
+        held.release();
+        held_close.release();
+        panic!("the remount never reached its rebuild hold");
+    }
+
+    drop(client);
+    server.shutdown();
+    if tokio::time::timeout(FLOW_GUARD, held_close.arrived())
+        .await
+        .is_err()
+    {
+        held.release();
+        held_close.release();
+        panic!("the close never reached its post-Closing hold");
+    }
+    held.release();
+    held_close.release();
+    server.join().await.unwrap();
+
+    // The replayed change wrote one recovery record whose publication the
+    // mount waited on; the line's published facts carry it past the close.
+    let recovered = recovered_records(&timeline).await;
+    let record = recovered
+        .iter()
+        .find(|data| {
+            data["state"]["entries"]
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| entry["source"] == "pending"))
+        })
+        .unwrap_or_else(|| {
+            panic!("no published recovery record carries the replayed change: {recovered:?}")
+        });
+    assert_eq!(record["schema"], "prompt-state/v2");
+}
+
+/// The `prompt-state/recovered` records published on the line's own branch,
+/// in commit order.
+async fn recovered_records(timeline: &Timeline) -> Vec<Value> {
+    let mut records = Vec::new();
+    let through = timeline.sequence();
+    let mut after = None;
+    loop {
+        let reply = timeline
+            .query(dim_agent_runtime::TimelineQuery {
+                scope: dim_agent_runtime::TimelineQueryScope::Branch,
+                include_publishing: false,
+                from: None,
+                through: Some(through),
+                query: dim_agent_runtime::QuerySpec {
+                    filter: None,
+                    select: dim_agent_runtime::QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(dim_agent_runtime::QueryPage {
+                    limit: NonZeroU64::new(64).unwrap(),
+                    after,
+                }),
+            })
+            .await
+            .unwrap();
+        let dim_agent_runtime::QueryOutput::Events { events } = reply.result else {
+            unreachable!("event selection returns events")
+        };
+        for row in events {
+            if let EventKind::Extension(extension) = &row.event.kind
+                && extension.key() == "prompt-state/recovered"
+            {
+                records.push(extension.data().clone());
+            }
+        }
+        match reply.next {
+            Some(next) => after = Some(next),
+            None => return records,
+        }
+    }
 }
 
 /// `session.history` over the main line, paged through.

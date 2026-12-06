@@ -5,6 +5,7 @@
 //! `dimcode` executable installs it through [`row`].
 mod http;
 mod models;
+pub mod remote_host;
 mod session_title;
 mod store;
 mod usage;
@@ -1513,7 +1514,7 @@ impl DynPlugin for DimOAuthPlugin {
                 .build()
                 .map_err(|e| rutis::Error::from(ErrorKind::PluginFailed(e.to_string().into())))?;
             let service = Arc::new(DimOAuth(Arc::new(Inner {
-                store: Store::new(files, self.root, client.clone()),
+                store: Store::new(files, ctx.clone(), self.root, client.clone()),
                 client,
                 ids: self.ids.clone(),
                 bundled: OnceLock::new(),

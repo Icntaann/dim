@@ -1,5 +1,6 @@
 //! The Agents `sessions` service (sessions service design §16), called by
 //! name through its `dyn HostDispatch` key as a process plugin calls it.
+
 use super::*;
 use dim_agent_capabilities::permission::{
     CommandRules, NoCommandRules, Permission, PermissionState,
@@ -25,9 +26,6 @@ async fn guarded<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T
         .await
         .unwrap_or_else(|_| panic!("deadline: {what}"))
 }
-
-#[path = "workflow_reports.rs"]
-mod workflow_reports;
 
 #[path = "sessions_launch_worktree.rs"]
 mod managed_launch;
@@ -125,6 +123,40 @@ impl Sessions {
             );
         }
         code
+    }
+    /// A withdrawal by `request.branchId`/`request.inputId`, through the
+    /// branch's `inputQueue.withdraw` data face.
+    pub(super) async fn withdraw_routed(&self, request: Value) -> Value {
+        let mut command = json!({"input_id": request["inputId"]});
+        if let Some(reason) = request.get("reason") {
+            command["reason"] = reason.clone();
+        }
+        self.call(
+            "call",
+            json!({
+                "sessionId": request["sessionId"],
+                "lineId": request["branchId"],
+                "service": "inputQueue",
+                "method": "withdraw",
+                "args": [command],
+            }),
+        )
+        .await
+    }
+    pub(super) async fn withdraw_ok(&self, request: Value) -> Value {
+        let reply = self.withdraw_routed(request).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply["value"].clone()
+    }
+    pub(super) async fn withdraw_error(&self, request: Value) -> String {
+        let reply = self.withdraw_routed(request).await;
+        assert_eq!(reply["ok"], false, "{reply}");
+        let error = &reply["error"];
+        if error["code"] == json!("routed") {
+            error["owner_code"].as_str().unwrap_or("routed").to_owned()
+        } else {
+            error["code"].as_str().unwrap().to_owned()
+        }
     }
     /// A routed call to the line `at.branchId` names, under the Session
     /// `at.sessionId` names.
@@ -943,6 +975,7 @@ async fn input_replies_after_publication_and_lookup_waits_for_committed_inputs()
                 },
             ],
             mode: Some(dim_agent_types::InputMode::Queue),
+            web_search: None,
             handover: None,
         }
     );
@@ -1298,14 +1331,17 @@ async fn a_consumer_launches_writes_waits_and_withdraws_by_input_id() {
         .await;
     let withdraw = |input: &Value, reason: Option<&str>| {
         let mut request = at.clone();
-        request["inputId"] = input["id"].clone();
+        request["inputId"] = input
+            .get("inputId")
+            .cloned()
+            .unwrap_or_else(|| input["id"].clone());
         if let Some(reason) = reason {
             request["reason"] = json!(reason);
         }
         request
     };
     let deleted = sessions
-        .ok("withdraw", withdraw(&held, Some("superseded")))
+        .withdraw_ok(withdraw(&held, Some("superseded")))
         .await;
     assert_eq!(deleted["status"], "deleted", "{deleted}");
     let sequence = deleted["sequence"].as_u64().unwrap();
@@ -1316,18 +1352,18 @@ async fn a_consumer_launches_writes_waits_and_withdraws_by_input_id() {
         withdraw(&json!({"id":"unknown"}), None),
     ] {
         assert_eq!(
-            sessions.ok("withdraw", request).await,
+            sessions.withdraw_ok(request).await,
             json!({"status":"notHeld"})
         );
     }
     let mut no_branch = withdraw(&held, None);
     no_branch["branchId"] = json!("missing");
     for (request, code) in [
-        (withdraw(&json!({"inputId":""}), None), "rejected"),
-        (withdraw(&held, Some(&"x".repeat(4096))), "rejected"),
-        (no_branch, "branch_missing"),
+        (withdraw(&json!({"inputId":""}), None), "InvalidInput"),
+        (withdraw(&held, Some(&"x".repeat(4096))), "InvalidInput"),
+        (no_branch, "no_line"),
     ] {
-        assert_eq!(sessions.error("withdraw", request).await, code);
+        assert_eq!(sessions.withdraw_error(request).await, code);
     }
 
     sessions.stop(&at.clone()).await;
@@ -1444,7 +1480,7 @@ async fn withdraw_is_decided_when_its_command_precedes_a_close() {
     let waiting = tokio::spawn({
         let sessions = sessions.clone();
         let request = request.clone();
-        async move { sessions.call("withdraw", request).await }
+        async move { sessions.withdraw_routed(request).await }
     });
     let command = published_after(&session, written).await;
     assert!(
@@ -1489,7 +1525,7 @@ async fn withdraw_is_decided_when_its_command_precedes_a_close() {
     );
     close_gate.release.notify_one();
     close.await.unwrap();
-    assert_eq!(sessions.error("withdraw", request).await, "session_closed");
+    assert_eq!(sessions.withdraw_error(request).await, "no_session");
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -1532,7 +1568,7 @@ async fn withdraw_replies_not_held_when_its_command_precedes_a_close() {
     let waiting = tokio::spawn({
         let sessions = sessions.clone();
         let request = request.clone();
-        async move { sessions.call("withdraw", request).await }
+        async move { sessions.withdraw_routed(request).await }
     });
     let command = published_after(&session, written).await;
     assert!(
@@ -1563,7 +1599,7 @@ async fn withdraw_replies_not_held_when_its_command_precedes_a_close() {
     assert_eq!(reply["value"], json!({"status":"notHeld"}), "{reply}");
     close_gate.release.notify_one();
     close.await.unwrap();
-    assert_eq!(sessions.error("withdraw", request).await, "session_closed");
+    assert_eq!(sessions.withdraw_error(request).await, "no_session");
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -1608,7 +1644,7 @@ async fn withdraw_replies_reloading_when_the_index_unloads_after_its_command() {
     let dispatch = session.dispatch_watch("main").unwrap();
     let waiting = tokio::spawn({
         let sessions = sessions.clone();
-        async move { sessions.call("withdraw", request).await }
+        async move { sessions.withdraw_routed(request).await }
     });
     let command = published_after(&session, written).await;
     assert!(
@@ -2107,6 +2143,16 @@ async fn input_and_withdraw_reply_publication_unknown_when_the_store_fails_the_w
     };
 
     let session = launched(&sessions, &agent, json!({})).await;
+    // An absent line keeps its own code while its Session is live; a Session
+    // that started closing answers the closing error for every line id.
+    assert_eq!(
+        sessions
+            .withdraw_error(
+                json!({"sessionId":session.id(),"branchId":"no-such-line","inputId":"x"}),
+            )
+            .await,
+        "no_line"
+    );
     fail(&session, "input/message");
     let lost = input(
         &session,
@@ -2194,12 +2240,11 @@ async fn input_and_withdraw_reply_publication_unknown_when_the_store_fails_the_w
     fail(&session, "input/deleted");
     assert_eq!(
         sessions
-            .error(
-                "withdraw",
+            .withdraw_error(
                 json!({"sessionId":session.id(),"branchId":"main","inputId":held["id"]}),
             )
             .await,
-        "publication_unknown"
+        "PublicationUnknown"
     );
     let session = client_session(&mut client, &agent, json!({"preset":"workspace-write"})).await;
     session
@@ -3243,6 +3288,16 @@ async fn model_get_names_the_catalog_provider_of_a_routed_adoption() {
     server.join().await.unwrap();
 }
 
+fn pending_call(request: Value) -> Value {
+    json!({
+        "sessionId": request["sessionId"],
+        "lineId": request["branchId"],
+        "service": "inputQueue",
+        "method": "pending",
+        "args": [{"inputId": request["inputId"]}],
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_waits_for_published_input_dispatch_and_abandonment_is_local() {
     let gate = Arc::new(PendingDispatchGate::default());
@@ -3279,7 +3334,7 @@ async fn pending_waits_for_published_input_dispatch_and_abandonment_is_local() {
     assert!(session.dispatch_watch("main").unwrap().borrow().sequence < sequence);
     let request = json!({"sessionId":session.id(),"branchId":"main","inputId":held["id"]});
     {
-        let waiting = sessions.ok("pending", request.clone());
+        let waiting = sessions.ok("call", pending_call(request.clone()));
         tokio::pin!(waiting);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut waiting)
@@ -3293,19 +3348,7 @@ async fn pending_waits_for_published_input_dispatch_and_abandonment_is_local() {
         "abandoning a read must not close its Session"
     );
     assert!(session.dispatch_watch("main").unwrap().borrow().sequence < sequence);
-    {
-        let waiting = sessions.call("pending", request.clone());
-        tokio::pin!(waiting);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut waiting)
-                .await
-                .is_err()
-        );
-        server.restart("Agents").await.unwrap();
-        let reply = guarded("the pending read answers the reload", &mut waiting).await;
-        assert_eq!(reply["error"]["code"], "reloading", "{reply}");
-    }
-    let waiting = sessions.ok("pending", request.clone());
+    let waiting = sessions.ok("call", pending_call(request.clone()));
     tokio::pin!(waiting);
     assert!(
         tokio::time::timeout(Duration::from_millis(50), &mut waiting)
@@ -3322,12 +3365,15 @@ async fn pending_waits_for_published_input_dispatch_and_abandonment_is_local() {
         "pending does not wait for the approval-held turn to end"
     );
     session.close().await.unwrap();
-    assert_eq!(sessions.error("pending", request).await, "session_closed");
+    assert_eq!(
+        sessions.error("call", pending_call(request)).await,
+        "no_session"
+    );
     server.shutdown();
     server.join().await.unwrap();
 }
 
-/// `sessions.pending` answers session-access §2's rule at the published head:
+/// `inputQueue.pending` answers session-access §2's rule at the published head:
 /// an input admitted behind a busy branch is pending, the same input once a
 /// turn consumed it is not, a withdrawn input is not, and an id the branch
 /// never held is not. `input/consumed` is what ends it
@@ -3347,7 +3393,10 @@ async fn pending_follows_the_queue_until_an_input_is_consumed_or_deleted() {
     let at = json!({"sessionId":session.id(),"branchId":"main"});
     let ask = |input: &Value| {
         let mut request = at.clone();
-        request["inputId"] = input["id"].clone();
+        request["inputId"] = input
+            .get("inputId")
+            .cloned()
+            .unwrap_or_else(|| input["id"].clone());
         request
     };
 
@@ -3361,7 +3410,7 @@ async fn pending_follows_the_queue_until_an_input_is_consumed_or_deleted() {
         ))
         .await;
     assert_eq!(
-        sessions.ok("pending", ask(&held)).await,
+        sessions.ok("call", pending_call(ask(&held))).await,
         json!({"pending":true})
     );
 
@@ -3381,7 +3430,7 @@ async fn pending_follows_the_queue_until_an_input_is_consumed_or_deleted() {
         .await;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            if sessions.ok("pending", ask(&held)).await == json!({"pending":false}) {
+            if sessions.ok("call", pending_call(ask(&held))).await == json!({"pending":false}) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3415,17 +3464,19 @@ async fn pending_follows_the_queue_until_an_input_is_consumed_or_deleted() {
             json!([{"type":"text","text":"drop me"}]),
         ))
         .await;
-    let withdrawal = sessions.ok("withdraw", ask(&deleted)).await;
+    let withdrawal = sessions.withdraw_ok(ask(&deleted)).await;
     assert_eq!(withdrawal["status"], "deleted", "{withdrawal}");
     assert_eq!(
-        sessions.ok("pending", ask(&deleted)).await,
+        sessions.ok("call", pending_call(ask(&deleted))).await,
         json!({"pending":false})
     );
     assert_eq!(
         sessions
             .ok(
-                "pending",
-                json!({"sessionId":session.id(),"branchId":"main","inputId":"unknown"})
+                "call",
+                pending_call(
+                    json!({"sessionId":session.id(),"branchId":"main","inputId":"unknown"})
+                )
             )
             .await,
         json!({"pending":false})
@@ -3433,15 +3484,18 @@ async fn pending_follows_the_queue_until_an_input_is_consumed_or_deleted() {
 
     let mut no_branch = ask(&held);
     no_branch["branchId"] = json!("missing");
-    assert_eq!(sessions.error("pending", no_branch).await, "branch_missing");
+    assert_eq!(
+        sessions.error("call", pending_call(no_branch)).await,
+        "no_line"
+    );
     assert_eq!(
         sessions
             .error(
-                "pending",
-                json!({"sessionId":session.id(),"branchId":"main","inputId":""})
+                "call",
+                pending_call(json!({"sessionId":session.id(),"branchId":"main","inputId":""}))
             )
             .await,
-        "rejected"
+        "routed"
     );
 
     sessions.stop(&at).await;
@@ -3530,6 +3584,51 @@ async fn a_launch_does_not_inherit_a_saved_preference() {
         attached["result"]["modelPreferences"],
         json!({"reasoningEffort":"high"}),
         "a launched Session keeps the model's declared default, not the saved low: {attached}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// `timelineContext.state` answers the active turn's identity under the wire
+/// spelling the generated TypeScript declares, and drops it once the line is
+/// idle (#2290).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn line_state_answers_the_active_turns_identity() {
+    let Served {
+        server,
+        agent,
+        sessions,
+        mut client,
+        ..
+    } = serve_sessions(None).await;
+    client_session(&mut client, &agent, host_policy()).await;
+    let session = awaiting_approval(&sessions, &agent).await;
+    let turn = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnStart(data) => Some(data.turn_id.clone()),
+            _ => None,
+        })
+        .expect("the turn started");
+    let at = json!({"sessionId":session.id(),"branchId":"main"});
+    let state = sessions.line(&at, "state", json!([])).await;
+    assert_eq!(state["ok"], json!(true), "{state}");
+    assert_eq!(state["value"]["running"], json!(true));
+    assert_eq!(state["value"]["stopping"], json!(false));
+    assert_eq!(state["value"]["turnId"], json!(turn));
+    assert!(
+        state["value"].get("turn_id").is_none(),
+        "the data face spells the field in camelCase: {state}"
+    );
+
+    sessions.stop(&at).await;
+    let idle = sessions.line(&at, "state", json!([])).await;
+    assert_eq!(idle["ok"], json!(true), "{idle}");
+    assert!(
+        idle["value"].get("turnId").is_none(),
+        "an idle line omits the key: {idle}"
     );
     server.shutdown();
     server.join().await.unwrap();

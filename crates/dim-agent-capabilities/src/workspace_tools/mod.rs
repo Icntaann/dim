@@ -22,13 +22,13 @@ use crate::{
     host::{HostError, HostFuture, SessionFiles, ToolDriver, ToolExecutionContext, ToolHost},
     host_platform::{HostInfo, HostPlatform, OutputPageError},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
     tool_registry::ToolConcurrency,
 };
 use background::BackgroundExecPlugin;
 use dim_agent_runtime::{
     AgentBuilder, CAPABILITY_RELOADING, CollaborationRole, Names, PartRegistry, PartScope,
-    SessionScope,
+    SessionScope, line_owner,
 };
 use dim_agent_types::*;
 use file_reads::{FileReads, FileReadsPlugin};
@@ -158,7 +158,8 @@ pub(crate) struct WorkspaceTools {
     /// would finish after its result. Member asynchronous execution is a
     /// separate design.
     member: bool,
-    tree: Arc<TreeCommands>,
+    tree: Arc<TimelineTree>,
+    scope: Arc<SessionScope>,
     files: FileTools,
     /// Cancelled on unload: new calls settle as reloading, running ones stop.
     lifecycle: CancellationToken,
@@ -186,10 +187,6 @@ impl WorkspaceTools {
         if self.lifecycle.is_cancelled() {
             return Err(HostError::Cancelled(CAPABILITY_RELOADING.into()));
         }
-        let branch = self
-            .tree
-            .get(&context.branch_id)
-            .map_err(HostError::from_agent)?;
         let combined = self.lifecycle.child_token();
         let link = async {
             cancel.cancelled().await;
@@ -198,13 +195,18 @@ impl WorkspaceTools {
         };
         let work = async {
             if call.name == "exec" {
-                exec::execute(self, &branch, &call, &context, combined.clone()).await
+                let background =
+                    line_owner::<background::BackgroundExec>(&self.scope, &context.branch_id)
+                        .map_err(|error| HostError::from_agent(error.into()))?;
+                exec::execute(self, &background, &call, &context, combined.clone()).await
             } else if call.name == "exec_stop" {
-                exec::stop(&branch, &call, &combined).await
+                let background =
+                    line_owner::<background::BackgroundExec>(&self.scope, &context.branch_id)
+                        .map_err(|error| HostError::from_agent(error.into()))?;
+                exec::stop(&background, &call, &combined).await
             } else if FileTools::handles(&call.name) {
-                let reads = branch
-                    .service::<FileReads>()
-                    .map_err(HostError::from_agent)?;
+                let reads = line_owner::<FileReads>(&self.scope, &context.branch_id)
+                    .map_err(|error| HostError::from_agent(error.into()))?;
                 self.files.execute(&call, &reads, combined.clone()).await
             } else {
                 Ok(ToolResult::error(format!("Unknown tool: {}", call.name)))
@@ -328,7 +330,7 @@ struct WorkspaceToolsPlugin {
     platform: Key<HostPlatform>,
     session_config: Key<SessionScope>,
     identity: Key<SessionScope>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     methods: Key<SessionMethods>,
     /// The owner's one walked index, shared with `workspace.files.search`.
     mentions: Key<mentions::MentionIndex>,
@@ -355,6 +357,31 @@ impl WorkspaceToolsPlugin {
         })
     }
 }
+/// A task read's line selection as the RPC answers it, by what the tree says
+/// about the line: a line that ended answers `branch_ended`, a branch id that
+/// names no line of this Session is an invalid request.
+fn line_face_error<'a>(
+    scope: &'a dim_agent_runtime::SessionScope,
+    line: &'a str,
+) -> impl Fn(dim_agent_runtime::RouteError) -> RpcError + 'a {
+    move |error| match dim_agent_runtime::line_selection(scope, line) {
+        // A line that ended answers ended; an id this Session does not hold is
+        // an invalid request.
+        dim_agent_runtime::LineSelection::Ended => {
+            RpcError::from(dim_agent_runtime::AgentError::BranchEnded(line.to_owned()))
+        }
+        dim_agent_runtime::LineSelection::Absent => RpcError::app(
+            -32000,
+            "session_invalid_input",
+            "branchId names no line of this Session",
+        ),
+        // A closing Session closes its lines: that failure keeps its own code.
+        dim_agent_runtime::LineSelection::Live | dim_agent_runtime::LineSelection::Closing => {
+            RpcError::from(error)
+        }
+    }
+}
+
 impl DynPlugin for WorkspaceToolsPlugin {
     fn name(&self) -> &str {
         "WorkspaceTools"
@@ -422,6 +449,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 platform,
                 host,
                 tree,
+                scope: identity.clone(),
                 lifecycle: CancellationToken::new(),
                 calls: TaskTracker::new(),
             });
@@ -499,7 +527,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                     Box::pin(async move { pending::finished(&tree, call.params, &cancel).await })
                 }),
             )?;
-            let tree = tools.tree.clone();
+            let scope = tools.scope.clone();
             methods.register(
                 ctx,
                 OUTPUT_METHOD,
@@ -509,7 +537,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 ],
                 Arc::new(move |call, _, _| {
                     let MethodCall { method, params: value, .. } = call;
-                    let tree = tree.clone();
+                    let identity = scope.clone();
                     Box::pin(async move {
                         if method == PAGE_OUTPUT_METHOD {
                             #[derive(serde::Deserialize)]
@@ -534,10 +562,12 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 ));
                             }
                             let limit = limit.unwrap_or(OUTPUT_PAGE_BYTES);
-                            let page = tree
-                                .get(&branch_id)?
-                                .service::<background::BackgroundExec>()?
-                                .output_page(task_id, cursor.unwrap_or(0), limit)
+                            let page = line_owner::<background::BackgroundExec>(
+                                &identity,
+                                &branch_id,
+                            )
+                            .map_err(line_face_error(&identity, &branch_id))?
+                            .output_page(task_id, cursor.unwrap_or(0), limit)
                                 .await
                                 .map_err(|error| match error {
                                     OutputPageError::Unknown => RpcError::app(
@@ -575,9 +605,8 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 "sessionId, branchId and taskId must not be empty",
                             ));
                         }
-                        let text = tree
-                            .get(&branch_id)?
-                            .service::<background::BackgroundExec>()?
+                        let text = line_owner::<background::BackgroundExec>(&identity, &branch_id)
+                            .map_err(line_face_error(&identity, &branch_id))?
                             .output(task_id)
                             .await
                             .map_err(|error| match error {

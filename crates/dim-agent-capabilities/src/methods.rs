@@ -150,12 +150,44 @@ impl RpcError {
                 "Submission identity belongs to multiple inputs",
             ),
             "BranchEnded" => Self::app(-32000, "branch_ended", message),
+            "InputBlocked" => Self::app(-32000, "input_blocked", message),
             _ => Self::wire(-32603, "Session operation failed"),
         }
     }
 }
+impl From<dim_agent_runtime::RouteError> for RpcError {
+    fn from(error: dim_agent_runtime::RouteError) -> Self {
+        RpcError::from(AgentError::from(error))
+    }
+}
+
 impl From<AgentError> for RpcError {
     fn from(error: AgentError) -> Self {
+        Self::from_agent(error, false)
+    }
+}
+
+impl RpcError {
+    /// The failure of a read before the request could make any change.
+    pub fn from_session_read(error: AgentError) -> Self {
+        Self::from_agent(error, true)
+    }
+
+    /// A failed prerequisite (such as restoration or dispatch) can prevent a
+    /// read. Preserve its public recovery code if it already has one.
+    pub fn for_failed_read(self) -> Self {
+        if self.code == -32603 && self.data.is_none() {
+            Self::session_read_failed()
+        } else {
+            self
+        }
+    }
+
+    fn session_read_failed() -> Self {
+        Self::service("session_read_failed", "Session read failed")
+    }
+
+    fn from_agent(error: AgentError, read: bool) -> Self {
         // A capability's refusal reaches its caller as `Framework` when a
         // `rutis::Result` wrapped the `AgentError` as `PluginFailed` and a
         // host boundary read it back as a framework fault. The variant is
@@ -163,7 +195,7 @@ impl From<AgentError> for RpcError {
         // way to learn that a refusal can be corrected; the RPC mapping is
         // where it would otherwise be lost. Only `PluginFailed` carrying an
         // `AgentError` unwraps: every other `Framework` stays a framework
-        // fault, so the fallback below keeps its -32603 meaning.
+        // fault, classified at the operation's boundary.
         let error = match &error {
             AgentError::Framework(kind) => match kind.as_ref() {
                 rutis::host::ErrorKind::PluginFailed(source) => source
@@ -181,6 +213,17 @@ impl From<AgentError> for RpcError {
             return Self::service(refusal.code(), message.clone());
         }
         let variant = match &error {
+            AgentError::StorageBusy(_) | AgentError::Cancelled(_) if read => {
+                return Self::service("session_busy", "Session read temporarily unavailable");
+            }
+            AgentError::Storage(_)
+            | AgentError::Framework(_)
+            | AgentError::Fault { .. }
+            | AgentError::Multiple(_)
+                if read =>
+            {
+                return Self::session_read_failed();
+            }
             AgentError::InvalidInput(_) => "InvalidInput",
             AgentError::UnknownBranch(_) => "UnknownBranch",
             AgentError::Closed(_) => "Closed",
@@ -189,6 +232,7 @@ impl From<AgentError> for RpcError {
             AgentError::PublicationUnknown(_) => "PublicationUnknown",
             AgentError::AmbiguousSubmission(_) => "AmbiguousSubmission",
             AgentError::BranchEnded(_) => "BranchEnded",
+            AgentError::InputBlocked(_) => "InputBlocked",
             _ => "",
         };
         Self::agent(variant, error.to_string())
@@ -287,6 +331,10 @@ impl std::fmt::Display for NotifyError {
 pub trait CallerConnection: Send + Sync + 'static {
     /// The contract's `connectionId`.
     fn id(&self) -> &str;
+    /// The capabilities the calling connection declared at hello.
+    fn features(&self) -> &[String] {
+        &[]
+    }
     /// Writes the notification to this connection only, in order with
     /// replies and other notices.
     fn notify(
@@ -321,6 +369,14 @@ impl Caller {
     /// The contract's `connectionId`.
     pub fn id(&self) -> &str {
         self.0.connection.id()
+    }
+    /// Whether the calling connection declared `feature` at hello.
+    pub fn offers(&self, feature: &str) -> bool {
+        self.0
+            .connection
+            .features()
+            .iter()
+            .any(|offered| offered == feature)
     }
     /// The foreign binding's `callId` of this call. A part of another
     /// language sends its notifications with it so they follow its own

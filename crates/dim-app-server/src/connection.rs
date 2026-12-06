@@ -1,3 +1,4 @@
+use crate::session_tree::{default_line, ended_head, lines};
 use crate::{
     ServerConfig,
     agents::{AgentIndex, DeleteOutcome, SessionUse},
@@ -13,7 +14,7 @@ use dim_agent_capabilities::{
     skills::SkillsBranch,
     workspace_tools::background::{BackgroundExec, TaskError},
 };
-use dim_agent_runtime::{AgentError, Names, Session, TimelineQueryDirection, TimelineQueryScope};
+use dim_agent_runtime::{AgentError, Names, Session};
 use dim_agent_types::{
     ContentBlock, DEFAULT_BRANCH_ID, InputMessageData, ROOT_BRANCH_ID, UserInput,
 };
@@ -41,6 +42,7 @@ use std::{
 };
 use subscription::Attachment;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tracing::Instrument;
 pub(crate) use upload_staging::UploadStaging;
 
 const MAX_REQUESTS: usize = 64;
@@ -69,7 +71,7 @@ fn summary_record(
     host: &crate::agents::AgentHost,
     session: &Session,
 ) -> dim_agent_runtime::Result<(SessionInfo, crate::agents::SummaryCutoff)> {
-    let default = session.default_branch()?;
+    let default = default_line(session)?;
     let line = crate::agents::AgentIndex::host_line(host, session.id(), &default)?;
     let status = line.context().state()?;
     let cutoff = crate::agents::SummaryCutoff {
@@ -124,6 +126,8 @@ pub(crate) enum Entry {
 pub(crate) struct Connection {
     pub id: String,
     pub version: OnceLock<u32>,
+    /// The capabilities this connection declared in its hello.
+    pub features: OnceLock<Vec<String>>,
     /// The protocol instance this connection completed hello with.
     pub instance: OnceLock<String>,
     /// The channel declared by `hello`; informational, never durable.
@@ -160,6 +164,7 @@ impl Drop for Inflight {
 /// It holds the connection weakly, so a kept handle does not keep it alive.
 pub(crate) struct DirectConnection {
     id: String,
+    features: Vec<String>,
     connection: Weak<Connection>,
     closed: CancellationToken,
     unloading: CancellationToken,
@@ -168,6 +173,7 @@ impl DirectConnection {
     fn new(connection: &Arc<Connection>, unloading: &CancellationToken) -> Arc<Self> {
         Arc::new(Self {
             id: connection.id.clone(),
+            features: connection.features.get().cloned().unwrap_or_default(),
             connection: Arc::downgrade(connection),
             closed: connection.closed.clone(),
             unloading: unloading.clone(),
@@ -209,6 +215,9 @@ impl DirectConnection {
 impl CallerConnection for DirectConnection {
     fn id(&self) -> &str {
         &self.id
+    }
+    fn features(&self) -> &[String] {
+        &self.features
     }
     fn notify(
         &self,
@@ -275,6 +284,9 @@ impl CallerConnection for CallSink {
     fn id(&self) -> &str {
         self.direct.id()
     }
+    fn features(&self) -> &[String] {
+        self.direct.features()
+    }
     fn notify(
         &self,
         method: &str,
@@ -306,6 +318,7 @@ impl Connection {
         let connection = Arc::new(Self {
             id: uuid::Uuid::new_v4().to_string(),
             version: OnceLock::new(),
+            features: OnceLock::new(),
             instance: OnceLock::new(),
             client: OnceLock::new(),
             entry,
@@ -349,7 +362,12 @@ impl Connection {
         if session.is_closing() || !usage.is_exclusive(self.is_attached(session.id())) {
             return Err(conflict());
         }
-        for branch in session.branches() {
+        // A line that ended keeps no work: its history must not block a
+        // temporary route.
+        for branch in lines(session)?
+            .into_iter()
+            .filter(|line| !ended_head(session, &line.id).unwrap_or(None).is_some())
+        {
             let line = rpc_line(rpc.index.as_ref(), session.id(), &branch.id)?;
             let dispatched = line.dispatch_watch().borrow().clone();
             let publication = line.publication();
@@ -704,6 +722,21 @@ impl Connection {
     fn protocol_version(&self) -> u32 {
         *self.version.get().expect("handshake precedes requests")
     }
+    /// Whether this connection declared `feature` at hello. Without a hello
+    /// (in-process calls) no feature is declared.
+    pub(crate) fn offers(&self, feature: &str) -> bool {
+        self.features
+            .get()
+            .is_some_and(|features| features.iter().any(|offered| offered == feature))
+    }
+    pub(crate) fn mcp_identity(&self) -> bool {
+        self.offers(dim_agent_types::MCP_IDENTITY_FEATURE)
+    }
+    /// Whether this connection declared the per-turn provider web-search
+    /// projection (`session.submit.webSearch`).
+    pub(crate) fn web_search_input(&self) -> bool {
+        self.offers(dim_agent_types::WEB_SEARCH_FEATURE)
+    }
     /// The line a call acts on when it omits `branchId`: the root while this
     /// connection's event projection carries the root alone, the Session's
     /// default branch otherwise (design §14, §15, §20.22). A v1 connection
@@ -715,7 +748,7 @@ impl Connection {
         if self.projection_carries_the_root_alone() {
             Ok(ROOT_BRANCH_ID.to_owned())
         } else {
-            session.default_branch()
+            default_line(session)
         }
     }
     /// Whether this connection's negotiated protocol projects only the root's
@@ -1062,8 +1095,18 @@ impl Connection {
         id: RequestId,
         call: Call,
     ) -> Option<Result<Reply, RpcError>> {
+        // A cold acquisition can restore the Session. Only the subsequent
+        // read can promise a retry, even when restoration encountered a lock.
+        let admission_error = |error: RpcError| match &call {
+            Call::Attach(_)
+            | Call::SessionMethods(_)
+            | Call::History(_)
+            | Call::HistoryDisplay(..)
+            | Call::HistoryDetail(_) => error.for_failed_read(),
+            _ => error,
+        };
         if let Err(error) = self.validate_call(rpc, &call) {
-            return Some(Err(error));
+            return Some(Err(admission_error(error)));
         }
         if call.is_web_entry() {
             return Some(self.web(call).await);
@@ -1110,13 +1153,23 @@ impl Connection {
             _ => None,
         };
         let usage = if let Some(session_id) = session_id {
+            let timing = match &call {
+                Call::Attach(_) => tracing::trace_span!(
+                    target: "dim_app_server::startup_timing", parent: None, "session.attach.acquire"
+                ),
+                Call::History(_) | Call::HistoryDisplay(..) => tracing::trace_span!(
+                    target: "dim_app_server::startup_timing", parent: None, "session.history.acquire"
+                ),
+                _ => tracing::Span::none(),
+            };
             match rpc
                 .index
                 .acquire_checked(session_id, expected_cwd.as_deref())
+                .instrument(timing)
                 .await
             {
                 Ok(usage) => Some(usage),
-                Err(error) => return Some(Err(RpcError::from(error))),
+                Err(error) => return Some(Err(admission_error(error.into()))),
             }
         } else {
             None
@@ -1510,7 +1563,7 @@ impl Connection {
                         result = async {
                             // A line the user ended has no idle to wait for:
                             // the answer is the end itself ([#2227]).
-                            if session.ended_head(&branch).is_some() {
+                            if ended_head(&session, &branch).unwrap_or(None).is_some() {
                                 return Err(RpcError::from(
                                     dim_agent_runtime::AgentError::BranchEnded(branch.clone()),
                                 ));
@@ -1679,7 +1732,7 @@ impl Connection {
                 {
                     continue;
                 }
-                let running = session.branches().iter().any(|branch| {
+                let running = lines(&session).unwrap_or_default().iter().any(|branch| {
                     AgentIndex::host_line(&host, session.id(), &branch.id)
                         .and_then(|line| line.context().state())
                         .is_ok_and(|state| state.running)
@@ -2270,6 +2323,7 @@ impl Connection {
                 origin,
                 params.worktree,
                 &self.closed,
+                None,
             )
             .await?;
         if startup_admission.is_some() || source.is_some() {

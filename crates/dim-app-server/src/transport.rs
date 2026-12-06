@@ -721,6 +721,7 @@ async fn run_connection(
                                             "session.turn.get.inputId",
                                             "session.input.pending.blockPresence",
                                             "session.submit",
+                                            "session.submit.webSearch",
                                             "session.stop",
                                             "session.keys",
                                             "session.input_lookup",
@@ -753,6 +754,7 @@ async fn run_connection(
                                             features.extend([
                                                 "session.history.display",
                                                 "session.history.detail",
+                                                dim_agent_types::MCP_IDENTITY_FEATURE,
                                             ]);
                                         }
                                         if trusted {
@@ -819,6 +821,10 @@ async fn run_connection(
                     connection
                         .version
                         .set(params.protocol_version)
+                        .expect("first handshake");
+                    connection
+                        .features
+                        .set(params.features)
                         .expect("first handshake");
                     hello = true;
                 }

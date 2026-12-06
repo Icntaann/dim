@@ -10,7 +10,9 @@
 use std::sync::Arc;
 
 use crate::model::shell::ShellRun;
-use crate::model::view::{CompactionPartSize, CompactionState, RowKind, RowTone, ViewRow};
+use crate::model::view::{
+    CompactionPartSize, CompactionState, PlanRecovery, RowKind, RowTone, ViewRow,
+};
 use crate::ui::transcript::tool_group::{Detail, ToolGroup, project_group};
 
 /// Which runtime block a hook row names: the two say different things and no
@@ -87,6 +89,7 @@ pub enum Block {
     Error {
         text: String,
         details: Option<crate::model::view::FailureDetail>,
+        plan_links: Vec<(&'static str, String)>,
         reportable: bool,
         expanded: bool,
     },
@@ -115,7 +118,12 @@ pub enum Block {
 ///
 /// Assistant text is not projected here: a finished answer may already be
 /// laid out by the stream planner, which the caller decides.
-pub fn project_row(rows: &[Arc<ViewRow>], index: usize, detail: Detail) -> Block {
+pub fn project_row(
+    rows: &[Arc<ViewRow>],
+    index: usize,
+    detail: Detail,
+    issuer: Option<&str>,
+) -> Block {
     let row = &rows[index];
     if let Some(id) = &row.line {
         return Block::Line {
@@ -180,6 +188,11 @@ pub fn project_row(rows: &[Arc<ViewRow>], index: usize, detail: Detail) -> Block
         RowKind::Error => Block::Error {
             text: row.text.clone(),
             details: row.failure.clone(),
+            plan_links: row
+                .failure
+                .as_ref()
+                .and_then(|failure| failure.plan_recovery)
+                .map_or_else(Vec::new, |plan| plan_links(plan, issuer)),
             reportable: row.reportable,
             expanded: detail != Detail::Collapsed,
         },
@@ -196,6 +209,60 @@ pub fn project_row(rows: &[Arc<ViewRow>], index: usize, detail: Detail) -> Block
             },
         },
     }
+}
+
+pub(crate) fn plan_links(plan: PlanRecovery, issuer: Option<&str>) -> Vec<(&'static str, String)> {
+    let entries: &[(&str, &str, &str)] = match plan {
+        PlanRecovery::Exhausted => &[
+            (
+                "Buy top-up pack",
+                "DIMCODE_ACCOUNT_PLAN_URL",
+                "subscription",
+            ),
+            ("Upgrade plan", "DIMCODE_ACCOUNT_PRICING_URL", "pricing"),
+        ],
+        PlanRecovery::Expired => &[
+            (
+                "Renew current plan",
+                "DIMCODE_ACCOUNT_PLAN_URL",
+                "subscription",
+            ),
+            (
+                "Choose another plan",
+                "DIMCODE_ACCOUNT_PRICING_URL",
+                "pricing",
+            ),
+        ],
+        PlanRecovery::NoSubscription => &[(
+            "Subscribe to a plan",
+            "DIMCODE_ACCOUNT_PRICING_URL",
+            "pricing",
+        )],
+        PlanRecovery::RenewOrUpgrade => {
+            &[("Renew / upgrade", "DIMCODE_ACCOUNT_PRICING_URL", "pricing")]
+        }
+    };
+    let issuer = issuer
+        .unwrap_or_else(|| crate::login::account_directory())
+        .trim_end_matches('/');
+    entries
+        .iter()
+        .map(|&(label, env, page)| {
+            let url = std::env::var(env)
+                .ok()
+                .and_then(|value| {
+                    let value = value.trim();
+                    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                        return None;
+                    }
+                    let url = url::Url::parse(value).ok()?;
+                    (matches!(url.scheme(), "http" | "https") && url.host().is_some())
+                        .then(|| url.into())
+                })
+                .unwrap_or_else(|| format!("{issuer}/console/{page}"));
+            (label, url)
+        })
+        .collect()
 }
 
 /// Whether the call at `index` opens a group: the calls of one model
@@ -240,8 +307,10 @@ mod tests {
             provisional_id: None,
             kind,
             text: text.into(),
+            text_revision: 0,
             display: None,
             streaming: false,
+            replaceable: false,
             elapsed_ms: None,
             tone: None,
             call_id: None,
@@ -267,7 +336,7 @@ mod tests {
     #[test]
     fn unknown_and_streaming_rows_draw_as_muted_status() {
         for kind in [RowKind::Other, RowKind::StreamingAssistant, RowKind::Status] {
-            let block = project_row(&shared(&[row(kind, "x")]), 0, Detail::Collapsed);
+            let block = project_row(&shared(&[row(kind, "x")]), 0, Detail::Collapsed, None);
             assert!(matches!(
                 block,
                 Block::Status {
@@ -283,7 +352,7 @@ mod tests {
         let mut warn = row(RowKind::Status, "x");
         warn.tone = Some(RowTone::Warning);
         assert!(matches!(
-            project_row(&shared(&[warn]), 0, Detail::Collapsed),
+            project_row(&shared(&[warn]), 0, Detail::Collapsed, None),
             Block::Status {
                 tone: Tone::Warning,
                 ..
@@ -309,7 +378,7 @@ mod tests {
     /// The committed text of a transcript's first group, as the terminal shows it.
     fn drawn(rows: &[ViewRow], detail: Detail, width: usize) -> Vec<String> {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
-        let Block::ToolGroup(group) = project_row(&shared(rows), 0, detail) else {
+        let Block::ToolGroup(group) = project_row(&shared(rows), 0, detail, None) else {
             panic!("not a group");
         };
         render_group(&group, width, &theme.palette, crate::ui::text::RUNNING_MARK)
@@ -318,6 +387,38 @@ mod tests {
                 let mut out = String::new();
                 let mut skip = false;
                 for c in r.chars() {
+                    match (skip, c) {
+                        (false, '\x1b') => skip = true,
+                        (true, 'm') => skip = false,
+                        (false, c) => out.push(c),
+                        _ => {}
+                    }
+                }
+                out
+            })
+            .collect()
+    }
+
+    /// The same group as fullscreen projects it, with its disclosure arrows.
+    fn drawn_fullscreen(rows: &[ViewRow], detail: Detail, width: usize) -> Vec<String> {
+        let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
+        let rows: Vec<&ViewRow> = rows.iter().collect();
+        let group =
+            crate::ui::transcript::tool_group::project_fullscreen_group(&rows, detail, None);
+        plain(render_group(
+            &group,
+            width,
+            &theme.palette,
+            crate::ui::text::RUNNING_MARK,
+        ))
+    }
+
+    fn plain(rows: Vec<String>) -> Vec<String> {
+        rows.iter()
+            .map(|row| {
+                let mut out = String::new();
+                let mut skip = false;
+                for c in row.chars() {
                     match (skip, c) {
                         (false, '\x1b') => skip = true,
                         (true, 'm') => skip = false,
@@ -418,11 +519,148 @@ mod tests {
     }
 
     #[test]
+    fn a_single_command_shows_its_title_on_the_header_and_summary_row() {
+        let mut rows = [call(
+            "exec",
+            json!({"command": "cargo check -p dim-cli", "title": "Check the CLI"}),
+            Some("ok"),
+        )];
+        assert_eq!(
+            drawn(&rows, Detail::Collapsed, 80),
+            ["✓ Check the CLI · cargo"]
+        );
+        assert_eq!(
+            drawn(&rows, Detail::Summary, 80),
+            ["✓ Ran 1 command", "  ✓ Exec · Check the CLI"]
+        );
+        assert_eq!(
+            drawn(&rows, Detail::Expanded, 80),
+            ["✓ Check the CLI", "  $ cargo check -p dim-cli", "    ok"]
+        );
+        rows[0].pending = true;
+        assert_eq!(
+            drawn(&rows, Detail::Collapsed, 80),
+            ["· Check the CLI · cargo"]
+        );
+    }
+
+    #[test]
+    fn a_single_command_title_leads_the_fullscreen_headers() {
+        let rows = [call(
+            "exec",
+            json!({"command": "cargo test -p dim-cli --lib", "title": "Run CLI tests"}),
+            Some("ok"),
+        )];
+        assert_eq!(
+            drawn_fullscreen(&rows, Detail::Collapsed, 80),
+            ["▸ ✓ Run CLI tests"]
+        );
+        let expanded = drawn_fullscreen(&rows, Detail::Expanded, 80);
+        assert_eq!(expanded[0], "▾ ✓ Run CLI tests");
+        assert!(
+            expanded[1].contains("$ cargo test -p dim-cli --lib"),
+            "{expanded:?}"
+        );
+    }
+
+    #[test]
+    fn a_command_title_keeps_its_case() {
+        let rows = [call(
+            "exec",
+            json!({"command": "cargo check", "title": "check CLI"}),
+            Some("ok"),
+        )];
+        assert_eq!(drawn(&rows, Detail::Collapsed, 80), ["✓ check CLI · cargo"]);
+        assert_eq!(drawn(&rows, Detail::Expanded, 80)[0], "✓ check CLI");
+        assert_eq!(
+            drawn_fullscreen(&rows, Detail::Collapsed, 80),
+            ["▸ ✓ check CLI"]
+        );
+    }
+
+    #[test]
+    fn a_mixed_batch_keeps_its_header_when_a_command_has_a_title() {
+        let rows = [
+            call(
+                "exec",
+                json!({"command": "cargo check -p dim-cli"}),
+                Some("ok"),
+            ),
+            call("read", json!({"path": "Cargo.toml"}), Some("manifest")),
+        ];
+        let mut titled = rows.clone();
+        titled[0].tool_input = Some(json!({
+            "command": "cargo check -p dim-cli",
+            "title": "Check the CLI"
+        }));
+        let collapsed = drawn(&rows, Detail::Collapsed, 100);
+        assert_eq!(collapsed, ["✓ Ran 1 command, read 1 file · cargo"]);
+        assert_eq!(drawn(&titled, Detail::Collapsed, 100), collapsed);
+        for detail in [Detail::Summary, Detail::Expanded] {
+            assert_eq!(drawn(&titled, detail, 100)[0], drawn(&rows, detail, 100)[0]);
+        }
+    }
+
+    #[test]
+    fn a_title_shows_only_its_first_line_and_a_blank_title_falls_back() {
+        let titled = [call(
+            "exec",
+            json!({"command": "npm test", "title": "\n  Run the tests  \nand then some"}),
+            Some("ok"),
+        )];
+        assert_eq!(
+            drawn(&titled, Detail::Collapsed, 80),
+            ["✓ Run the tests · npm"]
+        );
+        assert_eq!(drawn(&titled, Detail::Expanded, 80)[0], "✓ Run the tests");
+        assert_eq!(
+            drawn(&titled, Detail::Summary, 80)[1],
+            "  ✓ Exec · Run the tests"
+        );
+
+        let blank = [call(
+            "exec",
+            json!({"command": "npm test", "title": " \n\t "}),
+            Some("ok"),
+        )];
+        assert_eq!(
+            drawn(&blank, Detail::Collapsed, 80),
+            ["✓ Ran 1 command · npm"]
+        );
+        assert_eq!(
+            drawn(&blank, Detail::Summary, 80),
+            ["✓ Ran 1 command", "  ✓ Exec · npm test"]
+        );
+    }
+
+    #[test]
+    fn a_group_of_several_commands_keeps_its_program_names() {
+        let rows = [
+            call(
+                "exec",
+                json!({"command": "npm test", "title": "Run the tests"}),
+                Some("ok"),
+            ),
+            call(
+                "bash",
+                json!({"command": "npm run build", "title": "Build the app"}),
+                Some("ok"),
+            ),
+        ];
+        assert_eq!(
+            drawn(&rows, Detail::Collapsed, 80),
+            ["✓ Ran 2 commands · npm ×2"]
+        );
+        assert_eq!(drawn(&rows, Detail::Summary, 80)[0], "✓ Ran 2 commands");
+    }
+
+    #[test]
     fn a_call_waiting_on_approval_keeps_its_group_running() {
         let mut parked = call("bash", json!({ "command": "rm x" }), None);
         parked.pending = true;
         parked.parked = true;
-        let Block::ToolGroup(group) = project_row(&shared(&[parked]), 0, Detail::Collapsed) else {
+        let Block::ToolGroup(group) = project_row(&shared(&[parked]), 0, Detail::Collapsed, None)
+        else {
             panic!("not a group");
         };
         assert_eq!(group.state, State::Running);
@@ -555,7 +793,7 @@ mod tests {
             json!({"command":"echo output", "path":"file.txt"}),
             Some(attack),
         )]);
-        let Block::ToolGroup(group) = project_row(&rows, 0, Detail::Expanded) else {
+        let Block::ToolGroup(group) = project_row(&rows, 0, Detail::Expanded, None) else {
             panic!("tool group")
         };
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
@@ -851,7 +1089,7 @@ mod tests {
                 compaction_rows(&rows, Detail::Expanded),
                 [
                     "✓ Context compacted",
-                    "▎ The cache lock moved into a RwLock.",
+                    "│ The cache lock moved into a RwLock.",
                 ]
             );
             for detail in [Detail::Collapsed, Detail::Summary] {
@@ -892,7 +1130,7 @@ mod tests {
                 let rendered = compaction_rows(&shared(&[completed]), Detail::Expanded);
                 let body = rendered[1..]
                     .iter()
-                    .map(|line| line.trim_start_matches("▎ "))
+                    .map(|line| line.trim_start_matches("│ "))
                     .collect::<Vec<_>>()
                     .join(" ");
                 assert_eq!(body, expected);
@@ -904,7 +1142,7 @@ mod tests {
     fn compaction_rows(rows: &[Arc<ViewRow>], detail: Detail) -> Vec<String> {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
         let markdown = MarkdownRenderer::new(&theme);
-        let block = project_row(rows, 0, detail);
+        let block = project_row(rows, 0, detail, None);
         render_block(&block, 60, &theme.palette, &markdown, false)
             .iter()
             .map(|row| {

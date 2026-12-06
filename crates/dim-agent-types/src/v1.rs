@@ -557,6 +557,8 @@ impl<'a> EventRef<'a> {
                     | crate::EventKind::ContextCompact(_)
                     | crate::EventKind::ContextCompactionStart(_)
                     | crate::EventKind::ContextCompaction(_)
+                    | crate::EventKind::ProviderTool(_)
+                    | crate::EventKind::Source(_)
                     // Extension events reach only a dynamic protocol (ADR 001).
                     | crate::EventKind::Extension(_)
             )
@@ -724,10 +726,7 @@ impl Serialize for KindRef<'_> {
                 .user
                 .iter()
                 .flat_map(|user| &user.content)
-                .filter_map(|block| match block {
-                    crate::ContentBlock::Text { text } => Some(text.as_str()),
-                    crate::ContentBlock::Image { .. } => None,
-                })
+                .filter_map(crate::ContentBlock::text)
                 .collect::<String>();
             Tagged {
                 event_type: "input",
@@ -867,6 +866,9 @@ impl Serialize for SharedEvent {
 
 fn strip_continuation(messages: &mut serde_json::Value) {
     for message in messages.as_array_mut().into_iter().flatten() {
+        if let Some(message) = message.as_object_mut() {
+            message.remove("response_output");
+        }
         for part in message["content"].as_array_mut().into_iter().flatten() {
             if let Some(part) = part.as_object_mut() {
                 part.remove("providerMetadata");

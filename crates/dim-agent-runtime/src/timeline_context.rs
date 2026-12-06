@@ -51,7 +51,7 @@ pub struct BranchRuntime {
     stop: CancellationToken,
     tasks: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
     /// The sequence of the line's committed `branch/end`, 0 before it.
-    ended: AtomicU64,
+    ended: Arc<AtomicU64>,
     /// Serializes stop and close.
     control: AsyncMutex<()>,
     close: CloseOnce,
@@ -126,7 +126,11 @@ impl BranchRuntime {
                 || vec![self.view.id],
             )
             .await
-            .unwrap_or_else(|| Err(AgentError::Build("branch opening timed out".into())))
+            .unwrap_or_else(|| {
+                Err(AgentError::Build(
+                    "branch opening timed out during opening dispatch".into(),
+                ))
+            })
     }
 
     /// Starts dispatch once every capability of the subtree is Active.
@@ -145,6 +149,7 @@ impl BranchRuntime {
         scope: BranchScope,
         timeline: Timeline,
         dispatcher: Dispatcher,
+        ended: Arc<AtomicU64>,
         lifecycle: BranchLifecycle,
         opening: BranchOpening,
         faults: FaultReporter,
@@ -168,7 +173,7 @@ impl BranchRuntime {
             opening,
             changed: watch::channel(()).0,
             failure: Mutex::new(None),
-            ended: AtomicU64::new(0),
+            ended,
             stop: CancellationToken::new(),
             tasks: Mutex::new(None),
             control: AsyncMutex::new(()),
@@ -307,14 +312,15 @@ impl BranchRuntime {
                 ..BranchStatus::default()
             });
         }
-        let phase = match self.loop_state() {
-            Ok(state) => state.state().phase,
-            Err(_) if lifecycle == BranchPhase::Closing => LoopPhase::Idle,
+        let snapshot = match self.loop_state() {
+            Ok(state) => state.state(),
+            Err(_) if lifecycle == BranchPhase::Closing => LoopSnapshot::default(),
             Err(error) => return Err(error),
         };
         Ok(BranchStatus {
-            running: phase != LoopPhase::Idle,
-            stopping: phase == LoopPhase::Stopping,
+            running: snapshot.phase != LoopPhase::Idle,
+            stopping: snapshot.phase == LoopPhase::Stopping,
+            turn_id: snapshot.turn_id,
             closed: false,
             failure,
         })

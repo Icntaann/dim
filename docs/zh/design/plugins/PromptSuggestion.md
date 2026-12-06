@@ -13,7 +13,7 @@ PromptSuggestion 提示用户接下来可能发送的消息。当一个看到某
 | 部件 | 作用域 | 它拥有的状态 | 依赖 | 提供 |
 | --- | --- | --- | --- | --- |
 | `PromptSuggestionSettings` | 进程（App Server） | `prompt-suggestion` Settings 来源 | `P:Settings` | `P:PromptSuggestionSettingsHost` |
-| `PromptSuggestion` | Session | 最近完成轮次的请求与内容、在途请求、正在显示的提示、未采用计数 | `S:SessionIdentity`、`S:SessionConfig`、`S:SessionLifecycle`、`S:SessionMethods`、`S:TreeCommands`、`P:ModelHost`、产品 process 模型模式下的 `P:ProviderConnectionResolver`，以及装配绑定时的 `P:PromptSuggestionSettingsHost` | 通过 `sessionMethods` 提供 `session.suggestion` |
+| `PromptSuggestion` | Session | 最近完成轮次的请求与内容、在途请求、正在显示的提示、未采用计数 | `S:SessionIdentity`、`S:SessionConfig`、`S:SessionLifecycle`、`S:SessionMethods`、`S:TimelineTree`、`P:ModelHost`、产品 process 模型模式下的 `P:ProviderConnectionResolver`，以及装配绑定时的 `P:PromptSuggestionSettingsHost` | 通过 `sessionMethods` 提供 `session.suggestion` |
 
 进程部件在本 daemon 其他业务来源所在的位置声明该来源，与 `ExecutionSettings`、`ModelLog` 并列；该来源是各 Session 共用的进程状态，所以不是 Session 部件（[ADR 002 D1](../../adr/002-plugin-scope.md)）。Session 部件在每次决策时通过宿主端口读取该来源（[ADR 002 D4](../../adr/002-plugin-scope.md)）：修改 `enabled` 或 `maxChars` 从不重载任何部件。
 
@@ -115,7 +115,7 @@ pub fn suggestion_request(
 | --- | --- |
 | 克隆 | 该轮最后一次 `ModelCall` 的 `request`，`provider_id`、`model_id`、`capability_snapshot`、`system`、`tools`、每一条更早的消息和整个 `config` 都保持不变 |
 | 追加 | `Message { role: Assistant, content: Parts(content.clone()) }`，与 history 构造已完成输出的消息完全一致，然后 `Message::text(User, instruction)` |
-| 身份 | `metadata.turnId` 与 `metadata.extensions.requestId` 加 `/suggestion` 后缀，使模型记录把建议与该轮调用区分开；`metadata` 的其他成员不变 |
+| 身份 | `metadata.turnId` 与 `metadata.extensions.requestId` 加 `/suggestion` 后缀，使模型记录把建议与该轮调用区分开；已结束回合的一轮性 provider web search 开关被清掉，因为它随 `turn/end` 结束、建议不是该回合的请求；`metadata` 的其他成员不变 |
 | 不变 | `max_tokens`、推理、工具选择、service tier 及其他所有配置成员 |
 
 配置保持原样，包括 `max_tokens`：输出由 §6 的读取器（一旦回复不可能再被提供就停止）以及 30 秒截止来限制，而不是按请求上限。每个配置成员至少在一种协议上参与缓存键，或被另一种约束（Anthropic 要求输出上限大于思考预算），改掉任何一个都会使克隆请求失去意义。
@@ -134,7 +134,7 @@ You predict the next message the user will send in this conversation. Reply with
 
 模型看到的对话与它最后一次看到时相同，然后是它自己的助手回答，再是指令：正是下一次真实轮次的形状，只是用指令占住用户真正下一条消息的位置。对话中途的 system 消息在各协议上不可移植，也会破坏这一形状。
 
-流一直读到结束，除非回复按 §6 的规则不可能再被提供；随后丢弃流，即取消请求。工具调用、错误或取消都表示不提供提示。整个请求受 30 秒截止约束。
+流一直读到结束，除非回复按 §6 的规则不可能再被提供；随后丢弃流，即取消请求。工具调用（包括 provider 执行的调用）、错误或取消都表示不提供提示。整个请求受 30 秒截止约束。
 
 回复按下表顺序校验；任一项失败都以 `invalid` 清除，且不重试：
 
@@ -305,7 +305,7 @@ CLI 只在看到该轮 `turn/end` 为 `Completed` 之后、且输入框为空、
 | `ModelHost` | `invoke` | async | `{request, connection, cancel}` | `ModelChunk` 流 |
 | `ProviderConnectionResolver` | `resolve` | async | `{request, cancel}` | `{connection, failurePolicy, recovery}`（仅 process 模型；本地模型发送 `ModelConnection::Local`，其装配用 `install_local` 而不是 `install` 装载该部件） |
 | `SessionMethods` | `register` | sync | 命名空间 `session.suggestion`，两个声明 | 登记随该部件的代结束 |
-| `TreeCommands` | `get` | sync | `main` | 分支，上下文门读取其 `ContextPreparation::usage` |
+| `TimelineTree` | `get` | sync | `main` | 分支，上下文门读取其 `ContextPreparation::usage` |
 | Session 广播 | `session/{sessionId}` 上的记录 | 总线事件 | - | `Event {branchId, event}`、`Notice`、`Fence`、`Closed` |
 | Settings 来源 `prompt-suggestion` | `read` | async | 用户作用域 | `{enabled, maxChars}` |
 

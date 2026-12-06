@@ -1,10 +1,10 @@
 use crate::{
-    evidence::{ErrorReference, Snapshot},
+    evidence::{ErrorReference, Snapshot, valid_client_label},
     render::{self, InstructionsStatus, Reviewed},
 };
 use dim_agent_capabilities::{
     methods::{Caller, Interruption, MethodCall, MethodDecl, MethodTable, RpcError, params, reply},
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{SessionHold, SessionLifecycle};
 use dim_agent_types::ModelId;
@@ -29,8 +29,10 @@ const DRAFT_LIMIT: usize = 16;
 const INPUT_LIMIT: usize = 1024;
 
 pub(super) struct Session {
+    pub(super) id: String,
+    pub(super) home: String,
     pub(super) lifecycle: Arc<SessionLifecycle>,
-    pub(super) tree: Arc<TreeCommands>,
+    pub(super) tree: Arc<TimelineTree>,
 }
 
 pub(super) fn register(
@@ -116,9 +118,10 @@ struct GenerationRun {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Prepare {
     error: Option<ErrorReference>,
+    client_version: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -134,6 +137,7 @@ struct PlanRequest {
     report_id: Uuid,
     generation: Generation,
     redact: bool,
+    include_conversation: Option<bool>,
     instructions: Option<String>,
 }
 
@@ -144,17 +148,23 @@ struct Plan {
     evidence: Reviewed,
     instructions_status: InstructionsStatus,
     generation: Generation,
+    #[serde(flatten)]
+    rendered: render::Rendered,
 }
 
 impl Plan {
-    fn local(snapshot: &Snapshot, redact: bool, instructions: &str) -> Self {
-        let (evidence, instructions_status) = render::review(snapshot, redact, instructions);
-        Self {
+    fn local(
+        evidence: Reviewed,
+        instructions_status: InstructionsStatus,
+    ) -> Result<Self, RpcError> {
+        let rendered = evidence.render()?;
+        Ok(Self {
             plan_id: Uuid::new_v4(),
             evidence,
             instructions_status,
             generation: Generation::Local,
-        }
+            rendered,
+        })
     }
 }
 
@@ -200,7 +210,7 @@ impl Reports {
 
         match method.rsplit('.').next() {
             Some("prepare") => self.prepare(caller, value).await,
-            Some("plan") => self.plan(caller.id(), value).await,
+            Some("plan") => self.plan(caller.id(), value),
             Some("generate") => self.generate(caller.id(), params(value)?),
             Some("cancel") => self.cancel(caller.id(), params(value)?),
             _ => unreachable!("registered report method"),
@@ -216,14 +226,27 @@ impl Reports {
         {
             return Err(RpcError::invalid("Observed error exceeds 1 KiB"));
         }
-        let Prepare { error } = params(value)?;
-        let tree = self.session.as_ref().map(|session| &*session.tree);
-        let (snapshot, default_model) = match (tree, error) {
-            (_, Some(error)) => error.capture(tree).await?,
-            (Some(tree), None) => Snapshot::capture_session(tree).await,
+        let Prepare {
+            error,
+            client_version,
+        } = params(value)?;
+        if let Some(label) = &client_version
+            && !valid_client_label(label)
+        {
+            return Err(RpcError::invalid("Invalid client version"));
+        }
+        if error.is_some() && client_version.is_some() {
+            return Err(RpcError::invalid(
+                "Client version belongs to the observed error",
+            ));
+        }
+        let (snapshot, default_model) = match (&self.session, error) {
+            (session, Some(error)) => error.capture(session.as_ref().map(|s| &*s.tree)).await?,
+            (Some(session), None) => Snapshot::capture_session(session, client_version).await,
             (None, None) => return Err(RpcError::invalid("Expected an observed error")),
         };
-        let plan = Plan::local(&snapshot, true, "");
+        let (evidence, status) = render::review(&snapshot, true, false, "");
+        let plan = Plan::local(evidence, status)?;
         let id = Uuid::new_v4();
         let mut answer = json!({"reportId": id, "plan": plan});
         if let Some(default_model) = default_model {
@@ -279,7 +302,7 @@ impl Reports {
         Ok(answer)
     }
 
-    async fn plan(&self, caller: &str, value: Value) -> Result<Value, RpcError> {
+    fn plan(&self, caller: &str, value: Value) -> Result<Value, RpcError> {
         if let Some(model) = value
             .pointer("/generation/model")
             .and_then(Value::as_object)
@@ -301,37 +324,18 @@ impl Reports {
                 "Model-assisted reports are unavailable",
             ));
         }
-        let (mut plan, through, branch, previous) = {
-            let mut drafts = self.drafts.lock().unwrap();
-            let draft = get(&mut drafts, caller, request.report_id)?;
-            if draft.running.is_some() {
-                return Err(busy());
-            }
-            (
-                Plan::local(&draft.snapshot, request.redact, instructions),
-                draft.snapshot.conversation_through,
-                draft.snapshot.branch.clone(),
-                draft.plan.as_ref().map(|plan| plan.plan_id),
-            )
-        };
-        if !request.redact
-            && plan.evidence.includes_timeline()
-            && let (Some(session), Some(through), Some(branch)) = (&self.session, through, branch)
-        {
-            plan.evidence.conversation =
-                crate::evidence::capture_conversation(&session.tree, &branch, through).await;
-        }
         let mut drafts = self.drafts.lock().unwrap();
         let draft = get(&mut drafts, caller, request.report_id)?;
         if draft.running.is_some() {
             return Err(busy());
         }
-        if draft.plan.as_ref().map(|plan| plan.plan_id) != previous {
-            return Err(RpcError::service(
-                "report_plan_stale",
-                "The report plan has changed or was consumed",
-            ));
-        }
+        let (evidence, status) = render::review(
+            &draft.snapshot,
+            request.redact,
+            request.include_conversation.unwrap_or(!request.redact),
+            instructions,
+        );
+        let plan = Plan::local(evidence, status)?;
         let response = reply(&plan)?;
         draft.plan = Some(plan);
         Ok(response)
@@ -359,7 +363,7 @@ impl Reports {
             });
             plan
         };
-        let response = plan.evidence.generate();
+        let response = plan.rendered.generate();
         let mut drafts = self.drafts.lock().unwrap();
         let draft = get(&mut drafts, caller, request.report_id)?;
         let run = draft

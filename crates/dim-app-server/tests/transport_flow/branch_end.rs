@@ -1,4 +1,5 @@
 use super::*;
+use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TreeTestExt};
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
 use dim_agent_types::{BranchSource, InputMode};
@@ -149,9 +150,12 @@ async fn read_both_sides(config: ServerConfig) {
     assert_eq!(pinned["result"]["nextAfter"], cutoff);
     assert_eq!(pinned["result"], racing["result"]);
     let tree = session
-        .session_service::<dim_agent_capabilities::timeline_tree::TreeCommands>()
+        .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()
         .unwrap();
-    let facts = tree.page(child.clone(), 0, 256, through).await.unwrap();
+    let facts = tree
+        .line_page(child.clone(), 0, 256, through)
+        .await
+        .unwrap();
     if native {
         assert!(
             facts.iter().any(|event| matches!(&event.kind,
@@ -160,7 +164,7 @@ async fn read_both_sides(config: ServerConfig) {
         );
     }
     assert!(matches!(
-        tree.page(child.clone(), 0, 256, through + 1).await,
+        tree.line_page(child.clone(), 0, 256, through + 1).await,
         Err(dim_agent_runtime::AgentError::InvalidInput(_))
     ));
     assert!(

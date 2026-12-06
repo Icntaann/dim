@@ -410,7 +410,7 @@ async fn indexed_pending_sets_keep_old_pages_and_do_not_read_closed_or_other_gro
                 let connection = Connection::open(&database.0).unwrap();
                 drop_v40(&connection);
                 without_automation_origin(&connection);
-                connection.execute_batch("DROP TABLE timeline_array_elements; DROP TABLE timeline_member_roots; DROP TABLE timeline_member_origins; DROP TABLE timeline_member_terminals; DROP TABLE timeline_member_nodes; DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 36)); INSERT INTO agent_store_format VALUES (36);").unwrap();
+                connection.execute_batch("DROP TABLE timeline_array_elements; DROP TABLE timeline_member_roots; DROP TABLE timeline_member_origins; DROP TABLE timeline_member_terminals; DROP TABLE timeline_member_nodes; DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 36)); INSERT INTO agent_store_format VALUES (36);").unwrap();
                 for sql in V36_ADDITIONS
                     .iter()
                     .filter(|sql| sql.starts_with("CREATE INDEX "))
@@ -829,7 +829,7 @@ async fn notifications_preserve_original_close_boundaries_tails_and_task_identit
             if !resume {
                 connection.execute_batch("DROP INDEX timeline_events_branch_interrupts; DELETE FROM timeline_member_roots WHERE index_id IN ('approval/v1','collaboration-delivery/v1','exec-wake/v1'); DELETE FROM timeline_member_origins WHERE index_id IN ('approval/v1','collaboration-delivery/v1','exec-wake/v1') OR index_id='exec/v1'; DELETE FROM timeline_member_terminals WHERE index_id IN ('approval/v1','collaboration-delivery/v1','exec-wake/v1');").unwrap();
             }
-            connection.execute_batch(&format!("DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {source})); INSERT INTO agent_store_format VALUES({source});")).unwrap();
+            connection.execute_batch(&format!("DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {source})); INSERT INTO agent_store_format VALUES({source});")).unwrap();
             if broken {
                 connection.execute("UPDATE timeline_events SET body=json_set(body,'$.record.event.data.task_id',json('[{}]')) WHERE session_id='external' AND sequence=13", []).unwrap();
             }

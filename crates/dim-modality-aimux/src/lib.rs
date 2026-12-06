@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
-use vendor::Operation;
+use vendor::{Binding, Operation, Package};
 
 /// How long a video job may run before its task fails.
 ///
@@ -99,16 +99,6 @@ impl MediaAdapter {
             jobs: Mutex::new(HashMap::new()),
         }
     }
-    /// The vendor of a model's provider, or `unavailable` for a created
-    /// provider this build has no row for.
-    fn vendor(&self, model: &ModelId) -> Result<&'static vendor::Vendor, AdapterError> {
-        vendor::vendor(&model.provider_id).ok_or_else(|| {
-            AdapterError::unavailable(format!(
-                "No adapter row serves the provider `{}`",
-                model.provider_id
-            ))
-        })
-    }
     /// Holds a blocking job until its `wait`, within the bounds above.
     fn keep(&self, job: Job, now: Instant) {
         let mut jobs = self.jobs.lock().unwrap();
@@ -138,7 +128,18 @@ impl ModalityAdapter for MediaAdapter {
         true
     }
 
-    fn operations(&self, model: &ModelId) -> Vec<AdapterOperation> {
+    fn categories(&self) -> Vec<String> {
+        ["image", "video", "speech", "realtime"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn operations(
+        &self,
+        model: &ModelId,
+        protocol: Option<dim_agent_types::ModelProtocol>,
+    ) -> Vec<AdapterOperation> {
         // The relay speaks the openai-realtime protocol a catalog entry
         // declares; the connection carries the base URL, headers and proxy,
         // so any provider with such an entry opens through it (A.2).
@@ -147,22 +148,87 @@ impl ModalityAdapter for MediaAdapter {
             operation: "voice".to_owned(),
             params_schema: realtime_schema(),
         }];
-        let Some(vendor) = vendor::vendor(&model.provider_id) else {
+        let provider_id = model.provider_id.as_str();
+        if let Some(vendor) = vendor::vendor(provider_id) {
+            // The row's kinds decide which operations are enumerated at all;
+            // the same `vendor::binding` submit and wait resolve then decides
+            // each one per model, so a model the row does not serve — a
+            // minimax row's legacy ids — is never listed as available.
+            let edit =
+                match vendor::binding(provider_id, &model.model_id, protocol, Operation::Image) {
+                    Ok(binding) => media::serves_edit(&binding, &model.model_id),
+                    Err(_) => false,
+                };
+            for (kind, category, operation) in vendor.statements(edit) {
+                let Ok(binding) = vendor::binding(provider_id, &model.model_id, protocol, kind)
+                else {
+                    continue;
+                };
+                operations.push(AdapterOperation {
+                    category: category.to_owned(),
+                    operation: operation.to_owned(),
+                    params_schema: schema_for(&binding, &model.model_id, kind, operation),
+                });
+            }
             return operations;
-        };
-        let edit = media::serves_edit(vendor, &model.model_id);
-        for (kind, category, operation) in vendor.statements(edit) {
-            let schema = match (kind, operation) {
-                (Operation::Image, "edit") => image_edit_schema(),
-                (Operation::Image, _) => image_generate_schema(),
-                (Operation::Video, _) => video_schema(),
-                (Operation::Speech, _) => speech_schema(),
-                (Operation::Transcription, _) => transcription_schema(),
-            };
+        }
+        // A rowless provider — a created one's UUID, or the Dim account
+        // relay — answers what its protocol family serves (Modality A.2),
+        // in the same order a vendor row's statements list.
+        if let Ok(binding) =
+            vendor::binding(provider_id, &model.model_id, protocol, Operation::Image)
+        {
             operations.push(AdapterOperation {
-                category: category.to_owned(),
-                operation: operation.to_owned(),
-                params_schema: schema,
+                category: "image".to_owned(),
+                operation: "generate".to_owned(),
+                params_schema: schema_for(&binding, &model.model_id, Operation::Image, "generate"),
+            });
+            if media::serves_edit(&binding, &model.model_id) {
+                operations.push(AdapterOperation {
+                    category: "image".to_owned(),
+                    operation: "edit".to_owned(),
+                    params_schema: schema_for(&binding, &model.model_id, Operation::Image, "edit"),
+                });
+            }
+        }
+        if let Ok(binding) =
+            vendor::binding(provider_id, &model.model_id, protocol, Operation::Video)
+        {
+            operations.push(AdapterOperation {
+                category: "video".to_owned(),
+                operation: "generate".to_owned(),
+                params_schema: schema_for(&binding, &model.model_id, Operation::Video, "generate"),
+            });
+        }
+        if let Ok(binding) =
+            vendor::binding(provider_id, &model.model_id, protocol, Operation::Speech)
+        {
+            operations.push(AdapterOperation {
+                category: "speech".to_owned(),
+                operation: "synthesize".to_owned(),
+                params_schema: schema_for(
+                    &binding,
+                    &model.model_id,
+                    Operation::Speech,
+                    "synthesize",
+                ),
+            });
+        }
+        if let Ok(binding) = vendor::binding(
+            provider_id,
+            &model.model_id,
+            protocol,
+            Operation::Transcription,
+        ) {
+            operations.push(AdapterOperation {
+                category: "speech".to_owned(),
+                operation: "transcribe".to_owned(),
+                params_schema: schema_for(
+                    &binding,
+                    &model.model_id,
+                    Operation::Transcription,
+                    "transcribe",
+                ),
             });
         }
         operations
@@ -175,27 +241,35 @@ impl ModalityAdapter for MediaAdapter {
         cancel: CancellationToken,
     ) -> AdapterFuture<'_, Submitted> {
         Box::pin(async move {
-            let vendor = self.vendor(&job.model)?;
             let kind = kind_of(&job)?;
-            if !vendor.kinds.serves(kind) {
-                return Err(AdapterError::unavailable(format!(
-                    "The {} provider serves no {}",
-                    vendor.catalog, job.operation
-                )));
-            }
-            if job.operation == "edit" && !media::serves_edit(vendor, &job.model.model_id) {
+            let binding = vendor::binding(
+                &job.model.provider_id,
+                &job.model.model_id,
+                Some(connection.protocol),
+                kind,
+            )?;
+            if job.operation == "edit" && !media::serves_edit(&binding, &job.model.model_id) {
                 return Err(AdapterError::unavailable(format!(
                     "The {} provider serves no image.edit for `{}`",
-                    vendor.catalog, job.model.model_id
+                    job.model.provider_id, job.model.model_id
                 )));
+            }
+            if kind == Operation::Image {
+                job::check_image_response_format(&job, &binding)?;
             }
             if kind != Operation::Video {
                 self.keep(job, Instant::now());
                 return Ok(Submitted::default());
             }
-            let provider = media::provider(&connection, vendor, kind, &self.transport)?;
+            let provider = media::provider(
+                &connection,
+                &binding,
+                kind,
+                &self.transport,
+                &job.model.provider_id,
+            )?;
             let model = media::video_model(&provider, &connection.model)?;
-            let options = job::video_options(&job, vendor)?;
+            let options = job::video_options(&job, &binding)?;
             let started = model
                 .do_start(&options)
                 .await
@@ -240,18 +314,29 @@ impl ModalityAdapter for MediaAdapter {
                 ))
             })?;
             let job = pending.job;
-            let vendor = self.vendor(&job.model)?;
             let secrets = Secrets::of(&connection);
             match kind_of(&job)? {
                 Operation::Image => {
+                    let binding = vendor::binding(
+                        &job.model.provider_id,
+                        &job.model.model_id,
+                        Some(connection.protocol),
+                        Operation::Image,
+                    )?;
+                    job::check_image_response_format(&job, &binding)?;
                     progress.send(AdapterProgress {
                         fraction: None,
                         message: Some("Generating the image".into()),
                     });
-                    let provider =
-                        media::provider(&connection, vendor, Operation::Image, &self.transport)?;
+                    let provider = media::provider(
+                        &connection,
+                        &binding,
+                        Operation::Image,
+                        &self.transport,
+                        &job.model.provider_id,
+                    )?;
                     let model = media::image_model(&provider, &connection.model)?;
-                    let options = job::image_options(&job, vendor)?;
+                    let options = job::image_options(&job, &binding)?;
                     let result = aimux_core::image_model::generate_image(&*model, options)
                         .await
                         .map_err(|error| failure(error, &cancel, &secrets))?;
@@ -264,10 +349,21 @@ impl ModalityAdapter for MediaAdapter {
                         fraction: None,
                         message: Some("Synthesizing the audio".into()),
                     });
-                    let provider =
-                        media::provider(&connection, vendor, Operation::Speech, &self.transport)?;
+                    let binding = vendor::binding(
+                        &job.model.provider_id,
+                        &job.model.model_id,
+                        Some(connection.protocol),
+                        Operation::Speech,
+                    )?;
+                    let provider = media::provider(
+                        &connection,
+                        &binding,
+                        Operation::Speech,
+                        &self.transport,
+                        &job.model.provider_id,
+                    )?;
                     let model = media::speech_model(&provider, &connection.model)?;
-                    let options = job::speech_options(&job, vendor)?;
+                    let options = job::speech_options(&job, &binding)?;
                     let result = aimux_core::speech_model::generate_speech(&*model, options)
                         .await
                         .map_err(|error| failure(error, &cancel, &secrets))?;
@@ -280,14 +376,21 @@ impl ModalityAdapter for MediaAdapter {
                         fraction: None,
                         message: Some("Transcribing the audio".into()),
                     });
+                    let binding = vendor::binding(
+                        &job.model.provider_id,
+                        &job.model.model_id,
+                        Some(connection.protocol),
+                        Operation::Transcription,
+                    )?;
                     let provider = media::provider(
                         &connection,
-                        vendor,
+                        &binding,
                         Operation::Transcription,
                         &self.transport,
+                        &job.model.provider_id,
                     )?;
                     let model = media::transcription_model(&provider, &connection.model)?;
-                    let options = job::transcription_options(&job, vendor)?;
+                    let options = job::transcription_options(&job, &binding)?;
                     let result = aimux_core::transcription_model::transcribe(&*model, options)
                         .await
                         .map_err(|error| failure(error, &cancel, &secrets))?;
@@ -360,10 +463,21 @@ impl MediaAdapter {
         let handle: VideoHandle = serde_json::from_str(handle).map_err(|error| {
             AdapterError::provider_error(format!("The stored job handle is unreadable: {error}"))
         })?;
-        let vendor = self.vendor(&handle.job.model)?;
-        let provider = media::provider(connection, vendor, Operation::Video, &self.transport)?;
+        let binding = vendor::binding(
+            &handle.job.model.provider_id,
+            &handle.job.model.model_id,
+            Some(connection.protocol),
+            Operation::Video,
+        )?;
+        let provider = media::provider(
+            connection,
+            &binding,
+            Operation::Video,
+            &self.transport,
+            &handle.job.model.provider_id,
+        )?;
         let model = media::video_model(&provider, &connection.model)?;
-        let options = job::video_options(&handle.job, vendor)?;
+        let options = job::video_options(&handle.job, &binding)?;
         let secrets = Secrets::of(connection);
         progress.send(AdapterProgress {
             fraction: None,
@@ -664,6 +778,55 @@ fn image_edit_schema() -> Value {
     })
 }
 
+/// `outputFormat` on the routes whose package chooses the encoding: the
+/// adapter names the result by its returned bytes, so the value only names a
+/// file whose bytes it cannot recognize. Both new image packages answer
+/// their own format, and neither binding carries a `format` key to forward.
+const OUTPUT_FORMAT_FALLBACK: &str = "Names the result file only when the returned bytes carry no recognizable image format; the provider chooses the encoding.";
+
+/// The submission-time schema of the bytedance Seedream image route. The
+/// package takes one image per call (`n = 1`), requires a prompt for both
+/// generation and reference-image editing, reads `size` and `seed`, rejects
+/// masks and only warns about `aspectRatio`; the schema names only what the
+/// route honors.
+fn seedream_image_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string", "minLength": 1},
+            "n": {"type": "integer", "enum": [1]},
+            "size": {"type": "string", "pattern": "^[0-9]+x[0-9]+$"},
+            "seed": {"type": "integer", "minimum": 0},
+            "outputFormat": {"enum": ["png", "jpeg", "webp"], "description": OUTPUT_FORMAT_FALLBACK},
+            "providerOptions": {"type": "object"}
+        },
+        "required": ["prompt"],
+        "additionalProperties": false
+    })
+}
+
+/// The submission-time schema of the MiniMax H3 image route. The package
+/// takes one image per call (`n = 1`), requires a prompt of at most 32,000
+/// characters, reads `size` and `aspectRatio` (`X:Y`; `auto` is available
+/// through `providerOptions.minimax.aspectRatio`), and drops a seed with a
+/// warning; the schema names no seed and no mask, because the package honors
+/// neither.
+fn minimax_image_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string", "minLength": 1, "maxLength": 32000},
+            "n": {"type": "integer", "enum": [1]},
+            "size": {"type": "string", "pattern": "^[0-9]+x[0-9]+$"},
+            "aspectRatio": {"type": "string", "pattern": "^[0-9]+:[0-9]+$"},
+            "outputFormat": {"enum": ["png", "jpeg", "webp"], "description": OUTPUT_FORMAT_FALLBACK},
+            "providerOptions": {"type": "object"}
+        },
+        "required": ["prompt"],
+        "additionalProperties": false
+    })
+}
+
 fn video_schema() -> Value {
     json!({
         "type": "object",
@@ -675,6 +838,126 @@ fn video_schema() -> Value {
             "fps": {"type": "integer", "minimum": 1, "maximum": 60},
             "seed": {"type": "integer", "minimum": 0},
             "generateAudio": {"type": "boolean"},
+            "providerOptions": {"type": "object"}
+        },
+        "additionalProperties": false
+    })
+}
+
+/// The submission-time schema one resolved binding validates against. The
+/// native routes name their own parameters: the two video routes carry
+/// tiered resolutions and an adaptive ratio neither the compatible family's
+/// pixel spellings nor its aspect ratio pattern can express, and the
+/// Seedream and MiniMax H3 image routes carry only what their packages
+/// accept and honor. Everything else shares the generic shapes.
+fn schema_for(binding: &Binding, model_id: &str, kind: Operation, operation: &str) -> Value {
+    match (kind, operation) {
+        (Operation::Image, "edit") => match binding.package {
+            Package::Preset("bytedance") => seedream_image_schema(),
+            _ => image_edit_schema(),
+        },
+        (Operation::Image, _) => match binding.package {
+            Package::Preset("bytedance") => seedream_image_schema(),
+            Package::Preset(
+                "minimax" | "minimax_cn" | "minimax_coding_plan" | "minimax_cn_coding_plan",
+            ) => minimax_image_schema(),
+            _ => image_generate_schema(),
+        },
+        (Operation::Video, _) => match binding.package {
+            Package::Preset("bytedance") => seedance_video_schema(model_id),
+            Package::Preset(
+                "minimax" | "minimax_cn" | "minimax_coding_plan" | "minimax_cn_coding_plan",
+            ) => minimax_video_schema(model_id),
+            _ => video_schema(),
+        },
+        (Operation::Speech, _) => speech_schema(),
+        (Operation::Transcription, _) => transcription_schema(),
+    }
+}
+
+/// The submission-time schema of one Seedance video model. The duration is
+/// the selected model's own: Ark documents 2-12 seconds for Seedance 1.0 pro
+/// and 1.0 pro fast, 4-15 for the 2.0 series and 4-30 for the 2.5 series. The
+/// Dim account relay's aliases (`seedance-2.0`, `seedance-2.0-fast`,
+/// `seedance-2.5`) name those families and publish no duration contract of
+/// their own, so each reads the range of the family it names.
+///
+/// An id outside the documented families states no model-specific range: this
+/// build has no source for its contract, and a range here would be the
+/// family-wide guess this per-model schema replaces. Its only bounds are the
+/// wire type's: `durationSeconds` must fit the package's unsigned 32-bit
+/// duration, and no video schema admits zero.
+fn seedance_video_schema(model_id: &str) -> Value {
+    let duration = match seedance_duration_seconds(model_id) {
+        Some((minimum, maximum)) => {
+            json!({"type": "integer", "minimum": minimum, "maximum": maximum})
+        }
+        None => json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+    };
+    json!({
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string"},
+            "aspectRatio": {"type": "string", "pattern": "^(?:[0-9]+:[0-9]+|adaptive)$"},
+            "resolution": {"type": "string", "enum": ["480p", "720p", "1080p"]},
+            "durationSeconds": duration,
+            "fps": {"type": "integer", "minimum": 1, "maximum": 60},
+            "seed": {"type": "integer", "minimum": 0},
+            "generateAudio": {"type": "boolean"},
+            "lastFrame": {"type": "string"},
+            "providerOptions": {"type": "object"}
+        },
+        "additionalProperties": false
+    })
+}
+
+/// The documented output-duration range of one Seedance model id in seconds.
+/// Both Ark spellings (`doubao-`/`dreamina-` dated ids and the relay aliases)
+/// reach the same family table; the vendor namespace is dropped first.
+fn seedance_duration_seconds(model_id: &str) -> Option<(u64, u64)> {
+    let name = model_id
+        .rsplit('/')
+        .next()
+        .unwrap_or(model_id)
+        .to_ascii_lowercase();
+    let name = name
+        .strip_prefix("doubao-")
+        .or_else(|| name.strip_prefix("dreamina-"))
+        .unwrap_or(&name);
+    if name.starts_with("seedance-2-5") || name.starts_with("seedance-2.5") {
+        Some((4, 30))
+    } else if name.starts_with("seedance-2-0") || name.starts_with("seedance-2.0") {
+        Some((4, 15))
+    } else if name.starts_with("seedance-1-5") || name.starts_with("seedance-1.5") {
+        Some((4, 12))
+    } else if name.starts_with("seedance-1-0") || name.starts_with("seedance-1.0") {
+        Some((2, 12))
+    } else {
+        None
+    }
+}
+
+/// The submission-time schema of one MiniMax H3 video model, precise to the
+/// model's own tier table (`aimux-providers` `minimax/video_model.rs`
+/// MODELS): H3 alone reads the 2K tier, and H3-Max's minimum duration is
+/// five seconds where the other three take four. `fps` and `seed` are
+/// absent because the package answers them with a silent warning, and a
+/// schema refusal is the honest version of the same fact.
+fn minimax_video_schema(model_id: &str) -> Value {
+    let (resolutions, minimum) = match model_id {
+        "MiniMax-H3" => (json!(["768P", "2K"]), 4),
+        "MiniMax-H3-Max" => (json!(["480P", "768P"]), 5),
+        _ => (json!(["480P", "768P"]), 4),
+    };
+    json!({
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string"},
+            "aspectRatio": {"type": "string", "enum": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16", "adaptive"]},
+            "resolution": {"type": "string", "enum": resolutions},
+            "durationSeconds": {"type": "integer", "minimum": minimum, "maximum": 15},
+            "generateAudio": {"type": "boolean"},
+            "lastFrame": {"type": "string"},
             "providerOptions": {"type": "object"}
         },
         "additionalProperties": false

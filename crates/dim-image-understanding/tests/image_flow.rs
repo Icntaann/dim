@@ -1,3 +1,4 @@
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
@@ -207,7 +208,7 @@ impl ToolDriver for ReadImage {
     ) -> HostFuture<'_, ToolResult> {
         Box::pin(async {
             Ok(ToolResult {
-                content: ToolContent::Blocks(vec![ContentBlock::Image { source: image() }]),
+                content: ToolContent::Blocks(vec![ToolContentBlock::Image { source: image() }]),
                 ..ToolResult::text("")
             })
         })
@@ -277,12 +278,10 @@ impl DynPlugin for ObserveSelection {
         Box::pin(async move {
             let selection = ctx.require::<ModelSelectionHost>()?;
             let script = self.script.clone();
-            let observed = ModelSelectionHost::new(Arc::new(move |explicit, cwd, cancel| {
+            let observed = ModelSelectionHost::new(Arc::new(move |request, cancel| {
                 let selection = selection.clone();
                 let script = script.clone();
                 Box::pin(async move {
-                    let request = ModelSelectionRequest::at(explicit, cwd.as_deref())
-                        .expect("the owner's request has a UTF-8 directory");
                     let result = selection.resolve(request, cancel).await;
                     script.selections.fetch_add(1, Ordering::SeqCst);
                     result.map_err(|error| HostError::failed(error.to_string()))
@@ -747,7 +746,7 @@ fn request_images(request: &ModelRequest) -> Vec<ImageSource> {
                     content: ToolContent::Blocks(blocks),
                     ..
                 } => images.extend(blocks.iter().filter_map(|block| match block {
-                    ContentBlock::Image { source } => Some(source.clone()),
+                    ToolContentBlock::Image { source } => Some(source.clone()),
                     _ => None,
                 })),
                 _ => {}
@@ -769,7 +768,7 @@ fn request_texts(request: &ModelRequest) -> Vec<String> {
                     content: ToolContent::Blocks(blocks),
                     ..
                 } => texts.extend(blocks.iter().filter_map(|block| match block {
-                    ContentBlock::Text { text } => Some(text.clone()),
+                    ToolContentBlock::Text { text } => Some(text.clone()),
                     _ => None,
                 })),
                 _ => {}

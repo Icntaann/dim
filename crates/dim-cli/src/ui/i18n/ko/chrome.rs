@@ -1,5 +1,32 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "완료",
+        "Account sharing changed." => "계정 공유 상태가 변경되었습니다.",
+        "Dim account remote access" => "Dim 계정 원격 액세스",
+        "Add device" => "기기 추가",
+        "Authorized devices" => "승인된 기기",
+        "Allow connections" => "연결 허용",
+        "Revoke all local pairings" => "모든 로컬 페어링 해제",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "LAN 및 Tailscale 터미널 연결을 끊고 다시 페어링할까요?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "이 빌드에서는 계정 공유를 사용할 수 없습니다."
+        }
+        "Authorize and enable" => "승인하고 켜기",
+        "Enable a connection method first." => "먼저 연결 방식을 켜세요.",
+        "No authorized devices" => "승인된 기기 없음",
+        "Revoke access" => "접근 권한 취소",
+        "Device authorization" => "기기 승인",
+        "Revoke access?" => "접근 권한을 취소할까요?",
+        "Show QR code" => "QR 코드 표시",
+        "Account invitation" => "계정 초대",
+        "Generate a new code" => "새 코드 생성",
+        "Device authorized" => "기기 승인됨",
+        "Enlarge the terminal to show the QR code." => "QR 코드를 보려면 터미널을 확대하세요.",
+        "Space toggle · Enter open · Esc back" => "Space 전환 · Enter 열기 · Esc 뒤로",
+        "↑↓ move · Enter select · Esc back" => "↑↓ 이동 · Enter 선택 · Esc 뒤로",
+        "Sharing helper stopped." => "공유 프로세스가 중지되었습니다.",
         "Your Dim plan has expired; Dim-hosted models are unavailable" => {
             "Dim 요금제가 만료되어 Dim에서 호스팅하는 모델을 사용할 수 없습니다."
         }
@@ -8,9 +35,42 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "{name}에 다시 연결",
         "Resume this view" => "이 화면 복원",
         "Current" => "현재",
+        "Ctrl+X forget pairing" => "Ctrl+X 페어링 삭제",
+        "Forget the saved pairing for {name}?" => "{name}의 저장된 페어링을 삭제할까요?",
         "Remembered" => "저장됨",
-        "Token required" => "토큰 필요",
+        "Pairing required" => "페어링 필요",
+        "New pairing code" => "새 페어링 코드",
+        "Pairing code" => "페어링 코드",
+        "Revoke all pairings" => "모든 페어링 해제",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "공유 터미널을 모두 연결 해제하고 다시 페어링할까요?"
+        }
+        "Valid for five minutes and one computer." => {
+            "5분 동안 컴퓨터 한 대에서 사용할 수 있습니다."
+        }
+        "Pairing code expired." => "페어링 코드가 만료되었습니다.",
+        "Enter the pairing code shown on the other computer" => {
+            "다른 컴퓨터에 표시된 페어링 코드를 입력하세요"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "코드가 잘못되었거나 만료되었습니다. 다른 컴퓨터에서 새 코드를 발급하세요."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "페어링이 초기화되었습니다. 다른 컴퓨터에서 새 코드를 발급하세요."
+        }
         "Add by address…" => "주소로 추가…",
+        "Connection method" => "연결 방식",
+        "Backend" => "백엔드",
+        "Allowed node or tag" => "허용할 노드 또는 태그",
+        "Backend (system or node hostname)" => "백엔드(system 또는 노드 호스트 이름)",
+        "Pairing" => "페어링",
+        "Terminal" => "터미널",
+        "Ready" => "사용 가능",
+        "Starting…" => "시작 중…",
+        "Tailscale is not running" => "Tailscale이 실행 중이지 않습니다",
+        "Sign in to Tailscale" => "Tailscale에 로그인하세요",
+        "Tailscale node key expired" => "Tailscale 노드 키가 만료되었습니다",
+        "Choose an allowed node or tag" => "허용할 노드 또는 태그를 선택하세요",
         "LAN or Tailscale" => "LAN 또는 Tailscale",
         "Connecting…" => "연결 중…",
         "New session…" => "새 세션…",
@@ -30,12 +90,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "원격 접근",
         "Allow connections to this computer" => "이 컴퓨터에 연결 허용",
         "Computer name" => "컴퓨터 이름",
-        "Sharing token" => "공유 토큰",
         "Addresses" => "주소",
-        "Reset sharing token" => "공유 토큰 재설정",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "모든 원격 터미널의 연결을 끊고 새 토큰을 발급할까요?"
-        }
         "y confirm · Esc cancel" => "y 확인 · Esc 취소",
         "Enter save · Esc cancel" => "Enter 저장 · Esc 취소",
         "Loading…" => "불러오는 중…",
@@ -60,6 +115,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "+{count}개 더 · {hint}",
         "steer or delete queued messages" => "대기열 메시지 steer 또는 삭제",
         "export this conversation" => "이 대화 내보내기",
+        "copy the last assistant message as Markdown" => {
+            "마지막 어시스턴트 메시지를 Markdown으로 복사"
+        }
+        "No assistant message to copy." => "복사할 어시스턴트 메시지가 없습니다.",
+        "Copied the last assistant message as Markdown." => {
+            "마지막 어시스턴트 메시지를 Markdown으로 복사했습니다."
+        }
+        "Copy request sent to terminal." => "터미널에 복사 요청을 보냈습니다.",
+        "Could not copy: clipboard unavailable." => {
+            "클립보드를 사용할 수 없어 복사하지 못했습니다."
+        }
+        "Usage: /copy" => "사용법: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "/copy 실행 전에 화면이 바뀌어 아무것도 복사하지 않았습니다."
+        }
         "That message has already left the queue." => "해당 메시지는 이미 대기열에서 나갔습니다.",
         "Exported {format}: {path}" => "{format} 내보내기 완료: {path}",
         // tui.rs
@@ -156,6 +226,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "rename this session" => "이 세션 이름 바꾸기",
         "Renamed to {title}" => "{title}(으)로 이름을 바꿨습니다",
         "The Session is now untitled." => "세션에 이제 제목이 없습니다.",
+        "The report preview expired. Prepare it again." => {
+            "보고서 미리보기가 만료되었습니다. 다시 준비하세요."
+        }
         "This daemon does not support renaming Sessions" => {
             "이 데몬은 세션 이름 바꾸기를 지원하지 않습니다"
         }
@@ -746,8 +819,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Draft a GitHub issue" => "GitHub 이슈 초안 작성",
         "Email the ZIP to {email}" => "ZIP을 {email}(으)로 이메일 전송",
         "Enter apply · Esc back" => "Enter 적용 · Esc 뒤로",
-        "Error diagnostics only; no session text is available." => {
-            "오류 진단 정보만. 수집할 세션 본문이 없습니다."
+        "This report contains error diagnostics only; session text is unavailable." => {
+            "이 보고서에는 오류 진단 정보만 포함되며 세션 텍스트는 사용할 수 없습니다."
         }
         "Esc back · x stop agent · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc 뒤로 · x 에이전트 중지 · ↑↓ PgUp PgDn 스크롤 · Home/End 이동"
@@ -762,14 +835,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline read failed" => "증거 · 타임라인을 읽지 못함",
         "Evidence · Timeline unavailable" => "증거 · 타임라인 사용 불가",
         "Generate report" => "보고서 생성",
-        "Generate/save never uploads. Share manually after saving." => {
-            "생성과 저장은 업로드하지 않습니다. 저장 후 직접 공유하세요."
+        "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
+            "아무것도 업로드되지 않습니다. ZIP은 공유하기 전까지 이 컴퓨터에 남습니다."
         }
         "Generating report…" => "보고서를 생성하는 중…",
         "Give feedback on Discord" => "Discord에서 피드백",
         "Input" => "입력",
         "Invalid report ZIP" => "잘못된 보고서 ZIP",
-        "Local generation makes zero model requests." => "로컬 생성은 모델 요청을 보내지 않습니다.",
+        "Local generation does not call a model." => "로컬 생성은 모델을 호출하지 않습니다.",
         "Model · Generate locally" => "모델 · 로컬에서 생성",
         "New" => "신규",
         "No content changes." => "내용 변경이 없습니다.",
@@ -791,15 +864,15 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Read-only: you can watch this agent or stop it." => {
             "읽기 전용: 이 에이전트를 보거나 중지할 수 있습니다."
         }
-        "Redact [ ]" => "가리기 [ ]",
-        "Redact [x]" => "가리기 [x]",
+        "[x] Redact" => "[x] 가리기",
+        "[ ] Redact" => "[ ] 가리기",
         "Redact is off. The ZIP may contain sensitive text from recent messages." => {
             "가리기가 꺼져 있습니다. ZIP에 최근 메시지의 민감한 텍스트가 포함될 수 있습니다."
         }
         "Refresh report plan" => "보고서 계획 새로 고침",
         "Report ready" => "보고서 준비됨",
-        "Report this error" => "이 오류 보고",
-        "Report this session" => "이 세션 보고",
+        "Create an error report" => "오류 보고서 생성",
+        "Create a session report" => "세션 보고서 생성",
         "Resetting {field}; the old text is kept in {path}" => {
             "{field}을(를) 초기화하는 중입니다. 이전 텍스트는 {path}에 보관됩니다"
         }
@@ -808,7 +881,72 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Running…" => "실행 중…",
         "Save ZIP" => "ZIP 저장",
         "Saved ZIP" => "ZIP 저장됨",
-        "Session model" => "세션 모델",
+        "Only diagnostics are included. No chat text." => {
+            "진단 정보만 포함됩니다. 채팅 텍스트는 없습니다."
+        }
+        "This report has no chat text." => "이 보고서에는 채팅 텍스트가 없습니다.",
+        "Conversation included; redaction does not remove all sensitive text." => {
+            "대화가 포함되었습니다. 가리기를 해도 모든 민감한 텍스트가 제거되지는 않습니다."
+        }
+        "Conversation included without redaction." => "대화가 가리기 없이 포함되었습니다.",
+        "Conversation requested; check the updated preview." => {
+            "대화가 요청되었습니다. 업데이트된 미리보기를 확인하세요."
+        }
+        "Report plan included conversation without permission." => {
+            "보고서 계획에 권한 없이 대화가 포함되었습니다."
+        }
+        "[ ] Include conversation" => "[ ] 대화 포함",
+        "[x] Include conversation" => "[x] 대화 포함",
+        "Review the ZIP before sharing; it may contain sensitive text." => {
+            "공유하기 전에 ZIP을 확인하세요. 민감한 내용이 포함될 수 있습니다."
+        }
+        "Preview ZIP files" => "ZIP 파일 미리보기",
+        "Preview pending" => "미리보기 대기 중",
+        "Preview unavailable" => "미리보기를 사용할 수 없음",
+        "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn 스크롤 · Esc 뒤로",
+        "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
+            "PgUp/PgDn 세부 정보 · ↑↓ 이동 · Enter 선택 · Esc 닫기"
+        }
+        "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
+            "PgUp/PgDn 세부 정보 · ↑↓ 이동 · Enter/Space 선택 · Esc 닫기"
+        }
+        "Generated files differ from the plan preview. Email is unavailable." => {
+            "생성된 파일이 보고서 계획 미리보기와 다릅니다. 이메일을 사용할 수 없습니다."
+        }
+        "Email unavailable without matching plan and ZIP previews." => {
+            "보고서 계획과 ZIP 미리보기가 일치해야 이메일을 사용할 수 있습니다."
+        }
+        "(o) Investigation only" => "(o) 조사 전용",
+        "( ) Investigation only" => "( ) 조사 전용",
+        "(o) Allow team-internal regression testing" => "(o) 팀 내부 회귀 테스트 허용",
+        "( ) Allow team-internal regression testing" => "( ) 팀 내부 회귀 테스트 허용",
+        "Preview report files" => "보고서 파일 미리보기",
+        "Email is for investigating this report only, not regression testing." => {
+            "이 이메일은 이 보고서 조사용이며 회귀 테스트용이 아닙니다."
+        }
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "이 ZIP은 팀 내부 회귀 테스트에 사용할 수 있습니다. 외부 제공자에게 제공하거나 학습에 사용하거나 공개하지 않습니다."
+        }
+        "Open email draft" => "이메일 초안 열기",
+        "Email details" => "이메일 세부 정보",
+        "To: {email}" => "받는 사람: {email}",
+        "Subject: {subject}" => "제목: {subject}",
+        "Attach the saved ZIP manually. If no draft opens, use these details. Nothing was sent." => {
+            "저장한 ZIP을 직접 첨부하세요. 초안이 열리지 않으면 이 세부 정보를 사용하세요. 아무것도 전송되지 않았습니다."
+        }
+        "Could not launch email. Compose manually and attach the saved ZIP." => {
+            "이메일을 열지 못했습니다. 직접 작성하고 저장한 ZIP을 첨부하세요."
+        }
+        "Compose manually and attach the saved ZIP. Nothing was sent." => {
+            "직접 작성하고 저장한 ZIP을 첨부하세요. 아무것도 전송되지 않았습니다."
+        }
+        "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
+            "저장한 ZIP이 없거나, 읽을 수 없거나, 변경되었습니다. 새 복사본을 저장하세요."
+        }
+        "Current model" => "현재 모델",
+        "Mail purpose · email text only; it does not change the ZIP" => {
+            "메일 용도 · 메일 본문에만 기록되며 ZIP 내용은 바뀌지 않습니다"
+        }
         "Skills instructions" => "스킬 지침",
         "Some options were unsupported." => "일부 옵션은 지원되지 않습니다.",
         "Tab also picks tool headers · Enter/Space toggle the focused tool" => {
@@ -827,7 +965,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "agent result" => "에이전트 결과",
         "built-in" => "내장",
         "custom" => "사용자 지정",
-        "report the current session" => "현재 세션 보고",
+        "create a local report for this session" => "이 세션의 로컬 보고서 생성",
         "skills replaces the marker and call shape; the skill tool and list stay · r reset" => {
             "skills는 표시와 호출 형식을 바꿉니다. 스킬 도구와 목록은 그대로 · r 초기화"
         }
@@ -902,7 +1040,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y allow · a always · n reject · ←→/Tab move · Enter confirm" => {
             "y 허용 · a 항상 · n 거부 · ←→/Tab 이동 · Enter 확인"
         }
-        "{count} in background · /tasks" => "백그라운드 {count}개 · /tasks",
+        "1 subagent" => "하위 에이전트 1개",
+        "{count} subagents" => "하위 에이전트 {count}개",
+        "1 loop" => "루프 1개",
+        "{count} loops" => "루프 {count}개",
+        "Loops unavailable" => "루프 상태를 확인할 수 없음",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}: {error} 입력한 텍스트는 {path}에 보관됩니다"
         }
@@ -913,6 +1055,22 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "일반",
         "Code Mode" => "코드 모드",
         "Shell" => "셸",
+        "Paused" => "일시 중지됨",
+        "Pausing" => "일시 중지 중",
+        "Resuming" => "재개 중",
+        "Activities" => "활동",
+        "Only the first page of activities is shown" => "활동의 첫 페이지만 표시됩니다",
+        "Final result" => "최종 결과",
+        "The preview is cut; the run archive holds the whole result" => {
+            "미리보기가 잘렸습니다. 실행 아카이브에 전체 결과가 있습니다"
+        }
+        "No result yet" => "아직 결과 없음",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p 일시 중지 · r 재개 · x 워크플로 중지 · Esc 뒤로"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p 일시 중지 · r 재개 · x 워크플로 중지 · Esc 닫기"
+        }
         _ => return None,
     })
 }

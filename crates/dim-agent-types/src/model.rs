@@ -3,6 +3,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+/// Whether the model id names `word` as a whole word: case-insensitively, on
+/// the `.`, `/`, `_` and `-` boundaries the Provider layer recognizes. The
+/// operation recognizer and the adapter router read the same word families
+/// through this one predicate, so an id the recognizer serves and an id the
+/// router refuses cannot disagree about what a family is: `seedancechat`
+/// names no family, and `doubao-seedance` names `seedance`.
+pub fn in_word_family(model_id: &str, word: &str) -> bool {
+    model_id
+        .to_ascii_lowercase()
+        .split(['.', '/', '_', '-'])
+        .any(|part| part == word)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelProtocol {
     #[serde(rename = "openai-chat")]
@@ -21,6 +34,38 @@ pub enum ModelProtocol {
     Gemini,
     #[serde(rename = "bedrock")]
     Bedrock,
+}
+
+/// The URL the official DeepSeek Responses route requests.
+pub const DEEPSEEK_RESPONSES_ENDPOINT: &str = "https://api.deepseek.com/responses";
+/// The one model id the official DeepSeek Responses route serves.
+pub const DEEPSEEK_RESPONSES_MODEL: &str = "deepseek-flash";
+
+/// The base URL to hand to the Open Responses model, when this connection is
+/// the official DeepSeek Responses route; `None` for every other route.
+///
+/// The route is `OpenaiResponses`, the normalized endpoint is exactly
+/// [`DEEPSEEK_RESPONSES_ENDPOINT`], the model is [`DEEPSEEK_RESPONSES_MODEL`],
+/// and the resolved connection carries no `Host` override. Normalization trims
+/// trailing slashes, drops the query, and removes one trailing `/responses`,
+/// so a base URL written either with or without the endpoint path matches.
+/// The result is the base the provider appends `/responses` to.
+pub fn deepseek_responses_base_url(
+    protocol: ModelProtocol,
+    base_url: &str,
+    model_id: &str,
+    has_host_header: bool,
+) -> Option<String> {
+    if protocol != ModelProtocol::OpenaiResponses
+        || model_id != DEEPSEEK_RESPONSES_MODEL
+        || has_host_header
+    {
+        return None;
+    }
+    let base = base_url.split(['?', '#']).next().unwrap_or_default();
+    let base = base.trim_end_matches('/');
+    let base = base.strip_suffix("/responses").unwrap_or(base);
+    (base == "https://api.deepseek.com").then(|| base.to_owned())
 }
 
 /// Non-secret connection declaration. Credentials are rebound in Provider
@@ -87,6 +132,10 @@ pub struct ModelCapabilities {
     pub vision: bool,
     pub audio: bool,
     pub reasoning: bool,
+    /// The route executes provider-side web search and accepts a per-turn
+    /// search switch. Derived from the route, never a user capability.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_web_search: bool,
     pub context_window: u64,
     pub max_output_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,6 +155,7 @@ impl ModelCapabilities {
             vision: false,
             audio: false,
             reasoning: false,
+            provider_web_search: false,
             context_window,
             max_output_tokens,
             provider_state: None,
@@ -128,6 +178,10 @@ pub struct CatalogCapabilities {
     pub vision: bool,
     pub audio: bool,
     pub reasoning: bool,
+    /// The route executes provider-side web search and accepts a per-turn
+    /// search switch. Derived from the route at the Provider boundary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_web_search: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,6 +201,7 @@ impl Default for CatalogCapabilities {
             vision: false,
             audio: false,
             reasoning: false,
+            provider_web_search: false,
             context_window: None,
             max_output_tokens: None,
             provider_state: None,
@@ -189,6 +244,7 @@ impl CatalogCapabilities {
             vision: self.vision,
             audio: self.audio,
             reasoning: self.reasoning,
+            provider_web_search: self.provider_web_search,
             context_window: self.context_window?,
             max_output_tokens: self.max_output_tokens?,
             provider_state: self.provider_state.clone(),
@@ -357,13 +413,16 @@ impl ModelCapabilitySnapshot {
 
 /// One model Provider would select for a non-conversational use, with the
 /// `<category>.<operation>` ids its catalog entry declares (Modality §9.2).
-/// It carries no limits: such a use does not run a chat request.
+/// It carries no limits: such a use does not run a chat request. `protocol`
+/// is the model's route: the adapter row a provider resolves to is read from
+/// it when its catalog id names no row (Modality A.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModalityModelSnapshot {
     pub target: ModelId,
     /// The declared operation ids, in the catalog's order.
     pub operations: Vec<String>,
+    pub protocol: ModelProtocol,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1047,6 +1106,13 @@ pub struct RequestMetadata {
     /// Operator message position for this turn, or background when it has no operator input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_input: Option<TurnInput>,
+    /// The turn's provider web-search switch; absent means search is off.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub web_search: NonNullBool,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

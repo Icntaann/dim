@@ -14,11 +14,11 @@ use dim_agent_capabilities::{
     settings::{SettingsChanged, SettingsScope, settings_changes},
 };
 use dim_agent_runtime::{Names, PartRegistry, PartScope};
-use dim_agent_types::{InputMode, PermissionPreset};
+use dim_agent_types::{InputMode, ModelId, PermissionPreset};
 use dim_app_server::{
-    ProcessActivity,
+    LaunchModelRequest, ProcessActivity,
     methods::ManagementMethods,
-    plugin_files::FileScope,
+    plugin_files::PluginFiles,
     settings::{BusinessDocument, SettingsError, SettingsService},
 };
 use jiff::{SignedDuration, Timestamp};
@@ -110,7 +110,7 @@ impl DynPlugin for SchedulerPlugin {
                 ))
             })?);
             let settings = ctx.require_at(&self.settings)?;
-            let files = ctx.require_at(&self.files)?.open(ctx)?;
+            let files = ctx.require_at(&self.files)?;
             let methods = ctx.require_at(&self.methods)?;
             let sessions = ctx.require_at(&self.sessions)?;
             settings.register::<crate::document::ScheduleDocument>(ctx)?;
@@ -124,7 +124,6 @@ impl DynPlugin for SchedulerPlugin {
                 files,
                 pruning: tokio::sync::Mutex::new(()),
                 settling: tokio::sync::Mutex::new(()),
-                wakeups: tokio::sync::Mutex::new(()),
                 loops: tokio::sync::Mutex::new(()),
                 live_loops: std::sync::atomic::AtomicBool::new(false),
                 loop_lookup: std::sync::atomic::AtomicBool::new(false),
@@ -166,14 +165,6 @@ impl DynPlugin for SchedulerPlugin {
             });
             ctx.provide_as::<ScheduleJobs>(jobs.clone())?;
             ctx.provide_at(host_key("scheduleJobs"), Arc::new(ScheduleJobsFace(jobs)))?;
-            let wakeups = Arc::new(crate::wakeups::Wakeups {
-                shared: shared.clone(),
-            });
-            ctx.provide_as::<crate::wakeups::Wakeups>(wakeups.clone())?;
-            ctx.provide_at(
-                host_key("wakeups"),
-                Arc::new(crate::wakeups::WakeupsFace(wakeups.clone())),
-            )?;
             let loops = Arc::new(crate::loops::Loops {
                 shared: shared.clone(),
             });
@@ -220,17 +211,8 @@ impl DynPlugin for SchedulerPlugin {
                         .or_insert_with(|| startup.clone());
                 }
             }
-            // A wakeup file that is not valid v1 fails the row like an invalid
-            // delivery history; the bytes stay unchanged (A.7's rule).
-            crate::wakeups::read(&shared.files).await.map_err(|error| {
-                rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
-                    format!("scheduler wakeups: {error}").into(),
-                ))
-            })?;
-            // The same rule for a loop file: an invalid v1 fails the row and
-            // the bytes stay unchanged. This read is also where the live-loop
-            // flag starts: a daemon whose file holds no live loop takes no
-            // loop work at all.
+            // An invalid loop file fails the row and leaves its bytes unchanged.
+            // A daemon whose file holds no live loop takes no loop work.
             let looped = crate::loops::read(&shared.files).await.map_err(|error| {
                 rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
                     format!("scheduler loops: {error}").into(),
@@ -312,9 +294,6 @@ impl DynPlugin for SchedulerPlugin {
                     if let Err(error) = crate::engine::tick(&timer).await {
                         tracing::warn!(%error, "scheduler tick failed");
                     }
-                    if let Err(error) = wakeups.evaluate().await {
-                        tracing::warn!(%error, "scheduler wakeup pass failed");
-                    }
                     if let Err(error) = loops.evaluate().await {
                         tracing::warn!(%error, "scheduler loop pass failed");
                     }
@@ -353,16 +332,11 @@ pub(crate) struct Shared {
     pub(crate) deliveries: DeliveryHolds,
     pub(crate) sessions: Arc<dyn HostDispatch>,
     pub(crate) settings: Arc<SettingsService>,
-    pub(crate) files: Arc<FileScope>,
+    pub(crate) files: Arc<PluginFiles>,
     /// Serializes retention passes, so a pass never deletes what another reads.
     pub(crate) pruning: tokio::sync::Mutex<()>,
     /// Serializes lookup passes over `delivering` records (A.6).
     pub(crate) settling: tokio::sync::Mutex<()>,
-    /// Serializes a wakeup cancel and the whole timer pass — the snapshot
-    /// read, the input writes and the settle batch — so the two order at the
-    /// record level: a cancel that takes it first prevents the input, one
-    /// that takes it after reports the settled state (design §10.3).
-    pub(crate) wakeups: tokio::sync::Mutex<()>,
     /// Serializes every read-modify-write of the loop records and every
     /// refresh of `live_loops`: the timer pass, recovery, `start` and `change`
     /// for `next` and `stop` hold it for the whole operation, so they are one
@@ -370,9 +344,9 @@ pub(crate) struct Shared {
     /// ever store a snapshot no later write has superseded.
     ///
     /// A holder may await only these external calls, and none of them takes
-    /// this lock: `sessions.pending` reads the branch's InputQueue,
-    /// `sessions.lookup` reads the Timeline by submission id, and
-    /// `sessions.input` in queue mode returns once the input is published.
+    /// this lock: `inputQueue.pending` reads the branch's InputQueue,
+    /// `timelineContext.lookup` reads the Timeline by submission id, and
+    /// `timelineContext.input` in queue mode returns once the input is published.
     /// Reads and writes of the loop file through `pluginFiles` never take it
     /// either. A holder must never await a round's turn, or anything else
     /// that can take this lock; a new external call under it joins this list
@@ -675,6 +649,10 @@ enum TargetInput {
         cwd: String,
         #[serde(default)]
         agent_id: Option<String>,
+        #[serde(default, deserialize_with = "dim_agent_types::optional_non_null")]
+        model: Option<ModelId>,
+        #[serde(default, deserialize_with = "dim_agent_types::optional_non_null")]
+        reasoning_effort: Option<String>,
         #[serde(default)]
         policy: Option<PermissionPreset>,
         #[serde(default = "crate::document::default_max_run_minutes")]
@@ -709,11 +687,15 @@ impl TargetInput {
             Self::Launch {
                 cwd,
                 agent_id,
+                model,
+                reasoning_effort,
                 policy,
                 max_run_minutes,
             } => Target::Launch {
                 cwd,
                 agent_id,
+                model,
+                reasoning_effort,
                 policy,
                 max_run_minutes,
             },
@@ -814,7 +796,7 @@ async fn list(shared: &Shared, cancel: &CancellationToken) -> Result<Value, Sche
             value
         })
         .collect::<Vec<_>>();
-    Ok(json!({ "jobs": jobs }))
+    Ok(json!({ "jobs": jobs, "launch_model_overrides": true }))
 }
 
 /// Builds the job a save stores. The server sets the target, the origin and
@@ -942,10 +924,48 @@ async fn save_job(
     let previous = position.map(|index| document.jobs[index].clone());
     let input = make(previous.as_ref())?;
     let job = build_job(input, previous.as_ref(), origin, shared.now())?;
+    if let Some(Target::Launch {
+        cwd,
+        agent_id,
+        model,
+        reasoning_effort,
+        ..
+    }) = &job.target
+        && (model.is_some() || reasoning_effort.is_some())
+    {
+        let request = LaunchModelRequest {
+            cwd: cwd.clone(),
+            agent: agent_id.clone(),
+            model: model.clone(),
+            reasoning_effort: reasoning_effort.clone(),
+        };
+        let answer = tokio::select! {
+            _ = cancel.cancelled() => return Err(SchedulerError::new("service_reloading", "Launch model validation was interrupted")),
+            answer = crate::engine::sessions(shared.sessions.as_ref(), "validateLaunchModel", json!(request)) => answer,
+        };
+        match answer {
+            Ok(Ok(Some(Value::Null))) => {}
+            Ok(Ok(_)) => {
+                return Err(SchedulerError::new(
+                    "service_unavailable",
+                    "Launch model validation answered no result",
+                ));
+            }
+            Ok(Err(refusal)) => {
+                let code = match refusal.recorded() {
+                    "rejected" | "agent_unknown" => "schedule_invalid",
+                    code => sessions_code(code),
+                };
+                return Err(SchedulerError::new(code, refusal.message));
+            }
+            Err(message) => return Err(SchedulerError::new("service_unavailable", message)),
+        }
+    }
     match position {
         Some(index) => document.jobs[index] = job.clone(),
         None => document.jobs.push(job.clone()),
     }
+    document.update_version();
     shared
         .settings
         .update(SettingsScope::User, &snapshot.revision, document, cancel)
@@ -1058,6 +1078,7 @@ async fn delete(
         release_owned_runs(shared, &job).await?;
     }
     document.jobs.remove(index);
+    document.update_version();
     shared
         .settings
         .update(SettingsScope::User, &snapshot.revision, document, cancel)

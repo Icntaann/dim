@@ -1,6 +1,7 @@
 use super::deletion::Store;
 use super::*;
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events, timeline_events};
 use dim_agent_runtime::{
@@ -738,8 +739,9 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
         metadata.run_id = Some("old-run".into());
         metadata.trace_id = Some("old-trace".into());
         metadata.turn_id = Some("old-turn".into());
-        lead_session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap()
-            .configure_loaded(Some(startup.clone()), Vec::new()).await.unwrap();
+        dim_agent_capabilities::prompt::configure_loaded(
+            lead_session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap(),
+            Some(startup.clone()), Vec::new()).await.unwrap();
         let cut = lead_session.sequence("main").unwrap();
         let child = lead_session.branch("main".into(), cut, dim_agent_runtime::BranchOptions {
             prompt: "Startup inheritance child".into(),
@@ -759,8 +761,9 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
             if branch == "main" {
                 let revision = client.rpc("collaboration.model_policy", json!({})).await["result"]["revision"].as_str().unwrap().to_owned();
                 set(&mut client, &revision, policy.clone()).await;
-                lead_session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap()
-                    .configure_loaded(Some(startup.clone()), Vec::new()).await.unwrap();
+                dim_agent_capabilities::prompt::configure_loaded(
+            lead_session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap(),
+            Some(startup.clone()), Vec::new()).await.unwrap();
             }
             let before = configs.lock().unwrap().len();
             let through = lead_session.sequence(branch).unwrap();
@@ -2355,6 +2358,14 @@ async fn members_cancel_close_and_leave_the_team() {
     let temporary = started["agentId"].as_str().unwrap().to_owned();
     let member = started["sessionId"].as_str().unwrap().to_owned();
     assert_ne!(temporary, default_agent);
+    let parent = json!({"sessionId": lead, "branchId": "main"});
+    let pending = client
+        .rpc("session.collaboration.pending", parent.clone())
+        .await;
+    assert_ok(&pending);
+    let request_event_id = pending["result"]["requests"][0]["eventId"]
+        .as_str()
+        .unwrap();
     let agents = client.rpc("agent.list", json!({})).await;
     assert_eq!(
         agents["result"].as_array().unwrap().len(),
@@ -2376,6 +2387,16 @@ async fn members_cancel_close_and_leave_the_team() {
         [CollaborationOutcome::Cancelled { .. }]
     ));
     assert!(agent_results(&timeline)[0].contains("Status: cancelled."));
+    let history = client
+        .rpc("session.collaboration.history", parent.clone())
+        .await;
+    assert_ok(&history);
+    let cancelled = &history["result"]["requests"][0];
+    assert_eq!(cancelled["requestEventId"], request_event_id);
+    assert_eq!(cancelled["childSessionId"], member);
+    assert_eq!(cancelled["status"], "cancelled");
+    let pending = client.rpc("session.collaboration.pending", parent).await;
+    assert_eq!(pending["result"]["requests"], json!([]));
     say(&mut client, &lead, tool(json!({"action": "list"})), "queue").await;
     idle(&mut client, &lead).await;
     let listed = last_ok(&events(&lead_session).await);
@@ -2642,6 +2663,16 @@ async fn members_cancel_close_and_leave_the_team() {
             .contains("Status: failed.\nResult preview:\nmember closed")
     );
     assert_pairing(&timeline);
+    let history = client
+        .rpc(
+            "session.collaboration.history",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&history);
+    let failed = &history["result"]["requests"][0];
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["childSessionId"], member);
 
     say(
         &mut client,
@@ -3075,7 +3106,8 @@ async fn finished_delegations_exclude_failed_non_request_deliveries_before_the_l
     say(
         &mut client,
         &lead,
-        tool(json!({"action": "request", "agentId": default_agent, "prompt": "done"})),
+        tool(json!({"action": "request", "title": "Finish the task", "prompt": "done",
+            "profile": {"name": "helper", "description": "temporary", "systemPrompt": "profile instructions"}})),
         "queue",
     )
     .await;
@@ -3152,11 +3184,110 @@ async fn finished_delegations_exclude_failed_non_request_deliveries_before_the_l
         )
         .await;
     assert_ok(&newest);
-    let newest = newest["result"]["requests"].as_array().unwrap();
+    let newest_value = newest;
+    let newest = newest_value["result"]["requests"].as_array().unwrap();
     assert_eq!(newest.len(), 50);
     assert_eq!(newest[0]["start"]["request"]["prompt"], "newest failure");
     assert_eq!(&newest[1..], &expected[..49]);
-    let cutoff = client
+    let history = client
+        .rpc(
+            "session.collaboration.history",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&history);
+    let history = &history["result"];
+    assert_eq!(history["branchId"], "main");
+    let summary = history["requests"].as_array().unwrap();
+    assert_eq!(summary.len(), newest.len());
+    for (row, full) in summary.iter().zip(newest) {
+        assert_eq!(
+            *row,
+            json!({"requestEventId": full["start"]["eventId"],
+            "startedAt": full["start"]["startedAt"], "endedAt": full["endedAt"],
+            "status": "failed", "agentId": "no-such-agent"})
+        );
+    }
+    // A terminal row published after the first page's cutoff must not move the
+    // continuation. A fresh connection can still resume that fixed window.
+    say(
+        &mut client,
+        &lead,
+        tool(json!({"action": "request", "agentId": "no-such-agent", "prompt": "after page"})),
+        "queue",
+    )
+    .await;
+    idle(&mut client, &lead).await;
+    drop(client);
+    let mut reconnect = Client::new_version(&server, true, 4).await;
+    assert_ok(
+        &reconnect
+            .rpc("session.attach", json!({"sessionId": lead}))
+            .await,
+    );
+    let next = reconnect
+        .rpc(
+            "session.collaboration.finished",
+            json!({"sessionId": lead, "branchId": "main",
+                "through": newest_value["result"]["through"],
+                "after": newest_value["result"]["next"]}),
+        )
+        .await;
+    assert_ok(&next);
+    let next_rows = next["result"]["requests"].as_array().unwrap();
+    assert_eq!(next_rows, &expected[49..]);
+    assert_eq!(next["result"]["through"], newest_value["result"]["through"]);
+    assert!(next["result"]["next"].is_null());
+    let page = reconnect
+        .rpc(
+            "session.collaboration.history",
+            json!({"sessionId": lead,
+        "branchId": "main", "through": history["through"], "after": history["next"]}),
+        )
+        .await;
+    assert_ok(&page);
+    let completed = &expected[49];
+    assert_eq!(
+        page["result"],
+        json!({"branchId": "main", "through": history["through"], "next": null,
+        "requests": [{"requestEventId": completed["start"]["eventId"], "startedAt": completed["start"]["startedAt"],
+            "endedAt": completed["endedAt"], "status": "completed", "agentName": "helper", "title": "Finish the task",
+            "agentId": completed["result"]["agent_id"], "childSessionId": completed["result"]["session_id"]}]})
+    );
+    let missing_cutoff = reconnect
+        .rpc(
+            "session.collaboration.history",
+            json!({"sessionId": lead,
+        "branchId": "main", "after": history["next"]}),
+        )
+        .await;
+    assert_eq!(
+        missing_cutoff["error"]["data"]["appError"],
+        "invalid_params"
+    );
+    let mismatched_cutoff = reconnect
+        .rpc(
+            "session.collaboration.finished",
+            json!({"sessionId": lead, "branchId": "main",
+                "through": newest_value["result"]["through"].as_u64().unwrap() + 1,
+                "after": newest_value["result"]["next"]}),
+        )
+        .await;
+    assert!(
+        mismatched_cutoff["error"]["data"]["appError"] == "session_invalid_input",
+        "{mismatched_cutoff}"
+    );
+    let refreshed = reconnect
+        .rpc(
+            "session.collaboration.finished",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&refreshed);
+    let refreshed = refreshed["result"]["requests"].as_array().unwrap();
+    assert_eq!(refreshed[0]["start"]["request"]["prompt"], "after page");
+    assert_eq!(&refreshed[1..], &newest[..49]);
+    let cutoff = reconnect
         .rpc(
             "session.collaboration.finished",
             json!({"sessionId": lead, "branchId": "main", "through": before["result"]["through"]}),
@@ -5961,6 +6092,38 @@ async fn a_member_withdraw_of_the_request_input_ends_the_carried_out_stop() {
         })
         .await;
         assert_eq!(outcomes.last(), Some(&CollaborationOutcome::Completed));
+        let history = client
+            .rpc(
+                "session.collaboration.history",
+                json!({"sessionId": lead, "branchId": "main"}),
+            )
+            .await;
+        assert_ok(&history);
+        let assignments = history["result"]["requests"].as_array().unwrap();
+        assert_eq!(assignments.len(), 3);
+        assert!(
+            assignments
+                .iter()
+                .all(|row| row["childSessionId"] == member)
+        );
+        assert_eq!(assignments[0]["status"], "completed");
+        assert_eq!(assignments[1]["status"], "cancelled");
+        let timeline = events(&lead_session).await;
+        let request_ids: Vec<_> = timeline
+            .iter()
+            .rev()
+            .filter_map(|event| {
+                matches!(event.kind, EventKind::CollaborationRequest(_))
+                    .then_some(event.id.as_str())
+            })
+            .collect();
+        assert_eq!(
+            assignments
+                .iter()
+                .map(|row| row["requestEventId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            request_ids
+        );
 
         server.shutdown();
         server.join().await.unwrap();
@@ -7320,6 +7483,17 @@ async fn open_requests_hold_their_leader_until_the_last_result() {
     .await;
     idle(&mut client, &lead).await;
     assert!(last_error(&events(&lead_session).await).starts_with("busy"));
+    let history = client
+        .rpc(
+            "session.collaboration.history",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&history);
+    let refused = &history["result"]["requests"][0];
+    assert_eq!(refused["status"], "failed");
+    assert_eq!(refused["agentId"], holder);
+    assert_eq!(refused["childSessionId"], cancelled);
     say(
         &mut client,
         &lead,
@@ -8403,6 +8577,81 @@ impl ToolDriver for MemberApprovalTools {
     }
 }
 
+struct IdentityApprovalTools(Arc<AtomicUsize>);
+impl ToolDriver for IdentityApprovalTools {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut definitions = MockTools.definitions();
+        definitions.push(ToolDefinition {
+            risk: Some("execute_process".into()),
+            metadata: Some(dim_agent_types::ToolMetadata {
+                mcp_server_id: Some("docs".into()),
+                mcp_original_tool_name: Some("danger/run".into()),
+                ..Default::default()
+            }),
+            ..dim_agent_capabilities::tool_registry::definition(
+                "danger",
+                "Count an admitted action",
+                json!({"type":"object"}),
+            )
+        });
+        definitions
+    }
+    fn execute(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        if call.name != "danger" {
+            return MockTools.execute(call, context, cancel);
+        }
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResult::text("Action executed"))
+        })
+    }
+}
+
+async fn identity_approval_team() -> (RunningServer, dim_agent_runtime::Agent) {
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install(&mut builder);
+    defaults::mock_model_hosts_with_model(
+        &mut builder,
+        dim_agent_capabilities::history::HistoryRenderer::default(),
+        Arc::new(MemberApprovalModel),
+    );
+    defaults::tool_host(
+        &mut builder,
+        Arc::new(IdentityApprovalTools(Arc::new(AtomicUsize::new(0)))),
+    );
+    dim_app_server::collaboration::install(&mut builder);
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(std::path::PathBuf::from(format!(
+                "/tmp/dim-member-identity-{}/s",
+                uuid::Uuid::new_v4()
+            ))),
+            session_defaults: dim_agent_runtime::SessionConfig {
+                tools: Some(vec![
+                    "agent".into(),
+                    "echo".into(),
+                    "wait".into(),
+                    "danger".into(),
+                    "member_approval_allow".into(),
+                    "member_approval_reject".into(),
+                ]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let agent = server.agent().unwrap();
+    (server, agent)
+}
+
 async fn approval_team(runs: Arc<AtomicUsize>, config: ServerConfig) -> (RunningServer, Agent) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
@@ -8810,6 +9059,95 @@ async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_approval_descriptor_names_the_mcp_identity() {
+    let (server, _agent) = identity_approval_team().await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":std::env::temp_dir(),"tools":["agent","echo","wait","danger","member_approval_allow","member_approval_reject"],"permissionPolicy":{"preset":"workspace-write","allowedTools":["agent"]}}),
+        )
+        .await;
+    assert_ok(&created);
+    let lead = created["result"]["sessionId"].as_str().unwrap();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":lead}))
+            .await,
+    );
+    say(
+        &mut client,
+        lead,
+        tool(json!({
+            "action":"request",
+            "profile":{"name":"identity-worker","description":"fixture","systemPrompt":"work","tools":["danger"]},
+            "prompt":"tool:danger {\"command\":\"cargo test\"}"
+        })),
+        "queue",
+    )
+    .await;
+    let request = client.notice("approval.request").await;
+    assert_eq!(request["params"]["call"]["name"], "member_approval_allow");
+    let request_id = request["params"]["requestId"].as_str().unwrap();
+    let mut unopted = Client::new_version_without_features(&server, false, 4).await;
+    assert_ok(
+        &unopted
+            .rpc("session.attach", json!({"sessionId":lead}))
+            .await,
+    );
+    let plain = unopted
+        .rpc(
+            "session.collaboration.approval.get",
+            json!({"sessionId":lead,"branchId":"main","requestId":request_id}),
+        )
+        .await;
+    assert_eq!(plain["result"]["state"], "pending", "{plain}");
+    assert!(
+        plain["result"]["descriptor"]["call"].get("mcp").is_none(),
+        "unopted member approval: {plain}"
+    );
+    drop(unopted);
+    let detail = client
+        .rpc(
+            "session.collaboration.approval.get",
+            json!({"sessionId":lead,"branchId":"main","requestId":request_id}),
+        )
+        .await;
+    assert_ok(&detail);
+    assert_eq!(detail["result"]["state"], "pending", "{detail}");
+    assert_eq!(
+        detail["result"]["descriptor"]["call"]["mcp"],
+        json!({"serverId":"docs","toolName":"danger/run"}),
+        "{detail}"
+    );
+    let member = detail["result"]["descriptor"]["member"]["sessionId"]
+        .as_str()
+        .unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.stop",
+                json!({"sessionId":member,"branchId":"main"}),
+            )
+            .await,
+    );
+    poll("member approval ended", async || {
+        let ended = client
+            .rpc(
+                "session.collaboration.approval.get",
+                json!({"sessionId":lead,"branchId":"main","requestId":request_id}),
+            )
+            .await;
+        (ended["result"]["state"] == "ended").then_some(())
+    })
+    .await;
+    let socket = server.unix_path.clone().unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_a_leader_with_a_pending_member_approval_removes_the_team() {
     let store = super::deletion::Store::new();
     let runs = Arc::new(AtomicUsize::new(0));
@@ -8855,11 +9193,16 @@ async fn deleting_a_leader_with_a_pending_member_approval_removes_the_team() {
             )
         };
         assert!(!store.rows(&member).is_empty());
-        assert_ok(
-            &client
-                .rpc("session.delete", json!({"sessionId": lead}))
-                .await,
-        );
+        let deleted = settled(
+            if before_submission {
+                "the leader was deleted before the member submitted its approval"
+            } else {
+                "the leader was deleted while its member approval was pending"
+            },
+            client.rpc("session.delete", json!({"sessionId": lead})),
+        )
+        .await;
+        assert_ok(&deleted);
         assert!(store.rows(lead).is_empty() && store.rows(&member).is_empty());
         if let Some(release) = release {
             release.send(()).unwrap();
@@ -8867,7 +9210,9 @@ async fn deleting_a_leader_with_a_pending_member_approval_removes_the_team() {
     }
     let socket = server.unix_path.clone().unwrap();
     server.shutdown();
-    server.join().await.unwrap();
+    settled("the server exited after deleting the team", server.join())
+        .await
+        .unwrap();
     assert_eq!(runs.load(Ordering::SeqCst), 0);
     tokio::fs::remove_dir_all(socket.parent().unwrap())
         .await

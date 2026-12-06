@@ -65,7 +65,7 @@ pub(super) async fn creation_held(agent_id: &str, root: &Ctx) {
 
 const SUBMISSION: &str = "test:stored-owner";
 
-fn builder() -> AgentBuilder {
+pub(super) fn builder() -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     dim_agent_capabilities::defaults::install(&mut builder);
     dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
@@ -173,7 +173,7 @@ async fn process_startup_and_restart_follow_rows_becoming_active() {
 }
 
 /// One `sessions` call as a process owner makes it: the reply envelope.
-async fn call(root: &Ctx, method: &str, request: Value) -> Value {
+pub(super) async fn call(root: &Ctx, method: &str, request: Value) -> Value {
     let service = root
         .get_at::<dyn HostDispatch>(&host_key("sessions"))
         .expect("the sessions service");
@@ -185,7 +185,7 @@ async fn call(root: &Ctx, method: &str, request: Value) -> Value {
     }
 }
 /// The routed call that asks the line for the input `SUBMISSION` names.
-fn lookup(session: &str) -> Value {
+pub(super) fn lookup(session: &str) -> Value {
     json!({
         "sessionId": session,
         "lineId": "main",
@@ -196,7 +196,7 @@ fn lookup(session: &str) -> Value {
 }
 
 /// The routed call that writes the stored input.
-fn stored_input(session: &str) -> Value {
+pub(super) fn stored_input(session: &str) -> Value {
     json!({
         "sessionId": session,
         "lineId": "main",
@@ -213,13 +213,17 @@ fn stored_input(session: &str) -> Value {
 async fn launch(index: &Arc<AgentIndex>, agent: Option<String>, cwd: &Path) -> String {
     index
         .launch(LaunchRequest {
+            launch_id: None,
             agent,
             cwd: cwd.to_str().unwrap().into(),
             model: None,
+            reasoning_effort: None,
             policy: None,
             starter: None,
             origin: None,
             title: None,
+            tools: None,
+            skills: None,
             worktree: None,
         })
         .await
@@ -474,6 +478,72 @@ async fn agents_restart_records_a_creation_timeout_and_keeps_loaded_sessions() {
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(stored.directory).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_creation_waits_for_its_scope_dependency_before_publication() {
+    struct ScopeDependency;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut builder = builder();
+    builder
+        .catalog_mut()
+        .register::<ScopeDependency>("scopeDependency");
+    let server = crate::serve(
+        builder,
+        ServerConfig {
+            product_home: Some(home.path().to_owned()),
+            target_home: Some(home.path().join("native")),
+            session_execution: false,
+            startup_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let loader = &server.processes.loader;
+    let mut layers = loader.layers();
+    layers.push(rutis_loader::Layer::new(
+        "scope-dependency",
+        vec![rutis_loader::Patch {
+            id: Some("AgentScope".into()),
+            overrides: serde_json::Map::from_iter([("inject".into(), json!(["scopeDependency"]))]),
+            ..Default::default()
+        }],
+    ));
+    loader.reconcile(layers, None).await.unwrap();
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let expired = uuid::Uuid::new_v4();
+    let error = index
+        .create(expired, None, None)
+        .await
+        .err()
+        .expect("missing dependency must time out");
+    assert!(
+        error.to_string().contains("initialization timed out"),
+        "{error}"
+    );
+    let next = uuid::Uuid::new_v4();
+    let (created, ()) = tokio::join!(index.create(next, None, None), async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !loader
+                .entries()
+                .iter()
+                .any(|entry| entry.id == "AgentScope" && entry.view.is_some())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the second Agent scope is waiting for its dependency");
+        assert!(index.host(Some(&next.to_string())).is_none());
+        server.root.provide(ScopeDependency).unwrap();
+    });
+    assert_eq!(created.unwrap().agent_id, next.to_string());
+    assert!(index.host(Some(&expired.to_string())).is_none());
+    assert!(index.host(Some(&next.to_string())).is_some());
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 /// A dependency-driven Agents reload initializes owners as a restart does.

@@ -3,7 +3,7 @@ use crate::{
     fold::Fold,
     text,
 };
-use dim_agent_capabilities::timeline_tree::TreeCommands;
+use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::{
     AgentError, BoxFuture, QueryOutput, QueryPick, QueryValue, TimelineQuery, TimelineQueryReply,
 };
@@ -33,7 +33,7 @@ pub(crate) fn pause_reloaded(fold: &mut Fold) {
 }
 
 pub(crate) async fn current(
-    tree: &TreeCommands,
+    tree: &TimelineTree,
     branch_id: &str,
     cancel: &CancellationToken,
 ) -> Result<GoalRead, AgentError> {
@@ -47,7 +47,7 @@ pub(crate) async fn current(
     opening.through = None;
     opening.query.pick = Some(QueryPick::Last);
     opening.page.as_mut().expect("opening page").limit = NonZeroU64::MIN;
-    let reply = tree.query(branch_id.into(), opening).await?;
+    let reply = tree.read(branch_id.into(), opening).await?;
     let through = reply.through;
     let QueryOutput::Rows { rows } = reply.result else {
         unreachable!("opening position")
@@ -56,7 +56,7 @@ pub(crate) async fn current(
         QueryValue::Value { value } => value.as_u64().expect("opening sequence"),
         _ => unreachable!("opening sequence"),
     });
-    let query_fn = |query| -> BoxFuture<'_, _> { Box::pin(tree.query(branch_id.into(), query)) };
+    let query_fn = |query| -> BoxFuture<'_, _> { Box::pin(tree.read(branch_id.into(), query)) };
     let mut fold = load(branch_id, start, through, &query_fn, cancel).await?;
     pause_reloaded(&mut fold);
     Ok(view(branch_id, through, &fold))

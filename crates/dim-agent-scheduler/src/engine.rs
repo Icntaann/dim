@@ -12,14 +12,13 @@ use dim_agent_types::{
     DEFAULT_BRANCH_ID, InputMode, PermissionPolicy, PermissionPreset, ROOT_BRANCH_ID,
     markup::escaped,
 };
-use dim_app_server::settings::SettingsError;
+use dim_app_server::{LaunchOrigin, LaunchRequest, settings::SettingsError};
 use jiff::{SignedDuration, Timestamp};
 use rutis_bridge::session::{HostDispatch, settle};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc, time::Duration as StdDuration};
 use tokio_util::sync::CancellationToken;
 
-const POLL: StdDuration = StdDuration::from_secs(1);
 /// The interval a failed stop or an undeletable Session is retried at (§3.2,
 /// A.7).
 const RETRY: StdDuration = StdDuration::from_secs(60);
@@ -46,6 +45,7 @@ pub(crate) const UNLOADING: &str = "service_reloading";
 /// failure came from the owner.
 pub(crate) struct Refusal {
     pub code: String,
+    pub message: String,
     pub retryable: bool,
     pub owner_code: Option<String>,
 }
@@ -116,7 +116,7 @@ pub(crate) fn target_gone(refusal: &Refusal) -> bool {
 /// The code that means the target is gone, whichever layer wrote it: the
 /// route's own answers, the owner's codes behind a routed failure, and the
 /// codes a record written before the routed call kept.
-pub(crate) fn target_gone_code(code: &str) -> bool {
+fn target_gone_code(code: &str) -> bool {
     matches!(
         code,
         "no_session"
@@ -135,9 +135,8 @@ pub(crate) fn target_gone_code(code: &str) -> bool {
 fn is_launched(run: &Delivery) -> bool {
     run.session_origin == Some(SessionOrigin::Launch) && !run.released
 }
-/// A window this far behind the clock is missed, not run (A.4). The wakeup
-/// policy uses the same grace (design §10).
-pub(crate) const GRACE_SECONDS: i64 = 60;
+/// A window this far behind the clock is missed (A.4).
+const GRACE_SECONDS: i64 = 60;
 
 /// The marker both targets write before the saved prompt (§5).
 fn marker(job: &Job, run_id: &str) -> String {
@@ -834,47 +833,6 @@ async fn record_exists(shared: &Shared, run_id: &str) -> bool {
         .unwrap_or(true)
 }
 
-/// `Ok(None)` when the Session never accepted the submission. A service error
-/// other than `reloading` is returned as its code; a transport failure or a
-/// reloading Session is retried until it answers. The launch path resolves an
-/// uncertain write with it, and the wakeup pass settles a record past the
-/// grace with the same exact submission-id check (design §10.4).
-pub(crate) async fn lookup_input(
-    shared: &Arc<Shared>,
-    session_id: &str,
-    branch_id: &str,
-    submission_id: &str,
-) -> Result<Option<(String, u64)>, String> {
-    loop {
-        let answer = line(
-            shared.sessions.as_ref(),
-            session_id,
-            branch_id,
-            "lookup",
-            vec![json!(submission_id)],
-        )
-        .await;
-        match answer {
-            Ok(Ok(Some(Value::Null))) => return Ok(None),
-            Ok(Ok(Some(event))) => {
-                return match (event["id"].as_str(), event["sequence"].as_u64()) {
-                    (Some(input_id), Some(sequence)) => Ok(Some((input_id.to_owned(), sequence))),
-                    _ => Err("lookup reply has no committed event".to_owned()),
-                };
-            }
-            Ok(Ok(None)) => return Err("lookup answered nothing".to_owned()),
-            Ok(Err(refusal)) if !refusal.retryable => {
-                return Err(refusal.recorded().to_owned());
-            }
-            Ok(Err(_)) | Err(_) => {
-                if !shared.pause(POLL).await {
-                    return Err(UNLOADING.to_owned());
-                }
-            }
-        }
-    }
-}
-
 /// A `sessions` call. The outer error is a transport failure, whose outcome
 /// is unknown; the inner error is the service's own answer. A reply that
 /// answers nothing has no `value`, while an owner's `null` stays a value.
@@ -897,6 +855,7 @@ pub(crate) async fn sessions(
     let error = &envelope["error"];
     Ok(Err(Refusal {
         code: error["code"].as_str().unwrap_or("unknown").to_owned(),
+        message: error["message"].as_str().unwrap_or_default().to_owned(),
         retryable: error["retryable"] == json!(true),
         owner_code: error["owner_code"].as_str().map(str::to_owned),
     }))
@@ -1109,6 +1068,7 @@ async fn lookup_once(shared: &Arc<Shared>, run_id: &str) -> Result<(), Scheduler
             {
                 Ok(Err(Refusal {
                     code: "reloading".into(),
+                    message: "Session reloading".into(),
                     retryable: true,
                     owner_code: None,
                 }))
@@ -1258,6 +1218,8 @@ async fn launch_target(
     let Some(Target::Launch {
         cwd,
         agent_id,
+        model,
+        reasoning_effort,
         policy,
         ..
     }) = job.effective_target()
@@ -1268,11 +1230,21 @@ async fn launch_target(
     };
     // The launch declares what the Session is for and the label a picker
     // shows: the job's own name (#1421).
-    let mut args = json!({"cwd": cwd, "policy": requested_policy(policy), "origin": "automation", "title": job.name});
-    if let Some(agent) = agent_id.as_ref() {
-        args["agent"] = json!(agent);
-    }
-    let launched = match sessions(shared.sessions.as_ref(), "launch", args).await {
+    let request = LaunchRequest {
+        launch_id: None,
+        agent: agent_id,
+        cwd,
+        model,
+        reasoning_effort,
+        policy: Some(requested_policy(policy)),
+        starter: None,
+        origin: Some(LaunchOrigin::Automation),
+        title: Some(job.name.clone()),
+        tools: None,
+        skills: None,
+        worktree: None,
+    };
+    let launched = match sessions(shared.sessions.as_ref(), "launch", json!(request)).await {
         Err(_) => {
             return finish(
                 shared,

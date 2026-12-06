@@ -1,3 +1,4 @@
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 #[path = "storage_flow/recall.rs"]
 mod recall;
 #[path = "storage_flow/state_indexes.rs"]
@@ -16,8 +17,8 @@ use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{chain_events, timeline_events};
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, AgentError, BranchOptions, Feature, MemoryTimelineStore,
-    SessionConfig, StoredEvent, Timeline, TimelineKey, TimelineQueryScope, TimelineStore,
-    TimelineTrace, TimelineTreeControl, TraceStep, testing::MinimalHost,
+    SessionConfig, StoredEvent, Timeline, TimelineKey, TimelineLifecycle, TimelineQueryScope,
+    TimelineStore, TimelineTrace, TraceStep, testing::MinimalHost,
 };
 use dim_agent_types::{
     grant::{GrantKind, GrantMode, SessionGrant},
@@ -489,10 +490,16 @@ const V52_ADDITIONS: &[&str] = &[
 const V56_ADDITIONS: &[&str] = &[
     "CREATE INDEX session_catalog_by_workspace ON session_catalog(cwd, updated_at_ms DESC, session_id)",
 ];
+const V57_ADDITIONS: &[&str] = &[
+    "CREATE TABLE session_launch_keys (launch_id TEXT NOT NULL PRIMARY KEY, fingerprint TEXT NOT NULL, session_id TEXT, policy TEXT, worktree TEXT, published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0, 1)), created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0))",
+];
 
 /// Takes a live store back to before v55: the worktree table without the
 /// recorded source and without the index over it.
 fn drop_v55(connection: &Connection) {
+    connection
+        .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+        .unwrap();
     let has_source = connection
         .query_row(
             "SELECT 1 FROM pragma_table_info('session_worktrees') WHERE name='source_cwd'",
@@ -523,6 +530,9 @@ fn drop_v55(connection: &Connection) {
 /// the workspace index v56 added; fixtures that take a live store back to an
 /// earlier format call this.
 fn drop_v51(connection: &Connection) {
+    connection
+        .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+        .unwrap();
     drop_v55(connection);
     connection
         .execute_batch("DROP INDEX IF EXISTS session_catalog_by_workspace")
@@ -557,6 +567,9 @@ fn drop_v51(connection: &Connection) {
 }
 
 fn drop_v40(connection: &Connection) {
+    connection
+        .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+        .unwrap();
     drop_v51(connection);
     connection
         .execute_batch("DROP INDEX IF EXISTS timeline_events_branch_interrupts")
@@ -622,6 +635,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V52_ADDITIONS.iter().filter(|_| version >= 52))
         .chain(["CREATE INDEX session_worktrees_origins ON session_worktrees(session_id, repository, root) WHERE source_cwd IS NOT NULL"].iter().filter(|_| version >= 55))
         .chain(V56_ADDITIONS.iter().filter(|_| version >= 56))
+        .chain(V57_ADDITIONS.iter().filter(|_| version >= 57))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
@@ -740,6 +754,18 @@ fn v15_store(path: &std::path::Path) -> Connection {
 /// Whether the store has the schema object `name`.
 /// The schema statements of a store, sorted.
 fn schema(connection: &Connection) -> Vec<String> {
+    let version = connection
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .optional()
+        .unwrap()
+        .unwrap_or(0);
+    if version < 57 {
+        connection
+            .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+            .unwrap();
+    }
     let mut statements: Vec<String> = connection
         .prepare(
             "SELECT sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' \
@@ -2102,8 +2128,9 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
         .create_session("session", &SessionConfig::default())
         .await
         .unwrap();
+    let ctx = rutis::Ctx::root().unwrap();
     let timeline = Timeline::new(
-        rutis::Ctx::root().unwrap(),
+        ctx.clone(),
         key("session", "main"),
         Vec::new(),
         store.clone(),
@@ -2132,13 +2159,24 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             });
         data
     };
+    let attached = |text: &str| {
+        let mut data = checked(text);
+        data.user.as_mut().unwrap().content[0] = ContentBlock::Attachment {
+            text: text.into(),
+            file_id: "document".into(),
+            name: "notes.txt".into(),
+            media_type: Some("text/plain".into()),
+            bytes: 32,
+        };
+        data
+    };
     let mut originals = Vec::new();
     for (text, committed) in [("recovered", false), ("committed", true)] {
         let old = write(EventKind::InputMessage(input(
             "old queued content",
             InputMode::Queue,
         )));
-        let candidate = checked(text);
+        let candidate = attached(text);
         write(EventKind::InputWithdraw(withdraw(
             &old.id,
             Some(candidate.clone()),
@@ -2148,10 +2186,28 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             Some(input("loser", InputMode::Steer)),
         )));
         if committed {
+            // A before handler can change both the id and the final block positions.
+            let rewrite = timeline
+                .before(&ctx, "rewrite", &["input/message"], |mut draft| {
+                    let EventKind::InputMessage(input) = &mut draft.kind else {
+                        unreachable!()
+                    };
+                    input.user.as_mut().unwrap().content.remove(0);
+                    Ok(draft.with_id("rewritten-input"))
+                })
+                .unwrap();
+            let mut candidate = candidate;
+            candidate.user.as_mut().unwrap().content.insert(
+                0,
+                ContentBlock::Text {
+                    text: "draft prefix".into(),
+                },
+            );
             timeline
                 .append_batch_registered(
                     vec![
-                        EventKind::InputMessage(candidate).into(),
+                        EventDraft::new(EventKind::InputMessage(candidate))
+                            .with_id("original-input"),
                         EventKind::InputDeleted(InputDeletedData {
                             input_id: old.id.clone(),
                         })
@@ -2160,6 +2216,7 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
                     |_| Ok(()),
                 )
                 .unwrap();
+            rewrite.dispose().await.unwrap();
         }
         originals.push(old.id.clone());
     }
@@ -2199,7 +2256,7 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
     for id in [&driving.id, &legacy.id, "unknown"] {
         write(EventKind::InputWithdraw(withdraw(
             id,
-            Some(input("loser", InputMode::Steer)),
+            Some(attached("loser")),
         )));
     }
     dim_agent_runtime::core::close_timeline(&timeline)
@@ -2235,6 +2292,13 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             })
             .collect();
         assert_eq!(replacements.len(), 5);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind.key() == "attachments/referenced")
+                .count(),
+            2
+        );
         let ordered: Vec<_> = replacements
             .iter()
             .filter_map(|(_, data)| {
@@ -2266,15 +2330,46 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
                 .find(|(_, data)| **data == checked(text))
                 .unwrap();
             assert_eq!(**data, checked(text));
+            if text == "committed" {
+                assert_eq!(replacement.id, "rewritten-input");
+                let trace = store
+                    .trace(&key("session", "main"), replacement.sequence)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let EventKind::InputMessage(original) = trace.original.kind else {
+                    panic!("missing traced input")
+                };
+                assert!(matches!(
+                    original.user.unwrap().content[1],
+                    ContentBlock::Text { .. }
+                ));
+            }
             assert_eq!(replacement.sequence + 1, deleted[0].sequence);
             let stored = store
                 .read(
                     &key("session", "main"),
-                    replacement.sequence..=deleted[0].sequence,
+                    replacement.sequence - 1..=deleted[0].sequence,
                 )
                 .await
                 .unwrap();
-            assert_eq!(stored.len(), 2);
+            assert_eq!(stored.len(), 3);
+            let EventKind::Extension(reference) = &stored[0].event.kind else {
+                panic!("missing replacement attachment")
+            };
+            assert_eq!(reference.key(), "attachments/referenced");
+            let companion = &stored[0].event;
+            assert_eq!(
+                uuid::Uuid::parse_str(&companion.id)
+                    .unwrap()
+                    .get_version_num(),
+                7
+            );
+            assert_eq!(companion.create_at, replacement.create_at);
+            assert_eq!(
+                reference.data(),
+                &serde_json::json!({ "inputId": replacement.id, "attachments": [{"blockIndex":0,"fileId":"document","name":"notes.txt","mediaType":"text/plain","bytes":32}] })
+            );
             assert!(
                 stored
                     .iter()
@@ -2285,10 +2380,11 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             let retry = session
                 .service::<InputQueue>("main")
                 .unwrap()
-                .withdraw_checked(withdraw(id, Some(checked(text))))
+                .withdraw(withdraw(id, Some(attached(text))))
                 .await
                 .unwrap();
-            assert_eq!(retry, (Withdrawal::NotHeld, None));
+            assert_eq!(retry.withdrawal, Withdrawal::NotHeld);
+            assert!(retry.replacement.is_none());
         }
         assert!(
             replacements
@@ -2683,15 +2779,16 @@ async fn each_tree_generation_resolves_its_own_reporting_identity() {
 /// captures belongs to the generation that just applied.
 struct CaptureTree {
     tree: rutis::host::Key<dim_agent_capabilities::timeline_tree::TimelineTree>,
-    captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineTreeControl>>,
+    captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineLifecycle>>,
 }
 impl CaptureTree {
     fn new(
         names: &dim_agent_runtime::Names<'_>,
-        captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineTreeControl>>,
+        captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineLifecycle>>,
     ) -> rutis::Result<Self> {
         Ok(Self {
-            tree: names.key()?,
+            tree: rutis::host::Key::of()
+                .instance(names.instance(dim_agent_runtime::SESSION_GROUP)?),
             captured,
         })
     }
@@ -3687,6 +3784,7 @@ async fn cold_request_writes_keep_equal_values_with_different_json_order() {
             input: serde_json::from_str(input).unwrap(),
             start_time: None,
         }]),
+        response_output: None,
     };
     let first = message(r#"{"a":"one","b":"two"}"#);
     let reordered = message(r#"{"b":"two","a":"one"}"#);
@@ -4503,57 +4601,57 @@ fn unsupported_legacy_or_changed_schema_is_rejected_without_migration() {
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 1));
             INSERT INTO agent_store_format VALUES (1);
             INSERT INTO agents VALUES ('legacy', '{"name":"legacy","description":"","systemPrompt":"","tools":[]}', 1)"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 2));
             INSERT INTO agent_store_format VALUES (2);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 4));
             INSERT INTO agent_store_format VALUES (4);"#,
         ),
         // v5 calls closed only by projection fill-ins have no closing fact (agent-029).
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 5));
             INSERT INTO agent_store_format VALUES (5);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 6));
             INSERT INTO agent_store_format VALUES (6);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 7));
             INSERT INTO agent_store_format VALUES (7);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 8));
             INSERT INTO agent_store_format VALUES (8);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 10));
             INSERT INTO agent_store_format VALUES (10);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 11));
             INSERT INTO agent_store_format VALUES (11);
             DROP TABLE timeline_snapshots;
@@ -4562,14 +4660,14 @@ fn unsupported_legacy_or_changed_schema_is_rejected_without_migration() {
         ),
         (
             Base::V13,
-            r#"DROP TABLE provider_imports; DROP TABLE agent_store_format;
+            r#"DROP TABLE provider_imports; DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 9));
             INSERT INTO agent_store_format VALUES (9);
             INSERT INTO providers VALUES ('preserve',7,'{"credential":"original"}');"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE settings_documents; DROP TABLE agent_store_format;
+            r#"DROP TABLE settings_documents; DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 14));
             INSERT INTO agent_store_format VALUES (14);
             CREATE TABLE user_configuration (layer TEXT NOT NULL PRIMARY KEY CHECK(layer = 'user'), version INTEGER NOT NULL CHECK(version > 0), envelope TEXT NOT NULL);
@@ -6392,6 +6490,7 @@ async fn damaged_snapshot_cannot_silently_remove_retained_output_after_restart()
                     start_time: None,
                     end_time: None,
                 }]),
+                response_output: None,
             },
         ];
         assert_eq!(
@@ -7504,6 +7603,7 @@ async fn native_continuation_survives_sqlite_checkpoint_request_and_child_restor
                         turn_id: "turn".into(),
                         request_id: "request".into(),
                         content: content.clone(),
+                        response_output: None,
                     }),
                 ),
                 record(
@@ -7552,6 +7652,7 @@ async fn native_continuation_survives_sqlite_checkpoint_request_and_child_restor
         let assistant = Message {
             role: Role::Assistant,
             content: MessageContent::Parts(content.clone()),
+            response_output: None,
         };
         append(
             &store,
@@ -9750,7 +9851,7 @@ async fn v50_provider_projection_upgrade_preserves_records_and_tracks_atomic_wri
     storage.close().await.unwrap();
     let mut connection = Connection::open(&database.0).unwrap();
     drop_v51(&connection);
-    connection.execute_batch("DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 50)); INSERT INTO agent_store_format VALUES (50)").unwrap();
+    connection.execute_batch("DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 50)); INSERT INTO agent_store_format VALUES (50)").unwrap();
     let model = |id| serde_json::json!({"modelId":id,"displayName":id,"status":"active","capabilities":{"modalities":["text"],"toolCalling":true,"streaming":true,"structuredOutput":false,"vision":false,"audio":false,"reasoning":false}});
     let body = serde_json::json!({"kind":"custom","displayName":"Fixture","driverKind":"openai-compatible","baseUrl":"http://127.0.0.1:1/v1","auth":{"type":"anonymous"},"credential":null,"version":7,"enabled":true,"models":[model("base")],"userModels":[model("user")],"modelConfigOverrides":[model("base")],"disabledModelIds":[]}).to_string();
     connection
@@ -10549,4 +10650,121 @@ async fn a_format_54_store_is_refused_at_admission_by_an_older_daemon() {
         SqliteStorage::open(newer.0.clone()).is_err(),
         "a store a newer daemon wrote is refused"
     );
+}
+
+/// v57 to v58 is the marker-only step for the provider web-search events and
+/// fields; the schema and every stored row stay as they were.
+#[tokio::test]
+async fn a_v57_store_upgrades_in_place_once() {
+    let database = Database::new();
+    {
+        let db = SqliteStorage::open(database.0.clone()).unwrap();
+        db.close().await.unwrap();
+    }
+    let connection = Connection::open(&database.0).unwrap();
+    connection
+        .execute_batch(
+            "DROP TABLE agent_store_format; \
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57)); \
+             INSERT INTO agent_store_format VALUES (57)",
+        )
+        .unwrap();
+    upgrades_in_place_once(&database, connection, 57).await;
+}
+
+/// The replay record is an event-body field: a fork copies it verbatim and the
+/// v1 export envelope carries it unchanged.
+#[tokio::test]
+async fn a_response_record_survives_fork_and_export() {
+    use dim_agent_types::ProviderResponseOutput;
+    use serde_json::Value;
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let sessions =
+        dim_app_server::storage::SessionStore::new(db.clone(), rutis::Ctx::root().unwrap(), 0);
+    let store = SqliteTimelineStore::new(db.clone());
+    let config = SessionConfig {
+        interactive: false,
+        ..SessionConfig::default()
+    };
+    store.create_session("search", &config).await.unwrap();
+    let output = ProviderResponseOutput {
+        model_id: "deepseek-flash".into(),
+        endpoint: "https://api.deepseek.com/responses".into(),
+        items: vec![
+            serde_json::json!({
+                "type": "reasoning",
+                "id": "r1",
+                "signature": "sig-中文"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ],
+    };
+    append(
+        &store,
+        key("search", "main"),
+        vec![record(
+            1,
+            EventKind::ModelContent(ModelContentData {
+                turn_id: "turn".into(),
+                request_id: "request".into(),
+                content: vec![MessagePart::Text {
+                    provider_metadata: None,
+                    text: "答案".into(),
+                    start_time: None,
+                    end_time: None,
+                }],
+                response_output: Some(output),
+            }),
+        )],
+    )
+    .await
+    .unwrap();
+    let config = sessions
+        .session_config_text("search")
+        .await
+        .unwrap()
+        .unwrap();
+    sessions
+        .fork_session("search", "fork", 1, &config)
+        .await
+        .unwrap();
+    let body = |session: &str| -> String {
+        Connection::open(&database.0)
+            .unwrap()
+            .query_row(
+                "SELECT body FROM timeline_events WHERE session_id = ?1 AND kind = 'step/model-content'",
+                [session],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    for session in ["search", "fork"] {
+        let body = body(session);
+        assert!(
+            body.contains("response_output") && body.contains("sig-中文"),
+            "{session}: {body}"
+        );
+    }
+
+    let mut exported = Vec::new();
+    dim_app_server::storage::export_timeline(database.0.clone(), "search", &mut exported)
+        .await
+        .unwrap();
+    let exported = String::from_utf8(exported).unwrap();
+    let header: Value = serde_json::from_str(exported.lines().next().unwrap()).unwrap();
+    assert_eq!(header["kind"], "header");
+    assert_eq!(header["export"], 1);
+    assert_eq!(header["store_format"], 58);
+    assert!(
+        exported
+            .lines()
+            .any(|line| line.contains("model-content") && line.contains("sig-中文")),
+        "{exported}"
+    );
+
+    store.close().await.unwrap();
+    db.close().await.unwrap();
 }

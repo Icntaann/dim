@@ -103,7 +103,7 @@ async fn started(client: &mut Client, id: u64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
-async fn node_public_plugin_files_process_storage_and_close_drain() {
+async fn node_public_plugin_files_process_storage_and_caller_cancel() {
     let home = home();
     std::fs::create_dir_all(home.join("public-files")).unwrap();
     let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -133,6 +133,10 @@ async fn node_public_plugin_files_process_storage_and_close_drain() {
     assert_eq!(
         client.rpc("files.missing", json!({})).await["result"],
         json!({"ok":false,"error":"io"})
+    );
+    assert_eq!(
+        client.rpc("files.large_text", json!({})).await["result"],
+        json!({"ok":true,"value":{"length":16777216}})
     );
     assert!(!home.join("unprovisioned").exists());
     let invalid = home.join("public-files/invalid.json");
@@ -166,12 +170,19 @@ async fn node_public_plugin_files_process_storage_and_close_drain() {
     );
     assert_eq!(
         client.rpc("files.failed_stream", json!({})).await["result"],
-        json!({"ok":false,"error":"io"})
+        json!({"ok":false,"error":"rejected"})
     );
-    assert_eq!(
-        client.rpc("files.cancel_stream", json!({})).await["result"],
-        json!({"ok":false,"error":"closed"})
+    let cancel = client.send("files.cancel_stream", json!({})).await;
+    started(&mut client, cancel).await;
+    let restart = tokio::time::timeout(Duration::from_secs(10), server.restart("Rpc")).await;
+    assert!(
+        restart.is_ok(),
+        "Rpc restart waited for the cancelled write"
     );
+    restart.unwrap().unwrap();
+    drop(client);
+    let mut client = Client::new_version(&server, false, 3).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let contents = std::fs::read(work.join("input.bin")).unwrap();
     assert_eq!(contents.len(), 17 * 1024 * 1024);
     for (index, chunk) in contents.chunks(1024 * 1024).enumerate() {
@@ -194,6 +205,7 @@ async fn node_public_plugin_files_process_storage_and_close_drain() {
         json!({"ok":true,"value":[
             {"name":"public-files/blob.bin","kind":"file"},
             {"name":"public-files/invalid.json","kind":"file"},
+            {"name":"public-files/large.json","kind":"file"},
             {"name":"public-files/state.json","kind":"file"},
         ]})
     );
@@ -214,6 +226,7 @@ async fn node_public_plugin_files_process_storage_and_close_drain() {
         client.rpc("files.list", json!({})).await["result"],
         json!({"ok":true,"value":[
             {"name":"public-files/invalid.json","kind":"file"},
+            {"name":"public-files/large.json","kind":"file"},
             {"name":"public-files/state.json","kind":"file"},
         ]})
     );
@@ -224,22 +237,7 @@ async fn node_public_plugin_files_process_storage_and_close_drain() {
         .unwrap()
         .unwrap();
     started(&mut client, held).await;
-    let close = client.send("files.close", json!({})).await;
-    assert_eq!(
-        client.rpc("files.read", json!({})).await["result"],
-        json!({"ok":false,"error":"closed"})
-    );
-    {
-        let closed = client.response(close);
-        tokio::pin!(closed);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut closed)
-                .await
-                .is_err()
-        );
-        release.write_all(b"settle").await.unwrap();
-        assert_ok(&closed.await);
-    }
+    release.write_all(b"settle").await.unwrap();
     assert_ok(&client.response(held).await);
     assert_eq!(
         serde_json::from_slice::<Value>(&std::fs::read(stored).unwrap()).unwrap(),
@@ -279,12 +277,12 @@ async fn node_public_plugin_files_session_only_configuration() {
         );
         let refused = client.rpc("session.files.too_large", params.clone()).await;
         assert_eq!(refused["result"]["ok"], false, "{refused}");
-        assert_eq!(refused["result"]["name"], "BindingError", "{refused}");
-        assert_eq!(refused["result"]["code"], "bad-value", "{refused}");
+        assert_eq!(refused["result"]["name"], "PluginFileError", "{refused}");
+        assert_eq!(refused["result"]["code"], "invalid_data", "{refused}");
         assert!(
             refused["result"]["message"]
                 .as_str()
-                .is_some_and(|message| message.contains("16 MiB")),
+                .is_some_and(|message| message.contains("left unchanged")),
             "{refused}"
         );
         assert_eq!(
@@ -868,363 +866,6 @@ async fn node_process_typescript_held_apply_does_not_hold_native_startup() {
         0
     );
     std::fs::remove_dir_all(home).unwrap();
-}
-
-async fn workflow_file_call(client: &mut Client, method: &str, params: Value) -> Value {
-    let reply = client.rpc(method, params).await;
-    assert_ok(&reply);
-    reply["result"].clone()
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
-async fn node_workflow_files_enforces_project_and_original_row_package_authority() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    let store = super::deletion::Store::new();
-    let home = &store.0;
-    let project = home.join("project");
-    let package = home.join("package");
-    let other = home.join("other");
-    for path in [
-        &project,
-        &package.join("workflows"),
-        &other.join("workflows"),
-    ] {
-        std::fs::create_dir_all(path).unwrap();
-    }
-    let package_bytes = b"name: package-flow\nstages: []\n";
-    std::fs::write(package.join("workflows/flow.yaml"), package_bytes).unwrap();
-    std::fs::write(other.join("workflows/private.yaml"), b"other row").unwrap();
-    std::fs::write(
-        home.join("workflow.json"),
-        b"{\"definitions\":{},\"projectEnabled\":{}}",
-    )
-    .unwrap();
-    let mut parts = session_typescript::fixture();
-    let row = |id: &str, module: &str, id_root: &str, root: &std::path::Path| {
-        json!({
-            "id":id, "name":parts.anchor.parent().unwrap().join(format!("fixtures/{module}.ts")),
-            "provides":{},
-            "config":{"packages":[{"id":id_root,"root":root}]},
-        })
-    };
-    let mut first = row("workflow-reader", "workflow-files", "installed", &package);
-    first["config"]["settings"] = json!([{
-        "source":"workflow", "userFile":"workflow.json", "projectFile":null,
-        "schema":{"type":"object","properties":{
-            "definitions":{"type":"object","default":{}},
-            "projectEnabled":{"type":"object","default":{}}
-        },"additionalProperties":false},
-        "userOnly":["/projectEnabled"]
-    }]);
-    parts.rows = vec![
-        first,
-        row("other-reader", "workflow-files-other", "other", &other),
-    ];
-    let mut config = config(home, parts);
-    config.file_roots = vec![package.clone(), other.clone()];
-    let (mut builder, _, _) = session_typescript::setup();
-    let (send, mut controls) = tokio::sync::mpsc::unbounded_channel();
-    builder.require_feature(session_typescript::ControlledGate::feature(send));
-    config.unix_path = Some(PathBuf::from("/tmp").join(format!(
-        "wf-{}/server.sock",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    )));
-    let server = serve(builder, config).await.unwrap();
-    let mut client = Client::new_version(&server, false, 3).await;
-    select_model(&mut client).await;
-    for namespace in ["workflow_files_test", "workflow_files_other"] {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let reply = client.rpc(&format!("{namespace}.status"), json!({})).await;
-                if reply.get("result").is_some() {
-                    break;
-                }
-                assert!(session_typescript::waiting(&reply), "{reply}");
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-    let project_root = json!({"project":project});
-    let denied = workflow_file_call(
-        &mut client,
-        "workflow_files_test.list",
-        json!({"root":project_root}),
-    )
-    .await;
-    let error: Value = serde_json::from_str(denied["error"].as_str().unwrap()).unwrap();
-    assert_eq!(error["code"], "invalid_path", "{error}");
-    assert_ok(
-        &client
-            .rpc("session.create", json!({"cwd":project,"tools":[]}))
-            .await,
-    );
-    let missing = workflow_file_call(
-        &mut client,
-        "workflow_files_test.list",
-        json!({"root":project_root}),
-    )
-    .await;
-    let error: Value = serde_json::from_str(missing["error"].as_str().unwrap()).unwrap();
-    assert_eq!(error["code"], "not_found", "{error}");
-    assert_eq!(
-        workflow_file_call(
-            &mut client,
-            "workflow_files_test.create_directory",
-            json!({"root":project_root})
-        )
-        .await,
-        true
-    );
-    assert!(project.join(".dimcode/workflows").is_dir());
-    assert!(!project.join("workflows").exists());
-    let definition = vec![0xff_u8, 0, 0x80, b'\n'];
-    let target = project.join(".dimcode/workflows/flow.yaml");
-    std::fs::write(&target, b"old").unwrap();
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
-    assert_eq!(
-        workflow_file_call(
-            &mut client,
-            "workflow_files_test.replace",
-            json!({"root":project_root,"path":"flow.yaml","bytes":definition})
-        )
-        .await,
-        true
-    );
-    assert_eq!(
-        std::fs::read(&target).unwrap(),
-        definition,
-        "raw bytes without S10 wrapping"
-    );
-    assert_eq!(
-        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-        0o640
-    );
-    let read = workflow_file_call(
-        &mut client,
-        "workflow_files_test.read",
-        json!({"root":project_root,"path":"flow.yaml"}),
-    )
-    .await;
-    assert_eq!(read, json!({"bytes":definition,"typed":true}));
-    std::fs::create_dir(project.join(".dimcode/workflows/directory")).unwrap();
-    symlink(
-        home.join("workflow.json"),
-        project.join(".dimcode/workflows/link.yaml"),
-    )
-    .unwrap();
-    let entries = workflow_file_call(
-        &mut client,
-        "workflow_files_test.list",
-        json!({"root":project_root}),
-    )
-    .await;
-    let entries: Value = serde_json::from_str(entries.as_str().unwrap()).unwrap();
-    assert_eq!(
-        entries,
-        json!([
-            {"name":"directory","kind":"directory"},{"name":"flow.yaml","kind":"file"},{"name":"link.yaml","kind":"other"}
-        ])
-    );
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        let bad_name = project
-            .join(".dimcode/workflows")
-            .join(std::ffi::OsString::from_vec(vec![0xff]));
-        std::fs::write(&bad_name, b"untouched").unwrap();
-        let bad = workflow_file_call(
-            &mut client,
-            "workflow_files_test.list",
-            json!({"root":project_root}),
-        )
-        .await;
-        let error: Value = serde_json::from_str(bad["error"].as_str().unwrap()).unwrap();
-        assert_eq!(error["code"], "invalid_data");
-        assert_eq!(std::fs::read(&bad_name).unwrap(), b"untouched");
-        std::fs::remove_file(bad_name).unwrap();
-    }
-    let package_read = workflow_file_call(
-        &mut client,
-        "workflow_files_test.read",
-        json!({"root":{"package":"installed"},"path":"flow.yaml"}),
-    )
-    .await;
-    assert_eq!(
-        package_read,
-        json!({"bytes":package_bytes.to_vec(),"typed":true})
-    );
-    for (method, request) in [
-        (
-            "workflow_files_test.read",
-            json!({"root":{"package":"other"},"path":"private.yaml"}),
-        ),
-        (
-            "workflow_files_other.read",
-            json!({"root":{"package":"installed"},"path":"flow.yaml"}),
-        ),
-        (
-            "workflow_files_test.replace",
-            json!({"root":{"package":"installed"},"path":"flow.yaml","bytes":[]}),
-        ),
-        (
-            "workflow_files_test.create_directory",
-            json!({"root":{"package":"installed"}}),
-        ),
-        (
-            "workflow_files_test.read",
-            json!({"root":{"project":home},"path":"workflow.yaml"}),
-        ),
-    ] {
-        let denied = workflow_file_call(&mut client, method, request).await;
-        let error: Value = serde_json::from_str(denied["error"].as_str().unwrap()).unwrap();
-        assert_eq!(error["name"], "WorkflowFilesError", "{error}");
-        assert_eq!(error["code"], "invalid_path", "{error}");
-        assert_eq!(error["data"]["code"], "invalid_path");
-        assert_eq!(error["data"]["message"], error["message"]);
-    }
-    for path in [
-        "../workflow.json",
-        "../../dimcode.sqlite",
-        "/outside.yaml",
-        "bad\\path.yaml",
-        "workflow.json",
-        ".mcp.json",
-        "bad.yml",
-    ] {
-        for method in ["workflow_files_test.read", "workflow_files_test.replace"] {
-            let mut request = json!({"root":project_root,"path":path});
-            if method.ends_with("replace") {
-                request["bytes"] = json!([]);
-            }
-            let denied = workflow_file_call(&mut client, method, request).await;
-            let error: Value = serde_json::from_str(denied["error"].as_str().unwrap()).unwrap();
-            assert_eq!(error["code"], "invalid_path", "{path}: {error}");
-        }
-    }
-    let forged = workflow_file_call(
-        &mut client,
-        "workflow_files_test.read",
-        json!({"root":0,"path":"flow.yaml"}),
-    )
-    .await;
-    let error: Value = serde_json::from_str(forged["error"].as_str().unwrap()).unwrap();
-    assert_ne!(
-        error["name"], "WorkflowFilesError",
-        "the generated decoder rejects raw indices"
-    );
-    let linked = workflow_file_call(
-        &mut client,
-        "workflow_files_test.read",
-        json!({"root":project_root,"path":"link.yaml"}),
-    )
-    .await;
-    let error: Value = serde_json::from_str(linked["error"].as_str().unwrap()).unwrap();
-    assert_eq!(error["code"], "io", "a link must not expose home bytes");
-    assert_eq!(
-        std::fs::read(package.join("workflows/flow.yaml")).unwrap(),
-        package_bytes
-    );
-    let settings = client
-        .rpc("settings.read", json!({"source":"workflow","scope":"user"}))
-        .await;
-    assert_ok(&settings);
-    let mut document = settings["result"]["document"].clone();
-    document["definitions"] = json!({"user-flow":{"name":"user-flow"}});
-    document["projectEnabled"] = json!({project.to_str().unwrap():{"flow":true}});
-    let denied = workflow_file_call(
-        &mut client,
-        "workflow_files_test.settings_update",
-        document.clone(),
-    )
-    .await;
-    let denied: Value = serde_json::from_str(denied.as_str().unwrap()).unwrap();
-    assert_eq!(denied["error"]["code"], "user_only_field");
-    assert_ok(&client.rpc("settings.update", json!({"source":"workflow","scope":"user","expectedRevision":settings["result"]["revision"],"document":document})).await);
-    let read =
-        workflow_file_call(&mut client, "workflow_files_test.settings_read", json!({})).await;
-    let read: Value = serde_json::from_str(read.as_str().unwrap()).unwrap();
-    assert_eq!(read["value"]["document"], document);
-    for root in [project_root.clone(), json!({"package":"installed"})] {
-        let path = if root.get("project").is_some() {
-            project.join(".dimcode/workflows/oversized.yaml")
-        } else {
-            package.join("workflows/oversized.yaml")
-        };
-        std::fs::File::create(&path)
-            .unwrap()
-            .set_len(16 * 1024 * 1024 + 1)
-            .unwrap();
-        let rejected = workflow_file_call(
-            &mut client,
-            "workflow_files_test.read",
-            json!({"root":root,"path":"oversized.yaml"}),
-        )
-        .await;
-        let error: Value = serde_json::from_str(rejected["error"].as_str().unwrap()).unwrap();
-        assert_eq!(error["code"], "invalid_data");
-        assert!(
-            error["message"]
-                .as_str()
-                .unwrap()
-                .contains("read byte limit")
-        );
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            16 * 1024 * 1024 + 1
-        );
-        std::fs::remove_file(path).unwrap();
-    }
-    let (_, _, loader, _) = controls.recv().await.unwrap();
-    loader.restart("Settings").await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let restored = client
-                .rpc(
-                    "workflow_files_test.read",
-                    json!({"root":{"package":"installed"},"path":"flow.yaml"}),
-                )
-                .await;
-            if restored.get("result").is_some() {
-                assert_eq!(restored["result"], package_read);
-                break;
-            }
-            assert_eq!(
-                restored["error"]["data"]["appError"], "service_reloading",
-                "{restored}"
-            );
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let unlisted = home.join("unlisted");
-    std::fs::create_dir_all(unlisted.join("workflows")).unwrap();
-    std::fs::write(unlisted.join("workflows/secret.yaml"), b"unlisted").unwrap();
-    let patch = serde_json::from_value(
-        json!({"id":"workflow-reader","config":{"packages":[{"id":"unlisted","root":unlisted}]}}),
-    )
-    .unwrap();
-    let report =
-        session_typescript::fixture_layer(&loader, "workflow-package-roots", Some(vec![patch]))
-            .await;
-    assert!(
-        report
-            .failures
-            .iter()
-            .any(|failure| failure.id == "workflow-reader"
-                && failure.error.contains("canonical authorized host root")),
-        "{report:?}"
-    );
-    assert_ok(&client.rpc("session.summaries", json!({})).await);
-    assert_eq!(
-        std::fs::read(unlisted.join("workflows/secret.yaml")).unwrap(),
-        b"unlisted"
-    );
-    server.shutdown();
-    server.join().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2324,256 +1965,6 @@ async fn node_timeline_store_observes_native_commits_without_blocking_other_sess
             "the later committed batch fences observation of the earlier synchronous refusal"
         );
     }
-    server.shutdown();
-    server.join().await.unwrap();
-    std::fs::remove_dir_all(home).unwrap();
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
-async fn node_fs_readers_share_pinned_files_and_release_with_the_caller() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use dim_agent_capabilities::file_storage::{FileStorage, FileStorageError, FsHost};
-
-    let home = home();
-    let mut parts = session_typescript::fixture();
-    parts.rows = vec![json!({
-        "id":"fs-reader", "name":parts.anchor.parent().unwrap().join("fixtures/fs-reader.ts"),
-        "provides":{}, "config":{}
-    })];
-    std::fs::create_dir_all(&home).unwrap();
-    let mut config = config(&home, parts);
-    config.file_roots = vec![home.clone()];
-    let (server, _, _) = session_typescript::start(config).await;
-    let mut client = Client::new_version(&server, false, 3).await;
-    let status = files_available(&mut client, "fsreader.status", json!({})).await;
-    let pid = i32::try_from(status["pid"].as_i64().unwrap()).unwrap();
-    let storage = server.service::<FileStorage>().unwrap();
-    let face = server.service::<FsHost>().unwrap();
-    let directory = storage.root_path(0).unwrap().join("wire-list");
-    assert_ok(
-        &client
-            .rpc("fsreader.mkdir", json!({"path":directory}))
-            .await,
-    );
-    std::fs::write(directory.join("contents"), b"payload").unwrap();
-    let link = directory.join("link");
-    std::os::unix::fs::symlink(directory.join("contents"), &link).unwrap();
-    for (path, expected) in [
-        (directory.clone(), json!({"kind":"directory"})),
-        (directory.join("contents"), json!({"kind":"file","size":7})),
-        (link.clone(), json!({"kind":"other"})),
-        (directory.join("absent/file"), json!({"kind":"missing"})),
-    ] {
-        let response = client.rpc("fsreader.stat", json!({"path":path})).await;
-        assert_ok(&response);
-        assert_eq!(response["result"], expected);
-    }
-    std::fs::remove_file(link).unwrap();
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let name = std::ffi::OsStr::from_bytes(b"contents-\xff");
-        std::fs::write(directory.join(name), b"raw name").unwrap();
-    }
-    let listed = client.rpc("fsreader.list", json!({"path":directory})).await;
-    assert_ok(&listed);
-    let entries = listed["result"]["entries"].as_array().unwrap();
-    assert_eq!(entries[0], json!({"name":"contents","kind":"file"}));
-    #[cfg(target_os = "linux")]
-    assert_eq!(
-        entries[1],
-        json!({"name":{"Unix":b"contents-\xff".as_slice()},"kind":"file"})
-    );
-    for entry in entries {
-        assert_ok(
-            &client
-                .rpc(
-                    "fsreader.remove",
-                    json!({"parent":directory,"name":entry["name"]}),
-                )
-                .await,
-        );
-    }
-    let listed = client.rpc("fsreader.list", json!({"path":directory})).await;
-    assert_eq!(listed["result"], json!({"entries":[]}));
-    let sibling = directory.with_file_name("sibling");
-    std::fs::write(&sibling, b"preserve").unwrap();
-    for name in [
-        json!("../sibling"),
-        json!({"Unix":b"../sibling".as_slice()}),
-    ] {
-        let refused = client
-            .rpc("fsreader.remove", json!({"parent":directory,"name":name}))
-            .await;
-        assert!(refused.get("error").is_some(), "{refused}");
-    }
-    assert_eq!(std::fs::read(sibling).unwrap(), b"preserve");
-    assert_ok(
-        &client
-            .rpc("fsreader.remove", json!({"path":directory}))
-            .await,
-    );
-    assert!(!directory.exists());
-    let path = storage.root_path(0).unwrap().join("pinned-reader.bin");
-    let bytes = Vec::from_fn(200_000, |index| (index % 251) as u8);
-    std::fs::write(&path, &bytes).unwrap();
-    let opened = client.rpc("fsreader.open", json!({"path":path})).await;
-    assert_ok(&opened);
-    assert_eq!(opened["result"]["size"], bytes.len());
-    let id = opened["result"]["readId"].as_str().unwrap().to_owned();
-    let cancel = CancellationToken::new();
-    assert_eq!(
-        face.read_at(id.clone(), 199_995, 30, &cancel)
-            .await
-            .unwrap(),
-        bytes[199_995..]
-    );
-    storage
-        .replace(
-            &storage.resolve(&path).unwrap(),
-            b"new".to_vec(),
-            None,
-            &cancel,
-        )
-        .await
-        .unwrap();
-    let read = client
-        .rpc(
-            "fsreader.read",
-            json!({"readId":id,"offset":100,"limit":200_000}),
-        )
-        .await;
-    assert_ok(&read);
-    assert_eq!(
-        STANDARD
-            .decode(read["result"]["bytes"].as_str().unwrap())
-            .unwrap(),
-        bytes[100..100 + 64 * 1024]
-    );
-    let closed = client.rpc("fsreader.close", json!({"readId":id})).await;
-    assert_ok(&closed);
-    assert!(matches!(
-        face.read_at(id, 0, 1, &cancel).await,
-        Err(FileStorageError::InvalidPath(_))
-    ));
-
-    let native_caller = rutis::Ctx::root().unwrap();
-    let native = face
-        .open_read(&native_caller, path.to_string_lossy().into_owned(), &cancel)
-        .await
-        .unwrap();
-    let read = client
-        .rpc(
-            "fsreader.read",
-            json!({"readId":native.read_id,"offset":0,"limit":64}),
-        )
-        .await;
-    assert_ok(&read);
-    assert_eq!(
-        STANDARD
-            .decode(read["result"]["bytes"].as_str().unwrap())
-            .unwrap(),
-        b"new"
-    );
-    let readonly = path.with_file_name("readonly");
-    let created = client.rpc("fsreader.replace", json!({"path":readonly,"bytes":STANDARD.encode(b"immutable"),"permissions":"privateReadOnly"})).await;
-    assert_ok(&created);
-    assert_eq!(std::fs::read(&readonly).unwrap(), b"immutable");
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        std::fs::metadata(&readonly).unwrap().permissions().mode() & 0o777,
-        0o400
-    );
-    let locked = client.rpc("fsreader.lock", json!({"path":path})).await;
-    assert_ok(&locked);
-    let lease = locked["result"]["leaseId"].as_str().unwrap();
-    let target = storage.resolve(&path).unwrap();
-    assert!(matches!(
-        storage.lock(&target, &cancel).await,
-        Err(FileStorageError::Locked)
-    ));
-    for (request, expected) in [
-        (
-            json!({"path":path,"limit":3,"leaseId":lease}),
-            json!({"bytes":STANDARD.encode(b"new"), "size":3}),
-        ),
-        (json!({"path":path,"limit":2}), json!({"code":"too_large"})),
-        (
-            json!({"path":directory,"limit":3,"leaseId":lease}),
-            json!({"code":"invalid"}),
-        ),
-    ] {
-        let read = client.rpc("fsreader.read_bytes", request).await;
-        assert_ok(&read);
-        assert_eq!(read["result"], expected);
-    }
-    assert_ok(
-        &client
-            .rpc(
-                "fsreader.backup",
-                json!({"leaseId":lease,"suffix":"previous","permissions":"private"}),
-            )
-            .await,
-    );
-    assert_ok(&client.rpc("fsreader.replace", json!({"path":path,"bytes":STANDARD.encode(b"replacement"),"permissions":"private","leaseId":lease})).await);
-    assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
-    assert_eq!(
-        std::fs::read(path.with_extension("bin.previous")).unwrap(),
-        b"new"
-    );
-    assert_ok(
-        &client
-            .rpc("fsreader.unlock", json!({"leaseId":lease}))
-            .await,
-    );
-    let expired = client
-        .rpc(
-            "fsreader.read_bytes",
-            json!({"path":path,"limit":3,"leaseId":lease}),
-        )
-        .await;
-    assert_eq!(expired["result"], json!({"code":"invalid"}));
-    assert_ok(&client.rpc("fsreader.lock", json!({"path":path})).await);
-    let retained = client.rpc("fsreader.open", json!({"path":path})).await;
-    assert_ok(&retained);
-    let retained = retained["result"]["readId"].as_str().unwrap().to_owned();
-    // SAFETY: this is the Node fixture process started by this test.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match face.read_at(retained.clone(), 0, 1, &cancel).await {
-                Err(FileStorageError::InvalidPath(_)) => break,
-                Ok(_) => tokio::task::yield_now().await,
-                result => panic!("caller unload changed the filesystem owner: {result:?}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        face.read_at(native.read_id.clone(), 0, 64, &cancel)
-            .await
-            .unwrap(),
-        b"new"
-    );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match storage.lock(&target, &cancel).await {
-                Ok(_) => break,
-                Err(FileStorageError::Locked) => tokio::task::yield_now().await,
-                Err(error) => panic!("reacquiring the unloaded caller's lease: {error}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
-    native_caller.shutdown().await.unwrap();
-    assert!(matches!(
-        face.read_at(native.read_id, 0, 1, &cancel).await,
-        Err(FileStorageError::InvalidPath(_))
-    ));
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

@@ -5,11 +5,11 @@ import type { BranchEvent, Services } from '../../npm/plugin.js'
 export const part = definePlugin({
   name: 'ExtensionEventsFixture',
   provides: {},
-  inject: ['dispatcher', 'timeline', 'timelineContext', 'treeCommands'],
+  inject: ['dispatcher', 'timeline', 'timelineContext'],
   async apply(ctx) {
     const dispatcher = ctx.use<Services['dispatcher']>('dispatcher')
     const timeline = ctx.use<Services['timeline']>('timeline')
-    const tree = ctx.use<Services['treeCommands']>('treeCommands')
+    const context = ctx.use<Services['timelineContext']>('timelineContext')
     const { branchId } = await ctx.use<Services['timelineContext']>('timelineContext').identity()
     let appended = false
     let restored = false
@@ -28,7 +28,7 @@ export const part = definePlugin({
         appended = true
         if (!live) restored = true
         if (live) {
-          await tree.input(branchId, {
+          await context.input({
             blocks: [{ type: 'raw', text: `<ext-seen key="${key}" data=${JSON.stringify(JSON.stringify(event.data))}/>` }],
             mode: 'queue',
           })
@@ -40,7 +40,7 @@ export const part = definePlugin({
         await timeline.append({ type: 'fixture', name: 'turn-seen', data: { turn: event.data, malformed, close } })
       } else if (live && key === 'turn/end' && restored && !reported) {
         reported = true
-        await tree.input(branchId, {
+        await context.input({
           blocks: [{ type: 'raw', text: `<ext-rebuilt appended="${appended}"/>` }],
           mode: 'append',
         })

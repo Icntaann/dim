@@ -639,7 +639,8 @@ impl ModelProviderPlugin {
             progress: names.state_cell()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
-            context: names.key()?,
+            context: rutis::host::Key::of()
+                .instance(names.instance(dim_agent_runtime::BRANCH_GROUP)?),
             host: names.key()?,
             resolver: resolves.then(|| names.key()).transpose()?,
             files: names

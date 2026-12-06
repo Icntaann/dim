@@ -642,15 +642,16 @@ async fn model_materializes_user_and_tool_images_without_mutating_history() {
                 MessagePart::ToolResult {
                     tool_use_id: "tool-1".into(),
                     content: ToolContent::Blocks(vec![
-                        ContentBlock::Text {
+                        ToolContentBlock::Text {
                             text: "caption".into(),
                         },
-                        ContentBlock::Image { source },
+                        ToolContentBlock::Image { source },
                     ]),
                     structured_content: None,
                     is_error: None,
                 },
             ]),
+            response_output: None,
         }],
     );
     request.metadata = Some(RequestMetadata {
@@ -798,7 +799,7 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
 
              DROP TABLE provider_catalog_revision;
              DROP TABLE provider_bundle;
-             DROP TABLE agent_store_format;
+             DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 49));
              INSERT INTO agent_store_format VALUES(49)",
         )
@@ -879,11 +880,12 @@ async fn model_file_budget_rejects_combined_user_and_tool_images() {
                 },
                 MessagePart::ToolResult {
                     tool_use_id: "tool".into(),
-                    content: ToolContent::Blocks(vec![ContentBlock::Image { source }]),
+                    content: ToolContent::Blocks(vec![ToolContentBlock::Image { source }]),
                     structured_content: None,
                     is_error: None,
                 },
             ]),
+            response_output: None,
         }],
     );
     request.metadata = Some(RequestMetadata {

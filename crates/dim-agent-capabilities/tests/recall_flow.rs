@@ -9,6 +9,7 @@
 //! in the order the Loop writes them, and answered by the same projection the
 //! tool runs ([`Narrative`]). Each recorded history must be one context
 //! assembly projects, and every entry it places must be told (§14 flow 4).
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     adapters::EchoModel,
     context_block, defaults,
