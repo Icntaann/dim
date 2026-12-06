@@ -104,7 +104,6 @@ async fn started(client: &mut Client, id: u64) {
 fn managed_config(home: &std::path::Path, parts: SessionTypeScriptConfig) -> ServerConfig {
     ServerConfig {
         product_home: Some(home.to_owned()),
-        target_home: Some(home.join("rust")),
         database_path: Some(home.join("store.sqlite")),
         session_typescript: Some(parts),
         ..Default::default()
