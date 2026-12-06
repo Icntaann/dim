@@ -615,11 +615,11 @@ async fn restore_folds_replay_bytes_by_the_current_route() {
     official.store(false, Ordering::SeqCst);
     let builder = restored_builder(
         store.clone(),
-        resolver,
+        resolver.clone(),
         selection(OFFICIAL_MODEL, true, OFFICIAL_WINDOW),
     );
     let agent = MinimalHost::start_with(&builder, |root, _| {
-        root.provide(ModelHost(driver))?;
+        root.provide(ModelHost(driver.clone()))?;
         root.provide(ProviderConnectionResolver(Arc::new(Local)))?;
         Ok(())
     })
@@ -627,7 +627,10 @@ async fn restore_folds_replay_bytes_by_the_current_route() {
     .unwrap();
     store.pages.lock().unwrap().clear();
     store.context_pages.lock().unwrap().clear();
-    let restored = agent.restore_session(id, Default::default()).await.unwrap();
+    let restored = agent
+        .restore_session(id.clone(), Default::default())
+        .await
+        .unwrap();
     let usage = restored
         .service::<ContextPreparation>("main")
         .unwrap()
@@ -646,6 +649,32 @@ async fn restore_folds_replay_bytes_by_the_current_route() {
     assert!(
         store.context_pages.lock().unwrap().is_empty(),
         "restoring saved usage folds no history"
+    );
+    agent.close().await.unwrap();
+
+    official.store(true, Ordering::SeqCst);
+    let builder = restored_builder(
+        store.clone(),
+        resolver,
+        selection(OFFICIAL_MODEL, true, OFFICIAL_WINDOW),
+    );
+    let agent = MinimalHost::start_with(&builder, |root, _| {
+        root.provide(ModelHost(driver))?;
+        root.provide(ProviderConnectionResolver(Arc::new(Local)))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let restored = agent.restore_session(id, Default::default()).await.unwrap();
+    let usage = restored
+        .service::<ContextPreparation>("main")
+        .unwrap()
+        .usage(CancellationToken::new())
+        .await
+        .expect("the restored Session reports usage on the replaying route");
+    assert_eq!(
+        usage.estimated_input_tokens, before.estimated_input_tokens,
+        "the stored replay bytes are counted again when the resolved route replays"
     );
     agent.close().await.unwrap();
 }
