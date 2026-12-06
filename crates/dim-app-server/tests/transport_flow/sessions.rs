@@ -507,16 +507,19 @@ pub(super) async fn serve_sessions(database: Option<std::path::PathBuf>) -> Serv
 async fn serve_with(setup: Setup) -> Served {
     let sessions = Sessions::default();
     let calls = Arc::new(AtomicUsize::new(0));
+    use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-sessions-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a socket directory under /tmp");
     let mut config = ServerConfig {
         database_path: setup.database,
         model_catalog: setup.models,
         product_home: setup.home,
         target_home: setup.target_home,
         session_typescript: setup.typescript,
-        unix_path: Some(
-            std::path::PathBuf::from("/tmp")
-                .join(format!("dim-sessions-{}/server.sock", uuid::Uuid::new_v4())),
-        ),
+        unix_path: Some(socket_dir.path().join("server.sock")),
         ..Default::default()
     };
     if let Some(grace) = setup.grace {
@@ -612,6 +615,10 @@ async fn serve_with(setup: Setup) -> Served {
         loads.install(&mut builder);
     }
     let server = serve(builder, config).await.unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
     let agent = server.agent().unwrap();
     let client = Client::new_version(&server, false, 4).await;
     Served {
@@ -975,6 +982,7 @@ async fn input_replies_after_publication_and_lookup_waits_for_committed_inputs()
                 },
             ],
             mode: Some(dim_agent_types::InputMode::Queue),
+            web_search: None,
             handover: None,
         }
     );
@@ -3236,6 +3244,11 @@ async fn model_get_names_the_catalog_provider_of_a_routed_adoption() {
             .await,
     );
 
+    // The move writes its status note on the line after it answers
+    // (default-branch design §5, §20.21); routing admits only a line with no
+    // write in flight, so wait until the note is published and applied.
+    super::default_branch::wait_notes(&mut client, &id, &line, 1).await;
+    session.idle(&line).await.unwrap();
     let mut routed = Client::new_version(&server, false, 4).await;
     assert_ok(
         &routed

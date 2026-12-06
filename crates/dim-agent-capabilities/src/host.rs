@@ -323,6 +323,14 @@ pub enum ModelChunk {
         delta: String,
     },
     ToolUse(ToolCall),
+    /// A provider-executed tool call and its result: model output that no
+    /// local executor or approval handles.
+    ProviderTool(ProviderToolOutput),
+    /// A source the model reply cites, with the provider's placement metadata.
+    Source(SourceReference),
+    /// The provider's complete assistant output for this reply, replayed on a
+    /// later request to the same endpoint and model.
+    ProviderResponse(ProviderResponseOutput),
     /// Complete native blocks, including continuation metadata, before MessageStop.
     Content(Vec<MessagePart>),
     MessageStop {
@@ -1380,6 +1388,28 @@ pub trait ContextCounter: Send + Sync {
         tools: Option<&[ToolDefinition]>,
     ) -> ContextContribution;
     fn message(&self, message: &Message) -> ContextContribution;
+    /// The message's plain contribution and, separately, the serialized bytes
+    /// of a provider response record it would hand back on the official route.
+    /// The split keeps persistent usage independent of the route that wrote it;
+    /// a counter whose contribution never varies with the route keeps the
+    /// default and reports no replay bytes.
+    fn message_parts(&self, message: &Message) -> (ContextContribution, u64) {
+        (self.message(message), 0)
+    }
+    /// Whether this counter's message contribution includes the replay bytes
+    /// of provider response records: true only on the route that hands them
+    /// back for this model.
+    fn replays_provider_output(&self) -> bool {
+        false
+    }
+    /// Estimated tokens of one serialized replay byte, so saved replay bytes
+    /// can be folded into a total without recounting messages.
+    fn replay_ratio(&self) -> f64 {
+        self.estimate(ContextContribution {
+            serialized_bytes: 1,
+            images: 0,
+        })
+    }
     fn estimate(&self, contribution: ContextContribution) -> f64;
 }
 /// A strategy's diagnostics: its model calls, their summed usage and its own
@@ -1490,7 +1520,8 @@ pub struct StoredSessionFile {
 }
 /// The `sessionFiles` error codes: `not_found`, `invalid`, `too_large`,
 /// `node_unavailable`, `cancelled` and `storage`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SessionFileErrorCode {
     NotFound,
     Invalid,
@@ -1499,7 +1530,7 @@ pub enum SessionFileErrorCode {
     Cancelled,
     Storage,
 }
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
 #[error("{message}")]
 pub struct SessionFileError {
     pub code: SessionFileErrorCode,
@@ -1596,6 +1627,113 @@ pub trait SessionFilesService: Send + Sync + 'static {
         session_id: String,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<PathBuf>, SessionFileError>> + Send + '_>>;
 }
+/// The failure a `sessionFiles` operation throws across the data face.
+#[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SessionFileFailure {
+    #[error("{message}")]
+    NotFound { message: String },
+    #[error("{message}")]
+    Invalid { message: String },
+    #[error("{message}")]
+    TooLarge { message: String },
+    #[error("{message}")]
+    NodeUnavailable { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
+    #[error("{message}")]
+    Storage { message: String },
+}
+impl From<SessionFileError> for SessionFileFailure {
+    fn from(error: SessionFileError) -> Self {
+        let message = error.message;
+        match error.code {
+            SessionFileErrorCode::NotFound => Self::NotFound { message },
+            SessionFileErrorCode::Invalid => Self::Invalid { message },
+            SessionFileErrorCode::TooLarge => Self::TooLarge { message },
+            SessionFileErrorCode::NodeUnavailable => Self::NodeUnavailable { message },
+            SessionFileErrorCode::Cancelled => Self::Cancelled { message },
+            SessionFileErrorCode::Storage => Self::Storage { message },
+        }
+    }
+}
+
+/// `sessionFiles.put` request.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PutSessionFile {
+    pub session_id: String,
+    pub name: String,
+    /// Base64.
+    pub content: String,
+}
+
+/// `sessionFiles.import` request.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportSessionFile {
+    pub session_id: String,
+    pub name: String,
+    pub source: String,
+}
+
+/// One file id of a Session.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionFileRef {
+    pub session_id: String,
+    pub file_id: String,
+}
+
+/// `sessionFiles.read` request.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadSessionFile {
+    pub session_id: String,
+    pub file_id: String,
+    pub offset: u64,
+}
+
+/// `sessionFiles.read` reply.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFilePage {
+    /// Base64.
+    pub data: String,
+    pub eof: bool,
+}
+
+/// A path of one Session.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionFilePath {
+    pub session_id: String,
+    pub path: String,
+}
+
+/// A Session id.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionFileSession {
+    pub session_id: String,
+}
+
+/// `sessionFiles.register` reply: the empty object the published face returned.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionFileRegistered {}
+
+/// `sessionFiles.owns` reply.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionFileOwns {
+    pub owned: bool,
+}
+
+/// `sessionFiles.ownedPaths` reply.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionFilePaths {
+    pub paths: Vec<PathBuf>,
+}
+
 /// The process service `sessionFiles`, provided by SessionStore, so that its
 /// consumers name no App Server type.
 pub struct SessionFiles(pub Arc<dyn SessionFilesService>);

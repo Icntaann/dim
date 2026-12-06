@@ -723,6 +723,39 @@ mod tests {
     }
 
     #[test]
+    fn provider_model_output_event_kinds_decode_as_other() {
+        for (name, data) in [
+            (
+                "provider-tool",
+                serde_json::json!({
+                    "turn_id": "t",
+                    "request_id": "r",
+                    "call": {
+                        "callId": "s",
+                        "name": "deepseek_web_search",
+                        "input": {},
+                        "output": {"status": "completed"},
+                        "isError": false
+                    }
+                }),
+            ),
+            (
+                "source",
+                serde_json::json!({
+                    "turn_id": "t",
+                    "request_id": "r",
+                    "source": {"id": "s", "url": "https://example.test"}
+                }),
+            ),
+        ] {
+            assert!(
+                matches!(event(name, data).content, EventContent::Other),
+                "{name} is an event this client does not render"
+            );
+        }
+    }
+
+    #[test]
     fn a_malformed_identity_fails_the_boundary() {
         for mcp in [
             serde_json::json!({}),

@@ -204,6 +204,7 @@ impl ImageUnderstanding {
                         messages: vec![Message {
                             role: Role::User,
                             content: MessageContent::Parts(parts),
+                            response_output: None,
                         }],
                         max_output_tokens: Some(2048),
                     };

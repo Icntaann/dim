@@ -15,6 +15,11 @@ pub const MCP_IDENTITY_FEATURE: &str = "session.mcp.identity";
 /// carries `tool`.
 pub const APPROVAL_TOOL_FEATURE: &str = "session.approval.tool";
 
+/// The hello feature that negotiates the per-turn provider web-search switch:
+/// the daemon advertises it in `HelloResult.features`, and a connection that
+/// names it in `Hello.features` receives `web_search` on `input/message`.
+pub const WEB_SEARCH_FEATURE: &str = "session.submit.webSearch";
+
 /// Where an MCP tool's entry came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
