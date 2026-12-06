@@ -16,6 +16,7 @@ pub(crate) mod catalog;
 mod files;
 pub(crate) mod import;
 mod query;
+mod request;
 pub(crate) mod session;
 mod timeline;
 mod writer;
@@ -90,28 +91,24 @@ impl PostgresStorage {
                 )
                 .await
                 .map_err(db_error)?;
-            if !matches!(row.try_get::<_, i32>(0).map_err(db_error)?, 1 | 2) {
-                return Err(AgentError::Storage(
-                    "unsupported PostgreSQL Session store format".into(),
-                ));
+            match row.try_get::<_, i32>(0).map_err(db_error)? {
+                1 | 2 => request::upgrade(&tx).await?,
+                3 => (),
+                _ => {
+                    return Err(AgentError::Storage(
+                        "unsupported PostgreSQL Session store format".into(),
+                    ));
+                }
             }
-            let store_id = row.try_get(1).map_err(db_error)?;
-            // v2 is a marker-only step: the event kinds and optional fields
-            // #1835 adds are decoded on read, so an older daemon must refuse
-            // the store at open. The admission transaction rewrites the
-            // marker and keeps every row, the id included.
-            tx.execute(
-                "UPDATE dim_store_format SET version = 2 WHERE singleton AND version = 1",
-                &[],
-            )
-            .await
-            .map_err(db_error)?;
-            store_id
+            row.try_get(1).map_err(db_error)?
         } else {
             if namespace.get::<_, bool>(1) {
                 return Err(AgentError::Storage("PostgreSQL schema contains existing tables without a Session store format marker".into()));
             }
             tx.batch_execute(include_str!("postgres/schema.sql"))
+                .await
+                .map_err(db_error)?;
+            tx.batch_execute(include_str!("postgres/request.sql"))
                 .await
                 .map_err(db_error)?;
             tx.batch_execute(include_str!("postgres/session.sql"))
@@ -130,7 +127,7 @@ impl PostgresStorage {
                 .await
                 .map_err(db_error)?;
             let id = uuid::Uuid::new_v4().to_string();
-            tx.execute("INSERT INTO dim_store_format VALUES (true,2,$1)", &[&id])
+            tx.execute("INSERT INTO dim_store_format VALUES (true,3,$1)", &[&id])
                 .await
                 .map_err(db_error)?;
             id
