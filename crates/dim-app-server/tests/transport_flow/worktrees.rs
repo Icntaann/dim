@@ -2382,19 +2382,25 @@ async fn a_dropped_caller_after_success_settles_session_and_worktree() {
         let store = store.clone();
         let session_id = session_id.clone();
         let agent_id = agent_id.clone();
-        move |worktree| {
-            let value = worktree
+        move |arguments| {
+            let BridgeValue::List(mut arguments) = arguments else {
+                return Err(rutis_bridge::session::Error::value(
+                    "the start callback expects worktree and register",
+                ));
+            };
+            let worktree = arguments
+                .remove(0)
                 .json()
                 .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))?;
-            let value = match value {
-                serde_json::Value::Array(mut values) if values.len() == 1 => values.remove(0),
-                value => value,
-            };
-            let cwd = value
+            let register = arguments
+                .remove(0)
+                .reference()
+                .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))?;
+            let cwd = worktree
                 .get("cwd")
                 .and_then(|cwd| cwd.as_str())
                 .map(str::to_owned)
-                .unwrap_or_else(|| panic!("the worktree reply has no cwd: {value:?}"));
+                .unwrap_or_else(|| panic!("the worktree reply has no cwd: {worktree:?}"));
             let store = store.clone();
             let session_id = session_id.clone();
             let agent_id = agent_id.clone();
@@ -2415,19 +2421,12 @@ async fn a_dropped_caller_after_success_settles_session_and_worktree() {
                     )
                     .await
                     .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))?;
-                let discard = BridgeValue::callback(|_| {
-                    Err(rutis_bridge::session::Error::value(
-                        "the discard peer is disconnected",
-                    ))
-                });
-                let mut fields = std::collections::BTreeMap::new();
-                fields.insert(
-                    "result".into(),
-                    BridgeValue::Data(json!({"sessionId": session_id})),
-                );
-                fields.insert("sessionId".into(), BridgeValue::Data(json!(session_id)));
-                fields.insert("discard".into(), discard);
-                Ok(BridgeValue::Record(fields))
+                register
+                    .call_async(BridgeValue::List(vec![BridgeValue::Data(json!(
+                        session_id
+                    ))]))
+                    .await?;
+                Ok(BridgeValue::Data(json!({"sessionId": session_id})))
             }))
         }
     });
@@ -2463,6 +2462,101 @@ async fn a_dropped_caller_after_success_settles_session_and_worktree() {
     .expect("the abandoned Session and worktree are settled");
     assert!(!store.has_records(&session_id).await.unwrap());
     assert!(store.has_records(&unrelated_id).await.unwrap());
+    assert!(!root.exists());
+    assert!(!branch_exists(&work.repo, "dim/aaaaaa"));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A callback that registered its Session before its reply was lost still lets
+/// the owner delete that Session and roll the worktree back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_start_reply_settles_the_registered_session() {
+    let work = Work::new();
+    let server = host(&work).await;
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let store = server
+        .service::<SessionStore>()
+        .expect("the store service exists");
+    let mut client = Client::new_version(&server, false, 3).await;
+    let agents = client.rpc("agent.list", json!({})).await;
+    assert_ok(&agents);
+    let agent_id = agents["result"][0]["agentId"]
+        .as_str()
+        .expect("the default agent exists")
+        .to_owned();
+    let session_id = format!("lost-reply-{}", uuid::Uuid::new_v4().simple());
+    let face = server
+        .managed_worktrees_face()
+        .expect("the managedWorktrees face exists");
+    let callback = BridgeValue::callback({
+        let store = store.clone();
+        let session_id = session_id.clone();
+        let agent_id = agent_id.clone();
+        move |arguments| {
+            let BridgeValue::List(mut arguments) = arguments else {
+                return Err(rutis_bridge::session::Error::value(
+                    "the start callback expects worktree and register",
+                ));
+            };
+            let worktree = arguments
+                .remove(0)
+                .json()
+                .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))?;
+            let register = arguments
+                .remove(0)
+                .reference()
+                .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))?;
+            let cwd = worktree
+                .get("cwd")
+                .and_then(|cwd| cwd.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| panic!("the worktree reply has no cwd: {worktree:?}"));
+            let store = store.clone();
+            let session_id = session_id.clone();
+            let agent_id = agent_id.clone();
+            Ok(BridgeValue::future(async move {
+                store
+                    .create_owned_session(
+                        &session_id,
+                        &SessionConfig {
+                            cwd,
+                            ..Default::default()
+                        },
+                        &agent_id,
+                        4,
+                        None,
+                        SessionOrigin::Client,
+                        None,
+                    )
+                    .await
+                    .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))?;
+                register
+                    .call_async(BridgeValue::List(vec![BridgeValue::Data(json!(
+                        session_id
+                    ))]))
+                    .await?;
+                Err(rutis_bridge::session::Error::value(
+                    "the start reply was lost",
+                ))
+            }))
+        }
+    });
+    let create = face
+        .invoke(
+            "create",
+            BridgeValue::List(vec![json!({"source": work.repo}).into(), callback]),
+        )
+        .expect("the create call starts")
+        .reference()
+        .expect("the create call answers a future");
+    let reply = create.wait_async().await;
+    assert!(reply.is_err(), "the lost reply reaches the caller");
+    let root = work.home.join("worktrees/aaaaaa/repo");
+    assert!(!store.has_records(&session_id).await.unwrap());
     assert!(!root.exists());
     assert!(!branch_exists(&work.repo, "dim/aaaaaa"));
     server.shutdown();
@@ -2882,6 +2976,71 @@ async fn a_second_creation_moves_off_the_path_a_creation_registered() {
         root
     );
     assert!(root.is_dir());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A temporary lock that makes branch deletion fail is retried before the next
+/// creation, so the branch name becomes usable once the lock is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_branch_delete_is_retried_by_the_next_creation() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let repo = work.repo.clone();
+    git(&repo, &["rm", "--cached", "-r", "-q", "packages/b"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "drop the subtree",
+        ],
+    );
+    let hold = server
+        .hold_next_worktree_rollback()
+        .expect("the ManagedWorktrees part exists");
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let mut client = Client::new_version(&server, false, 3).await;
+    let failing_repo = repo.clone();
+    let failed = tokio::spawn(async move {
+        client
+            .rpc(
+                "session.create",
+                json!({"cwd": failing_repo.join("packages/b"), "worktree": {"branch": "locked-branch"}}),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+        .await
+        .expect("the failed creation reaches its rollback");
+    let lock = repo.join(".git/refs/heads/locked-branch.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    hold.release.notify_one();
+    let failed = failed.await.unwrap();
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("packages/b")),
+        "{failed}"
+    );
+    std::fs::remove_file(&lock).unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd": repo, "worktree": {"branch": "locked-branch"}}),
+        )
+        .await;
+    assert_ok(&created);
+    assert_eq!(created["result"]["worktree"]["branch"], "locked-branch");
     server.shutdown();
     server.join().await.unwrap();
 }

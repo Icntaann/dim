@@ -9,11 +9,10 @@ Rules: [设计规则](../architecture/rust-agent/principles.md)、[ADR 002](../a
 ## 数据面
 
 `managedWorktrees` 提供四个操作：`create`、`list`、`pruneSelection`、`remove`。`create` 接收请求和
-回调 `start`：ManagedWorktrees 登记路径、建 worktree，再以 worktree 回复调用 `start`；`start` 创建 Session
-并做之后的检查，返回 `{result, sessionId?, discard?}`，失败时必须先删除自己建的 Session，再返回失败。成功时
-释放路径登记并返回 `{worktree, result}`；失败或调用方离开时，ManagedWorktrees 先按 `sessionId` 删除回调建的
-Session（peer 已断开也由 owner 执行），再等待可选的 `discard`，最后经 `removeWorktree` 撤回目录和分支，删除
-完成后才释放登记，撤回不可取消。`create` 的等待属于调用方：
+回调 `start(worktree, register)`：ManagedWorktrees 登记路径、建 worktree，再调用 `start`；`start` 创建 Session
+后立即用 `register(sessionId)` 把 id 交给宿主，再返回自己的结果；一次创建只登记一个 Session，后续注册被忽略。失败时必须先删除自己建的 Session，再返回失败。
+成功时释放路径登记并返回 `{worktree, result}`；失败或调用方离开时，ManagedWorktrees 先删除已登记的 Session
+（peer 已断开也由 owner 执行），再经 `removeWorktree` 撤回目录和分支，删除完成后才释放登记，撤回不可取消。`create` 的等待属于调用方：
 等待方离开会取消创建；owner 等回调返回后丢弃其结果，先删除回调已经发布的 Session，再在同一个清理任务里回滚
 Git，最后释放路径登记。
 `remove` 运行到终态，不因等待方离开而中途取消。

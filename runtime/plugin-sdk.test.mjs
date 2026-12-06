@@ -197,7 +197,10 @@ const hubCode: 'invalid_params' | 'invalid_event' | 'invalid_declaration' | 'dup
 void hubCode;
 void store.title({ sessionId: at.sessionId });
 const created: Promise<{ worktree: WorktreeReply; result: unknown }> =
-  managed.create({ source: '/tmp/source' }, async worktree => ({ result: { worktree }, sessionId: worktree.taskId }));
+  managed.create({ source: '/tmp/source' }, async (worktree, register) => {
+    register(worktree.taskId);
+    return { worktree };
+  });
 void created;
 void managed.list({});
 void managed.remove({ taskId: 'abc123', force: false });

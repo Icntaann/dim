@@ -20,9 +20,7 @@ use dim_agent_capabilities::methods::{
 use dim_agent_runtime::{AgentError, Names};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::{
-    Error as BridgeError, HostDispatch, Reference, Value as BridgeValue, host_key,
-};
+use rutis_bridge::session::{Error as BridgeError, HostDispatch, Value as BridgeValue, host_key};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -47,6 +45,10 @@ pub struct ManagedWorktrees {
     sessions: Arc<SessionStore>,
     ctx: Ctx,
     paths: std::sync::Mutex<PathState>,
+    /// Branches whose deletion failed during a rollback. A later creation
+    /// retries them before allocating a branch, so a temporary Git lock does
+    /// not make the name permanently unusable.
+    pending_branches: Arc<std::sync::Mutex<Vec<(PathBuf, String)>>>,
     #[cfg(feature = "testing")]
     removal_hold: std::sync::Mutex<Option<Arc<crate::UnregisteredRemovalHold>>>,
     #[cfg(feature = "testing")]
@@ -181,6 +183,41 @@ impl CreationCleanup {
                 );
             }
         }))
+    }
+}
+
+/// The host-side link between a creation and the Session its callback makes.
+/// The callback registers the Session id as soon as it exists, so cleanup does
+/// not depend on the callback's reply crossing the peer.
+#[derive(Clone, Default)]
+pub struct SessionRegistration {
+    session_id: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl SessionRegistration {
+    pub fn register(&self, session_id: &str) {
+        let mut held = self
+            .session_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match held.as_deref() {
+            None => *held = Some(session_id.to_owned()),
+            Some(existing) if existing != session_id => {
+                tracing::warn!(
+                    existing,
+                    %session_id,
+                    "a worktree creation registered a second Session; the first is kept"
+                );
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn get(&self) -> Option<String> {
+        self.session_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -417,6 +454,7 @@ impl ManagedWorktrees {
             sessions,
             ctx,
             paths: std::sync::Mutex::new(PathState::default()),
+            pending_branches: Arc::new(std::sync::Mutex::new(Vec::new())),
             #[cfg(feature = "testing")]
             removal_hold: std::sync::Mutex::new(None),
             #[cfg(feature = "testing")]
@@ -472,6 +510,47 @@ impl ManagedWorktrees {
             hold.reached.notify_one();
             hold.release.notified().await;
         }
+    }
+
+    /// Retries branch deletions that a rollback could not finish, before a new
+    /// creation allocates or checks a branch name.
+    async fn retry_pending_branches(&self, cancel: &CancellationToken) {
+        let pending = self
+            .pending_branches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if pending.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        for (repository, branch) in pending {
+            if cancel.is_cancelled() {
+                remaining.push((repository, branch));
+                continue;
+            }
+            if self
+                .branch_exists(&repository, &branch, cancel)
+                .await
+                .unwrap_or(true)
+            {
+                match git(
+                    &repository,
+                    &["branch", "-D", &branch],
+                    cancel,
+                    GIT_WRITE_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(_) => {}
+                    Err(_) => remaining.push((repository, branch)),
+                }
+            }
+        }
+        *self
+            .pending_branches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = remaining;
     }
 
     /// Deletes the Session a successful public callback created. The owner
@@ -608,7 +687,9 @@ impl ManagedWorktrees {
     where
         T: CreationOutcome,
         E: Send + 'static,
-        F: FnOnce(CreatedWorktree) -> BoxFuture<'static, Result<T, E>> + Send + 'static,
+        F: FnOnce(CreatedWorktree, SessionRegistration) -> BoxFuture<'static, Result<T, E>>
+            + Send
+            + 'static,
     {
         let caller = CancellationToken::new();
         let lifetime = CallerLifetime {
@@ -641,9 +722,13 @@ impl ManagedWorktrees {
     where
         T: CreationOutcome,
         E: Send + 'static,
-        F: FnOnce(CreatedWorktree) -> BoxFuture<'static, Result<T, E>> + Send + 'static,
+        F: FnOnce(CreatedWorktree, SessionRegistration) -> BoxFuture<'static, Result<T, E>>
+            + Send
+            + 'static,
     {
         let cancel = CancellationToken::new();
+        self.retry_pending_branches(&cancel).await;
+        let registration = SessionRegistration::default();
         let mut start = Some(start);
         let source = existing_directory(&source).await?;
         let bare = self
@@ -836,7 +921,7 @@ impl ManagedWorktrees {
                 )));
             }
             let start = start.take().expect("a creation starts once");
-            return match start(created.clone()).await {
+            return match start(created.clone(), registration.clone()).await {
                 Ok(started) if caller.is_cancelled() => {
                     started.discard().await;
                     if let Some(rollback) = guard.rollback()
@@ -862,6 +947,9 @@ impl ManagedWorktrees {
                     })
                 }
                 Err(error) => {
+                    if let Some(session_id) = registration.get() {
+                        self.settle_created_session(&session_id).await;
+                    }
                     if let Some(rollback) = guard.rollback()
                         && let Err(join) = rollback.await
                     {
@@ -898,6 +986,7 @@ impl ManagedWorktrees {
         };
         let repository = directory.repository.clone();
         let branch = branch.to_owned();
+        let pending_branches = self.pending_branches.clone();
         let remove = move |root: PathBuf| -> BoxFuture<'static, Result<(), WorktreeError>> {
             Box::pin(async move {
                 let text = root.to_str().ok_or_else(|| {
@@ -928,6 +1017,14 @@ impl ManagedWorktrees {
                         error = error.message(),
                         "a rolled-back worktree kept its branch"
                     );
+                    let mut pending = pending_branches
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !pending.iter().any(|(held_repository, held_branch)| {
+                        held_repository == &repository && held_branch == &branch
+                    }) {
+                        pending.push((repository.clone(), branch.clone()));
+                    }
                 }
                 Ok(())
             })
@@ -2081,83 +2178,28 @@ impl CreatedWorktree {
 }
 
 /// The public create callback's result: the reply, the callback's own result,
-/// and an optional cleanup reference it must run before a rollback.
+/// and the host-side Session registration the callback used.
 struct FaceOutcome {
     owner: Arc<ManagedWorktrees>,
     reply: CreatedWorktreeReply,
     result: serde_json::Value,
-    session_id: Option<String>,
-    discard: Option<Reference>,
+    registration: SessionRegistration,
 }
 
 impl CreationOutcome for FaceOutcome {
     fn discard(self) -> BoxFuture<'static, ()> {
         Box::pin(async move {
-            if let Some(session_id) = &self.session_id {
-                self.owner.settle_created_session(session_id).await;
-            }
-            let Some(discard) = self.discard else {
-                return;
-            };
-            match discard.call_async(BridgeValue::List(Vec::new())).await {
-                Ok(BridgeValue::Reference(reference)) if reference.is_future() => {
-                    if let Err(error) = reference.wait_async().await {
-                        tracing::warn!(%error, "the create callback's discard failed");
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "the create callback's discard could not start");
-                }
+            if let Some(session_id) = self.registration.get() {
+                self.owner.settle_created_session(&session_id).await;
             }
         })
     }
 }
 
-/// A public start callback answers `{result, sessionId?, discard?}`. The owner
-/// uses `sessionId` to delete the Session even when the callback's peer is gone;
-/// `discard` is an optional extra cleanup, and an object without either is
-/// accepted for a callback that creates no Session.
-fn start_result(
-    value: BridgeValue,
-) -> Result<(serde_json::Value, Option<String>, Option<Reference>), BridgeError> {
-    let session_id =
-        |value: BridgeValue| -> Result<String, BridgeError> {
-            value.json()?.as_str().map(str::to_owned).ok_or_else(|| {
-                BridgeError::value("the start callback's sessionId must be a string")
-            })
-        };
-    match value {
-        BridgeValue::Record(mut fields) => {
-            let discard = fields
-                .remove("discard")
-                .map(BridgeValue::reference)
-                .transpose()?;
-            let session_id = fields.remove("sessionId").map(session_id).transpose()?;
-            let result = fields
-                .remove("result")
-                .ok_or_else(|| BridgeError::value("the start callback must return {result}"))?;
-            Ok((result.json()?, session_id, discard))
-        }
-        BridgeValue::Data(serde_json::Value::Object(mut fields)) => {
-            let session_id = fields
-                .remove("sessionId")
-                .map(|value| {
-                    value
-                        .as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| BridgeError::value("sessionId must be a string"))
-                })
-                .transpose()?;
-            let result = fields
-                .remove("result")
-                .ok_or_else(|| BridgeError::value("the start callback must return {result}"))?;
-            Ok((result, session_id, None))
-        }
-        _ => Err(BridgeError::value(
-            "the start callback must return {result}",
-        )),
-    }
+/// The public callback's result is ordinary data. The Session it creates is
+/// registered through the separate host callback before this value returns.
+fn start_result(value: BridgeValue) -> Result<serde_json::Value, BridgeError> {
+    value.json()
 }
 
 /// The `managedWorktrees` data face over one generation's owner.
@@ -2224,30 +2266,52 @@ impl HostDispatch for WorktreeFace {
             let owner = self.0.clone();
             let call = async move {
                 let face_owner = owner.clone();
-                let start = move |created: CreatedWorktree| -> BoxFuture<
-                    'static,
-                    Result<FaceOutcome, BridgeError>,
-                > {
+                let start = move |created: CreatedWorktree,
+                                   registration: SessionRegistration|
+                      -> BoxFuture<'static, Result<FaceOutcome, BridgeError>> {
                     let face_owner = face_owner.clone();
                     Box::pin(async move {
                         let reply = created.reply();
                         let argument: BridgeValue = serde_json::to_value(&reply)
                             .map_err(|error| BridgeError::value(error.to_string()))?
                             .into();
-                        let value = start.call_async(BridgeValue::List(vec![argument])).await?;
+                        let register = BridgeValue::callback({
+                            let registration = registration.clone();
+                            move |value| {
+                                let value = match value {
+                                    BridgeValue::List(mut values) if values.len() == 1 => {
+                                        values.remove(0)
+                                    }
+                                    value => value,
+                                };
+                                let session_id = value
+                                    .json()?
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .ok_or_else(|| {
+                                        BridgeError::value(
+                                            "the start callback's register needs a session id",
+                                        )
+                                    })?;
+                                registration.register(&session_id);
+                                Ok(BridgeValue::Data(serde_json::json!({})))
+                            }
+                        });
+                        let value = start
+                            .call_async(BridgeValue::List(vec![argument, register]))
+                            .await?;
                         let value = match value {
                             BridgeValue::Reference(reference) if reference.is_future() => {
                                 reference.wait_async().await?
                             }
                             value => value,
                         };
-                        let (result, session_id, discard) = start_result(value)?;
+                        let result = start_result(value)?;
                         Ok(FaceOutcome {
                             owner: face_owner,
                             reply,
                             result,
-                            session_id,
-                            discard,
+                            registration,
                         })
                     })
                 };
