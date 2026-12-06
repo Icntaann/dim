@@ -92,16 +92,17 @@ export interface ManagedWorktreeView {
 
 /** Process owner for the managed worktree root and its Git operations.
  * `create` builds the worktree and calls `start` with it before releasing the
- * path. `start` creates the Session and registers its id with the host as soon
- * as it exists; the host then deletes that Session before rollback even if the
- * callback's peer is gone. A rejected `start` must delete its Session itself. */
+ * path. `start` creates the Session and answers `{result, discard?}`; `discard`
+ * is the callback's own cleanup, awaited before a dropped caller's rollback.
+ * A rejected `start` must delete its Session itself. The owner never deletes a
+ * Session, so a disconnected callback leaves its Session and the worktree. */
 export interface ManagedWorktrees {
   create(
     request: { source: string; base?: string | null; branch?: string | null },
-    start: (
-      worktree: WorktreeReply,
-      register: (sessionId: string) => void,
-    ) => Promise<unknown>,
+    start: (worktree: WorktreeReply) => Promise<{
+      result: unknown;
+      discard?: () => Promise<void>;
+    }>,
   ): Promise<{ worktree: WorktreeReply; result: unknown }>;
   list(request: {}): Promise<{ worktrees: ManagedWorktreeView[] }>;
   pruneSelection(request: { olderThanMs?: number | null; keep?: number | null; force: boolean }): Promise<{
