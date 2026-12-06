@@ -2415,23 +2415,17 @@ async fn a_dropped_caller_after_success_settles_session_and_worktree() {
                     )
                     .await
                     .map_err(|error| rutis_bridge::session::Error::value(error.to_string()))?;
-                let discard_store = store.clone();
-                let discard_id = session_id.clone();
-                let discard = BridgeValue::callback(move |_| {
-                    let store = discard_store.clone();
-                    let id = discard_id.clone();
-                    Ok(BridgeValue::future(async move {
-                        store.delete_session(&id).await.map_err(|error| {
-                            rutis_bridge::session::Error::value(error.to_string())
-                        })?;
-                        Ok(BridgeValue::Data(json!({})))
-                    }))
+                let discard = BridgeValue::callback(|_| {
+                    Err(rutis_bridge::session::Error::value(
+                        "the discard peer is disconnected",
+                    ))
                 });
                 let mut fields = std::collections::BTreeMap::new();
                 fields.insert(
                     "result".into(),
                     BridgeValue::Data(json!({"sessionId": session_id})),
                 );
+                fields.insert("sessionId".into(), BridgeValue::Data(json!(session_id)));
                 fields.insert("discard".into(), discard);
                 Ok(BridgeValue::Record(fields))
             }))

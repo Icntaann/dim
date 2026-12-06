@@ -45,6 +45,7 @@ const ALLOCATION_ATTEMPTS: usize = 3;
 pub struct ManagedWorktrees {
     root: PathBuf,
     sessions: Arc<SessionStore>,
+    ctx: Ctx,
     paths: std::sync::Mutex<PathState>,
     #[cfg(feature = "testing")]
     removal_hold: std::sync::Mutex<Option<Arc<crate::UnregisteredRemovalHold>>>,
@@ -410,10 +411,11 @@ async fn managed_root(
 }
 
 impl ManagedWorktrees {
-    pub fn new(root: PathBuf, sessions: Arc<SessionStore>) -> Self {
+    pub fn new(root: PathBuf, sessions: Arc<SessionStore>, ctx: Ctx) -> Self {
         Self {
             root,
             sessions,
+            ctx,
             paths: std::sync::Mutex::new(PathState::default()),
             #[cfg(feature = "testing")]
             removal_hold: std::sync::Mutex::new(None),
@@ -469,6 +471,27 @@ impl ManagedWorktrees {
         if let Some(hold) = hold {
             hold.reached.notify_one();
             hold.release.notified().await;
+        }
+    }
+
+    /// Deletes the Session a successful public callback created. The owner
+    /// survives the peer that supplied the callback, so this is the cleanup
+    /// path when the peer is already disconnected.
+    async fn settle_created_session(&self, session_id: &str) {
+        if let Some(index) = self.ctx.get::<crate::agents::AgentIndex>() {
+            if let Err(error) = index.delete(session_id).await {
+                tracing::warn!(
+                    %session_id,
+                    %error,
+                    "an abandoned worktree creation could not delete its Session"
+                );
+            }
+        } else if let Err(error) = self.sessions.delete_session(session_id).await {
+            tracing::warn!(
+                %session_id,
+                %error,
+                "an abandoned worktree creation could not delete its stored Session"
+            );
         }
     }
 
@@ -891,13 +914,21 @@ impl ManagedWorktrees {
                 if let Some(parent) = root.parent() {
                     let _ = tokio::fs::remove_dir(parent).await;
                 }
-                let _ = git(
+                if let Err(error) = git(
                     &repository,
                     &["branch", "-D", &branch],
                     &cancel,
                     GIT_WRITE_TIMEOUT,
                 )
-                .await;
+                .await
+                {
+                    tracing::warn!(
+                        root = %root.display(),
+                        branch,
+                        error = error.message(),
+                        "a rolled-back worktree kept its branch"
+                    );
+                }
                 Ok(())
             })
         };
@@ -2052,17 +2083,22 @@ impl CreatedWorktree {
 /// The public create callback's result: the reply, the callback's own result,
 /// and an optional cleanup reference it must run before a rollback.
 struct FaceOutcome {
+    owner: Arc<ManagedWorktrees>,
     reply: CreatedWorktreeReply,
     result: serde_json::Value,
+    session_id: Option<String>,
     discard: Option<Reference>,
 }
 
 impl CreationOutcome for FaceOutcome {
     fn discard(self) -> BoxFuture<'static, ()> {
-        let Some(discard) = self.discard else {
-            return Box::pin(async {});
-        };
         Box::pin(async move {
+            if let Some(session_id) = &self.session_id {
+                self.owner.settle_created_session(session_id).await;
+            }
+            let Some(discard) = self.discard else {
+                return;
+            };
             match discard.call_async(BridgeValue::List(Vec::new())).await {
                 Ok(BridgeValue::Reference(reference)) if reference.is_future() => {
                     if let Err(error) = reference.wait_async().await {
@@ -2078,26 +2114,45 @@ impl CreationOutcome for FaceOutcome {
     }
 }
 
-/// A public start callback answers `{result, discard?}`. An object without a
-/// `discard` reference is accepted too, so a callback that creates no Session
-/// need not wrap its result for cleanup.
-fn start_result(value: BridgeValue) -> Result<(serde_json::Value, Option<Reference>), BridgeError> {
+/// A public start callback answers `{result, sessionId?, discard?}`. The owner
+/// uses `sessionId` to delete the Session even when the callback's peer is gone;
+/// `discard` is an optional extra cleanup, and an object without either is
+/// accepted for a callback that creates no Session.
+fn start_result(
+    value: BridgeValue,
+) -> Result<(serde_json::Value, Option<String>, Option<Reference>), BridgeError> {
+    let session_id =
+        |value: BridgeValue| -> Result<String, BridgeError> {
+            value.json()?.as_str().map(str::to_owned).ok_or_else(|| {
+                BridgeError::value("the start callback's sessionId must be a string")
+            })
+        };
     match value {
         BridgeValue::Record(mut fields) => {
             let discard = fields
                 .remove("discard")
                 .map(BridgeValue::reference)
                 .transpose()?;
+            let session_id = fields.remove("sessionId").map(session_id).transpose()?;
             let result = fields
                 .remove("result")
                 .ok_or_else(|| BridgeError::value("the start callback must return {result}"))?;
-            Ok((result.json()?, discard))
+            Ok((result.json()?, session_id, discard))
         }
         BridgeValue::Data(serde_json::Value::Object(mut fields)) => {
+            let session_id = fields
+                .remove("sessionId")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| BridgeError::value("sessionId must be a string"))
+                })
+                .transpose()?;
             let result = fields
                 .remove("result")
                 .ok_or_else(|| BridgeError::value("the start callback must return {result}"))?;
-            Ok((result, None))
+            Ok((result, session_id, None))
         }
         _ => Err(BridgeError::value(
             "the start callback must return {result}",
@@ -2168,10 +2223,12 @@ impl HostDispatch for WorktreeFace {
             }
             let owner = self.0.clone();
             let call = async move {
+                let face_owner = owner.clone();
                 let start = move |created: CreatedWorktree| -> BoxFuture<
                     'static,
                     Result<FaceOutcome, BridgeError>,
                 > {
+                    let face_owner = face_owner.clone();
                     Box::pin(async move {
                         let reply = created.reply();
                         let argument: BridgeValue = serde_json::to_value(&reply)
@@ -2184,10 +2241,12 @@ impl HostDispatch for WorktreeFace {
                             }
                             value => value,
                         };
-                        let (result, discard) = start_result(value)?;
+                        let (result, session_id, discard) = start_result(value)?;
                         Ok(FaceOutcome {
+                            owner: face_owner,
                             reply,
                             result,
+                            session_id,
                             discard,
                         })
                     })
@@ -2302,7 +2361,11 @@ impl DynPlugin for ManagedWorktreesPlugin {
         Box::pin(async move {
             let sessions = ctx.require_at(&self.sessions)?;
             let methods = ctx.require_at(&self.methods)?;
-            let managed = Arc::new(ManagedWorktrees::new(self.root.clone(), sessions));
+            let managed = Arc::new(ManagedWorktrees::new(
+                self.root.clone(),
+                sessions,
+                ctx.clone(),
+            ));
             ctx.provide_as::<ManagedWorktrees>(managed.clone())?;
             ctx.provide_at(
                 host_key("managedWorktrees"),
