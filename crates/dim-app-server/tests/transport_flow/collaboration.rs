@@ -521,10 +521,13 @@ async fn launch_held_team(
         .tools
         .get_or_insert_default()
         .push("hold".into());
-    config.unix_path = Some(std::path::PathBuf::from("/tmp").join(format!(
-        "dim-server-test-{}/server.sock",
-        uuid::Uuid::new_v4()
-    )));
+    use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-server-test-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a socket directory under /tmp");
+    config.unix_path = Some(socket_dir.path().join("server.sock"));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     defaults::install(&mut builder);
@@ -532,6 +535,10 @@ async fn launch_held_team(
     dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(GateTools(gate.clone())));
     dim_app_server::collaboration::install(&mut builder);
     let server = serve(builder, config).await.unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
     let agent = server.agent().unwrap();
     let mut client = Client::new_version(&server, false, 4).await;
     let lead = leader(
@@ -6309,11 +6316,14 @@ async fn undispatched_results_name_calls_from_their_starts() {
             PrepareContextHost,
         },
     };
+    use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-server-test-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a socket directory under /tmp");
     let config = ServerConfig {
-        unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-            "dim-server-test-{}/server.sock",
-            uuid::Uuid::new_v4()
-        ))),
+        unix_path: Some(socket_dir.path().join("server.sock")),
         ..Default::default()
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -6338,6 +6348,10 @@ async fn undispatched_results_name_calls_from_their_starts() {
     );
     dim_app_server::collaboration::install(&mut builder);
     let server = serve(builder, config).await.unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
     let agent = server.agent().unwrap();
     let mut client = Client::new_version(&server, false, 4).await;
     let lead = leader(
@@ -7002,10 +7016,13 @@ async fn launch_gated_tools(
     mut config: ServerConfig,
     extra: impl FnOnce(&mut AgentBuilder),
 ) -> (RunningServer, Agent) {
-    config.unix_path = Some(std::path::PathBuf::from("/tmp").join(format!(
-        "dim-server-test-{}/server.sock",
-        uuid::Uuid::new_v4()
-    )));
+    use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-server-test-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a socket directory under /tmp");
+    config.unix_path = Some(socket_dir.path().join("server.sock"));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
         dim_agent_runtime::MemoryTimelineStore::default(),
@@ -7022,6 +7039,10 @@ async fn launch_gated_tools(
     dim_app_server::collaboration::install(&mut builder);
     extra(&mut builder);
     let server = serve(builder, config).await.unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
     let agent = server.agent().unwrap();
     (server, agent)
 }
@@ -9789,10 +9810,13 @@ async fn launch_branch_team() -> (
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let mut config = ServerConfig::default();
     config.session_defaults.tools = Some(vec!["branch".into(), "hold".into(), "echo".into()]);
-    config.unix_path = Some(std::path::PathBuf::from("/tmp").join(format!(
-        "dim-server-test-{}/server.sock",
-        uuid::Uuid::new_v4()
-    )));
+    use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-server-test-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a socket directory under /tmp");
+    config.unix_path = Some(socket_dir.path().join("server.sock"));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
         dim_agent_runtime::MemoryTimelineStore::default(),
@@ -9802,6 +9826,10 @@ async fn launch_branch_team() -> (
     dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(GateTools(gate.clone())));
     dim_app_server::collaboration::install(&mut builder);
     let server = serve(builder, config).await.unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
     let agent = server.agent().unwrap();
     let mut client = Client::new_version(&server, false, 4).await;
     let lead = leader(
