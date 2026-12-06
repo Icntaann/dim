@@ -20,8 +20,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const MAX_HISTORY_RECORD_BYTES: usize = 8 * 1024 * 1024;
-
 fn legacy_millis(text: &str) -> Result<u64> {
     let instant = dim_agent_capabilities::timestamp::parse(text)
         .map_err(|_| Error::Object("Legacy message timestamp is invalid".into()))?;
@@ -502,11 +500,6 @@ impl Native {
     pub fn session(&self, data: &SessionData, digest: &str, files: &[String]) -> Result<String> {
         let session = uuid::Uuid::new_v4().to_string();
         let events = history(data)?;
-        for event in &events {
-            if serde_json::to_vec(&event.event).map_err(failure)?.len() > MAX_HISTORY_RECORD_BYTES {
-                return Err(Error::Object("Converted history record exceeds the native 8 MiB migration limit; Session retained in source".into()));
-            }
-        }
         let mut connection = self.db.lock().unwrap();
         let tx = connection.transaction().map_err(failure)?;
         let agent: Option<String> = tx
@@ -671,51 +664,15 @@ impl Native {
     }
 }
 
-pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
-    if let Some(error) = &data.context_error {
-        return Err(Error::Deferred(format!(
-            "Effective continuation cannot be represented: {error}; Session retained in source"
-        )));
-    }
-    let now = dim_agent_runtime::core::unix_millis();
-    let mut events = Vec::new();
-    fn push(
-        events: &mut Vec<StoredEvent>,
-        kind: EventKind,
-        id: Option<String>,
-        now: u64,
-    ) -> String {
-        let id = id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
-        let sequence = events.len() as u64 + 1;
-        events.push(StoredEvent {
-            event: Arc::new(AgentEvent {
-                id: id.clone(),
-                sequence,
-                create_at: now,
-                tags: Some(vec!["migration:legacy-import".into()]),
-                parent_call_id: None,
-                kind,
-            }),
-            trace: None,
-            batch_end: sequence,
-        });
-        id
-    }
-    push(&mut events,EventKind::Extension(ExtensionEvent::new("migration","imported",json!({"version":1,"source":"legacy-session","sourceSessionId":data.id,"meaning":"Imported history; historical execution is not resumed"})).map_err(Error::Object)?),None,now);
-    let marker = format!(
-        "Imported history from legacy Session {}. These messages and tool results were imported; no historical model request or tool was executed by this import.",
-        data.id
-    );
-    let mut pending_calls = BTreeMap::new();
+/// The native facts a legacy Session becomes. The mapping lives in `dim-import`; this adapter only
+/// turns a legacy record into the canonical transcript.
+fn legacy_transcript(data: &SessionData, now: u64) -> Result<dim_import::ImportedSession> {
+    let mut records = Vec::with_capacity(data.records.len());
     for record in &data.records {
-        let first = events.len();
-        let now = record
-            .created_at
-            .as_deref()
-            .map(legacy_millis)
-            .transpose()?
-            .unwrap_or(now);
-        let request = format!("import:{}", record.id);
+        let at = match record.created_at.as_deref() {
+            Some(text) => legacy_millis(text)?,
+            None => now,
+        };
         let parts = match &record.message.content {
             MessageContent::Parts(parts) => parts.clone(),
             MessageContent::Text(text) => vec![MessagePart::Text {
@@ -725,224 +682,79 @@ pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
                 end_time: None,
             }],
         };
-        match record.message.role {
-            Role::User => {
-                let mut content = Vec::new();
-                for part in parts {
-                    match part {
-                        MessagePart::Text { text, .. } => content.push(ContentBlock::Text { text }),
-                        MessagePart::Image { source } => {
-                            content.push(ContentBlock::Image { source })
-                        }
-                        _ => {
-                            return Err(Error::Deferred(
-                                "Legacy user content has no equivalent native input representation"
-                                    .into(),
-                            ));
-                        }
-                    }
-                }
-                let id = push(
-                    &mut events,
-                    EventKind::InputMessage(InputMessageData {
-                        user: Some(UserInput { content }),
-                        mode: Some(InputMode::Append),
-                        ..Default::default()
-                    }),
-                    None,
-                    now,
-                );
-                push(
-                    &mut events,
-                    EventKind::InputApplied(InputAppliedData {
-                        input_id: id.clone(),
-                        mode: Some(InputMode::Append),
-                    }),
-                    None,
-                    now,
-                );
-                push(
-                    &mut events,
-                    EventKind::InputConsumed(InputConsumedData { input_id: id }),
-                    None,
-                    now,
-                );
-            }
-            Role::Assistant => {
-                for part in &parts {
-                    let kind = match part {
-                        MessagePart::Text { text, .. } => Some(EventKind::Text(TextData {
-                            turn_id: request.clone(),
-                            request_id: request.clone(),
-                            delta: text.clone(),
-                        })),
-                        MessagePart::Thinking { thinking, .. } => {
-                            Some(EventKind::Thinking(ThinkingData {
-                                turn_id: request.clone(),
-                                request_id: request.clone(),
-                                delta: thinking.clone(),
-                            }))
-                        }
-                        MessagePart::ToolUse {
-                            id, name, input, ..
-                        } => {
-                            if pending_calls.insert(id.clone(), request.clone()).is_some() {
-                                return Err(Error::Deferred(
-                                    "Legacy history has ambiguous tool call IDs; Session retained in source".into(),
-                                ));
-                            }
-                            push(
-                                &mut events,
-                                EventKind::ToolUseStart(ToolUseStartData {
-                                    turn_id: request.clone(),
-                                    request_id: request.clone(),
-                                    call_id: id.clone(),
-                                    name: name.clone(),
-                                }),
-                                None,
-                                now,
-                            );
-                            Some(EventKind::ToolUse(ToolUseData {
-                                turn_id: request.clone(),
-                                request_id: request.clone(),
-                                call: ToolCall {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    input: input.clone(),
-                                },
-                            }))
-                        }
-                        _ => None,
-                    };
-                    if let Some(kind) = kind {
-                        push(&mut events, kind, None, now);
-                    }
-                }
-                let finish_reason = if parts
-                    .iter()
-                    .any(|part| matches!(part, MessagePart::ToolUse { .. }))
-                {
-                    FinishReason::ToolUse
-                } else {
-                    FinishReason::EndTurn
-                };
-                push(
-                    &mut events,
-                    EventKind::ModelContent(ModelContentData {
-                        turn_id: request.clone(),
-                        request_id: request.clone(),
-                        content: parts,
-                        response_output: None,
-                    }),
-                    None,
-                    now,
-                );
-                push(
-                    &mut events,
-                    EventKind::ModelOutputEnd(ModelOutputEndData {
-                        turn_id: request.clone(),
-                        request_id: request.clone(),
-                        outcome: ModelOutputOutcome::Completed { finish_reason },
-                    }),
-                    None,
-                    now,
-                );
-            }
-            Role::ToolResult => {
-                for part in parts {
-                    if let MessagePart::ToolResult {
-                        tool_use_id,
-                        content,
-                        is_error,
-                        structured_content,
-                    } = part
-                    {
-                        let origin = pending_calls.remove(&tool_use_id).ok_or_else(|| {
-                            Error::Deferred(
-                                "Legacy history has an unmatched tool result; Session retained in source".into(),
-                            )
-                        })?;
-                        let result = ToolCallResult {
-                            call_id: tool_use_id,
-                            result: ToolResult {
-                                content,
-                                is_error,
-                                structured_content,
-                                blob_refs: None,
-                                background_task: None,
-                                context_messages: None,
-                                effects: None,
-                            },
-                        };
-                        push(
-                            &mut events,
-                            EventKind::ToolResult(ToolResultData {
-                                turn_id: origin.clone(),
-                                request_id: origin,
-                                call_event_id: None,
-                                results: vec![result],
-                            }),
-                            None,
-                            now,
-                        );
-                    } else {
-                        return Err(Error::Deferred(
-                            "Legacy tool result has incompatible parts".into(),
-                        ));
-                    }
-                }
-            }
-        }
-        let batch_end = events.len() as u64;
-        for record_event in &mut events[first..] {
-            record_event.batch_end = batch_end;
-            let tags = Arc::get_mut(&mut record_event.event)
-                .unwrap()
-                .tags
-                .as_mut()
-                .unwrap();
-            tags.push(format!("legacy-message:{}", record.id));
-            if !record.in_context {
-                tags.push("migration:context-excluded".into());
-            }
-        }
+        records.push(dim_import::Record {
+            role: match record.message.role {
+                Role::User => dim_import::Role::User,
+                Role::Assistant => dim_import::Role::Assistant,
+                Role::ToolResult => dim_import::Role::Tool,
+            },
+            at,
+            source_id: record.id.clone(),
+            in_context: record.in_context,
+            parts,
+            content: Some(record.message.content.clone()),
+        });
     }
-    if !pending_calls.is_empty() {
-        return Err(Error::Deferred(
-            "Legacy history has unfinished tool calls; Session retained in source".into(),
-        ));
-    }
-    let through = events.len() as u64;
-    let command = through + 1;
-    push(
-        &mut events,
-        EventKind::ContextCompact(ContextCompactData {}),
-        None,
-        now,
-    );
-    push(
-        &mut events,
-        EventKind::ContextCompactionStart(ContextCompactionStartData {
-            turn_id: None,
-            request_id: None,
-            command: Some(command),
-            through,
-            trigger: CompactionTrigger::Manual,
+    Ok(dim_import::ImportedSession {
+        version: dim_import::TRANSCRIPT_VERSION,
+        source: "migration".into(),
+        source_id: data.id.clone(),
+        cwd: data.cwd.clone(),
+        title: data.title.clone(),
+        model: None,
+        provenance: Some(dim_import::Provenance {
+            event: "migration/imported".into(),
+            data: serde_json::json!({
+                "version": 1,
+                "source": "legacy-session",
+                "sourceSessionId": data.id,
+                "meaning": "Imported history; historical execution is not resumed",
+            }),
+            tag: "migration:legacy-import".into(),
+            record_tag: "legacy-message".into(),
             strategy: "migration".into(),
+            context_source: Some("legacy-effective-context".into()),
+            label: "legacy".into(),
         }),
-        None,
-        now,
-    );
-    let cut = uuid::Uuid::now_v7().to_string();
-    let mut replacement = vec![Message::text(Role::User, marker)];
-    replacement.extend(
-        data.records
-            .iter()
-            .filter(|record| record.in_context)
-            .map(|record| record.message.clone()),
-    );
-    push(&mut events, EventKind::ContextCompaction(ContextCompactionData{turn_id:None,request_id:None,command:Some(command),start:Some(command+1),through,outcome:ContextCompactionResult::Completed{retain_from:cut.clone(),replacement,strategy:"migration".into(),context_baseline:Vec::new(),replacement_parts:None,pinned_inputs:None,digest_entries:None,diagnostics:Box::new(CompactionDiagnosticsRecord{reason:CompactionReason::Manual,trigger:CompactionTrigger::Manual,retain_from:Some(cut.clone()),retain_limit:None,estimated_input_tokens:0.0,estimated_output_tokens:None,entries_replaced:data.records.len() as u64,model_call_count:0,duration_ms:0,model_usage:None,insufficient_space:None,strategy:CompactionStrategyRecord{kind:"migration".into(),details:serde_json::from_value(json!({"source":"legacy-effective-context","tokenEstimateUnavailable":true})).map_err(failure)?}})}}),Some(cut),now);
-    Ok(events)
+        records,
+    })
+}
+
+pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
+    let now = dim_agent_runtime::core::unix_millis();
+    let transcript = legacy_transcript(data, now)?;
+    let facts = dim_import::facts_at(&transcript, now).map_err(|error| {
+        use dim_import::{ImportError, RefusalKind};
+        let oversized = || {
+            Error::Object(
+                "Converted history record exceeds the native 8 MiB migration limit; \
+                     Session retained in source"
+                    .into(),
+            )
+        };
+        match &error {
+            ImportError::OversizedHistory => oversized(),
+            ImportError::Refused { refusals }
+                if refusals
+                    .iter()
+                    .any(|refusal| refusal.kind == RefusalKind::OversizedRecord) =>
+            {
+                oversized()
+            }
+            ImportError::Refused { .. } => {
+                Error::Deferred(format!("{error:?}; Session retained in source"))
+            }
+            _ => Error::Object(format!("{error:?}")),
+        }
+    })?;
+    Ok(facts
+        .into_iter()
+        .map(|fact| StoredEvent {
+            event: Arc::new(fact.event),
+            trace: None,
+            batch_end: fact.batch_end,
+        })
+        .collect())
 }
 
 fn validate_settings(source: &str, value: &Value) -> Result<()> {
