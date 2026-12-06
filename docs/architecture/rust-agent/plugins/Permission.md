@@ -374,7 +374,10 @@ the meta and the handle — whose `for_reader(connection)` fills
 `McpToolOwner` (`self`, `other`, `unknown`) for a temporary entry only. The
 App Server calls it per receiving connection, in live broadcasts and
 `session.attach` replay alike; a connection's liveness is read synchronously
-through `Caller::is_closed`, the state `closed()` resolves to. A binding or
+through `Caller::is_closed`, the state `closed()` resolves to. `tool.mcp` and
+`owner` never carry a binding or connection identifier. A temporary
+approval's pre-existing `call.mcp.serverId` already contains the binding id
+the client itself generated (`temporary:<bindingId>:<name>`), and the
 connection identifier never leaves the daemon.
 
 ### Events and lifetime
