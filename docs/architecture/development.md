@@ -29,8 +29,10 @@ The account's OAuth client IDs never enter the repository. `dimcode` reads `DIM_
 
 Google AI Ultra uses a Google Desktop app client registered to Dim. Set
 `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SEC` together at build time to enable it.
-Release and nightly builds read the matching GitHub secrets. Both values are
-embedded in the native application and can be recovered from the binary.
+Release and nightly builds read the matching GitHub secrets. When both inputs
+are absent, the build omits the Google plan provider. Setting only one fails
+the build. When supplied, both values are embedded in the native application
+and can be recovered from the binary.
 User tokens and DPoP private keys stay in the selected Dim home's protected
 credential store. Google must grant the client `generative-language.peruserquota`
 and the user must have an eligible plan.
