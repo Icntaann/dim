@@ -172,15 +172,18 @@ read paths and wire handlers. Upgrade the host (`dimcode-alpha` releases after
 `0.1.0-alpha.32`, or a source build containing #2622) and any plugin using
 `timelineStore` (rebuilt against the matching `dimcode/plugin` declarations)
 together. An `0.1.0-alpha.32` plugin calling either removed method on an
-upgraded host fails at runtime with `unknown method` (and fails TypeScript
-compilation with TS2339 against the updated declarations). There is no App
-Server client protocol, event or persistence-format change.
+upgraded host fails at runtime because the method is absent from
+`timelineStore` (and fails TypeScript compilation with TS2339 against the
+updated declarations). There is no App Server client protocol, event or
+persistence-format change.
 
 **Migrating `readPage({ sessionId, branchId, after, limit, through })`.**
 Validate `after` (when `after > 0`) and the frozen cutoff `through` with
 `batchEnd`, extend the candidate endpoint `Math.min(after + limit, through)` to
-its complete atomic batch with `batchEndAt`, and query `[after + 1, end]` with
-`select: { kind: 'events' }` (row queries require `page`):
+its complete atomic batch with `batchEndAt`, query `[after + 1, end]` with
+`select: { kind: 'events' }` (row queries require `page`), and verify
+contiguous coverage of `after + 1..=end` before returning `end` as the next
+cursor:
 
 ```ts
 import type { BranchEvent, TimelineStore } from 'dimcode/plugin'
@@ -214,16 +217,33 @@ async function readPage(
     page: { limit: end - after, after: null },
   })
   if (reply.result.kind !== 'events') throw new Error('expected events result')
+  const rows = reply.result.events
+  const expectedCount = end - after
+  if (
+    rows.length !== expectedCount
+    || reply.next != null
+    || rows.some((row, index) => {
+      const expected = after + 1 + index
+      return (
+        row.position.branch_id !== branchId
+        || Number(row.position.sequence) !== expected
+        || Number(row.event.sequence) !== expected
+      )
+    })
+  ) {
+    throw new Error('Timeline read contains a sequence gap')
+  }
   // Keep the same frozen `through` on subsequent pages, passing `after = nextAfter`.
-  return { events: reply.result.events.map(row => row.event), nextAfter: end }
+  return { events: rows.map(row => row.event), nextAfter: end }
 }
 ```
 
-**Migrating `readSegments({ sessionId, segments })`.** To preserve the exact
-per-segment array shape and caller request order — including empty intervals
-(`from > through`) or repeated `branchId` entries — query each requested
-segment `{ branchId, from, through }` in order and follow `reply.next` until
-exhausted:
+**Migrating `readSegments({ sessionId, segments })`.** To preserve the legacy
+contract — branch and head validation (including for empty intervals), batch-end
+validation on every nonempty segment endpoint, contiguous sequence coverage as
+pages are assembled, and caller request order (including empty intervals or
+repeated `branchId` entries) — validate and page each requested segment in
+order:
 
 ```ts
 import type { BranchEvent, TimelineStore } from 'dimcode/plugin'
@@ -237,17 +257,23 @@ async function readSegments(
 ): Promise<BranchEvent[][]> {
   const out: BranchEvent[][] = []
   for (const seg of segments) {
-    if (seg.through === 0 || seg.from > seg.through) {
+    const key = { sessionId, branchId: seg.branchId }
+    const { sequence: head } = await store.head(key)
+    if (seg.through > head) throw new Error('future Timeline sequence')
+    const start = Math.max(seg.from, 1)
+    if (start > seg.through) {
       out.push([])
       continue
     }
-    const key = { sessionId, branchId: seg.branchId }
+    await store.batchEnd({ ...key, sequence: seg.through })
+
     const scope = {
       key,
       through: seg.through,
-      segments: [{ ...seg, storedThrough: seg.through, tail: [] }],
+      segments: [{ branchId: seg.branchId, from: start, through: seg.through, storedThrough: seg.through, tail: [] }],
     }
     const events: BranchEvent[] = []
+    let expected = start
     let cursor: QueryCursor | null = null
     do {
       const reply = await store.query({
@@ -256,9 +282,22 @@ async function readSegments(
         page: { limit: pageLimit, after: cursor },
       })
       if (reply.result.kind !== 'events') throw new Error('expected events result')
-      events.push(...reply.result.events.map(row => row.event))
+      for (const row of reply.result.events) {
+        if (
+          row.position.branch_id !== seg.branchId
+          || Number(row.position.sequence) !== expected
+          || Number(row.event.sequence) !== expected
+        ) {
+          throw new Error('Timeline read contains a sequence gap')
+        }
+        events.push(row.event)
+        expected += 1
+      }
       cursor = reply.next ?? null
     } while (cursor !== null)
+    if (expected !== seg.through + 1) {
+      throw new Error('Timeline read contains a sequence gap')
+    }
     out.push(events)
   }
   return out
@@ -268,8 +307,10 @@ async function readSegments(
 When reading one ordered chain of distinct ancestor-to-child segments as a
 single event stream, callers may instead pass all segments together in
 `TimelineReadScope.segments` in chain order and page across them with
-`page: { limit, after: cursor }`; each `QueryEvent` identifies its branch and
-sequence via `position: { branch_id, sequence }`.
+`page: { limit, after: cursor }` (applying the same `head`, `batchEnd` and
+contiguous-coverage checks when strict legacy parity is required); each
+`QueryEvent` identifies its branch and sequence via
+`position: { branch_id, sequence }`.
 
 **Stored-record metadata (`trace` and `batchEnd`).** `query` returns
 `BranchEvent` rows rather than `StoredTimelineEvent`. Callers that also need
