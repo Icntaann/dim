@@ -48,30 +48,36 @@ next to the system roots it already captures.
 | `toolchains` | `~/.rustup/toolchains` | directory, read-only |
 | `cargo-cache` | `~/.cargo/registry`, `~/.cargo/git` | directories, read-only |
 | `npm-cache` | `~/.npm/_cacache` | directory, read-only |
-| `git-config` | `~/.gitconfig`, the XDG git `config`, `ignore` and `attributes` | files, read-only |
+| `git-config` | `~/.gitconfig`, the XDG git `config`, `ignore` and `attributes`, and each one's canonical target when a dotfile manager makes it a symlink | files, read-only |
 
 An absent field means the default list, which is `toolchains`, `cargo-cache`, `npm-cache` and
 `git-config`; an empty list means no home store. The field is user-scope configuration with the CAS
-revision of the settings service, read through the existing `ExecutionSettingsHost` port. An
-unknown name, or a source that cannot be read, fails preparation as `isolation_config_invalid`.
-There is no project file and no separate management surface.
+revision of the settings service, owned by `ExecutionSettings` as in ADR 011 D1 and read through the
+existing `ExecutionSettingsHost` port. There is no project file and no separate management surface.
+The field is inert while the sandbox is off.
+
+An unknown name fails preparation as `isolation_config_invalid`. A name whose paths are not there
+contributes nothing, exactly as the built-in roots behave today; a path that exists but cannot be
+used — the wrong kind, unreadable, unresolvable — fails the same way, and the message names it.
 
 Names rather than paths are the decision: a repository file cannot express `~/.ssh`, a model cannot
 express a device node, and a typo cannot silently widen a grant. Only the names this decision lists
 exist — the four stores above and the three credentials in
 [D6](#d6-credentials-are-a-capability-not-a-file); anything else is invalid.
 
-### D2. Read grants are read-only binds, resolved by the caller
+### D2. Session grants are read-only binds, resolved by the caller
 
 The Session-scoped consumer — WorkspaceTools for `exec`, ShellSession for the persistent shell —
-resolves the Session's `read` grants with the existing grant service and passes them to
-preparation as additional read-only roots. The process part reads no Session state.
+resolves the Session's grants with the existing grant service and passes them to preparation as
+additional read-only roots. The process part reads no Session state.
 
 A `dir` grant binds as a directory root and a `file` grant as a file root, both read-only, in the
-same canonical-source/requested-destination form as every other root. A `write` grant is not bound
-here: a writable home directory is a persistence channel, and it needs its own decision about which
-directories may be written and how long they live. Until then the write half of ADR 012 D2 stays
-with the file-tool table.
+same canonical-source/requested-destination form as every other root. A `write` grant is bound
+read-only as well: ADR 012 D1 makes a write grant also permit reads, so its read half is the same
+grant here, while the writable half stays with the file-tool table. A writable bind inside the
+sandbox needs its own decision about which directories may be written and how long they live, and
+is not part of this one. A grant that repeats a store name is one bind, deduplicated by canonical
+path.
 
 The switches and the grants are read at each preparation, so a new grant applies to the next
 process. A running process, including a persistent shell, keeps the boundary it started with; the
@@ -90,13 +96,14 @@ The existing preparation rules stay and gain three:
   entry can place foreign content at a system path inside the namespace.
 - `<platform.home>/.dim` and the shell output root are never bound: they hold the Session store and
   the daemon's own state.
-- Read-only roots are bound before writable ones and `--remount-ro /` stays last, so a writable root
-  may contain a read-only root and never the reverse. A grant a writable root already reaches is
-  reported rather than silently re-bound.
+- Read-only roots are bound before writable ones and `--remount-ro /` stays last, so a read-only
+  root may contain a writable root and never the reverse. A read-only root inside a writable one is
+  covered by the later writable bind and would grant nothing; that case is reported rather than
+  bound.
 
 ### D4. Failure and disappearance
 
-A malformed store name, an unreadable source or an unusable grant path fails preparation as
+An unknown name, an unusable path or an unusable grant fails preparation as
 `isolation_config_invalid`, and the message names the entry. A path that no longer exists is
 dropped: it can widen nothing, and a deleted cache must not disable the sandbox until the user
 cleans the setting.
@@ -108,15 +115,17 @@ where the user approved them. A credential entry from [D6](#d6-credentials-are-a
 is marked as such, with what becomes readable named beside it. The `exec` and persistent-shell
 declarations gain one sentence that the user may have granted additional paths, because the model
 otherwise cannot explain why a path exists inside one command and not the next; the sentence does
-not enumerate the grants. No result field, code, Timeline fact or approval category is added, and
-ADR 010's failure note is unchanged.
+not enumerate the grants. The `<dim-state>` snapshot of the execution source keeps carrying
+`sandbox` and `network` only, so the reads list — and with it the names of the credentials a user
+chose — never enters the model context. No result field, code, Timeline fact or approval category
+is added, and ADR 010's failure note is unchanged.
 
 ### D6. Credentials are a capability, not a file
 
-`gh` and `git push` need a credential, and a credential that the model's command can read is a
-leaked credential: it can be printed into the answer or copied into the workspace, and with Network
-on it can leave the host. The vocabulary therefore prefers a capability that can be used but not
-read, and names each credential separately so that the user chooses it on purpose:
+`gh` and `git push` need a credential, and a credential should be usable without becoming readable:
+anything the model's command can read can be printed into its answer or copied into the workspace,
+and with Network on it can leave the host. The vocabulary therefore prefers a capability over
+content, and names each credential separately so that the user chooses it on purpose:
 
 | Name | What the command gets | Readable by the model | Needs Network |
 | --- | --- | --- | --- |
@@ -131,12 +140,13 @@ credential it can copy.
 - A credential entry is read-only. A writable credential store would let the model plant an
   `authorized_keys` entry or its own token for a later command on the host.
 - The agent socket is the only socket the sandbox accepts, and only where it is a UNIX socket at the
-  path the daemon's own `SSH_AUTH_SOCK` names and is owned by the service user. Anything else fails
-  preparation as `isolation_config_invalid`. `ssh-add -c` on the host turns each signature into a
-  user confirmation, which is the layer where such an approval belongs.
-- `gh-token` is the one entry whose whole content is readable. It is a token the user issues and can
-  revoke, not a key; the panel says so, and `git commit -S` and every other offline use stay on the
-  agent path.
+  path the daemon's own `SSH_AUTH_SOCK` names and is owned by the uid the daemon runs as. Anything
+  else fails preparation as `isolation_config_invalid`. `ssh-add -c` on the host turns each signature
+  into a user confirmation, which is the layer where such an approval belongs.
+- `gh-token` is the deliberate exception to that preference: a token has no capability form that
+  `gh` accepts, so it is handed over as an environment entry and is readable. It is a token the user
+  issues, scopes and can revoke, not a key; the panel says so, and every offline use — commit
+  signing included — stays on the agent path.
 - Preparation adds `GH_TOKEN` and `SSH_AUTH_SOCK` to the child environment only when the matching
   entry is selected. The existing allowlist keeps dropping both otherwise, so a daemon that happens
   to export them grants nothing by accident.
@@ -157,9 +167,14 @@ credential it can copy.
 - Tests: each name resolves to its documented paths and skips a missing one; an unknown name fails
   as `isolation_config_invalid`; a `dir` and a `file` grant produce `--ro-bind` entries with
   source equal to destination; a socket path is refused except the agent's; a grant inside a
-  writable root is reported; a grant that disappeared is dropped; an `ssh-agent` entry whose path is
-  not a UNIX socket owned by the service user is refused; `gh-token` absent from the daemon's
-  environment fails as `isolation_config_invalid`, and present reaches the child as `GH_TOKEN`.
+  writable root is reported; a grant that disappeared is dropped; a duplicate grant and a grant that
+  repeats a store name are one bind; an `ssh-agent` entry whose path is not a UNIX socket owned by
+  the daemon's uid is refused; `gh-token` absent from the daemon's environment fails as
+  `isolation_config_invalid`, and present reaches the child as `GH_TOKEN`.
+- The CLI's Execution boundary page (`crates/dim-cli/README.md`) owns the sentence that a new grant
+  applies to the next process, under its existing owner; the Process isolation panel and the
+  declaration text keep their owners. `EnvironmentSettings` owns the snapshot and delivers the two
+  switches only.
 - No backend changes. Windows keeps failing as `isolation_unavailable` under Sandbox.
 
 ## Non-goals
@@ -168,7 +183,8 @@ credential it can copy.
   vocabulary above).
 - A private key, `~/.ssh` as a directory, `~/.git-credentials`, the XDG `credentials` file or
   `~/.config/gh/hosts.yml` as a grant, and any writable credential store.
-- Write grants as writable binds; the write half of ADR 012 D2.
+- Write grants as writable binds; ADR 012 D2's write sentence stays with the file-tool table, and
+  its read half is bound as a read-only root.
 - A project-scoped source, a policy file, path patterns, globs or `~` expansion in configuration.
 - Cross-session or user-scoped grants.
 - New system services for host-owned helpers: `SystemServices` stays closed, and the store list and
@@ -179,21 +195,21 @@ credential it can copy.
 
 Qualifies ADR 011's sentence that `readOnlyPaths`, `writablePaths` and `environment` have no
 replacement: the closed store vocabulary replaces the first for home stores, and nothing replaces
-the other two. Implements the read half of ADR 012 D2 and leaves its write sentence explicitly
-unimplemented, with D2 above as the reason. ADR 010's default, switch surface and failure behaviour
-are unchanged.
+the other two. Implements ADR 012 D2 for reads — including the read half a write grant carries —
+and leaves its writable half explicitly unimplemented, with D2 above as the reason. ADR 010's
+default, switch surface and failure behaviour are unchanged.
 
 ## Rule check
 
 | Rule | Application |
 | --- | --- |
-| §1, ADR 002 D1 | `ExecutionSettings` stays the App Server part owning the source and port; `HostPlatform` stays the process part that prepares; `SessionGrants` stays the Session part. No plugin or part is added. |
+| §1, ADR 002 D1 | `ExecutionSettings` stays the App Server part owning the source and port; `HostPlatform` stays the process part that prepares; `SessionGrants` stays the Session part. No plugin or part is added; WorkspaceTools and ShellSession gain a read dependency on the existing `SessionGrants` service, which they already hold for the file tools. |
 | §4 rule 1 | Store selection is configuration with typed `settings.read`/`settings.update`; a grant is written by `session.grants.add/remove`. No command event. |
 | §4 rule 2 | Both apply to the next process; an admitted call is unchanged and a running process keeps its boundary. |
 | §4 rule 3 | No `before` callback. |
 | §4 rule 4 | No core mechanism change; the boundary stays in `HostPlatform`. |
 | §4 rule 5 | No Timeline batch. |
-| §4 rule 6 | No context-input change; the declaration sentence is existing static tool text. |
+| §4 rule 6 | The delivered `<dim-state>` snapshot keeps carrying the two switches only, so the reads list stays out of the model context; the declaration sentence is existing static tool text and names no grant. |
 | §4 rule 7 | `HostPlatform` reads the declared settings port and receives grants as arguments; the Session-scoped consumer owns the grant read. |
 | §4 rule 8 | Existing mechanisms suffice; no requirement is raised to the runtime. |
 | §4 rule 9 | No Timeline fact; stores and grants are business configuration read at use time. |
