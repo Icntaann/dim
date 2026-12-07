@@ -442,6 +442,7 @@ async fn a_branch_default_round_dates_the_line_from_the_rounded_up_output_row() 
                 },
                 branch: "line".into(),
                 prompt: String::new(),
+                title: None,
             }),
         )],
     )
