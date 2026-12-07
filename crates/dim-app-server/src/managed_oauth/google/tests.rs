@@ -28,6 +28,47 @@ use serde_json::json;
 use std::{collections::HashMap, sync::Mutex};
 use tokio_util::sync::CancellationToken;
 
+#[tokio::test]
+async fn native_accounts_expose_google_only_in_an_opted_in_source_build() {
+    let release = option_env!("DIM_RELEASE_BUILD").is_some_and(|value| !value.is_empty());
+    let expected =
+        !release && option_env!("GOOGLE_CLIENT_ID").is_some_and(|value| !value.is_empty());
+    let home = tempfile::tempdir().unwrap();
+    let root = Ctx::root().unwrap();
+    let catalog = crate::catalog();
+    let build = rutis_loader::resolve::Build::default();
+    let names = dim_agent_runtime::Names::copy(&catalog, &build);
+    root.plugin(FileStoragePlugin::new(vec![
+        home.path().canonicalize().unwrap(),
+    ]))
+    .await
+    .unwrap();
+    root.plugin(crate::methods::ManagementMethodsPlugin::typed(&catalog).unwrap())
+        .await
+        .unwrap();
+    root.plugin(
+        crate::managed_provider::ManagedProvidersPlugin::new(Some(names.key().unwrap()))
+            .with_native_accounts(names.key().unwrap(), 0),
+    )
+    .await
+    .unwrap();
+    let providers = root.get_at(&crate::managed_provider::owner_key()).unwrap();
+    let advertised = providers
+        .providers(&CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(advertised.iter().any(|p| p.provider_id == ID), expected);
+    let methods = root.get::<crate::methods::ManagementMethods>().unwrap();
+    assert_eq!(
+        methods
+            .listed()
+            .iter()
+            .any(|m| m.name == "account.google.login.browser.begin"),
+        expected
+    );
+    root.shutdown().await.unwrap();
+}
+
 #[derive(Default)]
 struct Grant {
     nonce: String,

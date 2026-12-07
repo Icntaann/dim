@@ -8,11 +8,15 @@ Gemini API-key requests.
 
 ## Build boundary
 
-`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SEC` are compile-time inputs. With both
-set, the native application embeds the desktop client; with neither, the build
-omits the Google plan provider; with only one, the build fails. Both values are
-recoverable from the built binary. User tokens and the DPoP private key stay in
-the selected Dim home's protected credential store.
+Release, preview and nightly builds use the `DIM_RELEASE_BUILD` marker and omit
+the Google plan provider and its management methods, even if the runner has
+Google client inputs. Public enablement awaits a verified grant for Dim’s
+desktop client and a successful live plan turn. In a source build, supplying
+both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SEC` enables local development;
+omitting both leaves the provider disabled, and supplying only one fails the
+build. Both values are recoverable from an enabled development binary. User
+tokens and the DPoP private key stay in the selected Dim home's protected
+credential store.
 
 ## Owner and interfaces
 

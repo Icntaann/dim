@@ -234,14 +234,20 @@ const fn present(value: Option<&'static str>) -> Option<&'static str> {
     }
 }
 
-pub(crate) const CLIENT: Option<(&str, &str)> = match (
-    present(option_env!("GOOGLE_CLIENT_ID")),
-    present(option_env!("GOOGLE_CLIENT_SEC")),
-) {
-    (None, None) => None,
-    (Some(id), Some(secret)) => Some((id, secret)),
-    _ => panic!("set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SEC together"),
-};
+// Public packages keep the plan provider disabled pending Google client acceptance.
+pub(crate) const CLIENT: Option<(&str, &str)> =
+    if present(option_env!("DIM_RELEASE_BUILD")).is_some() {
+        None
+    } else {
+        match (
+            present(option_env!("GOOGLE_CLIENT_ID")),
+            present(option_env!("GOOGLE_CLIENT_SEC")),
+        ) {
+            (None, None) => None,
+            (Some(id), Some(secret)) => Some((id, secret)),
+            _ => panic!("set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SEC together"),
+        }
+    };
 
 pub(crate) fn config(client_id: &str) -> super::Config {
     super::Config {
