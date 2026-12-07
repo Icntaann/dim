@@ -788,12 +788,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "This report contains error diagnostics only; session text is unavailable." => {
             "報告只含錯誤診斷資訊；無法讀取工作階段內容。"
         }
-        "Evidence · No recent session activity" => "依据 · 近期沒有工作階段活動",
-        "Evidence · Observed error only" => "依据 · 僅觀測到的錯誤",
-        "Evidence · Recent session activity" => "依据 · 最近的工作階段活動",
-        "Evidence · Timeline omitted" => "依据 · 已省略工作階段記錄",
-        "Evidence · Timeline read failed" => "依据 · 無法讀取工作階段記錄",
-        "Evidence · Timeline unavailable" => "依据 · 工作階段記錄不可用",
         "Email purpose · affects the email text only, not the saved ZIP" => {
             "郵件用途 · 只影響郵件正文，不改變儲存的 ZIP"
         }
@@ -856,7 +850,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened Discord" => "已開啟 Discord",
         "Opened GitHub issue draft" => "已開啟 GitHub Issue 草稿",
         "Options" => "補充說明（選填）",
-        "Options must fit within 1 KiB" => "補充說明不得超過 1 KiB",
         "Prepare report again" => "重新準備報告",
         "Preparing report…" => "正在準備報告…",
         "Prompt saved; applies to new Sessions" => "提示詞已儲存；對新工作階段生效",

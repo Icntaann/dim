@@ -828,12 +828,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc 뒤로 · ↑↓ PgUp PgDn 스크롤 · Home/End 이동"
         }
-        "Evidence · No recent session activity" => "증거 · 최근 세션 활동 없음",
-        "Evidence · Observed error only" => "증거 · 관찰된 오류만",
-        "Evidence · Recent session activity" => "증거 · 최근 세션 활동",
-        "Evidence · Timeline omitted" => "증거 · 타임라인 생략됨",
-        "Evidence · Timeline read failed" => "증거 · 타임라인을 읽지 못함",
-        "Evidence · Timeline unavailable" => "증거 · 타임라인 사용 불가",
         "Email purpose · affects the email text only, not the saved ZIP" => {
             "메일 용도 · 저장된 ZIP이 아닌 메일 본문에만 적용됩니다"
         }
@@ -898,7 +892,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened Discord" => "Discord를 열었습니다",
         "Opened GitHub issue draft" => "GitHub 이슈 초안을 열었습니다",
         "Options" => "옵션",
-        "Options must fit within 1 KiB" => "옵션은 1 KiB를 넘을 수 없습니다",
         "Prepare report again" => "보고서 다시 준비",
         "Preparing report…" => "보고서를 준비하는 중…",
         "Prompt saved; applies to new Sessions" => "프롬프트를 저장했습니다. 새 세션에 적용됩니다",

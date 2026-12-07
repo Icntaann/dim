@@ -27333,7 +27333,7 @@ mod tests {
                     .iter()
                     .all(|line| { crate::ui::render::panel::visible_width(line) <= 36 })
             );
-            assert!(compact.join("\n").contains(t("Generate report")));
+            assert!(compact.join("\n").contains(t("Save the report ZIP")));
             press(&mut app, KeyCode::Enter);
             assert!(matches!(
                 sent.borrow().last(),
@@ -27682,7 +27682,7 @@ mod tests {
         )));
         assert!(
             screen.contains(t(
-                "Email purpose · affects the email text only, not the saved ZIP"
+                "Not the saved ZIP · the email purpose affects the email text only"
             )),
             "{screen}"
         );
@@ -27705,13 +27705,11 @@ mod tests {
                 panic!("expected report panel")
             };
             let narrow = report.render(32, 34, &app.palette).join("\n");
-            // The rows may ellipsize at 32 columns, but the purpose header
-            // and both generate actions must stay visible before activation.
-            assert!(narrow.contains(t("Email purpose")), "{narrow}");
-            assert!(
-                narrow.matches(t("Generate report")).count() >= 2,
-                "{narrow}"
-            );
+            // Front-loaded labels keep the distinction visible even when the
+            // rows ellipsize at 32 columns: which action opens a draft, and
+            // that the purpose choice does not affect the saved ZIP.
+            assert!(narrow.contains(t("Open an email draft")), "{narrow}");
+            assert!(narrow.contains(t("Not the saved ZIP")), "{narrow}");
         }
         press(&mut app, KeyCode::Char(' '));
         assert!(matches!(
@@ -27984,7 +27982,7 @@ mod tests {
                 assert!(
                     screen.contains(t("(o) Investigation only"))
                         && screen.contains(t("( ) Allow team-internal regression testing"))
-                        && screen.contains(t("Generate report, save it, and open an email draft"))
+                        && screen.contains(t("Open an email draft (saves the ZIP first)"))
                 );
                 if outcome == "match" {
                     assert!(

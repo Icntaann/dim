@@ -524,12 +524,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Generate report" => "生成报告",
         "Refresh report plan" => "更新报告预览",
         "Prepare report again" => "重新准备报告",
-        "Evidence · Recent session activity" => "依据 · 最近的会话活动",
-        "Evidence · No recent session activity" => "依据 · 近期没有会话活动",
-        "Evidence · Observed error only" => "依据 · 仅观察到的错误",
-        "Evidence · Timeline omitted" => "依据 · 已省略会话记录",
-        "Evidence · Timeline read failed" => "依据 · 无法读取会话记录",
-        "Evidence · Timeline unavailable" => "依据 · 会话记录不可用",
         "Email purpose · affects the email text only, not the saved ZIP" => {
             "邮件用途 · 只影响邮件正文，不改变保存的 ZIP"
         }
@@ -576,7 +570,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "最近活动记录 · 没有会话记录，仅包含错误信息"
         }
         "Some options were unsupported." => "部分说明未能应用。",
-        "Options must fit within 1 KiB" => "补充说明不得超过 1 KiB",
         "Enter apply · Esc back" => "Enter 应用 · Esc 返回",
         "Save ZIP" => "保存 ZIP",
         "Saved ZIP" => "ZIP 已保存至",

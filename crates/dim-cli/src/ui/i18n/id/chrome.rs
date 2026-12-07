@@ -868,12 +868,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc kembali · ↑↓ PgUp PgDn gulir · Home/End lompat"
         }
-        "Evidence · No recent session activity" => "Bukti · Tidak ada aktivitas sesi terbaru",
-        "Evidence · Observed error only" => "Bukti · Hanya galat yang teramati",
-        "Evidence · Recent session activity" => "Bukti · Aktivitas sesi terbaru",
-        "Evidence · Timeline omitted" => "Bukti · Linimasa dihilangkan",
-        "Evidence · Timeline read failed" => "Bukti · Gagal membaca linimasa",
-        "Evidence · Timeline unavailable" => "Bukti · Linimasa tidak tersedia",
         "Email purpose · affects the email text only, not the saved ZIP" => {
             "Tujuan email · hanya memengaruhi teks email, bukan ZIP yang disimpan"
         }
@@ -946,7 +940,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened Discord" => "Discord dibuka",
         "Opened GitHub issue draft" => "Draf issue GitHub dibuka",
         "Options" => "Opsi",
-        "Options must fit within 1 KiB" => "Opsi harus muat dalam 1 KiB",
         "Prepare report again" => "Siapkan laporan lagi",
         "Preparing report…" => "Menyiapkan laporan…",
         "Prompt saved; applies to new Sessions" => "Prompt disimpan; berlaku untuk Sesi baru",

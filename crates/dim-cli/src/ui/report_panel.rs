@@ -599,7 +599,7 @@ impl Panel {
             controls.push(Conversation);
         }
         controls.extend([
-            Header("Email purpose · affects the email text only, not the saved ZIP"),
+            Header("Not the saved ZIP · the email purpose affects the email text only"),
             Scope(MailScope::ReportOnly),
             Scope(MailScope::InternalRegression),
             GenerateSave,
@@ -661,12 +661,10 @@ impl Panel {
                         }
                     },
                     Header(label) => t(label),
-                    GenerateSave if self.has_plan_preview() => {
-                        t("Generate report and save it locally")
-                    }
+                    GenerateSave if self.has_plan_preview() => t("Save the report ZIP locally"),
                     GenerateSave if self.draft.is_some() => t("Refresh report plan"),
                     GenerateSave => t("Prepare report again"),
-                    GenerateEmail => t("Generate report, save it, and open an email draft"),
+                    GenerateEmail => t("Open an email draft (saves the ZIP first)"),
                     Cancel if self.target.is_none() => t("Close"),
                     Cancel => t("Cancel"),
                 })
@@ -813,6 +811,7 @@ impl Panel {
                 t("ZIP contents: report.md, diagnostics.json")
             );
             if let Some(error) = &self.save_error {
+                body.push('\n');
                 body.push_str(error);
                 body.push('\n');
             }

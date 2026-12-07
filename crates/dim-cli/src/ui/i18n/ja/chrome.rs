@@ -850,12 +850,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc 戻る · ↑↓ PgUp PgDn スクロール · Home/End 移動"
         }
-        "Evidence · No recent session activity" => "証拠 · 最近のセッション活動なし",
-        "Evidence · Observed error only" => "証拠 · 観測されたエラーのみ",
-        "Evidence · Recent session activity" => "証拠 · 最近のセッション活動",
-        "Evidence · Timeline omitted" => "証拠 · タイムラインを省略",
-        "Evidence · Timeline read failed" => "証拠 · タイムラインを読み取れません",
-        "Evidence · Timeline unavailable" => "証拠 · タイムラインは利用できません",
         "Email purpose · affects the email text only, not the saved ZIP" => {
             "メールの用途 · 保存された ZIP ではなくメール文にのみ反映されます"
         }
@@ -926,7 +920,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened Discord" => "Discord を開きました",
         "Opened GitHub issue draft" => "GitHub Issue の下書きを開きました",
         "Options" => "オプション",
-        "Options must fit within 1 KiB" => "オプションは 1 KiB 以内に収めてください",
         "Prepare report again" => "レポートを再準備",
         "Preparing report…" => "レポートを準備しています…",
         "Prompt saved; applies to new Sessions" => {

@@ -890,12 +890,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc retour · ↑↓ PgUp PgDn défiler · Home/End aller"
         }
-        "Evidence · No recent session activity" => "Preuves · Aucune activité de session récente",
-        "Evidence · Observed error only" => "Preuves · Erreur observée uniquement",
-        "Evidence · Recent session activity" => "Preuves · Activité de session récente",
-        "Evidence · Timeline omitted" => "Preuves · Chronologie omise",
-        "Evidence · Timeline read failed" => "Preuves · Lecture de la chronologie impossible",
-        "Evidence · Timeline unavailable" => "Preuves · Chronologie indisponible",
         "Email purpose · affects the email text only, not the saved ZIP" => {
             "Objet de l'e-mail · affecte uniquement le texte de l'e-mail, pas le ZIP enregistré"
         }
@@ -966,7 +960,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened Discord" => "Discord ouvert",
         "Opened GitHub issue draft" => "Brouillon d'issue GitHub ouvert",
         "Options" => "Options",
-        "Options must fit within 1 KiB" => "Les options doivent tenir dans 1 KiB",
         "Prepare report again" => "Préparer le rapport à nouveau",
         "Preparing report…" => "Préparation du rapport…",
         "Prompt saved; applies to new Sessions" => {
