@@ -1648,10 +1648,14 @@ fn required_filter<'a>(filter: &'a QueryFilter, fields: &mut BTreeMap<&'a str, R
 }
 
 fn references(field: &str) -> bool {
-    matches!(field, "data" | "data.request")
+    request_content_field(field)
         || field
             .strip_prefix("data.changes")
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
+}
+
+pub(super) fn request_content_field(field: &str) -> bool {
+    matches!(field, "data" | "data.request")
         || ["messages", "tools", "system"].iter().any(|name| {
             field
                 .strip_prefix(&format!("data.request.{name}"))

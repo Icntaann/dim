@@ -1617,6 +1617,16 @@ impl SqliteStorage {
         output_root: Option<PathBuf>,
         session_postgres_store: Option<&str>,
     ) -> Result<Arc<Self>> {
+        Self::open_admitting(path, ctx, output_root, session_postgres_store, || Ok(()))
+    }
+
+    fn open_admitting(
+        path: PathBuf,
+        ctx: Option<&Ctx>,
+        output_root: Option<PathBuf>,
+        session_postgres_store: Option<&str>,
+        admit_target: impl FnOnce() -> Result<()>,
+    ) -> Result<Arc<Self>> {
         let parent = path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -2001,6 +2011,8 @@ impl SqliteStorage {
         if needs_binding {
             super::binding::require_empty_sessions(&connection)?;
         }
+        // The native lease spans qualification, target admission and the local claim.
+        admit_target()?;
         connection.execute_batch("COMMIT").map_err(storage)?;
         if let Some(id) = session_postgres_store.filter(|_| needs_binding) {
             super::binding::claim(&path, id)?;
@@ -3027,7 +3039,7 @@ fn storage_failure(error: AgentError) -> BridgeError {
 
 pub struct SqliteStoragePlugin {
     path: PathBuf,
-    session_postgres_store: Option<String>,
+    session_postgres_store: Option<Arc<super::PostgresStorage>>,
     output_root: Option<PathBuf>,
     assembly: Option<Arc<AssemblyProgress>>,
 }
@@ -3040,8 +3052,11 @@ impl SqliteStoragePlugin {
             assembly: None,
         }
     }
-    pub(crate) fn with_session_postgres_store(mut self, id: String) -> Self {
-        self.session_postgres_store = Some(id);
+    pub(crate) fn with_session_postgres_store(
+        mut self,
+        store: Arc<super::PostgresStorage>,
+    ) -> Self {
+        self.session_postgres_store = Some(store);
         self
     }
     /// The output root the host's Sessions write under, when it is not
@@ -3070,11 +3085,16 @@ impl Plugin for SqliteStoragePlugin {
         let output_root = self.output_root.clone();
         let session_postgres_store = self.session_postgres_store.clone();
         let storage = tokio::task::spawn_blocking(move || {
-            SqliteStorage::open_reporting(
+            let pg = session_postgres_store.as_deref();
+            SqliteStorage::open_admitting(
                 path,
                 Some(&reports),
                 output_root,
-                session_postgres_store.as_deref(),
+                pg.map(super::PostgresStorage::store_id),
+                || match pg {
+                    Some(pg) => tokio::runtime::Handle::current().block_on(pg.admit()),
+                    None => Ok(()),
+                },
             )
         })
         .await
