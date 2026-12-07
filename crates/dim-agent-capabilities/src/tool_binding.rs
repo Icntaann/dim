@@ -531,7 +531,16 @@ impl ToolBinding {
                             },
                             values: vec!["context/configured".into()],
                         }),
-                        select: QuerySelect::Events,
+                        select: QuerySelect::Fields {
+                            fields: [
+                                "data.settings.tools[].name",
+                                "data.settings.tools[].metadata.mcpServerId",
+                                "data.settings.tools[].metadata.mcpOriginalToolName",
+                                "data.settings.toolSources[].key",
+                            ]
+                            .map(String::from)
+                            .to_vec(),
+                        },
                         group_by: vec![],
                         pick: None,
                         order_by: vec![],
@@ -543,24 +552,53 @@ impl ToolBinding {
                     }),
                 })
                 .await?;
-            let QueryOutput::Events { events } = reply.result else {
-                unreachable!("event selection returns events")
+            let QueryOutput::Rows { rows } = reply.result else {
+                unreachable!("field selection returns rows")
             };
-            for event in &events {
-                let EventKind::ContextConfigured(data) = &event.event.kind else {
-                    continue;
+            for row in rows {
+                let [names, servers, originals, sources]: [_; 4] =
+                    row.values.try_into().expect("configured identity fields");
+                let elements = |value: QueryValue| match value {
+                    QueryValue::Missing => Vec::new(),
+                    QueryValue::Elements { values } => values,
+                    _ => unreachable!("optional configured array"),
                 };
-                let Some(tools) = data.settings.tools.as_deref() else {
-                    continue;
+                let names = elements(names);
+                let servers = elements(servers);
+                let originals = elements(originals);
+                let sources: Vec<String> = elements(sources)
+                    .into_iter()
+                    .map(|value| match value {
+                        QueryValue::Value {
+                            value: serde_json::Value::String(key),
+                        } => key,
+                        _ => unreachable!("a source key is a string"),
+                    })
+                    .collect();
+                let text = |value: &QueryValue| match value {
+                    QueryValue::Value {
+                        value: serde_json::Value::String(value),
+                    } => Some(value.clone()),
+                    QueryValue::Missing => None,
+                    _ => unreachable!("optional tool identity string"),
                 };
                 let mut owners: HashMap<(String, String), HashSet<&str>> = HashMap::new();
-                for tool in tools {
-                    if let Some((server, original)) = crate::mcp_names::identity(tool) {
-                        owners
-                            .entry((server.to_owned(), original.to_owned()))
-                            .or_default()
-                            .insert(tool.name.as_str());
-                    }
+                for (index, name) in names.iter().enumerate() {
+                    let QueryValue::Value {
+                        value: serde_json::Value::String(name),
+                    } = name
+                    else {
+                        unreachable!("tool name")
+                    };
+                    let server = servers.get(index).and_then(&text);
+                    let original = originals.get(index).and_then(&text);
+                    let Some((server, original)) = server.zip(original) else {
+                        continue;
+                    };
+                    owners
+                        .entry((server, original))
+                        .or_default()
+                        .insert(name.as_str());
                 }
                 for (identity, names) in owners {
                     if !recorded.insert(identity.clone()) {
@@ -571,7 +609,7 @@ impl ToolBinding {
                             &identity.0,
                             &identity.1,
                             names.into_iter().next().expect("one name"),
-                            &data.settings.tool_sources,
+                            &sources,
                         )
                     } else {
                         crate::mcp_names::LegacyOrigin::Undetermined
@@ -718,11 +756,11 @@ fn backfilled_origin(
     server: &str,
     original: &str,
     name: &str,
-    sources: &[ToolSourceVersion],
+    source_keys: &[String],
 ) -> crate::mcp_names::LegacyOrigin {
-    let keys: Vec<&str> = sources
+    let keys: Vec<&str> = source_keys
         .iter()
-        .map(|source| source.key.as_str())
+        .map(String::as_str)
         .filter(|key| crate::tool_registry::source_key_matches(key, server))
         .collect();
     if name == crate::mcp_names::legacy(server, original) {
