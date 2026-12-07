@@ -6270,6 +6270,7 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
                 },
                 branch: "child".into(),
                 prompt: "child".into(),
+                title: None,
             })
             .into(),
         )
