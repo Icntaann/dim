@@ -3973,3 +3973,92 @@ async fn coalesced_same_round_output_deltas_preserve_splits_identities_tails_and
     assert_eq!(tail.chars().count(), 199);
     assert!(tail.ends_with("结尾marker"));
 }
+
+#[tokio::test]
+async fn text_candidate_terms_match_across_sqlite_and_memory_for_alphanumeric_punctuation_and_fallback()
+ {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let sqlite = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    let records = vec![
+        record(
+            1,
+            EventKind::InputMessage(InputMessageData::text("match foo_bar and v2-alpha", None)),
+        ),
+        record(
+            2,
+            EventKind::InputMessage(InputMessageData::text("endpoint http:8080 k=val123", None)),
+        ),
+        record(
+            3,
+            EventKind::InputMessage(InputMessageData::text("中文内容与短词 go", None)),
+        ),
+    ];
+    sqlite
+        .create_session("properties", &SessionConfig::default())
+        .await
+        .unwrap();
+    append(&sqlite, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .create_session("properties", &SessionConfig::default())
+        .await
+        .unwrap();
+    memory
+        .append(key("properties", "main"), records, Box::new(|r| r.unwrap()))
+        .unwrap();
+
+    for (terms, expected_ids, expect_fts) in [
+        (vec!["foo_bar"], vec!["event-1"], true),
+        (vec!["v2-alpha"], vec!["event-1"], true),
+        (vec!["http:8080", "k=val123"], vec!["event-2"], true),
+        (vec!["中文"], vec!["event-1", "event-2", "event-3"], false),
+        (vec!["go"], vec!["event-1", "event-2", "event-3"], false),
+    ] {
+        let mut query = fields(&["id"]);
+        query.filter = Some(QueryFilter::TextCandidate {
+            field: "data".into(),
+            partition_by: vec![],
+            terms: terms.iter().map(|t| (*t).into()).collect(),
+        });
+        sqlite.record_query_statistics();
+        let sql_reply = sqlite
+            .query(&scope(3), &query, Some(&page(10)))
+            .await
+            .unwrap();
+        let stats = sqlite.take_query_statistics();
+        let mem_reply = memory
+            .query(&scope(3), &query, Some(&page(10)))
+            .await
+            .unwrap();
+        let extract = |reply: dim_agent_runtime::QueryResult| {
+            let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+                panic!("expected rows");
+            };
+            rows.into_iter()
+                .map(|row| match row.values.as_slice() {
+                    [dim_agent_runtime::QueryValue::Value { value }] => {
+                        value.as_str().unwrap().to_owned()
+                    }
+                    _ => panic!("expected id string"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected: Vec<String> = expected_ids.into_iter().map(str::to_owned).collect();
+        assert_eq!(extract(sql_reply), expected, "sqlite terms={terms:?}");
+        assert_eq!(extract(mem_reply), expected, "memory terms={terms:?}");
+        if expect_fts {
+            assert!(
+                stats
+                    .iter()
+                    .flat_map(|s| &s.plan)
+                    .any(|line| line.contains("timeline_text_fts")),
+                "indexed terms {terms:?} must hit FTS: {stats:?}"
+            );
+        }
+    }
+    sqlite.close().await.unwrap();
+    db.close().await.unwrap();
+}
