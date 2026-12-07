@@ -9,10 +9,12 @@ use super::{
 use dim_agent_capabilities::{
     methods::{self, Interruption, MethodCall, MethodDecl, RpcError, SessionMethods},
     tool_registry::{
-        ToolProvider, ToolProviderChanged, ToolRegistry, ToolSourceSet, tool_provider_changes,
+        McpBindingOwner, McpToolProvenance, ToolProvider, ToolProviderChanged, ToolRegistry,
+        ToolSourceSet, tool_provider_changes,
     },
 };
 use dim_agent_runtime::{Names, SESSION_GROUP, SessionLifecycle, SessionScope};
+use dim_agent_types::{McpToolOrigin, McpToolSource};
 use futures_util::future::{select_all, try_join_all};
 use rutis::Ctx;
 use rutis::host::{
@@ -67,6 +69,9 @@ struct Binding {
     view: FiberView,
     deadline: Mutex<Instant>,
     ready: watch::Receiver<Option<Result<(), RpcError>>>,
+    /// The connection that supplied this binding, adopted only while none is
+    /// recorded or the recorded one has closed.
+    owner: McpBindingOwner,
 }
 type Bindings = Arc<Mutex<BTreeMap<uuid::Uuid, Arc<Binding>>>>;
 fn failed() -> RpcError {
@@ -225,7 +230,12 @@ impl DynPlugin for TemporaryMcp {
                 Arc::new(move |call, cancelled, _| {
                     let session_id = identity.session_id.clone();
                     let files = files.clone();
-                    let MethodCall { method, params, .. } = call;
+                    let MethodCall {
+                        method,
+                        params,
+                        origin,
+                    } = call;
+                    let caller = origin.caller;
                     let (bindings, changed, mutation, ctx, cwd, tools, lifecycle) = (
                         bindings.clone(),
                         changed.clone(),
@@ -282,8 +292,15 @@ impl DynPlugin for TemporaryMcp {
                                         ));
                                     }
                                     *binding.deadline.lock().unwrap() = Instant::now() + LEASE;
+                                    if let Some(caller) = &caller {
+                                        binding.owner.adopt(caller);
+                                    }
                                     binding.clone()
                                 } else {
+                                    let owner = McpBindingOwner::default();
+                                    if let Some(caller) = &caller {
+                                        owner.adopt(caller);
+                                    }
                                     let (ready, received) = watch::channel(None);
                                     let plugin = BindingPlugin {
                                         files,
@@ -295,6 +312,7 @@ impl DynPlugin for TemporaryMcp {
                                         lifecycle,
                                         ready,
                                         changed: changed.clone(),
+                                        owner: owner.clone(),
                                     };
                                     let view = ctx.plugin(Box::new(plugin) as Box<dyn DynPlugin>);
                                     let binding = Arc::new(Binding {
@@ -302,6 +320,7 @@ impl DynPlugin for TemporaryMcp {
                                         view,
                                         ready: received,
                                         deadline: Mutex::new(Instant::now() + LEASE),
+                                        owner,
                                     });
                                     bindings.insert(input.binding_id, binding.clone());
                                     binding
@@ -381,6 +400,7 @@ struct BindingPlugin {
     lifecycle: Key<SessionLifecycle>,
     ready: watch::Sender<Option<Result<(), RpcError>>>,
     changed: Arc<Notify>,
+    owner: McpBindingOwner,
 }
 impl DynPlugin for BindingPlugin {
     fn name(&self) -> &str {
@@ -432,6 +452,7 @@ impl DynPlugin for BindingPlugin {
                 self.session,
                 registry.clone(),
             );
+            let owner = self.owner.clone();
             let files = self.files.clone();
             let session_id = self.session_id.clone();
             tasks.spawn(async move {
@@ -470,13 +491,21 @@ impl DynPlugin for BindingPlugin {
                                             .iter()
                                             .map(|tool| {
                                                 contribution(
-                                                    display_server,
                                                     id,
                                                     tool,
                                                     connection.clone(),
                                                     stop.clone(),
                                                     files.clone(),
                                                     session_id.clone(),
+                                                    McpToolProvenance {
+                                                        origin: McpToolOrigin {
+                                                            source: McpToolSource::Temporary,
+                                                            server: display_server.clone(),
+                                                            tool: tool.name.clone(),
+                                                            owner: None,
+                                                        },
+                                                        owner: Some(owner.clone()),
+                                                    },
                                                 )
                                             })
                                             .collect(),
