@@ -2208,7 +2208,7 @@ export interface Dispatcher {
   /**
    * [`Self::subscribe`] in data form, for parts in other languages: the
    * calling row's `ctx`, owned keys, and a handler taking the committed
-   * event by value whose failure is the subscriber's handler failure.
+   * event whose failure is the subscriber's handler failure.
    * @throws {AgentErrorThrown}
    */
   listen(name: string, keys: string[], handler: (arg0: import('./plugin.js').BranchEvent) => void | Promise<void>): Promise<void>
