@@ -4635,7 +4635,7 @@ fn drop_timeline_rows(
             else {
                 return Ok(None);
             };
-            if deleted < 256 {
+            if deleted == 0 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
