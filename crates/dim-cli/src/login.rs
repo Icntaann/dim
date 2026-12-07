@@ -462,6 +462,23 @@ pub async fn account(client: &mut Client, provider_id: &str) -> Result<i32> {
     Ok(0)
 }
 
+pub(crate) fn logout_guidance(namespace: &str, reply: &Value) -> Option<String> {
+    match namespace {
+        GOOGLE_NAMESPACE => Some(
+            "To revoke Dim's access at Google, remove Dim from your Google Account connections."
+                .into(),
+        ),
+        CHATGPT_NAMESPACE
+            if reply.get("revocationConfirmed").and_then(Value::as_bool) == Some(false) =>
+        {
+            Some(format!(
+                "OpenAI did not confirm revocation. Disconnect Dim at {CHATGPT_USAGE}."
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// `dimcode logout PROVIDER`: sign the described account out.
 pub async fn logout(client: &mut Client, provider_id: &str) -> Result<i32> {
     let provider = described_account(client, provider_id).await?;
@@ -473,10 +490,8 @@ pub async fn logout(client: &mut Client, provider_id: &str) -> Result<i32> {
         .rpc(&method, target(&provider.namespace, provider_id))
         .await?;
     println!("Signed out.");
-    if provider.namespace == CHATGPT_NAMESPACE
-        && response.get("revocationConfirmed").and_then(Value::as_bool) == Some(false)
-    {
-        eprintln!("OpenAI did not confirm revocation. Disconnect Dim at {CHATGPT_USAGE}.");
+    if let Some(guidance) = logout_guidance(&provider.namespace, &response) {
+        eprintln!("{guidance}");
     }
     Ok(0)
 }

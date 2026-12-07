@@ -2932,17 +2932,10 @@ impl Worker {
                     self.clear_account_expiration();
                 }
                 self.send(Update::Notice(match result {
-                    Ok(reply)
-                        if target.namespace == crate::login::CHATGPT_NAMESPACE
-                            && reply.get("revocationConfirmed").and_then(Value::as_bool)
-                                == Some(false) =>
-                    {
-                        format!(
-                            "Signed out. OpenAI did not confirm revocation. Disconnect Dim at {}.",
-                            crate::login::CHATGPT_USAGE
-                        )
-                    }
-                    Ok(_) => "Signed out.".into(),
+                    Ok(reply) => match crate::login::logout_guidance(&target.namespace, &reply) {
+                        Some(guidance) => format!("Signed out. {guidance}"),
+                        None => "Signed out.".into(),
+                    },
                     Err(error) => format!("Sign-out failed: {error}"),
                 }));
                 if target.namespace == ACCOUNT_NAMESPACE {

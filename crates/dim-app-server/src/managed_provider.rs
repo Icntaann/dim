@@ -446,6 +446,24 @@ fn retired() -> ManagedProviderError {
     }
 }
 impl ManagedProviders {
+    #[cfg(test)]
+    pub(crate) fn for_google_account(google: Arc<managed_oauth::Service>) -> Self {
+        Self::new(None, Some(google))
+    }
+
+    fn new(
+        chatgpt: Option<(u64, Arc<chatgpt::ChatGpt>)>,
+        google: Option<Arc<managed_oauth::Service>>,
+    ) -> Self {
+        Self {
+            provider: Mutex::new(None),
+            chatgpt,
+            google,
+            stop: CancellationToken::new(),
+            usable: watch::Sender::new(false),
+        }
+    }
+
     /// The account availability the bound provider's watch last reported.
     /// Without a binding it is `false`.
     pub fn usable(&self) -> bool {
@@ -1025,13 +1043,7 @@ impl DynPlugin for ManagedProvidersPlugin {
                 }
                 _ => None,
             };
-            let service = Arc::new(ManagedProviders {
-                provider: Mutex::new(None),
-                chatgpt,
-                google,
-                stop: CancellationToken::new(),
-                usable: watch::Sender::new(false),
-            });
+            let service = Arc::new(ManagedProviders::new(chatgpt, google));
             let owner = service.clone();
             ctx.effect(move || async move {
                 owner.stop.cancel();

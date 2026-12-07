@@ -1,4 +1,3 @@
-use super::super::CredentialLease;
 use super::*;
 use axum::{
     Json, Router,
@@ -13,10 +12,8 @@ use dim_agent_capabilities::{
     adapters::MockTools,
     file_storage::{FileStorage, FileStoragePlugin},
     host::{
-        CredentialRecoveryPhase, CredentialRejection, HostError, HostErrorKind,
-        HttpModelConnection, ModelChunk, ModelConnection, ModelHost, ModelProtocol,
-        ModelStopReason, ModelStream, RecoverModelConnection, RecoveredModelConnection,
-        ResolvedModelConnection, ToolDriver, ToolExecutionContext,
+        HostError, HostErrorKind, ModelChunk, ModelConnection, ModelHost, ModelProtocol,
+        ModelStopReason, ModelStream, ProviderConnectionResolver, ToolDriver, ToolExecutionContext,
     },
     model_provider::{RecoveryContext, RetryObserver, invoke_with_recovery},
 };
@@ -319,6 +316,9 @@ async fn plan(
             plan_refusal()
         };
     }
+    if prompt.contains("ineligible account") {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":{"code":403,"message":"plan eligibility denied","status":"PERMISSION_DENIED"}}))).into_response();
+    }
     if prompt.contains("reject after renewal") {
         return plan_refusal();
     }
@@ -370,83 +370,26 @@ fn consume_turn<'a>(
     })
 }
 
-fn plan_connection(lease: &CredentialLease) -> ModelConnection {
-    ModelConnection::Http(HttpModelConnection {
-        protocol: ModelProtocol::Gemini,
-        base_url: lease.relay_base_url.clone(),
-        headers: HashMap::new(),
-        network: Default::default(),
-        bearer: Some(lease.bearer().into()),
-        api_key: None,
-        preset: Some("google-ai-ultra".into()),
-    })
-}
-
-struct PlanRecovery {
-    service: Arc<Service>,
-    lease: CredentialLease,
-}
-
-/// The product's rejection rule for a managed OAuth credential: the first 401
-/// refreshes once, a rejection after that refresh is terminal.
-impl RecoverModelConnection for PlanRecovery {
-    fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection {
-        if !matches!(
-            error,
-            HostError::Failed {
-                kind: HostErrorKind::Http {
-                    status: Some(401),
-                    ..
-                },
-                ..
-            }
-        ) {
-            return CredentialRejection::Unrelated;
-        }
-        match phase {
-            CredentialRecoveryPhase::Initial => CredentialRejection::Recoverable,
-            CredentialRecoveryPhase::Recovered => CredentialRejection::Terminal,
-        }
-    }
-    fn recover(
-        &self,
-        cancel: CancellationToken,
-    ) -> dim_agent_capabilities::host::HostFuture<'_, RecoveredModelConnection> {
-        let service = self.service.clone();
-        let rejected = self.lease.clone();
-        Box::pin(async move {
-            let lease = service
-                .credential(Some(&rejected), &cancel)
-                .await
-                .map_err(|error| HostError::failed(error.to_string()))?;
-            Ok(RecoveredModelConnection {
-                connection: plan_connection(&lease),
-                recovery: Arc::new(Self { service, lease }),
-            })
-        })
-    }
-    fn finish_rejected(
-        &self,
-        cancel: CancellationToken,
-    ) -> dim_agent_capabilities::host::HostFuture<'_, ()> {
-        let service = self.service.clone();
-        let lease = self.lease.clone();
-        Box::pin(async move {
-            service
-                .finish_rejected(&lease, &cancel)
-                .await
-                .map_err(|error| HostError::failed(error.to_string()))
-        })
-    }
-}
-
 async fn run_turn(
     host: &ModelHost,
+    resolver: &ProviderConnectionResolver,
+    base: &Url,
     request: ModelRequest,
-    resolved: ResolvedModelConnection,
     cancel: &CancellationToken,
 ) -> std::result::Result<Turn, HostError> {
     let request = Arc::new(request);
+    let resolved = resolver.0.resolve(request.clone(), cancel.clone()).await?;
+    let ModelConnection::Http(http) = &resolved.connection else {
+        panic!("expected HTTP plan connection")
+    };
+    assert_eq!(
+        http.base_url.trim_end_matches('/'),
+        base.join("/v1beta").unwrap().as_str()
+    );
+    assert_eq!(http.protocol, ModelProtocol::Gemini);
+    assert_eq!(http.preset.as_deref(), Some(ID));
+    assert!(http.bearer.is_some() && http.api_key.is_none());
+    assert!(resolved.recovery.is_some());
     let mut turn = Turn::default();
     invoke_with_recovery(
         host,
@@ -546,18 +489,54 @@ async fn google_ultra_plan_entry_tool_turn_renewal_and_rejection_have_no_paid_fa
     let account = service.google_status(&cancel).await.unwrap();
     assert_eq!(account.account.as_ref().unwrap().subject, "user-subject");
 
-    let models = super::models();
+    let catalog = crate::catalog();
+    let build = rutis_loader::resolve::Build::default();
+    let names = dim_agent_runtime::Names::copy(&catalog, &build);
+    root.provide_at(
+        crate::managed_provider::owner_key(),
+        Arc::new(crate::managed_provider::ManagedProviders::for_google_account(service.clone())),
+    )
+    .unwrap();
+    root.plugin(crate::methods::ManagementMethodsPlugin::typed(&catalog).unwrap())
+        .await
+        .unwrap();
+    root.plugin(crate::codex_oauth::OpenAICodexOAuthPlugin::new(&names, 0).unwrap())
+        .await
+        .unwrap();
+    root.plugin(crate::grok_oauth::GrokOAuthPlugin::new(&names, 0).unwrap())
+        .await
+        .unwrap();
+    root.plugin(crate::storage::SqliteStoragePlugin::new(
+        home.path().join("native.sqlite"),
+    ))
+    .await
+    .unwrap();
+    root.plugin(AimuxPlugin::default()).await.unwrap();
+    root.plugin(crate::provider::ProviderPlugin::new(&names).unwrap())
+        .await
+        .unwrap();
+    let host = root.get::<ModelHost>().unwrap();
+    let resolver = root.get::<ProviderConnectionResolver>().unwrap();
+    let provider = root.get::<crate::provider::ProviderService>().unwrap();
+    let models = provider.refresh(ID.into(), &cancel).await.unwrap();
     let model_id = models
+        .models
         .first()
         .expect("the plan account lists a model")
-        .entry
-        .model_id
+        .id
         .clone();
-    let model_root = Ctx::root().unwrap();
-    model_root.plugin(AimuxPlugin::default()).await.unwrap();
-    let host = model_root.get::<ModelHost>().unwrap();
-    let lease = service.credential(None, &cancel).await.unwrap();
-    assert_eq!(lease.bearer(), "access");
+    let selection = provider
+        .configuration(
+            Some(dim_agent_types::ModelId {
+                provider_id: ID.into(),
+                model_id: model_id.clone(),
+            }),
+            None,
+            Default::default(),
+            &cancel,
+        )
+        .await
+        .unwrap();
 
     let request = |text: &str| {
         let mut request = ModelRequest::new(
@@ -566,15 +545,8 @@ async fn google_ultra_plan_entry_tool_turn_renewal_and_rejection_have_no_paid_fa
             vec![Message::text(Role::User, text)],
         );
         request.tools = Some(MockTools.definitions().into());
+        request.capability_snapshot = selection.capability_snapshot.clone();
         request
-    };
-    let resolved = |lease: &CredentialLease| ResolvedModelConnection {
-        connection: plan_connection(lease),
-        failure_policy: None,
-        recovery: Some(Arc::new(PlanRecovery {
-            service: service.clone(),
-            lease: lease.clone(),
-        })),
     };
 
     // The signed-in account runs an ordinary coding turn: the plan model asks
@@ -582,8 +554,9 @@ async fn google_ultra_plan_entry_tool_turn_renewal_and_rejection_have_no_paid_fa
     // route.
     let first = run_turn(
         &host,
+        &resolver,
+        &base,
         request("use the echo tool"),
-        resolved(&lease),
         &cancel,
     )
     .await
@@ -632,7 +605,8 @@ async fn google_ultra_plan_entry_tool_turn_renewal_and_rejection_have_no_paid_fa
         ],
     );
     second.tools = Some(MockTools.definitions().into());
-    let tool_turn = run_turn(&host, second, resolved(&lease), &cancel)
+    second.capability_snapshot = selection.capability_snapshot.clone();
+    let tool_turn = run_turn(&host, &resolver, &base, second, &cancel)
         .await
         .unwrap();
     assert_eq!(tool_turn.text, "tool result: synthetic-tool-input");
@@ -642,22 +616,42 @@ async fn google_ultra_plan_entry_tool_turn_renewal_and_rejection_have_no_paid_fa
     // continues on the renewed bearer, without any paid route.
     let renewed_turn = run_turn(
         &host,
+        &resolver,
+        &base,
         request("continue after renewal"),
-        resolved(&lease),
         &cancel,
     )
     .await
     .unwrap();
     assert_eq!(renewed_turn.text, "renewed answer");
     assert_eq!(grant.lock().unwrap().refreshes, 1);
-    // A rejection after the refresh is terminal: it clears the stored
-    // account and never falls back to another transport.
-    let renewed = service.credential(None, &cancel).await.unwrap();
-    assert_eq!(renewed.bearer(), "renewed");
+    let denied = run_turn(
+        &host,
+        &resolver,
+        &base,
+        request("ineligible account"),
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        &denied,
+        HostError::Failed {
+            kind: HostErrorKind::Http {
+                status: Some(403),
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(denied.to_string().contains("plan eligibility denied"));
+    assert_eq!(grant.lock().unwrap().refreshes, 1);
+    // A second 401 after refresh is terminal and clears the local account.
     let error = run_turn(
         &host,
+        &resolver,
+        &base,
         request("reject after renewal"),
-        resolved(&renewed),
         &cancel,
     )
     .await
@@ -695,8 +689,11 @@ async fn google_ultra_plan_entry_tool_turn_renewal_and_rejection_have_no_paid_fa
 
     {
         let relay = relay.lock().unwrap();
-        assert_eq!(relay.requests.len(), 6, "one plan request per attempt");
-        assert!(relay.fallback.is_empty(), "no paid route was contacted");
+        assert_eq!(relay.requests.len(), 7, "one plan request per attempt");
+        assert!(
+            relay.fallback.is_empty(),
+            "only the plan endpoint was contacted on the fixture origin"
+        );
         for (headers, body) in &relay.requests {
             assert!(!headers.contains_key("x-goog-api-key"));
             assert_eq!(body["store"], false);
@@ -713,11 +710,11 @@ async fn google_ultra_plan_entry_tool_turn_renewal_and_rejection_have_no_paid_fa
                     .to_owned()
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            sent,
-            [
-                "access", "access", "access", "renewed", "renewed", "renewed"
-            ]
+        assert!(
+            sent.iter().map(String::as_str).eq([
+                "access", "access", "access", "renewed", "renewed", "renewed", "renewed"
+            ]),
+            "each attempt must use the expected synthetic plan credential"
         );
     }
 
