@@ -524,8 +524,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Generate report" => "生成报告",
         "Refresh report plan" => "更新报告预览",
         "Prepare report again" => "重新准备报告",
-        "Email purpose · affects the email text only, not the saved ZIP" => {
-            "邮件用途 · 只影响邮件正文，不改变保存的 ZIP"
+        "Not the saved ZIP · the email purpose affects the email text only" => {
+            "不改变保存的 ZIP · 邮件用途只影响邮件正文"
         }
         "[x] Sensitive values are redacted" => "[x] 信息已脱敏",
         "[ ] Sensitive values are not redacted" => "[ ] 信息未脱敏，可能包含敏感内容",
@@ -538,8 +538,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] 不包含错误码",
         "[x] Omit correlation IDs" => "[x] 不包含关联 ID",
         "[ ] Omit correlation IDs" => "[ ] 不包含关联 ID",
-        "Generate report and save it locally" => "生成报告并保存到本地",
-        "Generate report, save it, and open an email draft" => "生成报告并保存，打开邮件草稿",
+        "Save the report ZIP locally" => "保存报告 ZIP 到本地",
+        "Open an email draft (saves the ZIP first)" => "保存 ZIP 并打开邮件草稿",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "包含应用版本、系统信息和会话诊断信息，以及可用的最近活动记录。"
         }

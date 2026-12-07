@@ -884,8 +884,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc voltar · ↑↓ PgUp PgDn rolar · Home/End saltar"
         }
-        "Email purpose · affects the email text only, not the saved ZIP" => {
-            "Finalidade do e-mail · afeta apenas o texto do e-mail, não o ZIP salvo"
+        "Not the saved ZIP · the email purpose affects the email text only" => {
+            "Não é o ZIP salvo · a finalidade do e-mail afeta só o texto do e-mail"
         }
         "[x] Sensitive values are redacted" => "[x] Os valores sensíveis estão ocultos",
         "[ ] Sensitive values are not redacted" => "[ ] Os valores sensíveis não estão ocultos",
@@ -898,9 +898,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] Omitir códigos de erro",
         "[x] Omit correlation IDs" => "[x] Omitir IDs de correlação",
         "[ ] Omit correlation IDs" => "[ ] Omitir IDs de correlação",
-        "Generate report and save it locally" => "Gerar o relatório e salvá-lo localmente",
-        "Generate report, save it, and open an email draft" => {
-            "Gerar o relatório, salvá-lo e abrir um rascunho de e-mail"
+        "Save the report ZIP locally" => "Salvar o ZIP do relatório localmente",
+        "Open an email draft (saves the ZIP first)" => {
+            "Abrir um rascunho de e-mail (salva o ZIP antes)"
         }
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "Inclui versão do app, sistema, diagnósticos da sessão e atividade recente quando disponível."

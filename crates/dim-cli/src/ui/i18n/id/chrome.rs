@@ -868,8 +868,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc kembali · ↑↓ PgUp PgDn gulir · Home/End lompat"
         }
-        "Email purpose · affects the email text only, not the saved ZIP" => {
-            "Tujuan email · hanya memengaruhi teks email, bukan ZIP yang disimpan"
+        "Not the saved ZIP · the email purpose affects the email text only" => {
+            "Bukan ZIP yang disimpan · tujuan email hanya memengaruhi teks email"
         }
         "[x] Sensitive values are redacted" => "[x] Nilai sensitif telah disamarkan",
         "[ ] Sensitive values are not redacted" => "[ ] Nilai sensitif tidak disamarkan",
@@ -884,10 +884,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] Tanpa kode galat",
         "[x] Omit correlation IDs" => "[x] Tanpa ID korelasi",
         "[ ] Omit correlation IDs" => "[ ] Tanpa ID korelasi",
-        "Generate report and save it locally" => "Buat laporan dan simpan secara lokal",
-        "Generate report, save it, and open an email draft" => {
-            "Buat laporan, simpan, dan buka draf email"
-        }
+        "Save the report ZIP locally" => "Simpan ZIP laporan secara lokal",
+        "Open an email draft (saves the ZIP first)" => "Buka draf email (ZIP disimpan lebih dulu)",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "Berisi versi aplikasi, info sistem, diagnostik sesi, dan aktivitas terbaru jika tersedia."
         }

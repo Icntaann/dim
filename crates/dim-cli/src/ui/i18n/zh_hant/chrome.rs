@@ -788,8 +788,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "This report contains error diagnostics only; session text is unavailable." => {
             "報告只含錯誤診斷資訊；無法讀取工作階段內容。"
         }
-        "Email purpose · affects the email text only, not the saved ZIP" => {
-            "郵件用途 · 只影響郵件正文，不改變儲存的 ZIP"
+        "Not the saved ZIP · the email purpose affects the email text only" => {
+            "不改變儲存的 ZIP · 郵件用途只影響郵件正文"
         }
         "[x] Sensitive values are redacted" => "[x] 資訊已遮蔽",
         "[ ] Sensitive values are not redacted" => "[ ] 資訊未遮蔽，可能包含敏感內容",
@@ -802,8 +802,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] 不包含錯誤碼",
         "[x] Omit correlation IDs" => "[x] 不包含關聯 ID",
         "[ ] Omit correlation IDs" => "[ ] 不包含關聯 ID",
-        "Generate report and save it locally" => "產生報告並儲存到本機",
-        "Generate report, save it, and open an email draft" => "產生報告並儲存，開啟郵件草稿",
+        "Save the report ZIP locally" => "儲存報告 ZIP 到本機",
+        "Open an email draft (saves the ZIP first)" => "儲存 ZIP 並開啟郵件草稿",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "包含應用程式版本、系統資訊和工作階段診斷資訊，以及可用的最近活動記錄。"
         }

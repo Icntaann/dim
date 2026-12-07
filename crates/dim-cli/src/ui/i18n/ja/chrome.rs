@@ -850,8 +850,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc 戻る · ↑↓ PgUp PgDn スクロール · Home/End 移動"
         }
-        "Email purpose · affects the email text only, not the saved ZIP" => {
-            "メールの用途 · 保存された ZIP ではなくメール文にのみ反映されます"
+        "Not the saved ZIP · the email purpose affects the email text only" => {
+            "保存する ZIP は対象外 · メールの用途はメール文にのみ反映"
         }
         "[x] Sensitive values are redacted" => "[x] 機密値は秘匿済みです",
         "[ ] Sensitive values are not redacted" => "[ ] 機密値は秘匿されていません",
@@ -864,10 +864,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] エラーコードを省く",
         "[x] Omit correlation IDs" => "[x] 相関 ID を省く",
         "[ ] Omit correlation IDs" => "[ ] 相関 ID を省く",
-        "Generate report and save it locally" => "レポートを生成してローカルに保存",
-        "Generate report, save it, and open an email draft" => {
-            "レポートを生成して保存し、メール下書きを開く"
-        }
+        "Save the report ZIP locally" => "レポートの ZIP をローカルに保存",
+        "Open an email draft (saves the ZIP first)" => "メール下書きを開く（先に ZIP を保存）",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "アプリのバージョン、システム情報、セッション診断を含みます。最近のアクティビティは取得できた場合に含まれます。"
         }

@@ -828,8 +828,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc 뒤로 · ↑↓ PgUp PgDn 스크롤 · Home/End 이동"
         }
-        "Email purpose · affects the email text only, not the saved ZIP" => {
-            "메일 용도 · 저장된 ZIP이 아닌 메일 본문에만 적용됩니다"
+        "Not the saved ZIP · the email purpose affects the email text only" => {
+            "저장된 ZIP가 아님 · 메일 용도는 메일 본문에만 적용"
         }
         "[x] Sensitive values are redacted" => "[x] 민감한 값이 가려져 있습니다",
         "[ ] Sensitive values are not redacted" => "[ ] 민감한 값이 가려져 있지 않습니다",
@@ -842,10 +842,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] 오류 코드 생략",
         "[x] Omit correlation IDs" => "[x] 상관 ID 생략",
         "[ ] Omit correlation IDs" => "[ ] 상관 ID 생략",
-        "Generate report and save it locally" => "보고서를 생성하여 로컬에 저장",
-        "Generate report, save it, and open an email draft" => {
-            "보고서를 생성하고 저장한 뒤 메일 초안 열기"
-        }
+        "Save the report ZIP locally" => "보고서 ZIP을 로컬에 저장",
+        "Open an email draft (saves the ZIP first)" => "메일 초안 열기 (먼저 ZIP 저장)",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "앱 버전, 시스템 정보, 세션 진단 정보를 포함합니다. 최근 활동은 캡처된 경우에 포함됩니다."
         }
