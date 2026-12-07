@@ -8,13 +8,15 @@ v59 是一条**只升标记**的格式决定 `(58, &[])`：不建表、不改列
 
 **验证。** `storage_flow` 核对 v57 库经 v58 与 v59 两个标记步升到 v59 后结构与标记不变、业务行逐行不变，并核对高于 v59 的标记在准入时拒读；`branch_contract` 钉住无 title 的事件序列化字节不变、显式 null 被拒；`transport_flow` 核对重启后无 title 的历史线由 prompt 首行命名。
 
+PostgreSQL 侧对应 `3→4`：新增 `timeline_branches.title BYTEA` 与约束，按已存的 `branch/create` 分批回填，事务内最后才写版本（[PostgreSQL Session 存储](postgres-session-storage.md)）。
+
 ## #1835 v58：provider web search 的事件与字段
 
 v58 是格式决定 `(57, &[])`：不建表、不改列、不扫业务表、不迁移数据，启动时在既有的原生准入事务里只重写 `agent_store_format` 那一行。
 
 新增两个事件种类 `step/provider-tool`、`step/source`，以及 `input/message` 的 `web_search`、`step/model-content` 的 `response_output` 两个可选字段；`response_output` 也随折叠后的助手消息进入 `context/prepare`、`model/call` 的严格记录。v57 的 daemon 解不出这些形状，而启动不解码已存事件，所以它会接受带这些行的库，然后在恢复或实时回放第一次解码时失败；升一次标记让它在打开时干净拒绝并保留数据。降级是单向的：v57 及更早的程序拒读 v58。
 
-`timeline_events`、`timeline_content`、`timeline_snapshots` 与 `session_catalog` 的形状都不变；已有事件原样保留。导出信封仍为 v1，头部按读取时的格式写 `store_format: 58`。PostgreSQL 对应 `1→2`，同样只重写 `dim_store_format` 的版本列并在事务内保留 `store_id` 与全部行。
+`timeline_events`、`timeline_content`、`timeline_snapshots` 与 `session_catalog` 的形状都不变；已有事件原样保留。导出信封仍为 v1，头部按读取时的格式写 `store_format: 58`。PostgreSQL 侧不再有独立的标记步：#2614 把格式 1 和 2 都送进同一个请求去重迁移并写到 3，保留 `store_id` 与全部行（[PostgreSQL Session 存储](postgres-session-storage.md)）。
 
 ## #2417 v57：sessions.launch 幂等键
 
