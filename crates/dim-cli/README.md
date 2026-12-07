@@ -610,8 +610,7 @@ quoted, as in `--param 'label="true"'`. The mask is itself an input file, and `p
 it. `--model PROVIDER/MODEL` picks the model; without it the daemon resolves the operation default.
 
 Every input is read from the local file system, which is the daemon's own: the submission sends
-them all inline when the whole set fits 8 MiB and all by their canonical `node_path` above it. The
-media type comes from the extension; an operation that does not accept it is the daemon's
+them all by their canonical `node_path`. The media type comes from the extension; an operation that does not accept it is the daemon's
 `invalid_input`, not a second rule here. The command then waits over `modality.task.wait`, drawing
 progress on stderr only when stderr is a terminal, and writes the result files to `--out`, a
 directory that defaults to `.` and is created when missing. It never replaces an existing file:
