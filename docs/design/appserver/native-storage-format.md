@@ -10,7 +10,7 @@ v60 是一条**纯增量、零旧行改写**的格式决定 `(59, &[])`（对应
   - 读取时校验 `kind` 与摘要，并拒绝同时出现内联字段与引用的损坏记录；FTS 重建（`text::row_through`）在索引携带 `response_output` 引用的事件前先还原完整 `data`，属性查询同步支持 `data.request.capabilitySnapshot` 与 `data.response_output` 的内联存在性判断与按需投影。
 - **统一可达性与回收**：`reclaim` 与 `fork` 共用同一行根收集（`WireEvent.refs`、`WireEvent.response_output`、`WireEvent.changes` 及全部 `trace` 草稿）、数组定位器解析与递归闭包（沿 `'node'` 行的 `$.parent` 与 `$.response_output`），并沿全部直接边与子边保留预期 `kind`；`reclaim::assert_held` 在删除前校验全部可达内容行存在、预期 `kind` 匹配、摘要完好与 `'node'` 结构合法，离线回收 `CANDIDATE_KINDS` 覆盖 `'node'`、`'message'`、`'tools'`、`'system'`、`'capability-snapshot'`、`'response-output'`（不回收 `'array-element'`）。
 - **列头检查点锚点**：`latest_snapshot` 直接按 `timeline_events` 列头 `(session_id, branch_id, sequence, event_id)` 确认锚点，不再解析 `e.body` 的 JSON 字段。
-- **兼容与降级**：v59 及更早的 daemon 严格拒绝未知字段（`refs.capability_snapshot`、`WireEvent.response_output`、`Node.response_output`），升到 v60 让旧程序在打开时干净拒绝并保留数据；降级是单向的。导出信封仍为 v1，头部写 `store_format: 60`。`--import-postgres` 继续只读支持 v57–v60，PostgreSQL 物理格式保持独立不变。
+- **兼容与降级**：v59 及更早的 daemon 在启动准入时直接拒绝 v60 格式标记并保留原库数据（避免启动接受后在首次解码 `refs.capability_snapshot`、`WireEvent.response_output`、`Node.response_output` 等新字段时因未知字段失败）；降级是单向的。导出信封仍为 v1，头部写 `store_format: 60`。`--import-postgres` 继续只读支持 v57–v60，PostgreSQL 物理格式保持独立不变。
 
 **验证。** `storage_flow` 核对 v59→v60 零改写原地升级与历史内联行可读性、`capability-snapshot` 与 `response-output` 去重及 1024 B 阈值、属性查询与 FTS 召回、统一可达性下的 `vacuum`/`fork`/源删除/损坏拒绝闭环，以及 `latest_snapshot` 列头锚点与 `HistoryRenderer::context` 快照命中；`postgres_import` 同步验收 v57–v60 范围门禁。
 
