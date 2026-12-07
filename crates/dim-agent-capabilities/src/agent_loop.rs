@@ -1981,7 +1981,7 @@ impl DynPlugin for LoopPlugin {
                     }),
                     Arc::new(move |event| {
                         let owner = owner.clone();
-                        Box::pin(async move { owner.on_event(Arc::new(event)) })
+                        Box::pin(async move { owner.on_event(event) })
                     }),
                 )
                 .await?;
