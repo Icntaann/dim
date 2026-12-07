@@ -154,6 +154,7 @@ async fn the_product_assembly_passes_the_assembly_check() {
                 source: BranchSource::Host {
                     operation_id: "check".into(),
                 },
+                title: None,
             },
         )
         .await

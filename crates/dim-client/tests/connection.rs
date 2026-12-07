@@ -213,6 +213,76 @@ fn conversation_windows_keep_atomic_pages_and_their_raw_cursors() {
     assert_eq!(summary.take().len(), 1);
 }
 
+#[test]
+fn a_branch_entry_reads_an_optional_title_and_refuses_a_non_string() {
+    let titled: dim_client::wire::BranchEntry = serde_json::from_value(json!({
+        "branchId":"b-7c","parentBranchId":"main","branchPoint":3,"createEvent":8,
+        "state":"open","head":9,"purpose":null,"cutMessages":null,"end":null,
+        "title":"ci watch"
+    }))
+    .unwrap();
+    assert_eq!(titled.title.as_deref(), Some("ci watch"));
+    let older: dim_client::wire::BranchEntry = serde_json::from_value(json!({
+        "branchId":"b-7c","parentBranchId":"main","branchPoint":3,"createEvent":8,
+        "state":"open","head":9,"purpose":null,"cutMessages":null,"end":null
+    }))
+    .unwrap();
+    assert_eq!(older.title, None, "a server older than the field has none");
+    assert!(
+        serde_json::from_value::<dim_client::wire::BranchEntry>(json!({
+            "branchId":"b-7c","parentBranchId":"main","branchPoint":3,"createEvent":8,
+            "state":"open","head":9,"purpose":null,"cutMessages":null,"end":null,
+            "title":7
+        }))
+        .is_err(),
+        "a malformed title is a protocol error"
+    );
+}
+
+#[test]
+fn a_branch_create_reads_the_lines_title_from_the_event_envelope() {
+    let mut framed = json!({
+        "id":"create","sequence":9,"create_at":1_000,
+        "type":"branch","name":"create","title":"ci watch",
+        "data":{
+            "at":{"kind":"create"},
+            "source":{"kind":"host","operation_id":"host"},
+            "branch":"b-7c","prompt":"watch the tests\nreport once"
+        }
+    });
+    let event: dim_client::wire::Event = serde_json::from_value(framed.clone()).unwrap();
+    let dim_client::wire::EventContent::BranchCreate(data) = event.content else {
+        panic!("a branch creation");
+    };
+    assert_eq!(data.prompt, "watch the tests\nreport once");
+    assert_eq!(data.title.as_deref(), Some("ci watch"));
+
+    framed["title"] = json!(7);
+    assert!(
+        serde_json::from_value::<dim_client::wire::Event>(framed).is_err(),
+        "a malformed envelope title is a protocol error"
+    );
+
+    let older = json!({
+        "id":"create","sequence":9,"create_at":1_000,
+        "type":"branch","name":"create",
+        "data":{
+            "at":{"kind":"create"},
+            "source":{"kind":"host","operation_id":"host"},
+            "branch":"b-7c","prompt":"work","title":"ci watch"
+        }
+    });
+    let event: dim_client::wire::Event = serde_json::from_value(older).unwrap();
+    let dim_client::wire::EventContent::BranchCreate(data) = event.content else {
+        panic!("a branch creation");
+    };
+    assert_eq!(
+        data.title.as_deref(),
+        Some("ci watch"),
+        "a server that predates the envelope field still names the line"
+    );
+}
+
 #[tokio::test]
 async fn a_hello_with_features_falls_back_once_for_an_older_daemon() {
     let home = tempfile::tempdir_in("/tmp").unwrap();

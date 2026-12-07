@@ -1219,6 +1219,7 @@ impl Env {
                 BranchOptions {
                     prompt: prompt.into(),
                     source,
+                    title: None,
                 },
                 dim_agent_capabilities::timeline_tree::never_cancelled(),
             )

@@ -2009,6 +2009,7 @@ impl Owner {
             source: BranchSource::Host {
                 operation_id: fold::evaluation_operation(after),
             },
+            title: None,
         };
         let created = self
             .tree

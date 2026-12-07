@@ -256,6 +256,7 @@ async fn e2_an_inherited_check_skips_unrelated_inputs() {
             },
             branch: "child".into(),
             prompt: "child work".into(),
+            title: None,
         }),
     );
     seed.append(
@@ -446,6 +447,7 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
                     source: BranchSource::Host {
                         operation_id: "r62-child".into(),
                     },
+                    title: None,
                 },
                 dim_agent_capabilities::timeline_tree::never_cancelled(),
             )
