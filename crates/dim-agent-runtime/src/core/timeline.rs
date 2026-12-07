@@ -680,6 +680,8 @@ impl Timeline {
         if let Err(error) = result {
             data.failure = Some(error.clone());
             let published = data.published;
+            data.allocated = published;
+            data.last_input_sequence = data.last_input_sequence.min(published);
             let reader_active = data.reader_active;
             data.hot
                 .retain(|r| reader_active && r.event.sequence <= published);
@@ -770,7 +772,11 @@ impl Timeline {
     /// sequence this branch has assigned.
     #[service(skip)]
     pub fn bound(&self, through: u64) -> Result<u64> {
-        if through > self.committed() {
+        let data = self.0.data.lock().unwrap();
+        if through > data.allocated {
+            if let Some(error) = self.failure_in(&data) {
+                return Err(error);
+            }
             return Err(AgentError::InvalidInput(format!(
                 "future timeline sequence {through}"
             )));
@@ -843,6 +849,14 @@ impl Timeline {
         }
         let mut scope = {
             let data = self.0.data.lock().unwrap();
+            if let Some(error) = self.failure_in(&data)
+                && (query.include_publishing
+                    || query
+                        .through
+                        .is_some_and(|through| through > data.published))
+            {
+                return Err(error);
+            }
             let visible = if query.include_publishing {
                 data.allocated
             } else {

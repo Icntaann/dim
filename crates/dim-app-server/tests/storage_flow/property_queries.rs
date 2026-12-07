@@ -3821,3 +3821,65 @@ async fn query_cursors_reject_changed_logical_scope_and_queries_in_both_stores()
     sqlite.close().await.unwrap();
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn incomplete_query_tails_are_rejected_in_sqlite_and_memory() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let sqlite = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    let records = vec![
+        record(
+            1,
+            EventKind::InputMessage(InputMessageData::text("a", None)),
+        ),
+        record(
+            2,
+            EventKind::InputMessage(InputMessageData::text("b", None)),
+        ),
+    ];
+    sqlite
+        .create_session("properties", &SessionConfig::default())
+        .await
+        .unwrap();
+    append(&sqlite, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .create_session("properties", &SessionConfig::default())
+        .await
+        .unwrap();
+    memory
+        .append(key("properties", "main"), records, Box::new(|r| r.unwrap()))
+        .unwrap();
+
+    let mut missing_tail = scope(3);
+    missing_tail.segments[0].stored_through = 2;
+    let mut gapped_tail = scope(4);
+    gapped_tail.segments[0].stored_through = 2;
+    gapped_tail.segments[0].tail = vec![Arc::new(AgentEvent {
+        id: "tail-4".into(),
+        sequence: 4,
+        create_at: 4,
+        tags: None,
+        parent_call_id: None,
+        kind: EventKind::InputMessage(InputMessageData::text("d", None)),
+    })];
+
+    let backends: [(&str, &dyn TimelineStore); 2] =
+        [("sqlite", sqlite.as_ref()), ("memory", &memory)];
+    for (name, store) in backends {
+        for bad_scope in [&missing_tail, &gapped_tail] {
+            let error = store
+                .query(bad_scope, &fields(&["id"]), Some(&page(10)))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, AgentError::Storage(message) if message == "incomplete Timeline query tail"),
+                "{name}: expected incomplete tail error, got {error}"
+            );
+        }
+    }
+    sqlite.close().await.unwrap();
+    db.close().await.unwrap();
+}

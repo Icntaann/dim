@@ -247,6 +247,7 @@ pub(super) async fn execute(
     page: Option<&QueryPage>,
 ) -> Result<QueryResult> {
     query.validate(page)?;
+    scope.validate_tails()?;
     let mut bindings = Bindings(Vec::new());
     let mut inputs = Vec::new();
     let mut filter = Predicate::all(true);

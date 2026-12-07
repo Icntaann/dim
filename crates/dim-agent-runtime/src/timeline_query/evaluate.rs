@@ -640,6 +640,7 @@ pub fn evaluate_timeline_query<'a>(
             "incomplete Timeline query scope".into(),
         ));
     }
+    scope.validate_tails()?;
     let binding = scope.query_binding(query)?;
     if page
         .and_then(|p| p.after.as_ref())

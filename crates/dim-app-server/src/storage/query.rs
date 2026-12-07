@@ -3014,6 +3014,7 @@ pub(super) fn execute(
     #[cfg(feature = "testing")] statistics: &Statistics,
 ) -> Result<QueryResult> {
     cancelled(cancel)?;
+    scope.validate_tails()?;
     for segment in &scope.segments {
         let stored: i64 = connection
             .query_row(
