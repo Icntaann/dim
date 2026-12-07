@@ -1,15 +1,17 @@
+pub(crate) mod google;
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::file_storage::{
-    Bytes, ClaimRequest, FileError, FileStorage, ReadRequest, ReleaseRequest, RootRef,
-    UpdateRequest,
+    Bytes, FileError, FileStorage, ReadRequest, RootRef, UpdateRequest,
 };
 use reqwest::{Client, StatusCode};
 use rutis::Ctx;
+use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::Future,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -22,6 +24,11 @@ use uuid::Uuid;
 const FRESH_MS: u64 = 30_000;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_ATTEMPTS: usize = 32;
+/// One credential file is shared by every managed provider instance in this
+/// process. The queue serializes their read, token request and write.
+static QUEUE: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+
 const AUTH_FILE: &str = "auth.json";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -140,6 +147,8 @@ struct Tokens {
     client_id: String,
     scope: String,
     relay_base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dpop: Option<google::ProofKey>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -225,23 +234,28 @@ struct Attempt {
     kind: AttemptKind,
 }
 enum AttemptKind {
-    Browser { state: String, verifier: String },
+    Browser {
+        state: String,
+        verifier: String,
+        redirect: Url,
+        nonce: Option<String>,
+    },
     Device,
 }
 
 pub struct Service {
     files: Arc<FileStorage>,
-    ctx: Ctx,
     root: usize,
     key: &'static str,
     state_key: &'static str,
     config: Config,
+    google_secret: Option<String>,
     client: OnceCell<Client>,
     #[cfg(feature = "testing")]
     fail_client_build: std::sync::atomic::AtomicBool,
     stopping: CancellationToken,
     attempts: Mutex<HashMap<Uuid, Attempt>>,
-    claims: std::sync::Mutex<HashSet<Uuid>>,
+    queue: Arc<tokio::sync::Mutex<()>>,
     tasks: TaskTracker,
     admission: std::sync::Mutex<()>,
 }
@@ -275,10 +289,6 @@ impl Service {
             }
         }
         self.tasks.wait().await;
-        let claims: Vec<_> = self.claims.lock().unwrap().drain().collect();
-        for claim_id in claims {
-            let _ = self.files.release(ReleaseRequest { claim_id }).await;
-        }
     }
     pub(crate) async fn status(self: &Arc<Self>, c: &CancellationToken) -> Result<AuthStatus> {
         self.owned(c, |s, c| async move { s.status_inner(&c).await })
@@ -288,8 +298,11 @@ impl Service {
         self: &Arc<Self>,
         c: &CancellationToken,
     ) -> Result<BrowserBegin> {
-        self.owned(c, |s, c| async move { s.begin_browser_inner(&c).await })
-            .await
+        self.owned(
+            c,
+            |s, c| async move { s.begin_browser_inner(None, &c).await },
+        )
+        .await
     }
     pub(crate) async fn complete_browser(
         self: &Arc<Self>,
@@ -327,14 +340,14 @@ impl Service {
     }
     pub(crate) async fn recover(self: &Arc<Self>, c: &CancellationToken) -> Result<()> {
         self.owned(c, |s, c| async move {
-            let claim = s.claim(&c).await?;
+            let _queue = s.acquire(&c).await?;
             let result = async {
                 let record = s.read(&c).await?;
-                s.refresh(claim, record, true, &c).await?;
+                s.refresh(record, true, &c).await?;
                 Ok(())
             }
             .await;
-            s.release(claim).await;
+            drop(_queue);
             result
         })
         .await
@@ -365,31 +378,33 @@ impl Service {
 impl Service {
     pub fn new(
         files: Arc<FileStorage>,
-        ctx: Ctx,
+        _ctx: Ctx,
         root: usize,
         key: &'static str,
         config: Config,
         production: &Config,
+        google_secret: Option<String>,
     ) -> Result<Arc<Self>> {
         config.validate(production)?;
         let state_key = match key {
             "openaiCodex" => "openaiCodexAccountState",
+            "googleAiUltra" if google_secret.is_some() => "googleAiUltraAccountState",
             "xaiGrokBuild" => "xaiGrokBuildAccountState",
             _ => return Err(OAuthError::Config("credential authority")),
         };
         Ok(Arc::new(Self {
             files,
-            ctx,
             root,
             key,
             state_key,
             config,
+            google_secret,
             client: OnceCell::new(),
             #[cfg(feature = "testing")]
             fail_client_build: std::sync::atomic::AtomicBool::new(false),
             stopping: CancellationToken::new(),
             attempts: Mutex::new(HashMap::new()),
-            claims: std::sync::Mutex::new(HashSet::new()),
+            queue: QUEUE.clone(),
             tasks: TaskTracker::new(),
             admission: std::sync::Mutex::new(()),
         }))
@@ -442,22 +457,16 @@ impl Service {
             .into_owned())
     }
 
-    /// Holds the account marker for this row; every write of the record runs
-    /// under it.
-    async fn claim(&self, cancel: &CancellationToken) -> Result<Uuid> {
-        let path = self.path().await?;
-        let claimed = tokio::select! {
-            _ = cancel.cancelled() => return Err(OAuthError::Closed),
-            claimed = self.files.claim(&self.ctx, ClaimRequest { path }) => claimed,
-        };
-        let claim_id = claimed?.claim_id;
-        self.claims.lock().unwrap().insert(claim_id);
-        Ok(claim_id)
-    }
-
-    async fn release(&self, claim_id: Uuid) {
-        self.claims.lock().unwrap().remove(&claim_id);
-        let _ = self.files.release(ReleaseRequest { claim_id }).await;
+    /// Serializes this service's reads, token requests and writes.
+    async fn acquire(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        tokio::select! {
+            _ = self.stopping.cancelled() => Err(OAuthError::Closed),
+            _ = cancel.cancelled() => Err(OAuthError::Closed),
+            guard = self.queue.clone().lock_owned() => Ok(guard),
+        }
     }
 
     /// Reads the current record; writes are atomic, so a fresh record needs
@@ -546,6 +555,12 @@ impl Service {
             .transpose()?;
         if let Some(tokens) = &tokens
             && (tokens.kind != "oauth"
+                || (self.google_secret.is_some()
+                    && (tokens.dpop.is_none()
+                        || !tokens
+                            .scope
+                            .split_ascii_whitespace()
+                            .any(|s| s == google::SCOPE)))
                 || tokens.access.trim().is_empty()
                 || tokens.access.chars().any(char::is_control)
                 || tokens.refresh.trim().is_empty()
@@ -572,7 +587,6 @@ impl Service {
     }
     async fn persist(
         &self,
-        claim_id: Uuid,
         record: Record,
         tokens: Option<&Tokens>,
         new_account: bool,
@@ -610,45 +624,52 @@ impl Service {
             serde_json::to_value(&state).map_err(|_| OAuthError::InvalidStore("account state"))?,
         );
         let path = self.path().await?;
-        let mut bytes = serde_json::to_vec_pretty(&Value::Object(doc))
-            .map_err(|_| OAuthError::InvalidStore("cannot encode"))?;
-        bytes.push(b'\n');
-        let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
+        let key = self.key;
+        let state_key = self.state_key;
+        let expected_own = (expected.get(key).cloned(), expected.get(state_key).cloned());
+        let next = doc;
+        let caller = Ctx::root().map_err(|_| OAuthError::Transient(None))?;
         match self
             .files
-            .update(
-                UpdateRequest {
-                    path,
-                    claim_id: Some(claim_id),
-                },
-                move |current| {
-                    let bytes = bytes.clone();
-                    let expected = expected.clone();
-                    Box::pin(async move {
-                        let current = match current {
-                            None => Map::new(),
-                            Some(data) => {
-                                let bytes = data.decode().map_err(|error| {
-                                    FileError::rejected("invalid", error.to_string())
-                                })?;
-                                serde_json::from_slice::<Value>(&bytes)
-                                    .ok()
-                                    .and_then(|value| value.as_object().cloned())
-                                    .ok_or_else(|| {
-                                        FileError::rejected("invalid", "invalid store")
-                                    })?
-                            }
-                        };
-                        if current != expected {
-                            return Err(FileError::rejected(
-                                "conflict",
-                                "the account record changed while signing in",
-                            ));
+            .update(&caller, UpdateRequest { path }, move |current| {
+                let next = next.clone();
+                let expected_own = expected_own.clone();
+                Box::pin(async move {
+                    let mut current = match current {
+                        None => Map::new(),
+                        Some(data) => {
+                            let bytes = data.decode().map_err(|error| {
+                                FileError::rejected("invalid", error.to_string())
+                            })?;
+                            serde_json::from_slice::<Value>(&bytes)
+                                .ok()
+                                .and_then(|value| value.as_object().cloned())
+                                .ok_or_else(|| FileError::rejected("invalid", "invalid store"))?
                         }
-                        Ok(bytes.lock().unwrap().take().map(Bytes::new))
-                    })
-                },
-            )
+                    };
+                    if (current.get(key).cloned(), current.get(state_key).cloned()) != expected_own
+                    {
+                        return Err(FileError::rejected(
+                            "conflict",
+                            "the account record changed while signing in",
+                        ));
+                    }
+                    for field in [key, state_key] {
+                        match next.get(field) {
+                            Some(value) => {
+                                current.insert(field.to_owned(), value.clone());
+                            }
+                            None => {
+                                current.remove(field);
+                            }
+                        }
+                    }
+                    let mut bytes = serde_json::to_vec_pretty(&Value::Object(current))
+                        .map_err(|_| FileError::rejected("invalid", "cannot encode"))?;
+                    bytes.push(b'\n');
+                    Ok(Some(Bytes::new(bytes)))
+                })
+            })
             .await
         {
             Ok(_) | Err(FileError::Unsynced { .. }) => Ok(state),
@@ -673,6 +694,7 @@ impl Service {
     }
     async fn begin_browser_inner(
         self: &Arc<Self>,
+        redirect: Option<Url>,
         cancel: &CancellationToken,
     ) -> Result<BrowserBegin> {
         let authorization = self
@@ -680,10 +702,8 @@ impl Service {
             .authorization
             .clone()
             .ok_or(OAuthError::Config("browser flow unavailable"))?;
-        let redirect = self
-            .config
-            .redirect
-            .clone()
+        let redirect = redirect
+            .or_else(|| self.config.redirect.clone())
             .ok_or(OAuthError::Config("redirect URI"))?;
         let (verifier, challenge) = pkce();
         let state = random();
@@ -698,10 +718,21 @@ impl Service {
             .append_pair("scope", &self.config.scope)
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256")
-            .append_pair("state", &state)
-            .append_pair("id_token_add_organizations", "true")
-            .append_pair("codex_cli_simplified_flow", "true")
-            .append_pair("originator", "codex_cli_rs");
+            .append_pair("state", &state);
+        let nonce = if self.google_secret.is_some() {
+            let nonce = random();
+            url.query_pairs_mut()
+                .append_pair("nonce", &nonce)
+                .append_pair("access_type", "offline")
+                .append_pair("prompt", "consent");
+            Some(nonce)
+        } else {
+            url.query_pairs_mut()
+                .append_pair("id_token_add_organizations", "true")
+                .append_pair("codex_cli_simplified_flow", "true")
+                .append_pair("originator", "codex_cli_rs");
+            None
+        };
         self.insert_attempt(
             id,
             Attempt {
@@ -710,7 +741,12 @@ impl Service {
                 cancel: CancellationToken::new(),
                 expires_at,
                 exchanging: false,
-                kind: AttemptKind::Browser { state, verifier },
+                kind: AttemptKind::Browser {
+                    state,
+                    verifier,
+                    redirect,
+                    nonce,
+                },
             },
         )
         .await?;
@@ -726,7 +762,7 @@ impl Service {
         callback: Url,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let (revision, state, verifier, attempt_cancel, expires_at) = {
+        let (revision, state, verifier, redirect, nonce, attempt_cancel, expires_at) = {
             let mut attempts = self.attempts.lock().await;
             let a = attempts.get_mut(&id).ok_or(OAuthError::AttemptNotFound)?;
             if a.status != AttemptStatus::Pending {
@@ -740,20 +776,25 @@ impl Service {
                 return Err(OAuthError::AttemptClosed);
             }
             match &a.kind {
-                AttemptKind::Browser { state, verifier } => (
+                AttemptKind::Browser {
+                    state,
+                    verifier,
+                    redirect,
+                    nonce,
+                } => (
                     a.revision.clone(),
                     state.clone(),
                     verifier.clone(),
+                    redirect.clone(),
+                    nonce.clone(),
                     a.cancel.clone(),
                     a.expires_at,
                 ),
                 _ => return Err(OAuthError::AttemptClosed),
             }
         };
-        if callback.scheme() != "http"
-            || callback.host_str() != Some("localhost")
-            || callback.port() != Some(1455)
-            || callback.path() != "/auth/callback"
+        if callback.origin() != redirect.origin()
+            || callback.path() != redirect.path()
             || !safe_url(&callback)
         {
             return Err(OAuthError::InvalidCallback("redirect URI"));
@@ -767,10 +808,11 @@ impl Service {
         if q.get("state") != Some(&state) {
             return Err(OAuthError::InvalidCallback("state"));
         }
-        let code = q
-            .get("code")
-            .filter(|x| !x.trim().is_empty() && !q.contains_key("error"))
-            .ok_or(OAuthError::InvalidCallback("authorization code"))?;
+        let code = match (q.get("error"), q.get("code")) {
+            (Some(reason), _) if nonce.is_some() => Err(google::authorization_error(reason)),
+            (None, Some(code)) if !code.trim().is_empty() => Ok(code),
+            _ => return Err(OAuthError::InvalidCallback("authorization code")),
+        };
         {
             let mut attempts = self.attempts.lock().await;
             let attempt = attempts.get_mut(&id).ok_or(OAuthError::AttemptNotFound)?;
@@ -780,7 +822,35 @@ impl Service {
             attempt.exchanging = true;
         }
         let exchange = async {
-            let redirect = self.config.redirect.as_ref().unwrap().as_str();
+            let code = code?;
+            let redirect = redirect.as_str();
+            if let Some(nonce) = &nonce {
+                let mut key = google::ProofKey::generate()?;
+                let (status, value) = self
+                    .google_token(
+                        vec![
+                            ("grant_type", "authorization_code"),
+                            ("code", code),
+                            ("code_verifier", &verifier),
+                            ("redirect_uri", redirect),
+                        ],
+                        &mut key,
+                        Some(code),
+                    )
+                    .await?;
+                if !status.is_success() {
+                    return Err(match value["error"].as_str() {
+                        Some(
+                            reason @ ("unauthorized_client" | "invalid_client" | "invalid_scope"),
+                        ) => google::authorization_error(reason),
+                        _ => classify(status, &value),
+                    });
+                }
+                google::check_grant(&value, &self.config.client_id, nonce)?;
+                let mut tokens = self.tokens_from_value(value, None)?;
+                tokens.dpop = Some(key);
+                return Ok(tokens);
+            }
             let response = self
                 .token_request()
                 .await?
@@ -1027,7 +1097,7 @@ impl Service {
         Ok(())
     }
     async fn commit_attempt(
-        &self,
+        self: &Arc<Self>,
         id: Uuid,
         revision: Revision,
         tokens: Tokens,
@@ -1038,8 +1108,8 @@ impl Service {
             let attempt = attempts.get(&id).ok_or(OAuthError::AttemptNotFound)?;
             (attempt.cancel.clone(), attempt.expires_at)
         };
-        let claim = self
-            .cancellable(self.claim(cancel), cancel, &attempt_cancel, expires)
+        let _queue = self
+            .cancellable(self.acquire(cancel), cancel, &attempt_cancel, expires)
             .await?;
         let result = async {
             let record = self.read(cancel).await?;
@@ -1056,40 +1126,40 @@ impl Service {
             {
                 return Err(OAuthError::AttemptClosed);
             }
-            self.persist(claim, record, Some(&tokens), true).await?;
+            self.persist(record, Some(&tokens), true).await?;
             attempt.status = AttemptStatus::Completed;
             Ok(())
         }
         .await;
-        self.release(claim).await;
+        drop(_queue);
         result
     }
     async fn credential_inner(
-        &self,
+        self: &Arc<Self>,
         rejected: Option<&CredentialLease>,
         cancel: &CancellationToken,
     ) -> Result<CredentialLease> {
-        // A fresh record is read without the account lease, so another
-        // provider's refresh does not block it. Anything else re-reads under
-        // the lease, where the decision and any rotation are serialized.
+        // A fresh record is read without the queue, so another provider's
+        // refresh does not block it. Anything else re-reads under the queue,
+        // where the decision and any rotation are serialized.
         if let Ok(record) = self.read(cancel).await
             && let Some(lease) = self.reusable(&record, rejected)?
         {
             return Ok(lease);
         }
-        let claim = self.claim(cancel).await?;
+        let _queue = self.acquire(cancel).await?;
         let result = async {
             let record = self.read(cancel).await?;
             if let Some(lease) = self.reusable(&record, rejected)? {
                 return Ok(lease);
             }
-            self.refresh(claim, record, false, cancel).await
+            self.refresh(record, false, cancel).await
         }
         .await;
-        self.release(claim).await;
+        drop(_queue);
         result
     }
-    /// The record's lease when it needs no token request, after checking that
+    /// The record's credential lease when it needs no token request, after checking that
     /// it still belongs to the rejected account.
     fn reusable(
         &self,
@@ -1116,7 +1186,6 @@ impl Service {
     }
     async fn refresh(
         &self,
-        claim_id: Uuid,
         mut record: Record,
         new_account: bool,
         cancel: &CancellationToken,
@@ -1132,46 +1201,72 @@ impl Service {
         {
             return Err(OAuthError::InvalidStore("credential revision exhausted"));
         }
-        let tokens = record.tokens.take().ok_or(OAuthError::Missing)?;
-        let response = self
-            .token_request()
+        let mut tokens = record.tokens.take().ok_or(OAuthError::Missing)?;
+        let (status, value) = if self.google_secret.is_some() {
+            let key = tokens
+                .dpop
+                .as_mut()
+                .ok_or(OAuthError::InvalidStore("DPoP key"))?;
+            self.google_token(
+                vec![
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", &tokens.refresh),
+                ],
+                key,
+                None,
+            )
             .await?
-            .form(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", tokens.refresh.as_str()),
-                ("client_id", tokens.client_id.as_str()),
-            ])
-            .send()
-            .await
-            .map_err(|_| OAuthError::Transient(None))?;
-        let (status, value) = response_json(response).await?;
+        } else {
+            let response = self
+                .token_request()
+                .await?
+                .form(&[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", tokens.refresh.as_str()),
+                    ("client_id", tokens.client_id.as_str()),
+                ])
+                .send()
+                .await
+                .map_err(|_| OAuthError::Transient(None))?;
+            response_json(response).await?
+        };
         if !status.is_success() {
-            let error = classify(status, &value);
+            let error = if self.google_secret.is_some() && value["error"] == "unauthorized_client" {
+                OAuthError::Rejected
+            } else {
+                classify(status, &value)
+            };
             if matches!(error, OAuthError::Rejected) {
-                self.persist(claim_id, record, None, true).await?;
+                self.persist(record, None, true).await?;
             }
             return Err(error);
+        }
+        if self.google_secret.is_some()
+            && value
+                .get("scope")
+                .is_some_and(|scope| !google::has_quota(scope))
+        {
+            self.persist(record, None, true).await?;
+            return Err(OAuthError::Rejected);
         }
         let account_id = tokens.account_id.clone();
         let tokens = self.tokens_from_value(value, Some(tokens))?;
         if !new_account && tokens.account_id != account_id {
-            self.persist(claim_id, record, Some(&tokens), true).await?;
+            self.persist(record, Some(&tokens), true).await?;
             return Err(OAuthError::AccountChanged);
         }
-        let state = self
-            .persist(claim_id, record, Some(&tokens), new_account)
-            .await?;
+        let state = self.persist(record, Some(&tokens), new_account).await?;
         if self.stopping.is_cancelled() || cancel.is_cancelled() {
             return Err(OAuthError::Closed);
         }
         Ok(to_lease(tokens, &state, self.key))
     }
     async fn finish_rejected_inner(
-        &self,
+        self: &Arc<Self>,
         rejected: &CredentialLease,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let claim = self.claim(cancel).await?;
+        let _queue = self.acquire(cancel).await?;
         let result = async {
             let record = self.read(cancel).await?;
             record.revision()?;
@@ -1181,27 +1276,26 @@ impl Service {
                 && rejected.revision == state.credential_revision
                 && rejected.access == tokens.access
             {
-                self.persist(claim, record, None, true).await?;
+                self.persist(record, None, true).await?;
             }
             Ok(())
         }
         .await;
-        self.release(claim).await;
+        drop(_queue);
         result
     }
-    async fn logout_inner(&self, cancel: &CancellationToken) -> Result<()> {
-        let claim = self.claim(cancel).await?;
+    async fn logout_inner(self: &Arc<Self>, cancel: &CancellationToken) -> Result<()> {
+        let _queue = self.acquire(cancel).await?;
         let mut attempts = self.attempts.lock().await;
         let result = async {
             let record = self.read(cancel).await?;
             if self.stopping.is_cancelled() || cancel.is_cancelled() {
                 return Err(OAuthError::Closed);
             }
-            self.persist(claim, record, None, true).await?;
+            self.persist(record, None, true).await?;
             Ok(())
         }
         .await;
-        self.release(claim).await;
         result?;
         for a in attempts.values_mut() {
             a.cancel.cancel();
@@ -1291,7 +1385,12 @@ impl Service {
                 claim(&access_claims, plan_keys).or_else(|| claim(&id_claims, plan_keys)),
             )
         };
-        let account_id = if self.key == "openaiCodex" {
+        let account_id = if self.google_secret.is_some() {
+            previous
+                .as_ref()
+                .and_then(|t| t.account_id.clone())
+                .or_else(|| claim(&id_claims, &["sub"]))
+        } else if self.key == "openaiCodex" {
             codex_account_id(&access_claims)
                 .or_else(|| codex_account_id(&id_claims))
                 .or_else(|| previous.as_ref().and_then(|x| x.account_id.clone()))
@@ -1339,6 +1438,7 @@ impl Service {
                     .map_or_else(|| self.config.scope.clone(), |t| t.scope.clone())
             }),
             relay_base_url: self.config.relay.to_string().trim_end_matches('/').into(),
+            dpop: previous.and_then(|t| t.dpop),
             extra,
         })
     }

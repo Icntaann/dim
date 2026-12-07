@@ -129,7 +129,11 @@ impl BranchRuntime {
                 || vec![self.view.id],
             )
             .await
-            .unwrap_or_else(|| Err(AgentError::Build("branch opening timed out".into())))
+            .unwrap_or_else(|| {
+                Err(AgentError::Build(
+                    "branch opening timed out during opening dispatch".into(),
+                ))
+            })
     }
 
     /// Starts dispatch once every capability of the subtree is Active.
@@ -315,14 +319,15 @@ impl BranchRuntime {
                 ..BranchStatus::default()
             });
         }
-        let phase = match self.loop_state() {
-            Ok(state) => state.state().phase,
-            Err(_) if lifecycle == BranchPhase::Closing => LoopPhase::Idle,
+        let snapshot = match self.loop_state() {
+            Ok(state) => state.state(),
+            Err(_) if lifecycle == BranchPhase::Closing => LoopSnapshot::default(),
             Err(error) => return Err(error),
         };
         Ok(BranchStatus {
-            running: phase != LoopPhase::Idle,
-            stopping: phase == LoopPhase::Stopping,
+            running: snapshot.phase != LoopPhase::Idle,
+            stopping: snapshot.phase == LoopPhase::Stopping,
+            turn_id: snapshot.turn_id,
             closed: false,
             failure,
         })

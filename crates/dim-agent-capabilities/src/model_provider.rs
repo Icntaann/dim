@@ -93,7 +93,7 @@ struct ModelProvider {
     context: Arc<ContextPreparation>,
     host: Arc<ModelHost>,
     resolver: Option<Arc<ProviderConnectionResolver>>,
-    files: Option<Arc<SessionFilesHost>>,
+    files: Option<Arc<SessionFiles>>,
     timeline: Arc<Timeline>,
     lifecycle: Arc<BranchLifecycle>,
     progress: Arc<StateCell<ModelProgress>>,
@@ -621,7 +621,7 @@ pub struct ModelProviderPlugin {
     /// `ProviderConnectionResolver`; otherwise it is local.
     resolver: Option<Key<ProviderConnectionResolver>>,
     /// Optional process service, read at load without gating standalone hosts.
-    files: Option<Key<SessionFilesHost>>,
+    files: Option<Key<SessionFiles>>,
     lifecycle: Key<BranchLifecycle>,
 }
 impl ModelProviderPlugin {
@@ -644,7 +644,7 @@ impl ModelProviderPlugin {
             host: names.key()?,
             resolver: resolves.then(|| names.key()).transpose()?,
             files: names
-                .registered::<SessionFilesHost>()
+                .registered::<SessionFiles>()
                 .then(|| names.key())
                 .transpose()?,
             lifecycle: names.key()?,

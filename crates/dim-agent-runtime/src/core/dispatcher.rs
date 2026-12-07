@@ -86,12 +86,12 @@ fn panic(failures: &DispatchProgress, name: &str, payload: Box<dyn std::any::Any
     ))
 }
 
-/// The facts a rebuilding consumer holds while its read runs, and the cutoff
-/// the read took: facts at or below it were folded already.
-struct Held {
-    holding: bool,
-    covered: u64,
-    events: Vec<Arc<AgentEvent>>,
+/// The facts a rebuilding consumer holds while its read runs, or its cutoff
+/// once live delivery takes over.
+enum Held {
+    Holding(Vec<Arc<AgentEvent>>),
+    Live(u64),
+    Failed,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -186,7 +186,7 @@ impl Dispatcher {
     }
     /// Registers an ordered consumer that rebuilds: the subscribe and rebuild
     /// steps of the capability reload protocol as one registration (plugin
-    /// contract §5.2). It subscribes like [`Self::subscribe`] and holds the
+    /// contract §5.2). It subscribes like [`Self::listen`] and holds the
     /// facts that match the keys, calls `rebuild` once, which reads the facts
     /// the part folds through this branch's `timeline` and returns the cutoff
     /// that read took, then delivers the held facts and every later matching
@@ -194,66 +194,84 @@ impl Dispatcher {
     /// wait until `rebuild` returns, so work it leaves to do, such as terminals
     /// for open operations, is done before them. A `rebuild` failure is
     /// returned and lets no live fact through; live failures and the lifetime
-    /// are [`Self::subscribe`]'s.
+    /// are [`Self::listen`]'s.
     pub async fn consume(
         &self,
         ctx: &Ctx,
         name: String,
         keys: Vec<String>,
         rebuild: Arc<dyn Fn() -> BoxFuture<'static, Result<u64>> + Send + Sync>,
-        handler: Arc<dyn Fn(AgentEvent) -> BoxFuture<'static, Result<()>> + Send + Sync>,
+        handler: Arc<dyn Fn(Arc<AgentEvent>) -> BoxFuture<'static, Result<()>> + Send + Sync>,
     ) -> Result<()> {
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-        let handler: Arc<Handler> = Arc::new(move |event: Arc<AgentEvent>| {
-            let handler = handler.clone();
-            Box::pin(async move { handler((*event).clone()).await })
-        });
-        let held = Arc::new(std::sync::Mutex::new(Held {
-            holding: true,
-            covered: 0,
-            events: Vec::new(),
-        }));
+        let held = Arc::new(std::sync::Mutex::new(Held::Holding(Vec::new())));
+        struct ReleaseHeld(Arc<std::sync::Mutex<Held>>);
+        impl Drop for ReleaseHeld {
+            fn drop(&mut self) {
+                let mut held = self.0.lock().unwrap();
+                if matches!(*held, Held::Holding(_)) {
+                    *held = Held::Failed;
+                }
+            }
+        }
+        let _guard = ReleaseHeld(held.clone());
         let live = handler.clone();
         let staging = held.clone();
-        self.subscribe(ctx, name, &keys, move |event| {
+        self.subscribe(ctx, name.clone(), &keys, move |event| {
             let live = live.clone();
             let staging = staging.clone();
             Box::pin(async move {
                 {
                     let mut held = staging.lock().unwrap();
-                    if held.holding {
-                        held.events.push(event);
-                        return Ok(());
-                    }
-                    if event.sequence <= held.covered {
-                        return Ok(());
+                    match &mut *held {
+                        Held::Holding(events) => {
+                            events.push(event);
+                            return Ok(());
+                        }
+                        Held::Live(covered) if event.sequence <= *covered => return Ok(()),
+                        Held::Live(_) => {}
+                        Held::Failed => return Ok(()),
                     }
                 }
                 live(event).await
             })
         })?;
         let through = rebuild().await?;
-        held.lock().unwrap().covered = through;
         loop {
             let batch = {
                 let mut held = held.lock().unwrap();
-                if held.events.is_empty() {
-                    held.holding = false;
+                let Held::Holding(events) = &mut *held else {
+                    break;
+                };
+                if events.is_empty() {
+                    *held = Held::Live(through);
                     break;
                 }
-                std::mem::take(&mut held.events)
+                std::mem::take(events)
             };
             for event in batch {
                 if event.sequence > through {
-                    handler(event).await?;
+                    let future = catch_unwind(AssertUnwindSafe(|| handler(event)))
+                        .map_err(|payload| AgentError::fault(&name, panic_message(payload)))?;
+                    match AssertUnwindSafe(future).catch_unwind().await {
+                        Ok(result) => result?,
+                        Err(payload) => {
+                            return Err(AgentError::fault(&name, panic_message(payload)));
+                        }
+                    }
                 }
             }
         }
         Ok(())
     }
-    /// [`Self::subscribe`] in data form, for parts in other languages: the
-    /// calling row's `ctx`, owned keys, and a handler taking the committed
-    /// event by value whose failure is the subscriber's handler failure.
+    /// Registers an ordered fact listener on the calling row's `ctx`: owned
+    /// keys and a handler taking each committed event, whose failure is the
+    /// subscriber's handler failure. The subscription ends when the row unloads
+    /// or restarts.
+    #[allow(
+        clippy::type_complexity,
+        reason = "rutis::service parses the raw callback type syntax"
+    )]
     pub fn listen(
         &self,
         ctx: &Ctx,

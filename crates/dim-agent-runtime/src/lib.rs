@@ -54,5 +54,5 @@ pub use timeline_store::*;
 pub use timeline_store_face::{
     CommitFailure, CommitListener, CommitNotice, CommitSubscription, StoreFault, TimelineAppend,
     TimelineCreateRequest, TimelinePositionRequest, TimelineSessionRequest, TimelineStoreBinding,
-    TimelineStoreFace, failure as timeline_store_failure,
+    TimelineStoreFace,
 };

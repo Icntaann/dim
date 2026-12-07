@@ -153,12 +153,16 @@ pub fn suggestion_request(
     request.messages.push(Arc::new(Message {
         role: Role::Assistant,
         content: MessageContent::Parts(content.to_vec()),
+        response_output: None,
     }));
     request
         .messages
         .push(Arc::new(Message::text(Role::User, instruction)));
     let mut metadata = request.metadata.clone().unwrap_or_default();
     metadata.turn_id = metadata.turn_id.map(|turn| format!("{turn}/suggestion"));
+    // The search switch belongs to the finished turn; the suggestion is not a
+    // request of that turn and must not declare a tool it never asked for.
+    metadata.web_search = None;
     let call = metadata
         .extensions
         .get(REQUEST_ID)
@@ -1328,7 +1332,9 @@ async fn read_line(
                     break;
                 }
             }
-            Ok(ModelChunk::ToolStart { .. }) | Ok(ModelChunk::ToolUse(_)) => return Err("failed"),
+            Ok(ModelChunk::ToolStart { .. })
+            | Ok(ModelChunk::ToolUse(_))
+            | Ok(ModelChunk::ProviderTool(_)) => return Err("failed"),
             Ok(ModelChunk::MessageStop { .. }) => break,
             Ok(_) => {}
             Err(_) => return Err("failed"),

@@ -3,7 +3,7 @@
 //! work contract of `event-driven-flows.md` §3. The capability owns the task
 //! table, writes `exec/started` / `exec/ended`, and wakes the branch at the
 //! dispatch of every `exec/ended` that is not `cancelled`. Each running task
-//! holds its Session (`sessionScope.hold`) until its `exec/ended` is
+//! holds its Session (`sessionScope.keep`) until its `exec/ended` is
 //! appended, so an idle unload never ends it (idle unload §5, R2).
 use super::exec::{background_result, recovered_result};
 use crate::{
@@ -26,7 +26,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub struct StartRequest {
@@ -275,15 +275,33 @@ impl BackgroundExec {
         #[cfg(feature = "testing")]
         testing::pause(&request.output_path).await;
         let _handover = self.tasks.token();
-        let hold = if self.state.lock().unwrap().closing {
-            None
-        } else {
-            self.scope.hold(&self.ctx)
-        };
-        let Some(hold) = hold else {
+        if self.state.lock().unwrap().closing {
             stop_owner(&self.platform, &request.host_task_id).await;
             return Err(StartError::Closing);
-        };
+        }
+        let (acquired_tx, acquired_rx) = oneshot::channel::<()>();
+        let release_hold = CancellationToken::new();
+        let wait_hold = release_hold.clone();
+        let release_hold = release_hold.drop_guard();
+        let hold_scope = self.scope.clone();
+        let hold_ctx = self.ctx.clone();
+        let hold_task = self.tasks.spawn(async move {
+            let _ = hold_scope
+                .keep(&hold_ctx, move || {
+                    Box::pin(async move {
+                        let _ = acquired_tx.send(());
+                        wait_hold.cancelled().await;
+                        Ok(serde_json::Value::Null)
+                    })
+                })
+                .await;
+        });
+        if acquired_rx.await.is_err() {
+            drop(release_hold);
+            let _ = hold_task.await;
+            stop_owner(&self.platform, &request.host_task_id).await;
+            return Err(StartError::Closing);
+        }
         let cancel = self.lifecycle.child_token();
         let description = request.description.clone();
         let host_task_id = request.host_task_id.clone();
@@ -327,6 +345,8 @@ impl BackgroundExec {
                     self.state.lock().unwrap().tasks.remove(&task_id);
                 }
                 stop_owner(&self.platform, &host_task_id).await;
+                drop(release_hold);
+                let _ = hold_task.await;
                 return Err(if self.state.lock().unwrap().closing {
                     StartError::Closing
                 } else {
@@ -370,7 +390,8 @@ impl BackgroundExec {
                         task_id: host_task_id,
                     })
                     .await;
-                let _ = owner.scope.release(&owner.ctx, hold).await;
+                drop(release_hold);
+                let _ = hold_task.await;
                 if let Ok(event) = &ended {
                     let published = owner.timeline.published(event.sequence).await.is_ok()
                         || owner.timeline.publication_state().published >= event.sequence;
@@ -1023,13 +1044,7 @@ pub(crate) fn tagged<'a>(event: &'a AgentEvent, prefix: &str) -> Option<&'a str>
 pub(crate) fn wake_input(event_id: &str, data: &ExecEndedData, name: String) -> EventDraft {
     let preview: Vec<&str> = match &data.result.content {
         ToolContent::Text(text) => vec![text.as_str()],
-        ToolContent::Blocks(blocks) => blocks
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                ContentBlock::Image { .. } => None,
-            })
-            .collect(),
+        ToolContent::Blocks(blocks) => blocks.iter().filter_map(ToolContentBlock::text).collect(),
     };
     let status = match data.status {
         ExecStatus::Completed => "completed",
@@ -1184,7 +1199,7 @@ impl DynPlugin for BackgroundExecPlugin {
                             Ok(through)
                         })
                     }),
-                    Arc::new(move |event| consumer.consume(Arc::new(event))),
+                    Arc::new(move |event| consumer.consume(event)),
                 )
                 .await?;
             // The same face in the instance this copy runs in: the exposer

@@ -5,6 +5,7 @@ use crate::document::{canonical_instant, format_instant};
 use dim_agent_types::PermissionPolicy;
 use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
 use jiff::Timestamp;
+use rutis::{Ctx, host::CtxHost};
 use serde::{Deserialize, Serialize};
 
 pub const RUNS_FILE: &str = "scheduler/runs.json";
@@ -35,7 +36,14 @@ impl From<PluginFileError> for SchedulerError {
             PluginFileError::InvalidData => Self::invalid_data(error.to_string()),
             PluginFileError::Io(_) => Self::new("io", error.to_string()),
             PluginFileError::Cancelled => Self::new("cancelled", error.to_string()),
-            PluginFileError::Rejected { message, .. } => SchedulerError::invalid_data(message),
+            PluginFileError::Rejected { reason, message } => SchedulerError::new(
+                match reason.as_str() {
+                    "loop_limit" => "loop_limit",
+                    "loop_not_found" => "loop_not_found",
+                    _ => "invalid_data",
+                },
+                message,
+            ),
             PluginFileError::Unsynced(_) => Self::new("unsynced", error.to_string()),
             PluginFileError::Closed | PluginFileError::InvalidPath => {
                 Self::new("service_unavailable", error.to_string())
@@ -350,8 +358,11 @@ fn encode(runs: Vec<Delivery>) -> String {
 /// Reads the history. A file that is not valid v1 is an error, not an empty
 /// history.
 pub async fn read(files: &PluginFiles) -> Result<Vec<Delivery>, SchedulerError> {
+    let caller =
+        Ctx::root().map_err(|_| SchedulerError::invalid_data("scheduler has no runtime"))?;
     let value = files
         .with_lock(
+            &caller,
             WithLock {
                 name: RUNS_FILE.into(),
             },
@@ -378,7 +389,14 @@ pub async fn read(files: &PluginFiles) -> Result<Vec<Delivery>, SchedulerError> 
 
 fn scheduler_error(error: PluginFileError) -> SchedulerError {
     match error {
-        PluginFileError::Rejected { message, .. } => SchedulerError::invalid_data(message),
+        PluginFileError::Rejected { reason, message } => SchedulerError::new(
+            match reason.as_str() {
+                "loop_limit" => "loop_limit",
+                "loop_not_found" => "loop_not_found",
+                _ => "invalid_data",
+            },
+            message,
+        ),
         PluginFileError::InvalidData => {
             SchedulerError::invalid_data("the delivery history is not a version 1 record")
         }
@@ -396,8 +414,11 @@ pub async fn update<R: Send + 'static>(
         std::sync::Arc::new(std::sync::Mutex::new(None));
     let slot = result.clone();
     let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
+    let caller =
+        Ctx::root().map_err(|_| SchedulerError::invalid_data("scheduler has no runtime"))?;
     files
         .with_lock(
+            &caller,
             WithLock {
                 name: RUNS_FILE.into(),
             },
@@ -505,5 +526,21 @@ mod tests {
         no_origin.session_origin = None;
         let error = no_origin.validate().unwrap_err();
         assert!(error.contains("without the launch origin"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod code_tests {
+    use super::*;
+
+    #[test]
+    fn business_codes_survive_the_store_rejection() {
+        for code in ["loop_limit", "loop_not_found"] {
+            let error = scheduler_error(PluginFileError::Rejected {
+                reason: code.into(),
+                message: "business refusal".into(),
+            });
+            assert_eq!(error.code, code);
+        }
     }
 }

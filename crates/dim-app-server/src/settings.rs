@@ -3,13 +3,10 @@
 //! the plugin that owns it (settings-service design).
 mod declared;
 mod native;
-pub mod workflow_files;
-pub use workflow_files::WorkflowFiles;
-pub(crate) use workflow_files::WorkflowPackages;
 
 use crate::storage::SqliteStorage;
 use dim_agent_capabilities::file_storage::{
-    AddRoot, Bytes, FileError, FileStorage, ReadRequest, RootRef, UpdateRequest,
+    AddRoot, Bytes, FileError, FileStorage, FileStorageRoots, ReadRequest, RootRef, UpdateRequest,
 };
 use dim_agent_runtime::{Names, Registrations};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
@@ -228,6 +225,7 @@ enum Kind {
 /// and the cwd → project-root table. `Settings` is the only way in.
 pub(crate) struct SettingsEngine {
     files: Arc<FileStorage>,
+    roots: Arc<FileStorageRoots>,
     home: PathBuf,
     database: Option<Arc<SqliteStorage>>,
     native_publication: tokio::sync::Mutex<()>,
@@ -336,7 +334,7 @@ impl SettingsEngine {
             let cancel = cancel.clone();
             self.updates.spawn(async move {
                 let root = owner
-                    .files
+                    .roots
                     .add_root(AddRoot {
                         path: cwd.to_string_lossy().into_owned(),
                     })
@@ -462,7 +460,7 @@ impl SettingsEngine {
         cancel: &CancellationToken,
     ) -> Result<SettingsSnapshot<D>> {
         document.validate()?;
-        self.check_open(cancel)?;
+        self.check_open(&CancellationToken::new())?;
         let path = self.path::<D>(scope)?;
         self.replace(
             typed::<D>(),
@@ -562,29 +560,38 @@ impl SettingsEngine {
             let expected = expected.to_owned();
             let cancel = cancel.clone();
             self.updates.spawn(async move {
-                if scope == SettingsScope::User && owner.database.is_some() {
-                    return owner
-                        .native_replace(format, path, expected, document, check, &cancel)
-                        .await;
-                }
                 let stopping = owner.stopping.clone();
-                let file = async move {
-                    let check = std::sync::Mutex::new(Some(check));
-                    let changed = format.clone();
-                    let expected_for_change = expected.clone();
-                    let document = std::sync::Mutex::new(Some(document));
-                    let value = Arc::new(std::sync::Mutex::new(None));
-                    let observed = value.clone();
-                    let document_slot = Arc::new(std::sync::Mutex::new(None));
-                    let written_document = document_slot.clone();
-                    let outcome = owner
-                        .files
-                        .update(
-                            UpdateRequest {
-                                path,
-                                claim_id: None,
-                            },
-                            move |current| {
+                let write_cancel = CancellationToken::new();
+                let bridge = {
+                    let caller = cancel.clone();
+                    let stopping = stopping.clone();
+                    let target = write_cancel.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = caller.cancelled() => {}
+                            _ = stopping.cancelled() => {}
+                        }
+                        target.cancel();
+                    })
+                };
+                let result = async move {
+                    if scope == SettingsScope::User && owner.database.is_some() {
+                        return owner
+                            .native_replace(format, path, expected, document, check, &write_cancel)
+                            .await;
+                    }
+                    let file = async move {
+                        let check = std::sync::Mutex::new(Some(check));
+                        let changed = format.clone();
+                        let expected_for_change = expected.clone();
+                        let document = std::sync::Mutex::new(Some(document));
+                        let value = Arc::new(std::sync::Mutex::new(None));
+                        let observed = value.clone();
+                        let document_slot = Arc::new(std::sync::Mutex::new(None));
+                        let written_document = document_slot.clone();
+                        let outcome = owner
+                            .roots
+                            .update(&write_cancel, UpdateRequest { path }, move |current| {
                                 let format = changed.clone();
                                 let expected = expected_for_change.clone();
                                 let document = document
@@ -635,45 +642,44 @@ impl SettingsEngine {
                                     *written_document.lock().unwrap() = Some(document);
                                     Ok(Some(Bytes::new(bytes)))
                                 })
-                            },
-                        )
-                        .await;
-                    let revision = observed
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .unwrap_or_else(|| expected.clone());
-                    match outcome {
-                        Ok(_) => {
-                            let document = document_slot
-                                .lock()
-                                .unwrap()
-                                .take()
-                                .expect("a written settings document");
-                            owner.publish(format.source(), scope, &revision);
-                            Ok(SettingsSnapshot { revision, document })
+                            })
+                            .await;
+                        let revision = observed
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .unwrap_or_else(|| expected.clone());
+                        match outcome {
+                            Ok(_) => {
+                                let document = document_slot
+                                    .lock()
+                                    .unwrap()
+                                    .take()
+                                    .expect("a written settings document");
+                                owner.publish(format.source(), scope, &revision);
+                                Ok(SettingsSnapshot { revision, document })
+                            }
+                            Err(FileError::Unsynced { .. }) => {
+                                owner.publish(format.source(), scope, &revision);
+                                Err(SettingsError::Storage(FileError::Unsynced {
+                                    message:
+                                        "settings changed but durability could not be confirmed"
+                                            .into(),
+                                }))
+                            }
+                            Err(FileError::Rejected { reason, message })
+                                if reason == "user_only_field" =>
+                            {
+                                Err(SettingsError::UserOnlyField(message))
+                            }
+                            Err(error) => Err(error.into()),
                         }
-                        Err(FileError::Unsynced { .. }) => {
-                            owner.publish(format.source(), scope, &revision);
-                            Err(SettingsError::Storage(FileError::Unsynced {
-                                message: "settings changed but durability could not be confirmed"
-                                    .into(),
-                            }))
-                        }
-                        Err(FileError::Rejected { reason, message })
-                            if reason == "user_only_field" =>
-                        {
-                            Err(SettingsError::UserOnlyField(message))
-                        }
-                        Err(error) => Err(error.into()),
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    _ = stopping.cancelled() => Err(SettingsError::Closed),
-                    _ = cancel.cancelled() => Err(SettingsError::Cancelled),
-                    result = file => result,
+                    };
+                    file.await
                 }
+                .await;
+                bridge.abort();
+                result
             })
         };
         task.await?
@@ -969,6 +975,7 @@ impl DynPlugin for SettingsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let files = ctx.require_at(&self.files)?;
+            let roots = Arc::new(FileStorageRoots::new(files.clone()));
             let database = match &self.database {
                 Some(key) => Some(ctx.require_at(key)?),
                 None => None,
@@ -994,6 +1001,7 @@ impl DynPlugin for SettingsPlugin {
                 })?;
             let engine = Arc::new(SettingsEngine {
                 files,
+                roots,
                 home,
                 database,
                 native_publication: Default::default(),
@@ -1015,7 +1023,6 @@ impl DynPlugin for SettingsPlugin {
                 owner.updates.wait().await;
                 Ok(())
             })?;
-            ctx.provide_as::<WorkflowFiles>(Arc::new(WorkflowFiles(engine.clone())))?;
             ctx.provide_as::<Settings>(Arc::new(Settings(engine)))?;
             Ok(Effect::Done)
         })

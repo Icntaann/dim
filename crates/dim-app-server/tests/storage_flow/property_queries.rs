@@ -1610,17 +1610,35 @@ async fn submission_identity_queries_use_the_index_for_hits_and_misses() {
             .await
             .unwrap();
         let mut measured = Vec::new();
-        for (id, count) in [(format!("submission-{size}"), 1), ("missing".into(), 0)] {
+        for (id_filter, limit, count) in [
+            (
+                eq("data.submission_id", json!(format!("submission-{size}"))),
+                2,
+                1,
+            ),
+            (eq("data.submission_id", json!("missing")), 2, 0),
+            (
+                QueryFilter::In {
+                    value: QueryOperand::Field {
+                        path: "data.submission_id".into(),
+                    },
+                    values: vec![
+                        json!("submission-1"),
+                        json!(format!("submission-{size}")),
+                        json!("missing"),
+                    ],
+                },
+                4,
+                2,
+            ),
+        ] {
             let mut query = fields(&["id"]);
             query.filter = Some(QueryFilter::And {
-                conditions: vec![
-                    eq("kind", json!("input/message")),
-                    eq("data.submission_id", json!(id)),
-                ],
+                conditions: vec![eq("kind", json!("input/message")), id_filter],
             });
             store.record_query_statistics();
             let result = store
-                .query(&scope(size), &query, Some(&page(2)))
+                .query(&scope(size), &query, Some(&page(limit)))
                 .await
                 .unwrap();
             let stats = store.take_query_statistics();
@@ -1635,8 +1653,12 @@ async fn submission_identity_queries_use_the_index_for_hits_and_misses() {
                     .flat_map(|s| &s.plan)
                     .any(|line| line.contains("SEARCH")
                         && line.contains("timeline_input_submissions")
-                        && line.contains("<expr>=?")),
+                        && line.contains("<expr>")),
                 "submission identity must constrain the expression index: {stats:?}"
+            );
+            assert!(
+                stats.iter().all(|s| s.full_scan_steps == 0),
+                "submission identity lookup must not full-scan: {stats:?}"
             );
             measured.push(stats.iter().map(|s| s.vm_steps).sum::<i32>());
         }
@@ -2189,13 +2211,26 @@ async fn input_identity_relations_keep_the_full_ancestor_range_across_pages_and_
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
-    let memory = MemoryTimelineStore::default();
+    input_relation_pages(store.clone()).await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+    input_relation_pages(Arc::new(MemoryTimelineStore::default())).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL Session database"]
+async fn postgres_input_identity_relations_keep_the_full_ancestor_range_across_pages_and_tails() {
+    use dim_app_server::storage::{PostgresStorage, PostgresTimelineStore};
+    let url = std::path::PathBuf::from(std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").unwrap());
+    let store = PostgresTimelineStore::new(PostgresStorage::open_url_file(&url).await.unwrap());
+    input_relation_pages(store.clone()).await;
+    store.shutdown().await.unwrap();
+}
+
+async fn input_relation_pages(store: Arc<dyn TimelineStore>) {
+    let session = uuid::Uuid::new_v4().to_string();
     store
-        .create_session("properties", &SessionConfig::default())
-        .await
-        .unwrap();
-    memory
-        .create_session("properties", &SessionConfig::default())
+        .create_session(&session, &SessionConfig::default())
         .await
         .unwrap();
     let parent = vec![
@@ -2216,19 +2251,11 @@ async fn input_identity_relations_keep_the_full_ancestor_range_across_pages_and_
                 },
                 branch: "child".into(),
                 prompt: "child".into(),
+                title: None,
             }),
         ),
     ];
-    append(&store, key("properties", "main"), parent.clone())
-        .await
-        .unwrap();
-    memory
-        .append(
-            key("properties", "main"),
-            parent,
-            Box::new(|result| result.unwrap()),
-        )
-        .unwrap();
+    publish_records(&store, key(&session, "main"), parent).await;
     let mut child = vec![
         record(
             1,
@@ -2250,18 +2277,9 @@ async fn input_identity_relations_keep_the_full_ancestor_range_across_pages_and_
     for item in &mut child {
         Arc::make_mut(&mut item.event).id = format!("child-{}", item.event.sequence);
     }
-    append(&store, key("properties", "child"), child.clone())
-        .await
-        .unwrap();
-    memory
-        .append(
-            key("properties", "child"),
-            child,
-            Box::new(|result| result.unwrap()),
-        )
-        .unwrap();
+    publish_records(&store, key(&session, "child"), child).await;
     let mut range = TimelineReadScope {
-        key: key("properties", "child"),
+        key: key(&session, "child"),
         through: 3,
         segments: vec![
             TimelineReadSegment {
@@ -2280,10 +2298,15 @@ async fn input_identity_relations_keep_the_full_ancestor_range_across_pages_and_
             },
         ],
     };
-    let relation = QueryFilter::Exists {
-        condition: Box::new(QueryFilter::And {
+    let live_inputs = |deletion: QueryFilter| {
+        let condition = QueryFilter::And {
             conditions: vec![
-                eq("kind", json!("input/deleted")),
+                deletion,
+                QueryFilter::Present {
+                    value: QueryOperand::Field {
+                        path: "data".into(),
+                    },
+                },
                 QueryFilter::Compare {
                     left: QueryOperand::Field {
                         path: "data.input_id".into(),
@@ -2292,63 +2315,78 @@ async fn input_identity_relations_keep_the_full_ancestor_range_across_pages_and_
                     right: QueryOperand::Outer { path: "id".into() },
                 },
             ],
-        }),
+        };
+        let mut query = fields(&["id", "position"]);
+        query.filter = Some(QueryFilter::And {
+            conditions: vec![
+                eq("kind", json!("input/message")),
+                QueryFilter::Not {
+                    condition: Box::new(QueryFilter::Exists {
+                        condition: Box::new(condition),
+                    }),
+                },
+            ],
+        });
+        query
     };
-    let mut query = fields(&["id", "position"]);
-    query.filter = Some(QueryFilter::And {
-        conditions: vec![
-            eq("kind", json!("input/message")),
-            QueryFilter::Not {
-                condition: Box::new(relation.clone()),
-            },
-        ],
+    let deletion = eq("kind", json!("input/deleted"));
+    let nested = live_inputs(QueryFilter::And {
+        conditions: vec![deletion.clone(), eq("data.status", json!("absent"))],
     });
-    let mut nested = query.clone();
-    let Some(QueryFilter::And { conditions }) = &mut nested.filter else {
-        unreachable!()
-    };
-    let QueryFilter::Not { condition } = &mut conditions[1] else {
-        unreachable!()
-    };
-    let QueryFilter::Exists { condition } = condition.as_mut() else {
-        unreachable!()
-    };
-    let QueryFilter::And { conditions } = condition.as_mut() else {
-        unreachable!()
-    };
-    conditions[0] = QueryFilter::And {
-        conditions: vec![conditions[0].clone(), eq("data.status", json!("absent"))],
-    };
-    parity(&store, &memory, &range, &nested).await;
-    for direction in [
-        TimelineQueryDirection::Ascending,
-        TimelineQueryDirection::Descending,
-    ] {
-        query.order_by = vec![QueryOrder {
-            key: QueryOrderKey::Position,
-            direction,
-        }];
-        parity(&store, &memory, &range, &query).await;
+    let query = live_inputs(deletion);
+    async fn ids(
+        store: &dyn TimelineStore,
+        scope: &TimelineReadScope,
+        query: &QuerySpec,
+    ) -> Vec<Value> {
         let mut paging = page(1);
         let mut ids = Vec::new();
         loop {
-            let reply = store.query(&range, &query, Some(&paging)).await.unwrap();
+            let reply = store.query(scope, query, Some(&paging)).await.unwrap();
             let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
                 panic!("input identities")
             };
-            ids.extend(
-                rows.into_iter()
-                    .map(|row| serde_json::to_value(&row.values[0]).unwrap()),
-            );
+            assert!(rows.len() <= 1);
+            for row in rows {
+                let dim_agent_runtime::QueryValue::Value { value } = &row.values[0] else {
+                    panic!("input ID")
+                };
+                ids.push(value.clone());
+            }
             let Some(next) = reply.next else { break };
             paging.after = Some(next);
         }
-        assert_eq!(
-            ids.len(),
-            2,
-            "a child deletion excludes an ancestor input without narrowing the relation range on later pages"
+        ids
+    }
+    assert_eq!(
+        ids(&*store, &range, &nested).await,
+        ["event-1", "event-2", "child-1"]
+    );
+    async fn verify(
+        store: &dyn TimelineStore,
+        scope: &TimelineReadScope,
+        mut query: QuerySpec,
+        mut expected: Vec<&str>,
+    ) {
+        for direction in [
+            TimelineQueryDirection::Ascending,
+            TimelineQueryDirection::Descending,
+        ] {
+            query.order_by = vec![QueryOrder {
+                key: QueryOrderKey::Position,
+                direction,
+            }];
+            assert_eq!(ids(store, scope, &query).await, expected);
+            expected.reverse();
+        }
+        query.select = QuerySelect::Count;
+        query.order_by.clear();
+        assert!(
+            matches!(store.query(scope, &query, None).await.unwrap().result,
+            dim_agent_runtime::QueryOutput::Count { count } if count == expected.len() as u64)
         );
     }
+    verify(&*store, &range, query.clone(), vec!["event-2", "child-1"]).await;
     let mut tail = record(
         4,
         EventKind::InputDeleted(InputDeletedData {
@@ -2358,32 +2396,107 @@ async fn input_identity_relations_keep_the_full_ancestor_range_across_pages_and_
     Arc::make_mut(&mut tail.event).id = "child-4".into();
     range.through = 4;
     range.segments[1].through = 4;
-    range.segments[1].tail = vec![tail.event.clone()];
-    parity(&store, &memory, &range, &query).await;
-    query.select = QuerySelect::Count;
-    query.order_by.clear();
-    parity(&store, &memory, &range, &query).await;
-    let dim_agent_runtime::QueryOutput::Count { count } =
-        store.query(&range, &query, None).await.unwrap().result
-    else {
-        panic!("live input count")
-    };
-    assert_eq!(count, 1);
-    append(&store, key("properties", "child"), vec![tail.clone()])
-        .await
-        .unwrap();
-    memory
-        .append(
-            key("properties", "child"),
-            vec![tail],
-            Box::new(|result| result.unwrap()),
-        )
-        .unwrap();
+    range.segments[1].tail.push(tail.event.clone());
+    verify(&*store, &range, query.clone(), vec!["event-2"]).await;
+    publish_records(&store, key(&session, "child"), vec![tail]).await;
     range.segments[1].stored_through = 4;
     range.segments[1].tail.clear();
-    parity(&store, &memory, &range, &query).await;
-    store.close().await.unwrap();
-    db.close().await.unwrap();
+    verify(&*store, &range, query, vec!["event-2"]).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL Session database"]
+async fn postgres_recovered_positions_rank_numeric_and_extension_values_before_paging() {
+    use dim_app_server::storage::{PostgresStorage, PostgresTimelineStore};
+    let url = std::path::PathBuf::from(std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").unwrap());
+    let pg = PostgresTimelineStore::new(PostgresStorage::open_url_file(&url).await.unwrap());
+    let memory = Arc::new(MemoryTimelineStore::default());
+    let session = uuid::Uuid::new_v4().to_string();
+    let mut range = scope(7);
+    range.key.session_id = session;
+    // A third-party or historical event can have a different JSON type at this same path.
+    let positions = [
+        json!(1),
+        json!(9007199254740993u64),
+        json!(1.5),
+        json!(9007199254740992.0),
+        json!(u64::MAX),
+        Value::Null,
+        json!("custom"),
+    ];
+    let records: Vec<_> = positions
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            record(
+                index as u64 + 1,
+                EventKind::Extension(
+                    ExtensionEvent::new(
+                        "context-usage",
+                        "recovered",
+                        json!({"epoch":"epoch", "current":{"at":{"branch":0, "sequence":value}}}),
+                    )
+                    .unwrap(),
+                ),
+            )
+        })
+        .collect();
+    for store in [pg.clone() as Arc<dyn TimelineStore>, memory.clone()] {
+        store
+            .create_session(&range.key.session_id, &SessionConfig::default())
+            .await
+            .unwrap();
+        publish_records(&store, range.key.clone(), records.clone()).await;
+    }
+    let mut query = fields(&["id", "data.current.at.sequence"]);
+    query.order_by = vec![
+        QueryOrder {
+            key: QueryOrderKey::Field {
+                path: "data.current.at.sequence".into(),
+            },
+            direction: TimelineQueryDirection::Descending,
+        },
+        QueryOrder {
+            key: QueryOrderKey::Position,
+            direction: TimelineQueryDirection::Descending,
+        },
+    ];
+    let conditions = vec![
+        eq("kind", json!("context-usage/recovered")),
+        eq("data.epoch", json!("epoch")),
+        eq("data.current.at.branch", json!(0)),
+    ];
+    for ceiling in [None, Some(json!(9007199254740993u64)), Some(json!(1.5))] {
+        let mut predicates = conditions.clone();
+        if let Some(value) = ceiling {
+            predicates.push(QueryFilter::Compare {
+                left: QueryOperand::Field {
+                    path: "data.current.at.sequence".into(),
+                },
+                comparison: QueryComparison::Le,
+                right: QueryOperand::Value { value },
+            });
+        }
+        query.filter = Some(QueryFilter::And {
+            conditions: predicates,
+        });
+        let mut pg_page = page(1);
+        let mut memory_page = page(1);
+        loop {
+            let result = pg.query(&range, &query, Some(&pg_page)).await.unwrap();
+            let expected = memory
+                .query(&range, &query, Some(&memory_page))
+                .await
+                .unwrap();
+            assert_eq!(json!(result), json!(expected));
+            pg_page.after = result.next;
+            memory_page.after = expected.next;
+            if pg_page.after.is_none() {
+                break;
+            }
+        }
+    }
+    pg.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -3568,6 +3681,7 @@ async fn query_cursors_reject_changed_logical_scope_and_queries_in_both_stores()
                     },
                     branch: "child".into(),
                     prompt: String::new(),
+                    title: None,
                 }),
             ),
         ];
@@ -3703,6 +3817,249 @@ async fn query_cursors_reject_changed_logical_scope_and_queries_in_both_stores()
             assert!(
                 matches!(&error, AgentError::InvalidInput(message) if message.contains("cursor belongs to another query or scope")),
                 "{backend} {name}: expected cursor binding rejection, got {error}"
+            );
+        }
+    }
+    sqlite.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn incomplete_query_tails_are_rejected_in_sqlite_and_memory() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let sqlite = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    let records = vec![
+        record(
+            1,
+            EventKind::InputMessage(InputMessageData::text("a", None)),
+        ),
+        record(
+            2,
+            EventKind::InputMessage(InputMessageData::text("b", None)),
+        ),
+    ];
+    sqlite
+        .create_session("properties", &SessionConfig::default())
+        .await
+        .unwrap();
+    append(&sqlite, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .create_session("properties", &SessionConfig::default())
+        .await
+        .unwrap();
+    memory
+        .append(key("properties", "main"), records, Box::new(|r| r.unwrap()))
+        .unwrap();
+
+    let mut missing_tail = scope(3);
+    missing_tail.segments[0].stored_through = 2;
+    let mut gapped_tail = scope(4);
+    gapped_tail.segments[0].stored_through = 2;
+    gapped_tail.segments[0].tail = vec![Arc::new(AgentEvent {
+        id: "tail-4".into(),
+        sequence: 4,
+        create_at: 4,
+        tags: None,
+        parent_call_id: None,
+        kind: EventKind::InputMessage(InputMessageData::text("d", None)),
+    })];
+
+    let backends: [(&str, &dyn TimelineStore); 2] =
+        [("sqlite", sqlite.as_ref()), ("memory", &memory)];
+    for (name, store) in backends {
+        for bad_scope in [&missing_tail, &gapped_tail] {
+            let error = store
+                .query(bad_scope, &fields(&["id"]), Some(&page(10)))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, AgentError::Storage(message) if message == "incomplete Timeline query tail"),
+                "{name}: expected incomplete tail error, got {error}"
+            );
+        }
+    }
+    sqlite.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn coalesced_same_round_output_deltas_preserve_splits_identities_tails_and_fts() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("coalesce", &SessionConfig::default())
+        .await
+        .unwrap();
+    let mut records = Vec::new();
+    for seq in 1..=60u64 {
+        let delta = match seq {
+            10 => "prefix-cross".to_owned(),
+            11 => "boundary-token ".to_owned(),
+            59 => "中文".repeat(120),
+            60 => "结尾marker".to_owned(),
+            _ => format!("chunk-{seq:02}-{} ", "a".repeat(90)),
+        };
+        let mut item = record(
+            seq,
+            EventKind::Text(TextData {
+                turn_id: "turn-1".into(),
+                request_id: "req-1".into(),
+                delta,
+            }),
+        );
+        Arc::make_mut(&mut item.event).create_at = 1_000;
+        records.push(item);
+    }
+    append(&store, key("coalesce", "main"), records)
+        .await
+        .unwrap();
+
+    let mut query = fields(&["position.sequence", "id"]);
+    query.filter = Some(QueryFilter::TextCandidate {
+        field: "data.delta".into(),
+        partition_by: vec!["kind".into(), "data.request_id".into()],
+        terms: vec!["crossboundary".into()],
+    });
+    let mut read_scope = scope(60);
+    read_scope.key = key("coalesce", "main");
+    let reply = store
+        .query(&read_scope, &query, Some(&page(100)))
+        .await
+        .unwrap();
+    let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+        panic!("expected rows");
+    };
+    assert_eq!(rows.len(), 60);
+
+    let all =
+        dim_agent_runtime::testing::store_events(store.as_ref(), &key("coalesce", "main"), 1..=60)
+            .await
+            .unwrap();
+    assert_eq!(all.len(), 60);
+    for (idx, event) in all.iter().enumerate() {
+        assert_eq!(event.sequence, (idx + 1) as u64);
+    }
+
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    let connection = Connection::open(&database.0).unwrap();
+    let physical_rows: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM timeline_events WHERE session_id='coalesce'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        physical_rows > 1 && physical_rows < 10,
+        "60 ~100B deltas must coalesce into a few ~4KB physical rows, got {physical_rows}"
+    );
+    let output_ids: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM timeline_output_ids WHERE session_id='coalesce'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(output_ids, 60);
+    let tail: String = connection
+        .query_row(
+            "SELECT tail FROM timeline_text_tails WHERE session_id='coalesce' AND branch_id='main' AND request_id='req-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tail.chars().count(), 199);
+    assert!(tail.ends_with("结尾marker"));
+}
+
+#[tokio::test]
+async fn text_candidate_terms_match_across_stores_for_alphanumeric_punctuation_and_fallback() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let sqlite = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    let records = vec![
+        record(
+            1,
+            EventKind::InputMessage(InputMessageData::text("match foo_bar and v2-alpha", None)),
+        ),
+        record(
+            2,
+            EventKind::InputMessage(InputMessageData::text("endpoint http:8080 k=val123", None)),
+        ),
+        record(
+            3,
+            EventKind::InputMessage(InputMessageData::text("中文内容与短词 go", None)),
+        ),
+    ];
+    sqlite
+        .create_session("properties", &SessionConfig::default())
+        .await
+        .unwrap();
+    append(&sqlite, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .create_session("properties", &SessionConfig::default())
+        .await
+        .unwrap();
+    memory
+        .append(key("properties", "main"), records, Box::new(|r| r.unwrap()))
+        .unwrap();
+
+    for (terms, expected_ids, expect_fts) in [
+        (vec!["foo_bar"], vec!["event-1"], true),
+        (vec!["v2-alpha"], vec!["event-1"], true),
+        (vec!["http:8080", "k=val123"], vec!["event-2"], true),
+        (vec!["中文"], vec!["event-1", "event-2", "event-3"], false),
+        (vec!["go"], vec!["event-1", "event-2", "event-3"], false),
+    ] {
+        let mut query = fields(&["id"]);
+        query.filter = Some(QueryFilter::TextCandidate {
+            field: "data".into(),
+            partition_by: vec![],
+            terms: terms.iter().map(|t| (*t).into()).collect(),
+        });
+        sqlite.record_query_statistics();
+        let sql_reply = sqlite
+            .query(&scope(3), &query, Some(&page(10)))
+            .await
+            .unwrap();
+        let stats = sqlite.take_query_statistics();
+        let mem_reply = memory
+            .query(&scope(3), &query, Some(&page(10)))
+            .await
+            .unwrap();
+        let extract = |reply: dim_agent_runtime::QueryResult| {
+            let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+                panic!("expected rows");
+            };
+            rows.into_iter()
+                .map(|row| match row.values.as_slice() {
+                    [dim_agent_runtime::QueryValue::Value { value }] => {
+                        value.as_str().unwrap().to_owned()
+                    }
+                    _ => panic!("expected id string"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected: Vec<String> = expected_ids.into_iter().map(str::to_owned).collect();
+        assert_eq!(extract(sql_reply), expected, "sqlite terms={terms:?}");
+        assert_eq!(extract(mem_reply), expected, "memory terms={terms:?}");
+        if expect_fts {
+            assert!(
+                stats
+                    .iter()
+                    .flat_map(|s| &s.plan)
+                    .any(|line| line.contains("timeline_text_fts")),
+                "indexed terms {terms:?} must hit FTS: {stats:?}"
             );
         }
     }

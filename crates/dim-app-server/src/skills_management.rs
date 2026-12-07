@@ -115,12 +115,37 @@ impl SkillSettings for SkillStorage {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<SkillSettingsSnapshot, SkillSettingsError>> {
         Box::pin(async move {
-            let snapshot = crate::settings::read_typed::<SkillDocument>(
-                &self.settings,
-                SettingsScope::User,
-                &cancel,
-            )
-            .await?;
+            let snapshot = loop {
+                let mut current = crate::settings::read_typed::<SkillDocument>(
+                    &self.settings,
+                    SettingsScope::User,
+                    &cancel,
+                )
+                .await?;
+                let mut upgraded = false;
+                for record in current.document.installations.values_mut() {
+                    if record.instance_id.is_nil() {
+                        record.instance_id = uuid::Uuid::new_v4();
+                        upgraded = true;
+                    }
+                }
+                if !upgraded {
+                    break current;
+                }
+                match crate::settings::replace_typed(
+                    &self.settings,
+                    SettingsScope::User,
+                    &current.revision,
+                    current.document,
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(saved) => break saved,
+                    Err(SettingsError::Conflict) => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            };
             Ok(SkillSettingsSnapshot {
                 version: snapshot.revision,
                 disabled: snapshot.document.disabled_skill_ids.into_iter().collect(),
@@ -292,6 +317,8 @@ pub struct SetSkillEnabled {
     pub cwd: Option<String>,
     pub id: String,
     pub enabled: bool,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub expected_instance_id: Option<String>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -372,6 +399,8 @@ pub struct SelectedSkillParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InstallationParams {
     pub id: String,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub expected_instance_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -439,6 +468,7 @@ pub struct InstallationSkill {
 #[serde(rename_all = "camelCase")]
 pub struct InstallationReply {
     pub id: String,
+    pub instance_id: uuid::Uuid,
     pub source: SourceReply,
     pub revision: String,
     pub skills: Vec<InstallationSkill>,
@@ -460,6 +490,7 @@ pub struct InstallationsResult {
 fn installation(id: &str, record: &SkillInstallation) -> InstallationReply {
     InstallationReply {
         id: id.to_owned(),
+        instance_id: record.instance_id,
         source: SourceReply::from(&record.source),
         revision: record.revision.clone(),
         skills: record
@@ -753,7 +784,12 @@ impl DynPlugin for SkillsCatalogPlugin {
                                     None => None,
                                 };
                                 let (_, version) = catalog
-                                    .set_enabled(&p.id, p.enabled, cwd.as_deref())
+                                    .set_enabled_if(
+                                        &p.id,
+                                        p.enabled,
+                                        cwd.as_deref(),
+                                        p.expected_instance_id.as_deref(),
+                                    )
                                     .await
                                     .map_err(skills_error)?;
                                 reply(SkillsVersion { version })
@@ -854,12 +890,9 @@ impl DynPlugin for SkillsCatalogPlugin {
                             "skills.update" => {
                                 let p: InstallationParams = params(value)?;
                                 let record = catalog
-                                    .installation(&p.id)
+                                    .matching_installation(&p.id, p.expected_instance_id.as_deref())
                                     .await
-                                    .map_err(skills_error)?
-                                    .ok_or_else(|| {
-                                        skills_error(SkillsError::UnknownInstallation(p.id.clone()))
-                                    })?;
+                                    .map_err(skills_error)?;
                                 let mut acquired = acquire(recorded(&record.source), &home).await?;
                                 let selection: Vec<SelectedSkill> = record
                                     .skills
@@ -877,7 +910,11 @@ impl DynPlugin for SkillsCatalogPlugin {
                                         &acquired.root,
                                         &operation_dir,
                                         &selection,
-                                        Replace::Expected(record),
+                                        if p.expected_instance_id.is_some() {
+                                            Replace::Conditional(record)
+                                        } else {
+                                            Replace::Expected(record)
+                                        },
                                     )
                                     .await
                                     .map_err(skills_error)?;
@@ -885,8 +922,10 @@ impl DynPlugin for SkillsCatalogPlugin {
                             }
                             "skills.remove" => {
                                 let p: InstallationParams = params(value)?;
-                                let (_, version) =
-                                    catalog.uninstall(&p.id).await.map_err(skills_error)?;
+                                let (_, version) = catalog
+                                    .uninstall_if(&p.id, p.expected_instance_id.as_deref())
+                                    .await
+                                    .map_err(skills_error)?;
                                 reply(SkillsVersion { version })
                             }
                             "skills.installations" => {
@@ -935,6 +974,7 @@ mod tests {
         document.installations.insert(
             "acme".into(),
             SkillInstallation {
+                instance_id: uuid::Uuid::new_v4(),
                 source: SkillInstallSource::Path {
                     path: PathBuf::from("/src/skills"),
                 },

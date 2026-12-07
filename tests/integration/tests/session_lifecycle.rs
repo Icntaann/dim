@@ -114,16 +114,16 @@ async fn idle_release_waits_until_every_hold_is_dropped() {
     let probe = Arc::new(LifecycleProbe::default());
     let env = releasable(&dirs, &probe).await;
     let session = idle_session(&env, &dirs).await;
-    let first = probe.hold(session.id()).unwrap();
-    let second = probe.hold(session.id()).unwrap();
+    let first = probe.keep_open(session.id()).await.unwrap();
+    let second = probe.keep_open(session.id()).await.unwrap();
     within("idle", session.idle("main")).await.unwrap();
     assert!(!session.unload_if_idle().await.unwrap());
-    probe.release(session.id(), first).await;
+    first.release().await;
     assert!(!session.unload_if_idle().await.unwrap());
-    probe.release(session.id(), second).await;
+    second.release().await;
     assert!(session.unload_if_idle().await.unwrap());
     within("release", session.closed()).await.unwrap();
-    assert!(probe.hold(session.id()).is_none());
+    assert!(probe.keep_open(session.id()).await.is_none());
     assert!(env.agent.sessions().is_empty());
     env.agent.close().await.unwrap();
 }
@@ -140,7 +140,7 @@ async fn no_hold_is_taken_once_a_release_is_under_way() {
         async move { session.unload_if_idle().await }
     });
     within("release start", probe.close_held.notified()).await;
-    assert!(probe.hold(session.id()).is_none());
+    assert!(probe.keep_open(session.id()).await.is_none());
     assert!(!session.unload_if_idle().await.unwrap());
     probe.release_close.notify_one();
     assert!(within("release", releasing).await.unwrap().unwrap());
@@ -153,11 +153,11 @@ async fn a_released_idle_pause_restores_input_and_hold_admission() {
     let probe = Arc::new(LifecycleProbe::default());
     let env = releasable(&dirs, &probe).await;
     let session = idle_session(&env, &dirs).await;
-    let held = probe.hold(session.id()).unwrap();
+    let held = probe.keep_open(session.id()).await.unwrap();
     assert!(session.pause_if_idle().is_none());
-    probe.release(session.id(), held).await;
+    held.release().await;
     let paused = session.pause_if_idle().expect("idle Session pauses");
-    assert!(probe.hold(session.id()).is_none());
+    assert!(probe.keep_open(session.id()).await.is_none());
     assert!(session.pause_if_idle().is_none());
     assert!(
         session
@@ -166,14 +166,17 @@ async fn a_released_idle_pause_restores_input_and_hold_admission() {
             .is_err()
     );
     drop(paused);
-    let held = probe.hold(session.id()).expect("rollback restores holds");
+    let held = probe
+        .keep_open(session.id())
+        .await
+        .expect("rollback restores holds");
     session
         .submit("admitted after rollback".into(), InputMode::Queue, "main")
         .await
         .unwrap();
     within("idle", session.idle("main")).await.unwrap();
     assert!(!session.unload_if_idle().await.unwrap());
-    probe.release(session.id(), held).await;
+    held.release().await;
     assert!(session.unload_if_idle().await.unwrap());
     env.agent.close().await.unwrap();
 }
@@ -192,7 +195,7 @@ async fn cancelling_the_idle_unload_waiter_does_not_resume_admission() {
     within("release start", probe.close_held.notified()).await;
     releasing.abort();
     assert!(releasing.await.unwrap_err().is_cancelled());
-    assert!(probe.hold(session.id()).is_none());
+    assert!(probe.keep_open(session.id()).await.is_none());
     assert!(
         session
             .submit("not admitted".into(), InputMode::Queue, "main")
@@ -210,15 +213,15 @@ async fn close_ignores_holds_and_refuses_new_ones() {
     let probe = Arc::new(LifecycleProbe::default());
     let env = releasable(&dirs, &probe).await;
     let session = idle_session(&env, &dirs).await;
-    let held = probe.hold(session.id()).unwrap();
+    let held = probe.keep_open(session.id()).await.unwrap();
     probe.hold_next_close();
     let closing = session.close();
     within("close start", probe.close_held.notified()).await;
-    assert!(probe.hold(session.id()).is_none());
+    assert!(probe.keep_open(session.id()).await.is_none());
     assert!(!session.unload_if_idle().await.unwrap());
     probe.release_close.notify_one();
     within("close", closing).await.unwrap();
-    probe.release(session.id(), held).await;
+    held.release().await;
     env.agent.close().await.unwrap();
 }
 
@@ -239,10 +242,10 @@ async fn holds_racing_an_idle_release_never_overlap_it() {
             let (probe, id) = (probe.clone(), session.id().to_owned());
             async move {
                 start.wait().await;
-                while let Some(hold) = probe.hold(&id) {
+                while let Some(hold) = probe.keep_open(&id).await {
                     tokio::task::yield_now().await;
                     assert!(!session.is_unloading(), "a hold overlapped the release");
-                    probe.release(&id, hold).await;
+                    hold.release().await;
                     tokio::task::yield_now().await;
                 }
             }
@@ -279,6 +282,7 @@ async fn a_closed_child_branch_no_longer_refuses_an_idle_release() {
                 source: dim_agent_types::BranchSource::Host {
                     operation_id: "child".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -557,4 +561,271 @@ fn release_later(hold: &Arc<BranchHold>, delay: Duration) -> tokio::task::JoinHa
         tokio::time::sleep(delay).await;
         hold.release.notify_one();
     })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_scope_keep_releases_on_value_error_panic_drop_and_refuses_when_closed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dirs = Dirs::new();
+    let probe = Arc::new(LifecycleProbe::default());
+    let env = releasable(&dirs, &probe).await;
+    let session = idle_session(&env, &dirs).await;
+    let scope = probe.scope(session.id());
+    let row = probe.row(session.id());
+    let lifecycle = probe.lifecycle(session.id());
+
+    // Normal return: holds during work, returns value, releases before return.
+    let session_for_work = session.clone();
+    let value = scope
+        .keep(&row, move || {
+            Box::pin(async move {
+                assert!(!session_for_work.unload_if_idle().await.unwrap());
+                Ok(serde_json::json!({"kept": 7}))
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(value, serde_json::json!({"kept": 7}));
+    drop(
+        session
+            .pause_if_idle()
+            .expect("hold released before return"),
+    );
+
+    // Error return: releases hold before propagating error.
+    let session_for_work = session.clone();
+    let err = scope
+        .keep(&row, move || {
+            Box::pin(async move {
+                assert!(!session_for_work.unload_if_idle().await.unwrap());
+                Err(AgentError::InvalidInput("boom".into()))
+            })
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AgentError::InvalidInput(message) if message == "boom"));
+    drop(session.pause_if_idle().expect("hold released on error"));
+
+    // Panic unwind: releases hold without leaking.
+    let panic_task = tokio::spawn({
+        let (scope, row, session) = (scope.clone(), row.clone(), session.clone());
+        async move {
+            let _ = scope
+                .keep(&row, move || {
+                    Box::pin(async move {
+                        assert!(!session.unload_if_idle().await.unwrap());
+                        panic!("work panicked inside keep")
+                    })
+                })
+                .await;
+        }
+    });
+    assert!(panic_task.await.unwrap_err().is_panic());
+    drop(session.pause_if_idle().expect("hold released on panic"));
+
+    // Dropped call future: releases hold as soon as future is dropped.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_work = entered.clone();
+    let mut kept = Box::pin(scope.keep(&row, move || {
+        Box::pin(async move {
+            entered_work.notify_one();
+            std::future::pending::<dim_agent_runtime::Result<serde_json::Value>>().await
+        })
+    }));
+    tokio::select! {
+        _ = &mut kept => unreachable!("pending keep never finishes"),
+        _ = entered.notified() => {}
+    }
+    assert!(!session.unload_if_idle().await.unwrap());
+    drop(kept);
+    drop(session.pause_if_idle().expect("hold released on drop"));
+
+    // Refusal while idle pause is active: returns Closed and calls work 0 times.
+    let paused = session.pause_if_idle().expect("idle Session pauses");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    let refused = scope
+        .keep(&row, move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(serde_json::Value::Null) })
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, AgentError::Closed(_)));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(paused);
+
+    // Fault observation stays independent of activity holds and does not block idle unload.
+    let obs = lifecycle
+        .observe_fault(&row, Arc::new(|_| Box::pin(async { Ok(()) })))
+        .unwrap();
+    assert!(session.unload_if_idle().await.unwrap());
+    within("release", session.closed()).await.unwrap();
+    let _ = lifecycle.release(obs).await;
+
+    // Refusal after release/close: returns Closed and calls work 0 times.
+    let calls_ref = calls.clone();
+    let refused = scope
+        .keep(&row, move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(serde_json::Value::Null) })
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, AgentError::Closed(_)));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bridge_call_interruption_releases_session_scope_keep_while_caller_row_stays_alive() {
+    use rutis::host::CtxHost;
+    use rutis_bridge::session::{
+        Connection, Dispatch, Endpoint, HostDispatch, Reply, Value as RpcValue, host_key,
+        host_key_in, settle,
+    };
+    use rutis_bridge::{LocalId, PeerId, Session as BridgeSession};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    struct RemoteRuntime {
+        target: Mutex<Option<String>>,
+    }
+    impl Dispatch for RemoteRuntime {
+        fn invoke(&self, _: &Connection, _: &str, method: &str, args: RpcValue) -> Reply {
+            match method {
+                "mount" => Ok(RpcValue::Data(json!({
+                    "services": {},
+                    "features": ["rows.v2", "hosts", "leaf"],
+                    "plugins": null,
+                }))),
+                "rows.schema" => Ok(RpcValue::Data(json!({
+                    "inject": ["sessionScope"],
+                    "optional": [],
+                    "provides": {},
+                }))),
+                "hosts.provide" => {
+                    let list = args.json()?;
+                    let name = list[0].as_str().unwrap_or_default();
+                    if let Some(label) = list.get(2).and_then(|value| value.as_str()) {
+                        *self.target.lock().unwrap() = Some(format!("host:{name}\0{label}"));
+                    }
+                    Ok(RpcValue::Undefined)
+                }
+                _ => Ok(RpcValue::Undefined),
+            }
+        }
+    }
+
+    let dirs = Dirs::new();
+    let probe = Arc::new(LifecycleProbe::default());
+    let env = releasable(&dirs, &probe).await;
+    let session = idle_session(&env, &dirs).await;
+    let row = probe.row(session.id());
+    row.provide(LocalId(PeerId::new("dim-host").unwrap()))
+        .unwrap();
+    let diagnostics = session.diagnostics().unwrap();
+    let scope_plugin = diagnostics
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == "SessionScope")
+        .expect("SessionScope runs in the Session group");
+    let session_group = scope_plugin
+        .parent
+        .expect("SessionScope runs inside a Session group");
+    let session_instance = diagnostics
+        .plugins
+        .iter()
+        .find(|plugin| plugin.id == session_group)
+        .expect("Session group")
+        .instance;
+    let dispatch = row
+        .get_at::<dyn HostDispatch>(&host_key_in("sessionScope", session_instance))
+        .expect("sessionScope exports a generated HostDispatch");
+    if row.get_at(&host_key("sessionScope")).is_none() {
+        row.provide_at::<dyn HostDispatch>(host_key("sessionScope"), dispatch)
+            .unwrap();
+    }
+
+    let (host_channel, remote_channel) = rutis_bridge::memory::pair();
+    let remote_runtime = Arc::new(RemoteRuntime {
+        target: Mutex::new(None),
+    });
+    let mut remote_endpoint = Endpoint::rust(PeerId::new("remote-runtime").unwrap());
+    remote_endpoint.capabilities.push("runtime".into());
+    let remote_conn =
+        Connection::open(remote_channel, remote_runtime.clone(), remote_endpoint).unwrap();
+
+    let (greeted, remote_ready) = tokio::join!(
+        BridgeSession::handshake(&row, host_channel),
+        remote_conn.ready()
+    );
+    remote_ready.unwrap();
+    let greeted = greeted.unwrap();
+    let bridge_handle = greeted.handle();
+    let bridge_fiber = row.plugin(greeted);
+    (&bridge_fiber).await.unwrap();
+
+    let remote_row = bridge_handle.run("worker", json!({})).unwrap();
+    remote_row.loaded().await.unwrap();
+    let target = remote_runtime
+        .target
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("bridge leased sessionScope for the remote row");
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_cb = entered.clone();
+    let future_ref = remote_conn
+        .invoke_async(
+            &target,
+            "keep",
+            RpcValue::List(vec![RpcValue::callback(move |_| {
+                entered_cb.notify_one();
+                Ok(RpcValue::future(std::future::pending()))
+            })]),
+        )
+        .await
+        .unwrap();
+    let awaiting = tokio::spawn(settle(future_ref));
+    within("bridge keep enters callback", entered.notified()).await;
+    assert!(
+        !session.unload_if_idle().await.unwrap(),
+        "in-flight bridge keep blocks idle unload"
+    );
+
+    // Interrupt only this single bridge call (sends Cancel + Release so the
+    // host drops AsyncResult and aborts SessionScope::keep) while the calling
+    // row stays alive.
+    awaiting.abort();
+    let _ = awaiting.await;
+
+    let described = settle(
+        remote_conn
+            .invoke_async(&target, "describe", RpcValue::List(vec![]))
+            .await
+            .unwrap(),
+    )
+    .await
+    .expect("calling row stays alive after interrupting one keep call")
+    .json()
+    .unwrap();
+    assert_eq!(described["sessionId"], session.id());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if session.unload_if_idle().await.unwrap() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "bridge call interruption must release the Session hold while the row stays alive"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    within("session closed", session.closed()).await.unwrap();
+    drop(remote_row);
+    drop(remote_conn);
+    env.agent.close().await.unwrap();
 }

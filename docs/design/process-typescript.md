@@ -323,9 +323,8 @@ an optional lookup API or a hard dependency from every Session to its owner.
 P7 A17 already uses the first actual `sessions.launch` reply's policy.
 
 The accepted [native access contract](p6-p7-bindings.md) supplies generated
-`sessionPermissions` for current branch policy and host defaults, and
-`workflowFiles` from Settings for fixed project directories and the calling row’s
-read-only packages. Both use the current Rust export generator. Native
+`sessionPermissions` for current branch policy and host defaults, through the
+current Rust export generator. Native
 `timelineContext.input` retains admitted work, and the destination branch accepts each
 `submissionId` once, so a replacement row resubmits instead of waiting for it. These bindings do not establish
 P6/P7 business acceptance or full Ready.
@@ -354,7 +353,7 @@ native Session use follows the existing optional-row rules. Business Settings
 edits still do not reload either row. A structural owner reload may retire its
 real dependents, as ADR 002 D3 permits.
 
-The process dependencies specified by [Scheduler §1](plugins/Scheduler.md#1-structure) and [Workflow §1](plugins/Workflow.md#1-structure) share `sessions`, `settings`, `pluginFiles` and `managementMethods`; Workflow also injects `workflowFiles`. The stable `AgentDirectory` provides `sessions` rather than the reloading Agents index. `workflowFiles` belongs to the Settings generation the Workflow row already injects, so it adds no independent reload source. `settings` and `pluginFiles` do not depend on Provider or the Agents index. Provider and Agents-index reloads therefore do not reach these owners through the old dependency chain in #35. Structural reloads of their declared
+The process dependencies specified by [Scheduler §1](plugins/Scheduler.md#1-structure) and [Workflow §1](plugins/Workflow.md#1-structure) share `sessions`, `settings`, `pluginFiles` and `managementMethods`. The stable `AgentDirectory` provides `sessions` rather than the reloading Agents index. `settings` and `pluginFiles` do not depend on Provider or the Agents index. Provider and Agents-index reloads therefore do not reach these owners through the old dependency chain in #35. Structural reloads of their declared
 dependencies still propagate. The owner rows must keep this stable dependency
 boundary: adding a frequently reloading dependency needs a new availability
 decision. If an owner also injects a reloading service such
@@ -389,9 +388,9 @@ Session recovery does not undo accepted work. For example, check Scheduler job
 state or Workflow run history before repeating a start; a fresh binding alone is
 not proof that the earlier operation failed.
 
-The real Scheduler and Workflow packages must also reject calls once their own
-cleanup begins; the host's retained-generation guard does not replace that
-package contract.
+The real Scheduler package and the native Workflow owner must also reject calls
+once their own cleanup begins; the host's retained-generation guard does not
+replace that owner contract.
 
 **Recovery.** No Session reload is needed: once the owner and the dependent tool row
 are active again, the next request uses the current provider. Calls rejected or
@@ -443,28 +442,30 @@ The provider depends only on FileStorage, preserving §5.1's stable boundary.
 Session and branch parts resolve this same shared service through the existing
 catalog; a Session-only configuration must not require a dummy process row.
 
-The face offers `withLock(name, work)`, `read(name, offset, length)`,
-`readBytes(name)`, `replaceBytes(name, bytes)`, `write(name, next)`,
-`createDirectory(name)`, `list(prefix)` and `remove(name)`; there is no scope,
-lease or reader object ([PluginFiles](plugins/PluginFiles.md)). `list` returns
+The face offers `withLock({name}, work)`, `read({name, offset, length})`,
+`readBytes({name})`, `replaceBytes({name, bytes})`, `write({name}, next)`,
+`createDirectory({name})`, `list({prefix})` and `remove({name})`; there is no scope,
+lease or reader object ([PluginFiles](plugins/PluginFiles.md)). `list({prefix})` returns
 one level of a directory prefix, sorted, each entry its name relative to the
 authorized root and its kind, and never enters a directory entry; a returned
 name is the resolved components joined by `/`, so it can be passed straight to
 another operation, and on Unix a backslash is part of a name while on Windows
-it separates. `remove` takes a file or a directory tree, waits for a writer's
+it separates. `remove({name})` takes a file or a directory tree, waits for a writer's
 key until cancellation, and answers `cancelled` when the wait ends. Text and
 binary are separate operations on the same names: `withLock` uses the v1 text
-envelope, `readBytes` and `replaceBytes` carry raw bytes. A text read of a raw
+envelope, `readBytes({name})` and `replaceBytes({name, bytes})` carry raw bytes. A text read of a raw
 file fails `invalid_data` and leaves it untouched, and a binary read of a text
 file returns its envelope bytes. The byte operations are whole-buffer and
 capped at 8 MiB, which bounds one allocation. A text replacement is admitted
-when its serialized record fits the runtime's 16 MiB frame; a larger one fails
-that call before the file changes.
+when its inner text fits the 16 MiB text-record limit; a larger
+one fails `invalid_data` before the file changes. This is the owner's content
+limit, independent of transport framing; the former 16 MiB frame is not a text
+record limit.
 
-`createDirectory(name)` creates missing parents and returns the node-local work
-path. `read(name, offset, length)` returns one 64 KiB page, its file size and
+`createDirectory({name})` creates missing parents and returns the node-local work
+path. `read({name, offset, length})` returns one 64 KiB page, its file size and
 whether it reached the end; an absent file answers `data: null`, and there is
-no reader id to release. `write(name, next)` consumes byte chunks until null
+no reader id to release. `write({name}, next)` consumes byte chunks until null
 and replaces the file atomically; source failure or cancellation discards the
 partial replacement.
 
@@ -476,15 +477,15 @@ creates `<root>/<id>/` when it turns a plugin with code on
 an embedding host that supplies rows itself provisions the consumer directories
 at installation. Scheduler uses `scheduler/` and Workflow uses `workflow/`.
 Only `createDirectory` creates missing parents. For an absent parent,
-`write` returns `missing_parent`, `read` returns `data: null`, and `withLock`
-returns `invalid` before invoking its callback. The consumer surfaces that
+`write` returns `io`, `read` returns `data: null`, and `withLock`
+returns `io` before invoking its callback. The consumer surfaces that
 storage failure and starts no run effect; it does not create a Session or
 submit input without the required durable transition.
 
 The actual Node acceptance uses isolated product homes. Public process and
 Session-only configurations read and replace versioned text without a managed
 plugin. Closing the provider rejects new operations and waits for held
-transactions to settle. An unprovisioned parent returns `missing_parent`,
+transactions to settle. An unprovisioned parent returns `io`,
 creates no directory and does not enter the callback; invalid stored bytes
 return `invalid_data` and remain unchanged. Without a product root the process
 row stays Pending while native Sessions remain usable. Managed and public rows

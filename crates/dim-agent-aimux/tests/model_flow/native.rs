@@ -110,6 +110,7 @@ async fn bedrock_native_auth_stream_and_continuation_are_first_party() {
                         },
                     },
                 ]),
+                response_output: None,
             }],
         );
         request.tools = Some(MockTools.definitions().into());
@@ -160,6 +161,7 @@ async fn bedrock_native_auth_stream_and_continuation_are_first_party() {
             Arc::new(Message {
                 role: Role::Assistant,
                 content: MessageContent::Parts(replay),
+                response_output: None,
             }),
             Arc::new(Message {
                 role: Role::ToolResult,
@@ -169,6 +171,7 @@ async fn bedrock_native_auth_stream_and_continuation_are_first_party() {
                     structured_content: None,
                     is_error: None,
                 }]),
+                response_output: None,
             }),
         ];
         let mut replay_stream = host
@@ -307,6 +310,7 @@ async fn bedrock_native_auth_stream_and_continuation_are_first_party() {
                         signature: Some("signature".into()),
                     }),
                 }]),
+                response_output: None,
             }],
         );
         invalid.config = Some(ModelConfig::default());
@@ -339,6 +343,7 @@ async fn bedrock_native_auth_stream_and_continuation_are_first_party() {
                         },
                     },
                 ]),
+                response_output: None,
             }],
         );
         assert!(matches!(
@@ -702,6 +707,7 @@ async fn xai_native_continuation_roundtrips_and_owner_releases_streams() {
         Message {
             role: Role::Assistant,
             content: MessageContent::Parts(replay),
+            response_output: None,
         },
         Message {
             role: Role::ToolResult,
@@ -711,6 +717,7 @@ async fn xai_native_continuation_roundtrips_and_owner_releases_streams() {
                 is_error: None,
                 structured_content: None,
             }]),
+            response_output: None,
         },
     ]
     .into_iter()
@@ -942,6 +949,7 @@ async fn xai_responses_content_parts_keep_their_blocks() {
                         }),
                     },
                 ]),
+                response_output: None,
             },
         ],
     );
@@ -3833,6 +3841,7 @@ async fn native_unsigned_thinking_completes_and_is_not_replayed() {
                             provider_metadata: None,
                         },
                     ]),
+                    response_output: None,
                 }],
             ));
             let connection = ModelConnection::Http(HttpModelConnection {
@@ -3918,6 +3927,7 @@ async fn native_unsigned_thinking_completes_and_is_not_replayed() {
                             provider_metadata: None,
                         },
                     ]),
+                    response_output: None,
                 }],
             ));
             let connection = ModelConnection::Bedrock(BedrockModelConnection {
@@ -4004,7 +4014,7 @@ async fn native_content_keeps_unsigned_thinking_and_respects_committed_tools() {
                     Message {role:Role::Assistant,content:MessageContent::Parts(vec![
                         MessagePart::Thinking {thinking:"signed".into(),start_time:None,end_time:None,provider_metadata:Some(ContentMetadata::Anthropic {signature:"original-signature".into()})},
                         MessagePart::Text {text:"kept".into(),start_time:None,end_time:None,provider_metadata:None},
-                    ])}
+                    ]), response_output: None}
                 ]));
                 let connection = ModelConnection::Http(HttpModelConnection {
                     protocol: ModelProtocol::Anthropic,
@@ -4404,6 +4414,7 @@ async fn native_bedrock_leaves_stored_chat_thinking_out_of_the_turn() {
                             provider_metadata: None,
                         },
                     ]),
+                    response_output: None,
                 },
                 Message::text(Role::User, "again"),
             ],
@@ -4464,10 +4475,10 @@ impl ToolDriver for ImageEcho {
         Box::pin(async move {
             Ok(ToolResult {
                 content: ToolContent::Blocks(vec![
-                    ContentBlock::Text {
+                    ToolContentBlock::Text {
                         text: "result text".into(),
                     },
-                    ContentBlock::Image {
+                    ToolContentBlock::Image {
                         source: ImageSource {
                             file_id: None,
                             source_type: ImageSourceType::Base64,
@@ -4476,7 +4487,7 @@ impl ToolDriver for ImageEcho {
                             url: None,
                         },
                     },
-                    ContentBlock::Image {
+                    ToolContentBlock::Image {
                         source: ImageSource {
                             file_id: None,
                             source_type: ImageSourceType::Url,
@@ -4485,7 +4496,7 @@ impl ToolDriver for ImageEcho {
                             url: Some("https://example.invalid/image.png".into()),
                         },
                     },
-                    ContentBlock::Image {
+                    ToolContentBlock::Image {
                         source: ImageSource {
                             file_id: None,
                             source_type: ImageSourceType::Base64,
@@ -4558,7 +4569,7 @@ async fn tool_result_images_take_the_form_its_protocol_defines() {
             );
             for content in tool_result_events(&events) {
                 assert!(
-                    matches!(content, ToolContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ContentBlock::Image { .. }))),
+                    matches!(content, ToolContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ToolContentBlock::Image { .. }))),
                     "{kind}: the stored tool result keeps the image"
                 );
             }
@@ -4679,7 +4690,7 @@ async fn a_model_without_image_input_gets_references_and_unreferenceable_image_p
         ));
         for content in tool_result_events(&events) {
             assert!(
-                matches!(content, ToolContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ContentBlock::Image { .. }))),
+                matches!(content, ToolContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ToolContentBlock::Image { .. }))),
                 "the stored tool result keeps the image the request replaced"
             );
         }
@@ -4716,16 +4727,17 @@ fn error_tool_result_request(is_error: bool) -> ModelRequest {
                     input,
                     start_time: None,
                 }]),
+                response_output: None,
             },
             Message {
                 role: Role::ToolResult,
                 content: MessageContent::Parts(vec![MessagePart::ToolResult {
                     tool_use_id: "call-1".into(),
                     content: ToolContent::Blocks(vec![
-                        ContentBlock::Text {
+                        ToolContentBlock::Text {
                             text: "result text".into(),
                         },
-                        ContentBlock::Image {
+                        ToolContentBlock::Image {
                             source: ImageSource {
                                 file_id: None,
                                 source_type: ImageSourceType::Base64,
@@ -4738,6 +4750,7 @@ fn error_tool_result_request(is_error: bool) -> ModelRequest {
                     structured_content: None,
                     is_error: Some(is_error),
                 }]),
+                response_output: None,
             },
         ],
     );
@@ -5076,6 +5089,7 @@ async fn a_stored_summary_index_loads_and_continues() {
             Message {
                 role: Role::Assistant,
                 content: MessageContent::Parts(vec![loaded]),
+                response_output: None,
             },
         ],
     );
@@ -5850,6 +5864,7 @@ async fn the_http_body_budget_counts_wire_bytes_and_retries_only_with_smaller_hi
                     },
                 },
             ]),
+            response_output: None,
         }],
     );
     request.system = Some(Arc::new(SystemPrompt::Text("Answer briefly".into())));
@@ -6364,10 +6379,12 @@ async fn chatgpt_plan_replays_namespaced_tool_calls_without_stored_responses() {
         Arc::new(Message {
             role: Role::Assistant,
             content: MessageContent::Parts(parts),
+            response_output: None,
         }),
         Arc::new(Message {
             role: Role::ToolResult,
             content: MessageContent::Parts(tool_results),
+            response_output: None,
         }),
     ]);
     let mut result = host
@@ -6944,4 +6961,71 @@ async fn responses_a_service_tier_outside_the_schema_fails_before_sending() {
         server.received_requests().await.unwrap().is_empty(),
         "the request must not be sent"
     );
+}
+
+#[tokio::test]
+async fn google_ultra_turn_uses_the_plan_route_and_bearer() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+    let server = MockServer::start().await;
+    let frames = [
+        json!({"event_type":"step.start","index":0,"step":{"type":"model_output"}}),
+        json!({"event_type":"step.delta","index":0,"delta":{"type":"text","text":"plan answer"}}),
+        json!({"event_type":"step.stop","index":0}),
+        json!({"event_type":"interaction.completed","interaction":{"status":"completed"}}),
+    ];
+    let body = frames
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect::<String>();
+    Mock::given(method("POST"))
+        .and(path("/v1beta/interactions:createPerUserQuota"))
+        .and(header("authorization", "Bearer plan-fixture"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let root = rutis::Ctx::root().unwrap();
+    root.plugin(AimuxPlugin::default()).await.unwrap();
+    let host = root.get::<ModelHost>().unwrap();
+    let connection = ModelConnection::Http(HttpModelConnection {
+        protocol: ModelProtocol::Gemini,
+        base_url: format!("{}/v1beta", server.uri()),
+        headers: Default::default(),
+        network: Default::default(),
+        bearer: Some("plan-fixture".into()),
+        api_key: None,
+        preset: Some("google-ai-ultra".into()),
+    });
+    let request = ModelRequest::new(
+        "google-ai-ultra",
+        "gemini-fixture",
+        vec![Message::text(Role::User, "hi")],
+    );
+    let mut stream = host
+        .0
+        .invoke(Arc::new(request), connection, CancellationToken::new())
+        .await
+        .unwrap();
+    let mut stop = None;
+    let mut output = String::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk.unwrap() {
+            ModelChunk::Text(text) => output.push_str(&text),
+            ModelChunk::MessageStop { reason, .. } => stop = Some(reason),
+            _ => {}
+        }
+    }
+    assert_eq!(output, "plan answer");
+    assert_eq!(stop, Some(ModelStopReason::EndTurn));
+    let requests = server.received_requests().await.unwrap();
+    let sent = &requests[0];
+    assert!(!sent.headers.contains_key("x-goog-api-key"));
+    assert_eq!(sent.body_json::<Value>().unwrap()["store"], false);
 }

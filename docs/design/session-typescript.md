@@ -110,7 +110,11 @@ and configuration validation.
 
 After process reconciliation releases its loader operation, App Server's existing startup
 readiness waits for the configured runtimes' rows (`SessionRows::key(row)`) as well as their
-process rows. It uses the existing startup deadline and failure cleanup. This orders Session creation
+process rows. It uses the existing startup deadline and failure cleanup. A required runtime
+whose connection is already down fails this wait at once with its row name and stored reason,
+listing every failed required runtime of that check; a runtime still starting, or one whose
+status is not published, keeps the deadline, and the timeout error names each missing runtime
+row's state. This orders Session creation
 after declaration discovery; it does not wait for genuinely Pending optional Session rows.
 
 Rows naming the same module must use the same snapshot; distinct row ids alone do not make
@@ -317,8 +321,8 @@ A Session row reads its Session from the Session services every language has
 
 | Service | Contract |
 | --- | --- |
-| `sessionScope` | `describe()` returns `{sessionId, restored, config, agent}`: the identity, whether it was restored, the creation-time configuration in the serde form `ToolCall` uses, and the owning Agent. |
-| `sessionLifecycle` | `activated()`, `closing()`, `hold()` and `release(id)`, the phases and activity holds of the Rust `SessionLifecycle`; `hold()` returns the id of a hold the calling row owns, which lasts until `release(id)` or that row's unload. `reportFault` reports a fault, `failure` reads it and `observeFault` subscribes. The calling row releases its subscription with `release(id)` or on unload. |
+| `sessionScope` | `describe()` returns `{sessionId, restored, config, agent}`: the identity, whether it was restored, the creation-time configuration in the serde form `ToolCall` uses, and the owning Agent. `phase()` reads the Session phase, `reportFault` reports a fault, `call`/`lineCall` route to Session or branch faces, and `keep(work)` holds the Session against idle release while `work` runs: it rejects with `Closed` without calling `work` once closing or idle release is decided, and releases the hold before returning/rejecting or when the bridge call is interrupted, the connection drops, or the calling row unloads. Because `@arcships/rutis-runtime` does not cancel outbound JavaScript Promises, a live Node row ends `keep` when `work` settles, on disconnect, or on row unload. |
+| `sessionLifecycle` | `activated()`, `closing()`, and `unloading()`, the lifecycle phases of the Rust `SessionLifecycle`, plus `reportFault`, `failure`, `observeFault`, and `release(id)` for fault observations. The calling row ends its fault observation with `release(id)` or on unload. |
 
 There is no setup call and no `sessionEvents:<part>` entry: the row registers
 ``ctx.on(`session/${sessionId}`, listener)`` in its `apply` with the id it read. The channel name is

@@ -56,10 +56,10 @@ fn native_events() -> Vec<AgentEvent> {
     });
     let result = ToolResult {
         content: ToolContent::Blocks(vec![
-            ContentBlock::Text {
+            ToolContentBlock::Text {
                 text: "Done".into(),
             },
-            ContentBlock::Image {
+            ToolContentBlock::Image {
                 source: ImageSource {
                     file_id: None,
                     source_type: ImageSourceType::Base64,
@@ -77,6 +77,7 @@ fn native_events() -> Vec<AgentEvent> {
                 structured_content: None,
                 is_error: Some(false),
             }]),
+            response_output: None,
         }]),
         ..Default::default()
     };
@@ -209,6 +210,7 @@ fn native_events() -> Vec<AgentEvent> {
             },
             branch: "child".into(),
             prompt: "Inspect".into(),
+            title: None,
         }),
         EventKind::BranchStart(BranchStartData {
             parent: Some("main".into()),

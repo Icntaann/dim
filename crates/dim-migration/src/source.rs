@@ -6,6 +6,7 @@ use dim_agent_capabilities::file_storage::{
 use dim_agent_types::{Message, MessageContent, MessagePart, ModelId, Role};
 use dim_app_server::protocol::SessionOrigin;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rutis::{Ctx, host::CtxHost};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -229,6 +230,7 @@ fn excluded_from_context(metadata: &Value) -> bool {
 impl Source {
     pub async fn open(
         files: Arc<FileStorage>,
+        roots: Arc<dim_agent_capabilities::file_storage::FileStorageRoots>,
         home: PathBuf,
         target_root: usize,
         cancel: &CancellationToken,
@@ -236,7 +238,6 @@ impl Source {
         let target = PathBuf::from(files.root_path(RootRef { root: target_root }).await?.path);
         let home = validate_source_home(&home, &target)?;
         let run = crate::ledger::acquire_run(
-            &files,
             target
                 .join("migration/snapshot-run")
                 .to_string_lossy()
@@ -252,15 +253,18 @@ impl Source {
             .entries
         {
             files
-                .remove(dim_agent_capabilities::file_storage::RemoveTarget::Path {
-                    path: snapshots
-                        .join(entry.name.as_os())
-                        .to_string_lossy()
-                        .into_owned(),
-                })
+                .remove(
+                    &Ctx::root().unwrap(),
+                    dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                        path: snapshots
+                            .join(entry.name.as_os())
+                            .to_string_lossy()
+                            .into_owned(),
+                    },
+                )
                 .await?;
         }
-        let _root = files
+        let _root = roots
             .add_root(AddRoot {
                 path: home.to_string_lossy().into_owned(),
             })
@@ -308,20 +312,49 @@ impl Source {
             let path = snapshot.clone();
             let (db, mut tables) = tokio::task::spawn_blocking(move || -> Result<_> {
                 let (connection, tables) = read_database(path)?;
-                {
-                    let table = "sessions";
-                    let columns: &[&str] = &[
-                        "sessionId",
-                        "cwd",
-                        "title",
-                        "status",
-                        "tags",
-                        "createdAt",
-                        "updatedAt",
-                        "sessionMode",
-                        "cursor",
-                        "compactionSegments",
-                    ];
+                for (table, columns) in [
+                    (
+                        "sessions",
+                        &[
+                            "sessionId",
+                            "cwd",
+                            "title",
+                            "status",
+                            "tags",
+                            "createdAt",
+                            "updatedAt",
+                            "version",
+                        ][..],
+                    ),
+                    (
+                        "messages",
+                        &[
+                            "messageId",
+                            "sessionId",
+                            "role",
+                            "parts",
+                            "attachments",
+                            "metadata",
+                            "orderKey",
+                            "createdAt",
+                        ][..],
+                    ),
+                    (
+                        "session_states",
+                        &[
+                            "sessionId",
+                            "selectedProviderId",
+                            "selectedModelId",
+                            "settings",
+                            "permissionSettings",
+                            "currentMode",
+                        ][..],
+                    ),
+                    (
+                        "compaction_states",
+                        &["sessionId", "cursor", "compactionSegments"][..],
+                    ),
+                ] {
                     if !tables.contains_key(table) {
                         return Err(Error::Source(format!(
                             "Legacy database lacks required table {table}"
@@ -404,9 +437,12 @@ impl Source {
         .await;
         if result.is_err() {
             files
-                .remove(dim_agent_capabilities::file_storage::RemoveTarget::Path {
-                    path: directory.to_string_lossy().into_owned(),
-                })
+                .remove(
+                    &Ctx::root().unwrap(),
+                    dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                        path: directory.to_string_lossy().into_owned(),
+                    },
+                )
                 .await?;
         }
         result
@@ -706,6 +742,7 @@ impl Source {
                 message: Message {
                     role,
                     content: MessageContent::Parts(parts),
+                    response_output: None,
                 },
                 in_context,
             });
@@ -1159,9 +1196,12 @@ impl Source {
         drop(self.terminal.lock().unwrap().take());
         let _ = cancel;
         self.files
-            .remove(dim_agent_capabilities::file_storage::RemoveTarget::Path {
-                path: self.directory.to_string_lossy().into_owned(),
-            })
+            .remove(
+                &Ctx::root().unwrap(),
+                dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                    path: self.directory.to_string_lossy().into_owned(),
+                },
+            )
             .await?;
         Ok(())
     }
@@ -1299,6 +1339,7 @@ async fn copy_snapshot(
     let storage_for_pull = storage.clone();
     storage
         .write(
+            &Ctx::root().unwrap(),
             WriteRequest {
                 path: destination,
                 permissions: Permissions::Preserve,

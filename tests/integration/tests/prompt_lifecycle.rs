@@ -604,6 +604,7 @@ async fn prepared_model_call_keeps_its_configuration_while_later_turn_uses_refre
                         source: BranchSource::Host {
                             operation_id: "child".into(),
                         },
+                        title: None,
                     },
                 )
                 .await
@@ -773,6 +774,7 @@ async fn a_line_records_the_system_it_sends_across_a_parent_block() {
                 source: BranchSource::Host {
                     operation_id: "child".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -990,6 +992,7 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
                     source: BranchSource::Host {
                         operation_id: "prompt".into(),
                     },
+                    title: None,
                 },
             )
             .await
@@ -1848,6 +1851,7 @@ async fn a_refused_child_opening_settles_in_flight_receipts_before_branch_creati
                 source: BranchSource::Host {
                     operation_id: "refused-child".into(),
                 },
+                title: None,
             },
         )
         .await;
@@ -2023,15 +2027,17 @@ async fn startup_opening_dispatch_is_free_and_close_or_deadline_joins_the_host()
                         session_id: "startup".into(),
                         branch_id: "main".into(),
                     };
-                    let records = store
-                        .read(&key, 1..=store.head(&key).await.unwrap())
-                        .await
-                        .unwrap();
+                    let events = dim_agent_runtime::testing::store_events(
+                        store.as_ref(),
+                        &key,
+                        1..=store.head(&key).await.unwrap(),
+                    )
+                    .await
+                    .unwrap();
                     assert!(
-                        !records.iter().any(|record| matches!(
-                            record.event.kind,
-                            EventKind::ContextConfigured(_)
-                        )),
+                        !events
+                            .iter()
+                            .any(|event| matches!(event.kind, EventKind::ContextConfigured(_))),
                         "cancelled initial result published"
                     );
                 }
@@ -2095,6 +2101,7 @@ async fn child_opening_deadline_or_close_joins_before_recording_failure() {
                         source: BranchSource::Host {
                             operation_id: "startup-child".into(),
                         },
+                        title: None,
                     },
                 )
                 .await
@@ -2132,21 +2139,24 @@ async fn child_opening_deadline_or_close_joins_before_recording_failure() {
             session_id: session.id().into(),
             branch_id: "main".into(),
         };
-        let records = store
-            .read(&key, 1..=store.head(&key).await.unwrap())
-            .await
-            .unwrap();
-        let child = records
+        let events = dim_agent_runtime::testing::store_events(
+            store.as_ref(),
+            &key,
+            1..=store.head(&key).await.unwrap(),
+        )
+        .await
+        .unwrap();
+        let child = events
             .iter()
-            .find_map(|record| match &record.event.kind {
+            .find_map(|event| match &event.kind {
                 EventKind::BranchCreate(data) => Some(data.branch.clone()),
                 _ => None,
             })
             .unwrap();
         assert_eq!(
-            records
+            events
                 .iter()
-                .filter(|record| matches!(record.event.kind, EventKind::BranchCreateFailed(_)))
+                .filter(|event| matches!(event.kind, EventKind::BranchCreateFailed(_)))
                 .count(),
             1
         );
@@ -2154,17 +2164,20 @@ async fn child_opening_deadline_or_close_joins_before_recording_failure() {
             branch_id: child,
             ..key
         };
-        let child = store
-            .read(&key, 1..=store.head(&key).await.unwrap())
-            .await
-            .unwrap();
+        let child = dim_agent_runtime::testing::store_events(
+            store.as_ref(),
+            &key,
+            1..=store.head(&key).await.unwrap(),
+        )
+        .await
+        .unwrap();
         assert!(
             child
                 .iter()
-                .any(|record| matches!(record.event.kind, EventKind::BranchStart(_)))
+                .any(|event| matches!(event.kind, EventKind::BranchStart(_)))
         );
-        assert!(!child.iter().any(|record| matches!(
-            record.event.kind,
+        assert!(!child.iter().any(|event| matches!(
+            event.kind,
             EventKind::InputMessage(_) | EventKind::ContextConfigured(_)
         )));
         agent.close().await.unwrap();
@@ -2525,6 +2538,7 @@ async fn an_undelivered_initial_context_prompt_is_adopted_again_in_a_child() {
                 source: BranchSource::Host {
                     operation_id: "prompt".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -2638,6 +2652,7 @@ async fn a_delivered_initial_context_prompt_is_inherited_and_unchanged_in_a_chil
                 source: BranchSource::Host {
                     operation_id: "prompt".into(),
                 },
+                title: None,
             },
         )
         .await

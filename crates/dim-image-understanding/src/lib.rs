@@ -7,8 +7,8 @@ use dim_agent_capabilities::{
     auxiliary_model::require_sendable_image,
     host::{
         AuxiliaryErrorCode, AuxiliaryModel, AuxiliaryRequest, HostError, HostFuture,
-        ModelPortError, ModelSelectionHost, ModelSelectionRequest, ModelStopReason,
-        SessionFilesHost, ToolExecutionContext,
+        ModelPortError, ModelSelectionHost, ModelSelectionRequest, ModelStopReason, SessionFiles,
+        ToolExecutionContext,
     },
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
@@ -83,7 +83,7 @@ impl Drop for Flight {
 
 struct ImageUnderstanding {
     tree: Arc<TimelineTree>,
-    files: Arc<SessionFilesHost>,
+    files: Arc<SessionFiles>,
     identity: Arc<SessionScope>,
     targets: Arc<ModalityTargets>,
     auxiliary: Arc<AuxiliaryModel>,
@@ -204,6 +204,7 @@ impl ImageUnderstanding {
                         messages: vec![Message {
                             role: Role::User,
                             content: MessageContent::Parts(parts),
+                            response_output: None,
                         }],
                         max_output_tokens: Some(2048),
                     };
@@ -306,6 +307,7 @@ impl ImageUnderstanding {
                 ModelSelectionRequest {
                     explicit: Some(target.clone()),
                     cwd: None,
+                    reasoning_effort: None,
                 },
                 cancel.clone(),
             )
@@ -355,7 +357,7 @@ impl ToolHandler for ImageUnderstanding {
 pub struct ImageUnderstandingPlugin {
     tools: Key<ToolRegistry>,
     tree: Key<TimelineTree>,
-    files: Key<SessionFilesHost>,
+    files: Key<SessionFiles>,
     identity: Key<SessionScope>,
     targets: Key<ModalityTargets>,
     auxiliary: Key<AuxiliaryModel>,

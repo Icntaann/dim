@@ -128,7 +128,7 @@ release their process trees before returning; collaboration members do not
 background commands. Output files are not deleted simply by plugin unload.
 A result that carries `outputPath` registers that path with `sessionFiles` before
 it leaves the part; a registration failure fails the call (ADR 013 D2). A
-`SessionFilesHost` in the process is read without injection, so a host without
+`SessionFiles` in the process is read without injection, so a host without
 native storage keeps working and its output stays unowned.
 Before admission, `ToolHost.resolve_write` resolves a native `write` or `edit`
 target and returns that same call with an absolute canonical `path`. ToolExecutor
@@ -719,7 +719,7 @@ releases no lock across a read: the page opens the registered file itself.
 | `B:BranchLifecycle` | This branch's phase, and its identity as one value (`identity()` carries `session_id` and `branch_id`). |
 | `P:HostPlatform` | Read retained task output and stop a running task. |
 | `S:GuideEntries` | Register the exec notification's entry for this branch, until this part unloads. |
-| `S:SessionScope` | `hold()`: each running task holds the Session, so an idle unload waits for it; `release()` after its `exec/ended`. |
+| `S:SessionScope` | `keep()`: each running task holds the Session from before `exec/started` until its `exec/ended` settles. |
 
 ### Events and lifetime
 

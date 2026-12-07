@@ -12,6 +12,8 @@ use crate::{
 };
 use dim_agent_types::InputMode;
 use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
+use rutis::Ctx;
+use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -253,9 +255,11 @@ impl Store {
     /// its bytes stay unchanged.
     pub(crate) async fn reload(&self) -> Result<(), String> {
         let _guard = self.state.change_lock().await;
+        let caller = Ctx::root().map_err(|_| "event hub has no runtime")?;
         let value = self
             .files
             .with_lock(
+                &caller,
                 WithLock {
                     name: SUBSCRIPTIONS_FILE.into(),
                 },
@@ -308,10 +312,12 @@ impl Store {
         R: Send + Serialize + serde::de::DeserializeOwned + 'static,
     {
         let _guard = self.state.change_lock().await;
+        let caller = Ctx::root().map_err(|_| EventHubError::storage("event hub has no runtime"))?;
         let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
         let outcome = self
             .files
             .with_lock(
+                &caller,
                 WithLock {
                     name: SUBSCRIPTIONS_FILE.into(),
                 },
@@ -339,8 +345,8 @@ impl Store {
                             Ok((false, value)) => (None, value),
                             Err(error) => {
                                 return Err(PluginFileError::Rejected {
-                                    reason: "eventhub".into(),
-                                    message: error.to_string(),
+                                    reason: error.code.into(),
+                                    message: error.message,
                                 });
                             }
                         };
@@ -364,5 +370,14 @@ impl Store {
 /// A failed file transaction is the design's `storage`: the change did not
 /// happen and the in-memory copy is unchanged (design A.5, Appendix C).
 fn storage_error(error: PluginFileError) -> EventHubError {
-    EventHubError::storage(error.to_string())
+    match error {
+        PluginFileError::Rejected { reason, message } => match reason.as_str() {
+            "limit_reached" => EventHubError::new("limit_reached", message),
+            "subscription_unknown" => EventHubError::new("subscription_unknown", message),
+            "invalid_params" => EventHubError::invalid_params(message),
+            "invalid_event" => EventHubError::invalid_event(message),
+            _ => EventHubError::storage(message),
+        },
+        error => EventHubError::storage(error.to_string()),
+    }
 }

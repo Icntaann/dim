@@ -28,6 +28,8 @@ const FORMAT_VERSION: u32 = 1;
 pub const MAX_WHOLE_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// One page read, matching FileStorage's page size.
 pub const PAGE_BYTES: u64 = 64 * 1024;
+/// The largest inner text a record may hold; its envelope adds a few bytes.
+pub const MAX_TEXT_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -99,7 +101,8 @@ pub struct PluginFileEntry {
 }
 
 /// Why a file operation did not run or did not commit.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize)]
+#[serde(tag = "code", content = "message", rename_all = "snake_case")]
 pub enum PluginFileError {
     #[error("the file store is closed")]
     Closed,
@@ -149,7 +152,8 @@ fn file_error(error: FileError) -> PluginFileError {
     match error {
         FileError::Closed { .. } => PluginFileError::Closed,
         FileError::Cancelled { .. } => PluginFileError::Cancelled,
-        FileError::Invalid { .. } | FileError::MissingParent { .. } => PluginFileError::InvalidPath,
+        FileError::Invalid { .. } => PluginFileError::InvalidPath,
+        FileError::MissingParent { message } => PluginFileError::Io(message),
         FileError::TooLarge { .. } => PluginFileError::InvalidData,
         FileError::Rejected { reason, .. } if reason == "invalid_data" => {
             PluginFileError::InvalidData
@@ -287,7 +291,12 @@ impl PluginFiles {
     /// missing file passes `None`; the returned text replaces the record, and
     /// `None` keeps the file as it is. The answered value is the change's
     /// `value`.
-    pub async fn with_lock<F>(&self, request: WithLock, change: F) -> Result<Value, PluginFileError>
+    pub async fn with_lock<F>(
+        &self,
+        caller: &Ctx,
+        request: WithLock,
+        change: F,
+    ) -> Result<Value, PluginFileError>
     where
         F: Fn(
                 Option<String>,
@@ -296,43 +305,47 @@ impl PluginFiles {
             + 'static,
     {
         let path = self.path(&request.name).await?;
+        let caller = caller.clone();
         self.run(move |files| async move {
             let value = Arc::new(Mutex::new(Value::Null));
             let slot = value.clone();
             let change = Arc::new(Mutex::new(Some(change)));
             files
                 .storage
-                .update(
-                    UpdateRequest {
-                        path,
-                        claim_id: None,
-                    },
-                    move |current| {
-                        let change = change.lock().unwrap().take().expect("one withLock change");
-                        let slot = slot.clone();
-                        Box::pin(async move {
-                            let text = match current {
-                                None => None,
-                                Some(data) => {
-                                    let bytes = data.decode().map_err(|error| {
-                                        FileError::rejected("invalid_data", error.to_string())
-                                    })?;
-                                    Some(decode_text(&bytes).map_err(|_| {
-                                        FileError::rejected(
-                                            "invalid_data",
-                                            "not a version 1 text record",
-                                        )
-                                    })?)
-                                }
-                            };
-                            let Some(mut next) = change(text).await.map_err(to_file_error)? else {
-                                return Ok(None);
-                            };
-                            *slot.lock().unwrap() = next.value;
-                            Ok(next.text.take().map(|text| Bytes::new(encode_text(text))))
-                        })
-                    },
-                )
+                .update(&caller, UpdateRequest { path }, move |current| {
+                    let change = change.lock().unwrap().take().expect("one withLock change");
+                    let slot = slot.clone();
+                    Box::pin(async move {
+                        let text = match current {
+                            None => None,
+                            Some(data) => {
+                                let bytes = data.decode().map_err(|error| {
+                                    FileError::rejected("invalid_data", error.to_string())
+                                })?;
+                                Some(decode_text(&bytes).map_err(|_| {
+                                    FileError::rejected(
+                                        "invalid_data",
+                                        "not a version 1 text record",
+                                    )
+                                })?)
+                            }
+                        };
+                        let Some(mut next) = change(text).await.map_err(to_file_error)? else {
+                            return Ok(None);
+                        };
+                        if next
+                            .text
+                            .as_ref()
+                            .is_some_and(|text| text.len() > MAX_TEXT_RECORD_BYTES)
+                        {
+                            return Err(FileError::TooLarge {
+                                message: "the text record exceeds 16 MiB".into(),
+                            });
+                        }
+                        *slot.lock().unwrap() = next.value;
+                        Ok(next.text.take().map(|text| Bytes::new(encode_text(text))))
+                    })
+                })
                 .await
                 .map_err(file_error)?;
             let value = value.lock().unwrap().clone();
@@ -388,7 +401,11 @@ impl PluginFiles {
 
     /// Replaces `name` with `bytes`, at most [`MAX_WHOLE_FILE_BYTES`],
     /// atomically under the file's key.
-    pub async fn replace_bytes(&self, request: WriteRequestBytes) -> Result<(), PluginFileError> {
+    pub async fn replace_bytes(
+        &self,
+        caller: &Ctx,
+        request: WriteRequestBytes,
+    ) -> Result<(), PluginFileError> {
         let path = self.path(&request.name).await?;
         let bytes = request
             .bytes
@@ -397,11 +414,13 @@ impl PluginFiles {
         if bytes.len() > MAX_WHOLE_FILE_BYTES {
             return Err(PluginFileError::InvalidData);
         }
+        let caller = caller.clone();
         self.run(move |files| async move {
             let bytes = Arc::new(Mutex::new(Some(bytes)));
             files
                 .storage
                 .write(
+                    &caller,
                     WriteRequest {
                         path,
                         permissions: Permissions::Private,
@@ -420,27 +439,30 @@ impl PluginFiles {
 
     /// Replaces `name` with the chunks `source` yields, one at a time, under
     /// the file's key. No text envelope is involved.
-    pub async fn write<F>(&self, request: NameRequest, source: F) -> Result<(), PluginFileError>
+    pub async fn write<F>(
+        &self,
+        caller: &Ctx,
+        request: NameRequest,
+        source: F,
+    ) -> Result<(), PluginFileError>
     where
         F: Fn() -> BoxFuture<'static, Result<Option<Bytes>, PluginFileError>> + Send + 'static,
     {
         let path = self.path(&request.name).await?;
+        let caller = caller.clone();
         self.run(move |files| async move {
             let source = source;
             files
                 .storage
                 .write(
+                    &caller,
                     WriteRequest {
                         path,
                         permissions: Permissions::Private,
                     },
                     move || {
                         let source = source();
-                        Box::pin(async move {
-                            source.await.map_err(|error| FileError::Io {
-                                message: error.to_string(),
-                            })
-                        })
+                        Box::pin(async move { source.await.map_err(to_file_error) })
                     },
                 )
                 .await
@@ -498,12 +520,16 @@ impl PluginFiles {
     /// Removes `name`: a file, or a directory and everything beneath it.
     /// Waits for a writer's key until cancellation; an absent entry counts as
     /// removed.
-    pub async fn remove(&self, request: NameRequest) -> Result<(), PluginFileError> {
+    pub async fn remove(&self, caller: &Ctx, request: NameRequest) -> Result<(), PluginFileError> {
         let path = self.path(&request.name).await?;
+        let caller = caller.clone();
         self.run(move |files| async move {
             files
                 .storage
-                .remove(dim_agent_capabilities::file_storage::RemoveTarget::Path { path })
+                .remove(
+                    &caller,
+                    dim_agent_capabilities::file_storage::RemoveTarget::Path { path },
+                )
                 .await
                 .map_err(file_error)?;
             Ok(())

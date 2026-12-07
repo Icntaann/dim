@@ -290,6 +290,7 @@ async fn a_replaced_part_during_loading_writes_one_presence_snapshot_after_the_i
                         source: BranchSource::Host {
                             operation_id: "part-replaced".into(),
                         },
+                        title: None,
                     },
                 )
                 .await
@@ -343,6 +344,7 @@ async fn a_part_mounted_after_the_opening_event_dispatched_writes_after_the_iden
                         source: BranchSource::Host {
                             operation_id: "opening-dispatched".into(),
                         },
+                        title: None,
                     },
                 )
                 .await
@@ -479,13 +481,6 @@ impl TimelineStore for SnapshotHoldStore {
         drop(hold);
         self.entered.notify_one();
         Ok(())
-    }
-    fn read_segments<'a>(
-        &'a self,
-        id: &'a str,
-        segments: Vec<(String, std::ops::RangeInclusive<u64>)>,
-    ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<Vec<Vec<StoredEvent>>>> {
-        self.memory.read_segments(id, segments)
     }
     fn trace<'a>(
         &'a self,
@@ -743,13 +738,6 @@ impl TimelineStore for OpeningFactHoldStore {
     ) -> dim_agent_runtime::Result<()> {
         self.memory.append(key, events, publish)
     }
-    fn read_segments<'a>(
-        &'a self,
-        id: &'a str,
-        segments: Vec<(String, std::ops::RangeInclusive<u64>)>,
-    ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<Vec<Vec<StoredEvent>>>> {
-        self.memory.read_segments(id, segments)
-    }
     fn trace<'a>(
         &'a self,
         key: &'a TimelineKey,
@@ -832,6 +820,7 @@ async fn a_held_opening_fact_read_does_not_hold_a_line_open() {
                 source: BranchSource::Host {
                     operation_id: "held-opening-fact".into(),
                 },
+                title: None,
             },
         )
         .await;

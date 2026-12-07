@@ -3,13 +3,11 @@ use crate::{
     StoredEvent, TimelineKey, TimelineStore, TimelineTrace,
 };
 use dim_agent_types::{BranchCreateAt, EventKind, ROOT_BRANCH_ID, RecoverySnapshot};
-use std::{collections::BTreeMap, ops::RangeInclusive, sync::Mutex};
-
-mod query;
+use std::{collections::BTreeMap, sync::RwLock};
 
 /// In-memory storage for standalone Agents, tests and development profiles.
 #[derive(Default)]
-pub struct MemoryTimelineStore(Mutex<BTreeMap<String, MemorySession>>);
+pub struct MemoryTimelineStore(RwLock<BTreeMap<String, MemorySession>>);
 struct MemorySession {
     config: SessionConfig,
     branches: BTreeMap<String, MemoryBranch>,
@@ -22,7 +20,7 @@ struct MemoryBranch {
 }
 impl MemoryTimelineStore {
     pub(crate) fn remove_session(&self, id: &str) {
-        self.0.lock().unwrap().remove(id);
+        self.0.write().unwrap().remove(id);
     }
 }
 impl TimelineStore for MemoryTimelineStore {
@@ -33,11 +31,23 @@ impl TimelineStore for MemoryTimelineStore {
         page: Option<&'a crate::QueryPage>,
     ) -> BoxFuture<'a, Result<crate::QueryResult>> {
         Box::pin(async move {
-            let sessions = self.0.lock().unwrap();
+            let sessions = self.0.read().unwrap();
             let session = sessions.get(&scope.key.session_id).ok_or_else(|| {
                 AgentError::Storage(format!("unknown session {}", scope.key.session_id))
             })?;
-            query::execute(session, scope, query, page)
+            let mut stored = Vec::with_capacity(scope.segments.len());
+            for segment in &scope.segments {
+                let branch = session.branches.get(&segment.branch_id).ok_or_else(|| {
+                    AgentError::Storage(format!("unknown branch {}", segment.branch_id))
+                })?;
+                if segment.stored_through.min(segment.through) > branch.events.len() as u64 {
+                    return Err(AgentError::Storage(
+                        "property read exceeds stored history".into(),
+                    ));
+                }
+                stored.push(branch.events.as_slice());
+            }
+            crate::evaluate_timeline_query(&stored, scope, query, page)
         })
     }
 
@@ -47,7 +57,7 @@ impl TimelineStore for MemoryTimelineStore {
         config: &'a SessionConfig,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let mut sessions = self.0.lock().unwrap();
+            let mut sessions = self.0.write().unwrap();
             if sessions.contains_key(session_id) {
                 return Err(AgentError::Storage(format!(
                     "session {session_id} already exists"
@@ -65,6 +75,7 @@ impl TimelineStore for MemoryTimelineStore {
                         parent: None,
                         branch_point: None,
                         create_anchor: None,
+                        title: None,
                     },
                     events: vec![],
                     snapshots: BTreeMap::new(),
@@ -90,7 +101,7 @@ impl TimelineStore for MemoryTimelineStore {
         Box::pin(async move {
             Ok(self
                 .0
-                .lock()
+                .read()
                 .unwrap()
                 .get(session_id)
                 .map(|s| s.config.clone()))
@@ -98,7 +109,7 @@ impl TimelineStore for MemoryTimelineStore {
     }
     fn branches<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<Vec<StoredBranch>>> {
         Box::pin(async move {
-            let sessions = self.0.lock().unwrap();
+            let sessions = self.0.read().unwrap();
             let session = sessions
                 .get(session_id)
                 .ok_or_else(|| AgentError::Storage(format!("unknown session {session_id}")))?;
@@ -114,7 +125,7 @@ impl TimelineStore for MemoryTimelineStore {
     }
     fn head<'a>(&'a self, key: &'a TimelineKey) -> BoxFuture<'a, Result<u64>> {
         Box::pin(async move {
-            let sessions = self.0.lock().unwrap();
+            let sessions = self.0.read().unwrap();
             let session = sessions.get(&key.session_id).ok_or_else(|| {
                 AgentError::Storage(format!("unknown session {}", key.session_id))
             })?;
@@ -144,7 +155,7 @@ impl TimelineStore for MemoryTimelineStore {
             if sequence == 0 {
                 return Ok(0);
             }
-            let sessions = self.0.lock().unwrap();
+            let sessions = self.0.read().unwrap();
             let session = sessions.get(&key.session_id).ok_or_else(|| {
                 AgentError::Storage(format!("unknown session {}", key.session_id))
             })?;
@@ -164,7 +175,7 @@ impl TimelineStore for MemoryTimelineStore {
         events: Vec<StoredEvent>,
         publish: PublishCallback,
     ) -> Result<()> {
-        let mut sessions = self.0.lock().unwrap();
+        let mut sessions = self.0.write().unwrap();
         let session = sessions
             .get_mut(&key.session_id)
             .ok_or_else(|| AgentError::Storage(format!("unknown session {}", key.session_id)))?;
@@ -196,6 +207,10 @@ impl TimelineStore for MemoryTimelineStore {
                                 BranchCreateAt::Sequence { sequence } => sequence,
                             }),
                             create_anchor: Some(record.event.sequence),
+                            title: Some(dim_agent_types::branch_title(
+                                data.title.as_deref(),
+                                &data.prompt,
+                            )),
                         },
                         events: vec![],
                         snapshots: BTreeMap::new(),
@@ -213,45 +228,6 @@ impl TimelineStore for MemoryTimelineStore {
         publish(Ok(()));
         Ok(())
     }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        Box::pin(async move {
-            let sessions = self.0.lock().unwrap();
-            segments
-                .into_iter()
-                .map(|(branch, range)| {
-                    let session = sessions.get(session_id).ok_or_else(|| {
-                        AgentError::Storage(format!("unknown session {session_id}"))
-                    })?;
-                    let events = &session
-                        .branches
-                        .get(&branch)
-                        .ok_or_else(|| AgentError::Storage(format!("unknown branch {branch}")))?
-                        .events;
-                    let end = *range.end();
-                    if end == 0 {
-                        return Ok(vec![]);
-                    }
-                    if events
-                        .get((end - 1) as usize)
-                        .is_some_and(|r| r.batch_end > end)
-                    {
-                        return Err(AgentError::InvalidInput(format!(
-                            "sequence {end} is inside an atomic batch"
-                        )));
-                    }
-                    Ok(events
-                        .iter()
-                        .filter(|r| range.contains(&r.event.sequence))
-                        .cloned()
-                        .collect())
-                })
-                .collect()
-        })
-    }
 
     fn trace<'a>(
         &'a self,
@@ -264,7 +240,7 @@ impl TimelineStore for MemoryTimelineStore {
             }
             Ok(self
                 .0
-                .lock()
+                .read()
                 .unwrap()
                 .get(&key.session_id)
                 .and_then(|s| s.branches.get(&key.branch_id))
@@ -278,7 +254,7 @@ impl TimelineStore for MemoryTimelineStore {
         snapshot: RecoverySnapshot,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let mut sessions = self.0.lock().unwrap();
+            let mut sessions = self.0.write().unwrap();
             let branch = sessions
                 .get_mut(&key.session_id)
                 .and_then(|session| session.branches.get_mut(&key.branch_id))
@@ -308,7 +284,7 @@ impl TimelineStore for MemoryTimelineStore {
         Box::pin(async move {
             Ok(self
                 .0
-                .lock()
+                .read()
                 .unwrap()
                 .get(&key.session_id)
                 .and_then(|s| s.branches.get(&key.branch_id))
@@ -370,6 +346,50 @@ mod tests {
             .unwrap();
     }
 
+    async fn read_events(
+        store: &MemoryTimelineStore,
+        range: std::ops::RangeInclusive<u64>,
+    ) -> Vec<Arc<AgentEvent>> {
+        let key = key();
+        let through = *range.end();
+        let scope = crate::TimelineReadScope {
+            key: key.clone(),
+            through,
+            segments: vec![crate::TimelineReadSegment {
+                branch_id: key.branch_id,
+                from: *range.start(),
+                through,
+                stored_through: through,
+                tail: vec![],
+            }],
+        };
+        let limit = std::num::NonZeroU64::new(
+            through
+                .saturating_sub(*range.start())
+                .saturating_add(1)
+                .max(1),
+        )
+        .unwrap();
+        let reply = store
+            .query(
+                &scope,
+                &crate::QuerySpec {
+                    filter: None,
+                    select: crate::QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                Some(&crate::QueryPage { limit, after: None }),
+            )
+            .await
+            .unwrap();
+        let crate::QueryOutput::Events { events } = reply.result else {
+            unreachable!()
+        };
+        events.into_iter().map(|row| row.event).collect()
+    }
+
     #[tokio::test]
     async fn contiguous_appends_store_events_in_sequence_order() {
         let store = MemoryTimelineStore::default();
@@ -380,11 +400,11 @@ mod tests {
             .unwrap();
         assert!(published.try_recv().expect("the append publishes").is_ok());
         assert_eq!(store.head(&key()).await.unwrap(), 2);
-        let events = store.read(&key(), 1..=2).await.unwrap();
+        let events = read_events(&store, 1..=2).await;
         assert_eq!(
             events
                 .iter()
-                .map(|record| record.event.sequence)
+                .map(|event| event.sequence)
                 .collect::<Vec<_>>(),
             [1, 2]
         );
@@ -414,9 +434,9 @@ mod tests {
             "a rejected batch publishes no completion"
         );
         assert_eq!(store.head(&key()).await.unwrap(), 1);
-        let events = store.read(&key(), 1..=1).await.unwrap();
+        let events = read_events(&store, 1..=1).await;
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event.sequence, 1);
+        assert_eq!(events[0].sequence, 1);
     }
 
     #[tokio::test]
@@ -443,7 +463,7 @@ mod tests {
             "a rejected batch publishes no completion"
         );
         assert_eq!(store.head(&key()).await.unwrap(), 1);
-        assert_eq!(store.read(&key(), 1..=1).await.unwrap().len(), 1);
+        assert_eq!(read_events(&store, 1..=1).await.len(), 1);
     }
 
     #[tokio::test]

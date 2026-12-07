@@ -57,6 +57,10 @@ async fn patient_for<T>(what: &str, future: impl std::future::Future<Output = T>
         .unwrap_or_else(|_| panic!("branch flow did not complete: {what}"))
 }
 
+/// The mark [`Compact`] writes into its summary when the replaced prefix
+/// already held the answer to the running turn's operator command.
+const ANSWERED_OPERATOR: &str = "the replaced prefix already answered this turn's operator input";
+
 struct FlowModel;
 impl ModelDriver for FlowModel {
     fn invoke(
@@ -115,11 +119,33 @@ impl ModelDriver for FlowModel {
                 });
             }
         }
-        let command = end < messages.len()
-            && end > 0
+        let command = end > 0
             && messages[end - 1].role == Role::User
             && said(&messages[end - 1]).starts_with("tool:");
-        if !command {
+        let current = command && Some(end - 1) == request.operator_message();
+        let answered = if current {
+            let mut earlier = end - 1;
+            let mut summary = None;
+            while earlier > 0 {
+                earlier -= 1;
+                let text = said(&messages[earlier]);
+                if text.starts_with("<dim-digest>") {
+                    continue;
+                }
+                summary = (text.starts_with("<dim-summary>") && text.contains(ANSWERED_OPERATOR))
+                    .then_some(earlier);
+                break;
+            }
+            summary
+        } else {
+            None
+        };
+        if let Some(summary) = answered {
+            let mut echo = (*request).clone();
+            echo.messages.truncate(summary + 1);
+            return EchoModel.invoke(Arc::new(echo), connection, cancel);
+        }
+        if !current {
             return EchoModel.invoke(request, connection, cancel);
         }
         let mut answered = (*request).clone();
@@ -153,6 +179,7 @@ enum Rewrite {
     None,
     Business(BranchCreateAt, String),
     Identity(String),
+    Title(String),
 }
 #[derive(Default)]
 struct Probe {
@@ -319,6 +346,7 @@ impl DynPlugin for ProbePlugin {
                             data.prompt = prompt.clone();
                         }
                         Rewrite::Identity(id) => data.branch = id.clone(),
+                        Rewrite::Title(title) => data.title = Some(title.clone()),
                     }
                     Ok(event)
                 },
@@ -706,6 +734,7 @@ fn options(prompt: &str) -> BranchOptions {
         source: BranchSource::Host {
             operation_id: "test-branch".into(),
         },
+        title: None,
     }
 }
 fn create_event(events: &[Arc<AgentEvent>]) -> Arc<AgentEvent> {
@@ -776,6 +805,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
                 source: options("failed").source,
                 branch: "failed".into(),
                 prompt: "failed".into(),
+                title: None,
             })
             .into(),
         )
@@ -805,6 +835,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
                 source: options("unpublished child").source,
                 branch: "failed-grandchild".into(),
                 prompt: "unpublished child".into(),
+                title: None,
             })
             .into(),
         )
@@ -819,6 +850,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
                 source: options("pending").source,
                 branch: "pending".into(),
                 prompt: "pending".into(),
+                title: None,
             })
             .into(),
         )
@@ -864,6 +896,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
                 source: options("loading").source,
                 branch: "loading".into(),
                 prompt: "loading".into(),
+                title: None,
             })
             .into(),
         )
@@ -899,6 +932,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
                 source: options("orphan").source,
                 branch: "orphan".into(),
                 prompt: "orphan".into(),
+                title: None,
             })
             .into(),
         )
@@ -979,6 +1013,7 @@ async fn a_restart_completes_an_end_without_its_result() {
                 source: options("ended line").source,
                 branch: "ended".into(),
                 prompt: "ended line".into(),
+                title: None,
             })
             .into(),
         )
@@ -1017,6 +1052,7 @@ async fn a_restart_completes_an_end_without_its_result() {
                 source: options("grandchild").source,
                 branch: "grand".into(),
                 prompt: "grandchild".into(),
+                title: None,
             })
             .into(),
         )
@@ -1167,6 +1203,7 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
                 source: options("host line").source,
                 branch: "X".into(),
                 prompt: "host line".into(),
+                title: None,
             })
             .into(),
         )
@@ -1200,6 +1237,7 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
                 source: options("child").source,
                 branch: "C".into(),
                 prompt: "child".into(),
+                title: None,
             })
             .into(),
         )
@@ -1317,11 +1355,9 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
 }
 
 /// A memory store for tests that records every `query`, and can fail reads on
-/// purpose. [`refusing_ranges`](TestStore::refusing_ranges) refuses a restore's
-/// range reads (`read`, `read_page`, `read_segments`), so a test can assert
-/// that a restored line is read by selections alone; an [armed](TestStore::arm)
-/// store fails one line's opening query, so a creation can be made to fail at
-/// that read
+/// purpose. [`for_memory`](TestStore::for_memory) wraps an existing store; an
+/// [armed](TestStore::arm) store fails one line's opening query, so a creation
+/// can be made to fail at that read
 /// ([§7.1.1](../../../docs/design/timeline-branches.md#711-the-parent-block-branchparent)).
 /// Every other read, like the boundary checks a creation makes of a line,
 /// keeps working, so a refusal lands on the read it was aimed at.
@@ -1329,9 +1365,11 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
 struct TestStore {
     memory: Arc<MemoryTimelineStore>,
     queries: Mutex<Vec<(String, Vec<String>)>>,
-    reads: AtomicUsize,
+    event_queries: Mutex<Vec<String>>,
     armed: Mutex<Option<String>>,
-    refuse_ranges: bool,
+    /// The branch whose opening reads stall for the duration, the shape slow
+    /// storage takes on a cold path.
+    slow: Mutex<Option<(String, Duration)>>,
     /// The branch whose next final-message delivery answers its publish
     /// callback with an error, the failure shape a store reports after
     /// accepting a batch.
@@ -1339,12 +1377,27 @@ struct TestStore {
     /// The branch whose next submission lookup fails at the read, before the
     /// store writes anything: a transitory failure a delivery can retry.
     fail_lookup: Mutex<Option<String>>,
+    /// The branch whose next `data.source` lookup fails at the read: the
+    /// diagnostic enrichment a restart tries before it settles an interrupted
+    /// create.
+    fail_source_lookup: Mutex<Option<String>>,
+    /// The branches `data.source` was looked up on, in the order restores
+    /// asked.
+    source_lookups: Mutex<Vec<String>>,
     /// The hold seam and the queue it keeps back, under one lock so arming a
     /// hold and deciding that an append queues behind it cannot interleave.
     seam: Mutex<Seam>,
     /// Wakes the test that waits for a hold to be taken.
     holding: tokio::sync::Notify,
+    /// The Session whose close waits in `release_session` until the test has
+    /// read the captured tree inside the window, with the notifications that
+    /// mark the window open and let the close go.
+    close_window: Mutex<Option<CloseWindow>>,
 }
+
+/// A held Session close: its id, the notification that opens the window, and
+/// the one that lets the close go.
+type CloseWindow = (String, Arc<Notify>, Arc<Notify>);
 
 /// One batch's admission: its events and the callback that answers it.
 type QueuedBatch = (TimelineKey, Vec<StoredEvent>, PublishCallback);
@@ -1363,11 +1416,9 @@ struct Seam {
     behind: Vec<QueuedBatch>,
 }
 impl TestStore {
-    /// A store over `memory` that refuses every range read.
-    fn refusing_ranges(memory: Arc<MemoryTimelineStore>) -> Self {
+    fn for_memory(memory: Arc<MemoryTimelineStore>) -> Self {
         Self {
             memory,
-            refuse_ranges: true,
             ..Self::default()
         }
     }
@@ -1379,6 +1430,14 @@ impl TestStore {
     fn disarm(&self) {
         *self.armed.lock().unwrap() = None;
     }
+    /// Delays `query` on `branch` while it selects the kinds a line's opening
+    /// reads, then answers normally.
+    fn slow_opening_read(&self, branch: &str, delay: Duration) {
+        *self.slow.lock().unwrap() = Some((branch.into(), delay));
+    }
+    fn unslow(&self) {
+        *self.slow.lock().unwrap() = None;
+    }
     /// Fails the next `branch-final:` delivery to `branch` through its
     /// publish callback.
     fn fail_next_delivery(&self, branch: &str) {
@@ -1387,6 +1446,14 @@ impl TestStore {
     /// Fails the next submission lookup on `branch`, then answers normally.
     fn fail_next_lookup(&self, branch: &str) {
         *self.fail_lookup.lock().unwrap() = Some(branch.into());
+    }
+    /// Fails the next `data.source` lookup on `branch`, then answers normally.
+    fn fail_next_source_lookup(&self, branch: &str) {
+        *self.fail_source_lookup.lock().unwrap() = Some(branch.into());
+    }
+    /// The branches whose `data.source` the restores looked up.
+    fn source_lookups(&self) -> Vec<String> {
+        self.source_lookups.lock().unwrap().clone()
     }
     /// Accepts the next `branch/default` append to `branch` and holds its
     /// publication, so a caller can assert what the tree answers before the
@@ -1456,12 +1523,16 @@ impl TestStore {
             })
             .count()
     }
-    fn range_reads(&self) -> usize {
-        self.reads.load(Ordering::SeqCst)
+    fn event_queries_for(&self, branch: &str) -> usize {
+        self.event_queries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.as_str() == branch)
+            .count()
     }
-    fn refused<T>(&self) -> Result<T> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        Err(AgentError::Storage("a restore read a stored range".into()))
+    fn clear_event_queries(&self) {
+        self.event_queries.lock().unwrap().clear();
     }
 }
 impl TimelineStore for TestStore {
@@ -1490,6 +1561,13 @@ impl TimelineStore for TestStore {
         }
         Box::pin(async move {
             let selected = query.filter.as_ref().map(kinds).unwrap_or_default();
+            let slow = self.slow.lock().unwrap().clone();
+            if selected.as_slice() == ["input/message"]
+                && let Some((branch, delay)) = slow
+                && branch == scope.key.branch_id
+            {
+                tokio::time::sleep(delay).await;
+            }
             if self.armed.lock().unwrap().as_deref() == Some(scope.key.branch_id.as_str())
                 && selected.as_slice() == ["input/message"]
             {
@@ -1506,6 +1584,28 @@ impl TimelineStore for TestStore {
                     *armed = None;
                     return Err(AgentError::Storage("injected lookup failure".into()));
                 }
+            }
+            let source_lookup = matches!(
+                &query.select,
+                dim_agent_runtime::QuerySelect::Fields { fields }
+                    if fields.iter().map(String::as_str).eq(["data.source"])
+            );
+            if source_lookup {
+                self.source_lookups
+                    .lock()
+                    .unwrap()
+                    .push(scope.key.branch_id.clone());
+                let mut armed = self.fail_source_lookup.lock().unwrap();
+                if armed.as_deref() == Some(scope.key.branch_id.as_str()) {
+                    *armed = None;
+                    return Err(AgentError::Storage("injected source lookup failure".into()));
+                }
+            }
+            if matches!(query.select, dim_agent_runtime::QuerySelect::Events) {
+                self.event_queries
+                    .lock()
+                    .unwrap()
+                    .push(scope.key.branch_id.clone());
             }
             self.queries
                 .lock()
@@ -1526,7 +1626,19 @@ impl TimelineStore for TestStore {
         self.memory.rollback_session(id)
     }
     fn release_session<'a>(&'a self, id: &'a str) -> dim_agent_runtime::BoxFuture<'a, Result<()>> {
-        self.memory.release_session(id)
+        Box::pin(async move {
+            let window = self
+                .close_window
+                .lock()
+                .unwrap()
+                .take()
+                .filter(|(session, _, _)| session == id);
+            if let Some((_, entered, release)) = window {
+                entered.notify_one();
+                release.notified().await;
+            }
+            self.memory.release_session(id).await
+        })
     }
     fn session_config<'a>(
         &'a self,
@@ -1605,28 +1717,6 @@ impl TimelineStore for TestStore {
     ) -> dim_agent_runtime::BoxFuture<'a, Result<()>> {
         self.memory.batch_end(key, sequence)
     }
-    fn read_page<'a>(
-        &'a self,
-        key: &'a TimelineKey,
-        after: u64,
-        limit: usize,
-        through: u64,
-    ) -> dim_agent_runtime::BoxFuture<'a, Result<Vec<StoredEvent>>> {
-        if self.refuse_ranges {
-            return Box::pin(async move { self.refused() });
-        }
-        self.memory.read_page(key, after, limit, through)
-    }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, std::ops::RangeInclusive<u64>)>,
-    ) -> dim_agent_runtime::BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        if self.refuse_ranges {
-            return Box::pin(async move { self.refused() });
-        }
-        self.memory.read_segments(session_id, segments)
-    }
     fn trace<'a>(
         &'a self,
         key: &'a TimelineKey,
@@ -1679,6 +1769,7 @@ async fn a_restore_reads_a_line_end_in_one_page_and_no_range() {
                 source: source.clone(),
                 branch: "A".into(),
                 prompt: "a".into(),
+                title: None,
             })
             .into(),
         )
@@ -1718,6 +1809,7 @@ async fn a_restore_reads_a_line_end_in_one_page_and_no_range() {
                 source: source.clone(),
                 branch: "B".into(),
                 prompt: "b".into(),
+                title: None,
             })
             .into(),
         )
@@ -1758,7 +1850,7 @@ async fn a_restore_reads_a_line_end_in_one_page_and_no_range() {
             .unwrap();
     }
 
-    let counting = Arc::new(TestStore::refusing_ranges(store));
+    let counting = Arc::new(TestStore::for_memory(store));
     let builder = builder_with_store(&Arc::new(Probe::default()), counting.clone());
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = soon(agent.restore_session("saved".into(), Default::default()))
@@ -1766,7 +1858,11 @@ async fn a_restore_reads_a_line_end_in_one_page_and_no_range() {
         .unwrap();
     soon(session.idle("main")).await.unwrap();
 
-    assert_eq!(counting.range_reads(), 0, "a restore reads no stored range");
+    assert_eq!(
+        counting.event_queries_for("A"),
+        0,
+        "an ended line restore decodes no whole stored events"
+    );
     assert_eq!(
         session.ended_head("A"),
         Some(a_end.sequence),
@@ -1888,6 +1984,7 @@ async fn an_end_at_load_finds_the_restored_line_published() {
                 source: options("evaluate").source,
                 branch: "E".into(),
                 prompt: "evaluate".into(),
+                title: None,
             })
             .into(),
         )
@@ -2085,12 +2182,11 @@ async fn a_line_that_is_ending_opens_no_more_lines() {
     soon(async {
         loop {
             let head = store.head(&key).await.unwrap();
-            let ended = store
-                .read(&key, 1..=head)
+            let ended = dim_agent_runtime::testing::store_events(store.as_ref(), &key, 1..=head)
                 .await
                 .unwrap()
                 .iter()
-                .any(|event| matches!(&event.event.kind, EventKind::BranchEnd(_)));
+                .any(|event| matches!(&event.kind, EventKind::BranchEnd(_)));
             if ended {
                 return;
             }
@@ -2296,6 +2392,7 @@ async fn an_ancestors_end_closes_a_descendants_pending_tool_end() {
                 request_id: "request".into(),
                 call_id: "call".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -2452,6 +2549,7 @@ async fn a_line_that_ended_itself_names_itself_on_its_descendants() {
                 request_id: "request".into(),
                 call_id: "call".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -2855,6 +2953,7 @@ async fn a_line_reports_the_source_its_create_recorded_open_or_restored() {
         BranchOptions {
             prompt: "work".into(),
             source: host.clone(),
+            title: None,
         },
     ))
     .await
@@ -3198,6 +3297,69 @@ async fn close_releases_an_unconsumed_create_without_waiting_for_dispatch() {
         BranchCreateFailedData::Cancelled { reason, .. }
             if reason == "branch creation cancelled"
     ));
+    soon(agent.close()).await.unwrap();
+}
+
+/// #2550: a `before` may rewrite a creation's title. The fact and the
+/// directory carry the final value, and a final title that names no single
+/// line is refused before either exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewritten_title_is_validated_before_the_fact_and_names_the_line() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap().len();
+    *probe.rewrite.lock().unwrap() = Rewrite::Title("a\nb".into());
+    let refused = session.branch("main".into(), 0, options("candidate")).await;
+    match refused {
+        Err(AgentError::InvalidInput(message)) => assert_eq!(
+            message,
+            "branch title must be a single non-empty line of at most 120 characters"
+        ),
+        other => panic!("a two-line rewritten title was not refused: {other:?}"),
+    }
+    let after = branch_events(&session, "main", ..).await.unwrap();
+    assert_eq!(
+        after.len(),
+        events,
+        "a refused rewritten title writes no fact: {after:#?}"
+    );
+    assert!(
+        session
+            .branches()
+            .iter()
+            .all(|info| info.parent.as_deref() != Some("main")),
+        "a refused rewritten title reserves no line"
+    );
+    *probe.rewrite.lock().unwrap() = Rewrite::Title("ci watch".into());
+    let child = soon(session.branch("main".into(), 0, options("candidate")))
+        .await
+        .unwrap();
+    let create = create_event(&branch_events(&session, "main", ..).await.unwrap());
+    assert!(
+        matches!(&create.kind, EventKind::BranchCreate(data) if data.title.as_deref() == Some("ci watch")),
+        "the fact carries the rewritten title: {create:#?}"
+    );
+    let info = session
+        .branches()
+        .into_iter()
+        .find(|info| info.id == child)
+        .expect("the created line's directory record");
+    assert_eq!(info.title.as_deref(), Some("ci watch"));
+    let local = branch_events(&session, &child, ..).await.unwrap();
+    let opening = local
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::InputMessage(_)))
+        .expect("the line's first input");
+    assert!(
+        matches!(&opening.kind, EventKind::InputMessage(data) if matches!(
+            data.user.as_ref().map(|user| user.content.as_slice()),
+            Some([ContentBlock::Text { text }]) if text == "candidate"
+        )),
+        "the line opens with the caller's prompt, not the title: {opening:#?}"
+    );
     soon(agent.close()).await.unwrap();
 }
 
@@ -4068,6 +4230,7 @@ async fn a_line_messages_and_reads_its_parent_and_the_lines_it_opened() {
             source: BranchSource::User {
                 operation_id: "client-op".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -4335,6 +4498,7 @@ async fn a_sibling_or_grandparent_is_refused_with_nothing_written() {
                     source: BranchSource::User {
                         operation_id: format!("user:{prompt}"),
                     },
+                    title: None,
                 },
             ))
             .await
@@ -4353,6 +4517,7 @@ async fn a_sibling_or_grandparent_is_refused_with_nothing_written() {
             source: BranchSource::User {
                 operation_id: "user:grandchild".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -4761,6 +4926,7 @@ async fn a_user_lines_default_note_reaches_the_model_request() {
                 source: BranchSource::User {
                     operation_id: "client".into(),
                 },
+                title: None,
             },
         ))
         .await
@@ -4853,6 +5019,7 @@ async fn a_former_default_tool_lines_note_reaches_the_model_request() {
                 source: BranchSource::User {
                     operation_id: "client".into(),
                 },
+                title: None,
             },
         ))
         .await
@@ -4943,6 +5110,7 @@ async fn an_appended_note_does_not_wake_the_idle_former_default() {
             source: BranchSource::User {
                 operation_id: "client".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -5347,9 +5515,10 @@ async fn the_branch_tool_reports_invalid_arguments() {
     soon(agent.close()).await.unwrap();
 }
 
-/// #2000: `title` is no argument of the branch tool, and the refusal says what
-/// names a line; a call that leaves `title` out opens a line named by the
-/// prompt's first line.
+/// #2000: a line takes an optional `title`, one non-empty line, which names
+/// it in the directory and its opener's roster; `prompt` stays the line's own
+/// first input and its purpose, and a call that leaves `title` out names the
+/// line by the prompt's first line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_title_is_refused_with_what_names_a_line() {
     let probe = Arc::new(Probe::default());
@@ -5357,24 +5526,15 @@ async fn a_title_is_refused_with_what_names_a_line() {
     let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
-    let refused = tool_call(
+    let before = line_ids(&session);
+    let opened = tool_call(
         &session,
         "main",
-        r#"{"action":"create","title":"watch the tests","prompt":"watch the tests\nreport once"}"#,
+        r#"{"action":"create","title":"ci watch","prompt":"watch the tests\nreport once"}"#,
     )
     .await;
-    assert_eq!(refused.is_error, Some(true), "{:?}", refused.content);
-    assert!(
-        matches!(
-            &refused.content,
-            ToolContent::Text(shown)
-                if shown
-                    == "Invalid branch arguments: no `title` parameter; a line's name is the \
-                        first line of `prompt`."
-        ),
-        "{:?}",
-        refused.content
-    );
+    assert_eq!(opened.is_error, None, "{:?}", opened.content);
+    let child = wait_new_line(&session, &before).await;
     let events = chain_events(&session, "main", ..).await.unwrap();
     let tools = events
         .iter()
@@ -5391,10 +5551,11 @@ async fn a_title_is_refused_with_what_names_a_line() {
     let schema = serde_json::to_value(&branch.input_schema).unwrap();
     assert_eq!(
         schema["properties"]["prompt"]["description"],
-        serde_json::json!(
-            "create: the purpose of the new line; its first line is the line's name."
-        )
+        serde_json::json!("create: the purpose of the new line.")
     );
+    assert_eq!(schema["properties"]["title"]["type"], "string");
+    assert_eq!(schema["properties"]["title"]["minLength"], 1);
+    assert_eq!(schema["properties"]["title"]["maxLength"], 120);
     let mut properties: Vec<&str> = schema["properties"]
         .as_object()
         .expect("the schema declares properties")
@@ -5414,11 +5575,10 @@ async fn a_title_is_refused_with_what_names_a_line() {
             "limit",
             "mode",
             "prompt",
+            "title",
             "to"
         ]
     );
-    let child = open_line(&session, "watch the tests\nreport once").await;
-    let events = chain_events(&session, "main", ..).await.unwrap();
     let created: Vec<_> = events
         .iter()
         .filter_map(|event| match &event.kind {
@@ -5426,13 +5586,28 @@ async fn a_title_is_refused_with_what_names_a_line() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        created.len(),
-        1,
-        "the refused call opened no line: {created:?}"
-    );
+    assert_eq!(created.len(), 1, "the call opened one line: {created:?}");
     assert_eq!(created[0].branch, child);
+    assert_eq!(created[0].title.as_deref(), Some("ci watch"));
     assert_eq!(created[0].prompt, "watch the tests\nreport once");
+    let own = branch_events(&session, &child, ..).await.unwrap();
+    let identity = own
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::InputMessage(data) => data.blocks.iter().find_map(|block| match block {
+                InputBlock::Raw { text, .. } if text.starts_with("<dim-branch-line ") => {
+                    Some(text.clone())
+                }
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("the child's opening identity");
+    assert!(
+        identity.contains("Your purpose, as main wrote it:\nwatch the tests\nreport once"),
+        "the child's first input keeps the prompt: {identity}"
+    );
+    assert!(!identity.contains("ci watch"));
     let events = until_events(&session, "main", |events| {
         blocks_with(events, "<dim-branch-lines")
             .last()
@@ -5441,11 +5616,417 @@ async fn a_title_is_refused_with_what_names_a_line() {
     .await;
     let (roster, _) = roster_block(&events).expect("the roster is keyed `branch:roster`");
     assert!(
-        roster.contains(&format!("\n- {child}: watch the tests\n")),
-        "the line is named by the prompt's first line: {roster}"
+        roster.contains(&format!("\n- {child}: ci watch\n")),
+        "the roster names the line by its title: {roster}"
+    );
+    let untitled = open_line(&session, "watch the tests\nreport once").await;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let created: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(created.len(), 2, "the second line opened: {created:?}");
+    assert_eq!(created[1].branch, untitled);
+    assert_eq!(created[1].title, None);
+    assert_eq!(created[1].prompt, "watch the tests\nreport once");
+    let events = until_events(&session, "main", |events| {
+        blocks_with(events, "<dim-branch-lines")
+            .last()
+            .is_some_and(|text| text.contains(&untitled))
+    })
+    .await;
+    let (roster, _) = roster_block(&events).expect("the roster is keyed `branch:roster`");
+    assert!(
+        roster.contains(&format!("\n- {untitled}: watch the tests\n")),
+        "a line without a title is named by the prompt's first line: {roster}"
     );
     assert!(!roster.contains("report once"));
     soon(agent.close()).await.unwrap();
+}
+
+/// #2000: a title outside `create`, or one that is blank or a second line,
+/// is refused by the tool before it writes any fact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_title_must_name_one_line_before_any_fact() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    for (arguments, text) in [
+        (
+            r#"{"action":"create","title":"","prompt":"work"}"#,
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
+        ),
+        (
+            r#"{"action":"create","title":"   ","prompt":"work"}"#,
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
+        ),
+        (
+            r#"{"action":"create","title":"a\nb","prompt":"work"}"#,
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
+        ),
+        (
+            r#"{"action":"create","title":"a\rb","prompt":"work"}"#,
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
+        ),
+        (
+            r#"{"action":"create","title":"a\u0085b","prompt":"work"}"#,
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
+        ),
+        (
+            r#"{"action":"create","title":"a\u2028b","prompt":"work"}"#,
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
+        ),
+        (
+            r#"{"action":"create","title":"a\u2029b","prompt":"work"}"#,
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
+        ),
+        (
+            r#"{"action":"message","title":"ci watch","to":"main","content":"x"}"#,
+            "Invalid branch arguments: title is only available for create",
+        ),
+    ] {
+        let result = tool_call(&session, "main", arguments).await;
+        assert_eq!(
+            result.is_error,
+            Some(true),
+            "{arguments}: {:?}",
+            result.content
+        );
+        assert!(
+            matches!(&result.content, ToolContent::Text(shown) if shown == text),
+            "{arguments}: {:?}",
+            result.content
+        );
+    }
+    let null = tool_call(
+        &session,
+        "main",
+        r#"{"action":"create","title":null,"prompt":"work"}"#,
+    )
+    .await;
+    assert_eq!(null.is_error, Some(true), "{:?}", null.content);
+    assert!(
+        matches!(&null.content, ToolContent::Text(shown) if shown.starts_with("Invalid branch arguments: ")),
+        "{:?}",
+        null.content
+    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::BranchCreate(_))),
+        "a refused title writes no fact: {events:#?}"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// #2000: the tree refuses a title no boundary earlier rejected, before its
+/// creation event is appended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tree_refuses_a_title_that_names_no_single_line() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    for title in [
+        "",
+        "   ",
+        "a\nb",
+        "a\rb",
+        "a\u{0085}b",
+        "a\u{2028}b",
+        "a\u{2029}b",
+    ] {
+        let refused = session
+            .branch(
+                "main".into(),
+                0,
+                BranchOptions {
+                    prompt: "work".into(),
+                    source: BranchSource::Host {
+                        operation_id: "tree-title".into(),
+                    },
+                    title: Some(title.into()),
+                },
+            )
+            .await;
+        match refused {
+            Err(AgentError::InvalidInput(message)) => {
+                assert_eq!(
+                    message,
+                    "branch title must be a single non-empty line of at most 120 characters"
+                );
+            }
+            other => panic!("{title:?} was not refused: {other:?}"),
+        }
+    }
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::BranchCreate(_))),
+        "a refused title writes no fact: {events:#?}"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// A title of exactly `characters` Unicode scalar values, mixing multibyte
+/// characters with ASCII.
+fn bounded_title(characters: usize) -> String {
+    ["中", "🙂", "a"]
+        .into_iter()
+        .cycle()
+        .take(characters)
+        .collect()
+}
+
+/// #2550: a title at the 120-character bound names the line, and one
+/// character more is refused before any fact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_title_at_the_limit_passes_and_one_more_character_is_refused() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let title = bounded_title(120);
+    assert_eq!(title.chars().count(), 120);
+    let call = serde_json::json!({"action": "create", "title": title.clone(), "prompt": "work"})
+        .to_string();
+    let opened = tool_call(&session, "main", &call).await;
+    assert_eq!(opened.is_error, None, "{:?}", opened.content);
+    let events = local_events(&session, "main").await;
+    let created: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(created.len(), 1, "the call opened one line: {created:?}");
+    assert_eq!(created[0].title.as_deref(), Some(title.as_str()));
+
+    let long = bounded_title(121);
+    let call = serde_json::json!({"action": "create", "title": long, "prompt": "work"}).to_string();
+    let refused = tool_call(&session, "main", &call).await;
+    assert_eq!(refused.is_error, Some(true), "{:?}", refused.content);
+    assert!(
+        matches!(&refused.content, ToolContent::Text(shown) if shown.contains("120")),
+        "{:?}",
+        refused.content
+    );
+    let events = local_events(&session, "main").await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::BranchCreate(_)))
+            .count(),
+        1,
+        "a refused title writes no fact: {events:#?}"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// #2550: the tree takes a title at the 120-character bound and refuses one
+/// character more before its creation event is appended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tree_takes_a_title_at_the_limit_and_refuses_one_more() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let title = bounded_title(120);
+    soon(session.branch(
+        "main".into(),
+        0,
+        BranchOptions {
+            prompt: "work".into(),
+            source: BranchSource::Host {
+                operation_id: "tree-title-at-limit".into(),
+            },
+            title: Some(title.clone()),
+        },
+    ))
+    .await
+    .unwrap();
+    let events = local_events(&session, "main").await;
+    let created: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(created.len(), 1, "the tree opened one line: {created:?}");
+    assert_eq!(created[0].title.as_deref(), Some(title.as_str()));
+
+    let refused = session
+        .branch(
+            "main".into(),
+            0,
+            BranchOptions {
+                prompt: "work".into(),
+                source: BranchSource::Host {
+                    operation_id: "tree-title-over-limit".into(),
+                },
+                title: Some(bounded_title(121)),
+            },
+        )
+        .await;
+    match refused {
+        Err(AgentError::InvalidInput(message)) => assert!(message.contains("120"), "{message}"),
+        other => panic!("a title over the bound was not refused: {other:?}"),
+    }
+    let events = local_events(&session, "main").await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::BranchCreate(_)))
+            .count(),
+        1,
+        "a refused title writes no fact: {events:#?}"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// #2000: a load reconciles the roster from the stored `branch/create` facts:
+/// a line whose event carries no title keeps the name its prompt's first line
+/// gives, and a stored name that disagrees is rewritten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_load_names_a_titleless_line_by_its_prompts_first_line_in_the_roster() {
+    let first = Arc::new(MemoryTimelineStore::default());
+    let agent = MinimalHost::start(&compacting_builder(first.clone()))
+        .await
+        .unwrap();
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let before = line_ids(&session);
+    let opened = tool_call(
+        &session,
+        "main",
+        r#"{"action":"create","title":"ci watch","prompt":"watch the tests\nreport once"}"#,
+    )
+    .await;
+    assert_eq!(opened.is_error, None, "{:?}", opened.content);
+    let line = wait_new_line(&session, &before).await;
+    let id = session.id().to_owned();
+    soon(session.close()).await.unwrap();
+    soon(agent.close()).await.unwrap();
+
+    // The stored Session as a pre-title daemon left it: no title in the
+    // creation fact, and a stale roster the load must replace.
+    let second = Arc::new(MemoryTimelineStore::default());
+    copy_session(&first, &second, &id, |branch, mut records| {
+        for record in &mut records {
+            let event = Arc::make_mut(&mut record.event);
+            match &mut event.kind {
+                EventKind::BranchCreate(data) => data.title = None,
+                EventKind::InputMessage(data) if branch == "main" => {
+                    for block in &mut data.blocks {
+                        if let InputBlock::Raw {
+                            text,
+                            key: Some(key),
+                            retire,
+                        } = block
+                            && key == "branch:roster"
+                            && !*retire
+                        {
+                            *text = format!(
+                                "<dim-branch-lines branch=\"main\">\n- {line}: stale name\n</dim-branch-lines>"
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        records
+    })
+    .await;
+
+    let mut held = dim_agent_capabilities::timeline_tree::testing::hold_writers(&id);
+    let agent = MinimalHost::start(&compacting_builder(second.clone()))
+        .await
+        .unwrap();
+    let session = soon(agent.restore_session(id.clone(), Default::default()))
+        .await
+        .unwrap();
+    loop {
+        if held.arrived().await == "main" {
+            break;
+        }
+    }
+    let mut published = session.publication("main").unwrap().watch();
+    let through = session.sequence("main").unwrap();
+    held.release();
+    while published.borrow_and_update().0 <= through {
+        published.changed().await.unwrap();
+    }
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let (roster, _) = roster_block(&events).expect("the roster is keyed `branch:roster`");
+    assert!(
+        roster.contains(&format!("\n- {line}: watch the tests\n")),
+        "the load names the line by the prompt's first line: {roster}"
+    );
+    assert!(!roster.contains("stale name"), "{roster}");
+    assert!(!roster.contains("ci watch"), "{roster}");
+    soon(session.close()).await.unwrap();
+    soon(agent.close()).await.unwrap();
+}
+/// #2000: the TypeScript binding and the Rust side share one creation payload:
+/// `title` is optional camelCase beside `prompt`, and absent when the line has
+/// none.
+#[test]
+fn the_timeline_tree_create_wire_carries_a_short_title() {
+    let titled = dim_agent_capabilities::timeline_tree::CreateLine {
+        parent: "main".into(),
+        at: 7,
+        options: BranchOptions {
+            prompt: "watch the tests\nreport once".into(),
+            source: BranchSource::Host {
+                operation_id: "script".into(),
+            },
+            title: Some("ci watch".into()),
+        },
+        open: None,
+    };
+    let value = serde_json::to_value(&titled).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "parent": "main",
+            "at": 7,
+            "options": {
+                "prompt": "watch the tests\nreport once",
+                "source": {"kind": "host", "operation_id": "script"},
+                "title": "ci watch",
+            },
+            "open": null,
+        })
+    );
+    let decoded: dim_agent_capabilities::timeline_tree::CreateLine =
+        serde_json::from_value(value).unwrap();
+    assert_eq!(decoded.options.title.as_deref(), Some("ci watch"));
+    let untitled = dim_agent_capabilities::timeline_tree::CreateLine {
+        options: BranchOptions {
+            title: None,
+            ..titled.options
+        },
+        ..titled
+    };
+    let value = serde_json::to_value(&untitled).unwrap();
+    assert!(
+        value["options"].get("title").is_none(),
+        "an absent title writes no key: {value}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5715,7 +6296,7 @@ impl ToolDriver for EffectTools {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_parent_read_carries_the_effects_its_tool_results_declared() {
     let probe = Arc::new(Probe::default());
-    let store = Arc::new(TestStore::refusing_ranges(Arc::new(
+    let store = Arc::new(TestStore::for_memory(Arc::new(
         MemoryTimelineStore::default(),
     )));
     let mut builder = builder_with_tools(&probe, Arc::new(EffectTools));
@@ -5739,7 +6320,15 @@ async fn a_parent_read_carries_the_effects_its_tool_results_declared() {
         .await
         .unwrap();
     soon(session.idle("main")).await.unwrap();
-    let child = open_line(&session, "check the parser").await;
+    let before = line_ids(&session);
+    let created = tool_call(
+        &session,
+        "main",
+        r#"{"action":"create","prompt":"check the parser","idleNotice":"none"}"#,
+    )
+    .await;
+    assert_eq!(created.is_error, None, "{:?}", created.content);
+    let child = wait_new_line(&session, &before).await;
     let path = "/work/src/parse.py";
     let command = format!("cargo test --locked {}", "x".repeat(200));
     for call in [
@@ -5752,12 +6341,52 @@ async fn a_parent_read_carries_the_effects_its_tool_results_declared() {
             .unwrap();
         soon(session.idle("main")).await.unwrap();
     }
-    let page = page_of(&tool_call(&session, &child, r#"{"action":"read","branch":"main"}"#).await);
+    store.queries.lock().unwrap().clear();
+    store.clear_event_queries();
+    let registry = probe
+        .tool_registry
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the Session registers its tools");
+    registry.definitions();
+    let result = registry
+        .contributed("branch")
+        .expect("the branch tool")
+        .handler
+        .execute(
+            ToolCall {
+                id: "parent-read".into(),
+                name: "branch".into(),
+                input: serde_json::json!({"action": "read", "branch": "main"})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            },
+            ToolExecutionContext {
+                turn_id: "parent-read".into(),
+                request_id: "parent-read".into(),
+                branch_id: child.clone(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(branch, _)| branch == "main"),
+        "branch read must query main"
+    );
     assert_eq!(
-        store.range_reads(),
+        store.event_queries_for("main"),
         0,
         "branch reads must not decode whole stored events"
     );
+    let page = page_of(&result);
     let items = page["items"].as_array().expect("page items");
     let results: Vec<&serde_json::Value> = items
         .iter()
@@ -6768,6 +7397,7 @@ async fn a_restore_writes_a_due_parent_block_once_and_none_without_movement() {
                 source: options("watch the tests").source,
                 branch: "line".into(),
                 prompt: "watch the tests".into(),
+                title: None,
             })
             .into(),
         )
@@ -6851,6 +7481,7 @@ async fn a_restore_writes_a_due_parent_block_once_and_none_without_movement() {
                 source: options("watch the tests").source,
                 branch: "line".into(),
                 prompt: "watch the tests".into(),
+                title: None,
             })
             .into(),
         )
@@ -6961,6 +7592,7 @@ async fn an_ending_line_and_main_get_no_parent_block() {
                 source: options("watch the tests").source,
                 branch: "line".into(),
                 prompt: "watch the tests".into(),
+                title: None,
             })
             .into(),
         )
@@ -8226,17 +8858,96 @@ async fn a_tree_page_refuses_a_through_inside_a_batch() {
         EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append))).into()
     };
     let batch = timeline
-        .append_batch_registered(vec![input("first"), input("second")], |_| Ok(()))
+        .append_batch_registered(
+            vec![input("first"), input("second"), input("third")],
+            |_| Ok(()),
+        )
         .unwrap();
-    let (inside, end) = (batch[0].sequence, batch[1].sequence);
+    let (inside, end) = (batch[0].sequence, batch[2].sequence);
+    let after_batch = timeline.append(input("fourth")).unwrap().sequence;
     let commands = session.session_service::<TimelineTree>().unwrap();
     let refused = |page: Result<Vec<Arc<AgentEvent>>>, ended: bool| {
         assert!(
             matches!(page, Err(AgentError::InvalidInput(ref message)) if message.contains("inside an atomic batch")),
-            "an interior through is refused (ended: {ended})"
+            "an interior boundary is refused (ended: {ended})"
         );
     };
     refused(commands.line_page(child.clone(), 0, 8, inside).await, false);
+    refused(
+        commands.line_page(child.clone(), inside, 8, end).await,
+        false,
+    );
+    let open_batched = commands
+        .read(
+            child.clone(),
+            TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: Some(TimelinePosition {
+                    branch_id: child.clone(),
+                    sequence: inside,
+                }),
+                through: Some(after_batch),
+                include_publishing: false,
+                query: QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: std::num::NonZeroU64::new(1).unwrap(),
+                    after: None,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(open_batched.through, after_batch);
+    let QueryOutput::Events { events } = open_batched.result else {
+        panic!("expected events");
+    };
+    assert_eq!(
+        events
+            .iter()
+            .map(|row| row.event.sequence)
+            .collect::<Vec<_>>(),
+        vec![batch[0].sequence, batch[1].sequence, batch[2].sequence]
+    );
+    let open_next = commands
+        .read(
+            child.clone(),
+            TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: None,
+                through: None,
+                include_publishing: false,
+                query: QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: std::num::NonZeroU64::new(1).unwrap(),
+                    after: open_batched.next,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(open_next.through, after_batch);
+    assert!(open_next.next.is_none());
+    let QueryOutput::Events { events: tail } = open_next.result else {
+        panic!("expected events");
+    };
+    assert_eq!(
+        tail.iter()
+            .map(|row| row.event.sequence)
+            .collect::<Vec<_>>(),
+        vec![after_batch]
+    );
     soon(session.end_branch(
         &child,
         BranchSource::Host {
@@ -8246,6 +8957,47 @@ async fn a_tree_page_refuses_a_through_inside_a_batch() {
     .await
     .unwrap();
     refused(commands.line_page(child.clone(), 0, 8, inside).await, true);
+    refused(
+        commands.line_page(child.clone(), inside, 8, end).await,
+        true,
+    );
+    let ended_batched = commands
+        .read(
+            child.clone(),
+            TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: Some(TimelinePosition {
+                    branch_id: child.clone(),
+                    sequence: inside,
+                }),
+                through: Some(after_batch),
+                include_publishing: false,
+                query: QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: std::num::NonZeroU64::new(1).unwrap(),
+                    after: None,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ended_batched.through, after_batch);
+    let QueryOutput::Events { events } = ended_batched.result else {
+        panic!("expected events");
+    };
+    assert_eq!(
+        events
+            .iter()
+            .map(|row| row.event.sequence)
+            .collect::<Vec<_>>(),
+        vec![batch[0].sequence, batch[1].sequence, batch[2].sequence]
+    );
     let page = commands.line_page(child, 0, 1024, end).await.unwrap();
     assert_eq!(page.last().map(|event| event.sequence), Some(end));
     soon(agent.close()).await.unwrap();
@@ -8585,11 +9337,93 @@ impl CompactionStrategy for Compact {
     ) -> HostFuture<'_, StrategyOutcome> {
         Box::pin(async move {
             match input.cut() {
-                Some(cut) => Ok(StrategyOutcome::Completed {
-                    retain_from: cut.retain_from.clone(),
-                    replacement: vec![dim_agent_capabilities::history::summary_message("short")],
-                    diagnostics: diagnostics(),
-                }),
+                Some(cut) => {
+                    let leading = input.checkpoint.as_ref().map_or(0, |checkpoint| {
+                        checkpoint.replacement.len() + checkpoint.context_baseline.len()
+                    });
+                    let answered = if input.prior.is_some() {
+                        let source = input
+                            .request
+                            .operator_message()
+                            .and_then(|index| input.request.messages.get(index));
+                        let checkpoint = input.checkpoint.as_ref();
+                        let carried_mark = checkpoint.is_some_and(|checkpoint| {
+                            let strategy = checkpoint
+                                .replacement_parts
+                                .map_or(checkpoint.replacement.len(), |parts| {
+                                    parts.strategy as usize
+                                });
+                            checkpoint.replacement[..strategy]
+                                .iter()
+                                .any(|message| said(message).contains(ANSWERED_OPERATOR))
+                        });
+                        let pinned = checkpoint.is_some_and(|checkpoint| {
+                            let start = checkpoint
+                                .replacement_parts
+                                .map_or(0, |parts| (parts.strategy + parts.digest) as usize);
+                            checkpoint.replacement[start..]
+                                .iter()
+                                .any(|message| Some(message) == source.map(Arc::as_ref))
+                        });
+                        if carried_mark {
+                            true
+                        } else if pinned {
+                            input.history[..cut.entry].iter().any(|entry| {
+                                matches!(entry.message.role, Role::Assistant | Role::ToolResult)
+                            })
+                        } else {
+                            source
+                                .and_then(|source| {
+                                    input.history.iter().rposition(|entry| {
+                                        entry.operator && entry.message.as_ref() == source.as_ref()
+                                    })
+                                })
+                                .is_some_and(|operator| {
+                                    operator < cut.entry
+                                        && input.history[operator + 1..cut.entry].iter().any(
+                                            |entry| {
+                                                matches!(
+                                                    entry.message.role,
+                                                    Role::Assistant | Role::ToolResult
+                                                )
+                                            },
+                                        )
+                                })
+                        }
+                    } else {
+                        match input.request.operator_message() {
+                            Some(index) if index < leading => {
+                                input.history[..cut.entry].iter().any(|entry| {
+                                    matches!(entry.message.role, Role::Assistant | Role::ToolResult)
+                                })
+                            }
+                            Some(index) => {
+                                let operator = index - leading;
+                                operator < cut.entry
+                                    && operator < input.history.len()
+                                    && input.history[operator + 1..cut.entry].iter().any(|entry| {
+                                        matches!(
+                                            entry.message.role,
+                                            Role::Assistant | Role::ToolResult
+                                        )
+                                    })
+                            }
+                            None => false,
+                        }
+                    };
+                    let summary = if answered {
+                        format!("short\n{ANSWERED_OPERATOR}")
+                    } else {
+                        "short".to_owned()
+                    };
+                    Ok(StrategyOutcome::Completed {
+                        retain_from: cut.retain_from.clone(),
+                        replacement: vec![dim_agent_capabilities::history::summary_message(
+                            &summary,
+                        )],
+                        diagnostics: diagnostics(),
+                    })
+                }
                 None => Ok(StrategyOutcome::Skipped {
                     reason: "nothing_to_compact".into(),
                     diagnostics: diagnostics(),
@@ -9185,6 +10019,7 @@ async fn an_ancestors_end_closes_a_pending_end_whose_delivery_was_held() {
                 request_id: "request".into(),
                 call_id: "call".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -9299,7 +10134,9 @@ async fn copy_session(
             session_id: session.into(),
             branch_id: branch.info.id.clone(),
         };
-        let records = from.read(&key, 1..=branch.sequence).await.unwrap();
+        let records = dim_agent_runtime::testing::store_records(from, &key, 1..=branch.sequence)
+            .await
+            .unwrap();
         let records = rewrite(&branch.info.id, records);
         if records.is_empty() {
             continue;
@@ -9700,6 +10537,7 @@ async fn the_directory_reports_a_line_whose_end_is_pending_as_ending() {
                 request_id: "request".into(),
                 call_id: "call".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -10049,11 +10887,35 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         2,
         "Memory native publication remains synchronous"
     );
+    let methods = wire.methods().unwrap();
+    assert!(methods.get("readPage").is_none());
+    assert!(methods.get("readSegments").is_none());
+    let scope = dim_agent_runtime::TimelineReadScope {
+        key: key.clone(),
+        through: 2,
+        segments: vec![dim_agent_runtime::TimelineReadSegment {
+            branch_id: "main".into(),
+            from: 1,
+            through: 2,
+            stored_through: 2,
+            tail: vec![],
+        }],
+    };
+    let spec = dim_agent_runtime::QuerySpec {
+        filter: None,
+        select: dim_agent_runtime::QuerySelect::Events,
+        group_by: vec![],
+        pick: None,
+        order_by: vec![],
+    };
+    let page = dim_agent_runtime::QueryPage {
+        limit: std::num::NonZeroU64::new(2).unwrap(),
+        after: None,
+    };
     let reply = wire
         .invoke(
-            "readPage",
-            json!([{"sessionId":"parity","branchId":"main","after":0,"limit":1,"through":2}])
-                .into(),
+            "query",
+            json!([{"scope": scope, "query": spec, "page": page}]).into(),
         )
         .unwrap()
         .reference()
@@ -10063,38 +10925,10 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         .unwrap()
         .json()
         .unwrap();
-    let native_records = native.read_page(&key, 0, 1, 2).await.unwrap();
-    assert_eq!(reply, serde_json::to_value(&native_records).unwrap());
-    assert_eq!(
-        reply.as_array().unwrap().len(),
-        2,
-        "the event target cannot split an atomic batch"
-    );
-    assert_eq!(reply[1]["event"]["id"], batch[1].id);
-    let segments = wire
-        .invoke(
-            "readSegments",
-            json!([{"sessionId":"parity","segments":[
-                {"branchId":"main","from":1,"through":2},
-                {"branchId":"main","from":2,"through":2}
-            ]}])
-            .into(),
-        )
-        .unwrap()
-        .reference()
-        .unwrap()
-        .wait_async()
-        .await
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(
-        segments,
-        json!([
-            native.read(&key, 1..=2).await.unwrap(),
-            native.read(&key, 2..=2).await.unwrap(),
-        ])
-    );
+    let native_reply = native.query(&scope, &spec, Some(&page)).await.unwrap();
+    assert_eq!(reply, serde_json::to_value(&native_reply).unwrap());
+    assert_eq!(reply["result"]["events"].as_array().unwrap().len(), 2);
+    assert_eq!(reply["result"]["events"][1]["event"]["id"], batch[1].id);
     let boundary = wire
         .invoke(
             "batchEndAt",
@@ -10132,11 +10966,14 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         wire.invoke("head", json!(["not a key"]).into()).is_err(),
         "a malformed call is refused"
     );
-    let mut local = native_records[1].clone();
+    let mut local = StoredEvent {
+        event: batch[1].clone(),
+        trace: None,
+        batch_end: 3,
+    };
     let event = Arc::make_mut(&mut local.event);
     event.id = "local-wire-append".into();
     event.sequence = 3;
-    local.batch_end = 3;
     let admitted = wire
         .invoke(
             "append",
@@ -10324,6 +11161,7 @@ async fn a_restore_of_a_fork_that_opened_a_line_keeps_the_root_default() {
                 source: source.clone(),
                 branch: "A".into(),
                 prompt: "copied line".into(),
+                title: None,
             })
             .into(),
         )
@@ -10575,6 +11413,7 @@ async fn ending_the_parent_of_a_line_with_an_undelivered_message_answers() {
             source: BranchSource::User {
                 operation_id: "nested".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -10637,6 +11476,7 @@ async fn ending_the_root_the_default_branch_or_an_ancestor_is_refused() {
             source: BranchSource::User {
                 operation_id: "nested".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -10701,6 +11541,7 @@ async fn a_user_opened_line_records_its_own_source() {
             source: BranchSource::User {
                 operation_id: "client-op".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -10747,6 +11588,7 @@ async fn a_user_opened_line_states_the_end_rule_that_never_changes() {
             source: BranchSource::User {
                 operation_id: "client-op".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -10883,6 +11725,7 @@ async fn a_switched_line_keeps_its_identity_after_a_compaction() {
     let line = open_line(&session, "the parser race").await;
     let other = open_line(&session, "the renderer race").await;
     switch(&session, &line).await;
+    owed_notes(&session, &line, 1).await;
     compact_line(&session, &line).await;
     let note = line_block(&chain_events(&session, &line, ..).await.unwrap())
         .expect("the note is the latest block of the key");
@@ -10950,6 +11793,7 @@ async fn a_switched_line_keeps_its_identity_after_a_compaction() {
             source: BranchSource::User {
                 operation_id: "client".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -10998,6 +11842,191 @@ async fn a_switched_line_keeps_its_identity_after_a_compaction() {
         "the root holds no `branch:line` block"
     );
     assert_eq!(session.default_branch().unwrap(), "main");
+    let created = local_events(&session, "main")
+        .await
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) => Some(data.prompt.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        created
+            .iter()
+            .filter(|prompt| prompt.as_str() == "the parser race")
+            .count(),
+        1,
+        "the parser create runs once: {created:?}"
+    );
+    assert_eq!(
+        created
+            .iter()
+            .filter(|prompt| prompt.as_str() == "the renderer race")
+            .count(),
+        1,
+        "the renderer create runs once: {created:?}"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// A mid-turn compaction replaces the turn's executed tool exchange and pins
+/// its `tool:branch` input ahead of the replayed roster: the pinned command
+/// must not run again, its turn's next invocation echoes the note, and a later
+/// turn that submits the same text still runs once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pinned_branch_command_is_not_replayed_after_a_compaction() {
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+            MemoryTimelineStore::default(),
+        )))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
+        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
+        .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    defaults::install(&mut builder);
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+
+    let parser = "p".repeat(180);
+    let renderer = "r".repeat(180);
+    let parser_line = open_line(&session, &parser).await;
+    until_events(&session, "main", |events| {
+        blocks_with(events, "<dim-branch-idle")
+            .iter()
+            .any(|text| text.contains(&parser_line))
+    })
+    .await;
+    move_main(&session).await;
+    let renderer_line = open_line(&session, &renderer).await;
+    assert_ne!(
+        parser_line, renderer_line,
+        "the second open makes a new line"
+    );
+    let created = local_events(&session, "main")
+        .await
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) => Some(data.prompt.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        created
+            .iter()
+            .filter(|prompt| prompt.as_str() == parser)
+            .count(),
+        1,
+        "the first line's create runs once: {created:?}"
+    );
+    assert_eq!(
+        created
+            .iter()
+            .filter(|prompt| prompt.as_str() == renderer)
+            .count(),
+        1,
+        "the pinned create does not run again: {created:?}"
+    );
+    assert_eq!(
+        session.branches().len(),
+        3,
+        "the Session holds main and the two opened lines"
+    );
+    let create = format!(
+        "tool:branch {}",
+        serde_json::json!({"action": "create", "prompt": renderer})
+    );
+    let events = local_events(&session, "main").await;
+    let command = events
+        .iter()
+        .find(|event| {
+            let EventKind::InputMessage(data) = &event.kind else {
+                return false;
+            };
+            data.user.as_ref().is_some_and(|user| {
+                user.content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Text { text } if text == &create))
+            })
+        })
+        .map(|event| event.id.clone())
+        .expect("the second create's input is committed");
+    let (turn, replacement) = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id,
+                outcome:
+                    ContextCompactionResult::Completed {
+                        replacement,
+                        pinned_inputs,
+                        ..
+                    },
+                ..
+            }) if pinned_inputs
+                .as_deref()
+                .is_some_and(|ids| ids.contains(&command)) =>
+            {
+                Some((turn_id.as_deref(), replacement))
+            }
+            _ => None,
+        })
+        .expect("the second create's turn committed a compaction pinning its input");
+    assert!(
+        turn.is_some(),
+        "the compaction names the turn that pinned it"
+    );
+    assert!(
+        replacement
+            .iter()
+            .any(|message| said(message).contains(ANSWERED_OPERATOR)),
+        "the compaction marks the pinned input answered: {replacement:?}"
+    );
+    assert!(
+        replacement.iter().any(|message| said(message) == create),
+        "the compaction carries the answered input: {replacement:?}"
+    );
+    let opening = local_events(&session, &parser_line).await;
+    assert!(
+        !opening.iter().any(
+            |event| matches!(&event.kind, EventKind::ToolUse(data) if data.call.name == "branch")
+        ),
+        "a line's opening turn does not run the command it inherited"
+    );
+
+    let call = serde_json::json!({"action": "create", "prompt": renderer}).to_string();
+    let result = tool_call(&session, "main", &call).await;
+    assert_eq!(result.is_error, None, "{:?}", result.content);
+    let created = local_events(&session, "main")
+        .await
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) => Some(data.prompt.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        created
+            .iter()
+            .filter(|prompt| prompt.as_str() == renderer)
+            .count(),
+        2,
+        "a later turn's identical command runs once: {created:?}"
+    );
+    assert_eq!(
+        session.branches().len(),
+        4,
+        "the later turn opens one more line"
+    );
     soon(agent.close()).await.unwrap();
 }
 
@@ -11467,6 +12496,7 @@ async fn a_restore_falls_back_to_the_root_for_a_target_it_cannot_select() {
             BranchOptions {
                 prompt: "a line".into(),
                 source: source.clone(),
+                title: None,
             },
         ))
         .await
@@ -11554,6 +12584,7 @@ async fn a_restore_falls_back_to_the_root_for_a_target_that_has_ended() {
                 source: options("a line").source,
                 branch: "line".into(),
                 prompt: "a line".into(),
+                title: None,
             })
             .into(),
         )
@@ -11748,6 +12779,7 @@ async fn a_former_default_branch_keeps_no_stale_instruction_and_ends_after_a_mov
             source: BranchSource::User {
                 operation_id: "nested".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -11903,6 +12935,7 @@ async fn a_switch_and_an_end_admit_in_one_order_and_the_refusal_writes_nothing()
                 source: BranchSource::User {
                     operation_id: "b".into(),
                 },
+                title: None,
             },
         ))
         .await
@@ -11985,6 +13018,7 @@ async fn a_pre_upgrade_host_line_is_refused_and_a_user_line_is_accepted() {
             source: BranchSource::User {
                 operation_id: "client".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -12137,6 +13171,7 @@ async fn a_restart_delivers_a_tool_ends_final_message_exactly_once() {
                 source: options("watch the tests").source,
                 branch: "child".into(),
                 prompt: "watch the tests".into(),
+                title: None,
             })
             .into(),
         )
@@ -12402,6 +13437,7 @@ async fn a_stale_note_is_replaced_once(old: &str, user: bool) {
                 source: BranchSource::User {
                     operation_id: "client".into(),
                 },
+                title: None,
             },
         ))
         .await
@@ -13023,6 +14059,7 @@ async fn a_move_committed_before_its_writer_starts_still_owes_its_note() {
                     source: BranchSource::User {
                         operation_id: operation_id.into(),
                     },
+                    title: None,
                 },
             ))
             .await
@@ -13187,6 +14224,13 @@ async fn a_cancelled_move_whose_publication_fails_keeps_the_tree_until_it_settle
             .is_err(),
         "a second move must wait for the admitted one to settle"
     );
+    // The failed batch faults the Session; its close is where it has settled.
+    // Arm the close window before the failure so the supervisor's close cannot
+    // pass `release_session` first.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *store.close_window.lock().unwrap() =
+        Some((session.id().to_owned(), entered.clone(), release.clone()));
     store.release_failed();
     let failed = soon(&mut next).await;
     assert!(
@@ -13198,13 +14242,64 @@ async fn a_cancelled_move_whose_publication_fails_keeps_the_tree_until_it_settle
         "main",
         "a failed publication changes nothing"
     );
+    let mut closing = Box::pin(session.close());
+    let first_line = first.clone();
+    let read = |line: &str| {
+        let tree = tree.clone();
+        let line = line.to_owned();
+        async move {
+            let head =
+                TreeTestExt::head(tree.as_ref(), &line).expect("the captured tree holds the line");
+            TreeTestExt::line_page(tree.as_ref(), line, 0, LINE_PAGE, head)
+                .await
+                .unwrap()
+        }
+    };
+    let notes = |events: &[Arc<AgentEvent>]| {
+        blocks_with(events, "<dim-branch-line ")
+            .iter()
+            .filter(|text| text.contains(" default=\""))
+            .count()
+    };
+    let intact = |main: &[Arc<AgentEvent>], first: &[Arc<AgentEvent>]| {
+        assert!(
+            main.iter().any(|event| matches!(&event.kind, EventKind::BranchCreate(data) if data.branch == first_line)),
+            "the failed publication kept main's create of line {first_line}"
+        );
+        assert!(
+            first
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::BranchStart(_))),
+            "the failed publication kept line {first_line}'s start"
+        );
+    };
+    tokio::select! {
+        result = &mut closing => panic!("the Session closed before its window: {result:?}"),
+        _ = entered.notified() => {}
+    }
+    let (main_window, first_window) = (read("main").await, read(&first).await);
     assert_eq!(
-        default_notes(&session, &["main", &first]).await,
-        [("main".to_owned(), 0), (first.clone(), 0)],
+        (notes(&main_window), notes(&first_window)),
+        (0, 0),
         "no participant is told about a move that did not commit"
     );
-    // The failed batch faults the Session; its close is where it has settled.
-    let _ = soon(session.close()).await;
+    intact(&main_window, &first_window);
+    release.notify_one();
+    let (main_released, first_released) = (read("main").await, read(&first).await);
+    assert_eq!(
+        (notes(&main_released), notes(&first_released)),
+        (0, 0),
+        "the released close still reads no note"
+    );
+    intact(&main_released, &first_released);
+    let _ = soon(&mut closing).await;
+    let (main_closed, first_closed) = (read("main").await, read(&first).await);
+    assert_eq!(
+        (notes(&main_closed), notes(&first_closed)),
+        (0, 0),
+        "the closed Session's captured tree still reads no note"
+    );
+    intact(&main_closed, &first_closed);
     let _ = soon(agent.close()).await;
 }
 
@@ -14229,6 +15324,7 @@ async fn a_user_opened_default_branch_coordinates_the_line_it_opens() {
             source: BranchSource::User {
                 operation_id: "client".into(),
             },
+            title: None,
         },
     ))
     .await
@@ -14348,6 +15444,7 @@ async fn measure_e3_cold_restore_with_two_openers() {
                     request_id: format!("request-{purpose}"),
                     call_id: format!("call-{purpose}"),
                 },
+                title: None,
             },
         ))
         .await
@@ -14385,4 +15482,447 @@ async fn measure_e3_cold_restore_with_two_openers() {
         "E3 cold restore with two openers and four open lines: median {:.1} ms",
         elapsed[elapsed.len() / 2].as_secs_f64() * 1e3
     );
+}
+
+/// A subscriber that keeps every event it sees, so a test can assert an
+/// operator-facing log line and its fields without a global subscriber.
+#[derive(Clone, Default)]
+struct CapturedLog {
+    events: Arc<Mutex<Vec<CapturedEvent>>>,
+}
+#[derive(Debug)]
+struct CapturedEvent {
+    level: tracing::Level,
+    fields: std::collections::BTreeMap<String, String>,
+}
+struct CapturedFields<'a>(&'a mut std::collections::BTreeMap<String, String>);
+impl tracing::field::Visit for CapturedFields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name().into(), format!("{value:?}"));
+    }
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().into(), value.into());
+    }
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name().into(), value.to_string());
+    }
+}
+impl tracing::Subscriber for CapturedLog {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = std::collections::BTreeMap::new();
+        event.record(&mut CapturedFields(&mut fields));
+        self.events.lock().unwrap().push(CapturedEvent {
+            level: *event.metadata().level(),
+            fields,
+        });
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The text of a result that failed, if it is one.
+fn result_error(result: &ToolResult) -> Option<String> {
+    match (result.is_error, &result.content) {
+        (Some(true), ToolContent::Text(text)) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+/// A session closing while a child's `branch/create` is being dispatched
+/// records the creation as cancelled: the close stopped the opening, and a
+/// closed session is not a failed create (timeline branches §6.1).
+#[tokio::test]
+async fn closing_after_create_dispatch_records_cancellation_not_failure() {
+    let probe = Arc::new(Probe::default());
+    let ports = Arc::new(Mutex::new(None));
+    let captured = ports.clone();
+    let mut builder = builder(&probe);
+    builder.require_feature(
+        Feature::new("test.capture-tree-dispatch")
+            .branch("test.capture-tree-dispatch", move |names| {
+                Ok(Box::new(CaptureTreeDispatch::new(names, captured.clone())?))
+            }),
+    );
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    *probe.session.lock().unwrap() = Some(session.clone());
+    let (_tree, dispatcher, root) = ports.lock().unwrap().take().unwrap();
+    let closing = session.clone();
+    dispatcher
+        .listen(
+            &root,
+            "close during create dispatch".to_owned(),
+            vec!["branch/create".to_owned()],
+            Arc::new(move |_| {
+                drop(closing.close());
+                Box::pin(async { Ok(()) })
+            }),
+        )
+        .unwrap();
+    let create = soon(session.branch("main".into(), 0, options("closed while opening"))).await;
+    assert!(
+        create.is_err(),
+        "the closing session does not publish the line: {create:?}"
+    );
+    soon(session.close()).await.unwrap();
+    let timeline = probe
+        .main_timeline
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("main's timeline");
+    let failures: Vec<BranchCreateFailedData> =
+        timeline_events(&timeline, TimelineQueryScope::Branch, ..)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::BranchCreateFailed(data) => Some(data.clone()),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(
+        failures.len(),
+        1,
+        "the interrupted create is recorded once: {failures:?}"
+    );
+    assert!(
+        matches!(
+            &failures[0],
+            BranchCreateFailedData::Cancelled { reason, .. }
+                if reason == "branch creation cancelled"
+        ),
+        "the close cancels the creation instead of failing it: {failures:?}"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// A keyed-live opening read that outlives the start budget reports the step
+/// it stalled in, so the timeout names where the opening stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opening_timeout_names_the_stalled_step() {
+    let probe = Arc::new(Probe::default());
+    let store = Arc::new(TestStore::default());
+    let mut builder = builder_with_store(&probe, store.clone());
+    builder.startup_timeout(Duration::from_secs(2));
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    store.slow_opening_read("main", Duration::from_secs(3));
+    let result = tool_call(
+        &session,
+        "main",
+        r#"{"action":"create","prompt":"stalled opening"}"#,
+    )
+    .await;
+    let error = result_error(&result).expect("the stalled create answers an error");
+    assert_eq!(
+        error, "initialization failed: branch opening timed out during parent read",
+        "the timeout names the stalled step: {error}"
+    );
+    store.unslow();
+    soon(agent.close()).await.unwrap();
+}
+
+/// A failed create logs the original error with the Session, both line ids and
+/// the creating call, while the recorded event keeps its fixed text (timeline
+/// branches §7.1.1).
+#[tokio::test]
+async fn failed_create_logs_the_original_error_and_source() {
+    let log = CapturedLog::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let store = Arc::new(TestStore::default());
+    let agent = setup_with(&store).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    store.arm("main");
+    session
+        .submit(
+            r#"tool:branch {"action":"create","prompt":"content view"}"#.into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    patient(session.idle("main")).await.unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let create = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the create is recorded");
+    let BranchSource::Tool {
+        turn_id,
+        request_id,
+        call_id,
+    } = &create.source
+    else {
+        panic!("the tool create names its call: {:?}", create.source);
+    };
+    let failure = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::BranchCreateFailed(data) => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the failed create is recorded");
+    let BranchCreateFailedData::Failed { error, .. } = &failure else {
+        panic!("the read failure is a failed create: {failure:?}");
+    };
+    assert_eq!(error, "branch creation failed", "the event text is fixed");
+    let logged = {
+        let captured = log.events.lock().unwrap();
+        captured
+            .iter()
+            .find(|event| {
+                event.level == tracing::Level::ERROR
+                    && event.fields.get("branch") == Some(&create.branch)
+            })
+            .unwrap_or_else(|| panic!("the failure is logged: {:?}", *captured))
+            .fields
+            .clone()
+    };
+    assert_eq!(
+        logged.get("session_id").map(String::as_str),
+        Some(session.id())
+    );
+    assert_eq!(logged.get("parent").map(String::as_str), Some("main"));
+    assert_eq!(logged.get("turn_id"), Some(turn_id));
+    assert_eq!(logged.get("request_id"), Some(request_id));
+    assert_eq!(logged.get("call_id"), Some(call_id));
+    assert_eq!(
+        logged.get("message").map(String::as_str),
+        Some("branch creation failed")
+    );
+    assert_eq!(
+        logged.get("error").map(String::as_str),
+        Some("storage: injected opening read failure"),
+        "the log keeps the original error: {logged:?}",
+    );
+    store.disarm();
+    soon(agent.close()).await.unwrap();
+}
+
+/// Seeds a Session whose process stopped after `main` committed a child's
+/// `branch/create` and before the child's first queued input. The child keeps
+/// only its `branch/start`.
+async fn seed_interrupted_create(store: Arc<dyn TimelineStore>, source: BranchSource) -> u64 {
+    store
+        .create_session("saved", &SessionConfig::default())
+        .await
+        .unwrap();
+    let main = Timeline::new(
+        rutis::Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: "saved".into(),
+            branch_id: "main".into(),
+        },
+        vec![],
+        store.clone(),
+    );
+    let create = main
+        .append(
+            EventKind::BranchCreate(BranchCreateData {
+                at: BranchCreateAt::Create {},
+                source,
+                branch: "interrupted".into(),
+                prompt: "interrupted".into(),
+                title: None,
+            })
+            .into(),
+        )
+        .unwrap();
+    let child = Timeline::new(
+        rutis::Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: "saved".into(),
+            branch_id: "interrupted".into(),
+        },
+        vec![("main".into(), create.sequence)],
+        store.clone(),
+    );
+    child
+        .append(
+            EventKind::BranchStart(BranchStartData {
+                parent: Some("main".into()),
+                create_event: Some(create.sequence),
+            })
+            .into(),
+        )
+        .unwrap();
+    dim_agent_runtime::core::close_timeline(&child)
+        .await
+        .unwrap();
+    dim_agent_runtime::core::close_timeline(&main)
+        .await
+        .unwrap();
+    create.sequence
+}
+
+/// The failed-create facts `parent` holds.
+async fn create_failures(session: &Session, parent: &str) -> Vec<BranchCreateFailedData> {
+    branch_events(session, parent, ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreateFailed(data) => Some(data.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The ERROR lines `log` captured for `branch`.
+fn failure_logs(
+    log: &CapturedLog,
+    branch: &str,
+) -> Vec<std::collections::BTreeMap<String, String>> {
+    log.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            event.level == tracing::Level::ERROR
+                && event.fields.get("branch").map(String::as_str) == Some(branch)
+        })
+        .map(|event| event.fields.clone())
+        .collect()
+}
+
+/// A restart that interrupts a create after `branch/create` logs the source
+/// recorded at the parent's creation anchor, and one sanitized failure fact
+/// that stays single across restores (timeline branches §7.1.1).
+#[tokio::test]
+async fn a_restart_settles_an_interrupted_create_with_its_original_source() {
+    let log = CapturedLog::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let store = Arc::new(MemoryTimelineStore::default());
+    let source = BranchSource::Tool {
+        turn_id: "turn-restart".into(),
+        request_id: "request-restart".into(),
+        call_id: "call-restart".into(),
+    };
+    let create_event = seed_interrupted_create(store.clone(), source).await;
+    let probe = Arc::new(Probe::default());
+    let mut builder = builder(&probe);
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
+
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
+    soon(session.idle("main")).await.unwrap();
+    assert_eq!(
+        create_failures(&session, "main").await,
+        [BranchCreateFailedData::Failed {
+            branch: "interrupted".into(),
+            create_event,
+            error: "branch creation failed".into(),
+        }],
+        "the restart records one sanitized failure"
+    );
+    let logged = failure_logs(&log, "interrupted");
+    assert_eq!(
+        logged.len(),
+        1,
+        "the restart logs the failure once: {logged:?}"
+    );
+    assert_eq!(
+        logged[0].get("turn_id").map(String::as_str),
+        Some("turn-restart"),
+        "the log names the creating call: {logged:?}"
+    );
+    assert_eq!(
+        logged[0].get("request_id").map(String::as_str),
+        Some("request-restart")
+    );
+    assert_eq!(
+        logged[0].get("call_id").map(String::as_str),
+        Some("call-restart")
+    );
+    assert_eq!(logged[0].get("parent").map(String::as_str), Some("main"));
+    assert_eq!(
+        logged[0].get("error").map(String::as_str),
+        Some("initialization failed: branch creation interrupted by process restart")
+    );
+    soon(agent.close()).await.unwrap();
+
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
+    soon(session.idle("main")).await.unwrap();
+    assert_eq!(
+        create_failures(&session, "main").await.len(),
+        1,
+        "the second restore keeps the fact single"
+    );
+    assert_eq!(
+        failure_logs(&log, "interrupted").len(),
+        1,
+        "the second restore logs no second failure"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// A restart whose source lookup fails still settles the interrupted create:
+/// the failure is logged without a source and recorded once.
+#[tokio::test]
+async fn a_restart_settles_an_interrupted_create_when_the_source_lookup_fails() {
+    let log = CapturedLog::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let store = Arc::new(TestStore::default());
+    let source = BranchSource::Tool {
+        turn_id: "turn-restart".into(),
+        request_id: "request-restart".into(),
+        call_id: "call-restart".into(),
+    };
+    let create_event = seed_interrupted_create(store.clone(), source).await;
+    store.fail_next_source_lookup("main");
+    let probe = Arc::new(Probe::default());
+    let mut builder = builder(&probe);
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
+    soon(session.idle("main")).await.unwrap();
+    assert_eq!(
+        create_failures(&session, "main").await,
+        [BranchCreateFailedData::Failed {
+            branch: "interrupted".into(),
+            create_event,
+            error: "branch creation failed".into(),
+        }],
+        "the failed lookup does not block settlement"
+    );
+    let logged = failure_logs(&log, "interrupted");
+    assert_eq!(logged.len(), 1, "the failure is logged once: {logged:?}");
+    for field in ["turn_id", "request_id", "call_id", "operation_id"] {
+        assert!(
+            !logged[0].contains_key(field),
+            "the log names no source when the lookup fails: {logged:?}"
+        );
+    }
+    assert_eq!(
+        store.source_lookups(),
+        ["main"],
+        "the restart tried the source lookup"
+    );
+    soon(agent.close()).await.unwrap();
 }

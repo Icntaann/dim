@@ -20,6 +20,14 @@ pub const STATUS_KEY: &str = "goal:status";
 pub const OBJECTIVE_LIMIT: usize = 4000;
 pub const SUMMARY_LIMIT: usize = 2000;
 
+/// Whether `value` meets a command text bound: non-empty after trimming, at
+/// most `limit` characters. The Session methods, the `goal_update` tool and
+/// the branch owner ask this one rule (#2607).
+pub(crate) fn valid(value: &str, limit: usize) -> bool {
+    let length = value.chars().count();
+    length > 0 && value.trim() != "" && length <= limit
+}
+
 /// Goal's two policy sentences (A.5.1), from the row's factory configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GoalTexts {
@@ -116,6 +124,7 @@ pub fn input(blocks: Vec<Block>, mode: InputMode) -> InputMessageData {
         user: None,
         blocks: blocks.into_iter().map(|block| block.raw()).collect(),
         mode: Some(mode),
+        web_search: None,
         // Goal's own inputs drive turns; none addresses a handover.
         handover: None,
     }

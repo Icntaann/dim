@@ -3,7 +3,6 @@
 use crate::support;
 
 use std::{
-    ops::RangeInclusive,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -29,6 +28,23 @@ fn input(id: &str, text: &str) -> InputMessageData {
         submission_id: Some(id.into()),
         ..InputMessageData::text(text, Some(InputMode::Queue))
     }
+}
+
+fn attached(id: &str, name: &str) -> InputMessageData {
+    let mut message = input(id, name);
+    message
+        .user
+        .as_mut()
+        .unwrap()
+        .content
+        .push(ContentBlock::Attachment {
+            text: format!("display {name}"),
+            file_id: name.into(),
+            name: name.into(),
+            media_type: None,
+            bytes: 17,
+        });
+    message
 }
 
 /// The text one committed input carries.
@@ -316,16 +332,17 @@ async fn a_conditional_input_replay_at_its_head_returns_the_committed_event() {
         .line_of("main")
         .unwrap()
         .context()
-        .input_if_head(input("test:replay", "one"), head)
+        .input_if_head(attached("test:replay", "one"), head)
         .await
         .unwrap()
         .expect("a standing head commits the input");
-    assert_eq!(written.sequence, head + 1);
+    assert_eq!(written.sequence, head + 2);
+    session.batch_end("main", written.sequence).await.unwrap();
     let replay = session
         .line_of("main")
         .unwrap()
         .context()
-        .input_if_head(input("test:replay", "one"), written.sequence)
+        .input_if_head(attached("test:replay", "changed"), written.sequence)
         .await
         .unwrap()
         .expect("the committed input is returned");
@@ -356,7 +373,7 @@ async fn a_duplicate_submission_id_inside_the_batch_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_replay_returns_the_committed_events() {
     let Fixture { host, session } = start(memory()).await;
-    let batch = || vec![input("test:one", "one"), input("test:two", "two")];
+    let batch = || vec![attached("test:one", "one"), attached("test:two", "two")];
     let first = session.inputs(batch(), "main").await.unwrap();
     session.idle("main").await.unwrap();
     let _tree = session.session_service::<TimelineTree>().unwrap();
@@ -372,6 +389,25 @@ async fn a_full_replay_returns_the_committed_events() {
             .collect::<Vec<_>>(),
         "a replayed batch returns the existing events in order"
     );
+    let history = branch_events(&session, "main", ..).await.unwrap();
+    let facts: Vec<_> = history
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Extension(fact) if fact.key() == "attachments/referenced" => {
+                Some((event.sequence, fact.data()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(facts.len(), 2);
+    for ((sequence, fact), (input, file)) in facts.into_iter().zip(first.iter().zip(["one", "two"]))
+    {
+        assert_eq!(sequence + 1, input.sequence);
+        assert_eq!(
+            fact,
+            &serde_json::json!({"inputId":input.id, "attachments":[{"blockIndex":1, "fileId":file, "name":file, "bytes":17}]})
+        );
+    }
     let inputs = published_inputs(&session).await;
     for id in ["test:one", "test:two"] {
         assert_eq!(
@@ -427,6 +463,8 @@ async fn a_partial_replay_fails_and_writes_nothing() {
     host.close().await.unwrap();
 }
 
+type DeletedGate = (oneshot::Sender<()>, oneshot::Receiver<Result<()>>);
+
 /// [`MemoryTimelineStore`] that holds the publication of the append carrying
 /// the second input.
 #[derive(Default)]
@@ -437,7 +475,9 @@ struct GatedStore {
     inputs: AtomicUsize,
     entered: Mutex<Option<oneshot::Sender<()>>>,
     release: Mutex<Option<oneshot::Receiver<()>>>,
+    deleted_gate: Mutex<Option<DeletedGate>>,
     query_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    submission_queries: AtomicUsize,
 }
 
 impl GatedStore {
@@ -452,6 +492,15 @@ impl GatedStore {
         *self.release.lock().unwrap() = Some(held);
         self.inputs.store(0, Ordering::SeqCst);
         self.armed.store(true, Ordering::SeqCst);
+        (waiting, release)
+    }
+
+    /// Holds the publication callback of the next batch carrying an
+    /// `input/deleted` event until the caller sends its outcome.
+    fn hold_next_deleted(&self) -> (oneshot::Receiver<()>, oneshot::Sender<Result<()>>) {
+        let (entered, waiting) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        *self.deleted_gate.lock().unwrap() = Some((entered, held));
         (waiting, release)
     }
 }
@@ -517,6 +566,23 @@ impl TimelineStore for GatedStore {
                 }
             }
         }
+        if events
+            .iter()
+            .any(|stored| matches!(stored.event.kind, EventKind::InputDeleted(_)))
+            && let Some((entered, release)) = self.deleted_gate.lock().unwrap().take()
+        {
+            return self.memory.append(
+                key,
+                events,
+                Box::new(move |result| {
+                    tokio::spawn(async move {
+                        let _ = entered.send(());
+                        let outcome = release.await.unwrap_or(result);
+                        publish(outcome);
+                    });
+                }),
+            );
+        }
         self.memory.append(key, events, publish)
     }
     fn batch_end<'a>(&'a self, key: &'a TimelineKey, sequence: u64) -> BoxFuture<'a, Result<()>> {
@@ -534,8 +600,13 @@ impl TimelineStore for GatedStore {
                 if conditions.iter().any(|condition| matches!(condition,
                     dim_agent_runtime::QueryFilter::Compare {
                         left: dim_agent_runtime::QueryOperand::Field { path }, ..
+                    } | dim_agent_runtime::QueryFilter::In {
+                        value: dim_agent_runtime::QueryOperand::Field { path }, ..
                     } if path == "data.submission_id"))
         );
+        if submission {
+            self.submission_queries.fetch_add(1, Ordering::SeqCst);
+        }
         let gate = submission
             .then(|| self.query_gate.lock().unwrap().take())
             .flatten();
@@ -547,13 +618,6 @@ impl TimelineStore for GatedStore {
             }
             result
         })
-    }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        self.memory.read_segments(session_id, segments)
     }
     fn trace<'a>(
         &'a self,
@@ -619,4 +683,393 @@ async fn concurrent_batches_recheck_submissions_before_the_atomic_commit() {
         );
         host.close().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_replay_preserves_caller_order_and_detects_historical_ambiguity() {
+    let store = Arc::new(GatedStore::default());
+    let Fixture { host, session } = start(store.clone()).await;
+    store.submission_queries.store(0, Ordering::SeqCst);
+    let committed = session
+        .inputs(
+            vec![
+                input("test:first", "first"),
+                input("test:second", "second"),
+                input("test:third", "third"),
+            ],
+            "main",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.submission_queries.load(Ordering::SeqCst),
+        1,
+        "a multi-input batch checks all submission ids in one query"
+    );
+    let reversed = session
+        .inputs(
+            vec![
+                input("test:third", "third"),
+                input("test:first", "first"),
+                input("test:second", "second"),
+            ],
+            "main",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reversed
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        [
+            committed[2].sequence,
+            committed[0].sequence,
+            committed[1].sequence,
+        ],
+        "a replayed batch returns committed inputs in the caller's order"
+    );
+    let timeline = session.line_of("main").unwrap().timeline().clone();
+    timeline
+        .append(EventKind::InputMessage(input("test:dup", "one")).into())
+        .unwrap();
+    timeline
+        .append(EventKind::InputMessage(input("test:dup", "two")).into())
+        .unwrap();
+    let error = session
+        .inputs(
+            vec![
+                input("test:first", "first"),
+                input("test:dup", "one"),
+                input("test:new", "new"),
+            ],
+            "main",
+        )
+        .await;
+    assert!(
+        matches!(error, Err(AgentError::AmbiguousSubmission(ref id)) if id == "test:dup"),
+        "a duplicate historical submission id fails the batch with ambiguity: {error:?}"
+    );
+    assert!(
+        session.lookup("main", "test:new").await.unwrap().is_none(),
+        "an ambiguous batch commits nothing"
+    );
+    host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_non_input_writes_do_not_retry_submission_checks_while_input_if_head_moves() {
+    let store = Arc::new(GatedStore::default());
+    let Fixture { host, session } = start(store.clone()).await;
+    let timeline = session.line_of("main").unwrap().timeline().clone();
+    let text_delta = |n: u32| {
+        EventKind::Text(dim_agent_types::TextData {
+            turn_id: "turn-stream".into(),
+            request_id: "req-stream".into(),
+            delta: format!("chunk-{n}"),
+        })
+        .into()
+    };
+
+    store.submission_queries.store(0, Ordering::SeqCst);
+    let (entered, waiting) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    *store.query_gate.lock().unwrap() = Some((entered, held));
+    let writer = session.clone();
+    let single = tokio::spawn(async move {
+        writer
+            .input(input("test:stream-single", "hello"), "main")
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    for n in 0..5 {
+        timeline.append(text_delta(n)).unwrap();
+    }
+    release.send(()).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(10), single)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(text_of(&event), "hello");
+    assert_eq!(
+        store.submission_queries.load(Ordering::SeqCst),
+        1,
+        "non-input streaming events must not trigger a submission re-query"
+    );
+
+    store.submission_queries.store(0, Ordering::SeqCst);
+    let (entered, waiting) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    *store.query_gate.lock().unwrap() = Some((entered, held));
+    let writer = session.clone();
+    let batch = tokio::spawn(async move {
+        writer
+            .inputs(
+                vec![
+                    input("test:stream-batch-1", "b1"),
+                    input("test:stream-batch-2", "b2"),
+                ],
+                "main",
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    for n in 5..10 {
+        timeline.append(text_delta(n)).unwrap();
+    }
+    release.send(()).unwrap();
+    let committed = tokio::time::timeout(Duration::from_secs(10), batch)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.len(), 2);
+    assert_eq!(
+        store.submission_queries.load(Ordering::SeqCst),
+        1,
+        "non-input streaming events must not retry batch submission checks"
+    );
+
+    let head = timeline.committed();
+    let (entered, waiting) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    *store.query_gate.lock().unwrap() = Some((entered, held));
+    let writer = session.clone();
+    let conditional = tokio::spawn(async move {
+        writer
+            .line_of("main")
+            .unwrap()
+            .context()
+            .input_if_head(input("test:stream-moved", "moved"), head)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    timeline.append(text_delta(10)).unwrap();
+    release.send(()).unwrap();
+    let moved = tokio::time::timeout(Duration::from_secs(10), conditional)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        moved.is_none(),
+        "input_if_head must still return None when any event moves the head"
+    );
+    assert!(
+        session
+            .lookup("main", "test:stream-moved")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
+    use dim_agent_capabilities::{
+        input_queue::{InputQueue, InputQueuePlugin, PendingRequest, Withdrawal},
+        prompt_guide::PromptGuidePlugin,
+        timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
+    };
+    use dim_agent_types::InputWithdrawData;
+    use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
+
+    struct QuietLoopState(tokio::sync::watch::Sender<LoopSnapshot>);
+    impl LoopState for QuietLoopState {
+        fn state(&self) -> LoopSnapshot {
+            LoopSnapshot::default()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
+            self.0.subscribe()
+        }
+    }
+    struct QuietLoop(Key<dyn LoopState>);
+    impl DynPlugin for QuietLoop {
+        fn name(&self) -> &str {
+            "QuietLoop"
+        }
+        fn injects(&self) -> Vec<TypeKey> {
+            Vec::new()
+        }
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::host::BoxFuture<'a, rutis::Result<Effect>> {
+            Box::pin(async move {
+                ctx.provide_at(
+                    self.0.clone(),
+                    Arc::new(QuietLoopState(
+                        tokio::sync::watch::channel(LoopSnapshot::default()).0,
+                    )) as Arc<dyn LoopState>,
+                )?;
+                Ok(Effect::Done)
+            })
+        }
+    }
+
+    let store = Arc::new(GatedStore::default());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_agent_capabilities::register_names(&mut builder);
+    builder.require_feature(
+        Feature::new("TimelineTree")
+            .session("TimelineTree", |names| {
+                Ok(Box::new(TimelineTreePlugin::new(names)?))
+            })
+            .branch("TreeTimeline", |names| {
+                Ok(Box::new(TreeTimelinePlugin::new(names)?))
+            }),
+    );
+    builder.require_feature(Feature::new("Prompt").session("PromptGuide", |names| {
+        Ok(Box::new(PromptGuidePlugin::new(names)?))
+    }));
+    builder.require_feature(Feature::new("InputQueue").branch("InputQueue", |names| {
+        Ok(Box::new(InputQueuePlugin::new(names)?))
+    }));
+    builder.require_feature(
+        Feature::new("QuietLoop")
+            .branch("QuietLoop", |names| Ok(Box::new(QuietLoop(names.key()?)))),
+    );
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+    let host = MinimalHost::start(&builder).await.unwrap();
+    let session = host
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let queue = session
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
+    let timeline = session.line_of("main").unwrap().timeline().clone();
+
+    session
+        .input(input("test:withdraw-start", "hold the queue"), "main")
+        .await
+        .unwrap();
+    let delayed = session
+        .input(input("test:withdraw-delayed", "delayed"), "main")
+        .await
+        .unwrap();
+    assert!(
+        queue
+            .pending(PendingRequest {
+                input_id: delayed.id.clone(),
+                published_cutoff: Some(delayed.sequence),
+            })
+            .await
+            .unwrap()
+            .pending
+    );
+
+    let (entered, release) = store.hold_next_deleted();
+    let withdrawing = tokio::spawn({
+        let queue = queue.clone();
+        let input_id = delayed.id.clone();
+        async move {
+            queue
+                .withdraw(InputWithdrawData {
+                    input_id,
+                    reason: None,
+                    steer: None,
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !withdrawing.is_finished(),
+        "plain withdrawal must wait until input/deleted is published"
+    );
+    release.send(Ok(())).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), withdrawing)
+        .await
+        .expect("withdrawal wakes when publication finishes with no later events")
+        .unwrap()
+        .unwrap();
+    let Withdrawal::Deleted { sequence } = outcome.withdrawal else {
+        panic!("expected Deleted, got {:?}", outcome.withdrawal);
+    };
+    assert!(timeline.sequence() >= sequence);
+
+    let mut raced = Vec::new();
+    for i in 0..25 {
+        raced.push(
+            session
+                .input(input(&format!("test:withdraw-race-{i}"), "race"), "main")
+                .await
+                .unwrap(),
+        );
+    }
+    for item in raced {
+        let (entered, release) = store.hold_next_deleted();
+        tokio::spawn(async move {
+            let _ = entered.await;
+            let _ = release.send(Ok(()));
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            queue.withdraw(InputWithdrawData {
+                input_id: item.id.clone(),
+                reason: None,
+                steer: None,
+            }),
+        )
+        .await
+        .expect("racing publication must never lose a withdrawal wakeup")
+        .unwrap();
+        assert!(matches!(outcome.withdrawal, Withdrawal::Deleted { .. }));
+    }
+
+    let failing = session
+        .input(input("test:withdraw-fail", "fail"), "main")
+        .await
+        .unwrap();
+    let (entered, release) = store.hold_next_deleted();
+    let failed = tokio::spawn({
+        let queue = queue.clone();
+        let input_id = failing.id.clone();
+        async move {
+            queue
+                .withdraw(InputWithdrawData {
+                    input_id,
+                    reason: None,
+                    steer: None,
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    release
+        .send(Err(AgentError::Storage("disk full".into())))
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), failed)
+        .await
+        .expect("storage failure wakes a waiting withdrawal")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentError::PublicationUnknown(_)),
+        "storage failure reports unknown publication: {error:?}"
+    );
+    assert!(
+        host.close().await.is_err(),
+        "closing a host after a storage fault surfaces that fault"
+    );
 }

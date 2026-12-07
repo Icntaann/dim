@@ -142,11 +142,11 @@ export type WorktreeAssociation = {
   subtree: string
 }
 
-/** What `worktreeAssociations.associate` fails with: `{code, message}`. */
+/** What `store.associateWorktree` fails with: `{code, message}`. */
 export type WorktreeAssociationError = { code: "failed"; message: string }
 
 /**
- * The `worktreeAssociations` face: the association store records a verified
+ * The `store.associateWorktree` operation: the association store records a verified
  * directory and its Session subtree atomically. The owner binds its write; a
  * Rust reader calls [`Self::associate`] directly and a part of another
  * language calls the same operation by name.
@@ -159,12 +159,23 @@ export interface WorktreeAssociations {
   associate(request: WorktreeAssociation): Promise<void>
 }
 
-export type AddRoot = {
+export type ReadRequest = {
   path: string
+  offset?: number | bigint | null
+  length?: number | bigint | null
 }
 
-export type AddedRoot = {
-  root: number | bigint
+/**
+ * Base64-encoded bytes on the wire. A JSON array would grow every byte into
+ * its decimal digits; the contract keeps binary data one string.
+ */
+export type Bytes = string
+
+export type ReadReply = {
+  /** `None` when nothing exists at the path. */
+  data?: Bytes | null
+  size: number | bigint
+  eof: boolean
 }
 
 /**
@@ -202,25 +213,6 @@ export type Stat = {
   size: number | bigint
 }
 
-export type ReadRequest = {
-  path: string
-  offset?: number | bigint | null
-  length?: number | bigint | null
-}
-
-/**
- * Base64-encoded bytes on the wire. A JSON array would grow every byte into
- * its decimal digits; the contract keeps binary data one string.
- */
-export type Bytes = string
-
-export type ReadReply = {
-  /** `None` when nothing exists at the path. */
-  data?: Bytes | null
-  size: number | bigint
-  eof: boolean
-}
-
 /** Replacements preserve an existing file's mode unless asked otherwise. */
 export type Permissions = "preserve" | "private" | "privateReadOnly"
 
@@ -242,7 +234,6 @@ export type ImportRequest = {
 
 export type UpdateRequest = {
   path: string
-  claimId?: string | null
 }
 
 export type Updated = {
@@ -267,25 +258,14 @@ export type Listing = {
 
 export type RemoveTarget = { path: string } | { parent: string; name: import('./plugin.js').FsEntryName }
 
-export type ClaimRequest = {
-  path: string
-}
-
-export type Claimed = {
-  claimId: string
-}
-
-export type ReleaseRequest = {
-  claimId: string
-}
-
 export interface FileStorage {
   /**
-   * Registers the host's absolute directory as a root and answers its
-   * append-only index.
+   * Reads a whole document, capped at 16 MiB plus the text envelope, or one
+   * 64 KiB page when `offset` and `length` are both given. `offset == size` is an empty
+   * last page; `offset > size` is `invalid`.
    * @throws {FileErrorThrown}
    */
-  addRoot(request: AddRoot): Promise<AddedRoot>
+  read(request: ReadRequest): Promise<ReadReply>
   /**
    * The absolute path of an authorized root.
    * @throws {FileErrorThrown}
@@ -296,13 +276,6 @@ export interface FileStorage {
    * @throws {FileErrorThrown}
    */
   stat(request: PathRequest): Promise<Stat>
-  /**
-   * Reads a whole document, capped at 8 MiB, or one 64 KiB page when
-   * `offset` and `length` are both given. `offset == size` is an empty
-   * last page; `offset > size` is `invalid`.
-   * @throws {FileErrorThrown}
-   */
-  read(request: ReadRequest): Promise<ReadReply>
   /**
    * Replaces `path` with the chunks `source` yields, one chunk at a time,
    * under the file's key. A failing or cancelled source leaves the target
@@ -318,8 +291,7 @@ export interface FileStorage {
   /**
    * Reads the current content under the file's key, lets `change` decide
    * the next content, and writes it back atomically. `change` returning
-   * `None` writes nothing. With `claim_id`, the call runs under that claim
-   * without taking the marker again.
+   * `None` writes nothing.
    * @throws {FileErrorThrown}
    */
   update(request: UpdateRequest, change: (arg0: Bytes | null) => Bytes | null | Promise<Bytes | null>): Promise<Updated>
@@ -340,16 +312,6 @@ export interface FileStorage {
    * @throws {FileErrorThrown}
    */
   remove(request: RemoveTarget): Promise<void>
-  /**
-   * Holds the published `auth.json.lock` marker for the calling row.
-   * @throws {FileErrorThrown}
-   */
-  claim(request: ClaimRequest): Promise<Claimed>
-  /**
-   * Releases this row's claim.
-   * @throws {FileErrorThrown}
-   */
-  release(request: ReleaseRequest): Promise<void>
 }
 
 /** The `variables` reply: the names only, never a credential value. */
@@ -904,7 +866,10 @@ export type ImageSource = {
   url?: string | null
 }
 
-export type ContentBlock = { type: "text"; text: string } | { type: "image"; source: ImageSource }
+export type ContentBlock =
+  | { type: "text"; text: string }
+  | /** A user-visible attachment reference whose display text is preserved. */ { type: "attachment"; text: string; fileId: string; name: string; mediaType?: string | null; bytes: number | bigint }
+  | { type: "image"; source: ImageSource }
 
 export type UserInput = {
   content: ContentBlock[]
@@ -932,6 +897,11 @@ export type InputMessageData = {
   user?: UserInput | null
   blocks?: InputBlock[]
   mode?: InputMode | null
+  /**
+   * The per-turn provider web-search switch this input asks for; absent
+   * leaves the turn's current value.
+   */
+  web_search?: boolean
   handover?: InputHandover | null
 }
 
@@ -1151,6 +1121,11 @@ export type ModelCapabilities = {
   vision: boolean
   audio: boolean
   reasoning: boolean
+  /**
+   * The route executes provider-side web search and accepts a per-turn
+   * search switch. Derived from the route, never a user capability.
+   */
+  providerWebSearch?: boolean
   contextWindow: number | bigint
   maxOutputTokens: number | bigint
   providerState?: import('./plugin.js').BridgeJsonObject | null
@@ -1248,6 +1223,8 @@ export type ModelStartup = {
 export type RequestMetadata = {
   /** Operator message position for this turn, or background when it has no operator input. */
   turnInput?: TurnInput | null
+  /** The turn's provider web-search switch; absent means search is off. */
+  webSearch?: boolean
   sessionId?: string | null
   runId?: string | null
   traceId?: string | null
@@ -1414,6 +1391,13 @@ export type TimelineInfo = {
   branch_point?: number | bigint | null
   create_anchor?: number | bigint | null
   source?: BranchSource | null
+  /**
+   * The line's short name: its `branch/create` title, or the first line of
+   * its prompt. The directory row stores it, so a restore reads no creation
+   * body; `None` only for the root and for a row written before the row
+   * carried a name, which a restore names from its creation.
+   */
+  title?: string
 }
 
 /** Whether a line takes input, is finishing a committed end, or has ended. */
@@ -1555,6 +1539,11 @@ export type TimelineQueryReply = {
 export type BranchOptions = {
   prompt: string
   source: BranchSource
+  /**
+   * The short name the line is shown by; absent means the first line of
+   * `prompt`.
+   */
+  title?: string
 }
 
 /**
@@ -1698,6 +1687,11 @@ export interface TimelineTree {
    * @throws {AgentErrorThrown}
    */
   line(id: string): Promise<BranchDirectoryEntry>
+  /**
+   * The live dispatcher's cutoff, or the fixed head of an ended line.
+   * @throws {AgentErrorThrown}
+   */
+  dispatchedHead(id: string): Promise<number | bigint>
   /**
    * Ends the line `id` with `source`; only the target is checked. A tool
    * end's `final_message` rides on the line's `branch/end`, and the parent
@@ -1963,6 +1957,127 @@ export interface BackgroundExec {
   stop(taskId: string): Promise<ExecEndedData>
 }
 
+/** `sessionFiles.put` request. */
+export type PutSessionFile = {
+  sessionId: string
+  name: string
+  /** Base64. */
+  content: string
+}
+
+/**
+ * A Session file SessionStore stored. `path` is absolute on the Session's
+ * resource node and names the same bytes for the file's whole life.
+ */
+export type StoredSessionFile = {
+  fileId: string
+  path: string
+  bytes: number | bigint
+}
+
+/** The failure a `sessionFiles` operation throws across the data face. */
+export type SessionFileFailure =
+  | { code: "not_found"; message: string }
+  | { code: "invalid"; message: string }
+  | { code: "too_large"; message: string }
+  | { code: "node_unavailable"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "storage"; message: string }
+
+/** `sessionFiles.import` request. */
+export type ImportSessionFile = {
+  sessionId: string
+  name: string
+  source: string
+}
+
+/** One file id of a Session. */
+export type SessionFileRef = {
+  sessionId: string
+  fileId: string
+}
+
+/** `sessionFiles.read` request. */
+export type ReadSessionFile = {
+  sessionId: string
+  fileId: string
+  offset: number | bigint
+}
+
+/** `sessionFiles.read` reply. */
+export type SessionFilePage = {
+  /** Base64. */
+  data: string
+  eof: boolean
+}
+
+/** A path of one Session. */
+export type SessionFilePath = {
+  sessionId: string
+  path: string
+}
+
+/** `sessionFiles.register` reply: the empty object the published face returned. */
+export type SessionFileRegistered = {
+}
+
+/** `sessionFiles.owns` reply. */
+export type SessionFileOwns = {
+  owned: boolean
+}
+
+/** A Session id. */
+export type SessionFileSession = {
+  sessionId: string
+}
+
+/** `sessionFiles.ownedPaths` reply. */
+export type SessionFilePaths = {
+  paths: string[]
+}
+
+/**
+ * The process service `sessionFiles`, provided by SessionStore, so that its
+ * consumers name no App Server type.
+ */
+export interface SessionFiles {
+  /**
+   * Stores bytes under a new file id owned by the Session.
+   * @throws {SessionFileFailureThrown}
+   */
+  put(request: PutSessionFile): Promise<StoredSessionFile>
+  /**
+   * Copies a host file into the Session namespace.
+   * @throws {SessionFileFailureThrown}
+   */
+  import(request: ImportSessionFile): Promise<StoredSessionFile>
+  /**
+   * The byte length of one owned file.
+   * @throws {SessionFileFailureThrown}
+   */
+  size(request: SessionFileRef): Promise<number | bigint>
+  /**
+   * One page of one owned file.
+   * @throws {SessionFileFailureThrown}
+   */
+  read(request: ReadSessionFile): Promise<SessionFilePage>
+  /**
+   * Records a caller-resolved output path for the Session.
+   * @throws {SessionFileFailureThrown}
+   */
+  register(request: SessionFilePath): Promise<SessionFileRegistered>
+  /**
+   * Whether the Session owns a path or file id.
+   * @throws {SessionFileFailureThrown}
+   */
+  owns(request: SessionFilePath): Promise<SessionFileOwns>
+  /**
+   * Every path the Session owns.
+   * @throws {SessionFileFailureThrown}
+   */
+  ownedPaths(request: SessionFileSession): Promise<SessionFilePaths>
+}
+
 export interface Questions {
   /** Counts answerable `ask_user` calls across the Session, with the oldest registration time. */
   pendingSummary(): Promise<PendingRequestSummary>
@@ -2076,20 +2191,12 @@ export interface SessionLifecycle {
    */
   closing(): Promise<void>
   /**
-   * An activity hold for parts in other languages: the id of a hold the
-   * calling row owns. It lasts until [`Self::release`] releases it or the
-   * calling row unloads, which releases every hold the row still has. No
-   * hold (`None`, `null` in TypeScript) once the Session is closing or its
-   * idle release is decided.
-   */
-  hold(): Promise<number | bigint | null>
-  /**
    * Observes the current failure and subsequent reports until release or caller unload.
    * @throws {ErrorThrown}
    */
   observeFault(listener: (arg0: SessionFault | null) => void | Promise<void>): Promise<number | bigint>
   /**
-   * Releases a hold or fault observation. The caller's unload also releases it.
+   * Releases a fault observation. The caller's unload also releases it.
    * @throws {AgentErrorThrown}
    */
   release(id: number | bigint): Promise<boolean>
@@ -2109,7 +2216,7 @@ export interface Dispatcher {
   /**
    * Registers an ordered consumer that rebuilds: the subscribe and rebuild
    * steps of the capability reload protocol as one registration (plugin
-   * contract §5.2). It subscribes like [`Self::subscribe`] and holds the
+   * contract §5.2). It subscribes like [`Self::listen`] and holds the
    * facts that match the keys, calls `rebuild` once, which reads the facts
    * the part folds through this branch's `timeline` and returns the cutoff
    * that read took, then delivers the held facts and every later matching
@@ -2117,14 +2224,15 @@ export interface Dispatcher {
    * wait until `rebuild` returns, so work it leaves to do, such as terminals
    * for open operations, is done before them. A `rebuild` failure is
    * returned and lets no live fact through; live failures and the lifetime
-   * are [`Self::subscribe`]'s.
+   * are [`Self::listen`]'s.
    * @throws {AgentErrorThrown}
    */
   consume(name: string, keys: string[], rebuild: () => number | bigint | Promise<number | bigint>, handler: (arg0: import('./plugin.js').BranchEvent) => void | Promise<void>): Promise<void>
   /**
-   * [`Self::subscribe`] in data form, for parts in other languages: the
-   * calling row's `ctx`, owned keys, and a handler taking the committed
-   * event by value whose failure is the subscriber's handler failure.
+   * Registers an ordered fact listener on the calling row's `ctx`: owned
+   * keys and a handler taking each committed event, whose failure is the
+   * subscriber's handler failure. The subscription ends when the row unloads
+   * or restarts.
    * @throws {AgentErrorThrown}
    */
   listen(name: string, keys: string[], handler: (arg0: import('./plugin.js').BranchEvent) => void | Promise<void>): Promise<void>
@@ -2209,8 +2317,7 @@ export interface Timeline {
   /**
    * Checks that `sequence` ends an atomic batch: a stored row's structure,
    * not event content, so the store answers it and it is not a query
-   * (ADR 020 D4). The check stays out of the service surface because no
-   * other language reads batch structure.
+   * (ADR 020 D4).
    * @throws {AgentErrorThrown}
    */
   batchEnd(sequence: number | bigint): Promise<void>
@@ -2226,15 +2333,16 @@ export interface Timeline {
    */
   segments(through: number | bigint): Promise<[string, number | bigint][]>
   /**
+   * Waits for the anchor's durable publication, then writes only the cache.
+   * The owner tracks this future along with its other preparation work.
+   * @throws {AgentErrorThrown}
+   */
+  saveSnapshot(snapshot: import('./plugin.js').TimelineRecoverySnapshot): Promise<void>
+  /**
    * This Timeline's publication progress: the published tail and whether it
    * closed.
    */
   publicationState(): Promise<PublicationState>
-  /**
-   * Waits for the next publication change and answers the state after it;
-   * a Timeline whose channel ended answers its last state.
-   */
-  nextPublication(): Promise<PublicationState>
   /**
    * Waits until this Timeline published through `sequence`: every fact up to
    * it is durable. It answers the failure that stopped the Timeline, and
@@ -2331,19 +2439,15 @@ export interface SessionScope {
    */
   reportFault(fault: SessionFault): Promise<void>
   /**
-   * An activity hold for accepted detached work: while any hold exists, an
-   * idle release refuses. `hold` belongs to the calling row, so it lasts
-   * until [`Self::release`] releases it or the row unloads; `None` once the
-   * Session is closing or its idle release is decided. A hold reports and
-   * cancels nothing, and never delays or refuses a close.
-   */
-  hold(): Promise<number | bigint | null>
-  /**
-   * Releases a hold [`Self::hold`] returned to this row. A hold another row
-   * took answers `invalid`, an id already gone answers `false`.
+   * Holds this Session against idle release while `work` runs, then releases
+   * the hold before returning `work`'s reply. Refuses with `Closed` without
+   * calling `work` once the Session is closing or an idle release has been
+   * decided. A hold never cancels `work` and never delays or refuses
+   * `Session::close`; the hold is released on normal return, error, panic,
+   * dropped call, or caller row unload.
    * @throws {AgentErrorThrown}
    */
-  release(id: number | bigint): Promise<boolean>
+  keep(work: () => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>): Promise<import('./plugin.js').BridgeJsonValue>
   /**
    * This Session as its own scope describes it: identity, whether it was
    * restored, the configuration it was created with, and the Agent that owns
@@ -2401,6 +2505,11 @@ export type BranchStatus = {
   stopping: boolean
   closed: boolean
   failure?: string | null
+  /**
+   * The active turn's identity: the `turn_id` its `turn/start` and
+   * `turn/end` carry. Absent unless a started turn is running or stopping.
+   */
+  turnId?: string | null
 }
 
 /**
@@ -2541,11 +2650,23 @@ export type TimelineCreateRequest = {
   config: import('./plugin.js').SessionConfig
 }
 
+export type SaveSnapshot = {
+  sessionId: string
+  branchId: string
+  snapshot: import('./plugin.js').TimelineRecoverySnapshot
+}
+
 export type BranchRecord = {
   id: string
   parent?: string | null
   branch_point?: number | bigint | null
   create_anchor?: number | bigint | null
+  /**
+   * The line's name as its `branch/create` recorded it: its title, or the
+   * first line of its prompt. Absent on the root and on a row written before
+   * the directory carried names.
+   */
+  title?: string | null
 }
 
 export type StoredBranch = {
@@ -2557,25 +2678,6 @@ export type StoredBranch = {
 export type TimelineKey = {
   sessionId: string
   branchId: string
-}
-
-export type Page = {
-  sessionId: string
-  branchId: string
-  after: number | bigint
-  limit: number | bigint
-  through: number | bigint
-}
-
-export type Segment = {
-  branchId: string
-  from: number | bigint
-  through: number | bigint
-}
-
-export type Segments = {
-  sessionId: string
-  segments: Segment[]
 }
 
 /**
@@ -2649,15 +2751,13 @@ export interface TimelineStoreFace {
   /** @throws {StoreFaultThrown} */
   rollbackSession(request: TimelineSessionRequest): Promise<void>
   /** @throws {StoreFaultThrown} */
+  saveSnapshot(request: SaveSnapshot): Promise<void>
+  /** @throws {StoreFaultThrown} */
   sessionConfig(request: TimelineSessionRequest): Promise<import('./plugin.js').SessionConfig | null>
   /** @throws {StoreFaultThrown} */
   branches(request: TimelineSessionRequest): Promise<StoredBranch[]>
   /** @throws {StoreFaultThrown} */
   head(request: TimelineKey): Promise<number | bigint>
-  /** @throws {StoreFaultThrown} */
-  readPage(request: Page): Promise<StoredEvent[]>
-  /** @throws {StoreFaultThrown} */
-  readSegments(request: Segments): Promise<StoredEvent[][]>
   /** @throws {StoreFaultThrown} */
   query(request: Query): Promise<QueryResult>
   /** @throws {StoreFaultThrown} */
@@ -2666,6 +2766,8 @@ export interface TimelineStoreFace {
   batchEnd(request: TimelinePositionRequest): Promise<void>
   /** @throws {StoreFaultThrown} */
   batchEndAt(request: TimelinePositionRequest): Promise<number | bigint>
+  /** @throws {StoreFaultThrown} */
+  latestSnapshot(request: Snapshot): Promise<import('./plugin.js').TimelineRecoverySnapshot | null>
 }
 
 /** A branch of a Session. */
@@ -2782,31 +2884,6 @@ export interface ProcessActivity {
   release(id: number | bigint): Promise<boolean>
 }
 
-/**
- * The switches the host applies at process start: the `execution` settings
- * document, and the `read` reply of `executionSettings`.
- */
-export type Switches = {
-  sandbox: boolean
-  network: boolean
-}
-
-/** What `executionSettings` fails with: `{code, message}`. */
-export type ExecutionSettingsError = { code: "failed"; message: string }
-
-/**
- * The owner of the `execution` source: the switches on the wire and through
- * the port are the same read.
- */
-export interface ExecutionSettingsOwner {
-  /**
-   * The switches in force now; a read that cannot produce the document
-   * fails process preparation rather than running unsandboxed.
-   * @throws {ExecutionSettingsErrorThrown}
-   */
-  read(cancelled: () => void | Promise<void>): Promise<Switches>
-}
-
 export type McpSourceState =
   | { state: "disabled" }
   | { state: "connecting" }
@@ -2837,7 +2914,10 @@ export type McpWidgetResult = {
   app?: import('./plugin.js').BridgeJsonObject | null
 }
 
-export type ToolContent = string | ContentBlock[]
+/** A text or image block returned by a tool to the model. */
+export type ToolContentBlock = { type: "text"; text: string } | { type: "image"; source: ImageSource }
+
+export type ToolContent = string | ToolContentBlock[]
 
 /**
  * A view's tool result (MCP Apps §4.2), `_meta` included. It is the reply to
@@ -2883,40 +2963,6 @@ export interface McpSession {
   call(server: string, tool: string, arguments: import('./plugin.js').BridgeJsonObject): Promise<McpAppCallResult>
 }
 
-export type CommandMatch = "exact" | "prefix"
-
-export type CommandRuleDecision = "allow" | "deny"
-
-/**
- * A user's rule for commands of process-starting tool calls; `command` is
- * compared word by word.
- */
-export type CommandRule = {
-  command: string
-  match: CommandMatch
-  decision: CommandRuleDecision
-}
-
-/**
- * The `permissionRules` value: the user's command rules as the Permission
- * decision and a session part read them.
- */
-export type Rules = {
-  rules: CommandRule[]
-}
-
-/** What `permissionRules` fails with: `{code, message}`. */
-export type PermissionRulesError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
-
-/** Reads the user source on each call; nothing is cached. */
-export interface SettingsRules {
-  /**
-   * The user's command rules in force now.
-   * @throws {PermissionRulesErrorThrown}
-   */
-  rules(cancelled: () => void | Promise<void>): Promise<Rules>
-}
-
 export type WithLock = {
   name: string
 }
@@ -2929,6 +2975,16 @@ export type WithLockChange = {
   text?: string | null
   value: import('./plugin.js').BridgeJsonValue
 }
+
+/** Why a file operation did not run or did not commit. */
+export type PluginFileError =
+  | { code: "closed" }
+  | { code: "cancelled" }
+  | { code: "invalid_path" }
+  | /** The file cannot be used by this operation and is left unchanged: not a version 1 text envelope for a text transaction, or larger than [`MAX_WHOLE_FILE_BYTES`] for a whole-buffer operation. */ { code: "invalid_data" }
+  | /** The change callback failed with `reason`; the file is unchanged. */ { code: "rejected"; message: { reason: string; message: string } }
+  | /** The change was applied and visible, but its durability could not be confirmed. */ { code: "unsynced"; message: string }
+  | { code: "io"; message: string }
 
 export type Read = {
   name: string
@@ -3024,311 +3080,286 @@ export interface PluginFiles {
   remove(request: NameRequest): Promise<void>
 }
 
-/**
- * The `read` reply: the text in force, or none when the user set no
- * override for it.
- */
-export type PromptText = {
-  text?: string | null
+export type CatalogResult = {
+  sessions: import('./plugin.js').StoreSessionSummary[]
+  nextCursor?: string | null
 }
 
-/** What `promptSettings` fails with: `{code, message}`. */
-export type PromptSettingsError = { code: "failed"; message: string }
+export type TitleSource =
+  | /** Generated by SessionTitle. */ "auto"
+  | /** Set through `session.rename`. */ "manual"
 
-export interface Storage {
-  /**
-   * The user's replacement of `dim/base`, when set.
-   * @throws {PromptSettingsErrorThrown}
-   */
-  base(cancelled: () => void | Promise<void>): Promise<PromptText>
-  /**
-   * The user's replacement of the compaction summary prompt, when set.
-   * @throws {PromptSettingsErrorThrown}
-   */
-  summary(cancelled: () => void | Promise<void>): Promise<PromptText>
-  /**
-   * The user's replacement of the Skills instructions, when set.
-   * @throws {PromptSettingsErrorThrown}
-   */
-  skills(cancelled: () => void | Promise<void>): Promise<PromptText>
+/**
+ * A Session's title. SessionStore stores the text as given; the title rules
+ * belong to its writer, SessionTitle.
+ */
+export type Title = {
+  text: string
+  source: TitleSource
 }
 
 /**
- * The `prompt-suggestion` document. The Settings boundary applies the
- * defaults and the range before the part reads it, so both members are
- * present in every document either of them reads; a missing one is an error,
- * never an invented value.
+ * The `read` reply: the count of committed title writes (0 when never
+ * written) and the current title.
  */
-export type PromptSuggestionSettings = {
-  enabled: boolean
-  maxChars: number
-}
-
-/** What `promptSuggestionSettings` fails with: `{code, message}`. */
-export type PromptSuggestionSettingsError = { code: "failed"; message: string }
-
-/**
- * The owner of the `prompt-suggestion` source: the value on the wire and
- * through the port are the same read.
- */
-export interface PromptSuggestionSettingsOwner {
-  /**
-   * The feature's switch and length limit in force now.
-   * @throws {PromptSuggestionSettingsErrorThrown}
-   */
-  read(cancelled: () => void | Promise<void>): Promise<PromptSuggestionSettings>
-}
-
-/** A JSON Schema source an owner registers (§3.1). */
-export type SourceDeclaration = {
-  source: string
-  userFile: string
-  /** Present when the source also has project scope. */
-  projectFile?: string | null
-  /** JSON Schema (draft 2020-12) whose root is `type: object`. */
-  schema: import('./plugin.js').BridgeJsonValue
-  /** JSON Pointers to members reachable through `properties`. */
-  userOnly?: string[]
+export type SessionMetadata = {
+  revision: number | bigint
+  title?: Title | null
 }
 
 /**
- * A registered source as its owner names it: the row that registered it and
- * the source name. An id of another row is `invalid` to `read` and `change`.
+ * Serialized in snake case, so other languages see the codes `conflict`,
+ * `not_found` and `storage`.
  */
-export type SourceId = {
-  instance: string
-  source: string
-}
+export type MetadataError =
+  | /** `expectedRevision` is not the current revision. */ "conflict"
+  | /** The store holds no record of the Session. */ "not_found"
+  | { storage: string }
 
-/**
- * What `settings` fails with: `{code, message}` (§6). A refused change keeps
- * the fixed code `rejected` and carries the owner's own code in `reason`.
- */
-export type SettingsFaceError =
-  | { code: "unregistered" }
-  | { code: "invalid" }
-  | { code: "unknown_source" }
-  | { code: "invalid_scope"; message: string }
-  | { code: "invalid_document"; message: string }
-  | { code: "user_only"; pointer: string }
-  | { code: "conflict" }
-  | { code: "rejected"; reason: string; message: string }
-  | { code: "unsynced"; message: string }
-  | { code: "storage"; message: string }
-  | { code: "closed" }
-  | { code: "cancelled" }
+export type GrantKind = "file" | "dir"
 
-/**
- * `"user"` or `{"project": root}`. `root` is the project root number
- * Settings assigned in this process, never a durable identity.
- */
-export type SettingsScope = "user" | { project: number | bigint }
+export type GrantMode = "read" | "write"
 
-/** `read` request: the owner's binding and the scope it reads. */
-export type Read2 = {
-  source: SourceId
-  scope: SettingsScope
-}
-
-/** `change` request: the owner's binding and the scope it changes. */
-export type Change = {
-  source: SourceId
-  scope: SettingsScope
-}
-
-/**
- * `read_user`, `replace_user` and `agent_read` requests: a source name, as a
- * client names it.
- */
-export type ReadUser = {
-  source: string
-  scope: SettingsScope
-}
-
-export type SettingsSnapshot<D> = {
-  revision: string
-  document: D
-}
-
-/**
- * `replace_user` request: the whole document under the revision the client
- * held when it edited it.
- */
-export type ReplaceUser = {
-  source: string
-  scope: SettingsScope
-  expectedRevision: string
-  document: import('./plugin.js').BridgeJsonValue
-}
-
-/**
- * The document an agent may read (§1.2): `write_only` names the pointers
- * whose member held a value and was hidden.
- */
-export type AgentDocument = {
-  document: import('./plugin.js').BridgeJsonValue
-  writeOnly: string[]
-}
-
-/** `agent_set` request: one member to set, by JSON Pointer. */
-export type AgentSet = {
-  source: string
-  scope: SettingsScope
-  pointer: string
-  value: import('./plugin.js').BridgeJsonValue
-}
-
-/** `declared_sources` request: one row, or every row when absent. */
-export type DeclaredSources = {
-  instance?: string | null
-}
-
-/**
- * One declared source as its registration row sees it: the id it reads and
- * changes by, the schema, the user-only pointers and whether any member is
- * hidden from agents.
- */
-export type DeclaredSource = {
-  id: SourceId
-  schema: import('./plugin.js').BridgeJsonValue
-  /** Whether the source also has project scope; never its file name. */
-  project: boolean
-  userOnly: string[]
-  writeOnlyHint: boolean
-}
-
-/** `authorize_project` request: the working directory to admit. */
-export type AuthorizeProject = {
-  cwd: string
-}
-
-/** A project directory newly authorized for project sources. */
-export type ProjectAuthorized = {
-  root: number | bigint
-  cwd: string
-}
-
-/**
- * The `settings` face over the owner's documents (§4.2). `SettingsEngine`
- * holds them; this type is the only way in, for this process and for every
- * other language. Only `register` uses the caller's identity, to withdraw
- * its sources when the calling row unloads; each source has one owner
- * (AGENTS.md rule 11).
- */
-export interface Settings {
-  /**
-   * Registers a declared source until the calling row unloads, and answers
-   * the id its owner reads and changes it by. A gone caller row is
-   * refused; the row's `apply` fails.
-   * @throws {SettingsFaceErrorThrown}
-   */
-  register(declaration: SourceDeclaration): Promise<SourceId>
-  /**
-   * The owner's document as it stands: no revision, because an owner
-   * states changes, not versions.
-   * @throws {SettingsFaceErrorThrown}
-   */
-  read(request: Read2): Promise<import('./plugin.js').BridgeJsonValue>
-  /**
-   * A client's draft read: the stored document and the revision it was
-   * read at. A write is accepted only at the revision the client held.
-   * @throws {SettingsFaceErrorThrown}
-   */
-  readUser(request: ReadUser): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
-  /**
-   * A client's whole-document write at the revision it read; a stale
-   * revision is `conflict`, and a client may change user-only members.
-   * @throws {SettingsFaceErrorThrown}
-   */
-  replaceUser(request: ReplaceUser): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
-  /**
-   * The document an agent may read: every `writeOnly` member is hidden and
-   * its pointer listed.
-   * @throws {SettingsFaceErrorThrown}
-   */
-  agentRead(request: ReadUser): Promise<AgentDocument>
-  /**
-   * Sets one member as an agent: user-only and `writeOnly` members are
-   * refused, and the answer is the document as `agent_read` returns it.
-   * @throws {SettingsFaceErrorThrown}
-   */
-  agentSet(request: AgentSet): Promise<AgentDocument>
-  /**
-   * The declared sources the row `instance` registered and still holds,
-   * each with the id it reads and changes by. Without `instance`, every
-   * declared source of this process.
-   */
-  declaredSources(request: DeclaredSources): Promise<DeclaredSource[]>
-  /**
-   * Admits `cwd` as a project root: opens the directory, records the root
-   * number and announces the authorization once. The same `cwd` answers the
-   * same number.
-   * @throws {SettingsFaceErrorThrown}
-   */
-  authorizeProject(request: AuthorizeProject): Promise<number | bigint>
-  /**
-   * The authorized projects of this process generation, each with the number
-   * its scopes carry. The table only grows; a reload rebuilds it from the
-   * admissions.
-   */
-  authorizedProjects(): Promise<ProjectAuthorized[]>
-}
-
-export type WorkflowRoot = { project: string } | { package: string }
-
-export type WorkflowReadRequest = {
-  root: WorkflowRoot
+export type SessionGrant = {
   path: string
+  kind: GrantKind
+  mode: GrantMode
 }
 
-export type WorkflowFilesError =
-  | { code: "invalid_path"; message: string }
-  | { code: "closed"; message: string }
-  | { code: "cancelled"; message: string }
-  | { code: "locked"; message: string }
-  | { code: "unsupported"; message: string }
-  | { code: "unsynced"; message: string }
-  | { code: "io"; message: string }
-  | { code: "not_found"; message: string }
-  | { code: "invalid_data"; message: string }
+/** Who created a Session and why it exists (`session-classification.md` §3.1). */
+export type SessionOrigin =
+  | "client"
+  | "acp"
+  | "internal"
+  | "unknown"
+  | /** A Session `sessions.launch` created because its caller declared that a saved configuration runs the work, with no person present (#1421). */ "automation"
 
-export type WorkflowDirectoryRequest = {
-  root: WorkflowRoot
+/**
+ * A canonical Git common directory and worktree root. This records a
+ * repository relationship, not permission, creation or deletion authority.
+ */
+export type WorktreeDirectory = {
+  repository: string
+  root: string
 }
 
-export type WorkflowFileEntry = {
-  name: string
-  kind: EntryKind
+/**
+ * The directory a Session creation records in its own transaction, with the
+ * subtree the new Session starts in and the canonical source workspace the
+ * creation started from.
+ */
+export type PreparedWorktree = {
+  directory: WorktreeDirectory
+  subtree: string
+  source: string
 }
 
-export type WorkflowReplaceRequest = {
-  root: WorkflowRoot
-  path: string
-  bytes: Uint8Array
+/**
+ * A recorded worktree directory and the time its last association was
+ * written or removed. `None` is a store that recorded the directory before
+ * the column existed; the time is advisory, not a proof of use.
+ */
+export type WorktreeDirectoryRecord = {
+  directory: WorktreeDirectory
+  lastUsedAtMs?: number | bigint | null
 }
 
-/** Generated access to authorized project definitions and the calling row's packages. */
-export interface WorkflowFiles {
+/**
+ * A Session's verified subtree in one recorded worktree. The association
+ * survives close, is removed by deletion, and is not copied by a fork.
+ */
+export type WorktreeUsage = {
+  sessionId: string
+  subtree: string
+}
+
+/**
+ * A Session's recorded managed-worktree creation: the directory's Git common
+ * directory and root, and the canonical source workspace the creation started
+ * from. Only a managed creation records a source; a discovery association
+ * records none and has no origin.
+ */
+export type WorktreeOrigin = {
+  sessionId: string
+  repository: string
+  root: string
+  source: string
+}
+
+/** Session directory service; Agent hosting owns the profile and owner meaning. */
+export interface SessionStore {
   /**
-   * Reads raw bytes from one .yaml basename; no S10 envelope or text conversion.
-   * @throws {WorkflowFilesErrorThrown}
+   * One page of the Session catalog. `cancelled` is called once when the
+   * read starts; when what it returns settles, or fails, the SQL is
+   * interrupted and `Cancelled` returns once the SQL has ended (session
+   * catalog §3.6). A caller that never stops the read returns something
+   * that never settles. A dropped call stops the read too.
+   * @throws {AgentErrorThrown}
    */
-  read(request: WorkflowReadRequest): Promise<Uint8Array>
+  catalog(request: import('./plugin.js').StoreCatalogRequest, agent: string | null, version: number, hosts: string[], closed: string[], cancelled: () => void | Promise<void>): Promise<CatalogResult>
+  /** @throws {AgentErrorThrown} */
+  sessionConfig(sessionId: string): Promise<import('./plugin.js').SessionConfig | null>
+  /** @throws {AgentErrorThrown} */
+  query(scope: TimelineReadScope, query: QuerySpec, page?: QueryPage | null): Promise<QueryResult>
   /**
-   * Lists the fixed definition directory; non-UTF-8 names fail without aliases.
-   * @throws {WorkflowFilesErrorThrown}
+   * The Session's title and revision. Never loads the Session.
+   * @throws {MetadataErrorThrown}
    */
-  list(request: WorkflowDirectoryRequest): Promise<WorkflowFileEntry[]>
+  metadata(sessionId: string): Promise<SessionMetadata>
   /**
-   * Atomically replaces a project definition. Package selectors return invalid_path.
-   * @throws {WorkflowFilesErrorThrown}
+   * Commits `title` as revision `expected_revision + 1` and announces it.
+   * The call is the handover: unless SessionStore is closing, it admits
+   * the write and starts it as SessionStore's own task before returning.
+   * The returned future only awaits that task, and dropping it detaches
+   * the reply, never the write.
+   * @throws {MetadataErrorThrown}
    */
-  replace(request: WorkflowReplaceRequest): Promise<void>
+  setTitle(sessionId: string, expectedRevision: number | bigint, title?: Title | null): Promise<number | bigint>
   /**
-   * Ensures only the project's .dimcode and .dimcode/workflows directories.
-   * @throws {WorkflowFilesErrorThrown}
+   * Adds a canonical user grant for `session_id`. The caller resolves
+   * `path`; a write grant is not downgraded by a later read grant, and a
+   * read grant may become write.
+   * @throws {AgentErrorThrown}
    */
-  createDirectory(request: WorkflowDirectoryRequest): Promise<void>
+  addGrant(sessionId: string, path: string, kind: GrantKind, mode: GrantMode): Promise<void>
+  /**
+   * Removes the grant at the canonical `path`; the caller resolves it the
+   * same way `add_grant` does.
+   * @throws {AgentErrorThrown}
+   */
+  removeGrant(sessionId: string, path: string): Promise<void>
+  /** @throws {AgentErrorThrown} */
+  setSessionLanguage(sessionId: string, language?: ReplyLanguage | null): Promise<void>
+  /** @throws {AgentErrorThrown} */
+  grants(sessionId: string): Promise<SessionGrant[]>
+  /**
+   * One Session's stored creation origin and leader link, for an attach
+   * reply (#557): one row of `agent_sessions`, no config decode, no history
+   * and no lease.
+   * @throws {AgentErrorThrown}
+   */
+  creationRecord(sessionId: string): Promise<[SessionOrigin, string | null]>
+  /**
+   * The Agent that owns a stored Session, read from `session_owners`,
+   * which its delete removes with the Session's other rows. Agents reads
+   * it before a delete, for the notice of a Session this process never
+   * loaded (EventHub §9.1).
+   * @throws {AgentErrorThrown}
+   */
+  owner(id: string): Promise<string | null>
+  /** @throws {AgentErrorThrown} */
+  hasRecords(id: string): Promise<boolean>
+  /**
+   * The storage steps of `session.delete` ([S5c §3.2](../../../../docs/design/appserver/session-deletion-and-fork.md#32-sequence)),
+   * once Agents has closed the Session: its output directories go first,
+   * durably (ADR 013 D4), then the rows that make it visible in one
+   * transaction and its Timeline rows in bounded ones, the operation a
+   * creation rollback runs, then the Session-file sweep is scheduled for
+   * the files it released. Nothing of the Session is read, so a damaged one
+   * goes too, and an unknown id has nothing to remove. A failure before the
+   * first commit leaves every row. The
+   * output removal's last-owner guard is scoped to this database: a
+   * directory another database's Session uses belongs to that database.
+   * Rejects an `id` that is not one path component (D3). Returns whether
+   * this database had rows of the id.
+   * @throws {AgentErrorThrown}
+   */
+  deleteSession(id: string): Promise<boolean>
+  /**
+   * The prepare step of `session.fork`; the ownership lock keeps this copy
+   * and a delete's output removal apart. [`SqliteTimelineStore::fork_session`]
+   * copies the rows and writes `config`, the source record's text the
+   * caller read, into the fork's record unchanged. A workspace the text
+   * names that is being removed refuses the fork.
+   * @throws {AgentErrorThrown}
+   */
+  forkSession(source: string, fork: string, at: number | bigint, config: string): Promise<void>
+  /**
+   * The source record's configuration text, for a caller that copies it
+   * into another record: parsing and re-serializing would change bytes.
+   * @throws {AgentErrorThrown}
+   */
+  sessionConfigText(sessionId: string): Promise<string | null>
+  /** @throws {AgentErrorThrown} */
+  createOwnedSession(sessionId: string, config: import('./plugin.js').SessionConfig, agentId: string, protocolVersion: number, leader: string | null, origin: SessionOrigin, worktree?: PreparedWorktree | null): Promise<void>
+  /**
+   * Atomically records a Git-verified directory and its Session association.
+   * Paths must be canonical absolute UTF-8 paths and `subtree` must be inside
+   * the root. Repeated calls replace this Session's subtree. A missing or
+   * deleted Session fails as Closed; failure changes neither record.
+   * @throws {AgentErrorThrown}
+   */
+  associateWorktree(sessionId: string, directory: WorktreeDirectory, subtree: string): Promise<void>
+  /**
+   * Lists recorded directories, including those with no Session association.
+   * The result is not a Git inventory or authority to delete any directory.
+   * @throws {AgentErrorThrown}
+   */
+  worktreeDirectories(): Promise<WorktreeDirectoryRecord[]>
+  /**
+   * The stored Sessions whose workspace is `root` or lies under it,
+   * including those that are not loaded. A management operation re-checks
+   * this under the ownership lock before it removes a directory.
+   * @throws {AgentErrorThrown}
+   */
+  sessionsUnderWorkspace(root: string): Promise<string[]>
+  /**
+   * Deletes a directory record after its worktree was removed, or after
+   * its root was verified missing. Refuses while any Session association
+   * remains, so the non-cascading foreign key stays satisfied, and while a
+   * removal is deleting the same path; the caller re-checks under the same
+   * ownership lock before its Git removal. Returns whether this database
+   * had the record.
+   * @throws {AgentErrorThrown}
+   */
+  removeWorktreeDirectory(directory: WorktreeDirectory): Promise<boolean>
+  /**
+   * Removes one worktree: the ownership lock is held for the association
+   * and Session-workspace checks and for registering `directory.root` as
+   * being deleted, then released for `remove` and reacquired to delete the
+   * record. A late association or Session creation fails the checks or
+   * meets the registered path instead of slipping in, and an unrelated
+   * operation proceeds while `remove` runs. The directory must have no
+   * association and no stored Session workspace at or under it; `remove`
+   * performs the Git removal and succeeds for a root already verified
+   * missing. Returns whether the record was removed.
+   * @throws {AgentErrorThrown}
+   */
+  removeWorktree(directory: WorktreeDirectory, remove: (arg0: string) => void | Promise<void>): Promise<boolean>
+  /**
+   * Removes an unregistered directory: the ownership lock is held for the
+   * final record and workspace checks and for registering `path` as being
+   * deleted, then released for `remove`. A Session created or a directory
+   * recorded after the check fails the checks or meets the registered path,
+   * and a creation after the removal re-checks its missing workspace. The
+   * work runs in its own task, so dropping the caller neither releases the
+   * registration nor stops the deletion. The path is a store path, absolute
+   * without relative components, and neither a recorded worktree directory
+   * nor a stored Session workspace may be at or under it; `remove` re-checks
+   * the unregistered facts and performs the deletion. Returns whether the
+   * directory was still present when the lock was acquired; `false` means
+   * another removal already finished.
+   * @throws {AgentErrorThrown}
+   */
+  removeUnregisteredDirectory(path: string, remove: (arg0: string) => void | Promise<void>): Promise<boolean>
+  /**
+   * Lists the Session associations of a recorded directory. An unknown
+   * directory or a candidate without remaining associations has no usages.
+   * @throws {AgentErrorThrown}
+   */
+  worktreeUsages(directory: WorktreeDirectory): Promise<WorktreeUsage[]>
+  /**
+   * The managed-worktree creation each of the given Sessions recorded: its
+   * directory and the canonical source workspace it started from. Only a
+   * managed creation records a source, so a Session without one has no
+   * origin. The read walks the partial index over recorded sources.
+   * `cancelled` is called once when the read starts; when what it returns
+   * settles, or fails, the SQL is interrupted and `Cancelled` returns once
+   * the SQL has ended. A caller that never stops the read returns something
+   * that never settles. A dropped call stops the read too.
+   * @throws {AgentErrorThrown}
+   */
+  worktreeOrigins(sessions: string[], cancelled: () => void | Promise<void>): Promise<WorktreeOrigin[]>
 }
 
 /**
@@ -3385,7 +3416,7 @@ export interface UiResources {
 }
 
 /** What a method returning `Err(AgentError)` throws. */
-export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
+export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "InUse" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
 
 /** What a method returning `Err(ApprovalRespondError)` throws. */
 export type ApprovalRespondErrorThrown = RustError<"ApprovalRespondError", "Unknown" | "Cancelled" | "Closed", undefined>
@@ -3398,9 +3429,6 @@ export type ErrorThrown = RustError<"Error", string, undefined>
 
 /** What a method returning `Err(ExecShellSettingsError)` throws. */
 export type ExecShellSettingsErrorThrown = RustError<"ExecShellSettingsError", "invalid" | "conflict" | "unavailable" | "storage", ExecShellSettingsError>
-
-/** What a method returning `Err(ExecutionSettingsError)` throws. */
-export type ExecutionSettingsErrorThrown = RustError<"ExecutionSettingsError", "failed", ExecutionSettingsError>
 
 /** What a method returning `Err(FileError)` throws. */
 export type FileErrorThrown = RustError<"FileError", "invalid" | "missing_parent" | "too_large" | "rejected" | "io" | "unsynced" | "cancelled" | "closed", FileError>
@@ -3420,20 +3448,14 @@ export type McpAppErrorThrown = RustError<"McpAppError", "Absent" | "Unsupported
 /** What a method returning `Err(McpError)` throws. */
 export type McpErrorThrown = RustError<"McpError", "Settings" | "InvalidId" | "UnknownServer" | "InvalidEntry" | "MoveConflict" | "MovePartial" | "CredentialsAreUserScoped" | "StaleSecretRecord" | "ImportConflict" | "ImportPartial" | "Disabled" | "Unavailable" | "Server" | "Auth" | "Closed" | "Cancelled" | "Worker", undefined>
 
+/** What a method returning `Err(MetadataError)` throws. */
+export type MetadataErrorThrown = RustError<"MetadataError", "conflict" | "not_found" | "storage", MetadataError>
+
 /** What a method returning `Err(OutputPageError)` throws. */
 export type OutputPageErrorThrown = RustError<"OutputPageError", "read" | "unknown" | "unavailable" | "closed" | "invalidLimit", OutputPageError>
 
-/** What a method returning `Err(PermissionRulesError)` throws. */
-export type PermissionRulesErrorThrown = RustError<"PermissionRulesError", "failed" | "cancelled", PermissionRulesError>
-
 /** What a method returning `Err(PluginFileError)` throws. */
-export type PluginFileErrorThrown = RustError<"PluginFileError", "Closed" | "Cancelled" | "InvalidPath" | "InvalidData" | "Rejected" | "Unsynced" | "Io", undefined>
-
-/** What a method returning `Err(PromptSettingsError)` throws. */
-export type PromptSettingsErrorThrown = RustError<"PromptSettingsError", "failed", PromptSettingsError>
-
-/** What a method returning `Err(PromptSuggestionSettingsError)` throws. */
-export type PromptSuggestionSettingsErrorThrown = RustError<"PromptSuggestionSettingsError", "failed", PromptSuggestionSettingsError>
+export type PluginFileErrorThrown = RustError<"PluginFileError", "closed" | "cancelled" | "invalid_path" | "invalid_data" | "rejected" | "unsynced" | "io", PluginFileError>
 
 /** What a method returning `Err(ReservedMethodsError)` throws. */
 export type ReservedMethodsErrorThrown = RustError<"ReservedMethodsError", "reserved", ReservedMethodsError>
@@ -3447,14 +3469,14 @@ export type RouteErrorThrown = RustError<"RouteError", "noSession" | "sessionClo
 /** What a method returning `Err(SessionFault)` throws. */
 export type SessionFaultThrown = RustError<"SessionFault", "invalidInput" | "inputBlocked" | "closed" | "unknownBranch" | "branchEnded" | "branchRefused" | "storage" | "publicationUnknown" | "build" | "cancelled" | "reloading" | "ambiguousSubmission" | "partialSubmission" | "fault" | "framework" | "multiple", SessionFault>
 
+/** What a method returning `Err(SessionFileFailure)` throws. */
+export type SessionFileFailureThrown = RustError<"SessionFileFailure", "not_found" | "invalid" | "too_large" | "node_unavailable" | "cancelled" | "storage", SessionFileFailure>
+
 /** What a method returning `Err(SessionInstanceError)` throws. */
 export type SessionInstanceErrorThrown = RustError<"SessionInstanceError", "Create" | "NotReady" | "Cleanup", undefined>
 
 /** What a method returning `Err(SessionsError)` throws. */
 export type SessionsErrorThrown = RustError<"SessionsError", "rejected" | "no_session" | "session_closing" | "session_reloading" | "session_unavailable" | "no_line" | "no_service" | "not_data_face" | "method_not_routable" | "wrong_scope" | "routed" | "agent_unknown" | "session_closed" | "branch_missing" | "branch_ended" | "reloading" | "future_sequence" | "ambiguous" | "publication_unknown" | "failed", SessionsError>
-
-/** What a method returning `Err(SettingsFaceError)` throws. */
-export type SettingsFaceErrorThrown = RustError<"SettingsFaceError", "unregistered" | "invalid" | "unknown_source" | "invalid_scope" | "invalid_document" | "user_only" | "conflict" | "rejected" | "unsynced" | "storage" | "closed" | "cancelled", SettingsFaceError>
 
 /** What a method returning `Err(ShellCommandError)` throws. */
 export type ShellCommandErrorThrown = RustError<"ShellCommandError", string, ShellCommandError>
@@ -3473,9 +3495,6 @@ export type WaitCallErrorThrown = RustError<"WaitCallError", "AlreadyWaiting" | 
 
 /** What a method returning `Err(WaitError)` throws. */
 export type WaitErrorThrown = RustError<"WaitError", "read" | "unknown" | "closed" | "timeout", WaitError>
-
-/** What a method returning `Err(WorkflowFilesError)` throws. */
-export type WorkflowFilesErrorThrown = RustError<"WorkflowFilesError", "invalid_path" | "closed" | "cancelled" | "locked" | "unsupported" | "unsynced" | "io" | "not_found" | "invalid_data", WorkflowFilesError>
 
 /** What a method returning `Err(WorktreeAssociationError)` throws. */
 export type WorktreeAssociationErrorThrown = RustError<"WorktreeAssociationError", "failed", WorktreeAssociationError>
@@ -3506,6 +3525,7 @@ export interface Services {
   toolchainSourceHost: ToolchainSourceHost
   wait: Wait
   backgroundExec: BackgroundExec
+  sessionFiles: SessionFiles
   questions: Questions
   branchLifecycle: BranchLifecycle
   sessionLifecycle: SessionLifecycle
@@ -3520,14 +3540,9 @@ export interface Services {
   collaborationConfig: CollaborationConfig
   collaborationDirectory: CollaborationDirectory
   processActivity: ProcessActivity
-  executionSettings: ExecutionSettingsOwner
   mcpSession: McpSession
-  permissionRules: SettingsRules
   pluginFiles: PluginFiles
-  promptSettings: Storage
-  promptSuggestionSettings: PromptSuggestionSettingsOwner
-  settings: Settings
-  workflowFiles: WorkflowFiles
+  store: SessionStore
   listenAddresses: ListenAddresses
   uiResources: UiResources
 }
@@ -3559,6 +3574,7 @@ export type SessionFaces = {
   sessionLoader: SessionLoader
   skillsConfig: SkillsConfig
   submitChecksFace: SubmitChecksFace
+  timelineStore: Omit<TimelineStoreFace, 'commits'>
   timelineTree: Omit<TimelineTree, 'create'>
   toolHost: Omit<ToolHost, 'execute'>
   uiResources: Omit<UiResources, 'publishFile' | 'withdraw'>
@@ -3605,4 +3621,6 @@ export type RoutedReply<C> = ReplyOf<C> extends void ? null : ReplyOf<C>
 export interface SessionScope {
   call<C extends SessionCall>(call: C): Promise<RoutedReply<C>>
   lineCall<C extends LineCall>(call: C): Promise<RoutedReply<C>>
+  keep<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>): Promise<T>
+  keep(work: () => void | Promise<void>): Promise<null>
 }

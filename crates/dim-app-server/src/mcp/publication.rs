@@ -869,6 +869,7 @@ fn connection(port: &Publication, generation: &Generation) -> Arc<McpConnection>
         service: generation.service.clone(),
         released: Some(port.released.clone()),
         withdrawn: generation.withdrawn.clone(),
+        source: Some(generation.source),
     })
 }
 

@@ -168,7 +168,8 @@ async fn storage_failure_during_generic_cleanup_supersedes_the_session_fault() {
             .unwrap();
         let idle = session.branch("main".into(), 0, BranchOptions {
             prompt: "idle sibling".into(), source: BranchSource::Host { operation_id: "idle sibling".into() },
-        }).await.unwrap();
+                    title: None,
+}).await.unwrap();
         session.idle(&idle).await.unwrap();
         // The holder closes the idle sibling without ending it, which is the
         // close this test exercises.
@@ -222,7 +223,8 @@ async fn sqlite_session_failure_rejects_writes_on_an_idle_sibling_timeline() {
             let branch = session.branch("main".into(), 0, BranchOptions {
                 prompt: name.into(),
                 source: BranchSource::Host { operation_id: name.into() },
-            }).await.unwrap();
+                            title: None,
+}).await.unwrap();
             session.idle(&branch).await.unwrap();
             siblings.push(branch);
         }
@@ -380,15 +382,18 @@ async fn session_close_and_idle_unload_persist_finalizers_and_release_branch_par
                 })
                 .expect("branch part drop signalled");
             let head = store.head(&key).await.unwrap();
-            let records = store.read(&key, 1..=head).await.unwrap();
+            let events =
+                dim_agent_runtime::testing::store_events(store.as_ref(), &key, 1..=head)
+                    .await
+                    .unwrap();
             assert_eq!(
-                records
+                events
                     .iter()
-                    .filter(|r| r.event.tags.as_deref() == Some(&["finalizer".into()]))
+                    .filter(|event| event.tags.as_deref() == Some(&["finalizer".into()]))
                     .count(),
                 1
             );
-            let terminal = records.last().unwrap().event.clone();
+            let terminal = events.last().unwrap().clone();
             assert_eq!(terminal.tags, Some(vec!["finalizer".into()]));
             agent.close().await.unwrap();
             store.close().await.unwrap();
@@ -400,7 +405,9 @@ async fn session_close_and_idle_unload_persist_finalizers_and_release_branch_par
             let store = SqliteTimelineStore::new(reopened.clone());
             assert_eq!(store.head(&key).await.unwrap(), head);
             assert_eq!(
-                store.read(&key, head..=head).await.unwrap()[0].event,
+                dim_agent_runtime::testing::store_events(store.as_ref(), &key, head..=head)
+                    .await
+                    .unwrap()[0],
                 terminal
             );
             store.close().await.unwrap();

@@ -4,7 +4,7 @@ use super::{CredentialKey, McpAuthError};
 use dim_agent_capabilities::file_storage::{
     FileError, FileStorage, ReadRequest, RootRef, UpdateRequest,
 };
-use rutis::host::BoxFuture;
+use rutis::host::{BoxFuture, CtxHost};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 const FILE: &str = "mcp-oauth.json";
 const VERSION: u64 = 1;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Document {
     pub credentials: Vec<Record>,
@@ -185,6 +185,16 @@ impl Store {
         .await;
     }
 
+    /// Writes a document this process already decided. The caller serializes
+    /// its reads and decisions, so the callback only persists the result.
+    pub(super) async fn save(&self, document: Document) -> Result<(), McpAuthError> {
+        self.work::<(), McpAuthError, _>(move |_| {
+            Box::pin(async move { Ok((document, true, Ok(()))) })
+        })
+        .await??;
+        Ok(())
+    }
+
     /// Runs `work` on the document under the file's key, so a read-modify-write
     /// that includes a token request is serialized with every other writer.
     /// `work` returns whether to write its document and the value the caller
@@ -208,56 +218,51 @@ impl Store {
         let failure_slot = failure.clone();
         let stored = Arc::new(std::sync::Mutex::new(None));
         let stored_bytes = stored.clone();
+        let caller = rutis::Ctx::root().map_err(|_| McpAuthError::Unavailable)?;
         let outcome = self
             .files
-            .update(
-                UpdateRequest {
-                    path,
-                    claim_id: None,
-                },
-                move |current| {
-                    let result_slot = result_slot.clone();
-                    let stored_bytes = stored_bytes.clone();
-                    let failure_slot = failure_slot.clone();
-                    let work = work.lock().unwrap().take().expect("one store work");
-                    Box::pin(async move {
-                        let document = match current {
-                            None => Document::default(),
-                            Some(data) => {
-                                let bytes = data.decode().map_err(|error| {
-                                    FileError::rejected("mcp", error.to_string())
-                                })?;
-                                decode(Ok(dim_agent_capabilities::file_storage::ReadReply {
-                                    data: Some(dim_agent_capabilities::file_storage::Bytes::new(
-                                        &bytes,
-                                    )),
-                                    size: bytes.len() as u64,
-                                    eof: true,
-                                }))
-                                .map_err(|_| FileError::rejected("mcp", "invalid store"))?
-                            }
-                        };
-                        let (document, write, value) = match work(document).await {
-                            Ok(result) => result,
-                            Err(error) => {
-                                *failure_slot.lock().unwrap() = Some(error);
-                                return Ok(None);
-                            }
-                        };
-                        *result_slot.lock().unwrap() = Some(value);
-                        if !write {
+            .update(&caller, UpdateRequest { path }, move |current| {
+                let result_slot = result_slot.clone();
+                let stored_bytes = stored_bytes.clone();
+                let failure_slot = failure_slot.clone();
+                let work = work.lock().unwrap().take().expect("one store work");
+                Box::pin(async move {
+                    let document = match current {
+                        None => Document::default(),
+                        Some(data) => {
+                            let bytes = data
+                                .decode()
+                                .map_err(|error| FileError::rejected("mcp", error.to_string()))?;
+                            decode(Ok(dim_agent_capabilities::file_storage::ReadReply {
+                                data: Some(dim_agent_capabilities::file_storage::Bytes::new(
+                                    &bytes,
+                                )),
+                                size: bytes.len() as u64,
+                                eof: true,
+                            }))
+                            .map_err(|_| FileError::rejected("mcp", "invalid store"))?
+                        }
+                    };
+                    let (document, write, value) = match work(document).await {
+                        Ok(result) => result,
+                        Err(error) => {
+                            *failure_slot.lock().unwrap() = Some(error);
                             return Ok(None);
                         }
-                        let bytes = encode(&document)
-                            .map_err(|_| FileError::rejected("mcp", "cannot encode"))?;
-                        stored_bytes.lock().unwrap().replace(bytes);
-                        let bytes = stored_bytes.lock().unwrap().take().unwrap();
-                        Ok(Some(dim_agent_capabilities::file_storage::Bytes::new(
-                            bytes,
-                        )))
-                    })
-                },
-            )
+                    };
+                    *result_slot.lock().unwrap() = Some(value);
+                    if !write {
+                        return Ok(None);
+                    }
+                    let bytes = encode(&document)
+                        .map_err(|_| FileError::rejected("mcp", "cannot encode"))?;
+                    stored_bytes.lock().unwrap().replace(bytes);
+                    let bytes = stored_bytes.lock().unwrap().take().unwrap();
+                    Ok(Some(dim_agent_capabilities::file_storage::Bytes::new(
+                        bytes,
+                    )))
+                })
+            })
             .await;
         if let Some(error) = failure.lock().unwrap().take() {
             return Err(error);

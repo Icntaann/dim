@@ -3,11 +3,9 @@ use crate::{BoxFuture, PublishCallback, SessionConfig, StoredBranch, StoredEvent
 use dim_agent_types::RecoverySnapshot;
 use rutis::Disposer;
 use rutis::{Ctx, Event};
-use rutis_bridge::session::Error;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
-use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Shared native and data binding for one Timeline backend.
@@ -16,11 +14,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// the installed provider runtime; sharing this binding does not bridge runtime buses.
 #[derive(Clone)]
 pub struct TimelineStoreBinding(Arc<Binding>);
+struct Subscription {
+    listener: Disposer,
+    cleanup: Disposer,
+}
 struct Binding {
     backend: Arc<dyn TimelineStore>,
     ctx: OnceLock<Ctx>,
     channel: String,
-    subscriptions: Arc<Mutex<HashMap<String, Disposer>>>,
+    subscriptions: Arc<Mutex<HashMap<String, Subscription>>>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Completion {
@@ -178,29 +180,6 @@ impl TimelineStore for TimelineStoreBinding {
     ) -> BoxFuture<'a, crate::Result<u64>> {
         self.0.backend.batch_end_at(key, sequence)
     }
-    fn read<'a>(
-        &'a self,
-        key: &'a TimelineKey,
-        range: RangeInclusive<u64>,
-    ) -> BoxFuture<'a, crate::Result<Vec<StoredEvent>>> {
-        self.0.backend.read(key, range)
-    }
-    fn read_page<'a>(
-        &'a self,
-        key: &'a TimelineKey,
-        after: u64,
-        limit: usize,
-        through: u64,
-    ) -> BoxFuture<'a, crate::Result<Vec<StoredEvent>>> {
-        self.0.backend.read_page(key, after, limit, through)
-    }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, crate::Result<Vec<Vec<StoredEvent>>>> {
-        self.0.backend.read_segments(session_id, segments)
-    }
     fn trace<'a>(
         &'a self,
         key: &'a TimelineKey,
@@ -255,28 +234,6 @@ pub struct TimelineAppend {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CloseCommits {
     subscription_id: String,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Page {
-    session_id: String,
-    branch_id: String,
-    after: u64,
-    limit: usize,
-    through: u64,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Segments {
-    session_id: String,
-    segments: Vec<Segment>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Segment {
-    branch_id: String,
-    from: u64,
-    through: u64,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -342,7 +299,12 @@ impl std::fmt::Display for StoreFault {
 
 impl From<CommitFailure> for StoreFault {
     fn from(failure: CommitFailure) -> Self {
-        Self::Storage(failure.message)
+        match failure.code.as_str() {
+            "invalid" => Self::Invalid(failure.message),
+            "closed" => Self::Closed(failure.message),
+            "cancelled" => Self::Cancelled(failure.message),
+            _ => Self::Storage(failure.message),
+        }
     }
 }
 
@@ -402,6 +364,72 @@ impl TimelineStoreFace {
     pub fn new(binding: TimelineStoreBinding) -> Self {
         Self { binding }
     }
+
+    async fn register_commits(
+        &self,
+        ctx: &Ctx,
+        request: TimelineSessionRequest,
+        listener: CommitListener,
+        register_cleanup: impl FnOnce(
+            rutis::host::BoxFuture<'static, rutis::Result<()>>,
+        ) -> rutis::Result<Disposer>,
+    ) -> std::result::Result<CommitSubscription, StoreFault> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let subscription_id = id.clone();
+        let channel = self.binding.0.channel.clone();
+        let disposer = ctx
+            .listen::<Completion>()
+            .name(channel)
+            .on(move |completion, _| {
+                let listener = listener.clone();
+                let subscription_id = subscription_id.clone();
+                let matches = completion.key.session_id == request.session_id;
+                async move {
+                    if matches {
+                        let notice = CommitNotice {
+                            subscription_id,
+                            batch_id: completion.batch_id.clone(),
+                            branch_id: completion.key.branch_id.clone(),
+                            through: completion.through,
+                            failure: completion.result.clone().err().map(StoreFault::from),
+                        };
+                        let _ = listener(notice).await;
+                    }
+                    Ok(None)
+                }
+            })
+            .map_err(StoreFault::from)?;
+        let subscriptions = Arc::downgrade(&self.binding.0.subscriptions);
+        let registered = id.clone();
+        let registered_effect = {
+            let mut map = self.binding.0.subscriptions.lock().unwrap();
+            match register_cleanup(Box::pin(async move {
+                if let Some(subscriptions) = subscriptions.upgrade() {
+                    subscriptions.lock().unwrap().remove(&registered);
+                }
+                Ok(())
+            })) {
+                Ok(cleanup) => {
+                    map.insert(
+                        id.clone(),
+                        Subscription {
+                            listener: disposer,
+                            cleanup,
+                        },
+                    );
+                    Ok(())
+                }
+                Err(error) => Err((error, disposer)),
+            }
+        };
+        if let Err((error, disposer)) = registered_effect {
+            let _ = disposer.dispose().await;
+            return Err(StoreFault::from(error));
+        }
+        Ok(CommitSubscription {
+            subscription_id: id,
+        })
+    }
 }
 
 #[rutis::service(name = "timelineStore")]
@@ -433,55 +461,14 @@ impl TimelineStoreFace {
 
     /// Subscribes the calling row to the commit completions of one Session: the
     /// subscription ends when the row unloads or the caller closes it.
-    pub fn commits(
+    pub async fn commits(
         &self,
         ctx: &Ctx,
         request: TimelineSessionRequest,
         listener: CommitListener,
     ) -> std::result::Result<CommitSubscription, StoreFault> {
-        let id = uuid::Uuid::new_v4().to_string();
-        let subscription_id = id.clone();
-        let channel = self.binding.0.channel.clone();
-        let disposer = ctx
-            .listen::<Completion>()
-            .name(channel)
-            .on(move |completion, _| {
-                let listener = listener.clone();
-                let subscription_id = subscription_id.clone();
-                let matches = completion.key.session_id == request.session_id;
-                async move {
-                    if matches {
-                        let notice = CommitNotice {
-                            subscription_id,
-                            batch_id: completion.batch_id.clone(),
-                            branch_id: completion.key.branch_id.clone(),
-                            through: completion.through,
-                            failure: completion.result.clone().err().map(StoreFault::from),
-                        };
-                        let _ = listener(notice).await;
-                    }
-                    Ok(None)
-                }
-            })
-            .map_err(StoreFault::from)?;
-        self.binding
-            .0
-            .subscriptions
-            .lock()
-            .unwrap()
-            .insert(id.clone(), disposer);
-        let subscriptions = Arc::downgrade(&self.binding.0.subscriptions);
-        let registered = id.clone();
-        ctx.effect(move || async move {
-            if let Some(subscriptions) = subscriptions.upgrade() {
-                subscriptions.lock().unwrap().remove(&registered);
-            }
-            Ok(())
-        })
-        .map_err(StoreFault::from)?;
-        Ok(CommitSubscription {
-            subscription_id: id,
-        })
+        self.register_commits(ctx, request, listener, |cleanup| ctx.effect(|| cleanup))
+            .await
     }
 
     /// Ends one commit subscription early.
@@ -489,15 +476,18 @@ impl TimelineStoreFace {
         &self,
         request: CloseCommits,
     ) -> std::result::Result<(), StoreFault> {
-        let disposer = self
+        let subscription = self
             .binding
             .0
             .subscriptions
             .lock()
             .unwrap()
             .remove(&request.subscription_id);
-        if let Some(disposer) = disposer {
-            disposer.dispose().await.map_err(StoreFault::from)?;
+        if let Some(subscription) = subscription {
+            let listener = subscription.listener.dispose().await;
+            let cleanup = subscription.cleanup.dispose().await;
+            listener.map_err(StoreFault::from)?;
+            cleanup.map_err(StoreFault::from)?;
         }
         Ok(())
     }
@@ -570,41 +560,6 @@ impl TimelineStoreFace {
 
     pub async fn head(&self, request: TimelineKey) -> std::result::Result<u64, StoreFault> {
         self.binding.head(&request).await.map_err(StoreFault::from)
-    }
-
-    pub async fn read_page(
-        &self,
-        request: Page,
-    ) -> std::result::Result<Vec<StoredEvent>, StoreFault> {
-        self.binding
-            .read_page(
-                &TimelineKey {
-                    session_id: request.session_id,
-                    branch_id: request.branch_id,
-                },
-                request.after,
-                request.limit,
-                request.through,
-            )
-            .await
-            .map_err(StoreFault::from)
-    }
-
-    pub async fn read_segments(
-        &self,
-        request: Segments,
-    ) -> std::result::Result<Vec<Vec<StoredEvent>>, StoreFault> {
-        self.binding
-            .read_segments(
-                &request.session_id,
-                request
-                    .segments
-                    .into_iter()
-                    .map(|segment| (segment.branch_id, segment.from..=segment.through))
-                    .collect(),
-            )
-            .await
-            .map_err(StoreFault::from)
     }
 
     pub async fn query(
@@ -690,6 +645,171 @@ fn error_code(error: &AgentError) -> &'static str {
         _ => "storage",
     }
 }
-pub fn failure(error: AgentError) -> Error {
-    rutis_bridge::exports::failure("StoreError", error_code(&error), error.to_string(), None)
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemoryTimelineStore;
+    use dim_agent_types::{AgentEvent, EventKind, InputMessageData, InputMode};
+    use rutis::host::{CtxHost, DynPlugin, Effect, ErrorKind, TypeKey};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+
+    struct CaptureCtx(Mutex<Option<oneshot::Sender<Ctx>>>);
+    impl DynPlugin for CaptureCtx {
+        fn name(&self) -> &str {
+            "CaptureCtx"
+        }
+        fn injects(&self) -> Vec<TypeKey> {
+            Vec::new()
+        }
+        fn apply<'a>(&'a self, ctx: &'a Ctx) -> rutis::host::BoxFuture<'a, rutis::Result<Effect>> {
+            let tx = self.0.lock().unwrap().take();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                if let Some(tx) = tx {
+                    let _ = tx.send(ctx);
+                }
+                Ok(Effect::Done)
+            })
+        }
+    }
+
+    fn stored_event(sequence: u64, text: &str) -> StoredEvent {
+        StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: format!("ev-{sequence}"),
+                sequence,
+                create_at: 1,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Queue))),
+            }),
+            trace: None,
+            batch_end: sequence,
+        }
+    }
+
+    #[tokio::test]
+    async fn commits_rolls_back_listener_when_cleanup_effect_fails_and_cleans_on_close_or_unload() {
+        let root = Ctx::root().unwrap();
+        let binding = TimelineStoreBinding::new(Arc::new(MemoryTimelineStore::default()));
+        binding.install(&root);
+        let face = TimelineStoreFace::new((*binding).clone());
+        let session_id = "session-commits-rollback".to_string();
+        face.create_session(TimelineCreateRequest {
+            session_id: session_id.clone(),
+            config: SessionConfig::default(),
+        })
+        .await
+        .unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        let row = root.plugin(CaptureCtx(Mutex::new(Some(tx))));
+        let row_ctx = rx.await.unwrap();
+
+        let failed_calls = Arc::new(AtomicUsize::new(0));
+        let counter = failed_calls.clone();
+        let listener: CommitListener = Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        });
+        let error = face
+            .register_commits(
+                &row_ctx,
+                TimelineSessionRequest {
+                    session_id: session_id.clone(),
+                },
+                listener,
+                |_| Err(rutis::Error::from(ErrorKind::InactiveEffect)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreFault::Storage(_)),
+            "failed effect registration surfaces as StoreFault: {error:?}"
+        );
+        assert!(
+            binding.0.subscriptions.lock().unwrap().is_empty(),
+            "a failed effect registration leaves no subscription entry behind"
+        );
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_first = seen.clone();
+        let sub = face
+            .commits(
+                &row_ctx,
+                TimelineSessionRequest {
+                    session_id: session_id.clone(),
+                },
+                Arc::new(move |notice| {
+                    seen_first.lock().unwrap().push(notice.batch_id);
+                    Box::pin(async { Ok(()) })
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(binding.0.subscriptions.lock().unwrap().len(), 1);
+
+        face.append(TimelineAppend {
+            session_id: session_id.clone(),
+            branch_id: "main".into(),
+            batch_id: "batch-1".into(),
+            events: vec![stored_event(1, "one")],
+        })
+        .unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            failed_calls.load(Ordering::SeqCst),
+            0,
+            "the rolled-back listener must be disposed and receive no completions"
+        );
+        assert_eq!(*seen.lock().unwrap(), vec!["batch-1".to_string()]);
+
+        face.close_commits(CloseCommits {
+            subscription_id: sub.subscription_id,
+        })
+        .await
+        .unwrap();
+        assert!(binding.0.subscriptions.lock().unwrap().is_empty());
+
+        let (tx2, rx2) = oneshot::channel();
+        let row2 = root.plugin(CaptureCtx(Mutex::new(Some(tx2))));
+        let row2_ctx = rx2.await.unwrap();
+        let seen_unloaded = Arc::new(AtomicUsize::new(0));
+        let counter2 = seen_unloaded.clone();
+        face.commits(
+            &row2_ctx,
+            TimelineSessionRequest {
+                session_id: session_id.clone(),
+            },
+            Arc::new(move |_| {
+                counter2.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(binding.0.subscriptions.lock().unwrap().len(), 1);
+
+        row2.dispose().await.unwrap();
+        assert!(
+            binding.0.subscriptions.lock().unwrap().is_empty(),
+            "row unload removes the subscription entry"
+        );
+
+        face.append(TimelineAppend {
+            session_id: session_id.clone(),
+            branch_id: "main".into(),
+            batch_id: "batch-2".into(),
+            events: vec![stored_event(2, "two")],
+        })
+        .unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(seen_unloaded.load(Ordering::SeqCst), 0);
+
+        row.dispose().await.unwrap();
+        root.shutdown().await.unwrap();
+    }
 }

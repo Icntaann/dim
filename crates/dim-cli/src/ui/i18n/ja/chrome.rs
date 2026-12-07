@@ -117,6 +117,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "+{count} 件 · {hint}",
         "steer or delete queued messages" => "キューのメッセージを steer または削除",
         "export this conversation" => "この会話をエクスポート",
+        "copy the last assistant message as Markdown" => {
+            "直近のアシスタントメッセージを Markdown としてコピー"
+        }
+        "No assistant message to copy." => "コピーできるアシスタントメッセージがありません。",
+        "Copied the last assistant message as Markdown." => {
+            "直近のアシスタントメッセージを Markdown としてコピーしました。"
+        }
+        "Copy request sent to terminal." => "コピー要求を端末に送信しました。",
+        "Could not copy: clipboard unavailable." => {
+            "クリップボードを利用できないためコピーできませんでした。"
+        }
+        "Usage: /copy" => "使い方: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "/copy の実行前に表示先が変わったため、コピーしませんでした。"
+        }
         "That message has already left the queue." => {
             "そのメッセージはすでにキューから外れています。"
         }
@@ -219,6 +234,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "rename this session" => "このセッションの名前を変更",
         "Renamed to {title}" => "{title} に名前を変更しました",
         "The Session is now untitled." => "セッションはタイトルなしになりました。",
+        "The report preview expired. Prepare it again." => {
+            "レポートのプレビューが期限切れです。もう一度準備してください。"
+        }
         "This daemon does not support renaming Sessions" => {
             "このデーモンはセッションの名前変更に対応していません"
         }
@@ -823,8 +841,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Draft a GitHub issue" => "GitHub Issue を下書き",
         "Email the ZIP to {email}" => "ZIP を {email} にメール送信",
         "Enter apply · Esc back" => "Enter 適用 · Esc 戻る",
-        "Error diagnostics only; no session text is available." => {
-            "エラー診断情報のみ。セッション本文は取得できません。"
+        "This report contains error diagnostics only; session text is unavailable." => {
+            "このレポートにはエラー診断情報のみが含まれます。セッション本文は利用できません。"
         }
         "Esc back · x stop agent · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc 戻る · x エージェントを停止 · ↑↓ PgUp PgDn スクロール · Home/End 移動"
@@ -832,23 +850,66 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc 戻る · ↑↓ PgUp PgDn スクロール · Home/End 移動"
         }
-        "Evidence · No recent session activity" => "証拠 · 最近のセッション活動なし",
-        "Evidence · Observed error only" => "証拠 · 観測されたエラーのみ",
-        "Evidence · Recent session activity" => "証拠 · 最近のセッション活動",
-        "Evidence · Timeline omitted" => "証拠 · タイムラインを省略",
-        "Evidence · Timeline read failed" => "証拠 · タイムラインを読み取れません",
-        "Evidence · Timeline unavailable" => "証拠 · タイムラインは利用できません",
+        "Email text only · the purpose choice does not change the saved ZIP" => {
+            "メール文のみ · 用途の選択は保存する ZIP を変更しません"
+        }
+        "[x] Sensitive values are redacted" => "[x] 機密値は秘匿済みです",
+        "[ ] Sensitive values are not redacted" => "[ ] 機密値は秘匿されていません",
+        "[x] Include chat context (redacted)" => "[x] チャットの文脈を含める（秘匿済み）",
+        "[x] Include chat context (not redacted)" => "[x] チャットの文脈を含める（未秘匿）",
+        "[ ] Include chat context" => "[ ] チャットの文脈を含める",
+        "[x] Omit recent activity" => "[x] 最近のアクティビティを省く",
+        "[ ] Omit recent activity" => "[ ] 最近のアクティビティを省く",
+        "[x] Omit error codes" => "[x] エラーコードを省く",
+        "[ ] Omit error codes" => "[ ] エラーコードを省く",
+        "[x] Omit correlation IDs" => "[x] 相関 ID を省く",
+        "[ ] Omit correlation IDs" => "[ ] 相関 ID を省く",
+        "Save the report ZIP locally" => "レポートの ZIP をローカルに保存",
+        "Open an email draft (saves the ZIP first)" => "メール下書きを開く（先に ZIP を保存）",
+        "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
+            "アプリのバージョン、システム情報、セッション診断を含みます。最近のアクティビティは取得できた場合に含まれます。"
+        }
+        "Includes app version, system info, provider errors, and recent activity when available. No chat text." => {
+            "アプリのバージョン、システム情報、プロバイダーのエラー詳細、および取得できた場合の最近のアクティビティを含みます。チャット文は含みません。"
+        }
+        "No chat text is included; without it the team may be unable to debug the bug." => {
+            "チャット文は含みません。含めない場合、チームが原因を特定できない可能性があります。"
+        }
+        "Built on your computer. Nothing is sent until you choose to share it." => {
+            "このコンピューター上で生成されます。共有を選ぶまで、何も送信されません。"
+        }
+        "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
+            "最近のチャットメッセージを含みます。明らかな機密情報は秘匿されます。共有前に確認してください。"
+        }
+        "Includes recent chat messages. Common credentials are still removed; other sensitive text stays. Review before sharing." => {
+            "最近のチャットメッセージを含みます。一般的な資格情報は引き続き除去されますが、その他の機密情報は残ります。共有前に確認してください。"
+        }
+        "Review the preview before sharing: chat messages may contain sensitive information." => {
+            "共有前にプレビューを確認してください。チャット文に機密情報が含まれる可能性があります。"
+        }
+        "Recent activity · no records to include" => {
+            "最近のアクティビティ · 含められる記録はありません"
+        }
+        "Recent activity · included in the diagnostics" => {
+            "最近のアクティビティ · 診断情報に含まれます"
+        }
+        "Recent activity · not included in the report" => {
+            "最近のアクティビティ · レポートには含まれません"
+        }
+        "Recent activity · could not be read" => "最近のアクティビティ · 読み取れませんでした",
+        "Recent activity · unavailable" => "最近のアクティビティ · 利用できません",
+        "Recent activity · no records; only the error is included" => {
+            "最近のアクティビティ · 記録なし。エラー情報のみ含まれます"
+        }
         "Generate report" => "レポートを生成",
-        "Generate/save never uploads. Share manually after saving." => {
-            "生成・保存はアップロードしません。保存後に手動で共有してください。"
+        "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
+            "何もアップロードされません。ZIP は共有するまでこのコンピューターに残ります。"
         }
         "Generating report…" => "レポートを生成しています…",
         "Give feedback on Discord" => "Discord でフィードバック",
         "Input" => "入力",
         "Invalid report ZIP" => "レポート ZIP が無効です",
-        "Local generation makes zero model requests." => {
-            "ローカル生成ではモデルへのリクエストは発生しません。"
-        }
+        "Local generation does not call a model." => "ローカル生成ではモデルを呼び出しません。",
         "Model · Generate locally" => "モデル · ローカルで生成",
         "New" => "新規",
         "No content changes." => "内容の変更はありません。",
@@ -857,10 +918,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened Discord" => "Discord を開きました",
         "Opened GitHub issue draft" => "GitHub Issue の下書きを開きました",
         "Options" => "オプション",
-        "Options must fit within 1 KiB" => "オプションは 1 KiB 以内に収めてください",
-        "Options · for example: omit timeline, keep error codes" => {
-            "オプション · 例：omit timeline, keep error codes"
-        }
         "Prepare report again" => "レポートを再準備",
         "Preparing report…" => "レポートを準備しています…",
         "Prompt saved; applies to new Sessions" => {
@@ -872,15 +929,15 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Read-only: you can watch this agent or stop it." => {
             "読み取り専用：このエージェントを観察するか停止できます。"
         }
-        "Redact [ ]" => "秘匿 [ ]",
-        "Redact [x]" => "秘匿 [x]",
+        "[x] Redact" => "[x] 秘匿",
+        "[ ] Redact" => "[ ] 秘匿",
         "Redact is off. The ZIP may contain sensitive text from recent messages." => {
             "秘匿はオフです。ZIP に最近のメッセージの機密テキストが含まれる可能性があります。"
         }
         "Refresh report plan" => "レポート計画を更新",
         "Report ready" => "レポートの準備ができました",
-        "Report this error" => "このエラーを報告",
-        "Report this session" => "このセッションを報告",
+        "Create an error report" => "エラーレポートを作成",
+        "Create a session report" => "セッションレポートを作成",
         "Resetting {field}; the old text is kept in {path}" => {
             "{field} をリセットしています。元のテキストは {path} に保持されます"
         }
@@ -889,7 +946,75 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Running…" => "実行中…",
         "Save ZIP" => "ZIP を保存",
         "Saved ZIP" => "ZIP を保存しました",
-        "Session model" => "セッションモデル",
+        "Only diagnostics are included. No chat text." => {
+            "診断情報のみが含まれます。チャット本文は含まれません。"
+        }
+        "This report has no chat text." => "このレポートにはチャット本文が含まれていません。",
+        "Conversation included; redaction does not remove all sensitive text." => {
+            "会話を含みます。秘匿してもすべての機密テキストは除去されません。"
+        }
+        "Conversation included without redaction." => "会話を秘匿なしで含みます。",
+        "Conversation requested; check the updated preview." => {
+            "会話が要求されました。更新されたプレビューを確認してください。"
+        }
+        "Report plan included conversation without permission." => {
+            "レポート計画に許可なく会話が含まれていました。"
+        }
+        "[ ] Include conversation" => "[ ] 会話を含める",
+        "[x] Include conversation" => "[x] 会話を含める",
+        "Review the ZIP before sharing; it may contain sensitive text." => {
+            "共有する前に ZIP を確認してください。機密情報が含まれている可能性があります。"
+        }
+        "Preview ZIP files" => "ZIP 内のファイルをプレビュー",
+        "Preview pending" => "プレビュー待機中",
+        "Preview unavailable" => "プレビューを利用できません",
+        "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn スクロール · Esc 戻る",
+        "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
+            "PgUp/PgDn 詳細 · ↑↓ 移動 · Enter 選択 · Esc 閉じる"
+        }
+        "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
+            "PgUp/PgDn 詳細 · ↑↓ 移動 · Enter/Space 選択 · Esc 閉じる"
+        }
+        "No plan preview was generated; the email draft needs a matching preview." => {
+            "照合できるプレビューがありません。メール下書きには一致するプレビューが必要です。"
+        }
+        "Generated files differ from the plan preview. Email is unavailable." => {
+            "生成されたファイルがレポート計画のプレビューと一致しません。メールは利用できません。"
+        }
+        "Email unavailable without matching plan and ZIP previews." => {
+            "レポート計画と ZIP のプレビューが一致しないとメールを利用できません。"
+        }
+        "(o) Investigation only" => "(o) 調査のみ",
+        "( ) Investigation only" => "( ) 調査のみ",
+        "(o) Allow team-internal regression testing" => "(o) チーム内部での回帰テストを許可",
+        "( ) Allow team-internal regression testing" => "( ) チーム内部での回帰テストを許可",
+        "Preview report files" => "レポートファイルをプレビュー",
+        "Email is for investigating this report only, not regression testing." => {
+            "このメールはこのレポートの調査専用で、回帰テストには使用しません。"
+        }
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "この ZIP はチーム内部の回帰テストに使用できます。外部プロバイダーへの提供、トレーニングへの使用、公開は行いません。"
+        }
+        "Open email draft" => "メールの下書きを開く",
+        "Email details" => "メールの詳細",
+        "To: {email}" => "宛先: {email}",
+        "Subject: {subject}" => "件名: {subject}",
+        "Attach the saved ZIP manually. If no draft opens, use these details. Nothing was sent." => {
+            "保存した ZIP を手動で添付してください。下書きが開かない場合は、この詳細を使用してください。何も送信されていません。"
+        }
+        "Could not launch email. Compose manually and attach the saved ZIP." => {
+            "メールを開けませんでした。手動で作成し、保存した ZIP を添付してください。"
+        }
+        "Compose manually and attach the saved ZIP. Nothing was sent." => {
+            "手動で作成し、保存した ZIP を添付してください。何も送信されていません。"
+        }
+        "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
+            "保存した ZIP が見つからないか、読み取れないか、変更されています。新しいコピーを保存してください。"
+        }
+        "Current model" => "現在のモデル",
+        "Mail purpose · email text only; it does not change the ZIP" => {
+            "メールの目的 · メール本文のみに記載され、ZIP の内容は変わりません"
+        }
         "Skills instructions" => "スキル指示",
         "Some options were unsupported." => "一部のオプションはサポートされていません。",
         "Tab also picks tool headers · Enter/Space toggle the focused tool" => {
@@ -908,7 +1033,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "agent result" => "エージェント結果",
         "built-in" => "組み込み",
         "custom" => "カスタム",
-        "report the current session" => "現在のセッションを報告",
+        "create a local report for this session" => "このセッションのローカルレポートを作成",
         "skills replaces the marker and call shape; the skill tool and list stay · r reset" => {
             "skills はマーカーと呼び出し形式を置き換えます。スキルツールと一覧はそのまま · r リセット"
         }
@@ -983,7 +1108,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y allow · a always · n reject · ←→/Tab move · Enter confirm" => {
             "y 許可 · a 常に許可 · n 拒否 · ←→/Tab 移動 · Enter 確定"
         }
-        "{count} in background · /tasks" => "バックグラウンド {count} 件 · /tasks",
+        "1 subagent" => "サブエージェント 1 件",
+        "{count} subagents" => "サブエージェント {count} 件",
+        "1 loop" => "ループ 1 件",
+        "{count} loops" => "ループ {count} 件",
+        "Loops unavailable" => "ループの状態を取得できません",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}：{error} 入力したテキストは {path} に保持されています"
         }
@@ -994,6 +1123,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "通常",
         "Code Mode" => "コードモード",
         "Shell" => "シェル",
+        "Paused" => "一時停止中",
+        "Pausing" => "一時停止しています",
+        "Resuming" => "再開しています",
+        "Activities" => "アクティビティ",
+        "Only the first page of activities is shown" => {
+            "アクティビティの最初のページのみ表示しています"
+        }
+        "Final result" => "最終結果",
+        "The preview is cut; the run archive holds the whole result" => {
+            "プレビューは切り詰められています。実行アーカイブに完全な結果があります"
+        }
+        "No result yet" => "結果はまだありません",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p 一時停止 · r 再開 · x ワークフロー停止 · Esc 戻る"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p 一時停止 · r 再開 · x ワークフロー停止 · Esc 閉じる"
+        }
         _ => return None,
     })
 }

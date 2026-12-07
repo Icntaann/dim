@@ -16,6 +16,7 @@ use dim_agent_capabilities::{
 use openid::{Discovery, TokenReply, has_plan, receive};
 use reqwest::{Client, StatusCode};
 use rutis::Ctx;
+use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -60,6 +61,8 @@ pub(super) struct ChatGpt {
     leases: Arc<Leases>,
     stop: CancellationToken,
     admission: Mutex<()>,
+    /// Serializes this provider's account reads, token requests and writes.
+    queue: Arc<tokio::sync::Mutex<()>>,
     tasks: TaskTracker,
 }
 
@@ -303,6 +306,7 @@ impl ChatGpt {
             leases: Arc::new(Leases::default()),
             stop: CancellationToken::new(),
             admission: Mutex::new(()),
+            queue: Arc::new(tokio::sync::Mutex::new(())),
             tasks: TaskTracker::new(),
         }))
     }
@@ -333,20 +337,23 @@ impl ChatGpt {
     async fn commit(&self, expected: Option<(Uuid, u64)>, state: &Store) -> Result<()> {
         let path = self.path().await?;
         let bytes = serde_json::to_vec(state).map_err(|_| ManagedError::InvalidStore)?;
+        let caller = Ctx::root().map_err(|_| ManagedError::Transient)?;
         if expected.is_none() {
             let bytes = Arc::new(Mutex::new(Some(bytes)));
             return self
                 .files
-                .write(
-                    dim_agent_capabilities::file_storage::WriteRequest {
-                        path,
-                        permissions: dim_agent_capabilities::file_storage::Permissions::Private,
-                    },
-                    move || {
-                        let bytes = bytes.clone();
-                        Box::pin(async move { Ok(bytes.lock().unwrap().take().map(Bytes::new)) })
-                    },
-                )
+                .update(&caller, UpdateRequest { path }, move |current| {
+                    let bytes = bytes.clone();
+                    Box::pin(async move {
+                        if current.is_some() {
+                            return Err(dim_agent_capabilities::file_storage::FileError::rejected(
+                                "exists",
+                                "the ChatGPT account was initialized concurrently",
+                            ));
+                        }
+                        Ok(bytes.lock().unwrap().take().map(Bytes::new))
+                    })
+                })
                 .await
                 .map(|_| ())
                 .map_err(storage);
@@ -354,35 +361,29 @@ impl ChatGpt {
         let bytes = Arc::new(Mutex::new(Some(bytes)));
         let outcome = self
             .files
-            .update(
-                UpdateRequest {
-                    path,
-                    claim_id: None,
-                },
-                move |current| {
-                    let bytes = bytes.clone();
-                    Box::pin(async move {
-                        let current = match current {
-                            None => None,
-                            Some(data) => {
-                                let bytes = data.decode().map_err(|error| {
-                                    FileError::rejected("invalid_store", error.to_string())
-                                })?;
-                                Some(decode_store_bytes(&bytes).map_err(|_| {
-                                    FileError::rejected("invalid_store", "invalid store")
-                                })?)
-                            }
-                        };
-                        if current.as_ref().map(Store::revision) != expected {
-                            return Err(FileError::rejected(
-                                "account_changed",
-                                "the account record changed",
-                            ));
+            .update(&caller, UpdateRequest { path }, move |current| {
+                let bytes = bytes.clone();
+                Box::pin(async move {
+                    let current = match current {
+                        None => None,
+                        Some(data) => {
+                            let bytes = data.decode().map_err(|error| {
+                                FileError::rejected("invalid_store", error.to_string())
+                            })?;
+                            Some(decode_store_bytes(&bytes).map_err(|_| {
+                                FileError::rejected("invalid_store", "invalid store")
+                            })?)
                         }
-                        Ok(bytes.lock().unwrap().take().map(Bytes::new))
-                    })
-                },
-            )
+                    };
+                    if current.as_ref().map(Store::revision) != expected {
+                        return Err(FileError::rejected(
+                            "account_changed",
+                            "the account record changed",
+                        ));
+                    }
+                    Ok(bytes.lock().unwrap().take().map(Bytes::new))
+                })
+            })
             .await;
         match outcome {
             Ok(_) | Err(FileError::Unsynced { .. }) => Ok(()),
@@ -440,6 +441,7 @@ impl ChatGpt {
         profile_id: Uuid,
         cancel: &CancellationToken,
     ) -> Result<AccountSnapshot> {
+        let _queue = self.queue.lock().await;
         let mut state = self.read(cancel).await?.ok_or(ManagedError::InvalidInput)?;
         let expected = Some(state.revision());
         let profile = state
@@ -472,6 +474,7 @@ impl ChatGpt {
         migrate_legacy: bool,
         cancel: &CancellationToken,
     ) -> Result<BeginReply> {
+        let _queue = self.queue.lock().await;
         let redirect = Url::parse(redirect_uri).map_err(|_| ManagedError::InvalidInput)?;
         if redirect.scheme() != "http"
             || redirect.host_str() != Some("127.0.0.1")
@@ -488,8 +491,11 @@ impl ChatGpt {
             Some(store) => store,
             None => {
                 let store = Store::new();
-                self.commit(None, &store).await?;
-                store
+                match self.commit(None, &store).await {
+                    Ok(()) => store,
+                    Err(ManagedError::StorageError) => self.read(cancel).await?.unwrap_or(store),
+                    Err(error) => return Err(error),
+                }
             }
         };
         let expected = Some(store.revision());
@@ -656,6 +662,7 @@ impl ChatGpt {
         client_id: String,
         cancel: &CancellationToken,
     ) -> Result<AccountSnapshot> {
+        let _queue = self.queue.lock().await;
         let mut state = self.read(cancel).await?.ok_or(ManagedError::InvalidStore)?;
         if state.revision() != pending.revision {
             return Err(ManagedError::AccountChanged);
@@ -735,6 +742,7 @@ impl ChatGpt {
     }
 
     pub(super) async fn logout(&self, cancel: &CancellationToken) -> Result<bool> {
+        let _queue = self.queue.lock().await;
         let Some(mut state) = self.read(cancel).await? else {
             return Ok(true);
         };
@@ -895,138 +903,72 @@ impl ChatGpt {
         self: &Arc<Self>,
         revision: (Uuid, u64),
         rejected: Option<&str>,
-        _cancel: &CancellationToken,
+        cancel: &CancellationToken,
     ) -> Result<(AccountSnapshot, String)> {
-        let path = self.path().await?;
-        let owner = self.clone();
-        let rejected = rejected.map(str::to_owned);
-        let result = Arc::new(Mutex::new(None));
-        let slot = result.clone();
-        let outcome = self
-            .files
-            .update(
-                UpdateRequest {
-                    path,
-                    claim_id: None,
-                },
-                move |current| {
-                    let owner = owner.clone();
-                    let slot = slot.clone();
-                    let rejected = rejected.clone();
-                    Box::pin(async move {
-                        let current = match current {
-                            None => None,
-                            Some(data) => {
-                                let bytes = data.decode().map_err(|error| {
-                                    FileError::rejected("invalid_store", error.to_string())
-                                })?;
-                                Some(decode_store_bytes(&bytes).map_err(|_| {
-                                    FileError::rejected("invalid_store", "invalid store")
-                                })?)
-                            }
-                        };
-                        let mut state = current.ok_or_else(|| {
-                            FileError::rejected("token_missing", "the account is signed out")
-                        })?;
-                        if state.revision() != revision {
-                            return Err(FileError::rejected(
-                                "account_changed",
-                                "the account record changed",
-                            ));
-                        }
-                        let active = state.active;
-                        let profile = state
-                            .profiles
-                            .iter()
-                            .find(|p| Some(p.id) == active)
-                            .ok_or_else(|| {
-                                FileError::rejected("token_missing", "no active profile")
-                            })?;
-                        let grant = profile
-                            .tokens
-                            .as_ref()
-                            .ok_or_else(|| FileError::rejected("token_missing", "no token"))?;
-                        let now = now();
-                        let refresh_due = match rejected.as_deref() {
-                            Some(bearer) => grant.access == bearer || grant.expires_at <= now,
-                            None => grant.expires_at <= now.saturating_add(60),
-                        };
-                        if !refresh_due {
-                            let access = grant.access.clone();
-                            *slot.lock().unwrap() =
-                                Some(Ok((state.snapshot(&owner.issuer), access)));
-                            return Ok(None);
-                        }
-                        if grant.earliest_refresh_at.is_some_and(|time| time > now) {
-                            let answer = if rejected.is_none() && grant.expires_at > now {
-                                Ok((state.snapshot(&owner.issuer), grant.access.clone()))
-                            } else {
-                                Err(ManagedError::Transient)
-                            };
-                            *slot.lock().unwrap() = Some(answer);
-                            return Ok(None);
-                        }
-                        let client_id = profile.client_id.clone();
-                        let refresh = grant.refresh.clone();
-                        let client = owner.client().await.map_err(|error| {
-                            FileError::rejected("transient", format!("{error:?}"))
-                        })?;
-                        let resource = owner.resource();
-                        let response: Result<TokenReply> = receive(
-                            client.post(owner.token_url()).form(&[
-                                ("grant_type", "refresh_token"),
-                                ("client_id", client_id.as_str()),
-                                ("refresh_token", refresh.as_str()),
-                                ("resource", &resource),
-                            ]),
-                            64 * 1024,
-                        )
-                        .await;
-                        let answer = match response.and_then(TokenReply::grant) {
-                            Ok(grant) => {
-                                let access = grant.access.clone();
-                                if let Some(profile) =
-                                    state.profiles.iter_mut().find(|p| Some(p.id) == active)
-                                {
-                                    profile.tokens = Some(grant);
-                                }
-                                Ok((state.snapshot(&owner.issuer), access))
-                            }
-                            Err(ManagedError::RefreshRejected | ManagedError::PlanNotGranted) => {
-                                if let Some(profile) =
-                                    state.profiles.iter_mut().find(|p| Some(p.id) == active)
-                                {
-                                    profile.tokens = None;
-                                }
-                                state.change_account().map_err(|_| {
-                                    FileError::rejected("invalid_store", "account state")
-                                })?;
-                                Err(ManagedError::RefreshRejected)
-                            }
-                            Err(error) => Err(error),
-                        };
-                        let write =
-                            answer.is_ok() || matches!(answer, Err(ManagedError::RefreshRejected));
-                        *slot.lock().unwrap() = Some(answer);
-                        if !write {
-                            return Ok(None);
-                        }
-                        let bytes = serde_json::to_vec(&state)
-                            .map_err(|_| FileError::rejected("invalid_store", "cannot encode"))?;
-                        Ok(Some(Bytes::new(bytes)))
-                    })
-                },
-            )
-            .await;
-        match outcome {
-            Ok(_) | Err(FileError::Unsynced { .. }) => {}
-            Err(FileError::Cancelled { .. }) => return Err(ManagedError::Cancelled),
-            Err(FileError::Rejected { reason, .. }) if reason == "account_changed" => {
-                return Err(ManagedError::AccountChanged);
-            }
-            Err(error) => return Err(storage(error)),
+        let _queue = self.queue.lock().await;
+        let mut state = self.read(cancel).await?.ok_or(ManagedError::TokenMissing)?;
+        if state.revision() != revision {
+            return Err(ManagedError::AccountChanged);
         }
-        result.lock().unwrap().take().expect("one refresh outcome")
+        let active = state.active;
+        let profile = state
+            .profiles
+            .iter()
+            .find(|p| Some(p.id) == active)
+            .ok_or(ManagedError::TokenMissing)?;
+        let grant = profile.tokens.as_ref().ok_or(ManagedError::TokenMissing)?;
+        let now = now();
+        let refresh_due = match rejected {
+            Some(bearer) => grant.access == bearer || grant.expires_at <= now,
+            None => grant.expires_at <= now.saturating_add(60),
+        };
+        if !refresh_due {
+            return Ok((state.snapshot(&self.issuer), grant.access.clone()));
+        }
+        if grant.earliest_refresh_at.is_some_and(|time| time > now) {
+            return if rejected.is_none() && grant.expires_at > now {
+                Ok((state.snapshot(&self.issuer), grant.access.clone()))
+            } else {
+                Err(ManagedError::Transient)
+            };
+        }
+        let client_id = profile.client_id.clone();
+        let refresh = grant.refresh.clone();
+        if cancel.is_cancelled() || self.stop.is_cancelled() {
+            return Err(ManagedError::Cancelled);
+        }
+        let client = self.client().await?;
+        let resource = self.resource();
+        let response: Result<TokenReply> = receive(
+            client.post(self.token_url()).form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", client_id.as_str()),
+                ("refresh_token", refresh.as_str()),
+                ("resource", &resource),
+            ]),
+            64 * 1024,
+        )
+        .await;
+        let answer = match response.and_then(TokenReply::grant) {
+            Ok(grant) => {
+                let access = grant.access.clone();
+                if let Some(profile) = state.profiles.iter_mut().find(|p| Some(p.id) == active) {
+                    profile.tokens = Some(grant);
+                }
+                (state.snapshot(&self.issuer), access)
+            }
+            Err(ManagedError::RefreshRejected | ManagedError::PlanNotGranted) => {
+                if let Some(profile) = state.profiles.iter_mut().find(|p| Some(p.id) == active) {
+                    profile.tokens = None;
+                }
+                state.change_account()?;
+                self.commit(Some(revision), &state).await?;
+                return Err(ManagedError::RefreshRejected);
+            }
+            Err(error) => return Err(error),
+        };
+        self.commit(Some(revision), &state).await?;
+        Ok(answer)
     }
 
     fn resource(&self) -> String {

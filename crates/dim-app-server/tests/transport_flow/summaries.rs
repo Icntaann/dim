@@ -506,18 +506,25 @@ async fn launch_holding_tool_line_with(
     );
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_app_server::collaboration::install(&mut builder);
+    use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-server-test-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a socket directory under /tmp");
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-                "dim-server-test-{}/server.sock",
-                uuid::Uuid::new_v4()
-            ))),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             ..config
         },
     )
     .await
     .unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
     let agent = server.agent().unwrap();
     (server, agent)
 }
@@ -800,16 +807,6 @@ impl dim_agent_runtime::TimelineStore for SummaryHoldStore {
         sequence: u64,
     ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<()>> {
         self.memory.batch_end(key, sequence)
-    }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, std::ops::RangeInclusive<u64>)>,
-    ) -> dim_agent_runtime::BoxFuture<
-        'a,
-        dim_agent_runtime::Result<Vec<Vec<dim_agent_runtime::StoredEvent>>>,
-    > {
-        self.memory.read_segments(session_id, segments)
     }
     fn trace<'a>(
         &'a self,

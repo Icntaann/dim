@@ -1165,6 +1165,7 @@ fn branch_create(turn: &str, request: &str, call: &str, branch: &str, prompt: &s
         },
         branch: branch.into(),
         prompt: prompt.into(),
+        title: None,
     })
 }
 
@@ -3208,13 +3209,6 @@ impl TimelineStore for PageReads {
             }
         }
         self.memory.append(key, events, publish)
-    }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, std::ops::RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        self.memory.read_segments(session_id, segments)
     }
     fn trace<'a>(
         &'a self,

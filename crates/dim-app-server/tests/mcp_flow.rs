@@ -165,6 +165,7 @@ fn hold_file(
     let task = tokio::spawn(async move {
         let result = files
             .write(
+                &Ctx::root().unwrap(),
                 dim_agent_capabilities::file_storage::WriteRequest {
                     path,
                     permissions: dim_agent_capabilities::file_storage::Permissions::Preserve,

@@ -107,6 +107,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "還有 {count} 則 · {hint}",
         "steer or delete queued messages" => "對佇列訊息執行 steer 或刪除",
         "export this conversation" => "匯出此對話",
+        "copy the last assistant message as Markdown" => "複製最後一則助手訊息的 Markdown 原文",
+        "No assistant message to copy." => "沒有可複製的助手訊息。",
+        "Copied the last assistant message as Markdown." => {
+            "已複製最後一則助手訊息的 Markdown 原文。"
+        }
+        "Copy request sent to terminal." => "已向終端機傳送複製請求。",
+        "Could not copy: clipboard unavailable." => "複製失敗：剪貼簿無法使用。",
+        "Usage: /copy" => "用法：/copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "執行 /copy 前已切換對話，未複製內容"
+        }
         "That message has already left the queue." => "該訊息已離開佇列。",
         "Exported {format}: {path}" => "已匯出 {format}：{path}",
         // tui.rs
@@ -197,6 +208,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "rename this session" => "重新命名此工作階段",
         "Renamed to {title}" => "已重新命名為 {title}",
         "The Session is now untitled." => "工作階段現在沒有標題。",
+        "The report preview expired. Prepare it again." => "報告預覽已過期，請重新準備。",
         "This daemon does not support renaming Sessions" => "此守護進程不支援重新命名工作階段",
         "Renaming failed" => "重新命名失敗",
         "Delete \"{name}\"?" => "刪除「{name}」？",
@@ -773,74 +785,175 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Draft a GitHub issue" => "在 GitHub 起草 Issue",
         "Email the ZIP to {email}" => "可將 ZIP 寄至 {email}",
         "Enter apply · Esc back" => "Enter 套用 · Esc 返回",
-        "Error diagnostics only; no session text is available." => {
-            "僅打包錯誤診斷資訊；沒有可收集的工作階段內容。"
+        "This report contains error diagnostics only; session text is unavailable." => {
+            "報告只含錯誤診斷資訊；無法讀取工作階段內容。"
         }
-        "Evidence · No recent session activity" => "證據 · 近期沒有可回報的工作階段活動",
-        "Evidence · Observed error only" => "證據 · 只有觀測到的錯誤",
-        "Evidence · Recent session activity" => "證據 · 最近的工作階段活動",
-        "Evidence · Timeline omitted" => "證據 · 已省略時間線",
-        "Evidence · Timeline read failed" => "證據 · 無法讀取時間線",
-        "Evidence · Timeline unavailable" => "證據 · 時間線不可用",
+        "Email text only · the purpose choice does not change the saved ZIP" => {
+            "只影響郵件正文 · 用途選擇不改變儲存的 ZIP"
+        }
+        "[x] Sensitive values are redacted" => "[x] 資訊已遮蔽",
+        "[ ] Sensitive values are not redacted" => "[ ] 資訊未遮蔽，可能包含敏感內容",
+        "[x] Include chat context (redacted)" => "[x] 包含近期對話（已遮蔽）",
+        "[x] Include chat context (not redacted)" => "[x] 包含近期對話（未遮蔽）",
+        "[ ] Include chat context" => "[ ] 包含近期對話",
+        "[x] Omit recent activity" => "[x] 不包含最近活動記錄",
+        "[ ] Omit recent activity" => "[ ] 不包含最近活動記錄",
+        "[x] Omit error codes" => "[x] 不包含錯誤碼",
+        "[ ] Omit error codes" => "[ ] 不包含錯誤碼",
+        "[x] Omit correlation IDs" => "[x] 不包含關聯 ID",
+        "[ ] Omit correlation IDs" => "[ ] 不包含關聯 ID",
+        "Save the report ZIP locally" => "儲存報告 ZIP 到本機",
+        "Open an email draft (saves the ZIP first)" => "儲存 ZIP 並開啟郵件草稿",
+        "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
+            "包含應用程式版本、系統資訊和工作階段診斷資訊，以及可用的最近活動記錄。"
+        }
+        "Includes app version, system info, provider errors, and recent activity when available. No chat text." => {
+            "包含應用程式版本、系統資訊、介面錯誤詳情，以及可用的最近活動記錄；不包含聊天內容。"
+        }
+        "No chat text is included; without it the team may be unable to debug the bug." => {
+            "不包含聊天內容；未包含近期對話時，團隊可能無法排查問題。"
+        }
+        "Built on your computer. Nothing is sent until you choose to share it." => {
+            "報告在本機產生；在你選擇分享之前，不會傳送任何內容。"
+        }
+        "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
+            "包含近期對話內容；明顯的敏感資訊會被自動遮蔽，分享前請先檢查。"
+        }
+        "Includes recent chat messages. Common credentials are still removed; other sensitive text stays. Review before sharing." => {
+            "包含近期對話內容；常見憑證仍會移除，其餘敏感內容會保留。分享前請仔細檢查。"
+        }
+        "Review the preview before sharing: chat messages may contain sensitive information." => {
+            "分享前請檢查預覽：對話內容可能包含敏感資訊。"
+        }
+        "Recent activity · no records to include" => "最近活動記錄 · 本次工作階段沒有可包含的記錄",
+        "Recent activity · included in the diagnostics" => "最近活動記錄 · 已包含在診斷資訊中",
+        "Recent activity · not included in the report" => "最近活動記錄 · 未包含在報告中",
+        "Recent activity · could not be read" => "最近活動記錄 · 無法讀取",
+        "Recent activity · unavailable" => "最近活動記錄 · 不可用",
+        "Recent activity · no records; only the error is included" => {
+            "最近活動記錄 · 沒有工作階段記錄，僅包含錯誤資訊"
+        }
         "Generate report" => "產生報告",
-        "Generate/save never uploads. Share manually after saving." => {
-            "產生和儲存都不會上傳。儲存後再手動分享。"
+        "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
+            "不會上傳任何內容。ZIP 只保存在本機，是否分享由你決定。"
         }
         "Generating report…" => "正在產生報告…",
         "Give feedback on Discord" => "到 Discord 提供意見",
         "Input" => "參數",
         "Invalid report ZIP" => "報告 ZIP 無效",
-        "Local generation makes zero model requests." => "本機產生不會呼叫模型。",
+        "Local generation does not call a model." => "本機產生不會呼叫模型。",
         "Model · Generate locally" => "模型 · 本機產生",
         "New" => "新",
         "No content changes." => "內容沒有變化。",
-        "No session to report." => "沒有可回報的工作階段。",
+        "No session to report." => "目前沒有可產生報告的工作階段。",
         "Old" => "舊",
         "Opened Discord" => "已開啟 Discord",
         "Opened GitHub issue draft" => "已開啟 GitHub Issue 草稿",
-        "Options" => "選項",
-        "Options must fit within 1 KiB" => "選項不得超過 1 KiB",
-        "Options · for example: omit timeline, keep error codes" => {
-            "選項 · 例如 omit timeline, keep error codes"
-        }
+        "Options" => "補充說明（選填）",
         "Prepare report again" => "重新準備報告",
         "Preparing report…" => "正在準備報告…",
         "Prompt saved; applies to new Sessions" => "提示詞已儲存；對新工作階段生效",
         "Prompt settings are not available" => "提示詞設定不可用",
         "Prompts" => "提示詞",
-        "Redact [ ]" => "遮蔽 [ ]",
-        "Redact [x]" => "遮蔽 [x]",
+        "[x] Redact" => "[x] 遮蔽",
+        "[ ] Redact" => "[ ] 遮蔽",
         "Redact is off. The ZIP may contain sensitive text from recent messages." => {
             "遮蔽已關閉。ZIP 可能包含近期對話中的敏感內容。"
         }
-        "Refresh report plan" => "重新整理報告計畫",
+        "Refresh report plan" => "更新報告預覽",
         "Report ready" => "報告已產生",
-        "Report this error" => "回報此錯誤",
-        "Report this session" => "回報目前工作階段",
+        "Create an error report" => "產生錯誤報告",
+        "Create a session report" => "產生本工作階段報告",
         "Resetting {field}; the old text is kept in {path}" => {
             "正在重設 {field}；舊文字保留在 {path}"
         }
         "Result" => "結果",
-        "Run /report to create a report." => "輸入 /report 產生報告。",
+        "Run /report to create a report." => "輸入 /report 產生本機診斷報告。",
         "Running…" => "執行中…",
         "Save ZIP" => "儲存 ZIP",
         "Saved ZIP" => "ZIP 已儲存至",
-        "Session model" => "工作階段模型",
+        "Only diagnostics are included. No chat text." => "只包含診斷資訊，不含聊天內容。",
+        "This report has no chat text." => "本報告不含聊天內容。",
+        "Conversation included; redaction does not remove all sensitive text." => {
+            "已包含聊天內容；遮蔽無法去除所有敏感資訊。"
+        }
+        "Conversation included without redaction." => "已包含聊天內容，且未開啟遮蔽。",
+        "Conversation requested; check the updated preview." => {
+            "已要求包含聊天內容，請查看更新後的預覽。"
+        }
+        "Report plan included conversation without permission." => {
+            "報告預覽未經允許包含了聊天內容，已拒絕。"
+        }
+        "[ ] Include conversation" => "[ ] 包含近期對話",
+        "[x] Include conversation" => "[x] 包含近期對話",
+        "Review the ZIP before sharing; it may contain sensitive text." => {
+            "分享前請檢查 ZIP 內容，裡面可能有敏感資訊。"
+        }
+        "Preview ZIP files" => "預覽報告檔案",
+        "Preview pending" => "正在準備預覽",
+        "Preview unavailable" => "目前無法預覽",
+        "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn 捲動 · Esc 返回",
+        "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
+            "PgUp/PgDn 詳情 · ↑↓ 切換 · Enter 選擇 · Esc 關閉"
+        }
+        "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
+            "PgUp/PgDn 詳情 · ↑↓ 切換 · Enter/空白鍵 選擇 · Esc 關閉"
+        }
+        "No plan preview was generated; the email draft needs a matching preview." => {
+            "沒有可比對的計畫預覽；開啟郵件草稿需要與產生結果一致的預覽。"
+        }
+        "Generated files differ from the plan preview. Email is unavailable." => {
+            "產生的檔案與預覽不一致，無法起草郵件。"
+        }
+        "Email unavailable without matching plan and ZIP previews." => {
+            "預覽與產生的 ZIP 一致後才能起草郵件。"
+        }
+        "(o) Investigation only" => "(o) 僅排查問題",
+        "( ) Investigation only" => "( ) 僅排查問題",
+        "(o) Allow team-internal regression testing" => "(o) 允許團隊內部進行迴歸測試",
+        "( ) Allow team-internal regression testing" => "( ) 允許團隊內部進行迴歸測試",
+        "Preview report files" => "預覽報告檔案",
+        "Email is for investigating this report only, not regression testing." => {
+            "這封郵件只用於排查本報告的問題，不用於迴歸測試。"
+        }
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "本 ZIP 可用於團隊內部迴歸測試；不會交給外部模型供應商，也不會用於訓練或公開。"
+        }
+        "Open email draft" => "開啟郵件草稿",
+        "Email details" => "郵件資訊",
+        "To: {email}" => "收件者：{email}",
+        "Subject: {subject}" => "主旨：{subject}",
+        "Attach the saved ZIP manually. If no draft opens, use these details. Nothing was sent." => {
+            "請手動附上已儲存的 ZIP。若未開啟草稿，請按下方資訊手動撰寫。未傳送任何內容。"
+        }
+        "Could not launch email. Compose manually and attach the saved ZIP." => {
+            "未能開啟郵件應用程式。請按下方資訊撰寫郵件並手動附上已儲存的 ZIP。"
+        }
+        "Compose manually and attach the saved ZIP. Nothing was sent." => {
+            "請手動撰寫郵件並附上已儲存的 ZIP。未傳送任何內容。"
+        }
+        "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
+            "已儲存的 ZIP 不存在、無法讀取或已被修改。請重新儲存一份。"
+        }
+        "Current model" => "目前模型",
+        "Mail purpose · email text only; it does not change the ZIP" => {
+            "郵件用途 · 只寫入郵件內文，不改變 ZIP 內容"
+        }
         "Skills instructions" => "技能說明",
-        "Some options were unsupported." => "部分選項不受支援。",
+        "Some options were unsupported." => "部分說明未能套用。",
         "Tab also picks tool headers · Enter/Space toggle the focused tool" => {
             "Tab 也可選擇工具標題 · Enter/空白鍵展開或收合目前工具"
         }
         "Turn Redact off to attach recent user/assistant text to ZIP; it may contain sensitive data." => {
             "只有主動關閉遮蔽，才會將近期使用者和助手內容附加到 ZIP；可能含敏感資訊。"
         }
-        "Updating report plan…" => "正在更新報告計畫…",
+        "Updating report plan…" => "正在更新報告預覽…",
         "Usage: /report" => "用法：/report",
         "Waiting for result…" => "等待結果…",
         "ZIP contents: report.md, diagnostics.json" => "ZIP 內容：report.md、diagnostics.json",
         "built-in" => "內建",
         "custom" => "自訂",
-        "report the current session" => "回報目前工作階段",
+        "create a local report for this session" => "產生本工作階段的本地報告",
         "skills replaces the marker and call shape; the skill tool and list stay · r reset" => {
             "skills 會替換標記與呼叫形狀；skill 工具和清單不受影響 · r 重設"
         }
@@ -913,7 +1026,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y allow · a always · n reject · ←→/Tab move · Enter confirm" => {
             "y 允許 · a 永遠允許 · n 拒絕 · ←→/Tab 切換 · Enter 確認"
         }
-        "{count} in background · /tasks" => "背景 {count} 項 · /tasks",
+        "1 subagent" => "1 個子代理",
+        "{count} subagents" => "{count} 個子代理",
+        "1 loop" => "1 個循環",
+        "{count} loops" => "{count} 個循環",
+        "Loops unavailable" => "無法讀取循環狀態",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}：{error} 你的文字已保留在 {path}"
         }
@@ -924,6 +1041,22 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "一般",
         "Code Mode" => "程式碼模式",
         "Shell" => "Shell",
+        "Paused" => "已暫停",
+        "Pausing" => "正在暫停",
+        "Resuming" => "正在繼續",
+        "Activities" => "活動",
+        "Only the first page of activities is shown" => "只顯示第一頁活動",
+        "Final result" => "最終結果",
+        "The preview is cut; the run archive holds the whole result" => {
+            "預覽已截斷；執行封存保留完整結果"
+        }
+        "No result yet" => "尚無結果",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p 暫停 · r 繼續 · x 停止工作流程 · Esc 返回"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p 暫停 · r 繼續 · x 停止工作流程 · Esc 關閉"
+        }
         _ => return None,
     })
 }

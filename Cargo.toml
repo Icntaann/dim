@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/dim-agent-types", "crates/dim-agent-runtime", "crates/dim-agent-capabilities", "crates/dim-agent-aimux", "crates/dim-agent-attachments", "crates/dim-agent-questions", "crates/dim-agent-scheduler", "crates/dim-event-hub", "crates/dim-app-server", "crates/dim-client", "crates/dim-terminal-transport", "crates/dim-acp", "crates/dim-cli", "crates/dim-oauth", "crates/dim-session-title", "crates/dim-goal", "crates/dim-report", "crates/dim-codemode", "crates/dim-workflow", "crates/dim-modality", "crates/dim-image-understanding", "crates/dim-ocr", "crates/dim-modality-aimux", "crates/dimcode", "crates/dim-migration", "xtask", "xtask/check", "tests/extension-a", "tests/extension-b", "tests/integration"]
+members = ["crates/dim-agent-types", "crates/dim-agent-runtime", "crates/dim-agent-capabilities", "crates/dim-agent-aimux", "crates/dim-agent-attachments", "crates/dim-agent-questions", "crates/dim-agent-scheduler", "crates/dim-event-hub", "crates/dim-app-server", "crates/dim-client", "crates/dim-terminal-transport", "crates/dim-acp", "crates/dim-cli", "crates/dim-oauth", "crates/dim-session-title", "crates/dim-goal", "crates/dim-report", "crates/dim-codemode", "crates/dim-workflow", "crates/dim-modality", "crates/dim-image-understanding", "crates/dim-ocr", "crates/dim-modality-aimux", "crates/dimcode", "crates/dim-migration", "crates/dim-import", "crates/dim-import-openwebui", "xtask", "xtask/check", "tests/extension-a", "tests/extension-b", "tests/integration"]
 exclude = ["vendor/grok-build"]
 
 [workspace.package]
-version = "0.1.0-alpha.31"
+version = "0.1.0-alpha.32"
 edition = "2024"
 license = "MIT"
 rust-version = "1.100"
@@ -24,9 +24,9 @@ dim-agent-capabilities = { path = "crates/dim-agent-capabilities" }
 dim-agent-aimux = { path = "crates/dim-agent-aimux" }
 dim-agent-attachments = { path = "crates/dim-agent-attachments" }
 dim-agent-questions = { path = "crates/dim-agent-questions" }
-aimux-core = { version = "=0.7.0" }
-aimux-provider-utils = { version = "=0.7.0", features = ["ws"] }
-aimux-providers = { version = "=0.7.0", default-features = false }
+aimux-core = { git = "https://github.com/arcships/aimux", rev = "62760572bf55610d331fc8d692a9c3725a2eddde", version = "=0.7.0" }
+aimux-provider-utils = { git = "https://github.com/arcships/aimux", rev = "62760572bf55610d331fc8d692a9c3725a2eddde", version = "=0.7.0", features = ["ws"] }
+aimux-providers = { git = "https://github.com/arcships/aimux", rev = "62760572bf55610d331fc8d692a9c3725a2eddde", version = "=0.7.0", default-features = false }
 dim-app-server = { path = "crates/dim-app-server" }
 dim-session-title = { path = "crates/dim-session-title" }
 dim-event-hub = { path = "crates/dim-event-hub" }
@@ -39,16 +39,15 @@ dim-ocr = { path = "crates/dim-ocr" }
 dim-modality-aimux = { path = "crates/dim-modality-aimux" }
 dim-client = { path = "crates/dim-client" }
 dim-migration = { path = "crates/dim-migration" }
+dim-import = { path = "crates/dim-import" }
 dim-acp = { path = "crates/dim-acp" }
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "sync", "macros", "time", "net", "process", "io-util", "signal", "fs"] }
 tokio-util = { version = "0.7.19", features = ["rt"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["raw_value", "float_roundtrip"] }
-saphyr = "0.4.1"
-saphyr-parser = "0.4.1"
 thiserror = "2.0.20"
 futures-util = { version = "0.3", features = ["sink"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 rquickjs = { version = "0.14", features = ["futures", "parallel"] }
 axum = { version = "0.8", default-features = false, features = ["ws", "http1", "tokio"] }
 tokio-tungstenite = "0.29"

@@ -3,7 +3,7 @@ mod pending;
 mod recovery;
 
 use crate::{
-    host::HostFuture,
+    host::{HostFuture, SessionFiles},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     timeline_tree::TimelineTree,
 };
@@ -286,7 +286,7 @@ impl InputQueue {
             }
         }
     }
-    fn on_event(&self, event: Arc<AgentEvent>) -> Result<()> {
+    async fn on_event(&self, event: Arc<AgentEvent>) -> Result<()> {
         if matches!(
             event.kind,
             EventKind::InputApplied(_) | EventKind::InputDeleted(_)
@@ -294,8 +294,26 @@ impl InputQueue {
             self.publish_ready(&mut self.pending_snapshot.lock().unwrap());
             return Ok(());
         }
+        let restored = if matches!(
+            &event.kind,
+            EventKind::InputWithdraw(InputWithdrawData { steer: Some(_), .. })
+        ) {
+            let mut owned = (*event).clone();
+            if let EventKind::InputWithdraw(InputWithdrawData {
+                steer: Some(candidate),
+                ..
+            }) = &mut owned.kind
+            {
+                self.restore_candidate(&owned.id, owned.sequence, candidate)
+                    .await?;
+            }
+            Some(owned)
+        } else {
+            None
+        };
+        let event = restored.as_ref().unwrap_or(event.as_ref());
         let mut state = self.state.lock().unwrap();
-        let decisions = state.step(&event);
+        let decisions = state.step(event);
         let (published, answer) = self.write(decisions, event.sequence)?;
         self.publish(published, state.queued);
         if matches!(event.kind, EventKind::InputWithdraw(_)) {
@@ -440,12 +458,29 @@ impl InputQueue {
         };
         loop {
             let answered = self.answered.notified();
-            {
+            tokio::pin!(answered);
+            answered.as_mut().enable();
+            let waiting_publish = {
                 let answers = self.answers.lock().unwrap();
-                if let Some(Some((published, answer))) = answers.get(&sequence)
-                    && (answer.1.is_some() || self.timeline.sequence() >= *published)
-                {
-                    return Ok(answer.clone());
+                match answers.get(&sequence) {
+                    Some(Some((published, answer)))
+                        if answer.1.is_some() || self.timeline.sequence() >= *published =>
+                    {
+                        return Ok(answer.clone());
+                    }
+                    Some(Some((published, answer))) => Some((*published, answer.clone())),
+                    _ => None,
+                }
+            };
+            if let Some((published, answer)) = waiting_publish {
+                tokio::select! {
+                    result = self.timeline.published(published) => match result {
+                        Ok(()) => return Ok(answer),
+                        Err(_) => return Err(unknown()),
+                    },
+                    _ = self.lifecycle.cancelled() => {
+                        return Err(unknown());
+                    }
                 }
             }
             if self.timeline.failure().is_some() {
@@ -453,7 +488,11 @@ impl InputQueue {
             }
             tokio::select! {
                 _ = answered => {}
-                _ = self.timeline.next_publication() => {}
+                result = self.timeline.published(u64::MAX) => {
+                    if result.is_err() {
+                        return Err(unknown());
+                    }
+                }
                 _ = self.lifecycle.cancelled() => {
                     return Err(unknown());
                 }
@@ -532,7 +571,7 @@ impl DynPlugin for InputQueuePlugin {
                     }),
                     Arc::new(move |event| {
                         let owner = owner.clone();
-                        Box::pin(async move { owner.on_event(Arc::new(event)) })
+                        Box::pin(async move { owner.on_event(event).await })
                     }),
                 )
                 .await?;
@@ -777,6 +816,8 @@ struct WithdrawParams {
     /// Replacement content adopted only when withdrawal is accepted.
     #[serde(default)]
     steer: Option<UserInput>,
+    #[serde(default, deserialize_with = "crate::host::optional_non_null")]
+    steer_sequence: Option<u64>,
 }
 
 /// Serves `session.input.withdraw` for every branch of its Session through
@@ -787,6 +828,7 @@ pub struct InputMethodsPlugin {
     scope: Key<SessionScope>,
     methods: Key<SessionMethods>,
     checks: Key<SubmitChecks>,
+    files: Option<Key<SessionFiles>>,
 }
 impl InputMethodsPlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
@@ -796,6 +838,10 @@ impl InputMethodsPlugin {
             scope: names.key()?,
             methods: names.key()?,
             checks: names.key()?,
+            files: names
+                .registered::<SessionFiles>()
+                .then(|| names.key())
+                .transpose()?,
         })
     }
 }
@@ -811,6 +857,7 @@ impl DynPlugin for InputMethodsPlugin {
             let tree = ctx.require_at(&self.tree)?;
             let scope = ctx.require_at(&self.scope)?;
             let methods = ctx.require_at(&self.methods)?;
+            let files = self.files.as_ref().and_then(|key| ctx.get_at(key));
             let checks = Arc::new(SubmitChecks::default());
             ctx.provide_at(self.checks.clone(), checks.clone())?;
             // The check-only face a branch resolves by name, over this
@@ -836,20 +883,35 @@ impl DynPlugin for InputMethodsPlugin {
                     let MethodCall { method, params: value, .. } = call;
                     let tree = tree.clone();
                     let scope = scope.clone();
+                    let files = files.clone();
                     Box::pin(async move {
                         if method == "session.input.pending" {
                             return pending::read(&tree, value, &cancel).await;
                         }
                         let p: WithdrawParams = params(value)?;
-                        let command = InputWithdrawData {
-                            input_id: p.input_id.clone(),
-                            reason: p.reason.clone(),
-                            steer: None,
+                        let (user, web_search) = match (p.steer, p.steer_sequence) {
+                            (Some(_), Some(_)) => return Err(RpcError::invalid("steer and steerSequence are mutually exclusive")),
+                            (None, Some(sequence)) => {
+                                let original = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+                                    result = pending::original_input(
+                                        &tree, &p.branch_id, &p.input_id, sequence,
+                                    ) => result?,
+                                };
+                                (original.user, original.web_search)
+                            }
+                            (user, None) => (user, None),
                         };
-                        let _ = command;
-                        let steer = p.steer.map(|user| InputMessageData {
+                        if let Some(user) = &user {
+                            SessionFiles::validate_uploads(
+                                files.as_deref(), &scope.session_id(), &user.content, &cancel,
+                            ).await?;
+                        }
+                        let steer = user.map(|user| InputMessageData {
                             user: Some(user),
                             mode: Some(InputMode::Steer),
+                            web_search,
                             ..Default::default()
                         });
                         // The owner runs the submit checks for a Steer

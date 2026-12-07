@@ -3,7 +3,7 @@
 //! results alike. A vision-capable model receives a sendable image as it is
 //! when the destination takes its format. The adopted input and the history
 //! are never changed.
-use crate::host::{HostError, SessionFilesHost};
+use crate::host::{HostError, SessionFiles};
 use crate::images::{ImageDestination, RequestImageBudget};
 use crate::images::{
     REQUEST_IMAGE_FORMATS, image_reference, image_reference_or_placeholder, takes_image_format,
@@ -28,7 +28,7 @@ enum Routed {
 /// Fits the newest user input first, followed by newer history, within the destination's limits.
 pub(super) async fn adapt(
     request: &Arc<ModelRequest>,
-    files: Option<&SessionFilesHost>,
+    files: Option<&SessionFiles>,
     destination: ImageDestination<'_>,
     cancel: &CancellationToken,
 ) -> Result<Arc<ModelRequest>, HostError> {
@@ -64,7 +64,7 @@ pub(super) async fn without_history_pixels(
 
 struct ImageRoute<'a> {
     request: &'a Arc<ModelRequest>,
-    files: Option<&'a SessionFilesHost>,
+    files: Option<&'a SessionFiles>,
     destination: ImageDestination<'a>,
     cancel: &'a CancellationToken,
 }
@@ -139,16 +139,16 @@ impl ImageRoute<'_> {
                 } => {
                     let mut replacements = Vec::new();
                     for (index, block) in blocks.iter().enumerate() {
-                        let ContentBlock::Image { source } = block else {
+                        let ToolContentBlock::Image { source } = block else {
                             continue;
                         };
                         match self.route(source, budget.as_deref_mut(), required).await? {
                             Routed::Keep => {}
                             Routed::Resolved(source) => {
-                                replacements.push((index, ContentBlock::Image { source }));
+                                replacements.push((index, ToolContentBlock::Image { source }));
                             }
                             Routed::Text(text) => {
-                                replacements.push((index, ContentBlock::Text { text }));
+                                replacements.push((index, ToolContentBlock::Text { text }));
                             }
                         }
                     }
@@ -168,6 +168,7 @@ impl ImageRoute<'_> {
         Ok((!replacements.is_empty()).then(|| Message {
             role: message.role,
             content: MessageContent::Parts(replace_selected(parts, replacements)),
+            response_output: message.response_output.clone(),
         }))
     }
 
@@ -260,7 +261,7 @@ fn sendable(source: &ImageSource) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{SessionFileError, SessionFileHost, StoredSessionFile};
+    use crate::host::{SessionFileError, SessionFilesService, StoredSessionFile};
     use std::path::PathBuf;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -269,7 +270,7 @@ mod tests {
         opened: AtomicUsize,
     }
 
-    impl SessionFileHost for Files {
+    impl SessionFilesService for Files {
         fn read(
             &self,
             _: String,
@@ -340,7 +341,7 @@ mod tests {
         let opened = Arc::new(Files {
             opened: AtomicUsize::new(0),
         });
-        let files = SessionFilesHost::new(opened.clone());
+        let files = SessionFiles(opened.clone());
         let mut request = ModelRequest::new(
             "provider",
             "model",
@@ -354,6 +355,7 @@ mod tests {
                         source: file_image("second"),
                     },
                 ]),
+                response_output: None,
             }],
         );
         request.capability_snapshot = Some(ModelCapabilitySnapshot {

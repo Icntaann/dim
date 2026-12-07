@@ -1,7 +1,7 @@
 //! Modality image slice through the management methods: the owner's snapshot,
 //! resolution order and CAS, with a fixture adapter in the process.
 use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin};
-use dim_agent_capabilities::host::ModalityConnection;
+use dim_agent_capabilities::host::{CancelledFn, ModalityConnection};
 use dim_agent_capabilities::{adapters::MockTools, defaults, host::ToolDriver};
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_agent_types::{CatalogCapabilities, ModelId};
@@ -9,14 +9,16 @@ use dim_app_server::{RunningServer, ServerConfig, serve};
 use dim_modality::{
     AdapterError, AdapterFuture, AdapterOperation, AdapterOutput, AdapterProgress, ArtifactHook,
     Clock, InstallOptions, Job, JobFile, ModalityAdapter, ModalityAdapterService, ModalityTargets,
-    ProgressSink, RealtimeConnection, RealtimeEnd, RealtimeEvent, RealtimeFrame, RealtimeLimits,
-    RealtimeOpened, RealtimeTransport, RemoteCancel, Submitted, TargetRequest, adapter_key,
+    ModalityTasks, ProgressSink, RealtimeConnection, RealtimeEnd, RealtimeEvent, RealtimeFrame,
+    RealtimeLimits, RealtimeOpened, RealtimeTransport, RemoteCancel, Submitted, TargetRequest,
+    TaskInput, TaskSubmit, adapter_key,
 };
 use futures_util::{
     SinkExt, StreamExt,
     future::{AbortHandle, Abortable},
 };
 use rutis::Disposer;
+use rutis::host::CtxHost;
 use rutis::{Ctx, Plugin};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -47,6 +49,7 @@ fn hold_file(
         let entered = entered;
         let _ = storage
             .write(
+                &Ctx::root().unwrap(),
                 dim_agent_capabilities::file_storage::WriteRequest {
                     path,
                     permissions: dim_agent_capabilities::file_storage::Permissions::Preserve,
@@ -173,6 +176,52 @@ impl Client {
         let id = self.send(method, params).await;
         self.response(id).await
     }
+    async fn raw_text(&mut self, text: String) {
+        match &mut self.transport {
+            Transport::Unix(stream) => {
+                let _ = stream.get_mut().write_all(text.as_bytes()).await;
+                let _ = stream.get_mut().write_all(b"\n").await;
+            }
+            Transport::Ws(stream) => {
+                let _ = stream.send(Message::Text(text.into())).await;
+            }
+        }
+    }
+    /// The next message, or `None` when the transport closed.
+    async fn next_message(&mut self) -> Option<Value> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            match &mut self.transport {
+                Transport::Unix(stream) => {
+                    let mut line = String::new();
+                    match stream.read_line(&mut line).await {
+                        Ok(0) | Err(_) => None,
+                        Ok(_) => Some(serde_json::from_str(&line).unwrap()),
+                    }
+                }
+                Transport::Ws(stream) => loop {
+                    match stream.next().await {
+                        None | Some(Err(_)) => return None,
+                        Some(Ok(Message::Text(text))) => {
+                            return Some(serde_json::from_str(&text).unwrap());
+                        }
+                        Some(Ok(Message::Close(_))) => return None,
+                        Some(Ok(_)) => {}
+                    }
+                },
+            }
+        })
+        .await
+        .unwrap_or(None)
+    }
+}
+
+/// Removes a test's temporary directory when its runtime drops the task that
+/// holds this guard.
+struct CleanupDir(std::path::PathBuf);
+impl Drop for CleanupDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// A product profile with Modality installed, as the product's installer does.
@@ -182,10 +231,15 @@ async fn launch_with(
     options: Option<InstallOptions>,
     extra: impl FnOnce(&mut AgentBuilder),
 ) -> RunningServer {
-    config.unix_path = Some(std::path::PathBuf::from("/tmp").join(format!(
-        "dim-modality-test-{}/server.sock",
-        uuid::Uuid::new_v4()
-    )));
+    use std::os::unix::fs::DirBuilderExt;
+    let socket_dir = std::path::PathBuf::from("/tmp")
+        .join(format!("dim-modality-test-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&socket_dir)
+        .unwrap();
+    let socket_dir = CleanupDir(socket_dir);
+    config.unix_path = Some(socket_dir.0.join("server.sock"));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
         dim_agent_runtime::MemoryTimelineStore::default(),
@@ -196,7 +250,12 @@ async fn launch_with(
     dim_app_server::collaboration::install(&mut builder);
     dim_modality::install_with(&mut builder, options.unwrap_or_default());
     extra(&mut builder);
-    serve(builder, config).await.unwrap()
+    let server = serve(builder, config).await.unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
+    server
 }
 fn assert_ok(value: &Value) {
     assert!(value.get("error").is_none(), "{value}");
@@ -333,6 +392,9 @@ async fn until(activity: &Activity, what: &str, mut ready: impl FnMut() -> bool)
 struct FixtureAdapter {
     /// Model id to the operation ids it serves; `None` serves all three.
     served: Mutex<Option<BTreeMap<String, BTreeSet<String>>>>,
+    /// The categories this binding declares when it serves no operation for
+    /// the model under test, as a specialized copy does.
+    declares: Mutex<Option<Vec<String>>>,
     /// Model ids whose video generation only a Gemini protocol answer serves.
     gemini_only: Mutex<BTreeSet<String>>,
     /// Model id to the protocols its video generation answer drops.
@@ -366,6 +428,7 @@ impl Default for FixtureAdapter {
     fn default() -> Self {
         Self {
             served: Mutex::new(None),
+            declares: Mutex::new(None),
             gemini_only: Mutex::new(BTreeSet::new()),
             unserved_protocols: Mutex::new(BTreeMap::new()),
             protocols: Mutex::new(Vec::new()),
@@ -401,6 +464,16 @@ impl FixtureAdapter {
                             .collect(),
                     )
                 })
+                .collect(),
+        );
+    }
+    /// Declares categories this copy implements while serving none of their
+    /// operations for the candidate model.
+    fn declare_categories(&self, categories: &[&str]) {
+        *self.declares.lock().unwrap() = Some(
+            categories
+                .iter()
+                .map(|category| (*category).to_owned())
                 .collect(),
         );
     }
@@ -508,6 +581,25 @@ impl FixtureAdapter {
 impl ModalityAdapter for FixtureAdapter {
     fn available(&self) -> bool {
         self.available.load(Ordering::SeqCst)
+    }
+    fn categories(&self) -> Vec<String> {
+        if let Some(categories) = self.declares.lock().unwrap().clone() {
+            return categories;
+        }
+        let served = self.served.lock().unwrap();
+        let mut categories = BTreeSet::new();
+        match served.as_ref() {
+            Some(served) => {
+                for id in served.values().flatten() {
+                    let category = id.split_once('.').map_or("image", |(category, _)| category);
+                    categories.insert(category.to_owned());
+                }
+            }
+            None => {
+                categories.insert("image".to_owned());
+            }
+        }
+        categories.into_iter().collect()
     }
     fn operations(
         &self,
@@ -794,18 +886,21 @@ impl ModalityAdapter for FixtureAdapter {
     }
 }
 
-struct ProviderFixturePlugin(Arc<FixtureAdapter>);
+struct ProviderFixturePlugin {
+    provider: &'static str,
+    adapter: Arc<FixtureAdapter>,
+}
 impl Plugin for ProviderFixturePlugin {
     type Deps = ();
     fn name(&self) -> &str {
-        "ModalityProviderFixture"
+        self.provider
     }
     async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
         let disposer = ctx.provide_at(
-            adapter_key(PROVIDER),
-            Arc::new(ModalityAdapterService(self.0.clone())),
+            adapter_key(self.provider),
+            Arc::new(ModalityAdapterService(self.adapter.clone())),
         )?;
-        *self.0.disposer.lock().unwrap() = Some(disposer);
+        *self.adapter.disposer.lock().unwrap() = Some(disposer);
         Ok(())
     }
 }
@@ -827,7 +922,12 @@ const PROVIDER: &str = "018ec73f-0000-7000-8000-0000000000aa";
 
 fn home(prefix: &str) -> std::path::PathBuf {
     let home = std::path::PathBuf::from("/tmp").join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    let cleanup = CleanupDir(home.clone());
+    tokio::spawn(async move {
+        let _cleanup = cleanup;
+        std::future::pending::<()>().await;
+    });
     home
 }
 
@@ -935,6 +1035,23 @@ async fn create_provider_with(client: &mut Client, models: Vec<Value>) {
     );
 }
 
+async fn create_provider_at(client: &mut Client, provider_id: &str, models: Vec<Value>) {
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": provider_id,
+                    "displayName": "Fixture",
+                    "connection": {"driverKind": "openai-compatible", "baseUrl": "http://127.0.0.1:1/v1", "auth": {"type": "anonymous"}},
+                    "models": models,
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+}
+
 async fn start(
     fixture: Option<Arc<FixtureAdapter>>,
     prefix: &str,
@@ -974,8 +1091,50 @@ async fn start_with_copies(
         let family = family.clone();
         let provider = provider.clone();
         builder.plugin(move |_| Ok(Box::new(FixturePlugin(family.clone()))));
-        builder.plugin(move |_| Ok(Box::new(ProviderFixturePlugin(provider.clone()))));
+        builder.plugin(move |_| {
+            Ok(Box::new(ProviderFixturePlugin {
+                provider: PROVIDER,
+                adapter: provider.clone(),
+            }))
+        });
     })
+    .await
+}
+
+/// [`start_in`] with a family adapter and one binding copy per provider, so a
+/// candidate's own copy decides what it serves.
+async fn start_with_bindings(
+    home: std::path::PathBuf,
+    family: Arc<FixtureAdapter>,
+    providers: Vec<(&'static str, Arc<FixtureAdapter>)>,
+) -> RunningServer {
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("native")),
+        ..Default::default()
+    };
+    launch_with(
+        Arc::new(MockTools),
+        config,
+        Some(InstallOptions {
+            realtime: RealtimeLimits {
+                sessions: 64,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        move |builder| {
+            builder.plugin(move |_| Ok(Box::new(FixturePlugin(family.clone()))));
+            for (provider, adapter) in providers {
+                builder.plugin(move |_| {
+                    Ok(Box::new(ProviderFixturePlugin {
+                        provider,
+                        adapter: adapter.clone(),
+                    }))
+                });
+            }
+        },
+    )
     .await
 }
 
@@ -1378,6 +1537,44 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// An explicit target for a declared operation whose binding refuses it names
+/// the binding, not a configuration fact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_target_names_the_binding_that_declines_the_operation() {
+    let home = home("dm-target-declined");
+    let observed = Arc::new(OnceLock::new());
+    let probe = observed.clone();
+    let fixture = Arc::new(FixtureAdapter::default());
+    fixture.serve(&[("image-media", &["image.generate"])]);
+    let adapter = fixture.clone();
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("native")),
+        ..Default::default()
+    };
+    let server = launch_with(Arc::new(MockTools), config, None, move |builder| {
+        builder.plugin(move |_| Ok(Box::new(TargetProbe(probe.clone()))));
+        builder.plugin(move |_| Ok(Box::new(FixturePlugin(adapter.clone()))));
+    })
+    .await;
+    let ctx = observed.get().unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_provider_with(&mut client, vec![media("image-media", &["image.edit"])]).await;
+    assert_eq!(
+        resolve_target(
+            ctx,
+            json!({"category":"image", "operation":"edit", "model": model("image-media")})
+        )
+        .await,
+        json!({"status":"unavailable", "reasons":[
+            {"dimension":"adapter", "detail":"No available adapter serves the model"}]})
+    );
+    assert_eq!(fixture.submits(), 0, "a target read executes nothing");
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capabilities_and_configure_resolve_defaults_through_the_fixture_adapter() {
     let fixture = Arc::new(FixtureAdapter::default());
@@ -1721,10 +1918,10 @@ async fn a_declared_media_model_served_by_the_adapter_is_an_option() {
     );
     let edit = operation(&snapshot, "edit");
     assert_eq!(edit["available"], false);
-    assert_eq!(edit["reasons"][0]["dimension"], "adapter");
+    assert_eq!(edit["reasons"][0]["dimension"], "configuration");
     assert_eq!(
         operation(&snapshot, "enhance")["reasons"][0]["dimension"],
-        "adapter"
+        "configuration"
     );
     server.shutdown();
     server.join().await.unwrap();
@@ -3252,18 +3449,21 @@ async fn submission_boundaries_refuse_invalid_inputs() {
     .await;
     wait_terminal(&mut client, task["task_id"].as_str().unwrap()).await;
     let over = vec![0u8; 8 * 1024 * 1024 + 1];
-    let refused = client
-        .rpc(
-            "modality.task.submit",
-            json!({"category": "image", "operation": "generate", "params": {"prompt": "big"},
-                "files": [inline_file("big.png", "image/png", &over)]}),
-        )
-        .await;
-    assert_eq!(
-        app_error(&refused),
-        "invalid_input",
-        "one byte over the inline limit is refused: {refused}"
-    );
+    let task = submit_task(
+        &mut client,
+        json!({"category": "image", "operation": "generate", "params": {"prompt": "big"},
+            "files": [inline_file("big.png", "image/png", &over)]}),
+    )
+    .await;
+    assert_eq!(task["params"]["files"][0]["bytes"], over.len());
+    assert_eq!(task["params"]["files"][0]["sha256"], sha256(&over));
+    let done = wait_terminal(&mut client, task["task_id"].as_str().unwrap()).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let stored = home.join(format!(
+        "modality/tasks/{}/input/big.png",
+        task["task_id"].as_str().unwrap()
+    ));
+    assert_eq!(std::fs::read(&stored).unwrap(), over);
 
     let wrong_type = client
         .rpc(
@@ -3727,9 +3927,13 @@ async fn operations_that_are_not_tasks_answer_for_themselves() {
 /// A non-chat model that declares one realtime operation, and its transport
 /// unless `declared` is false.
 fn realtime_model(model_id: &str, operation: &str, declared: bool) -> Value {
+    realtime_model_on(model_id, operation, declared, "/realtime")
+}
+
+fn realtime_model_on(model_id: &str, operation: &str, declared: bool, path: &str) -> Value {
     let mut raw = json!({"modalityCapabilities": [format!("realtime.{operation}")]});
     if declared {
-        raw["realtime"] = json!({"protocol": "openai-realtime", "path": "/realtime"});
+        raw["realtime"] = json!({"protocol": "openai-realtime", "path": path});
     }
     json!({
         "modelId": model_id, "displayName": model_id, "status": "active",
@@ -4104,6 +4308,39 @@ async fn realtime_capabilities_name_the_unserved_operations() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// A specialized provider copy that serves no realtime operation leaves the
+/// declared model in the options, as the transport declarations say, while
+/// the operation reports that the adapter does not serve it (#2241).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_specialized_copy_that_serves_no_realtime_reports_the_adapter_reason() {
+    let family = Arc::new(FixtureAdapter::default());
+    family.serve(&[("family-voice", &["realtime.voice"])]);
+    let provider = Arc::new(FixtureAdapter::default());
+    provider.serve(&[]);
+    let home = home("dm-realtime-specialized");
+    let server = start_with_copies(home.clone(), family, provider).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_realtime_provider(&mut client, vec![realtime_model("voice", "voice", true)]).await;
+    let snapshot = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&snapshot);
+    let voice = operation_in(&snapshot, "realtime", "voice");
+    assert_eq!(
+        voice["options"],
+        json!([{"providerId": PROVIDER, "modelId": "voice", "available": false,
+            "reason": {"dimension": "adapter", "detail": "No available adapter serves the model"}}]),
+        "the declared model stays in the transport-driven list, unavailable for this binding: {voice}"
+    );
+    assert_eq!(voice["available"], false, "{voice}");
+    assert_eq!(voice["reasons"][0]["dimension"], "adapter");
+    assert_eq!(
+        voice["reasons"][0]["detail"],
+        "No available adapter serves realtime.voice"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_realtime_model_without_a_declaration_cannot_open() {
     let fixture = realtime_fixture();
@@ -4201,6 +4438,509 @@ async fn a_direct_realtime_session_passes_its_connection_through_and_expires() {
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The two provider ids a binding table uses. Each candidate gets its own
+/// provider copy, so one binding can decline or be unavailable while the other
+/// serves.
+const PROVIDER_LEFT: &str = "018ec73f-0000-7000-8000-0000000000d1";
+const PROVIDER_RIGHT: &str = "018ec73f-0000-7000-8000-0000000000d2";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Binding {
+    Serves,
+    Declines,
+    Offline,
+}
+
+impl Binding {
+    fn available(self) -> bool {
+        matches!(self, Self::Serves)
+    }
+    fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Serves => None,
+            Self::Declines => Some("adapter"),
+            Self::Offline => Some("runtime"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admission {
+    Task,
+    Realtime,
+}
+
+/// One operation family the table drives: its catalog ids and how a fixture
+/// binding expresses each state for it.
+#[derive(Clone, Copy)]
+struct Family {
+    category: &'static str,
+    operation: &'static str,
+    /// The operation a declining copy serves instead, when the category has
+    /// another one; without it the copy declares the category and serves
+    /// nothing for the candidate.
+    sibling: Option<&'static str>,
+    admission: Admission,
+}
+
+fn provider_of(index: usize) -> &'static str {
+    if index == 0 {
+        PROVIDER_LEFT
+    } else {
+        PROVIDER_RIGHT
+    }
+}
+
+fn model_of(index: usize) -> &'static str {
+    if index == 0 { "a" } else { "b" }
+}
+
+fn family_model(family: &Family, index: usize) -> Value {
+    match family.admission {
+        Admission::Realtime => realtime_model_on(
+            model_of(index),
+            family.operation,
+            true,
+            &format!("/realtime-{}", model_of(index)),
+        ),
+        Admission::Task => {
+            let declared = format!("{}.{}", family.category, family.operation);
+            media(model_of(index), &[declared.as_str()])
+        }
+    }
+}
+
+/// What the contract says one table row reports and resolves to.
+struct Expected {
+    available: bool,
+    reason: Option<&'static str>,
+    effective: Option<usize>,
+    default_available: Option<bool>,
+    default_reason: Option<&'static str>,
+    outcome: Result<usize, &'static str>,
+}
+
+fn expected(bindings: [Binding; 2], default: Option<usize>, admission: Admission) -> Expected {
+    let available = bindings.iter().any(|binding| binding.available());
+    let reason = if available {
+        None
+    } else if bindings
+        .iter()
+        .any(|binding| binding.reason() == Some("runtime"))
+    {
+        Some("runtime")
+    } else {
+        Some("adapter")
+    };
+    let effective = if !available {
+        None
+    } else {
+        match default {
+            Some(index) if bindings[index].available() => Some(index),
+            Some(_) => None,
+            None => bindings.iter().position(|binding| binding.available()),
+        }
+    };
+    let outcome = match admission {
+        Admission::Task if !available => Err("unavailable"),
+        Admission::Task => match default {
+            Some(index) if !bindings[index].available() => Err("default_unavailable"),
+            _ => Ok(effective.expect("an available operation resolves a model")),
+        },
+        Admission::Realtime => match default {
+            Some(index) if !bindings[index].available() => Err("default_unavailable"),
+            None if !available => Err("no_default_model"),
+            Some(index) => Ok(index),
+            None => Ok(effective.expect("an available operation resolves a model")),
+        },
+    };
+    Expected {
+        available,
+        reason,
+        effective,
+        default_available: default.map(|index| bindings[index].available()),
+        default_reason: default.and_then(|index| bindings[index].reason()),
+        outcome,
+    }
+}
+
+/// One family's table: two candidates with their own binding copies and one
+/// server, so a row changes what each binding serves rather than starting a
+/// process.
+struct BindingTable {
+    family: Family,
+    home: std::path::PathBuf,
+    server: RunningServer,
+    client: Client,
+    left: Arc<FixtureAdapter>,
+    right: Arc<FixtureAdapter>,
+    revision: String,
+}
+
+impl BindingTable {
+    async fn start(family: Family) -> Self {
+        let label = format!("dm-binding-{}-{}", family.category, family.operation);
+        let home = home(&label);
+        let left = Arc::new(FixtureAdapter::default());
+        let right = Arc::new(FixtureAdapter::default());
+        left.declare_categories(&[family.category]);
+        right.declare_categories(&[family.category]);
+        let server = start_with_bindings(
+            home.clone(),
+            Arc::new(FixtureAdapter::default()),
+            vec![
+                (PROVIDER_LEFT, left.clone()),
+                (PROVIDER_RIGHT, right.clone()),
+            ],
+        )
+        .await;
+        let mut client = Client::new_version(&server, false, 3).await;
+        create_provider_at(&mut client, PROVIDER_LEFT, vec![family_model(&family, 0)]).await;
+        create_provider_at(&mut client, PROVIDER_RIGHT, vec![family_model(&family, 1)]).await;
+        let initial = client.rpc("modality.capabilities", json!({})).await;
+        assert_ok(&initial);
+        Self {
+            family,
+            home,
+            server,
+            client,
+            left,
+            right,
+            revision: initial["result"]["revision"].as_str().unwrap().to_owned(),
+        }
+    }
+
+    fn binding(&self, index: usize) -> &FixtureAdapter {
+        if index == 0 { &self.left } else { &self.right }
+    }
+
+    fn apply(&self, bindings: [Binding; 2]) {
+        for (index, binding) in bindings.into_iter().enumerate() {
+            let adapter = self.binding(index);
+            let model = model_of(index);
+            let operation = format!("{}.{}", self.family.category, self.family.operation);
+            adapter.set_available(true);
+            match binding {
+                Binding::Serves => adapter.serve(&[(model, &[operation.as_str()])]),
+                Binding::Declines => match self.family.sibling {
+                    Some(sibling) => {
+                        let sibling = format!("{}.{}", self.family.category, sibling);
+                        adapter.serve(&[(model, &[sibling.as_str()])]);
+                    }
+                    None => adapter.serve(&[(model, &[])]),
+                },
+                Binding::Offline => {
+                    adapter.serve(&[(model, &[operation.as_str()])]);
+                    adapter.set_available(false);
+                }
+            }
+        }
+    }
+
+    /// Sets the saved default (or clears it) and returns the reply snapshot.
+    async fn default(&mut self, default: Option<usize>) -> Value {
+        let model = match default {
+            Some(index) => json!({"providerId": provider_of(index), "modelId": model_of(index)}),
+            None => Value::Null,
+        };
+        let reply = self
+            .client
+            .rpc(
+                "modality.configure",
+                json!({
+                    "expectedRevision": self.revision,
+                    "category": self.family.category,
+                    "operation": self.family.operation,
+                    "model": model
+                }),
+            )
+            .await;
+        assert_ok(&reply);
+        self.revision = reply["result"]["revision"].as_str().unwrap().to_owned();
+        reply
+    }
+
+    /// Runs one row: binding states, an optional saved default, then the
+    /// listing and the admission without an explicit model.
+    async fn run(&mut self, bindings: [Binding; 2], default: Option<usize>) {
+        let want = expected(bindings, default, self.family.admission);
+        self.apply(bindings);
+        let snapshot = self.default(default).await;
+        let options =
+            operation_in(&snapshot, self.family.category, self.family.operation)["options"]
+                .as_array()
+                .unwrap()
+                .clone();
+        assert_eq!(
+            options.len(),
+            2,
+            "{bindings:?} default={default:?}: {options:?}"
+        );
+        for (index, option) in options.iter().enumerate() {
+            assert_eq!(
+                option["providerId"],
+                provider_of(index),
+                "{bindings:?}: {option}"
+            );
+            assert_eq!(option["modelId"], model_of(index), "{bindings:?}: {option}");
+            assert_eq!(
+                option["available"],
+                bindings[index].available(),
+                "{bindings:?}: {option}"
+            );
+            match bindings[index].reason() {
+                None => assert!(option.get("reason").is_none(), "{option}"),
+                Some(dimension) => assert_eq!(
+                    option["reason"]["dimension"], dimension,
+                    "{bindings:?}: {option}"
+                ),
+            }
+        }
+        assert_listing(&snapshot, self.family, &want, bindings, default);
+        assert_admission(
+            &mut self.client,
+            self.family,
+            &want,
+            &self.left,
+            &self.right,
+        )
+        .await;
+    }
+
+    async fn finish(self) {
+        self.server.shutdown();
+        self.server.join().await.unwrap();
+        std::fs::remove_dir_all(self.home).unwrap();
+    }
+}
+
+fn assert_listing(
+    snapshot: &Value,
+    family: Family,
+    want: &Expected,
+    bindings: [Binding; 2],
+    default: Option<usize>,
+) {
+    let entry = operation_in(snapshot, family.category, family.operation);
+    assert_eq!(
+        entry["available"], want.available,
+        "{bindings:?} default={default:?}: {entry}"
+    );
+    match want.reason {
+        None => assert_eq!(entry["reasons"], json!([]), "{entry}"),
+        Some(dimension) => {
+            assert_eq!(
+                entry["reasons"].as_array().map(Vec::len),
+                Some(1),
+                "{entry}"
+            );
+            assert_eq!(entry["reasons"][0]["dimension"], dimension, "{entry}");
+        }
+    }
+    match want.effective {
+        None => assert!(entry["effective"].is_null(), "{entry}"),
+        Some(index) => {
+            assert_eq!(
+                entry["effective"]["providerId"],
+                provider_of(index),
+                "{entry}"
+            );
+            assert_eq!(entry["effective"]["modelId"], model_of(index), "{entry}");
+            assert_eq!(
+                entry["effective"]["source"],
+                if default.is_some() {
+                    "default"
+                } else {
+                    "automatic"
+                },
+                "{entry}"
+            );
+        }
+    }
+    match default {
+        None => assert!(entry["default"].is_null(), "{entry}"),
+        Some(index) => {
+            assert_eq!(
+                entry["default"]["providerId"],
+                provider_of(index),
+                "{entry}"
+            );
+            assert_eq!(entry["default"]["modelId"], model_of(index), "{entry}");
+            assert_eq!(
+                entry["default"]["available"],
+                want.default_available.unwrap(),
+                "{entry}"
+            );
+            match want.default_reason {
+                None => assert!(entry["default"].get("reason").is_none(), "{entry}"),
+                Some(dimension) => assert_eq!(
+                    entry["default"]["reason"]["dimension"], dimension,
+                    "{entry}"
+                ),
+            }
+        }
+    }
+}
+
+async fn assert_admission(
+    client: &mut Client,
+    family: Family,
+    want: &Expected,
+    left: &Arc<FixtureAdapter>,
+    right: &Arc<FixtureAdapter>,
+) {
+    match family.admission {
+        Admission::Task => {
+            let reply = client
+                .rpc(
+                    "modality.task.submit",
+                    json!({"category": family.category, "operation": family.operation,
+                        "params": {"prompt": "binding table"}}),
+                )
+                .await;
+            match want.outcome {
+                Ok(index) => {
+                    assert!(reply.get("error").is_none(), "{reply}");
+                    let task = &reply["result"]["task"];
+                    assert_eq!(
+                        task["executor"]["provider"]["providerId"],
+                        provider_of(index),
+                        "{reply}"
+                    );
+                    assert_eq!(
+                        task["executor"]["provider"]["modelId"],
+                        model_of(index),
+                        "{reply}"
+                    );
+                }
+                Err(code) => assert_eq!(app_error(&reply), code, "{reply}"),
+            }
+        }
+        Admission::Realtime => {
+            let reply = client
+                .rpc(
+                    "modality.realtime.open",
+                    json!({"operation": family.operation, "params": {}}),
+                )
+                .await;
+            match want.outcome {
+                Ok(index) => {
+                    assert!(reply.get("error").is_none(), "{reply}");
+                    assert_eq!(reply["result"]["transport"], "relay", "{reply}");
+                    let opened = if index == 0 {
+                        left.realtime_open()
+                    } else {
+                        right.realtime_open()
+                    };
+                    let path = format!("/realtime-{}", model_of(index));
+                    assert_eq!(
+                        opened.3.as_deref(),
+                        Some(path.as_str()),
+                        "the open selected {}",
+                        model_of(index)
+                    );
+                }
+                Err(code) => assert_eq!(app_error(&reply), code, "{reply}"),
+            }
+        }
+    }
+}
+
+/// Every realtime row: two candidates, each binding state pair, each saved
+/// default. The listing's available, reason dimension and effective model must
+/// agree with the open that names no model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn realtime_availability_follows_each_candidate_binding() {
+    let family = Family {
+        category: "realtime",
+        operation: "voice",
+        sibling: None,
+        admission: Admission::Realtime,
+    };
+    let mut table = BindingTable::start(family).await;
+    for left in [Binding::Serves, Binding::Declines, Binding::Offline] {
+        for right in [Binding::Serves, Binding::Declines, Binding::Offline] {
+            for default in [None, Some(0), Some(1)] {
+                table.run([left, right], default).await;
+            }
+        }
+    }
+    table.finish().await;
+}
+
+/// The image operation branch under the same table; `image.edit` names the
+/// candidate list per operation, and a declaring copy that serves `generate`
+/// alone is the live binding that declines it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_availability_follows_each_candidate_binding() {
+    let family = Family {
+        category: "image",
+        operation: "edit",
+        sibling: Some("generate"),
+        admission: Admission::Task,
+    };
+    let mut table = BindingTable::start(family).await;
+    for left in [Binding::Serves, Binding::Declines, Binding::Offline] {
+        for right in [Binding::Serves, Binding::Declines, Binding::Offline] {
+            for default in [None, Some(0), Some(1)] {
+                table.run([left, right], default).await;
+            }
+        }
+    }
+    table.finish().await;
+}
+
+/// The declared-operation branch every adapter-backed task family without its
+/// own arm shares; `video.generate` drives it in full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_task_family_follows_each_candidate_binding() {
+    let family = Family {
+        category: "video",
+        operation: "generate",
+        sibling: None,
+        admission: Admission::Task,
+    };
+    let mut table = BindingTable::start(family).await;
+    for left in [Binding::Serves, Binding::Declines, Binding::Offline] {
+        for right in [Binding::Serves, Binding::Declines, Binding::Offline] {
+            for default in [None, Some(0), Some(1)] {
+                table.run([left, right], default).await;
+            }
+        }
+    }
+    table.finish().await;
+}
+
+/// The remaining declared families reach the same branch through their own
+/// catalog ids and declaration parsing; the rows below pin that mapping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_declared_family_keeps_the_candidate_binding_rule() {
+    for (category, operation) in [
+        ("speech", "synthesize"),
+        ("speech", "transcribe"),
+        ("music", "generate"),
+        ("audio", "generate"),
+        ("asset", "generate"),
+        ("motion", "generate"),
+    ] {
+        let family = Family {
+            category,
+            operation,
+            sibling: None,
+            admission: Admission::Task,
+        };
+        let mut table = BindingTable::start(family).await;
+        for (bindings, default) in [
+            ([Binding::Declines, Binding::Serves], None),
+            ([Binding::Declines, Binding::Serves], Some(0)),
+            ([Binding::Offline, Binding::Serves], Some(1)),
+        ] {
+            table.run(bindings, default).await;
+        }
+        table.finish().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5041,6 +5781,13 @@ case "$name" in
     printf '%s' "$text" > "$artifacts/text.txt"
     printf '%s\n' '{"ok":true,"pageCount":3}'
     exit 0 ;;
+  huge.png)
+    text=$(yes a | tr -d '\n' | head -c 17000000)
+    printf '{"text":"%s","pageCount":1,"pages":[{"page":1,"text":"%s","width":10,"height":10,"regions":[]}]}' \
+      "$text" "$text" > "$artifacts/result.json"
+    printf '%s' "$text" > "$artifacts/text.txt"
+    printf '%s\n' '{"ok":true,"pageCount":1}'
+    exit 0 ;;
   fifo.png)
     mkfifo "$artifacts/result.json"
     printf '%s\n' '{"ok":true,"pageCount":1}'
@@ -5319,6 +6066,36 @@ async fn data_carries_at_most_one_mebibyte_of_page_text() {
     // The whole text is still in text.txt.
     let text = result_bytes(&mut client, &task_id, "text.txt", 1_048_576).await;
     assert_eq!(text.len(), 600_000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(not(target_os = "macos"), ignore = "expects a host with Apple Vision")]
+async fn a_result_document_above_sixteen_mebibytes_still_projects() {
+    let home = home("dm-ocr");
+    let helper = fake_helper(&home);
+    let server = start_with_helper(home, helper).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let task = submit_task(&mut client, ocr_submit("huge.png", "text")).await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let data = &done["result"]["data"];
+    assert_eq!(data["textTruncated"], true, "{data}");
+    assert_eq!(data["pages"][0]["page"], 1, "{data}");
+    assert!(
+        data["pages"][0].get("text").is_none(),
+        "a page above the text budget keeps its number without text: {data}"
+    );
+    let document = done["result"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["name"] == "result.json")
+        .expect("the task lists result.json");
+    assert!(
+        document["bytes"].as_u64().unwrap() > 16 * 1024 * 1024,
+        "{document}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5776,7 +6553,6 @@ async fn ocr_is_absent_when_the_build_starts_no_helper() {
 // test code. No plugin package, engine or downloaded file is involved.
 // ---------------------------------------------------------------------------
 
-use rutis::host::CtxHost;
 use rutis_bridge::session::{HostDispatch, Reply, Value as ServiceValue, host_key};
 
 const PP_OCR_MODEL: &str = "pp-ocr";
@@ -6938,6 +7714,830 @@ async fn browser_task_files_are_owned_and_chat_results_survive_task_retention() 
             .unwrap(),
         image
     );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The shipped batch script waits on the tasks it submitted, keeping each id
+/// with its destination: the shared queue would include other clients' work
+/// and miss this batch's tasks that already started.
+#[test]
+fn the_shipped_batch_waits_on_its_own_submissions() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let skill = std::fs::read_to_string(
+        root.join("../../runtime/plugins/modality/skills/modality/SKILL.md"),
+    )
+    .expect("the shipped Skill");
+    let script = skill
+        .match_indices("```bash")
+        .filter_map(|(start, marker)| skill[start + marker.len()..].split("```").next())
+        .find(|block| block.contains("--no-wait") && block.contains("inputs.tsv"))
+        .expect("the batch script");
+    let directory = std::env::temp_dir().join(format!("dm-batch-{}", uuid::Uuid::new_v4()));
+    let bin = directory.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("dimcode");
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+echo "$*" >> "$STUB_DIR/calls.log"
+case "$*" in
+  *"task list"*) echo "the shipped batch must not list the shared queue" >&2; exit 3 ;;
+esac
+if [ "$1" = "image" ]; then
+  count=$(cat "$STUB_DIR/count" 2>/dev/null || echo 0)
+  count=$((count + 1))
+  echo "$count" > "$STUB_DIR/count"
+  echo "mt_$count"
+  exit 0
+fi
+if [ "$1" = "modality" ] && [ "$2" = "task" ] && [ "$3" = "wait" ]; then
+  id="$4"
+  shift 4
+  out="."
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "--out" ]; then out="$2"; shift 2; continue; fi
+    shift
+  done
+  mkdir -p "$out"
+  printf '%s\n' "$id" > "$out/result.txt"
+  exit 0
+fi
+echo "unexpected call: $*" >&2
+exit 4
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        directory.join("inputs.tsv"),
+        "a boat\tin-1.png\nsecond\tin-2.png\n",
+    )
+    .unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .current_dir(&directory)
+        .env("PATH", path)
+        .env("STUB_DIR", &directory)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let pairs = std::fs::read_to_string(directory.join("tasks.tsv")).unwrap();
+    assert_eq!(pairs, "mt_1\tout/in-1\nmt_2\tout/in-2\n", "{pairs}");
+    for (id, out) in [("mt_1", "in-1"), ("mt_2", "in-2")] {
+        assert_eq!(
+            std::fs::read_to_string(directory.join(format!("out/{out}/result.txt"))).unwrap(),
+            format!("{id}\n"),
+            "the {out} row keeps its own result"
+        );
+    }
+    let calls = std::fs::read_to_string(directory.join("calls.log")).unwrap();
+    assert!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("image "))
+            .count()
+            == 2,
+        "{calls}"
+    );
+    for id in ["mt_1", "mt_2"] {
+        assert!(
+            calls.lines().any(|line| line
+                == format!(
+                    "modality task wait {id} --out out/in-{}",
+                    id.trim_start_matches("mt_")
+                )),
+            "{id} is waited on with its own destination: {calls}"
+        );
+    }
+    assert!(
+        !calls.contains("task list"),
+        "the batch waits on its own submissions: {calls}"
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A result larger than one page reads back byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_read_across_pages_matches_the_file() {
+    let bytes = vec![b'x'; 150_000];
+    let fixture = Arc::new(FixtureAdapter::default());
+    let behavior = Behavior {
+        files: vec![("out.bin".into(), "image/png".into(), bytes.clone())],
+        ..Default::default()
+    };
+    fixture.set_behavior(behavior);
+    let (server, _home) = start(Some(fixture), "dm-result-pages").await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let task = submit_task(
+        &mut client,
+        json!({
+            "category": "image", "operation": "generate",
+            "params": {"prompt": "a cat"},
+            "files": [inline_file("in.png", "image/png", b"inline image")],
+            "client_task_id": "pages-1"
+        }),
+    )
+    .await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+
+    let mut offset = 0u64;
+    let mut data = Vec::new();
+    loop {
+        let reply = client
+            .rpc(
+                "modality.task.result",
+                json!({"task_id": task_id, "name": "out.bin", "offset": offset, "length": 100_000}),
+            )
+            .await;
+        assert_ok(&reply);
+        let chunk = STANDARD
+            .decode(reply["result"]["data_base64"].as_str().unwrap())
+            .unwrap();
+        assert!(
+            !chunk.is_empty() || reply["result"]["eof"] == true,
+            "a page before the end carries bytes: {reply}"
+        );
+        offset += chunk.len() as u64;
+        data.extend(chunk);
+        if reply["result"]["eof"] == true {
+            break;
+        }
+    }
+    assert_eq!(data, bytes);
+}
+
+/// A recorded result file that shrank on disk ends at its real tail instead
+/// of reporting the recorded size with more to come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_read_of_a_shortened_file_ends_at_the_real_tail() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let (server, home) = start(Some(fixture), "dm-result-short").await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let task = submit_task(
+        &mut client,
+        json!({
+            "category": "image", "operation": "generate",
+            "params": {"prompt": "a cat"},
+            "files": [inline_file("in.png", "image/png", b"inline image")],
+            "client_task_id": "short-1"
+        }),
+    )
+    .await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let path = home.join(format!("modality/tasks/{task_id}/result/out.bin"));
+    std::fs::write(&path, b"fixt!").unwrap();
+
+    let first = client
+        .rpc(
+            "modality.task.result",
+            json!({"task_id": task_id, "name": "out.bin", "offset": 0, "length": 100}),
+        )
+        .await;
+    assert_ok(&first);
+    assert_eq!(
+        STANDARD
+            .decode(first["result"]["data_base64"].as_str().unwrap())
+            .unwrap(),
+        b"fixt!",
+        "the shortened file answers its remaining bytes"
+    );
+    assert_eq!(
+        first["result"]["eof"], true,
+        "the real tail is the end of the file: {first}"
+    );
+
+    for offset in [5, 6] {
+        let reply = client
+            .rpc(
+                "modality.task.result",
+                json!({"task_id": task_id, "name": "out.bin", "offset": offset, "length": 10}),
+            )
+            .await;
+        assert_ok(&reply);
+        assert_eq!(
+            STANDARD
+                .decode(reply["result"]["data_base64"].as_str().unwrap())
+                .unwrap(),
+            b"",
+            "offset {offset} is at or beyond the real tail"
+        );
+        assert_eq!(
+            reply["result"]["eof"], true,
+            "offset {offset} is at or beyond the real tail: {reply}"
+        );
+    }
+}
+
+/// A recorded result file that is gone reads as not found even when the
+/// request would not enter the page loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_read_of_a_missing_file_is_not_found_even_without_a_page() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let (server, home) = start(Some(fixture), "dm-result-missing").await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let task = submit_task(
+        &mut client,
+        json!({
+            "category": "image", "operation": "generate",
+            "params": {"prompt": "a cat"},
+            "files": [inline_file("in.png", "image/png", b"inline image")],
+            "client_task_id": "missing-1"
+        }),
+    )
+    .await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let path = home.join(format!("modality/tasks/{task_id}/result/out.bin"));
+    std::fs::remove_file(&path).unwrap();
+
+    for (offset, length) in [(0, 0), (0, 1)] {
+        let reply = client
+            .rpc(
+                "modality.task.result",
+                json!({"task_id": task_id, "name": "out.bin", "offset": offset, "length": length}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&reply),
+            "not_found",
+            "offset {offset}, length {length}: {reply}"
+        );
+    }
+}
+
+/// A recorded result file that is gone reads as not found even when the
+/// request starts at the recorded end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_read_of_a_missing_file_at_the_record_end_is_not_found() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let (server, home) = start(Some(fixture), "dm-result-missing-end").await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let task = submit_task(
+        &mut client,
+        json!({
+            "category": "image", "operation": "generate",
+            "params": {"prompt": "a cat"},
+            "files": [inline_file("in.png", "image/png", b"inline image")],
+            "client_task_id": "missing-end-1"
+        }),
+    )
+    .await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let path = home.join(format!("modality/tasks/{task_id}/result/out.bin"));
+    std::fs::remove_file(&path).unwrap();
+    let end = done["result"]["files"][0]["bytes"].as_u64().unwrap();
+    let reply = client
+        .rpc(
+            "modality.task.result",
+            json!({"task_id": task_id, "name": "out.bin", "offset": end, "length": 1}),
+        )
+        .await;
+    assert_eq!(
+        app_error(&reply),
+        "not_found",
+        "offset {end}, length 1: {reply}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The submission budget (#1878): every input shares one 100 MiB of raw bytes.
+// ---------------------------------------------------------------------------
+
+fn budget_home(prefix: &str) -> std::path::PathBuf {
+    let home = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    home
+}
+
+fn never_cancelled() -> CancelledFn {
+    Arc::new(|| Box::pin(std::future::pending::<Result<(), rutis::Error>>()))
+}
+
+fn task_submission(files: Vec<TaskInput>) -> TaskSubmit {
+    TaskSubmit {
+        category: "image".to_owned(),
+        operation: "generate".to_owned(),
+        params: json!({"prompt": "budget"}),
+        files,
+        model: None,
+        node: None,
+        client_task_id: None,
+    }
+}
+
+fn inline_input(name: &str, media_type: &str, data_base64: String) -> TaskInput {
+    TaskInput {
+        name: name.to_owned(),
+        media_type: media_type.to_owned(),
+        data_base64: Some(data_base64),
+        node_path: None,
+    }
+}
+
+fn path_input(name: &str, media_type: &str, path: &std::path::Path) -> TaskInput {
+    TaskInput {
+        name: name.to_owned(),
+        media_type: media_type.to_owned(),
+        data_base64: None,
+        node_path: Some(path.to_string_lossy().into_owned()),
+    }
+}
+
+fn file_digest(path: &std::path::Path) -> (u64, String) {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).unwrap();
+    let digest = dim_modality::task::Digest::default();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).unwrap();
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    (digest.bytes(), digest.sha256())
+}
+
+fn repeat_digest(byte: u8, bytes: u64) -> String {
+    let digest = dim_modality::task::Digest::default();
+    let chunk = vec![byte; 64 * 1024];
+    let mut left = bytes;
+    while left > 0 {
+        let take = left.min(chunk.len() as u64) as usize;
+        digest.update(&chunk[..take]);
+        left -= take as u64;
+    }
+    digest.sha256()
+}
+
+fn task_dirs(tasks: &std::path::Path) -> usize {
+    std::fs::read_dir(tasks)
+        .map(|entries| entries.count())
+        .unwrap_or(0)
+}
+
+fn padded_request(request: String, size: usize) -> String {
+    assert!(request.len() <= size, "{} exceeds {size}", request.len());
+    let mut text = request;
+    text.extend(std::iter::repeat_n(' ', size - text.len()));
+    text
+}
+
+async fn task_count(client: &mut Client) -> usize {
+    let reply = client.rpc("modality.task.list", json!({})).await;
+    assert_ok(&reply);
+    reply["result"]["tasks"].as_array().unwrap().len()
+}
+
+async fn frame_submit(id: u64) -> String {
+    json!({"jsonrpc":"2.0","id":id,"method":"modality.task.submit","params":{
+        "category":"image","operation":"generate","params":{"prompt":"frame"},
+        "files":[{"name":"tiny.png","media_type":"image/png","data_base64":STANDARD.encode(b"frame")}]}})
+    .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_in_process_submission_shares_the_one_hundred_mib_budget() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let home = budget_home("dm-inline-budget");
+    let server = start_in(home.clone(), Some(fixture.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let tasks = server
+        .service::<ModalityTasks>()
+        .expect("the modalityTasks service");
+    let ctx = Ctx::root().unwrap();
+
+    let accepted = 8 * 1024 * 1024 + 1;
+    let reply = tasks
+        .submit(
+            &ctx,
+            task_submission(vec![inline_input(
+                "big.png",
+                "image/png",
+                STANDARD.encode(vec![0u8; accepted]),
+            )]),
+            never_cancelled(),
+        )
+        .await
+        .expect("8 MiB + 1 inline bytes are accepted");
+    assert_eq!(reply.task.params["files"][0]["bytes"], accepted as u64);
+    assert_eq!(
+        reply.task.params["files"][0]["sha256"],
+        repeat_digest(0, accepted as u64)
+    );
+    let done = wait_terminal(&mut client, &reply.task.task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let stored = home.join(format!(
+        "modality/tasks/{}/input/big.png",
+        reply.task.task_id
+    ));
+    assert_eq!(file_digest(&stored).0, accepted as u64);
+
+    let budget = 100 * 1024 * 1024usize;
+    let expected = repeat_digest(0, budget as u64);
+    let reply = tasks
+        .submit(
+            &ctx,
+            task_submission(vec![inline_input(
+                "full.png",
+                "image/png",
+                STANDARD.encode(vec![0u8; budget]),
+            )]),
+            never_cancelled(),
+        )
+        .await
+        .expect("exactly 100 MiB inline bytes are accepted");
+    assert_eq!(reply.task.params["files"][0]["bytes"], budget as u64);
+    assert_eq!(reply.task.params["files"][0]["sha256"], expected);
+    let done = wait_terminal(&mut client, &reply.task.task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let stored = home.join(format!(
+        "modality/tasks/{}/input/full.png",
+        reply.task.task_id
+    ));
+    assert_eq!(file_digest(&stored), (budget as u64, expected));
+
+    let tasks_dir = home.join("modality/tasks");
+    let before = task_dirs(&tasks_dir);
+    let refused = tasks
+        .submit(
+            &ctx,
+            task_submission(vec![inline_input(
+                "over.png",
+                "image/png",
+                STANDARD.encode(vec![0u8; budget + 1]),
+            )]),
+            never_cancelled(),
+        )
+        .await
+        .expect_err("100 MiB + 1 is refused");
+    assert_eq!(refused.code(), "invalid_input", "{refused}");
+    assert_eq!(
+        task_dirs(&tasks_dir),
+        before,
+        "an over-budget inline input creates no task directory"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_and_invalid_inputs_share_the_one_submission_budget() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let home = budget_home("dm-mixed-budget");
+    let server = start_in(home.clone(), Some(fixture.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let tasks = server
+        .service::<ModalityTasks>()
+        .expect("the modalityTasks service");
+    let ctx = Ctx::root().unwrap();
+
+    let half = 50 * 1024 * 1024usize;
+    let node = home.join("half.bin");
+    std::fs::File::create(&node)
+        .unwrap()
+        .set_len(half as u64)
+        .unwrap();
+    let inline = || inline_input("half.png", "image/png", STANDARD.encode(vec![0u8; half]));
+    let by_path = || path_input("half.bin", "image/png", &node);
+
+    for files in [vec![inline(), by_path()], vec![by_path(), inline()]] {
+        let reply = tasks
+            .submit(&ctx, task_submission(files), never_cancelled())
+            .await
+            .expect("100 MiB across inline and node_path is accepted");
+        let done = wait_terminal(&mut client, &reply.task.task_id).await;
+        assert_eq!(state_of(&done), "succeeded", "{done}");
+    }
+
+    let over = home.join("half-over.bin");
+    std::fs::File::create(&over)
+        .unwrap()
+        .set_len(half as u64 + 1)
+        .unwrap();
+    let tasks_dir = home.join("modality/tasks");
+    let before = task_dirs(&tasks_dir);
+    for files in [
+        vec![inline(), path_input("half-over.bin", "image/png", &over)],
+        vec![path_input("half-over.bin", "image/png", &over), inline()],
+    ] {
+        let refused = tasks
+            .submit(&ctx, task_submission(files), never_cancelled())
+            .await
+            .expect_err("100 MiB + 1 is refused");
+        assert_eq!(refused.code(), "invalid_input", "{refused}");
+        assert_eq!(
+            task_dirs(&tasks_dir),
+            before,
+            "the refused file differs with the order, the category and the leftovers do not"
+        );
+    }
+
+    let middle = format!("{}!{}", "A".repeat(90_000), "AAA");
+    assert!(
+        middle.len().is_multiple_of(4),
+        "a mid-stream invalid symbol keeps the length aligned"
+    );
+    for files in [
+        vec![inline_input("bad.png", "image/png", "AAA!".into())],
+        vec![
+            inline_input("good.png", "image/png", STANDARD.encode(b"good")),
+            inline_input("bad.png", "image/png", "AAA!".into()),
+        ],
+        vec![
+            inline_input("good.png", "image/png", STANDARD.encode(b"good")),
+            inline_input("bad.png", "image/png", middle),
+        ],
+    ] {
+        let refused = tasks
+            .submit(&ctx, task_submission(files), never_cancelled())
+            .await
+            .expect_err("invalid base64 is refused");
+        assert_eq!(refused.code(), "invalid_input", "{refused}");
+        assert_eq!(
+            task_dirs(&tasks_dir),
+            before,
+            "a failed import leaves no task directory"
+        );
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn management_submissions_at_the_message_frame_boundary() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let home = budget_home("dm-frame-ndjson");
+    let server = start_in(home.clone(), Some(fixture.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+
+    let accepted = 8 * 1024 * 1024 + 1;
+    let big = vec![0u8; accepted];
+    let task = submit_task(
+        &mut client,
+        json!({"category":"image","operation":"generate","params":{"prompt":"frame"},
+            "files":[inline_file("big.png","image/png",&big)]}),
+    )
+    .await;
+    assert_eq!(task["params"]["files"][0]["bytes"], accepted);
+    assert_eq!(task["params"]["files"][0]["sha256"], sha256(&big));
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let stored = home.join(format!("modality/tasks/{task_id}/input/big.png"));
+    assert_eq!(file_digest(&stored).0, accepted as u64);
+
+    let submits = fixture.submits();
+    let limit = 16 * 1024 * 1024;
+    let at = padded_request(frame_submit(9001).await, limit);
+    assert_eq!(at.len(), limit);
+    client.raw_text(at).await;
+    let reply = client.response(9001).await;
+    let task_id = reply["result"]["task"]["task_id"]
+        .as_str()
+        .expect("the request at the frame limit is dispatched")
+        .to_owned();
+    assert_eq!(
+        state_of(&wait_terminal(&mut client, &task_id).await),
+        "succeeded"
+    );
+    assert_eq!(
+        fixture.submits(),
+        submits + 1,
+        "the request at the frame limit reaches the adapter"
+    );
+
+    let tasks_before = task_count(&mut client).await;
+    let over = padded_request(frame_submit(9002).await, limit + 1);
+    client.raw_text(over).await;
+    assert!(
+        client.next_message().await.is_none(),
+        "one byte over the frame closes the transport without a reply"
+    );
+    let mut observer = Client::new_version(&server, false, 3).await;
+    assert_eq!(
+        task_count(&mut observer).await,
+        tasks_before,
+        "the request over the frame creates no task"
+    );
+    assert_eq!(
+        fixture.submits(),
+        submits + 1,
+        "the request over the frame calls no adapter"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A bare WebSocket is not a protected local transport, so the management
+/// surface refuses a submission there; its frame boundary is
+/// `transport_limits::boundary_frames_and_oversized_frames_on_both_transports`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bare_websocket_refuses_a_management_submission() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let home = budget_home("dm-frame-ws");
+    let server = start_in(home.clone(), Some(fixture.clone())).await;
+    let mut client = Client::new_version(&server, true, 3).await;
+    let tasks = home.join("modality/tasks");
+    let before = task_dirs(&tasks);
+
+    let big = vec![0u8; 8 * 1024 * 1024 + 1];
+    let refused = client
+        .rpc(
+            "modality.task.submit",
+            json!({"category":"image","operation":"generate","params":{"prompt":"frame"},
+                "files":[inline_file("big.png","image/png",&big)]}),
+        )
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "local_transport_required",
+        "the bare WebSocket is refused at the entry: {refused}"
+    );
+    assert_eq!(task_dirs(&tasks), before, "the refusal creates no task");
+    assert_eq!(fixture.submits(), 0, "the refusal calls no adapter");
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_uploads_use_the_one_submission_budget() {
+    async fn http(
+        address: &str,
+        path: &str,
+        content_type: &str,
+        cookie: &str,
+        body: &str,
+    ) -> (u16, String, String) {
+        use tokio::io::AsyncReadExt;
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nCookie: {cookie}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.unwrap();
+        let response = String::from_utf8(bytes).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        (
+            head.split(' ').nth(1).unwrap().parse().unwrap(),
+            head.into(),
+            body.into(),
+        )
+    }
+    fn multipart(size: usize) -> String {
+        let request = json!({"category":"image","operation":"generate","params":{"prompt":"web"}})
+            .to_string();
+        let mut body = String::with_capacity(size + 512);
+        body.push_str("--files\r\nContent-Disposition: form-data; name=\"request\"\r\n\r\n");
+        body.push_str(&request);
+        body.push_str("\r\n--files\r\nContent-Disposition: form-data; name=\"file\"; filename=\"input.png\"\r\nContent-Type: image/png\r\n\r\n");
+        let chunk = "x".repeat(64 * 1024);
+        let mut left = size;
+        while left >= chunk.len() {
+            body.push_str(&chunk);
+            left -= chunk.len();
+        }
+        body.push_str(&"x".repeat(left));
+        body.push_str("\r\n--files--\r\n");
+        body
+    }
+
+    let home = budget_home("dm-web-budget");
+    let assets = home.join("web");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(
+        assets.join("index.html"),
+        "<!doctype html><title>Dim</title>",
+    )
+    .unwrap();
+    std::fs::write(
+        assets.join("dimcode-web.json"),
+        r#"{"version":"0.0.1","protocolVersion":4,"sourceCommit":"fixture"}"#,
+    )
+    .unwrap();
+    let fixture = Arc::new(FixtureAdapter::default());
+    let server = launch_with(
+        Arc::new(MockTools),
+        ServerConfig {
+            product_home: Some(home.clone()),
+            target_home: Some(home.join("native")),
+            web_assets: Some(assets),
+            ..Default::default()
+        },
+        None,
+        |builder| {
+            let fixture = fixture.clone();
+            builder.plugin(move |_| Ok(Box::new(FixturePlugin(fixture.clone()))));
+        },
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
+    let opened = client.rpc("web.open", json!({"port":0})).await;
+    assert_ok(&opened);
+    let address = opened["result"]["address"].as_str().unwrap().to_owned();
+    let token = opened["result"]["url"]
+        .as_str()
+        .unwrap()
+        .split_once("#bootstrap=")
+        .unwrap()
+        .1
+        .to_owned();
+    let (status, head, _) = http(
+        &address,
+        "/api/auth/exchange",
+        "application/json",
+        "",
+        &json!({"token":token}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 204);
+    let cookie = head
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    for size in [8 * 1024 * 1024 + 1usize, 100 * 1024 * 1024] {
+        let (status, _, body) = http(
+            &address,
+            "/api/modality/tasks",
+            "multipart/form-data; boundary=files",
+            &cookie,
+            &multipart(size),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let submitted: Value = serde_json::from_str(&body).unwrap();
+        let task_id = submitted["task"]["task_id"].as_str().unwrap().to_owned();
+        let done = wait_terminal(&mut client, &task_id).await;
+        assert_eq!(state_of(&done), "succeeded", "{done}");
+        let expected = repeat_digest(b'x', size as u64);
+        assert_eq!(done["params"]["files"][0]["bytes"], size);
+        assert_eq!(done["params"]["files"][0]["sha256"], expected);
+        let stored = home.join(format!("modality/tasks/{task_id}/input/input.png"));
+        assert_eq!(file_digest(&stored), (size as u64, expected));
+    }
+
+    let before = task_count(&mut client).await;
+    let over = 100 * 1024 * 1024 + 1;
+    let (status, _, body) = http(
+        &address,
+        "/api/modality/tasks",
+        "multipart/form-data; boundary=files",
+        &cookie,
+        &multipart(over),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("Task inputs exceed 100 MiB"), "{body}");
+    assert_eq!(
+        task_count(&mut client).await,
+        before,
+        "an over-budget upload creates no task"
+    );
+
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

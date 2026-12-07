@@ -6,6 +6,10 @@ pub type Result<T> = std::result::Result<T, AgentError>;
 pub enum AgentError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    /// The resource is still in use: an association, a workspace, or a path
+    /// another operation is changing now.
+    #[error("{0} is in use")]
+    InUse(String),
     #[error("{0} is closed")]
     Closed(String),
     #[error("unknown branch: {0}")]
@@ -25,6 +29,9 @@ pub enum AgentError {
     },
     #[error("storage: {0}")]
     Storage(String),
+    /// The backend reported contention. Only the caller knows whether retrying is safe.
+    #[error("storage: {0}")]
+    StorageBusy(String),
     /// A write was accepted, but its publication or required outcome was not
     /// confirmed. Callers must reconcile committed state before retrying.
     #[error("{0}")]
@@ -83,7 +90,7 @@ pub enum SessionFault {
 impl From<AgentError> for SessionFault {
     fn from(error: AgentError) -> Self {
         match error {
-            AgentError::InvalidInput(value) => Self::InvalidInput(value),
+            AgentError::InvalidInput(value) | AgentError::InUse(value) => Self::InvalidInput(value),
             AgentError::Closed(value) => Self::Closed(value),
             AgentError::UnknownBranch(value) => Self::UnknownBranch(value),
             AgentError::BranchEnded(value) => Self::BranchEnded(value),
@@ -91,7 +98,7 @@ impl From<AgentError> for SessionFault {
             AgentError::BranchRefused { refusal, message } => {
                 Self::BranchRefused { refusal, message }
             }
-            AgentError::Storage(value) => Self::Storage(value),
+            AgentError::Storage(value) | AgentError::StorageBusy(value) => Self::Storage(value),
             AgentError::PublicationUnknown(value) => Self::PublicationUnknown(value),
             AgentError::Build(value) => Self::Build(value),
             AgentError::Cancelled(value) => Self::Cancelled(value),
@@ -178,6 +185,10 @@ impl BranchRefusal {
 }
 
 impl AgentError {
+    pub(crate) fn is_storage(&self) -> bool {
+        matches!(self, Self::Storage(_) | Self::StorageBusy(_))
+    }
+
     /// The tree's refusal of an operation on a line.
     pub fn refused(refusal: BranchRefusal, message: impl Into<String>) -> Self {
         Self::BranchRefused {

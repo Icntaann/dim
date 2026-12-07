@@ -300,8 +300,11 @@ async fn obsolete_queue_nodes_do_not_override_current_business_facts() {
                 .queued,
             0
         );
-        let kept = store.read(&key(&id, "main"), end..=end).await.unwrap();
-        assert_eq!(kept[0].event.kind.key(), "input-queue/recovered");
+        let kept =
+            dim_agent_runtime::testing::store_events(store.as_ref(), &key(&id, "main"), end..=end)
+                .await
+                .unwrap();
+        assert_eq!(kept[0].kind.key(), "input-queue/recovered");
         agent.close().await.unwrap();
         store.close().await.unwrap();
         db.close().await.unwrap();
@@ -356,7 +359,10 @@ async fn queue_decisions_commit_and_resume_once_after_a_failed_commit() {
         .await
         .unwrap();
     let head = store.head(&key(&id, "main")).await.unwrap();
-    let records = store.read(&key(&id, "main"), 1..=head).await.unwrap();
+    let records =
+        dim_agent_runtime::testing::store_records(store.as_ref(), &key(&id, "main"), 1..=head)
+            .await
+            .unwrap();
     let applied: Vec<_> = records
         .iter()
         .filter(|record| {
@@ -477,11 +483,14 @@ async fn obsolete_queue_result_versions_do_not_control_recovery() {
             .queued,
         0
     );
-    let records = store
-        .read(&key(&id, "main"), head + 1..=head + 1)
-        .await
-        .unwrap();
-    assert_eq!(records[0].event.sequence, head + 1);
+    let events = dim_agent_runtime::testing::store_events(
+        store.as_ref(),
+        &key(&id, "main"),
+        head + 1..=head + 1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(events[0].sequence, head + 1);
     agent.close().await.unwrap();
     store.close().await.unwrap();
     db.close().await.unwrap();

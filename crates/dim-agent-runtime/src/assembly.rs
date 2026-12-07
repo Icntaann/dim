@@ -1494,7 +1494,9 @@ impl TimelineFactory {
                 tokio::time::timeout(self.startup_timeout(), parent.assembly.store.head(&key));
             let sequence = tokio::select! {
                 result = head =>
-                    result.map_err(|_| AgentError::Build("branch opening timed out".into()))??,
+                    result.map_err(|_| {
+                        AgentError::Build("branch opening timed out during head read".into())
+                    })??,
                 _ = cancel.cancelled() => {
                     return Err(AgentError::Cancelled("branch creation".into()).into());
                 }
@@ -2034,12 +2036,7 @@ pub(crate) async fn build_session(
         // (#1955).
         let failure = match (initialize, owner.activity.faults().failure()) {
             (Ok(()), recorded) => recorded,
-            (Err(error), Some(fault))
-                if matches!(fault, AgentError::Storage(_))
-                    || !matches!(error, AgentError::Storage(_)) =>
-            {
-                Some(fault)
-            }
+            (Err(error), Some(fault)) if fault.is_storage() || !error.is_storage() => Some(fault),
             (Err(error), _) => Some(error),
         };
         if let Some(error) = failure {

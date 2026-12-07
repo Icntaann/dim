@@ -18,6 +18,7 @@ fn file(root: &Path) -> PathBuf {
 /// ([#2127](https://github.com/arcships/dim/issues/2127)).
 fn calls(root: &Path, services: &str) -> Result<String> {
     let unroutable = unroutable(root)?;
+    let exported = exported_services(services);
     let declared: Vec<&str> = services
         .lines()
         .filter_map(|line| {
@@ -34,7 +35,11 @@ fn calls(root: &Path, services: &str) -> Result<String> {
         if unroutable.contains(&name) || name == "sessionScope" {
             continue;
         }
-        let Some(ty) = declared.iter().find(|ty| catalog_name(ty) == name).copied() else {
+        let Some(ty) = exported
+            .get(name.as_str())
+            .copied()
+            .or_else(|| declared.iter().find(|ty| catalog_name(ty) == name).copied())
+        else {
             continue;
         };
         match group.as_str() {
@@ -111,8 +116,31 @@ fn calls(root: &Path, services: &str) -> Result<String> {
     text += "\n/** A call through Agents: a Session's face, or one of its lines' faces. A Session\n * face takes no `lineId`. */\nexport type SessionsCall =\n  | Call<LineFaces, { sessionId: string; lineId: string }>\n  | Call<SessionFaces, { sessionId: string; lineId?: never }>\n";
     text += "\n/** The reply of one call: the target method's own return type. */\nexport type ReplyOf<C> = C extends { service: infer S; method: infer M }\n  ? S extends keyof (LineFaces & SessionFaces)\n    ? M extends keyof (LineFaces & SessionFaces)[S]\n      ? Awaited<\n          (LineFaces & SessionFaces)[S][M] extends (...args: never[]) => infer R ? R : never\n        >\n      : never\n    : never\n  : never\n";
     text += "\n/** What a routed call answers: a method that replies nothing reaches the caller as `null`, while a direct call to it returns `undefined`. */\nexport type RoutedReply<C> = ReplyOf<C> extends void ? null : ReplyOf<C>\n";
-    text += "\n/** A Session's own faces, typed per operation: `service` and `method` choose the reply. */\nexport interface SessionScope {\n  call<C extends SessionCall>(call: C): Promise<RoutedReply<C>>\n  lineCall<C extends LineCall>(call: C): Promise<RoutedReply<C>>\n}\n";
+    text += "\n/** A Session's own faces, typed per operation: `service` and `method` choose the reply. */\nexport interface SessionScope {\n  call<C extends SessionCall>(call: C): Promise<RoutedReply<C>>\n  lineCall<C extends LineCall>(call: C): Promise<RoutedReply<C>>\n  keep<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>): Promise<T>\n  keep(work: () => void | Promise<void>): Promise<null>\n}\n";
     Ok(text)
+}
+
+/// Service catalog names mapped to their exported TypeScript interface names
+/// from the generated `Services` interface.
+fn exported_services(services: &str) -> std::collections::BTreeMap<&str, &str> {
+    let mut map = std::collections::BTreeMap::new();
+    let Some(start) = services.find("export interface Services {") else {
+        return map;
+    };
+    for line in services[start..].lines().skip(1) {
+        let line = line.trim();
+        if line == "}" {
+            break;
+        }
+        if let Some((name, ty)) = line.split_once(':') {
+            let name = name.trim();
+            let ty = ty.trim();
+            if !name.is_empty() && !ty.is_empty() {
+                map.insert(name, ty);
+            }
+        }
+    }
+    map
 }
 
 /// The catalog name and group of every service the workspaces' crates
@@ -404,7 +432,7 @@ fn service_blocks(items: &[syn::Item], found: &mut Vec<(String, String)>) {
                 }
             }
             syn::Item::Impl(block) if block.attrs.iter().any(is_service) => {
-                let service = type_name(&block.self_ty);
+                let service = service_name(block);
                 for item in &block.items {
                     let syn::ImplItem::Fn(function) = item else {
                         continue;
@@ -423,10 +451,7 @@ fn service_blocks(items: &[syn::Item], found: &mut Vec<(String, String)>) {
                         carries_lifecycle(&typed.ty)
                     });
                     if carried {
-                        found.push((
-                            catalog_name(&service),
-                            camel(&function.sig.ident.to_string()),
-                        ));
+                        found.push((service.clone(), camel(&function.sig.ident.to_string())));
                     }
                 }
             }
@@ -472,14 +497,17 @@ fn carries_lifecycle(ty: &syn::Type) -> bool {
 
 /// Whether the file declares `method` on `service`'s interface.
 fn declares_method(services: &str, service: &str, method: &str) -> bool {
-    let typed = services
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("export interface ")
-                .or_else(|| line.strip_prefix("export type "))
-                .and_then(|rest| rest.split([' ', '<', '{', '=']).next())
-        })
-        .find(|ty| catalog_name(ty) == service);
+    let exported = exported_services(services);
+    let typed = exported.get(service).copied().or_else(|| {
+        services
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("export interface ")
+                    .or_else(|| line.strip_prefix("export type "))
+                    .and_then(|rest| rest.split([' ', '<', '{', '=']).next())
+            })
+            .find(|ty| catalog_name(ty) == service)
+    });
     let Some(typed) = typed else {
         return false;
     };
@@ -491,6 +519,28 @@ fn declares_method(services: &str, service: &str, method: &str) -> bool {
         .lines()
         .take_while(|line| *line != "}")
         .any(|line| line.trim_start().starts_with(&format!("{method}(")))
+}
+
+/// The catalog name of a `#[rutis::service]` impl block: the explicit
+/// `name = "..."` argument when set, else the camelCased Rust type name.
+fn service_name(block: &syn::ItemImpl) -> String {
+    for attr in &block.attrs {
+        if !is_service(attr) {
+            continue;
+        }
+        let mut explicit = None;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("name") {
+                let value: syn::LitStr = meta.value()?.parse()?;
+                explicit = Some(value.value());
+            }
+            Ok(())
+        });
+        if let Some(name) = explicit {
+            return name;
+        }
+    }
+    catalog_name(&type_name(&block.self_ty))
 }
 
 /// `#[service]`, `#[service(skip)]` or their `rutis::` spellings.
@@ -767,7 +817,24 @@ fn declarations(root: &Path) -> Result<String> {
             "import('./plugin.js').FsEntryName",
         )
         .declared("serde_json::Value", "import('./plugin.js').BridgeJsonValue")
+        .declared("dim_app_server::protocol::SessionIds", "string[]")
+        // The generator reads neither `optional_non_null` decoding nor a
+        // flattened `Option` group, so these keep hand-written shapes (#2606).
+        .declared("dim_app_server::protocol::Workspaces", "string | string[]")
+        .declared(
+            "dim_app_server::protocol::Catalog",
+            "import('./plugin.js').StoreCatalogRequest",
+        )
+        .declared(
+            "dim_app_server::protocol::SessionInfo",
+            "import('./plugin.js').StoreSessionInfo",
+        )
+        .declared(
+            "dim_app_server::protocol::SessionSummary",
+            "import('./plugin.js').StoreSessionSummary",
+        )
         .declared("serde_json::Map", "import('./plugin.js').BridgeJsonObject")
+        .declared("dim_agent_types::NonNullBool", "boolean")
         .declared(
             "dim_agent_types::PermissionPolicy",
             "import('./plugin.js').PermissionPolicy",
@@ -806,13 +873,75 @@ fn declarations(root: &Path) -> Result<String> {
             "dim_agent_types::TimelinePosition",
             "{ branch_id: string; sequence: number | bigint }",
         )
+        .declared(
+            "dim_agent_types::RecoverySnapshot",
+            "import('./plugin.js').TimelineRecoverySnapshot",
+        )
         .declarations(root.join("crates/dim-app-server"))?;
+    let services = present_or_absent(services)?;
     let calls = calls(root, &services)?;
     let mut text = replaced(services);
     if !text.ends_with('\n') {
         text.push('\n');
     }
     Ok(text + "\n" + &calls)
+}
+
+/// The members the wire carries as present or absent and never as `null`:
+/// their serde form refuses an explicit null
+/// (`dim_agent_types::optional_non_null`). `rutis-types` writes every
+/// `Option<T>` as `T | null` and ignores `deserialize_with`, so their
+/// declarations are narrowed to the wire's form here.
+const PRESENT_OR_ABSENT: &[(&str, &str)] = &[("TimelineInfo", "title"), ("BranchOptions", "title")];
+
+/// Writes the [`PRESENT_OR_ABSENT`] members as `T` rather than `T | null`. A
+/// listed member the declarations no longer carry fails: a renamed or retyped
+/// field must not leave a stale `| null` behind.
+fn present_or_absent(services: String) -> Result<String> {
+    let mut text = String::with_capacity(services.len());
+    let mut owner = String::new();
+    let mut narrowed = vec![false; PRESENT_OR_ABSENT.len()];
+    for line in services.lines() {
+        if let Some(rest) = line.strip_prefix("export type ") {
+            owner = rest
+                .split([' ', '<', '{', '='])
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+        } else if line == "}" {
+            owner.clear();
+        }
+        let member =
+            PRESENT_OR_ABSENT
+                .iter()
+                .enumerate()
+                .find_map(|(index, (declaring, field))| {
+                    let prefix = format!("  {field}?: ");
+                    let rest = line.strip_prefix(prefix.as_str())?;
+                    if *declaring != owner {
+                        return None;
+                    }
+                    let ty = rest.strip_suffix(" | null")?;
+                    narrowed[index] = true;
+                    Some(format!("{prefix}{ty}"))
+                });
+        text += member.as_deref().unwrap_or(line);
+        text.push('\n');
+    }
+    let missing: Vec<String> = PRESENT_OR_ABSENT
+        .iter()
+        .zip(&narrowed)
+        .filter(|(_, done)| !**done)
+        .map(|((declaring, field), _)| format!("{declaring}.{field}"))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "the service declarations no longer carry [{}] as an optional member that omits a null; update PRESENT_OR_ABSENT",
+            missing.join(", ")
+        )
+        .into());
+    }
+    Ok(text)
 }
 
 /// Drops the generated `LineCall`/`SessionCall` declarations, which the

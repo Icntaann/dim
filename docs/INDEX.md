@@ -14,6 +14,8 @@ This index is navigation. Delivery status lives in issues, not here.
 - [Model preferences and Agent configuration](design/model-configuration.md)
 - [Model startup](design/model-startup.md): temporary model, effort and multi-protocol connections with branch/member/compaction inheritance
 - [Agent tool modes](design/agent-tool-modes.md) (#2135): normal, codemode and shell as one choice per Session, the visible and delegated tool surfaces, and the shell tool's place in the product assembly
+- [Tool surface by Session kind](design/tool-surface.md) (#2389): each plugin mounts its tool part from the creation-time Session kind (`collaborationRole`, `interactive`), keeping guide entries wherever their markers arrive and the controls of persisted work in every Session
+- [Provider web search on the official DeepSeek Responses route](design/deepseek-web-search.md)（[中文](zh/design/deepseek-web-search.md)）: the route, per-turn switch, provider-output events, replay record and storage step (#1835)
 - [Model failures](design/model-failures.md)（[中文](zh/design/model-failures.md)）: the failure kind, the fact on the terminal event, who words the line, and retry (#1197)
 - [模型请求重试与任务续接方案](design/research/model-retry-recovery.md)（中文，#1210）：请求重试的可见性、独立恢复能力的边界及所有者合同需求
 - [服务面：跨语言形状的策略、盘点与第一批改造](design/service-faces.md)（中文，Draft）
@@ -30,6 +32,7 @@ This index is navigation. Delivery status lives in issues, not here.
 - [Development plan and priorities](design/roadmap.md)（中文）
 - [Agent context: goals and requirements to define](design/agent-context.md)（中文；branches, compaction, model prompts; requirements, not design）
 - [Migration plugin](design/plugins/Migration.md)（中文；on-demand legacy data import, native-role history, retry and incremental import; implementation plan included）
+- [SessionImport](design/plugins/SessionImport.md): a source-agnostic process face that writes a canonical transcript as native history, so importers in any language stay parsers
 - [Plugin management: requirements](design/plugin-management.md)（中文；one plugin concept, install, reload, replacement; requirements, not design）
 - [插件发现、分发与作者入口](design/plugin-distribution.md)（中文）：GitHub topic、内置官方目录、仓库子目录安装、runtime 选择与文档/skill 分工
 - [Skills installation](design/plugins/Skills.md): preview of a local or Git source without a manifest, selective installation into the user root, update and confirmed removal of loose Skills (#740)
@@ -64,6 +67,7 @@ This index is navigation. Delivery status lives in issues, not here.
 - [Timeline 未完成成员索引](design/appserver/timeline-member-index.md)（中文，草案）：版本集合、同事务维护、分页和新增读写成本
 - [Timeline 身份与恢复操作查询](design/appserver/timeline-identity-reads.md)（中文，草案）：ID 定位、模型/压缩未完成集合及索引验收
 - [Session 显示读取](design/appserver/session-display-read.md)（中文，草案）：显示摘要、按需详情、能力协商、实时流与有界分块
+- [Session 显示读取：按条目边界范围分页协议](design/appserver/session-display-entry-range.md)（中文，#2422）：按 26 类显示事件边界锚点选窗、未终结尾部处理、帧预算截断游标与能力协商
 - [Timeline 属性查询与消费端改造](design/timeline-property-query.md)（中文）：查询契约、SQL 与内容解码、恢复和请求构造的修改方案
 - [Timeline read consumers and page execution](design/timeline-read-followups.md): bounded Web windows, title/activity field reads and cumulative SQL page costs
 - [输入、轮次及活动输出的当前状态读取](design/input-state-read.md)：输入队列、轮次身份和输出字符水位
@@ -100,6 +104,9 @@ This index is navigation. Delivery status lives in issues, not here.
 - [CLI background command output](design/background-task-output.md) (#324)
 - [Commands and members in the background-task list](design/background-task-list.md) (#324)
 - [Workflows in the CLI task view](design/workflow-task-view.md) (#264)
+- [Workflow: script-only decision](design/research/workflow-script-only-decision.md)（中文，已接受）：删除 steps、v1/v2 兼容和 DSL；script 直接执行 + 快照 + activity journal
+- [Workflow script module design](design/research/workflow-script-module-design.md)（中文，设计草案）：脚本管理、运行、运行档案三块模块，技术选型、取舍和持久化文件结构
+- [Workflow script implementation contract](design/research/workflow-script-implementation-contract.md)（中文，设计草案）：工具和管理接口、脚本格式、运行协议、文件写入与崩溃恢复、控制、下游、提示词、审批和删除 steps 计划
 - [App Server and public provider bridge](../crates/dim-app-server/README.md)
 - [TypeScript plugin authoring and named-service types](typescript-plugin-authoring.md)
 - [Upgrading to rutis 0.19.3](design/rutis-0.19-upgrade.md): host, runtimes, leaf and TypeScript plugins in one step, runtimes as connection rows, the leaf as a session（[中文](zh/design/rutis-0.19-upgrade.md)）
@@ -121,6 +128,7 @@ This index is navigation. Delivery status lives in issues, not here.
 - [Management methods](design/appserver/management-methods.md)
 - [Provider management for Desktop and CLI](design/appserver/provider-management.md) (#329)（[中文](zh/design/appserver/provider-management.md)）
 - [ChatGPT plan provider](design/appserver/chatgpt-plan.md)
+- [Google AI Ultra plan provider](design/appserver/google-ai-ultra.md)
 - [Settings service](design/appserver/settings-service.md)（[中文](zh/design/appserver/settings-service.md)）
 - [Prompt overrides](design/appserver/prompt-overrides.md) (#1314): the `prompts` Settings source, three owner ports and the client entry
 - [MCP OAuth](design/appserver/mcp-oauth.md)（[中文](zh/design/appserver/mcp-oauth.md)）
@@ -133,13 +141,18 @@ This index is navigation. Delivery status lives in issues, not here.
 - [Session broadcast notices](design/appserver/session-notices.md)（[中文](zh/design/appserver/session-notices.md)）
 - [Bounded latest-turn history window](design/appserver/session-history-window.md) (#712)
 - [Keyed blocks: the session.keys read](design/appserver/keyed-blocks.md) (#958)（[中文](zh/design/appserver/keyed-blocks.md)）
+- [PostgreSQL Session storage and SQLite import](design/appserver/postgres-session-storage.md) (#2415)
 - [SessionStore title metadata](design/appserver/session-title-metadata.md)（[中文](zh/design/appserver/session-title-metadata.md)）
+- [Thread overview inventories](design/appserver/thread-overview-inventories.md) (#2514): bounded source/output and finished delegation reads
 - [Restore-scoped shared history read](design/appserver/restore-shared-read.md) (#193)（[中文](zh/design/appserver/restore-shared-read.md)）
 - [Native Session restore read boundary](design/appserver/restore-validation.md) (#1320): directory admission and validation of selected content
 - [Cold first session.attach](design/appserver/cold-attach-profile.md) (#713)
 - [Idle Session unload](design/appserver/idle-unload.md) (#126, #331)（[中文](zh/design/appserver/idle-unload.md)）
 - [Request delta storage](design/appserver/request-delta-storage.md) (#193)（[中文](zh/design/appserver/request-delta-storage.md)）
+- [SQLite Timeline 存储格式演进设计](design/appserver/sqlite-timeline-format-evolution.md)（中文，#2403、#2402、#2400）：热列去 JSON 表达式索引、16 字节二进制 UUID 与 32 字节哈希、顶层大对象内容寻址与统一可达性、水位驱动按输出 FTS 与离线写新库迁移
 - [Timeline export](design/appserver/timeline-export.md) (ADR 005 D3, #275)（[中文](zh/design/appserver/timeline-export.md)）
+- [Badcase 评测流水线](eval/usercases-pipeline.md)（中文，#1701）：用户提交、dogfood 与公开 issue 三个来源的证据包与授权、分诊去向、区分度证明、按根案例读结果、闭环与撤回
+- [证据包打包](eval/evidence-pack.md)（中文，#1701）：Timeline 进证据包之前在本机的分级披露、标识替换与输出校验
 - [Release packaging and self-hosted workflows](release/README.md)
 - [Container image release](release/docker-image.md) (Draft): the proposed ghcr.io image for the Linux executable, its volumes, clients, build from original release archives and security boundary
 - [Tool origin read](design/tool-origin-read.md) — point lookup for tool arguments outside a transcript window.

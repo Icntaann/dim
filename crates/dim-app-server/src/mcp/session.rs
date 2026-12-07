@@ -1,14 +1,14 @@
 //! Session visibility and versioned MCP contributions. No registry or prompt ownership.
 use super::{
-    McpConnection, McpError, McpServerEntry, McpService,
+    McpConnection, McpError, McpServerEntry, McpService, McpSource,
     server::{APP_MEDIA_TYPE, McpServerError, McpServerState, McpTool, ToolScope, ViewFailure},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::{
     host::{HostError, HostFuture, ToolExecutionContext},
     tool_registry::{
-        ToolConcurrency, ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged,
-        ToolRegistry, ToolSourceSet, tool_provider_changes,
+        McpBindingOwner, McpToolProvenance, ToolConcurrency, ToolContribution, ToolHandler,
+        ToolProvider, ToolProviderChanged, ToolRegistry, ToolSourceSet, tool_provider_changes,
     },
 };
 use dim_agent_runtime::{
@@ -16,7 +16,8 @@ use dim_agent_runtime::{
     SessionScope, StateCell,
 };
 use dim_agent_types::{
-    ToolCall, ToolContent, ToolDefinition, ToolMetadata, ToolResult, ToolSource,
+    McpToolOrigin, McpToolSource, ToolCall, ToolContent, ToolDefinition, ToolMetadata, ToolResult,
+    ToolSource,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -190,7 +191,7 @@ fn usable(state: McpServerState) -> bool {
 
 /// Management view, without credentials, transport handles or registry access.
 pub struct McpSession {
-    files: Option<Arc<dim_agent_capabilities::host::SessionFilesHost>>,
+    files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
     session_id: String,
     connections: super::McpOwner,
     entries: Mutex<BTreeMap<String, Published>>,
@@ -434,7 +435,7 @@ impl ToolProvider for Sources {
 }
 
 pub struct McpSessionPlugin {
-    files: Key<dim_agent_capabilities::host::SessionFilesHost>,
+    files: Key<dim_agent_capabilities::host::SessionFiles>,
     identity: Key<dim_agent_runtime::SessionScope>,
     session: InstanceId,
     mcp: Key<McpSession>,
@@ -716,6 +717,9 @@ async fn discover(
         let connection = directory
             .server(owner.connections.clone(), project, id.clone(), &cancel)
             .await?;
+        let source = connection
+            .source()
+            .expect("a configured MCP connection names its source");
         lease.hold(&connection);
         held = Some(connection.clone());
         let mut changed = connection.tool_changes();
@@ -816,6 +820,15 @@ async fn discover(
                                         owner.stopped.clone(),
                                         owner.files.clone(),
                                         owner.session_id.clone(),
+                                        McpToolProvenance {
+                                            origin: McpToolOrigin {
+                                                source: tool_source(source),
+                                                server: id.clone(),
+                                                tool: tool.name.clone(),
+                                                owner: None,
+                                            },
+                                            owner: None,
+                                        },
                                     )
                                 })
                                 .collect(),
@@ -1008,13 +1021,22 @@ fn model_visible(tool: &McpTool) -> bool {
         .is_none_or(|ui| ui.allows(ToolScope::Model))
 }
 
+fn tool_source(source: McpSource) -> McpToolSource {
+    match source {
+        McpSource::User => McpToolSource::User,
+        McpSource::Project(_) => McpToolSource::Project,
+        McpSource::Plugins => McpToolSource::Plugin,
+    }
+}
+
 pub(super) fn contribution(
     id: &str,
     tool: &McpTool,
     connection: Arc<McpConnection>,
     stopped: CancellationToken,
-    files: Option<Arc<dim_agent_capabilities::host::SessionFilesHost>>,
+    files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
     session_id: String,
+    provenance: McpToolProvenance,
 ) -> Arc<ToolContribution> {
     let mut hash = Sha256::new();
     hash.update((id.len() as u64).to_be_bytes());
@@ -1047,13 +1069,14 @@ pub(super) fn contribution(
             connection,
             original: tool.name.clone(),
             read_only: tool.read_only,
+            provenance,
             stopped,
         }),
     })
 }
 
 struct McpToolHandler {
-    files: Option<Arc<dim_agent_capabilities::host::SessionFilesHost>>,
+    files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
     session_id: String,
     server: String,
     connection: Arc<McpConnection>,
@@ -1061,9 +1084,16 @@ struct McpToolHandler {
     /// The server's own `annotations.readOnlyHint`. It is a hint, so it orders
     /// this handler's calls and never relaxes the call's risk.
     read_only: bool,
+    provenance: McpToolProvenance,
     stopped: CancellationToken,
 }
 impl ToolHandler for McpToolHandler {
+    fn mcp_origin(&self) -> Option<McpToolOrigin> {
+        Some(self.provenance.origin.clone())
+    }
+    fn mcp_owner(&self) -> Option<McpBindingOwner> {
+        self.provenance.owner.clone()
+    }
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
         if self.read_only {
             ToolConcurrency::Concurrent

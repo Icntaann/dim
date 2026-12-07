@@ -121,9 +121,9 @@ decided differently.
 [ADR 014](../../../adr/014-file-access-facts.md) fixes what a file operation is
 decided from. The `FileAccessFacts` Session part registers `fileAccessFacts`
 with `facts(session_id, fileAccess, path, mode, cancel) -> FileFacts`: `workspace` from
-`SessionConfig` and the Session's confirmed worktree roots, `system` from HostPlatform's platform roots, `owned` from `SessionFilesHost.owns`, and `grant` from the Session's grants.
+`SessionConfig` and the Session's confirmed worktree roots, `system` from HostPlatform's platform roots, `owned` from `SessionFiles.owns`, and `grant` from the Session's grants.
 The facts part requires SessionConfig, SessionIdentity, SessionLifecycle, HostPlatform,
-SessionFilesHost and SessionGrantsHost. Only external directory membership is cached;
+SessionFiles and SessionGrantsHost. Only external directory membership is cached;
 permission decisions are read at use time.
 The facts part consumes the association port and imports no SessionStore. Ownership or grant
 query failure denies; discovery unavailability preserves approval with its reason.
@@ -162,9 +162,9 @@ deny command rules and tool advice still decide a call under `full-access`.
 
 [Worktree access](../../../design/worktree-access.md) extends the workspace fact with Session-local,
 Git-verified roots. FileAccessFacts owns discovery, shared in-flight probes and root identities;
-its optional process dependency `worktreeAssociations` persists a repository/root and Session subtree
+its optional process dependency `store.associateWorktree` persists a repository/root and Session subtree
 atomically before publication. The port is the data face
-`worktreeAssociations.associate {sessionId, repository, root, subtree}` with the paths as UTF-8
+`store.associateWorktree(sessionId, {repository, root}, subtree)` with the paths as UTF-8
 strings; FileAccessFacts calls the same method in process. Without this port it keeps the original
 workspace boundary.
 The service reports discovery unavailability separately from failed ownership/grant reads: the former
@@ -347,6 +347,38 @@ it commits `approval/respond` and answers once the branch dispatched it, so an
 `Unknown` refusal means the request is absent or already resolved. `admit`
 stays typed: it carries the caller's batch token, and its request records the
 call's source.
+
+### Tool identity of a request
+
+`Approval::admit` records a `dim_agent_types::ApprovalToolMeta` with the
+committed request: `name`, the `PermissionRisk` category the decision used
+(an unknown declaration description and `None` are `Unclassified`), and the
+MCP origin when the handler names one. The origin comes from
+`ToolHandler::mcp_origin`; its default is `None`, so only the MCP host that
+mints a handler (`TemporaryMcp` or `McpSession`, according to the entry's
+source) supplies `{source, server, tool}`. Nothing derives it from the tool
+name. The bounded table is published as branch state
+(`ApprovalToolMetas`), keyed by approval id while the request is pending and,
+for a bounded recent history, after it settles, so the App Server can project
+the committed `approval/request` without persisting the identity. `close`
+clears it; a reload starts empty, and every abandoned request is already
+cancelled.
+
+A temporary entry also records who supplied its binding. `TemporaryMcp` keeps
+the `attach` call's `Caller` in an `McpBindingOwner`; a same-configuration
+attach inside the lease adopts the new connection only while none is recorded
+or the recorded one has closed, and `renew`, `detach` and lease expiry never
+change it. `ToolHandler::mcp_owner` supplies that handle beside the origin,
+with the same `None` default. The table stores an `ApprovalToolIdentity` —
+the meta and the handle — whose `for_reader(connection)` fills
+`McpToolOwner` (`self`, `other`, `unknown`) for a temporary entry only. The
+App Server calls it per receiving connection, in live broadcasts and
+`session.attach` replay alike; a connection's liveness is read synchronously
+through `Caller::is_closed`, the state `closed()` resolves to. `tool.mcp` and
+`owner` never carry a binding or connection identifier. A temporary
+approval's pre-existing `call.mcp.serverId` already contains the binding id
+the client itself generated (`temporary:<bindingId>:<name>`), and the
+connection identifier never leaves the daemon.
 
 ### Events and lifetime
 

@@ -1,9 +1,11 @@
 mod args;
+mod atomic;
 mod attachments;
 mod browser;
 mod client;
 mod clipboard;
 mod composer;
+mod config;
 mod configure;
 mod devices;
 mod display;
@@ -1233,6 +1235,9 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
                 path.as_deref(),
             )
             .await
+        }
+        Action::WorkflowControl { run_id, action } => {
+            management_command::control(&mut client, run_id, action).await
         }
         Action::Recording { enabled } => recording::run(&mut client, &options, *enabled).await,
         Action::Realtime { operation } => {

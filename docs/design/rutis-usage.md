@@ -315,7 +315,7 @@ These requirements concern how Dim uses rutis. They follow
   - Finding contributions by name in the instance, from `rutis/service` events or a catalog listing.
     Rejected: the owner would learn from framework internals (which rows provide which names) what
     the contributor already knows when it calls.
-  - Registration with an owner already exists: the part registry (§2) and `sessionLifecycle.hold`,
+  - Registration with an owner already exists: the part registry (§2) and `sessionLifecycle.observeFault`,
     which the bridge ties to the calling row (`caller_row`). A registration made through the
     caller's `ctx.effect` is withdrawn when the caller unloads, and the bridge passes a function of
     another language as a callable reference (`RemoteFunction`).
@@ -541,7 +541,7 @@ chain, resolves the rows of both runtimes: `py:<module>` on the `py` session, ev
 name on `session-node`, where the Node runtime resolves npm names. It is attached to the loader
 before the loader mounts (`attach`), and follows each runtime row once the loader runs
 (`follow_row`). Dim's `SnapshotResolver` wraps it only for what rutis does not do: it checks each row
-against its `provides` snapshot and hands `workflowFiles` rows their packages. With configured runtime paths,
+against its `provides` snapshot. With configured runtime paths,
 admission waits for each runtime's rows (`SessionRows::key(row)`); a runtime RuntimeManager acquires
 is optional, so startup never waits for a download. `plugin.reload` is `Loader::reload(row)`; there
 is no resolver cache.

@@ -79,6 +79,7 @@ async fn external_cross_crate_capabilities_are_isolated_and_installed_in_every_b
                 source: BranchSource::Host {
                     operation_id: "fork".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -203,6 +204,7 @@ async fn before_runs_only_on_its_own_branch() {
                 source: BranchSource::Host {
                     operation_id: "fork".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -814,6 +816,7 @@ async fn findings_name_their_branch() {
                 source: BranchSource::Host {
                     operation_id: "fork".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -1309,6 +1312,7 @@ async fn closed_session_and_branch_subtrees_leave_no_plugins_or_bindings() {
                     source: BranchSource::Host {
                         operation_id: format!("round-{round}"),
                     },
+                    title: None,
                 },
             )
             .await

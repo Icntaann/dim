@@ -184,7 +184,10 @@ impl OauthView {
             Focus::SwitchToChatGpt
         } else if namespace == crate::login::CHATGPT_NAMESPACE && signed_in {
             Focus::Models
-        } else if dim || namespace == crate::login::CHATGPT_NAMESPACE {
+        } else if dim
+            || namespace == crate::login::CHATGPT_NAMESPACE
+            || (namespace == crate::login::GOOGLE_NAMESPACE && !signed_in)
+        {
             Focus::Submit
         } else if signed_in {
             Focus::Logout
@@ -252,10 +255,13 @@ impl OauthView {
         Effect::None
     }
 
-    /// A described account that is not signed in begins its sign-in on
-    /// open. The Dim panel keeps its menu.
+    /// Opens automatic sign-in for accounts without an introductory screen.
     pub fn auto_start(&mut self) -> Effect {
-        if self.dim || self.signed_in || self.provider_id == crate::login::LEGACY_CODEX_ID {
+        if self.dim
+            || self.signed_in
+            || self.namespace == crate::login::GOOGLE_NAMESPACE
+            || self.provider_id == crate::login::LEGACY_CODEX_ID
+        {
             Effect::None
         } else {
             self.start(self.device, None)
@@ -304,6 +310,10 @@ impl OauthView {
 
     fn dim_signed_in(&self) -> bool {
         matches!(self.account, Some(Account::SignedIn(_)))
+    }
+
+    fn plan_expired(&self) -> bool {
+        matches!(&self.usage, Some(Ok(usage)) if usage.plan_expired == Some(true))
     }
 
     fn start(&mut self, device: bool, email: Option<String>) -> Effect {
@@ -364,6 +374,18 @@ impl OauthView {
             if self.signed_in {
                 rows.push((Row::Action(Focus::Logout), t("Sign out").into()));
             }
+            return rows;
+        }
+        if self.namespace == crate::login::GOOGLE_NAMESPACE
+            && self.phase == Phase::Idle
+            && !self.signed_in
+        {
+            rows.extend(
+                wrap_cells(t(crate::login::GOOGLE_DISCLOSURE), width.max(1))
+                    .into_iter()
+                    .map(|line| (Row::Section, line)),
+            );
+            rows.push((Row::Action(Focus::Submit), t("Browser login").into()));
             return rows;
         }
         if self.chatgpt_panel() && matches!(self.phase, Phase::Idle | Phase::RefreshingModels) {
@@ -432,7 +454,15 @@ impl OauthView {
                     Row::Action(Focus::RefreshModels),
                     t("Refresh model list").into(),
                 ));
-                rows.push((Row::Action(Focus::Plan), t("View plan").into()));
+                rows.push((
+                    Row::Action(Focus::Plan),
+                    t(if self.plan_expired() {
+                        "Renew current plan"
+                    } else {
+                        "View plan"
+                    })
+                    .into(),
+                ));
                 rows.push((Row::Action(Focus::Logout), t("Sign out").into()));
             } else {
                 rows.push((Row::Action(Focus::Submit), t("Login with DimAgent").into()));
@@ -472,7 +502,7 @@ impl OauthView {
             if let Some(url) = &self.auth_url {
                 rows.push((Row::Action(Focus::Link), url.clone()));
             }
-            if self.chatgpt_panel() {
+            if self.chatgpt_panel() || self.namespace == crate::login::GOOGLE_NAMESPACE {
                 rows.push((
                     Row::Section,
                     t("Waiting for authorization in your browser").into(),
@@ -507,7 +537,7 @@ impl OauthView {
             }
             (None, false) => return rows,
         };
-        if usage.plan_expired == Some(true) {
+        if self.plan_expired() {
             rows.extend(
                 wrap_cells(
                     t("Your Dim plan has expired; Dim-hosted models are unavailable"),
@@ -1332,6 +1362,17 @@ mod tests {
         assert!(!start.device);
         assert!(start.migrate_legacy);
         assert_eq!(start.namespace, crate::login::CHATGPT_NAMESPACE);
+        let mut google = described(
+            "google-ai-ultra",
+            crate::login::GOOGLE_NAMESPACE,
+            &["browser"],
+            "Google AI Ultra",
+        );
+        assert!(matches!(google.auto_start(), Effect::None));
+        assert!(labels(&google).join(" ").contains("human review"));
+        let start = started(&mut google);
+        assert!(!start.device);
+        assert_eq!(start.namespace, crate::login::GOOGLE_NAMESPACE);
         let mut grok = described("xai-grok-build", "account.grok", &["device"], "Grok Build");
         assert!(matches!(
             grok.auto_start(),
@@ -1569,9 +1610,12 @@ mod tests {
     fn usage_rows_show_plan_credits_windows_and_features() {
         use crate::model::session::{UsageCredits, UsageFeature, UsagePlan, UsageWindow};
         let mut view = OauthView::dim(DIM_OAUTH_ID, "DimAgent", 0);
-        view.set_account(Ok(Some(signed_in())));
+        view.set_account(Ok(Some(AccountInfo {
+            issuer: "https://dim.example.test/".into(),
+            ..signed_in()
+        })));
         view.set_usage(Ok(Usage {
-            plan_expired: None,
+            plan_expired: Some(false),
             subscription_url: None,
             plan: Some(UsagePlan {
                 name: Some("Internal".into()),
@@ -1632,6 +1676,7 @@ mod tests {
         ));
         assert!(labels(&view)[3].starts_with("Credits"));
         assert_eq!(labels(&view)[12], "Images      unlimited");
+        assert!(labels(&view).iter().any(|row| row == "View plan"));
         view.set_usage(Ok(Usage {
             plan_expired: Some(true),
             ..Default::default()
@@ -1641,11 +1686,26 @@ mod tests {
             rows[1],
             "Your Dim plan has expired; Dim-hosted models are unavailable"
         );
-        assert!(rows.iter().any(|row| row == "View plan"));
+        assert_eq!(
+            &rows[3..],
+            [
+                "Open models",
+                "Refresh model list",
+                "Renew current plan",
+                "Sign out"
+            ]
+        );
+        view.handle_key(key(KeyCode::Down));
+        view.handle_key(key(KeyCode::Down));
+        assert!(matches!(
+            view.handle_key(key(KeyCode::Enter)),
+            Effect::OpenUrl(url) if url == "https://dim.example.test/console/subscription"
+        ));
         view.set_usage(Err("This account plugin does not report usage".into()));
         assert_eq!(
             labels(&view)[1],
             "Usage: This account plugin does not report usage"
         );
+        assert!(labels(&view).iter().any(|row| row == "View plan"));
     }
 }

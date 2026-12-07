@@ -11,27 +11,20 @@ type HeldModelRecovery = (
     tokio::sync::oneshot::Receiver<Result<()>>,
 );
 
-/// A memory store that counts whole-branch reads and by-id queries, records
-/// the range of every event read and can fail, pause or defer chosen calls.
+/// A memory store that counts by-id queries, records the range of every query
+/// read and can fail, pause or defer chosen calls.
 #[derive(Default)]
 pub(super) struct CountContextReads {
     memory: MemoryTimelineStore,
     model_recovery: std::sync::Mutex<Option<HeldModelRecovery>>,
-    /// Reads that asked for the whole branch: a `read` or `read_segments`
-    /// range with an open end. No path issues one.
-    reads: AtomicUsize,
     /// By-id queries: the policy path looks up a compaction cut's position,
     /// and the streaming path does not.
     pub(super) positions: AtomicUsize,
     attempts: AtomicUsize,
-    /// Each segment of every `read` and `read_segments`, in call order.
-    pub(super) ranges: std::sync::Mutex<Vec<(String, RangeInclusive<u64>)>>,
-    /// The branch and bounds of every query read, in call order, beside
-    /// `ranges` because a rebuild reads through the query.
+    /// The branch and bounds of every query read, in call order.
     pub(super) queries: std::sync::Mutex<Vec<(String, RangeInclusive<u64>)>>,
-    /// The branch, cursor and number of events of every `read_page`, in
-    /// call order.
-    pub(super) pages: std::sync::Mutex<Vec<(String, u64, usize)>>,
+    /// The branch, bounds and page limit of every `QuerySelect::Events` query.
+    pub(super) event_queries: std::sync::Mutex<Vec<EventQuery>>,
     /// The kinds of every query, in call order.
     pub(super) query_kinds: std::sync::Mutex<Vec<Vec<String>>>,
     pub(super) property_queries: std::sync::Mutex<Vec<QuerySpec>>,
@@ -61,6 +54,8 @@ pub(super) struct CountContextReads {
 }
 /// A branch, a range and which read of it, counted from 1.
 pub(super) type ReadOccurrence = (String, RangeInclusive<u64>, usize);
+/// A branch, a range and the page limit of one `QuerySelect::Events` query.
+pub(super) type EventQuery = (String, RangeInclusive<u64>, Option<u64>);
 
 /// One page a context fold read: the branch it read, where it began, the skip
 /// it asked for, and where it ended.
@@ -216,20 +211,6 @@ impl CountContextReads {
         }
         Ok(())
     }
-    /// Records a read of `range` of `branch`, then fails or holds it when it
-    /// is the occurrence set for that.
-    async fn record(&self, branch: &str, range: &RangeInclusive<u64>) -> Result<()> {
-        if *range.end() == u64::MAX {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-        }
-        self.ranges
-            .lock()
-            .unwrap()
-            .push((branch.to_owned(), range.clone()));
-        let _ = TASK_READS
-            .try_with(|reads| reads.borrow_mut().push((branch.to_owned(), range.clone())));
-        self.gate(branch, range).await
-    }
 }
 /// `result` without the `input/consumed` rows whose `data.input_id` is one of
 /// `hidden`, and without those rows' page cursor positions. A page that hid
@@ -298,6 +279,13 @@ impl TimelineStore for CountContextReads {
                     .lock()
                     .unwrap()
                     .push((segment.branch_id.clone(), segment.from..=segment.through));
+                if matches!(query.select, QuerySelect::Events) {
+                    self.event_queries.lock().unwrap().push((
+                        segment.branch_id.clone(),
+                        segment.from..=segment.through,
+                        page.map(|page| page.limit.get()),
+                    ));
+                }
                 self.gate(&segment.branch_id, &(segment.from..=segment.through))
                     .await?;
             }
@@ -398,56 +386,6 @@ impl TimelineStore for CountContextReads {
             self.memory.append(key, events, publish)
         }
     }
-    fn read<'a>(
-        &'a self,
-        key: &'a TimelineKey,
-        range: RangeInclusive<u64>,
-    ) -> dim_agent_runtime::BoxFuture<'a, Result<Vec<StoredEvent>>> {
-        Box::pin(async move {
-            let read = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
-            if self.fail_at.load(Ordering::SeqCst) == read {
-                return Err(AgentError::Storage("injected context read failure".into()));
-            }
-            if self.pause_at.load(Ordering::SeqCst) == read {
-                self.entered.notify_one();
-                self.release.notified().await;
-            }
-            if self.pause_preparation.swap(false, Ordering::SeqCst) {
-                self.entered.notify_one();
-                self.release.notified().await;
-            }
-            self.record(&key.branch_id, &range).await?;
-            self.memory.read(key, range).await
-        })
-    }
-    fn read_page<'a>(
-        &'a self,
-        key: &'a TimelineKey,
-        after: u64,
-        limit: usize,
-        through: u64,
-    ) -> dim_agent_runtime::BoxFuture<'a, Result<Vec<StoredEvent>>> {
-        Box::pin(async move {
-            let page = self.memory.read_page(key, after, limit, through).await?;
-            self.pages
-                .lock()
-                .unwrap()
-                .push((key.branch_id.clone(), after, page.len()));
-            Ok(page)
-        })
-    }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> dim_agent_runtime::BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        Box::pin(async move {
-            for (branch, range) in &segments {
-                self.record(branch, range).await?;
-            }
-            self.memory.read_segments(session_id, segments).await
-        })
-    }
     fn trace<'a>(
         &'a self,
         key: &'a TimelineKey,
@@ -483,17 +421,12 @@ impl TimelineStore for CountContextReads {
                 self.release.notified().await;
             }
             if self.pause_preparation.load(Ordering::SeqCst) {
-                let cut = self
-                    .memory
-                    .read_segments(
-                        &key.session_id,
-                        vec![(key.branch_id.clone(), through..=through)],
-                    )
-                    .await?;
+                let cut =
+                    dim_agent_runtime::testing::store_events(&self.memory, key, through..=through)
+                        .await?;
                 let at_model_start = cut
                     .iter()
-                    .flatten()
-                    .any(|stored| matches!(stored.event.kind, EventKind::ModelStart(_)));
+                    .any(|event| matches!(event.kind, EventKind::ModelStart(_)));
                 if at_model_start && self.pause_preparation.swap(false, Ordering::SeqCst) {
                     self.entered.notify_one();
                     self.release.notified().await;
@@ -1926,21 +1859,19 @@ async fn each_model_step_reads_full_context_for_policy_and_streams_otherwise() {
             .await
             .unwrap();
         for input in ["x".repeat(1_500), "next".into(), "third".into()] {
-            let before = store.reads.load(Ordering::SeqCst);
+            store.event_queries.lock().unwrap().clear();
             let positions = store.positions.load(Ordering::SeqCst);
             session
                 .submit(input, InputMode::Queue, "main")
                 .await
                 .unwrap();
             session.idle("main").await.unwrap();
-            // With a compaction policy in force every model step looks up the
-            // position of the compaction it finds; without one the context is
-            // only ever streamed in bounded batches. Neither reads the whole
-            // branch.
-            let reads = store.reads.load(Ordering::SeqCst) - before;
-            assert_eq!(
-                reads, 0,
-                "policy={policy}; a model step read the whole branch"
+            let event_queries = store.event_queries.lock().unwrap().clone();
+            assert!(
+                event_queries.iter().all(|(_, range, limit)| {
+                    *range.end() != u64::MAX && limit.is_some_and(|limit| limit <= 256)
+                }),
+                "policy={policy}; a model step issued an unbounded event read: {event_queries:?}"
             );
             let positions = store.positions.load(Ordering::SeqCst) - positions;
             if policy {
@@ -2962,6 +2893,7 @@ async fn an_ancestor_fold_continues_without_duplicate_events_at_a_fixed_cutoff()
                 },
                 branch: "child".into(),
                 prompt: "child".into(),
+                title: None,
             })
             .into(),
         )
@@ -3302,14 +3234,14 @@ async fn a_cut_after_a_compaction_reads_only_its_tail_and_keeps_the_verdict() {
             |_| Ok(()),
         )
         .unwrap();
-    store.ranges.lock().unwrap().clear();
+    store.queries.lock().unwrap().clear();
     assert!(matches!(
         dim_agent_capabilities::history::validate_context_boundary_at(&timeline, batch[0].sequence)
             .await,
         Err(AgentError::InvalidInput(message)) if message.contains("inside an atomic batch")
     ));
     assert!(
-        store.ranges.lock().unwrap().is_empty(),
+        store.queries.lock().unwrap().is_empty(),
         "the batch-edge check reads the stored row, not the event"
     );
     assert_eq!(
@@ -3684,15 +3616,26 @@ async fn resuming_a_replacement_only_context_defers_missing_usage_until_a_reques
         session_id: id.clone(),
         branch_id: "main".into(),
     };
-    let copied = source.read(&key, 1..=source.head(&key).await.unwrap()).await.unwrap()
-        .into_iter().map(|mut record| {
-            if matches!(&record.event.kind, EventKind::Extension(data) if data.domain() == "context-usage") {
-                let mut event = record.event.as_ref().clone();
-                event.kind = EventKind::Extension(ExtensionEvent::new("fixture", "omitted-cache", serde_json::json!({})).unwrap());
-                record.event = Arc::new(event);
-            }
-            record
-        }).collect();
+    let copied = dim_agent_runtime::testing::store_records(
+        source.as_ref(),
+        &key,
+        1..=source.head(&key).await.unwrap(),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|mut record| {
+        if matches!(&record.event.kind, EventKind::Extension(data) if data.domain() == "context-usage")
+        {
+            let mut event = record.event.as_ref().clone();
+            event.kind = EventKind::Extension(
+                ExtensionEvent::new("fixture", "omitted-cache", serde_json::json!({})).unwrap(),
+            );
+            record.event = Arc::new(event);
+        }
+        record
+    })
+    .collect();
     let store = Arc::new(CountContextReads::default());
     store
         .create_session(&id, &SessionConfig::default())
@@ -3748,12 +3691,14 @@ async fn resuming_a_replacement_only_context_defers_missing_usage_until_a_reques
         store.context_pages.lock().unwrap().is_empty(),
         "resume must not project historical context"
     );
-    let added = store
-        .memory
-        .read(&key, before + 1..=store.head(&key).await.unwrap())
-        .await
-        .unwrap();
-    assert!(added.iter().all(|record| !matches!(&record.event.kind, EventKind::Extension(data) if data.domain() == "context-usage")), "resume must not backfill usage records");
+    let added = dim_agent_runtime::testing::store_events(
+        &store.memory,
+        &key,
+        before + 1..=store.head(&key).await.unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(added.iter().all(|event| !matches!(&event.kind, EventKind::Extension(data) if data.domain() == "context-usage")), "resume must not backfill usage records");
     session
         .submit("continue this context".into(), InputMode::Queue, "main")
         .await
@@ -3819,10 +3764,13 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
         session_id: id.clone(),
         branch_id: "main".into(),
     };
-    let original = source
-        .read(&key, 1..=source.head(&key).await.unwrap())
-        .await
-        .unwrap();
+    let original = dim_agent_runtime::testing::store_records(
+        source.as_ref(),
+        &key,
+        1..=source.head(&key).await.unwrap(),
+    )
+    .await
+    .unwrap();
     let points: Vec<Value> = original
         .iter()
         .filter_map(|record| match &record.event.kind {
@@ -4002,12 +3950,14 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
                 store.context_pages.lock().unwrap().is_empty(),
                 "opening does not project old history"
             );
-            let added = store
-                .memory
-                .read(&key, before + 1..=store.head(&key).await.unwrap())
-                .await
-                .unwrap();
-            assert!(added.iter().all(|record| !matches!(&record.event.kind, EventKind::Extension(data) if data.key()=="context-usage/recovered")), "opening does not create numeric history");
+            let added = dim_agent_runtime::testing::store_events(
+                &store.memory,
+                &key,
+                before + 1..=store.head(&key).await.unwrap(),
+            )
+            .await
+            .unwrap();
+            assert!(added.iter().all(|event| !matches!(&event.kind, EventKind::Extension(data) if data.key()=="context-usage/recovered")), "opening does not create numeric history");
             session
                 .submit(
                     "initialize statistics for this request".into(),
@@ -4066,15 +4016,17 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
             "{schema:?}"
         );
         assert_eq!(counter.messages.load(Ordering::SeqCst), 0, "{schema:?}");
-        let added = store
-            .memory
-            .read(&key, before + 1..=store.head(&key).await.unwrap())
-            .await
-            .unwrap();
+        let added = dim_agent_runtime::testing::store_events(
+            &store.memory,
+            &key,
+            before + 1..=store.head(&key).await.unwrap(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             added
                 .iter()
-                .filter(|record| matches!(&record.event.kind,
+                .filter(|event| matches!(&event.kind,
             EventKind::Extension(data) if data.key()=="context-usage/recovered"))
                 .count(),
             0,
@@ -4524,12 +4476,11 @@ async fn legacy_prompt_references_migrate_explicitly_and_preserve_domain_task_st
         before + 1,
         "migration writes one existing reference result"
     );
-    let saved = store
-        .memory
-        .read(&key, before + 1..=before + 1)
-        .await
-        .unwrap();
-    let EventKind::Extension(saved) = &saved[0].event.kind else {
+    let saved =
+        dim_agent_runtime::testing::store_events(&store.memory, &key, before + 1..=before + 1)
+            .await
+            .unwrap();
+    let EventKind::Extension(saved) = &saved[0].kind else {
         unreachable!()
     };
     let mut legacy = saved.data().clone();
@@ -4568,6 +4519,7 @@ async fn legacy_prompt_references_migrate_explicitly_and_preserve_domain_task_st
                 source: BranchSource::Host {
                     operation_id: "legacy-reference-fork".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -4667,6 +4619,7 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
                     source: BranchSource::Host {
                         operation_id: "count".into(),
                     },
+                    title: None,
                 },
             )
             .await
@@ -4907,6 +4860,7 @@ async fn a_change_naming_two_inputs_waits_for_both() {
                     source: BranchSource::Host {
                         operation_id: "two".into(),
                     },
+                    title: None,
                 },
             )
             .await
@@ -5010,10 +4964,12 @@ async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
         branch_id: "main".into(),
     };
     let head = store.head(&key).await.unwrap();
-    let records = store.read(&key, 1..=head).await.unwrap();
+    let events = dim_agent_runtime::testing::store_events(store.as_ref(), &key, 1..=head)
+        .await
+        .unwrap();
     let mut drafts = Vec::new();
-    for record in &records {
-        let EventKind::Extension(data) = &record.event.kind else {
+    for event in &events {
+        let EventKind::Extension(data) = &event.kind else {
             continue;
         };
         if data.key() != "prompt-state/recovered" {
@@ -5180,13 +5136,16 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
                             entries: vec![EntryReferenceSeed {
                                 source: "rules".into(),
                                 scope: scope.clone(),
-                                event_id: store
-                                    .read(&key, adopted..=adopted)
-                                    .await
-                                    .unwrap()
-                                    .first()
-                                    .map(|record| record.event.id.clone())
-                                    .expect("the adoption event"),
+                                event_id: dim_agent_runtime::testing::store_events(
+                                    store.as_ref(),
+                                    &key,
+                                    adopted..=adopted,
+                                )
+                                .await
+                                .unwrap()
+                                .first()
+                                .map(|event| event.id.clone())
+                                .expect("the adoption event"),
                                 element_index: 0,
                             }],
                             revision: Some(PromptReference {
@@ -5307,6 +5266,7 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
                 source: BranchSource::Host {
                     operation_id: "p2".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -5533,6 +5493,7 @@ async fn a_long_inherited_suffix_keeps_each_consumption_query_bounded() {
                 source: BranchSource::Host {
                     operation_id: "long".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -5692,22 +5653,23 @@ async fn model_only_reload_hands_off_a_running_preparation_at_its_recovery_cut()
                 host.release.notify_one();
             }
             let call = loop {
-                let events = store
-                    .memory
-                    .read(
-                        &TimelineKey {
-                            session_id: session.id().into(),
-                            branch_id: "main".into(),
-                        },
-                        1..=u64::MAX,
-                    )
-                    .await
-                    .unwrap();
+                let key = TimelineKey {
+                    session_id: session.id().into(),
+                    branch_id: "main".into(),
+                };
+                let head = store.memory.head(&key).await.unwrap();
+                let events = if head == 0 {
+                    vec![]
+                } else {
+                    dim_agent_runtime::testing::store_events(&store.memory, &key, 1..=head)
+                        .await
+                        .unwrap()
+                };
                 if let Some(call) = events
                     .into_iter()
-                    .find(|e| matches!(e.event.kind, EventKind::ModelCall(_)))
+                    .find(|e| matches!(e.kind, EventKind::ModelCall(_)))
                 {
-                    break call.event;
+                    break call;
                 }
                 tokio::task::yield_now().await;
             };
@@ -6041,5 +6003,699 @@ async fn usage_reuses_a_warm_request_and_prices_a_changed_tool_schema() {
     let settled = preparation.usage(CancellationToken::new()).await.unwrap();
     assert_eq!(settled.estimated_input_tokens, after.estimated_input_tokens);
     assert_eq!(counter.fixed.load(Ordering::SeqCst), priced);
+    agent.close().await.unwrap();
+}
+
+struct ScriptedToolTurns {
+    steps: Vec<Option<String>>,
+    next: AtomicUsize,
+}
+
+impl ScriptedToolTurns {
+    fn new(steps: Vec<Option<String>>) -> Self {
+        Self {
+            steps,
+            next: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl ModelDriver for ScriptedToolTurns {
+    fn invoke(
+        &self,
+        _: Arc<ModelRequest>,
+        _: dim_agent_capabilities::host::ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let index = self.next.fetch_add(1, Ordering::SeqCst);
+        let step = self.steps.get(index).cloned().flatten();
+        Box::pin(async move {
+            let message_id = format!("msg-{index}");
+            let chunks = match step {
+                Some(text) => {
+                    let call_id = format!("call-{index}");
+                    vec![
+                        Ok(ModelChunk::MessageStart {
+                            message_id: message_id.clone(),
+                        }),
+                        Ok(ModelChunk::ToolStart {
+                            id: call_id.clone(),
+                            name: "echo".into(),
+                        }),
+                        Ok(ModelChunk::ToolUse(ToolCall {
+                            id: call_id,
+                            name: "echo".into(),
+                            input: serde_json::from_value(serde_json::json!({ "text": text }))
+                                .unwrap(),
+                        })),
+                        Ok(ModelChunk::MessageStop {
+                            message_id,
+                            reason: ModelStopReason::ToolUse,
+                        }),
+                    ]
+                }
+                None => vec![
+                    Ok(ModelChunk::MessageStart {
+                        message_id: message_id.clone(),
+                    }),
+                    Ok(ModelChunk::Text(format!("done-{index}"))),
+                    Ok(ModelChunk::MessageStop {
+                        message_id,
+                        reason: ModelStopReason::EndTurn,
+                    }),
+                ],
+            };
+            Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+        })
+    }
+}
+
+#[tokio::test]
+async fn multi_step_turn_folds_incrementally_and_releases_projection_on_idle() {
+    let store = Arc::new(CountContextReads::default());
+    let model = Arc::new(ScriptedToolTurns::new(vec![
+        Some("turn1-step1".into()),
+        Some("turn1-step2".into()),
+        None,
+        Some("turn2-step1".into()),
+        None,
+    ]));
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .process_value(Arc::new(ModelHost(model)))
+        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(None)))
+        .session_value(Arc::new(CompactionStrategyHost(None)))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    defaults::install(&mut builder);
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+
+    store.context_pages.lock().unwrap().clear();
+    session
+        .submit("first turn".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let turn1_pages = store.context_pages.lock().unwrap().clone();
+
+    store.context_pages.lock().unwrap().clear();
+    session
+        .submit("second turn".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let turn2_pages = store.context_pages.lock().unwrap().clone();
+
+    let history = chain_events(&session, "main", ..).await.unwrap();
+    let prepares: Vec<_> = history
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ContextPrepare(data) => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prepares.len(), 5, "3 steps in turn 1 and 2 steps in turn 2");
+
+    assert_eq!(
+        turn1_pages.len(),
+        3,
+        "turn 1 reads one page per step: {turn1_pages:?}"
+    );
+    assert_eq!(
+        turn1_pages[0].from, 1,
+        "turn 1 step 1 folds from sequence 1"
+    );
+    assert_eq!(
+        turn1_pages[1].from,
+        prepares[0].through + 1,
+        "turn 1 step 2 folds incrementally after step 1"
+    );
+    assert_eq!(
+        turn1_pages[2].from,
+        prepares[1].through + 1,
+        "turn 1 step 3 folds incrementally after step 2"
+    );
+
+    assert_eq!(
+        turn2_pages.len(),
+        2,
+        "turn 2 reads one page per step: {turn2_pages:?}"
+    );
+    assert_eq!(
+        turn2_pages[0].from, 1,
+        "turn 2 step 1 starts with a full fold because idle released the previous turn's fold"
+    );
+    assert_eq!(
+        turn2_pages[1].from,
+        prepares[3].through + 1,
+        "turn 2 step 2 folds incrementally after turn 2 step 1"
+    );
+
+    let timeline = Timeline::restore(
+        Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: session.id().into(),
+            branch_id: "main".into(),
+        },
+        vec![],
+        store.clone(),
+    )
+    .await
+    .unwrap();
+    let renderer = HistoryRenderer::default();
+    for prepare in &prepares {
+        let (context, full) = renderer
+            .rendered_context(&timeline, prepare.through)
+            .await
+            .unwrap();
+        let expected = dim_agent_capabilities::history::context_messages(&context, &full);
+        assert_eq!(
+            prepare.request.messages, expected,
+            "incremental request matches full rendered_context at through={}",
+            prepare.through
+        );
+    }
+    dim_agent_runtime::core::close_timeline(&timeline)
+        .await
+        .unwrap();
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn incremental_fold_matches_full_stream_across_child_branches_compaction_and_fallback() {
+    use super::checkpoint_projection::completed;
+
+    let store = Arc::new(CountContextReads::default());
+    store
+        .create_session("incremental", &SessionConfig::default())
+        .await
+        .unwrap();
+    let parent = Timeline::new(
+        Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: "incremental".into(),
+            branch_id: "main".into(),
+        },
+        vec![],
+        store.clone(),
+    );
+    parent
+        .append(
+            EventKind::ContextConfigured(ContextConfiguredData {
+                timeline: "main".into(),
+                revision: "cfg-1".into(),
+                previous: None,
+                prompt: None,
+                settings: Box::new(ModelConfiguration {
+                    provider_id: "mock".into(),
+                    model_id: "mock-1".into(),
+                    capability_snapshot: None,
+                    tools: None,
+                    tool_sources: vec![],
+                    config: None,
+                    metadata: None,
+                }),
+                system: None,
+                system_source: None,
+            })
+            .into(),
+        )
+        .unwrap();
+    parent
+        .append(
+            EventKind::PromptChanged(PromptChangedData {
+                timeline: "main".into(),
+                revision: "rev-1".into(),
+                previous: None,
+                reason: PromptChangeReason::Initialize,
+                changes: vec![PromptChange::Set {
+                    entry: PromptEntry {
+                        source: "guide".into(),
+                        version: "1".into(),
+                        body: "system text".into(),
+                        scope: PromptScope::Branch {
+                            timeline: "main".into(),
+                        },
+                        delivery: PromptDelivery::System,
+                        order: 0,
+                    },
+                }],
+                inputs: vec![],
+            })
+            .into(),
+        )
+        .unwrap();
+    let keyed = parent
+        .append(
+            EventKind::InputMessage(InputMessageData {
+                blocks: vec![InputBlock::Raw {
+                    text: "state v1".into(),
+                    key: Some("k1".into()),
+                    retire: false,
+                }],
+                user: Some(UserInput {
+                    content: vec![ContentBlock::Text {
+                        text: "parent prompt".into(),
+                    }],
+                }),
+                mode: Some(InputMode::Queue),
+                web_search: Some(true),
+                submission_id: None,
+                handover: None,
+            })
+            .into(),
+        )
+        .unwrap();
+    parent
+        .append(
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: keyed.id.clone(),
+            })
+            .into(),
+        )
+        .unwrap();
+    parent
+        .append(
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "t0".into(),
+                request_id: "r0".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    parent
+        .append(
+            EventKind::Text(TextData {
+                turn_id: "t0".into(),
+                request_id: "r0".into(),
+                delta: "parent reply".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    parent
+        .append(
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "t0".into(),
+                request_id: "r0".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            })
+            .into(),
+        )
+        .unwrap();
+    let delayed = parent
+        .append(EventKind::InputMessage(InputMessageData::text("delayed from parent", None)).into())
+        .unwrap();
+    let cut = parent.sequence();
+
+    parent
+        .append(
+            EventKind::BranchCreate(BranchCreateData {
+                at: BranchCreateAt::Create {},
+                source: BranchSource::Host {
+                    operation_id: "test-branch".into(),
+                },
+                branch: "child".into(),
+                prompt: "child".into(),
+                title: None,
+            })
+            .into(),
+        )
+        .unwrap();
+
+    let child = Timeline::new(
+        Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: "incremental".into(),
+            branch_id: "child".into(),
+        },
+        vec![("main".into(), cut)],
+        store.clone(),
+    );
+    let renderer = HistoryRenderer::default();
+
+    child
+        .append(
+            EventKind::BranchStart(BranchStartData {
+                parent: Some("main".into()),
+                create_event: Some(cut),
+            })
+            .into(),
+        )
+        .unwrap();
+    let t0 = child.sequence();
+    let fold0 = renderer
+        .rendered_stream_incremental(&child, t0, 2, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        fold0.context(),
+        &renderer.rendered_stream(&child, t0, 2).await.unwrap()
+    );
+    child
+        .append(
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: delayed.id.clone(),
+            })
+            .into(),
+        )
+        .unwrap();
+    let update = child
+        .append(
+            EventKind::InputMessage(InputMessageData {
+                blocks: vec![
+                    InputBlock::Raw {
+                        text: "state v2".into(),
+                        key: Some("k1".into()),
+                        retire: false,
+                    },
+                    InputBlock::Raw {
+                        text: "retire k1".into(),
+                        key: Some("k1".into()),
+                        retire: true,
+                    },
+                ],
+                user: Some(UserInput {
+                    content: vec![ContentBlock::Text {
+                        text: "child prompt".into(),
+                    }],
+                }),
+                mode: Some(InputMode::Queue),
+                web_search: None,
+                submission_id: None,
+                handover: None,
+            })
+            .into(),
+        )
+        .unwrap();
+    child
+        .append(
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: update.id.clone(),
+            })
+            .into(),
+        )
+        .unwrap();
+    let turn_open = child
+        .append(
+            EventKind::TurnStart(TurnStartData {
+                turn_id: "t1".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    child
+        .append(
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    child
+        .append(
+            EventKind::ToolUseStart(ToolUseStartData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_id: "c1".into(),
+                name: "echo".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    child
+        .append(
+            EventKind::ToolUse(ToolUseData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call: ToolCall {
+                    id: "c1".into(),
+                    name: "echo".into(),
+                    input: serde_json::from_value(serde_json::json!({ "text": "hi" })).unwrap(),
+                },
+            })
+            .into(),
+        )
+        .unwrap();
+    child
+        .append(
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::ToolUse,
+                },
+            })
+            .into(),
+        )
+        .unwrap();
+    child
+        .append(
+            EventKind::ToolResult(ToolResultData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: Some("call-evt-1".into()),
+                results: vec![ToolCallResult {
+                    call_id: "c1".into(),
+                    result: ToolResult::text("hi"),
+                }],
+            })
+            .into(),
+        )
+        .unwrap();
+    let t1 = child.sequence();
+
+    store.context_pages.lock().unwrap().clear();
+    let fold1 = renderer
+        .rendered_stream_incremental(&child, t1, 2, Some(fold0))
+        .await
+        .unwrap();
+    let pages1 = store.context_pages.lock().unwrap().clone();
+    assert!(!pages1.is_empty());
+    assert!(
+        pages1
+            .iter()
+            .all(|page| page.branch == "child" && page.from == t0 + 1),
+        "child incremental extension must not re-read ancestor branch: {pages1:?}"
+    );
+    assert_eq!(
+        fold1.context(),
+        &renderer.rendered_stream(&child, t1, 2).await.unwrap()
+    );
+
+    store.context_pages.lock().unwrap().clear();
+    let fold1_same = renderer
+        .rendered_stream_incremental(&child, t1, 2, Some(fold1.clone()))
+        .await
+        .unwrap();
+    assert!(
+        store.context_pages.lock().unwrap().is_empty(),
+        "extending to the same through performs no store reads"
+    );
+    assert_eq!(fold1_same.context(), fold1.context());
+
+    child
+        .append(
+            EventKind::ToolStart(ToolStartData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: "call-evt-1".into(),
+                call_id: "c1".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    let t2 = child.sequence();
+    let fold2 = renderer
+        .rendered_stream_incremental(&child, t2, 2, Some(fold1_same))
+        .await
+        .unwrap();
+    assert_eq!(
+        fold2.context(),
+        &renderer.rendered_stream(&child, t2, 2).await.unwrap()
+    );
+
+    let compaction = child
+        .append(completed(&turn_open.id, "compacted", t2, vec![]).into())
+        .unwrap();
+    let saved = renderer
+        .snapshot(
+            &renderer.replay_context(&child, t2).await.unwrap(),
+            &turn_open.id,
+            &compaction,
+        )
+        .unwrap();
+    child.save_snapshot(saved).await.unwrap();
+    let t3 = child.sequence();
+    let fold3 = renderer
+        .rendered_stream_incremental(&child, t3, 2, Some(fold2))
+        .await
+        .unwrap();
+    assert_eq!(
+        fold3.context(),
+        &renderer.rendered_stream(&child, t3, 2).await.unwrap()
+    );
+    assert!(fold3.context().compaction.is_some());
+    assert!(fold3.context().compaction_cut.is_some());
+
+    let post = child
+        .append(EventKind::InputMessage(InputMessageData::text("after compaction", None)).into())
+        .unwrap();
+    child
+        .append(
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: post.id.clone(),
+            })
+            .into(),
+        )
+        .unwrap();
+    let t4 = child.sequence();
+    store.context_pages.lock().unwrap().clear();
+    let fold4 = renderer
+        .rendered_stream_incremental(&child, t4, 2, Some(fold3))
+        .await
+        .unwrap();
+    let pages4 = store.context_pages.lock().unwrap().clone();
+    assert!(
+        !pages4.is_empty()
+            && pages4
+                .iter()
+                .all(|page| page.branch == "child" && page.from == t3 + 1),
+        "post-compaction extension reads only events after the compaction: {pages4:?}"
+    );
+    assert_eq!(
+        fold4.context(),
+        &renderer.rendered_stream(&child, t4, 2).await.unwrap()
+    );
+
+    let regressed = renderer
+        .rendered_stream_incremental(&child, t1, 2, Some(fold4.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        regressed.context(),
+        &renderer.rendered_stream(&child, t1, 2).await.unwrap()
+    );
+
+    let other_branch = renderer
+        .rendered_stream_incremental(&parent, cut, 2, Some(fold4))
+        .await
+        .unwrap();
+    assert_eq!(
+        other_branch.context(),
+        &renderer.rendered_stream(&parent, cut, 2).await.unwrap()
+    );
+
+    dim_agent_runtime::core::close_timeline(&child)
+        .await
+        .unwrap();
+    dim_agent_runtime::core::close_timeline(&parent)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn multi_step_turn_invalidates_incremental_fold_after_automatic_compaction() {
+    let store = Arc::new(CountContextReads::default());
+    let model = Arc::new(ScriptedToolTurns::new(vec![
+        Some("x".repeat(1_200)),
+        Some("after-compaction".into()),
+        None,
+    ]));
+    let mut builder = builder_with_context(
+        model,
+        HistoryRenderer::default(),
+        Context {
+            threshold: Some(900.),
+            ..Context::default()
+        },
+    );
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+
+    session
+        .submit("start".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+
+    let history = chain_events(&session, "main", ..).await.unwrap();
+    assert!(
+        history.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ContextCompaction(data)
+                if matches!(data.outcome, ContextCompactionResult::Completed { .. })
+        )),
+        "automatic compaction ran during the multi-step turn"
+    );
+    let calls: Vec<_> = history
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ModelCall(data) => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 3, "all three model steps completed");
+    let last_call = calls.last().unwrap();
+    assert_eq!(
+        last_call.request.messages[0].as_ref(),
+        &summary_message("short"),
+        "post-compaction step reflects compacted prefix instead of stale fold"
+    );
+    assert!(
+        !last_call
+            .request
+            .messages
+            .iter()
+            .any(|msg| format!("{msg:?}").contains(&"x".repeat(1_200))),
+        "pre-compaction payload is excluded after compaction"
+    );
+
+    let last_prepare = history
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ContextPrepare(data) => Some(data),
+            _ => None,
+        })
+        .unwrap();
+    let timeline = Timeline::restore(
+        Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: session.id().into(),
+            branch_id: "main".into(),
+        },
+        vec![],
+        store.clone(),
+    )
+    .await
+    .unwrap();
+    let (context, full) = HistoryRenderer::default()
+        .rendered_context(&timeline, last_prepare.through)
+        .await
+        .unwrap();
+    let expected = dim_agent_capabilities::history::context_messages(&context, &full);
+    assert_eq!(last_prepare.request.messages, expected);
+    dim_agent_runtime::core::close_timeline(&timeline)
+        .await
+        .unwrap();
     agent.close().await.unwrap();
 }

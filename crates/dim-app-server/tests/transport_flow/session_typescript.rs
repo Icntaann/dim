@@ -241,27 +241,6 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The row of a repository plugin built from its `dim-plugin.json` `code`
-/// fields, named by the absolute path of its entry.
-pub(super) fn manifest_row(plugin: &str) -> Value {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../runtime/plugins")
-        .join(plugin)
-        .canonicalize()
-        .unwrap();
-    let manifest: Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("dim-plugin.json")).unwrap())
-            .unwrap();
-    let code = &manifest["code"];
-    json!({
-        "id": plugin,
-        "name": dir.join(code["entry"].as_str().unwrap()),
-        "inject": code["inject"],
-        "provides": code.get("provides").cloned().unwrap_or_else(|| json!({})),
-        "config": code.get("config").cloned().unwrap_or_else(|| json!({})),
-    })
-}
-
 pub(super) fn fixture() -> SessionTypeScriptConfig {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -561,6 +540,7 @@ async fn node_session_typescript_broadcast_isolation_fences_and_cleanup() {
                 source: dim_agent_types::BranchSource::Host {
                     operation_id: "observation".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -744,9 +724,12 @@ async fn node_session_typescript_broadcast_isolation_fences_and_cleanup() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A Session row's `sessionLifecycle.hold()` (plugin contract R2) is a hold
-/// its row owns: the Session cannot be released while it lasts, `release`
-/// ends it once, and the row's unload ends the holds it still has.
+/// A Session row's `sessionScope.keep(work)` holds the Session against idle
+/// release while `work` runs, then releases the hold when `work` returns, when
+/// `work` rejects while the row stays alive, or when the calling row unloads
+/// with a hung callback. Single-call bridge interruption while the caller row
+/// stays alive is verified in `session_lifecycle.rs`, since the Node JS runtime
+/// does not cancel outbound Promises.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
@@ -780,45 +763,125 @@ async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
         reply["result"].clone()
     }
 
+    // 1. Normal completion returns `work`'s value and releases the hold.
     let id = new_session(&mut client, json!(["echo"])).await;
     controls.recv().await.unwrap();
     let session = server.agent().unwrap().get_session(&id).unwrap();
-    let hold = when_served(
+    let _ = when_served(
         &mut client,
-        "session.observer.hold_session",
+        "session.observer.status",
         json!({"sessionId":id}),
     )
-    .await["result"]
-        .clone();
-    assert!(hold.is_u64(), "{hold}");
-    assert!(!session.unload_if_idle().await.unwrap());
-    let release = json!({"sessionId":id, "id":hold});
+    .await;
+    let mut worker = Client::new_version(&server, false, 3).await;
+    let pending = worker
+        .send(
+            "session.observer.keep_session",
+            json!({"sessionId":id, "value":{"kept":42}}),
+        )
+        .await;
     assert_eq!(
         call(
             &mut client,
-            "session.observer.release_session",
-            release.clone()
+            "session.observer.keep_entered",
+            json!({"sessionId":id})
         )
         .await,
         json!(true)
     );
+    assert!(!session.unload_if_idle().await.unwrap());
     assert_eq!(
-        call(&mut client, "session.observer.release_session", release).await,
-        json!(false)
+        call(
+            &mut client,
+            "session.observer.release_keep",
+            json!({"sessionId":id})
+        )
+        .await,
+        json!(true)
+    );
+    let reply = worker.response(pending).await;
+    assert_ok(&reply);
+    assert_eq!(reply["result"], json!({"kept": 42}));
+    drop(worker);
+    super::collaboration::unload(&server.agent().unwrap(), &id).await;
+
+    // 2. Rejecting `work` while the observer row stays alive releases the hold.
+    let id = new_session(&mut client, json!(["echo"])).await;
+    controls.recv().await.unwrap();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let before = when_served(
+        &mut client,
+        "session.observer.status",
+        json!({"sessionId":id}),
+    )
+    .await["result"]["generation"]
+        .clone();
+    let mut interrupted = Client::new_version(&server, false, 3).await;
+    let pending = interrupted
+        .send(
+            "session.observer.keep_session",
+            json!({"sessionId":id, "mode":"fail"}),
+        )
+        .await;
+    assert_eq!(
+        call(
+            &mut client,
+            "session.observer.keep_entered",
+            json!({"sessionId":id})
+        )
+        .await,
+        json!(true)
+    );
+    assert!(!session.unload_if_idle().await.unwrap());
+    assert_eq!(
+        call(
+            &mut client,
+            "session.observer.fail_keep",
+            json!({"sessionId":id})
+        )
+        .await,
+        json!(true)
+    );
+    let reply = interrupted.response(pending).await;
+    assert!(
+        reply.get("error").is_some(),
+        "rejected JS work must reject sessionScope.keep: {reply}"
+    );
+    drop(interrupted);
+    assert_eq!(
+        call(
+            &mut client,
+            "session.observer.keep_settled",
+            json!({"sessionId":id})
+        )
+        .await,
+        json!(true)
+    );
+    let after = call(
+        &mut client,
+        "session.observer.status",
+        json!({"sessionId":id}),
+    )
+    .await["generation"]
+        .clone();
+    assert_eq!(
+        before, after,
+        "a rejected keep call must keep the observer row alive"
     );
     super::collaboration::unload(&server.agent().unwrap(), &id).await;
 
+    // 3. Restarting the calling row releases a hold whose JS callback never settles.
     let id = new_session(&mut client, json!(["echo"])).await;
     let (session_instance, ctx, _, _) = controls.recv().await.unwrap();
     let session = server.agent().unwrap().get_session(&id).unwrap();
-    let hold = when_served(
+    let hung = when_served(
         &mut client,
-        "session.observer.hold_session",
+        "session.observer.keep_hang",
         json!({"sessionId":id}),
     )
     .await["result"]
         .clone();
-    assert!(hold.is_u64(), "{hold}");
+    assert_eq!(hung, json!({"entered": true}));
     assert!(!session.unload_if_idle().await.unwrap());
     let view = session_copy(
         &ctx,
@@ -829,11 +892,6 @@ async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
     guard("the observer fiber restarts", view.restart())
         .await
         .unwrap();
-    let release = json!({"sessionId":id, "id":hold});
-    assert_eq!(
-        call(&mut client, "session.observer.release_session", release).await,
-        json!(false)
-    );
     super::collaboration::unload(&server.agent().unwrap(), &id).await;
     drop(client);
     server.shutdown();
@@ -1355,19 +1413,6 @@ pub(super) async fn when_served(client: &mut Client, method: &str, params: Value
     }
 }
 
-/// Reconciles the loader's layers with a fixture layer `name` of
-/// `patches` last, or without it.
-pub(super) async fn fixture_layer(
-    loader: &rutis_loader::Loader,
-    name: &str,
-    patches: Option<Vec<rutis_loader::Patch>>,
-) -> rutis_loader::report::ReconcileReport {
-    let mut layers = loader.layers();
-    layers.retain(|layer| layer.name != name);
-    layers.extend(patches.map(|patches| rutis_loader::Layer::new(name, patches)));
-    loader.reconcile(layers, None).await.unwrap()
-}
-
 /// Whether `reply` says the row that serves its method is not serving yet.
 pub(super) fn waiting(reply: &Value) -> bool {
     ["unknown_method", "service_reloading"].contains(
@@ -1656,8 +1701,28 @@ async fn node_session_typescript_tools_methods_and_generation_lifetimes() {
     assert_eq!(progress["params"]["id"], progress_call);
     assert_eq!(progress["params"]["data"]["phase"], "started");
     assert_ok(&client.response(progress_call).await);
-    submit(&mut client, &first, r#"tool:ts_echo {"text":"malformed"}"#).await;
-    assert!(chain_events(&session, "main", ..).await.unwrap().iter().any(|event| matches!(&event.kind, EventKind::ToolResult(batch) if batch.results.iter().any(|result| result.result.is_error == Some(true)))));
+    for invalid in ["malformed", "attachment"] {
+        submit(
+            &mut client,
+            &first,
+            &format!(r#"tool:ts_echo {{"text":"{invalid}"}}"#),
+        )
+        .await;
+        let history = chain_events(&session, "main", ..).await.unwrap();
+        let result = history
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::ToolResult(batch) => Some(&batch.results[0].result),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(
+            matches!(&result.content, dim_agent_types::ToolContent::Text(text) if text.contains("invalid tool result")),
+            "{result:?}"
+        );
+    }
 
     assert_ok(&client.rpc("session.submit", json!({"sessionId":first,"branchId":"main","text":r#"tool:ts_echo {"text":"cancel"}"#})).await);
     assert_ok(

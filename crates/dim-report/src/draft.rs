@@ -1,5 +1,5 @@
 use crate::{
-    evidence::{ErrorReference, Snapshot},
+    evidence::{ErrorReference, Snapshot, valid_client_label},
     render::{self, InstructionsStatus, Reviewed},
 };
 use dim_agent_capabilities::{
@@ -29,6 +29,8 @@ const DRAFT_LIMIT: usize = 16;
 const INPUT_LIMIT: usize = 1024;
 
 pub(super) struct Session {
+    pub(super) id: String,
+    pub(super) home: String,
     pub(super) lifecycle: Arc<SessionLifecycle>,
     pub(super) scope: Arc<SessionScope>,
     pub(super) tree: Arc<TimelineTree>,
@@ -97,8 +99,7 @@ pub(super) fn register(
 
 struct Reports {
     session: Option<Session>,
-    /// This part's row: the hold a draft keeps is the row's, settled when the
-    /// row unloads and released earlier when the draft ends.
+    /// This part's row, passed to `sessionScope.keep` for open drafts.
     ctx: Ctx,
     drafts: Mutex<HashMap<String, Draft>>,
     stop: CancellationToken,
@@ -112,7 +113,16 @@ struct Draft {
     running: Option<GenerationRun>,
     expires: Instant,
     _drop: DropGuard,
-    hold: Option<u64>,
+    hold_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Draft {
+    async fn release_hold(self) {
+        drop(self._drop);
+        if let Some(task) = self.hold_task {
+            let _ = task.await;
+        }
+    }
 }
 
 struct GenerationRun {
@@ -121,9 +131,10 @@ struct GenerationRun {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Prepare {
     error: Option<ErrorReference>,
+    client_version: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -139,6 +150,7 @@ struct PlanRequest {
     report_id: Uuid,
     generation: Generation,
     redact: bool,
+    include_conversation: Option<bool>,
     instructions: Option<String>,
 }
 
@@ -149,17 +161,23 @@ struct Plan {
     evidence: Reviewed,
     instructions_status: InstructionsStatus,
     generation: Generation,
+    #[serde(flatten)]
+    rendered: render::Rendered,
 }
 
 impl Plan {
-    fn local(snapshot: &Snapshot, redact: bool, instructions: &str) -> Self {
-        let (evidence, instructions_status) = render::review(snapshot, redact, instructions);
-        Self {
+    fn local(
+        evidence: Reviewed,
+        instructions_status: InstructionsStatus,
+    ) -> Result<Self, RpcError> {
+        let rendered = evidence.render()?;
+        Ok(Self {
             plan_id: Uuid::new_v4(),
             evidence,
             instructions_status,
             generation: Generation::Local,
-        }
+            rendered,
+        })
     }
 }
 
@@ -183,14 +201,6 @@ enum Cancel {
 }
 
 impl Reports {
-    /// Releases a draft's hold: the draft ended while its row lives, so the
-    /// Session may be released as idle again.
-    async fn release(&self, hold: Option<u64>) {
-        if let (Some(id), Some(session)) = (hold, self.session.as_ref()) {
-            let _ = session.scope.release(&self.ctx, id).await;
-        }
-    }
-
     async fn session_closing(&self) {
         match &self.session {
             Some(session) => session.lifecycle.closing().await,
@@ -213,7 +223,7 @@ impl Reports {
 
         match method.rsplit('.').next() {
             Some("prepare") => self.prepare(caller, value).await,
-            Some("plan") => self.plan(caller.id(), value).await,
+            Some("plan") => self.plan(caller.id(), value),
             Some("generate") => self.generate(caller.id(), params(value)?).await,
             Some("cancel") => self.cancel(caller.id(), params(value)?).await,
             _ => unreachable!("registered report method"),
@@ -229,14 +239,27 @@ impl Reports {
         {
             return Err(RpcError::invalid("Observed error exceeds 1 KiB"));
         }
-        let Prepare { error } = params(value)?;
-        let tree = self.session.as_ref().map(|session| &*session.tree);
-        let (snapshot, default_model) = match (tree, error) {
-            (_, Some(error)) => error.capture(tree).await?,
-            (Some(tree), None) => Snapshot::capture_session(tree).await,
+        let Prepare {
+            error,
+            client_version,
+        } = params(value)?;
+        if let Some(label) = &client_version
+            && !valid_client_label(label)
+        {
+            return Err(RpcError::invalid("Invalid client version"));
+        }
+        if error.is_some() && client_version.is_some() {
+            return Err(RpcError::invalid(
+                "Client version belongs to the observed error",
+            ));
+        }
+        let (snapshot, default_model) = match (&self.session, error) {
+            (session, Some(error)) => error.capture(session.as_ref().map(|s| &*s.tree)).await?,
+            (Some(session), None) => Snapshot::capture_session(session, client_version).await,
             (None, None) => return Err(RpcError::invalid("Expected an observed error")),
         };
-        let plan = Plan::local(&snapshot, true, "");
+        let (evidence, status) = render::review(&snapshot, true, false, "");
+        let plan = Plan::local(evidence, status)?;
         let id = Uuid::new_v4();
         let mut answer = json!({"reportId": id, "plan": plan});
         if let Some(default_model) = default_model {
@@ -244,72 +267,114 @@ impl Reports {
         }
 
         let expires = Instant::now() + LIFETIME;
-        let hold = self
-            .session
-            .as_ref()
-            .map(|session| session.scope.hold(&self.ctx).ok_or_else(cancelled))
-            .transpose()?;
         let token = CancellationToken::new();
-        let caller_id = caller.id().to_owned();
-        let ended = {
-            let mut drafts = self.drafts.lock().unwrap();
-            let mut ended: Vec<u64> = drafts
-                .iter()
-                .filter(|(_, draft)| draft.expires <= Instant::now())
-                .filter_map(|(_, draft)| draft.hold)
-                .collect::<Vec<_>>();
-            ended.extend(drafts.get(&caller_id).and_then(|draft| draft.hold));
-            drafts.retain(|_, draft| draft.expires > Instant::now());
-            if drafts.len() >= DRAFT_LIMIT && !drafts.contains_key(&caller_id) {
-                return Err(RpcError::service("report_busy", "Too many open reports"));
+        let drop_guard = token.clone().drop_guard();
+        let hold_task = if let Some(session) = &self.session {
+            let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel::<()>();
+            let wait_token = token.clone();
+            let scope = session.scope.clone();
+            let ctx = self.ctx.clone();
+            let task = self.tasks.spawn(async move {
+                let _ = scope
+                    .keep(&ctx, move || {
+                        Box::pin(async move {
+                            let _ = acquired_tx.send(());
+                            wait_token.cancelled().await;
+                            Ok(serde_json::Value::Null)
+                        })
+                    })
+                    .await;
+            });
+            if acquired_rx.await.is_err() {
+                drop(drop_guard);
+                let _ = task.await;
+                return Err(cancelled());
             }
-            if drafts
+            Some(task)
+        } else {
+            None
+        };
+        let caller_id = caller.id().to_owned();
+        let mut new_hold = Some((drop_guard, hold_task));
+        let (ended, refused) = {
+            let mut drafts = self.drafts.lock().unwrap();
+            let now = Instant::now();
+            let expired: Vec<String> = drafts
+                .iter()
+                .filter(|(_, draft)| draft.expires <= now)
+                .map(|(caller, _)| caller.clone())
+                .collect();
+            let mut ended: Vec<Draft> = expired
+                .into_iter()
+                .filter_map(|caller| drafts.remove(&caller))
+                .collect();
+            let refused = if drafts.len() >= DRAFT_LIMIT && !drafts.contains_key(&caller_id) {
+                Some(RpcError::service("report_busy", "Too many open reports"))
+            } else if drafts
                 .get(&caller_id)
                 .is_some_and(|draft| draft.running.is_some())
             {
-                return Err(busy());
-            }
-            drafts.insert(
-                caller_id.clone(),
-                Draft {
-                    id,
-                    snapshot,
-                    plan: Some(plan),
-                    running: None,
-                    expires,
-                    _drop: token.clone().drop_guard(),
-                    hold,
-                },
-            );
-            ended
-        };
-        for id in ended {
-            self.release(Some(id)).await;
-        }
-        let owner = self.clone();
-        let closed = caller.closed();
-        self.tasks.spawn(async move {
-            tokio::select! {
-                _ = token.cancelled() => return,
-                _ = owner.stop.cancelled() => {},
-                _ = owner.session_closing() => {},
-                _ = closed => {},
-                _ = tokio::time::sleep_until(expires) => {},
-            }
-            let ended = {
-                let mut drafts = owner.drafts.lock().unwrap();
-                if drafts.get(&caller_id).is_some_and(|draft| draft.id == id) {
-                    drafts.remove(&caller_id).and_then(|draft| draft.hold)
-                } else {
-                    None
+                Some(busy())
+            } else {
+                let (_drop, hold_task) = new_hold.take().expect("new draft hold");
+                if let Some(previous) = drafts.insert(
+                    caller_id.clone(),
+                    Draft {
+                        id,
+                        snapshot,
+                        plan: Some(plan),
+                        running: None,
+                        expires,
+                        _drop,
+                        hold_task,
+                    },
+                ) {
+                    ended.push(previous);
                 }
+                None
             };
-            owner.release(ended).await;
-        });
+            (ended, refused)
+        };
+        if refused.is_none() {
+            let owner = self.clone();
+            let closed = caller.closed();
+            self.tasks.spawn(async move {
+                tokio::select! {
+                    _ = token.cancelled() => return,
+                    _ = owner.stop.cancelled() => {},
+                    _ = owner.session_closing() => {},
+                    _ = closed => {},
+                    _ = tokio::time::sleep_until(expires) => {},
+                }
+                let ended = {
+                    let mut drafts = owner.drafts.lock().unwrap();
+                    if drafts.get(&caller_id).is_some_and(|draft| draft.id == id) {
+                        drafts.remove(&caller_id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(draft) = ended {
+                    draft.release_hold().await;
+                }
+            });
+        }
+        for draft in ended {
+            draft.release_hold().await;
+        }
+        if let Some(error) = refused {
+            if let Some((drop_guard, hold_task)) = new_hold {
+                drop(drop_guard);
+                if let Some(task) = hold_task {
+                    let _ = task.await;
+                }
+            }
+            return Err(error);
+        }
         Ok(answer)
     }
 
-    async fn plan(&self, caller: &str, value: Value) -> Result<Value, RpcError> {
+    fn plan(&self, caller: &str, value: Value) -> Result<Value, RpcError> {
         if let Some(model) = value
             .pointer("/generation/model")
             .and_then(Value::as_object)
@@ -331,37 +396,18 @@ impl Reports {
                 "Model-assisted reports are unavailable",
             ));
         }
-        let (mut plan, through, branch, previous) = {
-            let mut drafts = self.drafts.lock().unwrap();
-            let draft = get(&mut drafts, caller, request.report_id)?;
-            if draft.running.is_some() {
-                return Err(busy());
-            }
-            (
-                Plan::local(&draft.snapshot, request.redact, instructions),
-                draft.snapshot.conversation_through,
-                draft.snapshot.branch.clone(),
-                draft.plan.as_ref().map(|plan| plan.plan_id),
-            )
-        };
-        if !request.redact
-            && plan.evidence.includes_timeline()
-            && let (Some(session), Some(through), Some(branch)) = (&self.session, through, branch)
-        {
-            plan.evidence.conversation =
-                crate::evidence::capture_conversation(&session.tree, &branch, through).await;
-        }
         let mut drafts = self.drafts.lock().unwrap();
         let draft = get(&mut drafts, caller, request.report_id)?;
         if draft.running.is_some() {
             return Err(busy());
         }
-        if draft.plan.as_ref().map(|plan| plan.plan_id) != previous {
-            return Err(RpcError::service(
-                "report_plan_stale",
-                "The report plan has changed or was consumed",
-            ));
-        }
+        let (evidence, status) = render::review(
+            &draft.snapshot,
+            request.redact,
+            request.include_conversation.unwrap_or(!request.redact),
+            instructions,
+        );
+        let plan = Plan::local(evidence, status)?;
         let response = reply(&plan)?;
         draft.plan = Some(plan);
         Ok(response)
@@ -389,8 +435,8 @@ impl Reports {
             });
             plan
         };
-        let response = plan.evidence.generate();
-        let (run, ended) = {
+        let response = plan.rendered.generate();
+        let (response, ended) = {
             let mut drafts = self.drafts.lock().unwrap();
             let draft = get(&mut drafts, caller, request.report_id)?;
             let run = draft
@@ -400,11 +446,13 @@ impl Reports {
             if run.cancelled {
                 return Err(cancelled());
             }
-            (run, drafts.remove(caller).and_then(|draft| draft.hold))
+            let response = response?;
+            let ended = drafts.remove(caller);
+            (response, ended)
         };
-        let _ = run;
-        let response = response?;
-        self.release(ended).await;
+        if let Some(draft) = ended {
+            draft.release_hold().await;
+        }
         Ok(response)
     }
 
@@ -425,12 +473,14 @@ impl Reports {
                 }
                 Cancel::Report { report_id } => {
                     get(&mut drafts, caller, report_id)?;
-                    let ended = drafts.remove(caller).and_then(|draft| draft.hold);
+                    let ended = drafts.remove(caller);
                     (true, ended)
                 }
             }
         };
-        self.release(ended).await;
+        if let Some(draft) = ended {
+            draft.release_hold().await;
+        }
         Ok(json!({"cancelled": cancelled}))
     }
 }

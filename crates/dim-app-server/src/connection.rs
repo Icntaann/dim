@@ -14,7 +14,7 @@ use dim_agent_capabilities::{
     skills::SkillsBranch,
     workspace_tools::background::{BackgroundExec, TaskError},
 };
-use dim_agent_runtime::{AgentError, Names, Session, TimelineQueryDirection, TimelineQueryScope};
+use dim_agent_runtime::{AgentError, Names, Session};
 use dim_agent_types::{
     ContentBlock, DEFAULT_BRANCH_ID, InputMessageData, ROOT_BRANCH_ID, UserInput,
 };
@@ -42,6 +42,7 @@ use std::{
 };
 use subscription::Attachment;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tracing::Instrument;
 pub(crate) use upload_staging::UploadStaging;
 
 const MAX_REQUESTS: usize = 64;
@@ -125,6 +126,8 @@ pub(crate) enum Entry {
 pub(crate) struct Connection {
     pub id: String,
     pub version: OnceLock<u32>,
+    /// The capabilities this connection declared in its hello.
+    pub features: OnceLock<Vec<String>>,
     /// The protocol instance this connection completed hello with.
     pub instance: OnceLock<String>,
     /// The channel declared by `hello`; informational, never durable.
@@ -161,6 +164,7 @@ impl Drop for Inflight {
 /// It holds the connection weakly, so a kept handle does not keep it alive.
 pub(crate) struct DirectConnection {
     id: String,
+    features: Vec<String>,
     connection: Weak<Connection>,
     closed: CancellationToken,
     unloading: CancellationToken,
@@ -169,6 +173,7 @@ impl DirectConnection {
     fn new(connection: &Arc<Connection>, unloading: &CancellationToken) -> Arc<Self> {
         Arc::new(Self {
             id: connection.id.clone(),
+            features: connection.features.get().cloned().unwrap_or_default(),
             connection: Arc::downgrade(connection),
             closed: connection.closed.clone(),
             unloading: unloading.clone(),
@@ -211,6 +216,9 @@ impl CallerConnection for DirectConnection {
     fn id(&self) -> &str {
         &self.id
     }
+    fn features(&self) -> &[String] {
+        &self.features
+    }
     fn notify(
         &self,
         method: &str,
@@ -226,6 +234,9 @@ impl CallerConnection for DirectConnection {
                 _ = unloading.cancelled() => {}
             }
         })
+    }
+    fn is_closed(&self) -> bool {
+        self.closed.is_cancelled() || self.unloading.is_cancelled()
     }
 }
 
@@ -276,6 +287,9 @@ impl CallerConnection for CallSink {
     fn id(&self) -> &str {
         self.direct.id()
     }
+    fn features(&self) -> &[String] {
+        self.direct.features()
+    }
     fn notify(
         &self,
         method: &str,
@@ -295,6 +309,9 @@ impl CallerConnection for CallSink {
     fn closed(&self) -> BoxFuture<'static, ()> {
         self.direct.closed()
     }
+    fn is_closed(&self) -> bool {
+        self.direct.is_closed()
+    }
 }
 impl Connection {
     pub fn new(
@@ -307,6 +324,7 @@ impl Connection {
         let connection = Arc::new(Self {
             id: uuid::Uuid::new_v4().to_string(),
             version: OnceLock::new(),
+            features: OnceLock::new(),
             instance: OnceLock::new(),
             client: OnceLock::new(),
             entry,
@@ -710,6 +728,21 @@ impl Connection {
     fn protocol_version(&self) -> u32 {
         *self.version.get().expect("handshake precedes requests")
     }
+    /// Whether this connection declared `feature` at hello. Without a hello
+    /// (in-process calls) no feature is declared.
+    pub(crate) fn offers(&self, feature: &str) -> bool {
+        self.features
+            .get()
+            .is_some_and(|features| features.iter().any(|offered| offered == feature))
+    }
+    pub(crate) fn mcp_identity(&self) -> bool {
+        self.offers(dim_agent_types::MCP_IDENTITY_FEATURE)
+    }
+    /// Whether this connection declared the per-turn provider web-search
+    /// projection (`session.submit.webSearch`).
+    pub(crate) fn web_search_input(&self) -> bool {
+        self.offers(dim_agent_types::WEB_SEARCH_FEATURE)
+    }
     /// The line a call acts on when it omits `branchId`: the root while this
     /// connection's event projection carries the root alone, the Session's
     /// default branch otherwise (design §14, §15, §20.22). A v1 connection
@@ -1068,8 +1101,18 @@ impl Connection {
         id: RequestId,
         call: Call,
     ) -> Option<Result<Reply, RpcError>> {
+        // A cold acquisition can restore the Session. Only the subsequent
+        // read can promise a retry, even when restoration encountered a lock.
+        let admission_error = |error: RpcError| match &call {
+            Call::Attach(_)
+            | Call::SessionMethods(_)
+            | Call::History(_)
+            | Call::HistoryDisplay(..)
+            | Call::HistoryDetail(_) => error.for_failed_read(),
+            _ => error,
+        };
         if let Err(error) = self.validate_call(rpc, &call) {
-            return Some(Err(error));
+            return Some(Err(admission_error(error)));
         }
         if call.is_web_entry() {
             return Some(self.web(call).await);
@@ -1116,13 +1159,23 @@ impl Connection {
             _ => None,
         };
         let usage = if let Some(session_id) = session_id {
+            let timing = match &call {
+                Call::Attach(_) => tracing::trace_span!(
+                    target: "dim_app_server::startup_timing", parent: None, "session.attach.acquire"
+                ),
+                Call::History(_) | Call::HistoryDisplay(..) => tracing::trace_span!(
+                    target: "dim_app_server::startup_timing", parent: None, "session.history.acquire"
+                ),
+                _ => tracing::Span::none(),
+            };
             match rpc
                 .index
                 .acquire_checked(session_id, expected_cwd.as_deref())
+                .instrument(timing)
                 .await
             {
                 Ok(usage) => Some(usage),
-                Err(error) => return Some(Err(RpcError::from(error))),
+                Err(error) => return Some(Err(admission_error(error.into()))),
             }
         } else {
             None
@@ -1819,7 +1872,10 @@ impl Connection {
                 if p.task_id.is_empty() {
                     return Err(RpcError::invalid("taskId must not be empty"));
                 }
-                let result = session.line(&p.branch_id).and_then(|owner| owner.service::<BackgroundExec>())?
+                let exec = session
+                    .line(&p.branch_id)
+                    .and_then(|owner| owner.service::<BackgroundExec>())?;
+                let result = exec
                     .stop(p.task_id)
                     .await
                     .map_err(|error| match error {
@@ -1971,7 +2027,10 @@ impl Connection {
                                     ),
                                 ));
                             }
-                            let state = session.line(&branch,).map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())?
+                            use dim_agent_capabilities::prompt_state::PromptSnapshot;
+                            let state = session
+                                .line(&branch)?
+                                .get::<PromptSnapshot>()
                                 .ok_or_else(RpcError::reloading)?;
                             let current = state.configuration.ok_or_else(|| {
                             RpcError::invalid(
@@ -2275,7 +2334,28 @@ impl Connection {
                 ));
             }
         };
-        let managed = rpc.ctx.get::<crate::worktrees::ManagedWorktrees>();
+        let retain = startup_admission.is_some() || source.is_some();
+        let provider = rpc.ctx.get::<crate::provider::ProviderService>();
+        let finish = move |session: Session| -> BoxFuture<
+            'static,
+            Result<(), crate::agents::CreateSessionError>,
+        > {
+            let provider = provider.clone();
+            let _source = source;
+            Box::pin(async move {
+                if !retain {
+                    return Ok(());
+                }
+                let provider = provider
+                    .ok_or_else(|| crate::agents::CreateSessionError::Rpc(RpcError::reloading()))?;
+                provider
+                    .retain_startup(&session, &session.config().model)
+                    .map_err(|error| {
+                        crate::agents::CreateSessionError::Rpc(provider_error(error))
+                    })?;
+                Ok(())
+            })
+        };
         let (session, worktree) = rpc
             .index
             .create_with_worktree(
@@ -2284,31 +2364,10 @@ impl Connection {
                 self.protocol_version(),
                 origin,
                 params.worktree,
-                &self.closed,
                 None,
+                finish,
             )
             .await?;
-        if startup_admission.is_some() || source.is_some() {
-            let retained = rpc
-                .ctx
-                .get::<crate::provider::ProviderService>()
-                .ok_or_else(RpcError::reloading)
-                .and_then(|provider| {
-                    provider
-                        .retain_startup(&session, &session.config().model)
-                        .map_err(provider_error)
-                });
-            if let Err(error) = retained {
-                rpc.index
-                    .delete(session.id())
-                    .await
-                    .map_err(RpcError::from)?;
-                if let (Some(created), Some(managed)) = (&worktree, &managed) {
-                    managed.discard(created, &self.closed).await;
-                }
-                return Err(error);
-            }
-        }
         rpc.index.retain_versions();
         Ok(Reply::Create(CreateResult {
             session_id: session.id().to_owned(),
@@ -2321,7 +2380,7 @@ impl Connection {
                 session.config().model.metadata.as_ref(),
             ),
             sequence: rpc_line(rpc.index.as_ref(), session.id(), ROOT_BRANCH_ID)?.sequence(),
-            worktree: worktree.as_ref().map(|created| created.reply()),
+            worktree,
             auto_compact_window_elevation,
         }))
     }

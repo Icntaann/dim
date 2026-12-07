@@ -47,7 +47,8 @@ with its existing owner; management never writes another owner's state.
 | Provider module boundary `stored_selection` (Rust) | Native data-boundary consumers such as Migration; §3.7 adds one pure function over an admitted record, not an RPC, host port or management method |
 | Provider host port `SelectableModelsHost` (core `dim-agent-capabilities`), provided by the profile's model owner (Provider, or the configured model file) | In-process owners that route by model capability (Modality) and the `agent` tool's `models` action; §3.6 adds two reads, not a management method or RPC method |
 | Provider host port `ModalityConnectionHost` (core `dim-agent-capabilities`), provided by the profile's model owner | Modality's process adapters for image generation, editing and enhancement; §3.6 defines one per-call resolution, not a management method or RPC method |
-| Account namespaces | Account owners provide login, usage and logout. The [ChatGPT plan provider](chatgpt-plan.md) owns `account.chatgpt`. |
+| Account namespaces | Each owner advertises its supported login methods and actions. The [ChatGPT plan provider](chatgpt-plan.md) owns `account.chatgpt`, including usage and its revocation-aware logout. |
+| [`account.google`](google-ai-ultra.md) | The Google plan owner provides `status`, `login.browser.begin`, `login.browser.complete`, `login.status`, `login.cancel` and `logout`. Its descriptor omits usage. Logout clears the local credentials and returns an `AccountSnapshot` with `credentialEpoch` and `generation`. A signed-out snapshot omits `account`. The owner keeps the refresh token and DPoP private key in the credential store. Users revoke Dim’s grant through their Google Account. |
 | `ProviderConnectionResolver`, `ModelSelectionHost` | Provider implements catalog/route decisions through existing types; no new core port |
 | `auxiliaryModel.complete` | Existing caller-selected S4 contract, unchanged |
 | `provider` Settings source, user scope (`provider.json`) | The Provider part registers it; it holds `userAgent`, the User-Agent override (§2, Model request identity), so a user's choice is a declared, validated document rather than a request-local input |
@@ -237,8 +238,8 @@ snapshot across account owners.
 | `credentialAuthority` | `static` / `openai_codex` / `grok` / `account`; the credential owner |
 | `version` | Record version or `null` only when an account entry has no local catalog record; never a fabricated zero |
 | `enabled` | Boolean for a static record; `null` when the account-owned record has no Provider enable flag |
-| `account` | Optional `{namespace, loginMethods, state}`; namespace is `account`, `account.codex` or `account.grok`, login methods are `browser`/`device`, and state is that namespace's existing public status reply; absent for static authority |
-| `actions` | Available operation names: `update`, `delete`, `refresh`, `models.create`, `models.edit`, `models.reset`, `models.delete`, `models.set_enabled`, `preferences.update`, `login`, `logout`, `usage`; no per-action reason codes |
+| `account` | Optional `{namespace, loginMethods, state}`. The namespace is `account`, `account.chatgpt`, `account.codex`, `account.grok` or `account.google`. Login methods are `browser` or `device`. The state follows the namespace’s public status reply. Static providers omit this field. |
+| `actions` | Available operation names: `update`, `delete`, `refresh`, `models.create`, `models.edit`, `models.reset`, `models.delete`, `models.set_enabled`, `preferences.update`, `login`, `logout`, and `usage` only when the account namespace offers it (`account.google` omits it); no per-action reason codes |
 | `connection` | Safe static-record connection below; `null` when connection configuration exists only in the optional account package |
 | `models` | `{model: ModelEntry, source: "default" \| "override" \| "user", enabled: boolean, endpoint: ModelProtocol \| null, unavailableReason: string \| null, missingLimits: ("contextWindow" \| "maxOutputTokens")[], actions: string[], endpointOverride?: NewApiEndpoint}[]`; endpoint overrides use the executable subset in §6. `null` only for an account entry with no local catalog record. Bad catalog data is an error. `missingLimits` names the limits no source declared (§3.5) and is empty otherwise. `catalogName` is the name `provider.catalog` publishes for that row, present only when it differs from `model.displayName`; an absent field means the display name is already the one to show. It is computed, so `model.displayName` stays the name the provider or the user stated and an edit never writes the computed name back. Model actions are `set_enabled`, `edit`, `reset`, `delete`, restricted by origin/authority, and `set_enabled` only on an entry without an `unavailableReason`, because the set keeps an unavailable entry's enablement |
 | `preferences` | Map from model ID to the existing `ModelPreferences` shape |
@@ -479,6 +480,17 @@ typed errors in §3.4. Existing writes retain `mutating:true`, `interruption:Dra
 selection and answer the existing catalog or `{version}`. A client that rereads
 only the edited row requests the summary; the committed version is the CAS token
 for its next write. Absent `reply` keeps the full reply for existing callers.
+
+For a model or preference write, `reply:"summary"` answers the committed version
+alone: the write does not construct the catalog or management view it would
+discard. A write that names one model reads that model's header, descriptor and
+state plus only the validation and naming inputs it needs, and writes that
+model's owned rows and the Provider version. A preference-only write leaves the
+name index untouched. A display-name or alias change replaces only that model's
+naming rows, so the collision component a reader reaches is the one a full
+rebuild would produce. Creation checks the target ID through the index; deletion
+clears the target's owned references in the same transaction. A full reply still
+constructs the complete edit snapshot.
 
 The client generates and retains the UUID before sending. `create` accepts only
 a canonical lowercase hyphenated UUID; another value returns
@@ -1109,6 +1121,12 @@ resolved route, not the catalog's `vision` flag or a vendor name in a model ID.
 Text and image references do not trigger this rule. The limit travels only
 with the resolved connection and is not a catalog, settings or storage field.
 Aimux applies it at its [HTTP send boundary](../../../crates/dim-agent-aimux/README.md).
+
+`providerWebSearch` is not a declared capability a source or an edit may set: Provider derives it at
+the serving boundary from the route alone — the official DeepSeek Responses endpoint with
+`deepseek-flash` and no `Host` override ([Provider web search §2](../deepseek-web-search.md#2-route-and-capability)).
+It is false and omitted for every other route, and a later base-URL edit moves it without touching
+the stored descriptor or an override.
 
 ### 3.6 Selectable models for process owners
 

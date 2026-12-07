@@ -6,12 +6,12 @@ use crate::{
     now,
 };
 use dim_agent_capabilities::file_storage::{
-    Bytes, ClaimRequest, FileError, FileStorage, Permissions, ReadRequest, ReleaseRequest, RootRef,
-    UpdateRequest, WriteRequest,
+    Bytes, FileError, FileStorage, ReadRequest, RootRef, UpdateRequest,
 };
 use dim_app_server::managed_provider::{AccountSnapshot, AccountView, ManagedError};
 use reqwest::Client;
 use rutis::Ctx;
+use rutis::host::CtxHost;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -326,26 +326,15 @@ fn document(bytes: &[u8]) -> Result<Doc> {
     }
 }
 
-/// One claimed `auth.json`.
+/// One queued `auth.json` operation. Dropping it releases the process queue.
 struct AuthFile {
-    claim: Uuid,
     files: Arc<FileStorage>,
     path: String,
     /// The owner's read of whether the file stores a signed-in account, moved
-    /// by every observation made under this lease: a write, or a read of the
-    /// file. `None` until an observation initializes it.
+    /// by every observation made while this handle is open: a write, or a read
+    /// of the file. `None` until an observation initializes it.
     account: watch::Sender<Option<bool>>,
-}
-impl Drop for AuthFile {
-    fn drop(&mut self) {
-        let files = self.files.clone();
-        let claim_id = self.claim;
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = files.release(ReleaseRequest { claim_id }).await;
-            });
-        }
-    }
+    _queue: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl AuthFile {
@@ -366,20 +355,43 @@ impl AuthFile {
         Ok((document(&bytes)?, Some(bytes)))
     }
     async fn write(&mut self, doc: &Doc) -> Result<()> {
-        let mut bytes = serde_json::to_vec_pretty(doc).map_err(|_| ManagedError::InvalidStore)?;
-        bytes.push(b'\n');
-        let claim = self.claim;
-        let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
+        let next = doc.clone();
         match self
             .files
             .update(
+                &Ctx::root().unwrap(),
                 UpdateRequest {
                     path: self.path.clone(),
-                    claim_id: Some(claim),
                 },
-                move |_| {
-                    let bytes = bytes.clone();
-                    Box::pin(async move { Ok(bytes.lock().unwrap().take().map(Bytes::new)) })
+                move |current| {
+                    let next = next.clone();
+                    Box::pin(async move {
+                        let mut current = match current {
+                            None => Map::new(),
+                            Some(data) => {
+                                let bytes = data.decode().map_err(|error| {
+                                    FileError::rejected("invalid", error.to_string())
+                                })?;
+                                document(&bytes).map_err(|_| {
+                                    FileError::rejected("invalid", "invalid account file")
+                                })?
+                            }
+                        };
+                        for field in [TOKENS, STATE] {
+                            match next.get(field) {
+                                Some(value) => {
+                                    current.insert(field.to_owned(), value.clone());
+                                }
+                                None => {
+                                    current.remove(field);
+                                }
+                            }
+                        }
+                        let mut bytes = serde_json::to_vec_pretty(&Value::Object(current))
+                            .map_err(|_| FileError::rejected("invalid", "cannot encode"))?;
+                        bytes.push(b'\n');
+                        Ok(Some(Bytes::new(bytes)))
+                    })
                 },
             )
             .await
@@ -461,18 +473,6 @@ impl AuthFile {
             return Err(ManagedError::UnsupportedSchema);
         }
         let backup = format!("{}.dim-reset-backup", self.path);
-        let existing = self
-            .files
-            .read(ReadRequest {
-                path: backup.clone(),
-                offset: None,
-                length: None,
-            })
-            .await
-            .map_err(file_error)?;
-        if existing.data.is_some() {
-            return Err(ManagedError::AccountResetBlocked);
-        }
         let original = self
             .files
             .read(ReadRequest {
@@ -487,19 +487,35 @@ impl AuthFile {
             .decode()
             .map_err(file_error)?;
         let original = Arc::new(std::sync::Mutex::new(Some(original)));
-        self.files
-            .write(
-                WriteRequest {
-                    path: backup,
-                    permissions: Permissions::Private,
+        let caller = Ctx::root().map_err(|_| ManagedError::StorageError)?;
+        let created = self
+            .files
+            .update(
+                &caller,
+                UpdateRequest {
+                    path: backup.clone(),
                 },
-                move || {
+                move |current| {
                     let original = original.clone();
-                    Box::pin(async move { Ok(original.lock().unwrap().take().map(Bytes::new)) })
+                    Box::pin(async move {
+                        if current.is_some() {
+                            return Err(FileError::rejected(
+                                "exists",
+                                "the reset backup already exists",
+                            ));
+                        }
+                        Ok(original.lock().unwrap().take().map(Bytes::new))
+                    })
                 },
             )
-            .await
-            .map_err(file_error)?;
+            .await;
+        match created {
+            Ok(_) | Err(FileError::Unsynced { .. }) => {}
+            Err(FileError::Rejected { reason, .. }) if reason == "exists" => {
+                return Err(ManagedError::AccountResetBlocked);
+            }
+            Err(error) => return Err(file_error(error)),
+        }
         doc.remove(TOKENS);
         doc.insert(STATE.into(), signed_out(None, false)?);
         self.write(doc).await
@@ -508,7 +524,6 @@ impl AuthFile {
 
 pub(super) struct Store {
     files: Arc<FileStorage>,
-    ctx: Ctx,
     root: usize,
     client: Client,
     stopping: CancellationToken,
@@ -516,16 +531,18 @@ pub(super) struct Store {
     /// write of it: the provider publishes the App Server's availability from
     /// the account's own transitions. `None` until the store reads the file.
     account: watch::Sender<Option<bool>>,
+    /// Serializes this store's reads, token requests and writes.
+    queue: Arc<tokio::sync::Mutex<()>>,
 }
 impl Store {
-    pub fn new(files: Arc<FileStorage>, ctx: Ctx, root: usize, client: Client) -> Self {
+    pub fn new(files: Arc<FileStorage>, _ctx: Ctx, root: usize, client: Client) -> Self {
         Self {
             files,
-            ctx,
             root,
             client,
             stopping: CancellationToken::new(),
             account: watch::Sender::new(None),
+            queue: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
     /// The account file's signed-in state: the initialized observation, then
@@ -581,17 +598,16 @@ impl Store {
         if self.stopping.is_cancelled() || cancel.is_cancelled() {
             return Err(ManagedError::ServiceReloading);
         }
-        let claimed = tokio::select! {
+        let queue = tokio::select! {
             _ = self.stopping.cancelled() => return Err(ManagedError::ServiceReloading),
             _ = cancel.cancelled() => return Err(ManagedError::ServiceReloading),
-            claimed = self.files.claim(&self.ctx, ClaimRequest { path: path.clone() }) => claimed,
-        }
-        .map_err(file_error)?;
+            queue = self.queue.clone().lock_owned() => queue,
+        };
         Ok(AuthFile {
-            claim: claimed.claim_id,
             files: self.files.clone(),
             path,
             account: self.account.clone(),
+            _queue: queue,
         })
     }
 
@@ -793,10 +809,8 @@ impl Store {
         let generated = id.clone();
         self.files
             .update(
-                UpdateRequest {
-                    path,
-                    claim_id: None,
-                },
+                &Ctx::root().unwrap(),
+                UpdateRequest { path },
                 move |current| {
                     let id = generated.clone();
                     let slot = slot.clone();

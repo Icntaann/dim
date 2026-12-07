@@ -1,4 +1,3 @@
-import './permission-policy.test.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -39,9 +38,6 @@ test('packed plugin service types compile the author guide and enforce the publi
   const permissionsFixture = path.join(directory, 'session-permissions.mts');
   writeFileSync(permissionsFixture, readFileSync(path.join(root, 'runtime/fixtures/session-permissions.ts'), 'utf8')
     .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
-  const workflowFixture = path.join(directory, 'workflow-files.mts');
-  writeFileSync(workflowFixture, readFileSync(path.join(root, 'runtime/fixtures/workflow-files.ts'), 'utf8')
-    .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const eventHubFixture = path.join(directory, 'event-hub-producer.mts');
   writeFileSync(eventHubFixture, readFileSync(path.join(root, 'runtime/fixtures/event-hub-producer.ts'), 'utf8')
     .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
@@ -59,7 +55,8 @@ test('packed plugin service types compile the author guide and enforce the publi
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SettingsResult, Sessions, WorkflowFiles, WorkflowFileEntry, WorkflowFilesErrorThrown, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, SessionMetadata, SessionMetadataResult, AuxiliaryModel, AuxiliaryReply, FileScope, FileResult, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
+import type { Settings, SettingsResult, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, AuxiliaryModel, AuxiliaryReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
+import type { ModalityTasks } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
 import type { ConfigureUpdate, InitialPromptConfiguration } from 'dimcode/branch-services.js';
 declare const initial: InitialPromptConfiguration;
@@ -79,10 +76,10 @@ void [initialReply, entryReply, bridgeInteger, configuredReply, invalidReply, cl
 declare const settings: Settings;
 declare const sessions: Sessions;
 declare const permissions: SessionPermissions;
-declare const workflowFiles: WorkflowFiles;
-declare const metadata: SessionMetadata;
+declare const store: Store;
+declare const managed: ManagedWorktrees;
 declare const auxiliary: AuxiliaryModel;
-declare const files: FileScope;
+declare const files: PluginFiles;
 declare const tools: ToolRegistry;
 declare const execute: ToolExecute;
 declare const methods: SessionMethods;
@@ -145,19 +142,6 @@ void permissions.permission({ sessionId: 'session' });
 const permissionEnvelope: { ok: boolean } = await permissions.permission(at);
 // @ts-expect-error generated permission versions preserve number | bigint.
 const lossyPermissionVersion: number = permission.version;
-const definitionBytes: Uint8Array = await workflowFiles.read({ root: { package: 'installed' }, path: 'example.yaml' });
-const definitions: WorkflowFileEntry[] = await workflowFiles.list({ root: { project: '/workspace' } });
-const created: void = await workflowFiles.createDirectory({ root: { project: '/workspace' } });
-const replaced: void = await workflowFiles.replace({ root: { project: '/workspace' }, path: 'example.yaml', bytes: definitionBytes });
-declare const fileError: WorkflowFilesErrorThrown;
-const fileCode: string = fileError.code;
-void definitions; void created; void replaced; void fileCode;
-// @ts-expect-error raw FileStorage root indices are not exposed.
-void workflowFiles.read({ root: 0, path: 'example.yaml' });
-// @ts-expect-error replacement uses native Bytes, not JSON text or a storage envelope.
-void workflowFiles.replace({ root: { project: '/workspace' }, path: 'example.yaml', bytes: 'text' });
-// @ts-expect-error original caller context is supplied by the generator.
-void workflowFiles.list({}, { root: { project: '/workspace' } });
 void settings.read({ source: 'web', scope: 'user' });
 void settings.update({ source: 'web', scope: { project: 1 }, expectedRevision: 'opaque', document: { maxResults: 10 } });
 const projects: SettingsResult<{ projects: { root: number; cwd: string }[] }> = settings.projects({});
@@ -169,6 +153,17 @@ void settings.update({ source: 'web', scope: 'user', document: {} });
 // @ts-expect-error Settings documents are JSON objects.
 void settings.update({ source: 'web', scope: 'user', expectedRevision: 'opaque', document: [] });
 void sessions.launch({ cwd: '/workspace', policy: { preset: 'read-only' } });
+const selection: import('dimcode/plugin').LaunchModelRequest = {
+  cwd: '/workspace', model: { providerId: 'fixture', modelId: 'pinned' }, reasoningEffort: 'high',
+};
+const validated: Promise<import('dimcode/plugin').SessionsResult<null>> = sessions.validateLaunchModel(selection);
+void validated;
+void sessions.launch(selection);
+void sessions.validateLaunchModel({ cwd: '/workspace' });
+// @ts-expect-error native launch accepts an omitted effort or a string.
+void sessions.launch({ cwd: '/workspace', reasoningEffort: null });
+// @ts-expect-error native validation also rejects an explicit null effort.
+void sessions.validateLaunchModel({ cwd: '/workspace', reasoningEffort: null });
 void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'input',
   args: [{ submission_id: 'notebook:unique', mode: 'queue', blocks: [{ type: 'raw', text: 'notebook' }] }] });
 void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'lookup',
@@ -201,11 +196,31 @@ void hub.publish({ source: 'example', type: 'example.ping', id: 'ping-3' });
 declare const hubError: EventHubErrorThrown;
 const hubCode: 'invalid_params' | 'invalid_event' | 'invalid_declaration' | 'duplicate_source' | 'no_caller_row' | 'unknown_source' | 'unknown_type' | 'too_large' | 'storage' | 'transport' | 'failed' | 'session_closed' | 'branch_missing' | 'branch_ended' | 'reloading' | 'rejected' | 'ambiguous' | 'publication_unknown' = hubError.code;
 void hubCode;
-void metadata.read({ sessionId: at.sessionId });
-const titled: Promise<SessionMetadataResult<{ revision: number }>> = metadata.setTitle({
-  sessionId: at.sessionId, expectedRevision: 0, title: { text: 'Notebook', source: 'manual' } });
+const stored: Promise<{ revision: number | bigint; title?: { text: string; source: 'auto' | 'manual' } | null }> = store.metadata(at.sessionId);
+void stored;
+const created: Promise<{ worktree: WorktreeReply; result: unknown }> =
+  managed.create({ source: '/tmp/source' }, async worktree => ({ result: { worktree } }));
+void created;
+void managed.list({});
+void managed.remove({ taskId: 'abc123', force: false });
+void store.associateWorktree(at.sessionId, { repository: '/repo/.git', root: '/worktrees/abc123/repo' }, '/worktrees/abc123/repo');
+const titled: Promise<number | bigint> = store.setTitle(at.sessionId, 0, { text: 'Notebook', source: 'manual' });
 void titled;
-void metadata.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: null });
+void store.setTitle(at.sessionId, 1, null);
+const listed = await store.catalog({ cwd: '/work' }, null, 3, [], [], () => new Promise<void>(() => {}));
+const rows: [string, string][] = listed.sessions.map(row => [row.sessionId, row.cwd]);
+void rows;
+void store.catalog({ cwd: ['/work', '/other'], limit: 10 }, 'agent', 3, [], [], () => new Promise<void>(() => {}));
+// @ts-expect-error catalog's optional fields are omitted, not null.
+void store.catalog({ limit: null }, null, 3, [], [], () => new Promise<void>(() => {}));
+declare const modality: ModalityTasks;
+void modality.list();
+void modality.list({ state: 'running', limit: 5 });
+void modality.status({ task_id: 'mt_1' });
+const capabilitySnapshot: Promise<unknown> = modality.capabilities(() => Promise.resolve());
+void capabilitySnapshot;
+// @ts-expect-error a call that can wait takes the caller's cancellation function.
+void modality.wait({ task_id: 'mt_1' });
 const titleReply: Promise<AuxiliaryReply> = auxiliary.complete({
   model: { providerId: 'provider', modelId: 'title' },
   request: { messages: [{ role: 'user', content: 'hello' }], maxOutputTokens: 32 },
@@ -225,20 +240,32 @@ void auxiliary.complete({ model: { providerId: 'provider', modelId: 'title' }, r
 void auxiliary.complete({ request: { messages: [] } });
 // @ts-expect-error the binding accepts one call object, not positional arguments.
 void auxiliary.complete({ providerId: 'provider', modelId: 'title' }, { messages: [] });
-// @ts-expect-error an omitted title is not a clear.
-void metadata.setTitle({ sessionId: at.sessionId, expectedRevision: 1 });
 // @ts-expect-error a title's source is auto or manual.
-void metadata.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: { text: 'x', source: 'user' } });
-const quiesced: null = files.quiesce();
-const closed: Promise<null> = files.close();
-const transaction: Promise<FileResult<FileResult<string | null>>> = files.withLock('notebook/state', file => file.read());
-void quiesced; void closed; void transaction;
+void store.setTitle(at.sessionId, 1, { text: 'x', source: 'user' });
+const page: { data?: string | null; size: number | bigint; eof: boolean } =
+  await files.read({ name: 'notebook/state.json', offset: 0, length: 64 });
+const transaction: Promise<unknown> = files.withLock(
+  { name: 'notebook/state.json' },
+  async text => ({ text: 'next', value: { previous: text } }),
+);
+const streamed: Promise<void> = files.write({ name: 'notebook/blob.bin' }, async () => null);
+const replaced: Promise<void> = files.replaceBytes({ name: 'notebook/blob.bin', bytes: 'AA==' });
+const whole: string | null = await files.readBytes({ name: 'notebook/blob.bin' });
+void [page, transaction, streamed, replaced, whole];
+// @ts-expect-error withLock names its file in a request object.
+void files.withLock('notebook/state.json', async text => ({ text, value: text }));
+// @ts-expect-error withLock's work answers {text, value}.
+void files.withLock({ name: 'notebook/state.json' }, async text => text);
+// @ts-expect-error read takes one request object with offset and length.
+void files.read({ name: 'notebook/state.json' });
+// @ts-expect-error replaceBytes takes base64 text, not a binary array.
+void files.replaceBytes({ name: 'notebook/blob.bin', bytes: new Uint8Array() });
 // @ts-expect-error a line call names the line it reaches.
 void sessions.call({ sessionId: at.sessionId, service: 'timelineContext', method: 'idle', args: [] });
 // @ts-expect-error policy field spelling follows PermissionPolicy.
 void sessions.launch({ cwd: '/workspace', policy: { allowed_tools: [] } });
-// @ts-expect-error lease replacement accepts text, not a host storage envelope.
-void files.withLock('state', file => file.replace({ version: 1, text: 'state' }));
+// @ts-expect-error withLock takes the file request before its work.
+void files.withLock({ name: 'state' }, file => file.replace({ version: 1, text: 'state' }));
 void execute({
   ...at, turnId: 'turn', callId: 'call', arguments: { text: 'hello' },
   config: { permissionPolicy: { preset: 'read-only', allowedTools: [], disallowedTools: [] },
@@ -293,11 +320,32 @@ const sessionId: string = session.sessionId;
 const restored: boolean = session.restored;
 const config: SessionConfig = session.config;
 const published: boolean = await branch.sessionLifecycle.activated();
-const held = await branch.sessionLifecycle.hold();
-const released: boolean = held === null ? false : await branch.sessionLifecycle.release(held);
-void sessionId; void restored; void config; void published; void released;
-// @ts-expect-error a hold is the id the row releases, not an object.
-const handle: { release(): void } = await branch.sessionLifecycle.hold();
+const keptValue: { kept: number } = await branch.sessionScope.keep(async () => ({ kept: 1 }));
+const keptVoid: null = await branch.sessionScope.keep(async () => {});
+const keptSync: number = await branch.sessionScope.keep(() => 42);
+const keptSyncVoid: null = await branch.sessionScope.keep(() => {});
+const faultWatch: number | bigint = await branch.sessionLifecycle.observeFault(() => {});
+const faultReleased: boolean = await branch.sessionLifecycle.release(faultWatch);
+const storeHead: number | bigint = await branch.timelineStore.head({ sessionId: sessionId, branchId: 'main' });
+const storeSnap: import('dimcode/plugin').TimelineRecoverySnapshot | null = await branch.timelineStore.latestSnapshot({
+  sessionId: sessionId, branchId: 'main', through: storeHead, interpreter: 'sdk',
+});
+const routedStoreHead: number | bigint = await branch.sessionScope.call({
+  service: 'timelineStore', method: 'head', args: [{ sessionId: sessionId, branchId: 'main' }],
+});
+void sessionId; void restored; void config; void published;
+void keptValue; void keptVoid; void keptSync; void keptSyncVoid;
+void faultReleased; void storeSnap; void routedStoreHead;
+// @ts-expect-error sessionLifecycle.hold was replaced by sessionScope.keep(work).
+void branch.sessionLifecycle.hold();
+// @ts-expect-error sessionScope.hold does not exist; use keep(work).
+void branch.sessionScope.hold();
+// @ts-expect-error keep work returns BridgeJsonValue or void, not a Date.
+void branch.sessionScope.keep(async () => new Date());
+// @ts-expect-error keep sync work returns BridgeJsonValue or void, not a Date.
+void branch.sessionScope.keep(() => new Date());
+// @ts-expect-error timelineStore.commits carries a listener and is not routable.
+void branch.sessionScope.call({ service: 'timelineStore', method: 'commits', args: [{ sessionId: sessionId }, () => {}] });
 const cancelled = () => new Promise<void>(() => {});
 void branch.dispatcher.listen('counter', ['input/message'], async event => {
   const sequence: number | bigint = event.sequence;
@@ -308,6 +356,12 @@ void branch.dispatcher.consume('counter', ['input/message'],
   async () => 1n,
   async event => { void (event.sequence as number | bigint) });
 const cutoff: number | bigint = await branch.dispatcher.committed();
+const dispatchState: { sequence: number | bigint; failure?: unknown } = await branch.dispatcher.dispatch();
+const reached: Promise<void> = branch.dispatcher.reached(cutoff);
+const failedDispatch: Promise<void> = branch.dispatcher.fail({ closed: 'branch closed' });
+void [dispatchState, reached, failedDispatch];
+// @ts-expect-error dispatcher.changed was replaced by dispatch() and reached().
+void branch.dispatcher.changed();
 const own: Awaited<ReturnType<Services['timeline']['query']>> = await branch.timeline.query({
   scope: 'branch', include_publishing: true, through: cutoff,
   query: { select: { kind: 'fields', fields: ['id', 'kind'] } },
@@ -325,8 +379,13 @@ const referencedEntry = await branch.timeline.query({
 void referencedEntry;
 void branch.timelineContext.input({ blocks: [{ type: 'raw', text: 'source marker' }], mode: 'queue' });
 void branch.timelineTree.create({ parent: 'main', at: cutoff, options: { prompt: 'child', source: { kind: 'host', operation_id: 'create-id' } }, open: null }, cancelled);
+void branch.timelineTree.create({ parent: 'main', at: cutoff, options: { prompt: 'child', title: 'ci watch', source: { kind: 'host', operation_id: 'create-id' } }, open: null }, cancelled);
+// @ts-expect-error a title is a string; the daemon refuses an explicit null.
+void branch.timelineTree.create({ parent: 'main', at: cutoff, options: { prompt: 'child', title: null, source: { kind: 'host', operation_id: 'create-id' } }, open: null }, cancelled);
 const directoryRecord = await branch.timelineTree.line('main');
 const parentCut: number | bigint | null | undefined = directoryRecord.info.branch_point;
+const lineTitle: string | undefined = directoryRecord.info.title;
+void lineTitle;
 const active: boolean = await branch.branchLifecycle.activated();
 const closing: Promise<void> = branch.branchLifecycle.closing();
 const identity: { sessionId: string; branchId: string } = await branch.timelineContext.identity();
@@ -376,6 +435,43 @@ void panel;
   assert.equal(declarations.status, 0, declarations.stdout + declarations.stderr);
   const checked = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
-    ...files, ...promptFixtures, routed, calls, branchFixture, partRow, permissionsFixture, workflowFixture, eventHubFixture, uiFixture], { encoding: 'utf8' });
+    ...files, ...promptFixtures, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, uiFixture], { encoding: 'utf8' });
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+});
+
+test('packed web-search switches reject null while omission and booleans compile', (t) => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'dim web search sdk '));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const npmCli = path.join(path.dirname(process.execPath), process.platform === 'win32'
+    ? 'node_modules/npm/bin/npm-cli.js' : '../lib/node_modules/npm/bin/npm-cli.js');
+  const packed = spawnSync(process.execPath, [npmCli, 'pack', path.join(root, 'npm'),
+    '--pack-destination', directory, '--offline', '--ignore-scripts', '--json'], { encoding: 'utf8' });
+  assert.equal(packed.status, 0, packed.stderr);
+  const archive = path.join(directory, JSON.parse(packed.stdout)[0].filename);
+  const packageRoot = path.join(directory, 'node_modules/dimcode');
+  mkdirSync(packageRoot, { recursive: true });
+  const extracted = spawnSync('tar', ['-xzf', archive, '--strip-components=1', '-C', packageRoot], { encoding: 'utf8' });
+  assert.equal(extracted.status, 0, extracted.stderr);
+  cpSync(path.join(root, 'runtime/node_modules/@arcships/rutis'),
+    path.join(directory, 'node_modules/@arcships/rutis'), { recursive: true });
+  const fixture = path.join(directory, 'web-search.mts');
+  writeFileSync(fixture, `
+import type { InputMessageData, RequestMetadata } from 'dimcode/branch-services.js';
+const inputOmitted: InputMessageData = {};
+const inputTrue: InputMessageData = { web_search: true };
+const inputFalse: InputMessageData = { web_search: false };
+// @ts-expect-error Rust rejects an explicit null.
+const inputNull: InputMessageData = { web_search: null };
+const metadataOmitted: RequestMetadata = {};
+const metadataTrue: RequestMetadata = { webSearch: true };
+const metadataFalse: RequestMetadata = { webSearch: false };
+// @ts-expect-error Rust rejects an explicit null.
+const metadataNull: RequestMetadata = { webSearch: null };
+void [inputOmitted, inputTrue, inputFalse, inputNull, metadataOmitted, metadataTrue, metadataFalse, metadataNull];
+`);
+  const compiler = path.join(root, 'runtime/node_modules/typescript/bin/tsc');
+  const checked = spawnSync(process.execPath, [compiler,
+    '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
+    fixture], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr);
 });

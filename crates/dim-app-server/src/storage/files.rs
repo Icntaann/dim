@@ -5,24 +5,26 @@
 //! A put is two write transactions around the file write. Txn 1 records the
 //! file as pending under this SessionStore generation `G`; txn 2 makes it
 //! owned only while the Session exists and the row is still pending under
-//! `G`. SQLite orders both against S5c's fork and delete, so no in-memory
+//! `G`. The record store orders both against Session fork and delete, so no in-memory
 //! lock is needed.
 //!
 //! A background sweep removes what no row owns: rows pending under a dead
 //! generation, which it claims first, unowned rows, and directory entries
 //! with no row at all, such as a directory a power loss restored after its
 //! row was deleted.
-use super::{SqliteStorage, sqlite::error};
+use super::{SqliteStorage, postgres::PostgresStorage, sqlite::error};
 use dim_agent_capabilities::{
     file_storage::{
         Bytes, FileError, FileStorage, ImportRequest, PathRequest, Permissions, ReadRequest,
         RootRef, WriteRequest,
     },
-    host::{SessionFileError, SessionFileErrorCode, SessionFileHost, StoredSessionFile},
+    host::{SessionFileError, SessionFileErrorCode, SessionFilesService, StoredSessionFile},
     host_platform::{HostPlatform, HostPlatformError, RemoveOutputDirectoryRequest},
 };
+use dim_agent_runtime::Result as StoreResult;
 use rusqlite::{Connection, TransactionBehavior, params};
 use rutis::Ctx;
+use rutis::host::CtxHost;
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -41,11 +43,36 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 /// One file's limit: a put is one message, and storage holds it in memory.
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 
+#[async_trait::async_trait]
+pub(super) trait FileRecords: Send + Sync {
+    async fn reserve_file(
+        &self,
+        session: String,
+        id: String,
+        generation: String,
+    ) -> StoreResult<bool>;
+    async fn commit_file(
+        &self,
+        session: String,
+        id: String,
+        generation: String,
+    ) -> StoreResult<Commit>;
+    async fn abandon_file(&self, id: String, generation: String) -> StoreResult<usize>;
+    async fn register_output(&self, session: String, path: String) -> StoreResult<bool>;
+    async fn owns_file(&self, session: String, id: String) -> StoreResult<bool>;
+    async fn owns_output(&self, session: String, path: String) -> StoreResult<bool>;
+    async fn owned_paths(&self, session: String) -> StoreResult<(Vec<String>, Vec<String>)>;
+    async fn removable_outputs(&self, session: String, own: PathBuf) -> StoreResult<Vec<PathBuf>>;
+    async fn claim_unowned(&self, generation: String) -> StoreResult<Vec<String>>;
+    async fn forget_unowned(&self, id: String) -> StoreResult<()>;
+    async fn recorded_files(&self, names: Vec<OsString>) -> StoreResult<Vec<bool>>;
+}
+
 /// The `sessionFiles` service of one SessionStore generation.
 #[derive(Clone)]
-pub(super) struct SessionFiles(Arc<Files>);
-struct Files {
-    db: Arc<SqliteStorage>,
+pub(super) struct Files {
+    db: Arc<dyn FileRecords>,
+    database_path: PathBuf,
     /// SessionStore's own context: each call reads the node's FileStorage,
     /// so a FileStorage reload reloads nothing above it.
     ctx: Ctx,
@@ -60,8 +87,8 @@ struct Files {
     /// A sweep of this generation reached every row and entry. Until then
     /// every put schedules one, so a sweep stopped by an unavailable node is
     /// retried by the next put.
-    swept: AtomicBool,
-    admission: Mutex<()>,
+    swept: Arc<AtomicBool>,
+    admission: Arc<Mutex<()>>,
     stopping: CancellationToken,
     tasks: TaskTracker,
 }
@@ -110,7 +137,6 @@ pub(super) fn valid_name(name: &str) -> bool {
 }
 
 /// Written once, read-only: a guard against `write` and `edit`, not isolation.
-#[cfg(unix)]
 fn session_exists(connection: &Connection, session_id: &str) -> rusqlite::Result<bool> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE session_id = ?1)",
@@ -232,38 +258,59 @@ pub(super) fn release(connection: &Connection, session_id: &str) -> rusqlite::Re
     )
 }
 
-impl SessionFiles {
+impl Files {
     #[cfg(feature = "testing")]
     pub(super) fn generation(&self) -> &str {
-        &self.0.generation
+        &self.generation
     }
 
     pub(super) fn new(db: Arc<SqliteStorage>, ctx: Ctx, root: usize, sweep: Arc<Notify>) -> Self {
-        let mut directory = db
-            .path
+        let path = db.path.clone();
+        Self::with_records(path, Arc::new(db), ctx, root, sweep)
+    }
+
+    pub(super) fn with_postgres(
+        db: Arc<SqliteStorage>,
+        pg: Arc<PostgresStorage>,
+        ctx: Ctx,
+        root: usize,
+        sweep: Arc<Notify>,
+    ) -> Self {
+        Self::with_records(db.path.clone(), Arc::new(pg), ctx, root, sweep)
+    }
+
+    fn with_records(
+        database_path: PathBuf,
+        db: Arc<dyn FileRecords>,
+        ctx: Ctx,
+        root: usize,
+        sweep: Arc<Notify>,
+    ) -> Self {
+        let mut directory = database_path
             .file_name()
             .expect("the native store path names a file")
             .to_os_string();
         directory.push(".session-files");
-        Self(Arc::new(Files {
+        Files {
             db,
+            database_path,
             ctx,
             root,
             directory,
             generation: uuid::Uuid::new_v4().to_string(),
             sweep,
-            swept: AtomicBool::new(false),
-            admission: Mutex::new(()),
+            swept: Arc::new(AtomicBool::new(false)),
+            admission: Arc::new(Mutex::new(())),
             stopping: CancellationToken::new(),
             tasks: TaskTracker::new(),
-        }))
+        }
     }
 
     /// Starts this generation's sweeper, which sweeps the control node
     /// whenever a sweep is scheduled. At most one sweep runs at a time.
     pub(super) fn start(&self) {
-        let files = self.0.clone();
-        self.0.tasks.spawn(async move {
+        let files = self.clone();
+        self.tasks.spawn(async move {
             loop {
                 tokio::select! {
                     () = files.stopping.cancelled() => return,
@@ -281,11 +328,11 @@ impl SessionFiles {
     /// cut short is resumed by a later one.
     pub(super) async fn close(&self) {
         {
-            let _admission = self.0.admission.lock().unwrap();
-            self.0.stopping.cancel();
-            self.0.tasks.close();
+            let _admission = self.admission.lock().unwrap();
+            self.stopping.cancel();
+            self.tasks.close();
         }
-        self.0.tasks.wait().await;
+        self.tasks.wait().await;
     }
 
     /// S5c's delete step: removes every output directory the Session needs
@@ -300,9 +347,7 @@ impl SessionFiles {
     pub(super) async fn remove_output(&self, session_id: &str) -> dim_agent_runtime::Result<()> {
         let session = session_id.to_owned();
         let own = self
-            .0
-            .db
-            .path
+            .database_path
             .parent()
             .map(|directory| {
                 directory
@@ -310,48 +355,12 @@ impl SessionFiles {
                     .join(session_id)
             })
             .ok_or_else(|| error("the native store path has no directory"))?;
-        let candidates = self
-            .0
-            .db
-            .run_read(move |connection| {
-                let mut candidates = BTreeSet::from([own]);
-                let mut query = connection
-                    .prepare("SELECT DISTINCT path FROM session_output_owners WHERE session_id = ?1")
-                    .map_err(error)?;
-                let rows = query
-                    .query_map([&session], |row| row.get::<_, String>(0))
-                    .map_err(error)?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(error)?;
-                for path in rows {
-                    if let Some(directory) = Path::new(&path).parent() {
-                        candidates.insert(directory.to_path_buf());
-                    }
-                }
-                let mut kept = Vec::new();
-                for candidate in candidates {
-                    let text = candidate.to_string_lossy().into_owned();
-                    let prefix = like_prefix(&candidate, std::path::MAIN_SEPARATOR);
-                    let shared: bool = connection
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM session_output_owners WHERE session_id <> ?1 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\'))",
-                            params![session, text, prefix],
-                            |row| row.get(0),
-                        )
-                        .map_err(error)?;
-                    if !shared {
-                        kept.push(candidate);
-                    }
-                }
-                Ok(kept)
-            })
-            .await?;
+        let candidates = self.db.removable_outputs(session, own).await?;
         let storage = self
-            .0
             .ctx
             .get::<FileStorage>()
             .ok_or_else(|| error("the Session's resource node storage is unavailable"))?;
-        let host = self.0.ctx.get::<HostPlatform>();
+        let host = self.ctx.get::<HostPlatform>();
         for candidate in candidates {
             if let Some(host) = host.as_ref() {
                 match host
@@ -367,7 +376,7 @@ impl SessionFiles {
             }
             let root_path = PathBuf::from(
                 storage
-                    .root_path(RootRef { root: self.0.root })
+                    .root_path(RootRef { root: self.root })
                     .await
                     .map_err(|failure| error(storage_failure(failure)))?
                     .path,
@@ -386,10 +395,14 @@ impl SessionFiles {
                     candidate.display()
                 )));
             }
+            let caller = Ctx::root().map_err(|_| error("file storage is unavailable"))?;
             storage
-                .remove(dim_agent_capabilities::file_storage::RemoveTarget::Path {
-                    path: candidate.to_string_lossy().into_owned(),
-                })
+                .remove(
+                    &caller,
+                    dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                        path: candidate.to_string_lossy().into_owned(),
+                    },
+                )
                 .await
                 .map_err(|failure| error(storage_failure(failure)))?;
         }
@@ -419,7 +432,6 @@ impl SessionFiles {
             )
         })?;
         let registered = self
-            .0
             .db
             .register_output(session_id, path)
             .await
@@ -446,7 +458,6 @@ impl SessionFiles {
         }
         if let Some(output) = owned_path(&path) {
             let owned = self
-                .0
                 .db
                 .owns_output(session_id.clone(), output.to_string_lossy().into_owned())
                 .await
@@ -456,19 +467,15 @@ impl SessionFiles {
             }
         }
 
-        let storage = self
-            .0
-            .ctx
-            .get::<FileStorage>()
-            .ok_or_else(node_unavailable)?;
+        let storage = self.ctx.get::<FileStorage>().ok_or_else(node_unavailable)?;
         let directory = PathBuf::from(
             storage
-                .root_path(RootRef { root: self.0.root })
+                .root_path(RootRef { root: self.root })
                 .await
                 .map_err(storage_failure)?
                 .path,
         )
-        .join(&self.0.directory);
+        .join(&self.directory);
         let directory = match tokio::fs::canonicalize(&directory).await {
             Ok(directory) => directory,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -483,8 +490,7 @@ impl SessionFiles {
         let Some(file_id) = name.to_str() else {
             return Ok(false);
         };
-        self.0
-            .db
+        self.db
             .owns_file(session_id, file_id.to_owned())
             .await
             .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))
@@ -498,7 +504,6 @@ impl SessionFiles {
     ) -> Result<Vec<PathBuf>, SessionFileError> {
         let directory = self.session_files_directory();
         let (files, outputs) = self
-            .0
             .db
             .owned_paths(session_id)
             .await
@@ -516,14 +521,13 @@ impl SessionFiles {
         file_id: String,
         cancel: &CancellationToken,
     ) -> Result<(String, u64), SessionFileError> {
-        if self.0.stopping.is_cancelled() || cancel.is_cancelled() {
+        if self.stopping.is_cancelled() || cancel.is_cancelled() {
             return Err(cancelled());
         }
         if uuid::Uuid::parse_str(&file_id).is_err() {
             return Err(file_error(SessionFileErrorCode::Invalid, "Invalid file id"));
         }
         let owned = self
-            .0
             .db
             .owns_file(session_id, file_id.clone())
             .await
@@ -534,19 +538,15 @@ impl SessionFiles {
                 "Session file not found",
             ));
         }
-        let storage = self
-            .0
-            .ctx
-            .get::<FileStorage>()
-            .ok_or_else(node_unavailable)?;
+        let storage = self.ctx.get::<FileStorage>().ok_or_else(node_unavailable)?;
         let directory = PathBuf::from(
             storage
-                .root_path(RootRef { root: self.0.root })
+                .root_path(RootRef { root: self.root })
                 .await
                 .map_err(storage_failure)?
                 .path,
         )
-        .join(&self.0.directory)
+        .join(&self.directory)
         .join(&file_id);
         let entries = storage
             .list(PathRequest {
@@ -577,11 +577,11 @@ impl SessionFiles {
     }
 
     fn session_files_directory(&self) -> PathBuf {
-        self.0.db.path.with_file_name(&self.0.directory)
+        self.database_path.with_file_name(&self.directory)
     }
 }
 
-impl SessionFileHost for SessionFiles {
+impl SessionFilesService for Files {
     fn import(
         &self,
         session_id: String,
@@ -614,15 +614,15 @@ impl SessionFileHost for SessionFiles {
             }
             let call = cancel.child_token();
             let task = {
-                let _admission = self.0.admission.lock().unwrap();
-                if self.0.stopping.is_cancelled() {
+                let _admission = self.admission.lock().unwrap();
+                if self.stopping.is_cancelled() {
                     return Err(cancelled());
                 }
-                let files = self.0.clone();
+                let files = self.clone();
                 let call = call.clone();
-                self.0.tasks.spawn(async move {
+                self.tasks.spawn(async move {
                     files
-                        .put(session_id, name, ImportContent::Path(source.into()), call)
+                        .put_import(session_id, name, ImportContent::Path(source.into()), call)
                         .await
                 })
             };
@@ -648,11 +648,7 @@ impl SessionFileHost for SessionFiles {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, SessionFileError>> + Send + '_>> {
         Box::pin(async move {
-            let storage = self
-                .0
-                .ctx
-                .get::<FileStorage>()
-                .ok_or_else(node_unavailable)?;
+            let storage = self.ctx.get::<FileStorage>().ok_or_else(node_unavailable)?;
             let (path, _) = self.owned_file(session_id, file_id, &cancel).await?;
             let reply = storage
                 .read(ReadRequest {
@@ -692,15 +688,15 @@ impl SessionFileHost for SessionFiles {
             }
             let call = cancel.child_token();
             let task = {
-                let _admission = self.0.admission.lock().unwrap();
-                if self.0.stopping.is_cancelled() {
+                let _admission = self.admission.lock().unwrap();
+                if self.stopping.is_cancelled() {
                     return Err(cancelled());
                 }
-                let files = self.0.clone();
+                let files = self.clone();
                 let call = call.clone();
-                self.0.tasks.spawn(async move {
+                self.tasks.spawn(async move {
                     files
-                        .put(session_id, name, ImportContent::Bytes(content), call)
+                        .put_import(session_id, name, ImportContent::Bytes(content), call)
                         .await
                 })
             };
@@ -715,7 +711,7 @@ impl SessionFileHost for SessionFiles {
         session_id: String,
         path: PathBuf,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionFileError>> + Send + '_>> {
-        Box::pin(SessionFiles::register(self, session_id, path))
+        Box::pin(Files::register(self, session_id, path))
     }
 
     fn owns(
@@ -723,14 +719,14 @@ impl SessionFileHost for SessionFiles {
         session_id: String,
         path: PathBuf,
     ) -> Pin<Box<dyn Future<Output = Result<bool, SessionFileError>> + Send + '_>> {
-        Box::pin(SessionFiles::owns(self, session_id, path))
+        Box::pin(Files::owns(self, session_id, path))
     }
 
     fn owned_paths(
         &self,
         session_id: String,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<PathBuf>, SessionFileError>> + Send + '_>> {
-        Box::pin(SessionFiles::owned_paths(self, session_id))
+        Box::pin(Files::owned_paths(self, session_id))
     }
 }
 
@@ -740,8 +736,8 @@ enum ImportContent {
 }
 
 impl Files {
-    async fn put(
-        self: Arc<Self>,
+    async fn put_import(
+        &self,
         session_id: String,
         name: String,
         content: ImportContent,
@@ -786,6 +782,9 @@ impl Files {
                     path: file_path.to_string_lossy().into_owned(),
                 })
                 .await?;
+            let caller = Ctx::root().map_err(|_| FileError::Io {
+                message: "file storage is unavailable".into(),
+            })?;
             match content {
                 ImportContent::Bytes(content) => {
                     let bytes = content.len() as u64;
@@ -793,6 +792,7 @@ impl Files {
                     let offset = std::sync::Arc::new(std::sync::Mutex::new(0usize));
                     storage
                         .write(
+                            &caller,
                             WriteRequest {
                                 path: file.clone(),
                                 permissions: Permissions::PrivateReadOnly,
@@ -817,12 +817,15 @@ impl Files {
                     Ok(bytes)
                 }
                 ImportContent::Path(source) => Ok(storage
-                    .import(ImportRequest {
-                        path: file.clone(),
-                        source: source.to_string_lossy().into_owned(),
-                        max_bytes: MAX_BYTES as u64,
-                        permissions: Permissions::PrivateReadOnly,
-                    })
+                    .import(
+                        &caller,
+                        ImportRequest {
+                            path: file.clone(),
+                            source: source.to_string_lossy().into_owned(),
+                            max_bytes: MAX_BYTES as u64,
+                            permissions: Permissions::PrivateReadOnly,
+                        },
+                    )
                     .await?
                     .size),
             }
@@ -888,41 +891,7 @@ impl Files {
             return false;
         };
         let cancel = &self.stopping;
-        let rows = |sql: &'static str| {
-            self.db.run_read(move |connection| {
-                connection
-                    .prepare(sql)
-                    .and_then(|mut query| {
-                        query
-                            .query_map([], |row| row.get(0))?
-                            .collect::<rusqlite::Result<Vec<String>>>()
-                    })
-                    .map_err(error)
-            })
-        };
-
-        let generation = self.generation.clone();
-        let claimed = self
-            .db
-            .run(move |connection| {
-                connection
-                    .execute(
-                        "UPDATE session_files SET writer = NULL WHERE node IS NULL AND writer IS NOT NULL AND writer <> ?1",
-                        [generation],
-                    )
-                    .map_err(error)
-            })
-            .await;
-        if let Err(failure) = claimed {
-            tracing::warn!(error = %failure, "Session file sweep could not claim pending files");
-            return false;
-        }
-
-        let unowned = match rows(
-            "SELECT file_id FROM session_files f WHERE node IS NULL AND writer IS NULL AND NOT EXISTS (SELECT 1 FROM session_file_owners o WHERE o.file_id = f.file_id)",
-        )
-        .await
-        {
+        let unowned = match self.db.claim_unowned(self.generation.clone()).await {
             Ok(unowned) => unowned,
             Err(failure) => {
                 tracing::warn!(error = %failure, "Session file sweep could not read unowned files");
@@ -937,18 +906,7 @@ impl Files {
             {
                 return false;
             }
-            let id = file_id.clone();
-            let deleted = self
-                .db
-                .run(move |connection| {
-                    connection
-                        .execute(
-                            "DELETE FROM session_files WHERE file_id = ?1 AND writer IS NULL AND NOT EXISTS (SELECT 1 FROM session_file_owners WHERE file_id = ?1)",
-                            [id],
-                        )
-                        .map_err(error)
-                })
-                .await;
+            let deleted = self.db.forget_unowned(file_id.clone()).await;
             if let Err(failure) = deleted {
                 tracing::warn!(file_id, error = %failure, "Session file row kept for the next sweep");
             }
@@ -965,6 +923,7 @@ impl Files {
             .await
         {
             Ok(listing) => listing.entries,
+            Err(FileError::MissingParent { .. }) => return true,
             Err(FileError::Io { ref message, .. })
                 if message.contains("No such file or directory") =>
             {
@@ -979,22 +938,7 @@ impl Files {
             .into_iter()
             .map(|entry| entry.name.into_os())
             .collect();
-        let listed = names.clone();
-        let recorded = self
-            .db
-            .run_read(move |connection| {
-                let mut query = connection
-                    .prepare("SELECT EXISTS(SELECT 1 FROM session_files WHERE file_id = ?1)")
-                    .map_err(error)?;
-                listed
-                    .iter()
-                    .map(|name| match name.to_str() {
-                        Some(name) => query.query_row([name], |row| row.get(0)).map_err(error),
-                        None => Ok(false),
-                    })
-                    .collect::<dim_agent_runtime::Result<Vec<bool>>>()
-            })
-            .await;
+        let recorded = self.db.recorded_files(names.clone()).await;
         let recorded = match recorded {
             Ok(recorded) => recorded,
             Err(failure) => {
@@ -1029,14 +973,20 @@ impl Files {
             Ok(reply) => PathBuf::from(reply.path),
             Err(_) => return ControlFlow::Break(()),
         };
+        let Ok(caller) = Ctx::root() else {
+            return ControlFlow::Break(());
+        };
         let removed = storage
-            .remove(dim_agent_capabilities::file_storage::RemoveTarget::Path {
-                path: base
-                    .join(&self.directory)
-                    .join(name)
-                    .to_string_lossy()
-                    .into_owned(),
-            })
+            .remove(
+                &caller,
+                dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                    path: base
+                        .join(&self.directory)
+                        .join(name)
+                        .to_string_lossy()
+                        .into_owned(),
+                },
+            )
             .await;
         match removed {
             Ok(()) => ControlFlow::Continue(()),
@@ -1049,9 +999,79 @@ impl Files {
     }
 }
 
-impl SqliteStorage {
-    pub(super) async fn abandon_file(
-        self: &Arc<Self>,
+#[async_trait::async_trait]
+impl FileRecords for Arc<SqliteStorage> {
+    async fn removable_outputs(&self, session: String, own: PathBuf) -> StoreResult<Vec<PathBuf>> {
+        self.run_read(move |connection| {
+            let mut candidates = BTreeSet::from([own]);
+            let mut query = connection.prepare("SELECT path FROM session_output_owners WHERE session_id = ?1").map_err(error)?;
+            for path in query.query_map([&session], |row| row.get::<_, String>(0)).map_err(error)? {
+                if let Some(directory) = Path::new(&path.map_err(error)?).parent() {
+                    candidates.insert(directory.to_path_buf());
+                }
+            }
+            let mut kept = Vec::new();
+            for candidate in candidates {
+                let text = candidate.to_string_lossy();
+                let prefix = like_prefix(&candidate, std::path::MAIN_SEPARATOR);
+                let shared: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_output_owners WHERE session_id <> ?1 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\'))",
+                    params![session, text, prefix], |row| row.get(0),
+                ).map_err(error)?;
+                if !shared { kept.push(candidate); }
+            }
+            Ok(kept)
+        }).await
+    }
+
+    async fn claim_unowned(&self, generation: String) -> StoreResult<Vec<String>> {
+        self.run(move |connection| {
+            connection
+                .execute(
+                    "UPDATE session_files SET writer = NULL WHERE node IS NULL AND writer <> ?1",
+                    [generation],
+                )
+                .map_err(error)?;
+            let mut query = connection
+                .prepare(
+                    "SELECT file_id FROM session_files f WHERE node IS NULL AND writer IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM session_file_owners o WHERE o.file_id = f.file_id)",
+                )
+                .map_err(error)?;
+            query
+                .query_map([], |row| row.get(0))
+                .map_err(error)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(error)
+        })
+        .await
+    }
+
+    async fn forget_unowned(&self, id: String) -> StoreResult<()> {
+        self.run(move |connection| {
+            connection.execute("DELETE FROM session_files WHERE file_id = ?1 AND writer IS NULL AND NOT EXISTS (SELECT 1 FROM session_file_owners WHERE file_id = ?1)", [id]).map_err(error)?;
+            Ok(())
+        }).await
+    }
+
+    async fn recorded_files(&self, names: Vec<OsString>) -> StoreResult<Vec<bool>> {
+        self.run_read(move |connection| {
+            let mut query = connection
+                .prepare("SELECT EXISTS(SELECT 1 FROM session_files WHERE file_id = ?1)")
+                .map_err(error)?;
+            names
+                .iter()
+                .map(|name| match name.to_str() {
+                    Some(name) => query.query_row([name], |row| row.get(0)).map_err(error),
+                    None => Ok(false),
+                })
+                .collect()
+        })
+        .await
+    }
+
+    async fn abandon_file(
+        &self,
         id: String,
         generation: String,
     ) -> dim_agent_runtime::Result<usize> {
@@ -1066,8 +1086,8 @@ impl SqliteStorage {
         .await
     }
 
-    pub(super) async fn commit_file(
-        self: &Arc<Self>,
+    async fn commit_file(
+        &self,
         session: String,
         id: String,
         generation: String,
@@ -1100,8 +1120,8 @@ impl SqliteStorage {
         .await
     }
 
-    pub(super) async fn reserve_file(
-        self: &Arc<Self>,
+    async fn reserve_file(
+        &self,
         session: String,
         id: String,
         generation: String,
@@ -1124,8 +1144,8 @@ impl SqliteStorage {
         .await
     }
 
-    pub(super) async fn register_output(
-        self: &Arc<Self>,
+    async fn register_output(
+        &self,
         session: String,
         path: String,
     ) -> dim_agent_runtime::Result<bool> {
@@ -1147,11 +1167,7 @@ impl SqliteStorage {
         .await
     }
 
-    pub(super) async fn owns_output(
-        self: &Arc<Self>,
-        id: String,
-        text: String,
-    ) -> dim_agent_runtime::Result<bool> {
+    async fn owns_output(&self, id: String, text: String) -> dim_agent_runtime::Result<bool> {
         self.run_read(move |connection| {
             connection
                 .query_row(
@@ -1164,8 +1180,8 @@ impl SqliteStorage {
         .await
     }
 
-    pub(super) async fn owns_file(
-        self: &Arc<Self>,
+    async fn owns_file(
+        &self,
         session_id: String,
         file_id: String,
     ) -> dim_agent_runtime::Result<bool> {
@@ -1181,8 +1197,8 @@ impl SqliteStorage {
         .await
     }
 
-    pub(super) async fn owned_paths(
-        self: &Arc<Self>,
+    async fn owned_paths(
+        &self,
         session_id: String,
     ) -> dim_agent_runtime::Result<(Vec<String>, Vec<String>)> {
         self.run_read(move |connection| {

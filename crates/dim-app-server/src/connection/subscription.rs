@@ -5,12 +5,16 @@ use super::*;
 use crate::session_tree::ended_head;
 use crate::session_tree::lines;
 use crate::tree_protocol as wire;
+use crate::{mcp_identity, mcp_identity::ToolIdentities};
+use dim_agent_capabilities::approval::ApprovalToolMetas;
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
 use dim_agent_capabilities::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, session_channel,
 };
 use dim_agent_runtime::{BranchStatus, ModelProgress};
-use dim_agent_types::{AgentEvent, EventKind, ROOT_BRANCH_ID};
+use dim_agent_types::{
+    APPROVAL_TOOL_FEATURE, AgentEvent, ApprovalToolMeta, EventKind, ROOT_BRANCH_ID,
+};
 use futures_util::{StreamExt, future::BoxFuture as Pending, stream::FuturesUnordered};
 use rutis::Disposer;
 use rutis::host::FiberStatusChanged;
@@ -166,6 +170,11 @@ impl Progress {
             return true;
         }
         self.sent.insert(branch.clone(), progress.clone());
+        let identities = (!progress.tools.is_empty()
+            && connection.protocol_version() >= 3
+            && connection.mcp_identity())
+        .then(|| mcp_identity::live(session, &branch))
+        .flatten();
         connection.notify(
             session.id(),
             generation,
@@ -173,6 +182,7 @@ impl Progress {
                 session.id().to_owned(),
                 branch,
                 progress,
+                identities.as_ref(),
             )),
         )
     }
@@ -244,6 +254,7 @@ fn subscription_changed() -> RpcError {
 /// Projects broadcast records to this connection's notifications; never waits.
 struct Forward {
     connection: Weak<Connection>,
+    session: Session,
     session_id: String,
     generation: u64,
     display: bool,
@@ -289,12 +300,37 @@ impl Forward {
                     if version >= 2 && !self.watched.lock().expect("watched").contains(branch_id) {
                         let _ = self.signals.send(Signal::Branch(branch_id.clone()));
                     }
+                    let identities =
+                        (version >= 3 && connection.mcp_identity() && names_identity(&event.kind))
+                            .then(|| mcp_identity::live(&self.session, branch_id))
+                            .flatten();
+                    let approval_tool = (version >= 3 && connection.offers(APPROVAL_TOOL_FEATURE))
+                        .then(|| match &event.kind {
+                            EventKind::ApprovalRequest(data) => self
+                                .session
+                                .line(branch_id)
+                                .ok()
+                                .and_then(|owner| owner.get::<ApprovalToolMetas>())
+                                .and_then(|metas| {
+                                    metas
+                                        .get(&data.approval_id)
+                                        .map(|identity| identity.for_reader(&connection.id))
+                                }),
+                            _ => None,
+                        })
+                        .flatten();
                     if let Some(notice) = project(
                         version,
                         self.display,
                         &self.session_id,
                         branch_id,
                         event.clone(),
+                        Projection {
+                            identities,
+                            mcp_identity: connection.mcp_identity(),
+                            web_search: connection.web_search_input(),
+                            approval_tool,
+                        },
                     ) {
                         connection.notify(&self.session_id, self.generation, notice);
                     }
@@ -328,14 +364,28 @@ impl Forward {
 }
 
 /// v1 carries main business events; approvals of every branch keep their
-/// v1 notifications. v2 carries every branch.
+/// v1 notifications. v2 carries every branch. `identities` is present only
+/// for a `v3+` event whose projection can name a tool.
+struct Projection {
+    identities: Option<Arc<ToolIdentities>>,
+    mcp_identity: bool,
+    web_search: bool,
+    approval_tool: Option<ApprovalToolMeta>,
+}
 fn project(
     version: u32,
     display: bool,
     session_id: &str,
     branch_id: &str,
     event: Arc<AgentEvent>,
+    projection: Projection,
 ) -> Option<Notification> {
+    let Projection {
+        identities,
+        mcp_identity,
+        web_search,
+        approval_tool,
+    } = projection;
     if display && let Some(item) = wire::CompactionItem::new(&event) {
         return Some(Notification::Display(wire::DisplayNotice {
             session_id: session_id.to_owned(),
@@ -349,6 +399,8 @@ fn project(
             session_id,
             branch_id.to_owned(),
             data.clone(),
+            identities.as_ref(),
+            approval_tool,
         )),
         EventKind::ApprovalCancelled(data) if version == 1 => {
             Some(Notification::ApprovalCancelled(ApprovalCancelled {
@@ -383,7 +435,14 @@ fn project(
                     event,
                 })
             }),
-        _ => wire::ProductEvent::new(event, version).map(|event| {
+        _ => wire::ProductEvent::with_identities(
+            event,
+            version,
+            identities,
+            mcp_identity,
+            web_search,
+        )
+        .map(|event| {
             Notification::TreeEvent(wire::EventNotice {
                 session_id: session_id.to_owned(),
                 branch_id: branch_id.to_owned(),
@@ -398,6 +457,8 @@ fn approval_request(
     session_id: &str,
     branch_id: String,
     request: dim_agent_types::ApprovalRequestData,
+    identities: Option<&Arc<ToolIdentities>>,
+    approval_tool: Option<ApprovalToolMeta>,
 ) -> Notification {
     if version == 1 {
         Notification::ApprovalRequest(ApprovalRequest {
@@ -410,15 +471,36 @@ fn approval_request(
             reason: request.reason,
         })
     } else {
+        let mcp = if version >= 3 {
+            identities.and_then(|identities| identities.get(&request.call.name).cloned())
+        } else {
+            None
+        };
         Notification::TreeApprovalRequest(wire::ApprovalRequest {
             session_id: session_id.to_owned(),
             branch_id,
             request_id: request.approval_id,
             source: request.source,
-            call: request.call,
+            call: dim_agent_types::ApprovalCallView {
+                name: request.call.name,
+                input: request.call.input,
+                mcp,
+            },
             reason: request.reason,
+            tool: approval_tool,
         })
     }
+}
+
+/// Whether a `v3+` event projection can name a tool.
+fn names_identity(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::ApprovalRequest(_)
+            | EventKind::ToolUseStart(_)
+            | EventKind::ToolUse(_)
+            | EventKind::ToolCall(_)
+    )
 }
 
 fn state_notice(
@@ -436,7 +518,16 @@ fn state_notice(
     } else {
         Notification::BranchState(wire::StateNotice {
             session_id: session_id.to_owned(),
-            state: wire::BranchState::new(branch_id.to_owned(), status),
+            state: wire::BranchState {
+                branch_id: branch_id.to_owned(),
+                running: status.running,
+                stopping: status.stopping,
+                turn_id: if version >= 3 {
+                    status.turn_id.clone()
+                } else {
+                    None
+                },
+            },
         })
     }
 }
@@ -475,6 +566,7 @@ impl Connection {
     /// Replies the attached Session's directory record, then forwards the
     /// Session broadcast from this point on. Events before the listener are
     /// not replayed; pending approvals are.
+    #[tracing::instrument(parent = None, target = "dim_app_server::startup_timing", level = "trace", name = "session.attach", skip_all)]
     pub(super) async fn attach(
         self: &Arc<Self>,
         rpc: &Arc<RpcService>,
@@ -499,7 +591,7 @@ impl Connection {
             .index
             .session_record(&host, &session, version)
             .await
-            .map_err(RpcError::from)?;
+            .map_err(RpcError::from_session_read)?;
         // The transition lock keeps one attach, detach or finish in flight per
         // connection. When this attach replaces an existing attachment, the new
         // one is in place before the previous retires, so every event committed
@@ -521,6 +613,7 @@ impl Connection {
                 session.config(),
                 &record.default_branch,
                 expected,
+                RpcError::from_session_read,
             )
             .await?;
         }
@@ -528,7 +621,8 @@ impl Connection {
         if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
             let current = session
                 .line(ROOT_BRANCH_ID)
-                .map(|owner| owner.get::<PromptSnapshot>())?
+                .map(|owner| owner.get::<PromptSnapshot>())
+                .map_err(RpcError::from_session_read)?
                 .and_then(|snapshot| snapshot.configuration);
             let model = current.map_or_else(
                 || session.config().model.clone(),
@@ -587,6 +681,7 @@ impl Connection {
         let SessionRecord {
             info: record_info,
             default_branch: record_default,
+            turn_id,
         } = record;
         let generation = self.next_attachment.fetch_add(1, Ordering::Relaxed);
         let cancel = self.closed.child_token();
@@ -602,6 +697,7 @@ impl Connection {
         });
         let forward = Arc::new(Forward {
             connection: Arc::downgrade(self),
+            session: session.clone(),
             session_id: session_id.clone(),
             generation,
             display: params.display,
@@ -731,6 +827,7 @@ impl Connection {
             let reply = AttachResult {
                 session: record,
                 default_branch: record_default,
+                turn_id,
                 model_preferences,
                 capability_snapshot: capability_snapshot.map(Box::new),
                 catalog_provider_id,
@@ -757,11 +854,24 @@ impl Connection {
             previous.retire().await;
         }
         self.hub.notify_clients(&session_id);
-        crate::approval::replay(&session, |branch_id, request| {
+        crate::approval::replay(&session, |branch_id, request, tool| {
+            let identities = (version >= 3 && self.mcp_identity())
+                .then(|| mcp_identity::live(&session, branch_id))
+                .flatten();
+            let approval_tool = (version >= 3 && self.offers(APPROVAL_TOOL_FEATURE))
+                .then(|| tool.map(|tool| tool.for_reader(&self.id)))
+                .flatten();
             self.notify(
                 &session_id,
                 generation,
-                approval_request(version, &session_id, branch_id.to_owned(), request.clone()),
+                approval_request(
+                    version,
+                    &session_id,
+                    branch_id.to_owned(),
+                    request.clone(),
+                    identities.as_ref(),
+                    approval_tool,
+                ),
             );
         });
         if version >= 3 && rpc.mcp.is_some() {

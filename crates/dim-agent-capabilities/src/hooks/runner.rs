@@ -708,10 +708,7 @@ fn prompt_text(user: Option<&UserInput>) -> String {
     user.map(|user| {
         user.content
             .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                ContentBlock::Image { .. } => None,
-            })
+            .filter_map(ContentBlock::text)
             .collect::<Vec<_>>()
             .join("\n")
     })
@@ -1642,10 +1639,10 @@ impl Branch {
         }
     }
 
-    fn fold(self: &Arc<Self>, event: AgentEvent) {
+    fn fold(self: &Arc<Self>, event: &AgentEvent) {
         let mut view = self.view.lock().unwrap();
         view.last = event.sequence;
-        let job = match event.kind {
+        let job = match &event.kind {
             EventKind::StopInterrupt(_) => {
                 view.interrupted = event.sequence;
                 None
@@ -1668,7 +1665,7 @@ impl Branch {
             }
             EventKind::ToolResult(data) => Some(Job::ToolResults {
                 trigger: event.sequence,
-                data,
+                data: data.clone(),
             }),
             EventKind::ApprovalRespond(data) => {
                 self.pending.cancel(&data.approval_id);
@@ -1681,6 +1678,7 @@ impl Branch {
             EventKind::ApprovalRequest(data) => {
                 let cancel = self.pending.register(&data.approval_id, &self.cancel);
                 let owner = self.clone();
+                let data = data.clone();
                 let trigger = event.sequence;
                 self.tasks.spawn(async move {
                     let id = data.approval_id.clone();
@@ -2326,7 +2324,7 @@ impl DynPlugin for HooksBranchPlugin {
                     Arc::new(move |event| {
                         let owner = owner.clone();
                         Box::pin(async move {
-                            owner.fold(event);
+                            owner.fold(&event);
                             Ok(())
                         })
                     }),

@@ -15,6 +15,10 @@ name = "provider_memory_flow"
 path = "tests/provider_memory_flow.rs"
 
 [[test]]
+name = "provider_scoped_writes"
+path = "tests/provider_scoped_writes.rs"
+
+[[test]]
 name = "app_server_flow"
 path = "tests/app_server_flow.rs"
 
@@ -45,6 +49,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 rusqlite = { version = "0.41.1", features = ["bundled", "functions", "hooks", "blob"] }
 sha2 = "0.10.9"
+deadpool-postgres = "0.14"
+tokio-postgres = "0.7"
+tokio-postgres-rustls = "0.13"
 foldhash = "0.2"
 getrandom = "0.3"
 flate2 = "1.1"
@@ -54,6 +61,7 @@ zip = { version = "9.1", default-features = false, features = ["deflate"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 url = "2"
 base64 = "0.22"
+httpdate = "1"
 ring = "0.17.14"
 time = { version = "0.3", features = ["parsing"] }
 serde_jcs = "0.2"

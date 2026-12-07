@@ -6,12 +6,13 @@ use super::{
     },
     files,
     metadata::Titles,
+    postgres::{PostgresStorage, PostgresTimelineStore},
     sqlite::{LaunchKeyInput, error, record_launch_key},
 };
 use crate::protocol::SessionOrigin;
 use dim_agent_capabilities::{
     file_access::{WorktreeAssociation, WorktreeAssociationError, WorktreeAssociations},
-    host::SessionFilesHost,
+    host::SessionFiles,
 };
 use dim_agent_runtime::Names;
 use dim_agent_runtime::{
@@ -27,7 +28,6 @@ use dim_agent_types::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rutis::Ctx;
 use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::{HostDispatch, host_key};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
@@ -307,6 +307,8 @@ pub struct SqliteTimelineStore {
     #[cfg(feature = "testing")]
     query_statistics: Arc<Mutex<Option<Vec<super::query::QueryStatementStats>>>>,
     #[cfg(feature = "testing")]
+    query_failure: Mutex<Option<(u64, rusqlite::Error)>>,
+    #[cfg(feature = "testing")]
     round_deadlines: Mutex<Vec<Option<Instant>>>,
 }
 struct Admission {
@@ -383,6 +385,11 @@ impl SqliteTimelineStore {
     pub fn take_node_loads(&self) -> codec::NodeLoads {
         std::mem::take(&mut *self.node_loads.lock().unwrap())
     }
+    /// Makes the next query pinned at `through` encounter this driver error.
+    #[cfg(feature = "testing")]
+    pub fn fail_query_at(&self, through: u64, failure: rusqlite::Error) {
+        *self.query_failure.lock().unwrap() = Some((through, failure));
+    }
     /// Starts SQL selection diagnostics on this store; feature `testing` only.
     /// Records actual statement counters and plans, without bound parameter values.
     #[cfg(feature = "testing")]
@@ -441,6 +448,8 @@ impl SqliteTimelineStore {
             node_loads: Mutex::default(),
             #[cfg(feature = "testing")]
             query_statistics: Arc::default(),
+            #[cfg(feature = "testing")]
+            query_failure: Mutex::default(),
             #[cfg(feature = "testing")]
             round_deadlines: Mutex::default(),
         });
@@ -535,16 +544,14 @@ impl SqliteTimelineStore {
             RequestBodies::Unused => Reader::without_request_bodies(self.content_budget),
         }
     }
-    /// One page of complete batches, with `request_bodies` deciding whether the
-    /// records it returns carry their rebuilt requests (§7.5 of the request
-    /// storage design).
-    async fn page(
+    /// One page of complete batches with rebuilt requests, retaining each stored
+    /// record's `trace` and `batch_end` for SQLite-to-PostgreSQL import.
+    pub(super) async fn read_stored_page(
         &self,
         key: &TimelineKey,
         after: u64,
         limit: usize,
         through: u64,
-        request_bodies: RequestBodies,
     ) -> Result<Vec<StoredEvent>> {
         if after > through {
             return Err(AgentError::InvalidInput("future Timeline cursor".into()));
@@ -562,7 +569,7 @@ impl SqliteTimelineStore {
         }
         let mut next = after + 1;
         let mut events = vec![];
-        let mut reader = self.reader(request_bodies);
+        let mut reader = self.reader(RequestBodies::Rebuild);
         while next <= end {
             let last = end.min(next.saturating_add(255));
             let page = read_range(&self.db, &mut reader, key, next..=last, false).await?;
@@ -580,55 +587,6 @@ impl SqliteTimelineStore {
         }
         self.finish(reader);
         Ok(events)
-    }
-    /// The records of `segments`, decoded with one reader of `request_bodies`.
-    async fn segments(
-        &self,
-        session_id: &str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-        request_bodies: RequestBodies,
-    ) -> Result<Vec<Vec<StoredEvent>>> {
-        let session = session_id.to_owned();
-        let mut result = Vec::with_capacity(segments.len());
-        let mut reader = self.reader(request_bodies);
-        for (branch_id, range) in segments {
-            let key = TimelineKey {
-                session_id: session.clone(),
-                branch_id,
-            };
-            let through = self.head(&key).await?;
-            if *range.end() > through {
-                return Err(AgentError::InvalidInput("future Timeline sequence".into()));
-            }
-            let mut records = vec![];
-            let mut next = *range.start();
-            while next <= *range.end() {
-                let end = next.saturating_add(255).min(*range.end());
-                let page = read_range(&self.db, &mut reader, &key, next..=end, false).await?;
-                let expected = if end >= next.max(1) {
-                    end - next.max(1) + 1
-                } else {
-                    0
-                };
-                if page.len() as u64 != expected {
-                    return Err(error("Timeline read contains a sequence gap"));
-                }
-                records.extend(page);
-                next = end + 1;
-            }
-            if records
-                .last()
-                .is_some_and(|record| record.batch_end > *range.end())
-            {
-                return Err(AgentError::InvalidInput(format!(
-                    "sequence {} is inside an atomic batch",
-                    range.end()
-                )));
-            }
-            result.push(records);
-        }
-        self.finish(reader);
-        Ok(result)
     }
     /// Ends `reader`'s read call; feature `testing` counts its node loads.
     fn finish(&self, reader: Reader) {
@@ -1157,7 +1115,7 @@ impl RoundWriter<'_> {
     fn encode_list(
         &self,
         session: &str,
-        request: &ModelRequest,
+        request: &Arc<ModelRequest>,
         previous: Option<&Previous>,
         round: &mut Round,
         content: &mut Vec<ContentRow>,
@@ -1196,7 +1154,7 @@ impl RoundWriter<'_> {
             }
             _ => None,
         };
-        codec::encode_list(request, keep, parent, previous, content, &mut round.fresh)
+        codec::encode_list_sqlite(request, keep, parent, previous, content, &mut round.fresh)
     }
     /// The previous request of a request on `branch` (§6.1 of the request
     /// storage design): the last request through `through` on `branch`,
@@ -1415,14 +1373,20 @@ pub struct TurnWindow {
     pub window_start: u64,
 }
 
+#[derive(Clone)]
+pub(super) enum SessionBackend {
+    Sqlite(Arc<SqliteTimelineStore>),
+    Postgres(Arc<PostgresTimelineStore>),
+}
+
 /// Session directory service; Agent hosting owns the profile and owner meaning.
 #[derive(Clone)]
 pub struct SessionStore {
-    pub(super) timeline: Arc<SqliteTimelineStore>,
+    pub(super) backend: SessionBackend,
     binding: Arc<TimelineStoreBinding>,
     /// The file steps on the Session's resource node: Session files and the
     /// command output a delete removes.
-    files: files::SessionFiles,
+    files: files::Files,
     /// Title metadata (S5b): its one writer.
     pub(super) titles: Titles,
     /// Serializes output ownership across Sessions: a delete's shared-owner
@@ -1438,13 +1402,6 @@ pub struct SessionStore {
     /// mid-removal leaves a partly deleted directory, which the same removal
     /// removes again.
     deleting: Arc<Mutex<HashSet<PathBuf>>>,
-    /// The normalized directories a worktree creation is building now. A
-    /// creation registers its chosen directory under the ownership lock before
-    /// it builds there and holds it until its Session row is written or its
-    /// rollback hands the path over to a deletion, so a removal of the same
-    /// path meets this registration instead of deleting a worktree that is
-    /// still being created.
-    creating: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 /// A path a removal registered as being deleted. The removal's own task owns
@@ -1453,6 +1410,13 @@ pub struct SessionStore {
 struct Deleting {
     store: SessionStore,
     path: PathBuf,
+}
+
+/// A worktree removal's outcome: the store checks, or the caller's deletion
+/// step, which keeps its own error category.
+pub(crate) enum RemovalError<E> {
+    Store(AgentError),
+    Step(E),
 }
 
 impl Drop for Deleting {
@@ -1465,44 +1429,10 @@ impl Drop for Deleting {
     }
 }
 
-/// A directory a creation registered as being built. The creation's own task
-/// owns this: dropping it is what clears the path, so a caller that stops
-/// waiting for the creation does not clear it before the creation is over.
-pub(crate) struct WorktreeCreation {
-    store: SessionStore,
-    path: PathBuf,
-    /// Whether the rollback's removal took this registration over as the
-    /// path's deletion registration. A registration ends once, so the drop
-    /// that follows the hand-over cannot clear a registration another
-    /// creation made for the same path.
-    handed_over: bool,
-}
-
-impl std::fmt::Debug for WorktreeCreation {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("WorktreeCreation")
-            .field("path", &self.path)
-            .finish()
-    }
-}
-
-impl Drop for WorktreeCreation {
-    fn drop(&mut self) {
-        if self.handed_over {
-            return;
-        }
-        self.store
-            .creating
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.path);
-    }
-}
-
 /// A Session's verified subtree in one recorded worktree. The association
 /// survives close, is removed by deletion, and is not copied by a fork.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorktreeUsage {
     pub session_id: String,
     pub subtree: PathBuf,
@@ -1511,7 +1441,8 @@ pub struct WorktreeUsage {
 /// A recorded worktree directory and the time its last association was
 /// written or removed. `None` is a store that recorded the directory before
 /// the column existed; the time is advisory, not a proof of use.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorktreeDirectoryRecord {
     pub directory: WorktreeDirectory,
     pub last_used_at_ms: Option<i64>,
@@ -1520,7 +1451,8 @@ pub struct WorktreeDirectoryRecord {
 /// The directory a Session creation records in its own transaction, with the
 /// subtree the new Session starts in and the canonical source workspace the
 /// creation started from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreparedWorktree {
     pub directory: WorktreeDirectory,
     pub subtree: PathBuf,
@@ -1540,39 +1472,67 @@ pub struct WorktreeOrigin {
     pub source: PathBuf,
 }
 
+#[rutis::service(name = "store")]
 impl SessionStore {
     /// `ctx` is SessionStore's own context, from which each file step reads
     /// the node's FileStorage; `files_root` is the FileStorage root of the
     /// database directory.
+    #[rutis::service(skip)]
     pub fn new(db: Arc<SqliteStorage>, ctx: Ctx, files_root: usize) -> Self {
         let timeline = SqliteTimelineStore::new(db.clone());
-        let binding = TimelineStoreBinding::new(timeline.clone());
+        let files = files::Files::new(db, ctx.clone(), files_root, timeline.sweep_files.clone());
+        Self::assemble(SessionBackend::Sqlite(timeline), files, ctx)
+    }
+
+    fn with_postgres(
+        local: Arc<SqliteStorage>,
+        pg: Arc<PostgresStorage>,
+        ctx: Ctx,
+        root: usize,
+    ) -> Self {
+        let timeline = PostgresTimelineStore::new(pg.clone());
+        let files =
+            files::Files::with_postgres(local, pg, ctx.clone(), root, timeline.sweep_files.clone());
+        Self::assemble(SessionBackend::Postgres(timeline), files, ctx)
+    }
+
+    fn assemble(backend: SessionBackend, files: files::Files, ctx: Ctx) -> Self {
+        let binding = TimelineStoreBinding::new(match &backend {
+            SessionBackend::Sqlite(store) => store.clone(),
+            SessionBackend::Postgres(store) => store.clone(),
+        });
         binding.install(&ctx);
-        let titles = Titles::new(db.clone(), ctx.clone());
-        let files = files::SessionFiles::new(db, ctx, files_root, timeline.sweep_files.clone());
+        let titles = Titles::new(ctx);
         Self {
-            timeline,
+            backend,
             binding,
             files,
             titles,
             ownership: Arc::new(tokio::sync::Mutex::new(())),
             deleting: Arc::new(Mutex::new(HashSet::new())),
-            creating: Arc::new(Mutex::new(HashSet::new())),
         }
     }
+    #[rutis::service(skip)]
     pub fn timeline_store(&self) -> Arc<TimelineStoreBinding> {
         self.binding.clone()
     }
 
     #[cfg(feature = "testing")]
+    #[rutis::service(skip)]
     pub fn file_writer_generation(&self) -> &str {
         self.files.generation()
     }
 
     /// Native query counters for product-flow verification.
     #[cfg(feature = "testing")]
+    #[rutis::service(skip)]
     pub fn timeline_diagnostics(&self) -> &SqliteTimelineStore {
-        &self.timeline
+        match &self.backend {
+            SessionBackend::Sqlite(timeline) => timeline,
+            SessionBackend::Postgres(_) => {
+                panic!("SQLite diagnostics require a SQLite Session store")
+            }
+        }
     }
     /// Adds a canonical user grant for `session_id`. The caller resolves
     /// `path`; a write grant is not downgraded by a later read grant, and a
@@ -1594,9 +1554,11 @@ impl SessionStore {
             GrantMode::Read => "read",
             GrantMode::Write => "write",
         };
-        self.timeline
-            .db
-            .run(move |connection| {
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.add_grant(&id, &path, kind, mode).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite.run(move |connection| {
                 connection
                     .execute(
                         "INSERT INTO session_grants (session_id, path, kind, mode) VALUES (?1, ?2, ?3, ?4) \
@@ -1614,8 +1576,11 @@ impl SessionStore {
     pub async fn remove_grant(&self, session_id: &str, path: PathBuf) -> Result<()> {
         let id = session_id.to_owned();
         let path = path.to_string_lossy().into_owned();
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.remove_grant(&id, &path).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run(move |connection| {
                 connection
                     .execute(
@@ -1630,14 +1595,27 @@ impl SessionStore {
     /// Writes the Session's reply language into its config record as one JSON
     /// member; the rest of the record is unchanged. A missing Session is
     /// `Closed`.
+    #[rutis::service(skip)]
     pub async fn set_session_tool_mode(
         &self,
         session_id: &str,
         mode: dim_agent_runtime::ToolMode,
     ) -> Result<()> {
         let session = session_id.to_owned();
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => {
+                return t
+                    .db
+                    .set_config_field(
+                        &session,
+                        "toolMode",
+                        (!mode.is_normal()).then_some(mode.as_str()),
+                    )
+                    .await;
+            }
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run(move |connection| {
                 let changed = if mode.is_normal() {
                     connection.execute(
@@ -1666,8 +1644,20 @@ impl SessionStore {
         language: Option<ReplyLanguage>,
     ) -> Result<()> {
         let session = session_id.to_owned();
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => {
+                return t
+                    .db
+                    .set_config_field(
+                        &session,
+                        "language",
+                        language.as_ref().map(|value| value.code()),
+                    )
+                    .await;
+            }
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run(move |connection| {
                 let changed = match language {
                     Some(language) => connection.execute(
@@ -1691,9 +1681,11 @@ impl SessionStore {
     }
     pub async fn grants(&self, session_id: &str) -> Result<Vec<SessionGrant>> {
         let id = session_id.to_owned();
-        self.timeline
-            .db
-            .run_read(move |connection| {
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.grants(&id).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite.run_read(move |connection| {
                 let mut query = connection
                     .prepare("SELECT path, kind, mode FROM session_grants WHERE session_id=?1 ORDER BY path")
                     .map_err(error)?;
@@ -1721,6 +1713,7 @@ impl SessionStore {
     /// ADR 013 D2: records `path` as output owned by `session_id` before the
     /// tool result hands it to the model. A repeated path is a no-op; a
     /// missing Session fails.
+    #[rutis::service(skip)]
     pub async fn register(&self, session_id: &str, path: PathBuf) -> Result<()> {
         self.files
             .register(session_id.to_owned(), path)
@@ -1729,6 +1722,7 @@ impl SessionStore {
     }
     /// ADR 013 D3: whether `session_id` owns the resolved `path` through
     /// either ownership table.
+    #[rutis::service(skip)]
     pub async fn owns(&self, session_id: &str, path: PathBuf) -> Result<bool> {
         self.files
             .owns(session_id.to_owned(), path)
@@ -1737,6 +1731,7 @@ impl SessionStore {
     }
     /// ADR 013 D3: the Session file directories and output paths the Session
     /// owns.
+    #[rutis::service(skip)]
     pub async fn owned_paths(&self, session_id: &str) -> Result<Vec<PathBuf>> {
         self.files
             .owned_paths(session_id.to_owned())
@@ -1751,8 +1746,11 @@ impl SessionStore {
         session_id: &str,
     ) -> Result<(SessionOrigin, Option<String>)> {
         let id = session_id.to_owned();
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.creation_record(&id).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run_read(move |connection| {
                 let (text, parent): (String, Option<String>) = connection
                     .query_row(
@@ -1773,8 +1771,11 @@ impl SessionStore {
     /// loaded (EventHub §9.1).
     pub async fn owner(&self, id: &str) -> Result<Option<String>> {
         let id = id.to_owned();
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.owner(&id).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run_read(move |connection| {
                 connection
                     .query_row(
@@ -1789,8 +1790,11 @@ impl SessionStore {
     }
     pub async fn has_records(&self, id: &str) -> Result<bool> {
         let id = id.to_owned();
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.has_records(&id).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run_read(move |connection| {
                 connection
                     .query_row(
@@ -1825,9 +1829,18 @@ impl SessionStore {
         if stored {
             self.files.remove_output(id).await?;
         }
-        self.touch_worktree_directories(id).await?;
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(timeline) => {
+                timeline.release_session(id).await?;
+                let removed = timeline.db.delete_owned_session(id).await?;
+                timeline.sweep_files.notify_one();
+                return Ok(removed);
+            }
+            SessionBackend::Sqlite(timeline) => timeline,
+        };
+        Self::touch_worktree_directories(&sqlite.db, id).await?;
         let session = id.to_owned();
-        self.timeline
+        sqlite
             .db
             .run(move |connection| {
                 connection
@@ -1839,8 +1852,8 @@ impl SessionStore {
                 Ok(())
             })
             .await?;
-        self.timeline.rollback_session(id).await?;
-        self.timeline.sweep_files.notify_one();
+        sqlite.rollback_session(id).await?;
+        sqlite.sweep_files.notify_one();
         Ok(stored)
     }
 
@@ -1848,23 +1861,21 @@ impl SessionStore {
     /// The association is about to go, so this is the last evidence of use a
     /// prune can age a candidate by; a directory it never associated is not
     /// touched. The caller holds the ownership lock.
-    async fn touch_worktree_directories(&self, session_id: &str) -> Result<()> {
+    async fn touch_worktree_directories(db: &Arc<SqliteStorage>, session_id: &str) -> Result<()> {
         let session = session_id.to_owned();
         let now = sql_sequence(dim_agent_runtime::core::unix_millis())?;
-        self.timeline
-            .db
-            .run(move |connection| {
-                connection
-                    .execute(
-                        "UPDATE worktree_directories SET last_used_at_ms=?1 \
+        db.run(move |connection| {
+            connection
+                .execute(
+                    "UPDATE worktree_directories SET last_used_at_ms=?1 \
                          WHERE (repository, root) IN \
                          (SELECT repository, root FROM session_worktrees WHERE session_id=?2)",
-                        params![now, session],
-                    )
-                    .map_err(error)?;
-                Ok(())
-            })
-            .await
+                    params![now, session],
+                )
+                .map_err(error)?;
+            Ok(())
+        })
+        .await
     }
     /// The prepare step of `session.fork`; the ownership lock keeps this copy
     /// and a delete's output removal apart. [`SqliteTimelineStore::fork_session`]
@@ -1885,12 +1896,18 @@ impl SessionStore {
         if let Some(cwd) = config_cwd(config) {
             self.reject_deletion(&cwd).await?;
         }
-        self.timeline.fork_session(source, fork, at, config).await
+        match &self.backend {
+            SessionBackend::Sqlite(t) => t.fork_session(source, fork, at, config).await,
+            SessionBackend::Postgres(t) => t.db.fork_session(source, fork, at, config).await,
+        }
     }
     /// The source record's configuration text, for a caller that copies it
     /// into another record: parsing and re-serializing would change bytes.
     pub async fn session_config_text(&self, session_id: &str) -> Result<Option<String>> {
-        self.timeline.session_config_text(session_id).await
+        match &self.backend {
+            SessionBackend::Sqlite(t) => t.session_config_text(session_id).await,
+            SessionBackend::Postgres(t) => t.db.session_config_text(session_id).await,
+        }
     }
     #[expect(
         clippy::too_many_arguments,
@@ -1902,7 +1919,7 @@ impl SessionStore {
         config: &SessionConfig,
         agent_id: &str,
         protocol_version: u32,
-        leader: Option<&str>,
+        leader: Option<String>,
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
     ) -> Result<()> {
@@ -1911,7 +1928,7 @@ impl SessionStore {
             config,
             agent_id,
             protocol_version,
-            leader,
+            leader.as_deref(),
             origin,
             worktree,
             None,
@@ -1974,7 +1991,25 @@ impl SessionStore {
                 },
             )
             .transpose()?;
-        write_with_output_root(&self.timeline.db, move |connection, output_root| {
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => {
+                return t
+                    .db
+                    .create_owned(
+                        &session,
+                        &config,
+                        &agent,
+                        protocol_version,
+                        leader.as_deref(),
+                        origin,
+                        worktree.as_ref(),
+                        launch.as_ref(),
+                    )
+                    .await;
+            }
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        write_with_output_root(sqlite, move |connection, output_root| {
             if create_session(
                 connection,
                 output_root,
@@ -2056,8 +2091,16 @@ impl SessionStore {
         }
         let session = session_id.to_owned();
         let now = sql_sequence(dim_agent_runtime::core::unix_millis())?;
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => {
+                return t
+                    .db
+                    .associate_worktree(&session, &repository, &root, &subtree_text, now)
+                    .await;
+            }
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run(move |connection| {
                 let tx = connection
                     .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2094,9 +2137,11 @@ impl SessionStore {
     /// Lists recorded directories, including those with no Session association.
     /// The result is not a Git inventory or authority to delete any directory.
     pub async fn worktree_directories(&self) -> Result<Vec<WorktreeDirectoryRecord>> {
-        self.timeline
-            .db
-            .run_read(|connection| {
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.worktree_directories().await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite.run_read(|connection| {
                 connection
                     .prepare("SELECT repository, root, last_used_at_ms FROM worktree_directories ORDER BY repository, root")
                     .map_err(error)?
@@ -2120,9 +2165,12 @@ impl SessionStore {
     /// including those that are not loaded. A management operation re-checks
     /// this under the ownership lock before it removes a directory.
     pub async fn sessions_under_workspace(&self, root: &Path) -> Result<Vec<String>> {
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.sessions_under_workspace(root).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
         let root = root.to_path_buf();
-        self.timeline
-            .db
+        sqlite
             .run_read(move |connection| {
                 let mut statement = connection
                     .prepare("SELECT session_id, cwd FROM session_catalog")
@@ -2156,8 +2204,17 @@ impl SessionStore {
         let root = stored_worktree_path(&directory.root)?.to_owned();
         let _ownership = self.ownership.lock().await;
         self.reject_deletion(Path::new(&root)).await?;
-        self.timeline
-            .db
+        self.forget_worktree(repository, root).await
+    }
+
+    async fn forget_worktree(&self, repository: String, root: String) -> Result<bool> {
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => {
+                return t.db.remove_worktree_directory(&repository, &root).await;
+            }
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run(move |connection| {
                 let tx = connection
                     .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2171,7 +2228,7 @@ impl SessionStore {
                     )
                     .map_err(error)?;
                 if used {
-                    return Err(AgentError::InvalidInput(
+                    return Err(AgentError::InUse(
                         "the worktree directory still has Session associations".into(),
                     ));
                 }
@@ -2201,88 +2258,74 @@ impl SessionStore {
         directory: WorktreeDirectory,
         remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
     ) -> Result<bool> {
-        self.remove_registered_worktree(directory, None, remove)
-            .await
+        match self.remove_worktree_with(directory, remove).await {
+            Ok(removed) => Ok(removed),
+            Err(RemovalError::Store(error)) => Err(error),
+            Err(RemovalError::Step(error)) => Err(error),
+        }
     }
 
-    /// Removes the worktree a failed creation built, as its rollback: inside
-    /// the ownership lock this removal takes the creation's own registration
-    /// over as the path's deletion registration, so neither a creation nor a
-    /// removal registers that path in between. Otherwise the same as
-    /// [`Self::remove_worktree`].
-    pub(crate) async fn remove_created_worktree(
+    /// The same removal with the caller's deletion step keeping its own error
+    /// category. ManagedWorktrees uses this to answer `worktree_git_failed` and
+    /// `worktree_interrupted` instead of folding them into the store error.
+    pub(crate) async fn remove_worktree_with<E, F>(
         &self,
         directory: WorktreeDirectory,
-        creation: WorktreeCreation,
-        remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
-    ) -> Result<bool> {
-        self.remove_registered_worktree(directory, Some(creation), remove)
-            .await
-    }
-
-    async fn remove_registered_worktree(
-        &self,
-        directory: WorktreeDirectory,
-        creation: Option<WorktreeCreation>,
-        remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
-    ) -> Result<bool> {
-        let repository = stored_worktree_path(&directory.repository)?.to_owned();
-        let root = stored_worktree_path(&directory.root)?.to_owned();
-        let checked = (repository.clone(), root.clone());
+        remove: F,
+    ) -> std::result::Result<bool, RemovalError<E>>
+    where
+        E: Send + 'static,
+        F: FnOnce(PathBuf) -> BoxFuture<'static, std::result::Result<(), E>> + Send + 'static,
+    {
+        let repository =
+            stored_worktree_path(&directory.repository).map_err(RemovalError::Store)?;
+        let root = stored_worktree_path(&directory.root).map_err(RemovalError::Store)?;
+        let repository = repository.to_owned();
+        let root = root.to_owned();
         let path = PathBuf::from(&root);
         let store = self.clone();
         tokio::spawn(async move {
             let deleting = {
                 let _ownership = store.ownership.lock().await;
-                let used: bool = store
-                    .timeline
-                    .db
-                    .run_read(move |connection| {
-                        connection
-                            .query_row(
-                                "SELECT EXISTS(SELECT 1 FROM session_worktrees \
-                                 WHERE repository=?1 AND root=?2)",
-                                params![checked.0, checked.1],
-                                |row| row.get(0),
-                            )
-                            .map_err(error)
-                    })
-                    .await?;
-                if used {
-                    return Err(AgentError::InvalidInput(
+                if !store
+                    .worktree_usages(directory)
+                    .await
+                    .map_err(RemovalError::Store)?
+                    .is_empty()
+                {
+                    return Err(RemovalError::Store(AgentError::InUse(
                         "the worktree directory still has Session associations".into(),
-                    ));
-                }
-                let sessions = store.sessions_under_workspace(&path).await?;
-                if let Some(session) = sessions.first() {
-                    return Err(AgentError::InvalidInput(format!(
-                        "Session {session} uses this worktree"
                     )));
                 }
-                match creation {
-                    Some(creation) => store.begin_deletion_of_creation(creation),
-                    None => store.begin_deletion(&path).await?,
+                let sessions = store
+                    .sessions_under_workspace(&path)
+                    .await
+                    .map_err(RemovalError::Store)?;
+                if let Some(session) = sessions.first() {
+                    return Err(RemovalError::Store(AgentError::InUse(format!(
+                        "Session {session} uses this worktree"
+                    ))));
                 }
+                store
+                    .begin_deletion(&path)
+                    .await
+                    .map_err(RemovalError::Store)?
             };
-            remove(path).await?;
+            remove(path).await.map_err(RemovalError::Step)?;
             let _ownership = store.ownership.lock().await;
             let removed = store
-                .timeline
-                .db
-                .run(move |connection| {
-                    connection
-                        .execute(
-                            "DELETE FROM worktree_directories WHERE repository=?1 AND root=?2",
-                            params![repository, root],
-                        )
-                        .map_err(error)
-                })
-                .await?;
+                .forget_worktree(repository, root)
+                .await
+                .map_err(RemovalError::Store)?;
             drop(deleting);
-            Ok(removed > 0)
+            Ok(removed)
         })
         .await
-        .map_err(|error| AgentError::Storage(format!("the removal task failed: {error}")))?
+        .map_err(|error| {
+            RemovalError::Store(AgentError::Storage(format!(
+                "the removal task failed: {error}"
+            )))
+        })?
     }
 
     /// Removes an unregistered directory: the ownership lock is held for the
@@ -2317,14 +2360,14 @@ impl SessionStore {
                     .iter()
                     .find(|record| record.directory.root.starts_with(&path))
                 {
-                    return Err(AgentError::InvalidInput(format!(
+                    return Err(AgentError::InUse(format!(
                         "{} is a recorded worktree directory; remove it by task id",
                         record.directory.root.display()
                     )));
                 }
                 let sessions = store.sessions_under_workspace(&path).await?;
                 if let Some(session) = sessions.first() {
-                    return Err(AgentError::InvalidInput(format!(
+                    return Err(AgentError::InUse(format!(
                         "Session {session} uses {}",
                         path.display()
                     )));
@@ -2344,25 +2387,15 @@ impl SessionStore {
     /// registration are one step for every operation that looks at the same
     /// lock. A path that is itself, above or below a path already being
     /// removed is refused, which also refuses a second removal of the same
-    /// worktree, and so is one a creation registered as being built.
+    /// worktree.
     async fn begin_deletion(&self, path: &Path) -> Result<Deleting> {
         let path = normalized(path).await;
         let mut deleting = self
             .deleting
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let creating = self
-            .creating
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(other) = creating.iter().find(|other| overlaps(other, &path)) {
-            return Err(AgentError::InvalidInput(format!(
-                "{} is being created",
-                other.display()
-            )));
-        }
         if let Some(other) = deleting.iter().find(|other| overlaps(other, &path)) {
-            return Err(AgentError::InvalidInput(format!(
+            return Err(AgentError::InUse(format!(
                 "{} is being removed",
                 other.display()
             )));
@@ -2372,30 +2405,6 @@ impl SessionStore {
             store: self.clone(),
             path,
         })
-    }
-
-    /// Registers `creation`'s path as being deleted in the same lock hold that
-    /// ends the creation's own registration. The caller holds the ownership
-    /// lock, so no creation or removal registers this path in between: it is
-    /// registered as being created until this call and as being deleted from
-    /// before the creation's registration ends until the returned guard drops.
-    fn begin_deletion_of_creation(&self, mut creation: WorktreeCreation) -> Deleting {
-        let path = creation.path.clone();
-        let mut deleting = self
-            .deleting
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut creating = self
-            .creating
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        creation.handed_over = true;
-        creating.remove(&path);
-        deleting.insert(path.clone());
-        Deleting {
-            store: self.clone(),
-            path,
-        }
     }
 
     /// Refuses a workspace or root that a removal is deleting now. The caller
@@ -2411,39 +2420,12 @@ impl SessionStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match deleting.iter().find(|other| overlaps(other, &path)) {
-            Some(other) => Err(AgentError::InvalidInput(format!(
+            Some(other) => Err(AgentError::InUse(format!(
                 "{} is being removed",
                 other.display()
             ))),
             None => Ok(()),
         }
-    }
-
-    /// Registers the worktree directory a creation selected, until the returned
-    /// guard drops. This call takes the ownership lock, the same lock a removal
-    /// registers under, so a path seen as free cannot be registered by a
-    /// removal before this creation records what it does with it. A path a
-    /// removal is deleting, or one another creation registered, is refused.
-    pub(crate) async fn begin_worktree_creation(&self, path: &Path) -> Result<WorktreeCreation> {
-        let path = normalized(path).await;
-        let _ownership = self.ownership.lock().await;
-        self.reject_deletion(&path).await?;
-        let mut creating = self
-            .creating
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(other) = creating.iter().find(|other| overlaps(other, &path)) {
-            return Err(AgentError::InvalidInput(format!(
-                "{} is being created",
-                other.display()
-            )));
-        }
-        creating.insert(path.clone());
-        Ok(WorktreeCreation {
-            store: self.clone(),
-            path,
-            handed_over: false,
-        })
     }
 
     /// Lists the Session associations of a recorded directory. An unknown
@@ -2454,8 +2436,11 @@ impl SessionStore {
     ) -> Result<Vec<WorktreeUsage>> {
         let repository = stored_worktree_path(&directory.repository)?.to_owned();
         let root = stored_worktree_path(&directory.root)?.to_owned();
-        self.timeline
-            .db
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => return t.db.worktree_usages(&repository, &root).await,
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
             .run_read(move |connection| {
                 connection
                     .prepare(
@@ -2479,22 +2464,34 @@ impl SessionStore {
     /// The managed-worktree creation each of the given Sessions recorded: its
     /// directory and the canonical source workspace it started from. Only a
     /// managed creation records a source, so a Session without one has no
-    /// origin. The read walks the partial index over recorded sources and
-    /// honors `cancel`.
+    /// origin. The read walks the partial index over recorded sources.
+    /// `cancelled` is called once when the read starts; when what it returns
+    /// settles, or fails, the SQL is interrupted and `Cancelled` returns once
+    /// the SQL has ended. A caller that never stops the read returns something
+    /// that never settles. A dropped call stops the read too.
     pub async fn worktree_origins(
         &self,
         sessions: &[String],
-        cancel: &tokio_util::sync::CancellationToken,
+        cancelled: dim_agent_capabilities::host::CancelledFn,
     ) -> Result<Vec<WorktreeOrigin>> {
         if sessions.is_empty() {
             return Ok(Vec::new());
         }
-        let sessions = serde_json::to_string(sessions).map_err(error)?;
-        let cancel = cancel.clone();
-        self.timeline
-            .db
-            .run_read_cancellable(cancel, move |connection| {
-                connection
+        let token = tokio_util::sync::CancellationToken::new();
+        let _cancel_on_drop = token.clone().drop_guard();
+        let cancel = &token;
+        dim_agent_capabilities::host::call_until_cancelled(cancelled, token.clone(), async move {
+            let sqlite = match &self.backend {
+                SessionBackend::Postgres(t) => {
+                    return t.db.worktree_origins(sessions, cancel).await;
+                }
+                SessionBackend::Sqlite(t) => &t.db,
+            };
+            let sessions = serde_json::to_string(sessions).map_err(error)?;
+            let cancel = cancel.clone();
+            sqlite
+                .run_read_cancellable(cancel, move |connection| {
+                    connection
                     .prepare(
                         "SELECT session_id, repository, root, source_cwd FROM session_worktrees \
                          WHERE session_id IN (SELECT value FROM json_each(?1)) \
@@ -2513,8 +2510,10 @@ impl SessionStore {
                     .map_err(error)?
                     .collect::<rusqlite::Result<_>>()
                     .map_err(error)
-            })
-            .await
+                })
+                .await
+        })
+        .await
     }
 }
 
@@ -2565,12 +2564,14 @@ fn config_cwd(config: &str) -> Option<PathBuf> {
 /// `store` title operations. Session files live below the FileStorage root
 /// `files_root`, which is the database directory.
 pub struct SessionStorePlugin {
+    pub(crate) postgres: Option<Arc<PostgresStorage>>,
     files_root: usize,
     db: Key<SqliteStorage>,
 }
 impl SessionStorePlugin {
     pub fn new(names: &Names<'_>, files_root: usize) -> rutis::Result<Self> {
         Ok(Self {
+            postgres: None,
             files_root,
             db: names.key()?,
         })
@@ -2586,21 +2587,27 @@ impl DynPlugin for SessionStorePlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let db = ctx.require_at(&self.db)?;
-            let store = Arc::new(SessionStore::new(db, ctx.clone(), self.files_root));
+            let store = Arc::new(match &self.postgres {
+                Some(pg) => {
+                    pg.set_output_root(db.output_root.clone())?;
+                    SessionStore::with_postgres(db, pg.clone(), ctx.clone(), self.files_root)
+                }
+                None => SessionStore::new(db, ctx.clone(), self.files_root),
+            });
             let files = store.files.clone();
-            let (timeline, owned_files, titles) =
-                (store.timeline.clone(), files.clone(), store.titles.clone());
+            let (backend, owned_files, titles) =
+                (store.backend.clone(), files.clone(), store.titles.clone());
             ctx.effect(move || async move {
                 titles.close().await;
                 owned_files.close().await;
-                timeline.close().await.map_err(Into::into)
+                match backend {
+                    SessionBackend::Sqlite(timeline) => timeline.close().await,
+                    SessionBackend::Postgres(timeline) => timeline.shutdown().await,
+                }
+                .map_err(Into::into)
             })?;
             files.start();
             ctx.provide_as::<SessionStore>(store.clone())?;
-            ctx.provide_at(
-                host_key("store"),
-                Arc::new((*store).clone()) as Arc<dyn HostDispatch>,
-            )?;
             let associations = store.clone();
             ctx.provide_as::<WorktreeAssociations>(Arc::new(WorktreeAssociations::new(Arc::new(
                 move |request: WorktreeAssociation| {
@@ -2619,12 +2626,8 @@ impl DynPlugin for SessionStorePlugin {
                     })
                 },
             ))))?;
-            let binding = Arc::new(SessionFilesHost::new(Arc::new(files)));
-            ctx.provide_at(
-                host_key("sessionFiles"),
-                binding.clone() as Arc<dyn HostDispatch>,
-            )?;
-            ctx.provide_as::<SessionFilesHost>(binding)?;
+            let binding = Arc::new(SessionFiles(Arc::new(files)));
+            ctx.provide_as::<SessionFiles>(binding)?;
             Ok(Effect::Done)
         })
     }
@@ -2833,7 +2836,7 @@ impl Destination {
 /// and, when it differs, the form the longest existing prefix canonicalizes
 /// to — `/var` and `/private/var` are the same directory, and a comparison
 /// that knew only one spelling would miss the overlap.
-struct OutputRoot {
+pub(super) struct OutputRoot {
     posix: Vec<Destination>,
     windows: Vec<Destination>,
 }
@@ -3141,7 +3144,7 @@ fn real_root_forms(output_root: &Path) -> Vec<PathBuf> {
 /// compares by its lossy form, which can only widen a refusal. Resolving the
 /// root probes the filesystem, so the admission only runs it outside every
 /// write lock, once the legacy index proves a comparison is needed (#2204).
-fn output_root_destinations(output_root: &Path) -> OutputRoot {
+pub(super) fn output_root_destinations(output_root: &Path) -> OutputRoot {
     #[cfg(feature = "testing")]
     testing::resolution(output_root);
     let mut posix = Vec::new();
@@ -3224,7 +3227,7 @@ fn branch_overlaps_candidate(branch: &Destination, root: &Destination, candidate
 /// positive. Both rule sets apply wherever the store runs, so a store moving
 /// between platforms keeps its isolation: refusing too much is safe, missing
 /// a collision is not.
-fn shares_output_directory(root: &OutputRoot, stored: &str, candidate: &str) -> bool {
+pub(super) fn shares_output_directory(root: &OutputRoot, stored: &str, candidate: &str) -> bool {
     for form in &root.posix {
         let branch = posix_destination(form, stored);
         if branch_overlaps_candidate(&branch, form, candidate) {
@@ -3276,6 +3279,7 @@ fn create_session(
         parent: None,
         branch_point: None,
         create_anchor: None,
+        title: None,
     };
     insert_branch(connection, session, &info)?;
     super::catalog::create(connection, session)?;
@@ -3284,7 +3288,7 @@ fn create_session(
 /// The creation origin a stored value names. The column's `CHECK` and the
 /// format gate keep any other text out; reaching this error means the store
 /// was written around them, so it is reported rather than mapped to a value.
-fn origin_from_stored(text: &str) -> Result<SessionOrigin> {
+pub(super) fn origin_from_stored(text: &str) -> Result<SessionOrigin> {
     SessionOrigin::from_stored(text)
         .ok_or_else(|| error(format!("Session origin {text:?} is not a stored origin")))
 }
@@ -3336,12 +3340,17 @@ fn transaction<'a>(
                     .map_err(error)?;
             }
             let mut outputs = BTreeMap::new();
+            let mut tails = super::text::TextTails::default();
             batches
                 .iter()
                 .zip(&prepared.lists)
                 .try_for_each(|(batch, lists)| {
-                    write_batch(&tx, batch, lists, default, &mut outputs)
-                })
+                    write_batch(&tx, batch, lists, default, &mut outputs, &mut tails)
+                })?;
+            for (branch, output) in &mut outputs {
+                flush_output(&tx, session, branch, output)?;
+            }
+            tails.flush(&tx, session)
         });
         match written {
         Ok(()) => tx.commit().map_err(|failure| {
@@ -3408,17 +3417,93 @@ pub(super) fn read_sequence(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::
     let value: i64 = row.get(index)?;
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
-fn sql_sequence(value: u64) -> Result<i64> {
+pub(super) fn sql_sequence(value: u64) -> Result<i64> {
     i64::try_from(value).map_err(error)
 }
 fn sequence_value(value: i64) -> Result<u64> {
     u64::try_from(value).map_err(|_| error("invalid Timeline sequence"))
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputDirty {
+    Clean,
+    Insert,
+    Update,
+}
+
 struct OutputRow {
     sequence: u64,
+    last_sequence: u64,
     kind: String,
+    flags: (bool, bool),
     bytes: usize,
+    dirty: OutputDirty,
     row: Row,
+}
+
+fn json_len<T: Serialize>(value: &T) -> Result<usize> {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value).map_err(error)?;
+    Ok(counter.0)
+}
+
+fn flush_output(
+    connection: &Connection,
+    session: &str,
+    branch: &str,
+    output: &mut OutputRow,
+) -> Result<()> {
+    match output.dirty {
+        OutputDirty::Clean => return Ok(()),
+        OutputDirty::Insert => {
+            let body = serde_json::to_string(&output.row).map_err(error)?;
+            debug_assert_eq!(body.len(), output.bytes);
+            connection
+                .prepare_cached(
+                    "INSERT INTO timeline_events VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)",
+                )
+                .map_err(error)?
+                .execute(params![
+                    session,
+                    branch,
+                    sql_sequence(output.sequence)?,
+                    sql_sequence(output.last_sequence)?,
+                    output.kind,
+                    body,
+                    i64::from(output.flags.0),
+                    i64::from(output.flags.1),
+                ])
+                .map_err(error)?;
+        }
+        OutputDirty::Update => {
+            let body = serde_json::to_string(&output.row).map_err(error)?;
+            debug_assert_eq!(body.len(), output.bytes);
+            connection
+                .prepare_cached(
+                    "UPDATE timeline_events SET last_sequence = ?3, body = ?4 WHERE session_id = ?1 AND branch_id = ?2 AND sequence = ?5",
+                )
+                .map_err(error)?
+                .execute(params![
+                    session,
+                    branch,
+                    sql_sequence(output.last_sequence)?,
+                    body,
+                    sql_sequence(output.sequence)?,
+                ])
+                .map_err(error)?;
+        }
+    }
+    output.dirty = OutputDirty::Clean;
+    Ok(())
 }
 
 /// Writes `batch`, with `lists` the prepared lists of each of its records.
@@ -3428,6 +3513,7 @@ fn write_batch(
     lists: &[Vec<Option<ListReferences>>],
     default: &str,
     outputs: &mut BTreeMap<String, OutputRow>,
+    tails: &mut super::text::TextTails,
 ) -> Result<()> {
     #[cfg(test)]
     if let Some(fault) = batch.fault {
@@ -3442,72 +3528,118 @@ fn write_batch(
         let mut wire = codec::encode(record, lists.iter().cloned())?;
         let kind = record.event.kind.key();
         if !output_row(kind) {
-            super::text::event(
+            super::text::write_event(
                 connection,
                 &batch.key.session_id,
                 &batch.key.branch_id,
                 sequence,
                 &wire.event,
+                tails,
             )?;
         }
         wire.externalize_arrays(connection, &batch.key.session_id)?;
+        wire.externalize_response_output(connection, &batch.key.session_id)?;
         match &record.event.kind {
             EventKind::Text(data) | EventKind::Thinking(data) => {
                 if !outputs.contains_key(&batch.key.branch_id) {
-                    let previous: Option<(u64, String, String)> = connection.prepare_cached("SELECT sequence, kind, body FROM timeline_events WHERE session_id = ?1 AND branch_id = ?2 ORDER BY sequence DESC LIMIT 1").map_err(error)?.query_row(params![batch.key.session_id, batch.key.branch_id], |row| Ok((read_sequence(row, 0)?, row.get(1)?, row.get(2)?))).optional().map_err(error)?;
-                    if let Some((sequence, previous_kind, body)) = previous
+                    let previous: Option<(u64, u64, String, String, i64, i64)> = connection
+                        .prepare_cached("SELECT sequence, last_sequence, kind, body, context_render, context_state FROM timeline_events WHERE session_id = ?1 AND branch_id = ?2 ORDER BY sequence DESC LIMIT 1")
+                        .map_err(error)?
+                        .query_row(params![batch.key.session_id, batch.key.branch_id], |row| {
+                            Ok((
+                                read_sequence(row, 0)?,
+                                read_sequence(row, 1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                            ))
+                        })
+                        .optional()
+                        .map_err(error)?;
+                    if let Some((sequence, last_sequence, previous_kind, body, render, state)) =
+                        previous
                         && previous_kind == kind
                         && body.len() < 4096
                     {
+                        let row: Row = serde_json::from_str(&body).map_err(error)?;
+                        let bytes = json_len(&row)?;
                         outputs.insert(
                             batch.key.branch_id.clone(),
                             OutputRow {
                                 sequence,
+                                last_sequence,
                                 kind: previous_kind,
-                                bytes: body.len(),
-                                row: serde_json::from_str(&body).map_err(error)?,
+                                flags: (render != 0, state != 0),
+                                bytes,
+                                dirty: OutputDirty::Clean,
+                                row,
                             },
                         );
                     }
                 }
+                let merge_sequence = outputs.get(&batch.key.branch_id).and_then(|previous| {
+                    let Row::Output {
+                        turn_id,
+                        request_id,
+                        started_at,
+                        ..
+                    } = &previous.row
+                    else {
+                        return None;
+                    };
+                    (previous.kind == kind
+                        && previous.bytes < 4096
+                        && *turn_id == data.turn_id
+                        && *request_id == data.request_id
+                        && record.event.create_at.saturating_sub(*started_at) < 1000)
+                        .then_some(previous.sequence)
+                });
+                let physical = merge_sequence.unwrap_or(sequence);
+                super::text::write_event(
+                    connection,
+                    &batch.key.session_id,
+                    &batch.key.branch_id,
+                    physical,
+                    &wire.event,
+                    tails,
+                )?;
                 let output_data = wire.event["data"]
                     .as_object_mut()
                     .ok_or_else(|| error("output data is missing in event encoding"))?;
                 output_data.remove("turn_id");
                 output_data.remove("request_id");
-                if let Some(previous) = outputs.get_mut(&batch.key.branch_id)
-                    && previous.kind == kind
-                    && previous.bytes < 4096
-                    && let Row::Output {
-                        turn_id,
-                        request_id,
-                        started_at,
-                        records,
-                    } = &mut previous.row
-                    && *turn_id == data.turn_id
-                    && *request_id == data.request_id
-                    && record.event.create_at.saturating_sub(*started_at) < 1000
-                {
+                super::identities::insert(
+                    connection,
+                    &batch.key.session_id,
+                    &batch.key.branch_id,
+                    physical,
+                    &record.event.id,
+                    sequence,
+                )?;
+                if merge_sequence.is_some() {
+                    let previous = outputs
+                        .get_mut(&batch.key.branch_id)
+                        .expect("merge target exists");
+                    let added = 1 + json_len(&wire)?;
+                    let Row::Output { records, .. } = &mut previous.row else {
+                        unreachable!("output cache holds output rows")
+                    };
                     records.push(wire);
-                    let body = serde_json::to_string(&previous.row).map_err(error)?;
-                    connection.prepare_cached("UPDATE timeline_events SET last_sequence = ?3, body = ?4 WHERE session_id = ?1 AND branch_id = ?2 AND sequence = ?5").map_err(error)?.execute(params![batch.key.session_id, batch.key.branch_id, sql_sequence(sequence)?, body, sql_sequence(previous.sequence)?]).map_err(error)?;
-                    super::text::event(
-                        connection,
-                        &batch.key.session_id,
-                        &batch.key.branch_id,
-                        previous.sequence,
-                        &serde_json::to_value(&record.event).map_err(error)?,
-                    )?;
-                    super::identities::insert(
-                        connection,
-                        &batch.key.session_id,
-                        &batch.key.branch_id,
-                        previous.sequence,
-                        &record.event.id,
-                        sequence,
-                    )?;
-                    previous.bytes = body.len();
+                    previous.last_sequence = sequence;
+                    previous.bytes += added;
+                    if previous.dirty == OutputDirty::Clean {
+                        previous.dirty = OutputDirty::Update;
+                    }
                     continue;
+                }
+                if let Some(mut previous) = outputs.remove(&batch.key.branch_id) {
+                    flush_output(
+                        connection,
+                        &batch.key.session_id,
+                        &batch.key.branch_id,
+                        &mut previous,
+                    )?;
                 }
                 let row = Row::Output {
                     turn_id: data.turn_id.clone(),
@@ -3515,41 +3647,29 @@ fn write_batch(
                     started_at: record.event.create_at,
                     records: vec![wire],
                 };
-                let bytes = insert_event(
-                    connection,
-                    &batch.key,
-                    sequence,
-                    kind,
-                    record.event.context_flags(),
-                    &row,
-                )?;
-                super::text::event(
-                    connection,
-                    &batch.key.session_id,
-                    &batch.key.branch_id,
-                    sequence,
-                    &serde_json::to_value(&record.event).map_err(error)?,
-                )?;
-                super::identities::insert(
-                    connection,
-                    &batch.key.session_id,
-                    &batch.key.branch_id,
-                    sequence,
-                    &record.event.id,
-                    sequence,
-                )?;
+                let bytes = json_len(&row)?;
                 outputs.insert(
                     batch.key.branch_id.clone(),
                     OutputRow {
                         sequence,
+                        last_sequence: sequence,
                         kind: kind.into(),
+                        flags: record.event.context_flags(),
                         bytes,
+                        dirty: OutputDirty::Insert,
                         row,
                     },
                 );
             }
             _ => {
-                outputs.remove(&batch.key.branch_id);
+                if let Some(mut previous) = outputs.remove(&batch.key.branch_id) {
+                    flush_output(
+                        connection,
+                        &batch.key.session_id,
+                        &batch.key.branch_id,
+                        &mut previous,
+                    )?;
+                }
                 insert_event(
                     connection,
                     &batch.key,
@@ -3577,10 +3697,17 @@ fn write_batch(
                     BranchCreateAt::Create {} => sequence,
                 }),
                 create_anchor: Some(sequence),
+                title: Some(dim_agent_types::branch_title(
+                    data.title.as_deref(),
+                    &data.prompt,
+                )),
             };
             insert_branch(connection, &batch.key.session_id, &info)?;
         }
         if let EventKind::BranchDefault(data) = &record.event.kind {
+            if let Some(output) = outputs.get_mut(&data.branch) {
+                flush_output(connection, &batch.key.session_id, &data.branch, output)?;
+            }
             // A move is not activity: the catalog takes the new line's own
             // latest activity in this transaction, so an idle move never
             // leaves the catalog recent by the line it left (design §14,
@@ -3624,6 +3751,9 @@ fn write_batch(
             matches!(&record.event.kind, EventKind::InputMessage(input) if input.user.is_some())
         })
     {
+        if let Some(output) = outputs.get_mut(ROOT_BRANCH_ID) {
+            flush_output(connection, &batch.key.session_id, ROOT_BRANCH_ID, output)?;
+        }
         super::catalog::refresh_preview(connection, &batch.key.session_id)?;
     }
     Ok(())
@@ -3823,42 +3953,17 @@ async fn holds<S: Send + 'static>(
     state: S,
     step: impl Fn(&Connection, &mut Reader, &mut S) -> Result<bool> + Send + Sync + 'static,
 ) -> Result<S> {
-    holds_in(db, reader, state, false, step).await
-}
-/// [`holds`] on the writer's connection, for a step that writes.
-async fn holds_writing<S: Send + 'static>(
-    db: &Arc<SqliteStorage>,
-    reader: &mut Reader,
-    state: S,
-    step: impl Fn(&Connection, &mut Reader, &mut S) -> Result<bool> + Send + Sync + 'static,
-) -> Result<S> {
-    holds_in(db, reader, state, true, step).await
-}
-async fn holds_in<S: Send + 'static>(
-    db: &Arc<SqliteStorage>,
-    reader: &mut Reader,
-    mut state: S,
-    writing: bool,
-    step: impl Fn(&Connection, &mut Reader, &mut S) -> Result<bool> + Send + Sync + 'static,
-) -> Result<S> {
     let step = Arc::new(step);
+    let mut state = state;
     loop {
         let (step, mut owned) = (step.clone(), std::mem::take(reader));
-        let (result, owned, returned) = if writing {
-            db.run(move |connection| {
+        let (result, owned, returned) = db
+            .run_read(move |connection| {
                 owned.begin_hold();
                 let result = step(connection, &mut owned, &mut state);
                 Ok((result, owned, state))
             })
-            .await?
-        } else {
-            db.run_read(move |connection| {
-                owned.begin_hold();
-                let result = step(connection, &mut owned, &mut state);
-                Ok((result, owned, state))
-            })
-            .await?
-        };
+            .await?;
         *reader = owned;
         state = returned;
         if result? {
@@ -3924,7 +4029,7 @@ impl SqliteTimelineStore {
         let (references, arrays) = fork_references(&self.db, source, at).await?;
         let content: Vec<String> = content_closure(&self.db, source, references)
             .await?
-            .into_iter()
+            .into_keys()
             .collect();
         let (source, fork, config) = (source.to_owned(), fork.to_owned(), config.to_owned());
         let reset = fork.clone();
@@ -4380,7 +4485,7 @@ fn copy_fork_rows(
         if at > 0 {
             let forked = StoredEvent {
                 event: Arc::new(AgentEvent {
-                    id: uuid::Uuid::new_v4().to_string(),
+                    id: uuid::Uuid::now_v7().to_string(),
                     sequence: at + 1,
                     create_at: dim_agent_runtime::core::unix_millis(),
                     tags: None,
@@ -4551,13 +4656,14 @@ fn drop_fork_rows(connection: &mut Connection, fork: &str) -> Result<bool> {
 }
 
 /// The content rows the events of `source`'s `main` through `at` reference,
-/// parsed in bounded holds on read connections.
+/// paired with each edge's expected kind, parsed in bounded holds on read
+/// connections.
 async fn fork_references(
     db: &Arc<SqliteStorage>,
     source: &str,
     at: u64,
-) -> Result<(BTreeSet<String>, BTreeMap<String, u64>)> {
-    let mut references = BTreeSet::new();
+) -> Result<(BTreeMap<String, &'static str>, BTreeMap<String, u64>)> {
+    let mut references = BTreeMap::new();
     let mut arrays = BTreeMap::new();
     let mut after = 0;
     loop {
@@ -4585,17 +4691,7 @@ async fn fork_references(
         };
         for (_, body) in &rows {
             let row: Row = serde_json::from_str(body).map_err(error)?;
-            for wire in row.wires() {
-                references.extend(wire.references().map(str::to_owned));
-                for array in wire.array_references() {
-                    if arrays
-                        .insert(array.id.clone(), array.length)
-                        .is_some_and(|length| length != array.length)
-                    {
-                        return Err(error("array references disagree on length"));
-                    }
-                }
-            }
+            super::reclaim::collect_row_roots(&row, &mut references, &mut arrays)?;
         }
         after = *last;
     }
@@ -4613,60 +4709,31 @@ async fn fork_references(
             let (session, id) = (source.to_owned(), id.clone());
             let hashes = db
                 .run_read(move |connection| {
-                    let mut statement = connection
-                        .prepare_cached("SELECT content_ref FROM timeline_array_elements WHERE session_id=?1 AND array_id=?2 AND element_index>=?3 AND element_index<?4 ORDER BY element_index")
-                        .map_err(error)?;
-                    let rows = statement.query_map(
-                        params![session, id, sql_sequence(after)?, sql_sequence(end)?],
-                        |row| row.get::<_, String>(0),
-                    );
-                    rows.map_err(error)?
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                        .map_err(error)
+                    super::reclaim::array_element_refs_chunk(connection, &session, &id, after, end)
                 })
                 .await?;
-            if u64::try_from(hashes.len()).map_err(error)? != end - after {
-                return Err(error("incomplete array during fork"));
+            for hash in hashes {
+                super::reclaim::insert_expected(&mut references, hash, "array-element")?;
             }
-            references.extend(hashes);
             after = end;
         }
     }
     Ok((references, arrays))
 }
 
-/// The content rows the references reach through node parents, read in one
-/// statement on a read connection.
+/// The content rows the references reach through node parents and node
+/// `response_output` links, read in one statement on a read connection.
 async fn content_closure(
     db: &Arc<SqliteStorage>,
     source: &str,
-    roots: BTreeSet<String>,
-) -> Result<BTreeSet<String>> {
+    roots: BTreeMap<String, &'static str>,
+) -> Result<BTreeMap<String, &'static str>> {
     if roots.is_empty() {
         return Ok(roots);
     }
-    let (source, roots) = (
-        source.to_owned(),
-        serde_json::to_string(&roots).map_err(error)?,
-    );
-    db.run_read(move |connection| {
-        let mut query = connection
-            .prepare(
-                "WITH RECURSIVE closure(hash) AS ( \
-                   SELECT value FROM json_each(?2) \
-                   UNION SELECT json_extract(c.body, '$.parent') FROM closure \
-                     CROSS JOIN timeline_content c ON c.session_id=?1 AND c.hash=closure.hash \
-                     WHERE c.kind='node' AND json_valid(c.body) AND json_type(c.body, '$.parent')='text') \
-                 SELECT hash FROM closure",
-            )
-            .map_err(error)?;
-        query
-            .query_map(params![source, roots], |row| row.get::<_, String>(0))
-            .map_err(error)?
-            .collect::<rusqlite::Result<BTreeSet<_>>>()
-            .map_err(error)
-    })
-    .await
+    let source = source.to_owned();
+    db.run_read(move |connection| super::reclaim::closure(connection, &source, &roots))
+        .await
 }
 
 impl TimelineStore for SqliteTimelineStore {
@@ -4677,6 +4744,15 @@ impl TimelineStore for SqliteTimelineStore {
         page: Option<&'a dim_agent_runtime::QueryPage>,
     ) -> BoxFuture<'a, Result<dim_agent_runtime::QueryResult>> {
         Box::pin(async move {
+            #[cfg(feature = "testing")]
+            if let Some((_, failure)) = self
+                .query_failure
+                .lock()
+                .unwrap()
+                .take_if(|(through, _)| *through == scope.through)
+            {
+                return Err(error(failure));
+            }
             let scope = scope.clone();
             let query = query.clone();
             let page = page.cloned();
@@ -4815,29 +4891,6 @@ impl TimelineStore for SqliteTimelineStore {
             error("Timeline writer stopped")
         })
     }
-    fn read_page<'a>(
-        &'a self,
-        key: &'a TimelineKey,
-        after: u64,
-        limit: usize,
-        through: u64,
-    ) -> BoxFuture<'a, Result<Vec<StoredEvent>>> {
-        Box::pin(async move {
-            self.page(key, after, limit, through, RequestBodies::Rebuild)
-                .await
-        })
-    }
-
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        Box::pin(async move {
-            self.segments(session_id, segments, RequestBodies::Rebuild)
-                .await
-        })
-    }
     fn trace<'a>(
         &'a self,
         key: &'a TimelineKey,
@@ -4859,48 +4912,49 @@ impl TimelineStore for SqliteTimelineStore {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let key = key.clone();
-            let mut reader = self.reader(RequestBodies::Rebuild);
-            let sequence = snapshot.sequence;
-            holds_writing(
-                &self.db,
-                &mut reader,
-                None,
-                move |connection, reader, rows: &mut Option<Rows>| {
-                    let rows = match rows {
-                        Some(rows) => rows,
-                        None => {
-                            rows.insert(Rows::fetch(connection, &key, &(sequence..=sequence))?)
-                        }
+            self.db
+                .run(move |connection| {
+                    let sequence = sql_sequence(snapshot.sequence)?;
+                    let anchor_id: Option<String> = connection
+                        .prepare_cached(
+                            "SELECT COALESCE(\
+                                e.event_id, \
+                                (SELECT o.event_id FROM timeline_output_ids o \
+                                 WHERE o.session_id=e.session_id AND o.branch_id=e.branch_id \
+                                   AND o.physical_sequence=e.sequence AND o.logical_sequence=e.sequence)\
+                             ) FROM timeline_events e \
+                             WHERE e.session_id=?1 AND e.branch_id=?2 AND e.sequence=?3",
+                        )
+                        .map_err(error)?
+                        .query_row(params![key.session_id, key.branch_id, sequence], |row| {
+                            row.get(0)
+                        })
+                        .optional()
+                        .map_err(error)?
+                        .flatten();
+                    let Some(anchor_id) = anchor_id else {
+                        return Err(error("snapshot anchor is missing"));
                     };
-                    if !rows.advance(connection, &key.session_id, reader)? {
-                        return Ok(false);
-                    }
-                    let anchor = rows
-                        .records(&(sequence..=sequence), false)?
-                        .pop()
-                        .ok_or_else(|| error("snapshot anchor is missing"))?;
-                    if anchor.event.id != snapshot.event_id {
+                    if anchor_id != snapshot.event_id {
                         return Err(error("snapshot anchor is not the identified event"));
                     }
                     connection
-                        .execute(
+                        .prepare_cached(
                             "INSERT OR REPLACE INTO timeline_snapshots VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                            params![
-                                key.session_id,
-                                key.branch_id,
-                                sql_sequence(snapshot.sequence)?,
-                                snapshot.interpreter,
-                                snapshot.event_id,
-                                snapshot.state
-                            ],
                         )
+                        .map_err(error)?
+                        .execute(params![
+                            key.session_id,
+                            key.branch_id,
+                            sequence,
+                            snapshot.interpreter,
+                            snapshot.event_id,
+                            snapshot.state
+                        ])
                         .map_err(error)?;
-                    Ok(true)
-                },
-            )
-            .await?;
-            self.finish(reader);
-            Ok(())
+                    Ok(())
+                })
+                .await
         })
     }
     fn latest_snapshot<'a>(
@@ -4914,7 +4968,7 @@ impl TimelineStore for SqliteTimelineStore {
             let interpreter = interpreter.to_owned();
             self.db.run_read(move |connection| {
                 connection.query_row(
-                    "SELECT s.sequence, s.event_id, s.interpreter, s.state FROM timeline_snapshots s JOIN timeline_events e ON e.session_id=s.session_id AND e.branch_id=s.branch_id AND e.sequence=s.sequence AND e.event_id=s.event_id WHERE s.session_id=?1 AND s.branch_id=?2 AND s.sequence<=?3 AND s.interpreter=?4 AND typeof(s.sequence)='integer' AND s.sequence>0 AND typeof(s.event_id)='text' AND typeof(s.state)='text' AND json_valid(e.body) AND json_extract(e.body, '$.record.event.id')=s.event_id AND json_extract(e.body, '$.record.event.sequence')=s.sequence ORDER BY s.sequence DESC LIMIT 1",
+                    "SELECT s.sequence, s.event_id, s.interpreter, s.state FROM timeline_snapshots s JOIN timeline_events e ON e.session_id=s.session_id AND e.branch_id=s.branch_id AND e.sequence=s.sequence AND e.event_id=s.event_id WHERE s.session_id=?1 AND s.branch_id=?2 AND s.sequence<=?3 AND s.interpreter=?4 AND typeof(s.sequence)='integer' AND s.sequence>0 AND typeof(s.event_id)='text' AND typeof(s.state)='text' ORDER BY s.sequence DESC LIMIT 1",
                     params![key.session_id, key.branch_id, sql_sequence(through)?, interpreter],
                     |row| {
                         Ok(RecoverySnapshot {
@@ -4960,12 +5014,19 @@ fn directory_rows(connection: &Connection, session: &str) -> Result<Vec<StoredBr
             },
         );
     }
+    validate_directory(branches)
+}
+
+pub(super) fn validate_directory(
+    branches: BTreeMap<String, StoredBranch>,
+) -> Result<Vec<StoredBranch>> {
     let main = branches
         .get(ROOT_BRANCH_ID)
         .ok_or_else(|| error("Session main directory is missing"))?;
     if main.info.parent.is_some()
         || main.info.branch_point.is_some()
         || main.info.create_anchor.is_some()
+        || main.info.title.is_some()
     {
         return Err(error("invalid main branch directory"));
     }
@@ -5358,9 +5419,107 @@ async fn release_flow_preserves_history_and_tolerates_a_stopped_writer() {
     pending.await.unwrap().unwrap();
     store.release_session("session").await.unwrap();
     assert_eq!(store.head(&key).await.unwrap(), 2);
-    assert_eq!(store.read(&key, 1..=2).await.unwrap().len(), 2);
+    assert_eq!(
+        store.read_stored_page(&key, 0, 2, 2).await.unwrap().len(),
+        2
+    );
     assert!(store.close().await.is_err());
     store.release_session("session").await.unwrap();
+    db.close().await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn read_stored_page_preserves_trace_id_and_batch_end_across_128_event_boundary() {
+    use dim_agent_runtime::TraceStep;
+    use dim_agent_types::{EventDraft, InputMessageData};
+
+    let directory =
+        std::env::temp_dir().join(format!("dim-read-stored-page-{}", uuid::Uuid::new_v4()));
+    let db = SqliteStorage::open(directory.join("dimcode.sqlite")).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("session", &SessionConfig::default())
+        .await
+        .unwrap();
+    let key = TimelineKey {
+        session_id: "session".into(),
+        branch_id: ROOT_BRANCH_ID.into(),
+    };
+    let trace_for = |id: &str, step: &str| TimelineTrace {
+        event_id: id.into(),
+        original: EventDraft::new(EventKind::InputMessage(InputMessageData::text(
+            "before", None,
+        ))),
+        steps: vec![TraceStep {
+            handler: step.into(),
+            result: Some(EventDraft::new(EventKind::InputMessage(
+                InputMessageData::text("after", None),
+            ))),
+        }],
+    };
+    let batch: Vec<StoredEvent> = (1..=130)
+        .map(|sequence| {
+            let id = format!("main-{sequence}");
+            StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: id.clone(),
+                    sequence,
+                    create_at: sequence,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::InputMessage(InputMessageData::text("after", None)),
+                }),
+                trace: (sequence == 129).then(|| trace_for(&id, "cross-page")),
+                batch_end: 130,
+            }
+        })
+        .collect();
+    let tail = StoredEvent {
+        event: Arc::new(AgentEvent {
+            id: "main-131".into(),
+            sequence: 131,
+            create_at: 131,
+            tags: None,
+            parent_call_id: None,
+            kind: EventKind::InputMessage(InputMessageData::text("after", None)),
+        }),
+        trace: Some(trace_for("main-131", "second-page")),
+        batch_end: 131,
+    };
+    for records in [batch, vec![tail]] {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        store
+            .append(
+                key.clone(),
+                records,
+                Box::new(move |result| {
+                    let _ = done.send(result);
+                }),
+            )
+            .unwrap();
+        wait.await.unwrap().unwrap();
+    }
+
+    let first_page = store.read_stored_page(&key, 0, 128, 131).await.unwrap();
+    assert_eq!(first_page.len(), 130);
+    assert_eq!(first_page[128].event.id, "main-129");
+    assert_eq!(first_page[128].batch_end, 130);
+    assert_eq!(
+        serde_json::to_value(&first_page[128].trace).unwrap(),
+        serde_json::to_value(Some(trace_for("main-129", "cross-page"))).unwrap()
+    );
+    let second_page = store.read_stored_page(&key, 130, 128, 131).await.unwrap();
+    assert_eq!(second_page.len(), 1);
+    assert_eq!(second_page[0].event.id, "main-131");
+    assert_eq!(second_page[0].batch_end, 131);
+    assert_eq!(
+        serde_json::to_value(&second_page[0].trace).unwrap(),
+        serde_json::to_value(Some(trace_for("main-131", "second-page"))).unwrap()
+    );
+
+    store.close().await.unwrap();
     db.close().await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }

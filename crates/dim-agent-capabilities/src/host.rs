@@ -323,6 +323,14 @@ pub enum ModelChunk {
         delta: String,
     },
     ToolUse(ToolCall),
+    /// A provider-executed tool call and its result: model output that no
+    /// local executor or approval handles.
+    ProviderTool(ProviderToolOutput),
+    /// A source the model reply cites, with the provider's placement metadata.
+    Source(SourceReference),
+    /// The provider's complete assistant output for this reply, replayed on a
+    /// later request to the same endpoint and model.
+    ProviderResponse(ProviderResponseOutput),
     /// Complete native blocks, including continuation metadata, before MessageStop.
     Content(Vec<MessagePart>),
     MessageStop {
@@ -615,7 +623,7 @@ pub struct BedrockModelConnection {
     pub headers: HashMap<String, String>,
     pub auth: BedrockAuth,
 }
-fn optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::Deserialize<'de>,
@@ -817,7 +825,7 @@ impl From<HostError> for ModelPortError {
                 ..
             } => Self::InvalidRequest { message },
             HostError::Failed {
-                kind: HostErrorKind::Unsupported,
+                kind: HostErrorKind::Unsupported | HostErrorKind::NoAvailableModel,
                 ..
             } => Self::ModelUnavailable { message },
             HostError::Failed { .. } => Self::Failed { message },
@@ -825,8 +833,8 @@ impl From<HostError> for ModelPortError {
     }
 }
 
-/// The `resolve` request of `modelSelectionHost`: the model the caller names,
-/// if any, and the directory a project's configuration is read from.
+/// The `resolve` request of `modelSelectionHost` carries an optional explicit
+/// model, a project directory, and a reasoning effort for the selected model.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelSelectionRequest {
@@ -842,6 +850,12 @@ pub struct ModelSelectionRequest {
         deserialize_with = "optional_non_null"
     )]
     pub cwd: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub reasoning_effort: Option<String>,
 }
 
 impl ModelSelectionRequest {
@@ -860,7 +874,11 @@ impl ModelSelectionRequest {
                     })
             })
             .transpose()?;
-        Ok(Self { explicit, cwd })
+        Ok(Self {
+            explicit,
+            cwd,
+            reasoning_effort: None,
+        })
     }
 }
 
@@ -868,11 +886,7 @@ impl ModelSelectionRequest {
 /// Resolved once: executing an adopted request must not call the owner again
 /// to replace its capabilities with the latest catalog.
 pub type ResolveModelSelection = Arc<
-    dyn Fn(
-            Option<ModelId>,
-            Option<std::path::PathBuf>,
-            CancellationToken,
-        ) -> HostFuture<'static, ModelSelection>
+    dyn Fn(ModelSelectionRequest, CancellationToken) -> HostFuture<'static, ModelSelection>
         + Send
         + Sync,
 >;
@@ -901,13 +915,9 @@ impl ModelSelectionHost {
                 message: format!("{MODEL_SELECTION}: cancelled"),
             },
             |cancel| async move {
-                (self.0)(
-                    request.explicit,
-                    request.cwd.map(std::path::PathBuf::from),
-                    cancel,
-                )
-                .await
-                .map_err(ModelPortError::from)
+                (self.0)(request, cancel)
+                    .await
+                    .map_err(ModelPortError::from)
             },
         )
         .await
@@ -1378,6 +1388,28 @@ pub trait ContextCounter: Send + Sync {
         tools: Option<&[ToolDefinition]>,
     ) -> ContextContribution;
     fn message(&self, message: &Message) -> ContextContribution;
+    /// The message's plain contribution and, separately, the serialized bytes
+    /// of a provider response record it would hand back on the official route.
+    /// The split keeps persistent usage independent of the route that wrote it;
+    /// a counter whose contribution never varies with the route keeps the
+    /// default and reports no replay bytes.
+    fn message_parts(&self, message: &Message) -> (ContextContribution, u64) {
+        (self.message(message), 0)
+    }
+    /// Whether this counter's message contribution includes the replay bytes
+    /// of provider response records: true only on the route that hands them
+    /// back for this model.
+    fn replays_provider_output(&self) -> bool {
+        false
+    }
+    /// Estimated tokens of one serialized replay byte, so saved replay bytes
+    /// can be folded into a total without recounting messages.
+    fn replay_ratio(&self) -> f64 {
+        self.estimate(ContextContribution {
+            serialized_bytes: 1,
+            images: 0,
+        })
+    }
     fn estimate(&self, contribution: ContextContribution) -> f64;
 }
 /// A strategy's diagnostics: its model calls, their summed usage and its own
@@ -1488,7 +1520,8 @@ pub struct StoredSessionFile {
 }
 /// The `sessionFiles` error codes: `not_found`, `invalid`, `too_large`,
 /// `node_unavailable`, `cancelled` and `storage`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SessionFileErrorCode {
     NotFound,
     Invalid,
@@ -1497,7 +1530,7 @@ pub enum SessionFileErrorCode {
     Cancelled,
     Storage,
 }
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
 #[error("{message}")]
 pub struct SessionFileError {
     pub code: SessionFileErrorCode,
@@ -1505,7 +1538,7 @@ pub struct SessionFileError {
 }
 /// The process service `sessionFiles`, provided by SessionStore: it stores a
 /// Session file and answers which artifacts a Session owns (ADR 013 D1).
-pub trait SessionFileHost: Send + Sync + 'static {
+pub trait SessionFilesService: Send + Sync + 'static {
     /// Imports an authorized local source into an immutable Session file.
     fn import(
         &self,
@@ -1594,57 +1627,169 @@ pub trait SessionFileHost: Send + Sync + 'static {
         session_id: String,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<PathBuf>, SessionFileError>> + Send + '_>>;
 }
+/// The failure a `sessionFiles` operation throws across the data face.
+#[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SessionFileFailure {
+    #[error("{message}")]
+    NotFound { message: String },
+    #[error("{message}")]
+    Invalid { message: String },
+    #[error("{message}")]
+    TooLarge { message: String },
+    #[error("{message}")]
+    NodeUnavailable { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
+    #[error("{message}")]
+    Storage { message: String },
+}
+impl From<SessionFileError> for SessionFileFailure {
+    fn from(error: SessionFileError) -> Self {
+        let message = error.message;
+        match error.code {
+            SessionFileErrorCode::NotFound => Self::NotFound { message },
+            SessionFileErrorCode::Invalid => Self::Invalid { message },
+            SessionFileErrorCode::TooLarge => Self::TooLarge { message },
+            SessionFileErrorCode::NodeUnavailable => Self::NodeUnavailable { message },
+            SessionFileErrorCode::Cancelled => Self::Cancelled { message },
+            SessionFileErrorCode::Storage => Self::Storage { message },
+        }
+    }
+}
+
+/// `sessionFiles.put` request.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PutSessionFile {
+    pub session_id: String,
+    pub name: String,
+    /// Base64.
+    pub content: String,
+}
+
+/// `sessionFiles.import` request.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportSessionFile {
+    pub session_id: String,
+    pub name: String,
+    pub source: String,
+}
+
+/// One file id of a Session.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionFileRef {
+    pub session_id: String,
+    pub file_id: String,
+}
+
+/// `sessionFiles.read` request.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadSessionFile {
+    pub session_id: String,
+    pub file_id: String,
+    pub offset: u64,
+}
+
+/// `sessionFiles.read` reply.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFilePage {
+    /// Base64.
+    pub data: String,
+    pub eof: bool,
+}
+
+/// A path of one Session.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionFilePath {
+    pub session_id: String,
+    pub path: String,
+}
+
+/// A Session id.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionFileSession {
+    pub session_id: String,
+}
+
+/// `sessionFiles.register` reply: the empty object the published face returned.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionFileRegistered {}
+
+/// `sessionFiles.owns` reply.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionFileOwns {
+    pub owned: bool,
+}
+
+/// `sessionFiles.ownedPaths` reply.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionFilePaths {
+    pub paths: Vec<PathBuf>,
+}
+
 /// The process service `sessionFiles`, provided by SessionStore, so that its
 /// consumers name no App Server type.
-#[derive(Clone)]
-pub struct SessionFilesHost(pub Arc<dyn SessionFileHost>);
-impl SessionFilesHost {
-    pub fn new(port: Arc<dyn SessionFileHost>) -> Self {
-        Self(port)
-    }
-    pub async fn put(
-        &self,
-        session: String,
-        name: String,
-        content: Vec<u8>,
-        cancel: CancellationToken,
-    ) -> Result<StoredSessionFile, SessionFileError> {
-        self.0.put(session, name, content, cancel).await
-    }
-    pub async fn import(
-        &self,
-        session: String,
-        name: String,
-        source: String,
-        cancel: CancellationToken,
-    ) -> Result<StoredSessionFile, SessionFileError> {
-        self.0.import(session, name, source, cancel).await
-    }
-    pub async fn read(
-        &self,
-        session: String,
-        file: String,
-        offset: u64,
-        cancel: CancellationToken,
-    ) -> Result<Vec<u8>, SessionFileError> {
-        self.0.read(session, file, offset, cancel).await
-    }
-    pub async fn size(
-        &self,
-        session: String,
-        file: String,
-        cancel: CancellationToken,
-    ) -> Result<u64, SessionFileError> {
-        self.0.size(session, file, cancel).await
-    }
-    pub async fn register(&self, session: String, path: PathBuf) -> Result<(), SessionFileError> {
-        self.0.register(session, path).await
-    }
-    pub async fn owns(&self, session: String, path: PathBuf) -> Result<bool, SessionFileError> {
-        self.0.owns(session, path).await
-    }
-    pub async fn owned_paths(&self, session: String) -> Result<Vec<PathBuf>, SessionFileError> {
-        self.0.owned_paths(session).await
+pub struct SessionFiles(pub Arc<dyn SessionFilesService>);
+
+/// Validates ordinary upload references at external input and Steer admission,
+/// before either entry may append an input or withdraw the held input.
+impl SessionFiles {
+    pub async fn validate_uploads(
+        files: Option<&Self>,
+        session: &str,
+        blocks: &[ContentBlock],
+        cancel: &CancellationToken,
+    ) -> Result<(), AgentError> {
+        for block in blocks {
+            let ContentBlock::Attachment {
+                text,
+                file_id,
+                name,
+                media_type,
+                bytes,
+            } = block
+            else {
+                continue;
+            };
+            if name.is_empty()
+                || name.len() > 255
+                || name.contains(['/', '\\'])
+                || name.chars().any(char::is_control)
+                || text.is_empty()
+                || media_type.as_ref().is_some_and(|mime| mime.len() > 255)
+            {
+                return Err(AgentError::InvalidInput(
+                    "Invalid attachment display fields".into(),
+                ));
+            }
+            let files = files.ok_or_else(|| {
+                AgentError::InvalidInput("Session file service is unavailable".into())
+            })?;
+            let size = files
+                .0
+                .size(session.into(), file_id.clone(), cancel.clone())
+                .await
+                .map_err(|error| match error.code {
+                    SessionFileErrorCode::Cancelled => AgentError::Cancelled(error.message),
+                    SessionFileErrorCode::NodeUnavailable | SessionFileErrorCode::Storage => {
+                        AgentError::Storage(error.message)
+                    }
+                    _ => AgentError::InvalidInput(error.message),
+                })?;
+            if *bytes != size {
+                return Err(AgentError::InvalidInput(
+                    "Attachment byte count differs from the Session file".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

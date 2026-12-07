@@ -12,7 +12,7 @@ merged in [#94](https://github.com/arcships/dim/pull/94)). Contract:
 [session access A.1](../contracts/session-access.md#a1-the-sessions-service). Overview:
 [Appendix B.2](../overview.md#b2-app-server-process-plugins), Agents row. Scope: [ADR 002](../../adr/002-plugin-scope.md)
 process scope, inside the existing Agents plugin. Consumers: [Scheduler](../plugins/Scheduler.md) (P6) and
-[Workflow](../plugins/Workflow.md) (P7), both TypeScript.
+[Workflow](../plugins/Workflow.md) (P7), both Rust.
 
 The [target process binding](../contracts/process-owner-operations.md) places `permission` and `permissionDefaults` directly on `sessions`. Consumers change their injection from `sessionPermissions` to `sessions` and retain the values and typed errors of both reads. Retire the old name with its consumers.
 
@@ -42,8 +42,8 @@ Each one maps onto Agents' existing Session creation and admission (`AgentIndex`
   with the index (#35).
 - **Launch.** `launch` creates a non-interactive Session. Its permission policy is the request capped by the
   starter branch's current policy, which is the `PermissionState` folded from `permission/changed` facts. Without a
-  starter, the cap is the host's Session defaults. Agents applies the cap before creation, through
-  `SessionConfig.permission_policy`.
+  starter, the bound is the host's Session defaults and a request that names no policy is read-only. Agents applies
+  the cap before creation, through `SessionConfig.permission_policy`.
 - **Input.** Input is the line's own operation, `timelineContext.input`, reached through `sessions.call`
   ([#2027](https://github.com/arcships/dim/issues/2027)). It commits `input/message` and replies
   `InputWrite {event, written}` at commit, before publication; a caller that reads history next waits with
@@ -62,7 +62,8 @@ Each one maps onto Agents' existing Session creation and admission (`AgentIndex`
   Loaded Sessions accumulated (§2, finding 6) until idle unload ([#126](https://github.com/arcships/dim/issues/126)):
   Agents now unloads a Session that no lease has held for the grace period, and the next call restores it (§8.6).
   Stored Sessions accumulate too, so a consumer deletes each run's Session when it drops the run's record, through
-  `sessions.delete`, which forwards to S5c's delete (§6.8, §8.7).
+  `sessions.delete`, which forwards to S5c's delete (§6.8, §8.7). Workflow keeps every run record, but
+  deletes each stage Session once its run is terminal; the record keeps the Session id as history.
 
 No new plugin, no Timeline event, no storage format change, no runtime or facade change, and no requirement on
 rutis.
@@ -103,7 +104,7 @@ the contract refinements in §12.
 | D11 | `history` pages the branch's own events with `after`, `limit` and a fixed `through`, as `AgentEvent` records | One reply with the whole history, ancestors included | That reply has no size bound across the bridge. Each branch numbers its own sequences, so one cursor cannot page across ancestors. Launched Sessions are read on `main`, which has no ancestors |
 | D12 | `sessions` has no `close` or `release`; Agents owns launched Sessions | Closing a run's Session when the caller is done; counting releases | Closing ends the Session for every user of it (design rules §4 rule 8: detaching is not closing). Unloading is a host decision, and it must cover client Sessions too (§8.6) |
 | D13 | No `sessions.fork` | Adding one with S2 | It has no consumer. S5c owns creation from a cut (`AgentIndex::fork`, [#97](https://github.com/arcships/dim/pull/97)) |
-| D14 | The consumer that launched a Session deletes it when it drops the last record that names it, through `sessions.delete`, which forwards to S5c's `AgentIndex::delete` (§8.7) | The user cleans up by hand; deleting the Session when its run ends | One job every five minutes adds about 288 Sessions a day to every client's list, and once a run record expires nothing ties its Session to the job. A run must stay readable while its record exists. The consumer's run retention (Scheduler A8, Workflow A9) already decides how long that is, so Sessions are bounded by it and none is left that no record names |
+| D14 | The consumer that launched a Session deletes it when it drops the last record that names it, through `sessions.delete`, which forwards to S5c's `AgentIndex::delete` (§8.7) | The user cleans up by hand; deleting the Session when its run ends | One job every five minutes adds about 288 Sessions a day to every client's list, and once a run record expires nothing ties its Session to the job. A run must stay readable while its record exists. Scheduler's run retention (A8) bounds its Sessions; Workflow keeps run records permanently but deletes each stage Session once its run is terminal |
 
 ## 4. Structure
 
@@ -175,6 +176,7 @@ are the contract's ([A.1](../contracts/session-access.md#a1-the-sessions-service
   "agent?": "string",                                  // Agent id; absent: the default Agent
   "cwd": "string",                                     // absolute
   "model?": { "providerId": "string", "modelId": "string" },
+  "reasoningEffort?": "string",
   "policy?": { /* PermissionPolicy */ },
   "starter?": { "sessionId": "string", "branchId": "string" },
   "origin?": "automation",                             // absent: the caller's own work, `internal`
@@ -215,6 +217,11 @@ than either side (finding 2). A tool listed in `allowedTools` on only one side i
 the listing side has the lower preset, that is stricter than the pointwise minimum, which would follow the other
 side's preset.
 
+A launch without a starter keeps its own default: a request that names no policy is read-only, while the host's
+Session default remains the bound. A consumer that must run under the host default, such as a management-started
+Workflow run, reads `sessionPermissions.permissionDefaults` and passes that policy explicitly
+([Workflow §5](../plugins/Workflow.md#5-run-and-activity)).
+
 **Creation.** Launch composes Agents' existing creation steps, as Collaboration does for members:
 
 | Field of the new Session | Value |
@@ -231,6 +238,10 @@ side's preset.
 | Protocol version | `PROTOCOL_VERSION` (3): written to the record, and registered with `insert_version` after creation, as `session.create` and Collaboration do. Rpc serves a loaded Session only once its version is registered, and current clients list it. Creation and registration run in one task, so they finish together even if the caller stops waiting |
 | Record | Prepared creation (`AgentIndex::create_session`): project authorization, then the owned record, as for `session.create` |
 
+`reasoningEffort` applies to the model selected by the ordinary launch order: explicit request, Agent profile, then the workspace/global catalog rules. Provider validates it against the selected model's capabilities and configures the request. An unsupported effort is refused without trying another model. Omission uses catalog defaults. Saved chat preferences do not participate. An effort override requires a catalog-backed launch. A direct `sessions.launch` with an explicit `model` and no `reasoningEffort` can still use the supplied model IDs on a host without a catalog.
+
+`validateLaunchModel({cwd, agent?, model?, reasoningEffort?})` runs this same Agent and model resolution as a cancellable read. It requires a catalog-backed host and returns `{ok: true, value: null}` when the request is valid. It does not create a Session, change preferences, or reserve a launch id. It checks model selection only. The launch still resolves against live state and applies its ordinary permission cap. Invalid working directories, unselectable models and unsupported effort use `rejected`. Missing Agents use `agent_unknown`, reloads use `reloading`, and operational failures use `failed`. Launches without an explicit effort keep their existing model-selection error behavior. An explicitly selected model that becomes unavailable before launch fails before Session creation.
+
 **Managed worktree.** The optional `worktree` request and reply use the same owner types and creation/association/rollback path as `session.create`; their meaning belongs to [managed worktrees §3](../worktree-management.md#3-创建). Callers send the member only when `hello.features` advertises `sessions.launch.worktree` (native store and product home required). Without it, creation and the reply are unchanged. Git creation starts inside the owned creation task, so dropping the caller's result cannot abandon a half-created worktree. A failed Session creation invokes the owner's uncancelled, non-forcing cleanup and leaves unsafe-to-remove residue visible to `worktree.list`. Launch's existing policy cap, origin and non-interactive behavior are unchanged.
 
 Errors: `rejected` (shape, `cwd`, empty tool names in `policy`, an `origin` other than `automation`, a `title` that
@@ -241,7 +252,7 @@ Agent, a starter that cannot be restored, Session build, or managed-worktree cre
 **Idempotency.** A caller that supplies `launchId` gets one Session per key. The first successful creation
 persists `{launchId, fingerprint, sessionId, policy, worktree?}` in the Session store; a later call with the same
 key and fingerprint replies that record without creating another Session, across process restarts. A published key whose Session was deleted replies `session_closed` and is never reused. A user delete marks the mapping published before the Session rows go, so the key answers `session_closed` even if creation had not finished publication; only a creation rollback discards an unpublished mapping. A key reused with a different request
-(`agent`, `cwd`, `model`, `policy`, `starter`, `origin`, `title` or `worktree`) replies `rejected`. A reservation
+(`agent`, `cwd`, `model`, `reasoningEffort`, `policy`, `starter`, `origin`, `title` or `worktree`) replies `rejected`. Omitting `reasoningEffort` preserves existing fingerprints. A reservation
 whose creation never committed is recovered by the next call with the same key: it removes the stale reservation
 and retries creation; a live reservation replies `reloading`. Without `launchId`, launch is non-idempotent as before
 and a lost reply can leave an empty Session.
@@ -339,7 +350,7 @@ recovery from it:
 | A line's `timelineContext.input` (§6.2) | An optional id, non-empty when present, `<source>:<uuid>` by convention | — |
 | The branch Timeline ([core/timeline.rs](../../../crates/dim-agent-runtime/src/core/timeline.rs)), through the line's `timelineContext.input` and `timelineContext.lookup` (also Rpc's `session.submit` and `session.input_lookup`) | — | Accepts each id once per branch; `accepted`, `unknown` or `ambiguous` for lookup |
 | Goal parts ([crates/dim-goal](../../../crates/dim-goal)) | `goal:<uuid>`, through `timelineContext.input` | Nothing |
-| Workflow ([engine.ts](../../../runtime/plugins/workflow/engine.ts)) | `workflow:<uuid>` for each stage input and report, stored in its run file before the write | A retry, by the same or a replacement generation, resubmits the same id and settles from the reply |
+| Workflow ([script_stage.rs](../../../crates/dim-workflow/src/script_stage.rs)) | `<run_id>:<call_index>:<attempt>` for each stage input; the report uses the id its run record stores before the write | A resumed run resubmits the same id and settles from the reply |
 | Scheduler ([A.5](../plugins/Scheduler.md#a5-timeline-and-capability-mechanics), [A.6](../plugins/Scheduler.md#a6-run-outcome-delivery); runtime in draft [#317](https://github.com/arcships/dim/pull/317)) | `scheduler:<run_id>`, one per delivery | An uncertain reply is settled by lookup (A.6); a window is never written twice |
 | `dimcode` and the Rust TUI ([#312](https://github.com/arcships/dim/pull/312)) | A new UUID for each submit | Nothing yet: an uncertain submit is reported to the user, not looked up |
 | S5c fork ([§6.6](session-deletion-and-fork.md#66-identity-provenance-and-paths)) | Copies it with the event | — (lookup on the fork finds copied inputs) |
@@ -621,7 +632,7 @@ D2).
 Idle unload bounds memory, but every launched Session also stays in storage and in every client's Session list. One
 job every five minutes adds about 288 a day. So the consumers delete them (D14):
 
-- **Who and when.** The consumer that launched a Session deletes it when it drops the last record that names it. Scheduler does so when a launched Session's delivery falls out of its delivery history (A8, the last 100 deliveries per job) and the Session's stop time has passed, or when the job is deleted. A job's target Session that Scheduler did not launch is never deleted; a Session Scheduler launched for a legacy `reuse` job goes with the job, and a Session the job only reused is never deleted. Workflow does so when a run record falls out of its retention (A9, the last 100 runs); the record names every stage Session of the run.
+- **Who and when.** The consumer that launched a Session deletes it when it drops the last record that names it. Scheduler does so when a launched Session's delivery falls out of its delivery history (A8, the last 100 deliveries per job) and the Session's stop time has passed, or when the job is deleted. A job's target Session that Scheduler did not launch is never deleted; a Session Scheduler launched for a legacy `reuse` job goes with the job, and a Session the job only reused is never deleted. Workflow keeps run records permanently (its script-only design) and deletes each stage Session once its run reaches a terminal state; a record keeps the Session id as history, and the id is not guaranteed to resolve. A terminal Workflow run records a cleanup marker once every recorded Session is confirmed deleted. Startup recovery skips a marked run and hands the unmarked terminal runs to owner-managed background cleanup, which starts after the management methods and the pending reports are available; a refused or unconfirmed delete leaves the marker false, so the next start retries it, and report delivery never waits for cleanup ([#2510](https://github.com/arcships/dim/issues/2510), [PR #2513](https://github.com/arcships/dim/pull/2513)).
 - **Finished runs only.** A delete closes the Session and so stops its turn. A consumer deletes a run's Session only once the run is terminal; Scheduler's launch target stops its Session at the job's saved maximum and deletes it only after that stop time. A run that outlives its job's deletion (Scheduler A14) has its Session deleted when it ends.
 - **Order.** The consumer deletes the Session first and drops the record after. A failed delete keeps the record, so
   the next pass retries; a delete of a Session that is already gone succeeds, so a crash between the two steps is
@@ -804,7 +815,7 @@ For the Scheduler and Workflow design reviews (zerob13); S2 does not edit those 
 - **Loaded Sessions.** Agents unloads a run Session that no lease has held for the grace period, and the next call
   restores it (§8.6, [#126](https://github.com/arcships/dim/issues/126)). `launch` is idempotent when the caller supplies
   `launchId`; without it, a lost reply can leave an empty Session (§6.1).
-- **Deleting run Sessions.** A requirement on both designs (§8.7): Scheduler and Workflow delete each Session they launched when they drop the last record that names it (Scheduler: a delivery leaving the last 100 of its job, or the job deleted, and never before the launch target's stop time; Workflow: a run leaving the last 100), Session first and record after, through `sessions.delete`. Users keep a run by forking it, and remove the Sessions of lost `launch` replies with the CLI's cleanup.
+- **Deleting run Sessions.** A requirement on both designs (§8.7): Scheduler deletes each Session it launched when it drops the last record that names it (a delivery leaving the last 100 of its job, or the job deleted, and never before the launch target's stop time), Session first and record after, through `sessions.delete`; Workflow keeps run records permanently and deletes each stage Session after its run is terminal, marking a terminal run once the deletes are confirmed so startup cleanup does not repeat them. Users keep a run by forking it, and remove the Sessions of lost `launch` replies with the CLI's cleanup.
 - **Waiting again.** "Not consumed yet, wait again" must not loop on `idle`: on an idle branch it returns at once.
   An input with neither result at the cutoff is held (§6.4, item 2).
 
@@ -963,6 +974,7 @@ pub struct LaunchRequest {
     pub agent: Option<String>,
     pub cwd: String,
     pub model: Option<ModelId>,
+    pub reasoning_effort: Option<String>,
     pub policy: Option<PermissionPolicy>,
     pub starter: Option<SessionRef>,
 }

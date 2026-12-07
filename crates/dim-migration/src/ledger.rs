@@ -1,13 +1,12 @@
 use crate::{Error, ObjectResult, Progress, Result, TaskReport, TaskState, TaskStatus};
 use dim_agent_capabilities::file_storage::{
-    Bytes, FileError, FileStorage, PathRequest, Permissions, ReadRequest, RemoveTarget, RootRef,
-    UpdateRequest, WriteRequest,
+    Bytes, FileStorage, PathRequest, Permissions, ReadRequest, RootRef, WriteRequest,
 };
+use rutis::{Ctx, host::CtxHost};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 #[derive(Clone)]
@@ -17,96 +16,29 @@ pub(crate) struct Ledger {
     progress: watch::Sender<Option<Progress>>,
 }
 
-/// One snapshot-run declaration: the process that owns the run and when it
-/// declared it. A declaration whose process is gone is reclaimed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RunDeclaration {
-    pid: u32,
-    started_at: u64,
-    nonce: String,
-}
-
-/// Holds a run declaration for the duration of one migration task. Dropping
-/// it removes the declaration; a process that dies leaves it for the next
-/// run to reclaim.
+/// Holds the system file lock for one migration run. The lock is released
+/// when the file closes, including when the process exits.
 pub(crate) struct RunGuard {
-    files: Arc<FileStorage>,
-    path: String,
+    _file: File,
 }
 
-impl Drop for RunGuard {
-    fn drop(&mut self) {
-        let files = self.files.clone();
-        let path = self.path.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = files.remove(RemoveTarget::Path { path }).await;
-            });
-        }
+pub(crate) async fn acquire_run(path: String) -> Result<RunGuard> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| Error::Source(format!("Migration run lock cannot be opened: {error}")))?;
+    match file.try_lock() {
+        Ok(()) => Ok(RunGuard { _file: file }),
+        Err(TryLockError::WouldBlock) => Err(Error::Object(
+            "Another migration run holds this task".into(),
+        )),
+        Err(TryLockError::Error(error)) => Err(Error::Source(format!(
+            "Migration run lock cannot be acquired: {error}"
+        ))),
     }
-}
-
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-fn process_alive(pid: u32) -> bool {
-    pid == std::process::id() || Path::new("/proc").join(pid.to_string()).exists()
-}
-
-pub(crate) async fn acquire_run(files: &Arc<FileStorage>, path: String) -> Result<RunGuard> {
-    let declaration = RunDeclaration {
-        pid: std::process::id(),
-        started_at: now_millis(),
-        nonce: uuid::Uuid::new_v4().to_string(),
-    };
-    let bytes = serde_json::to_vec(&declaration)
-        .map_err(|_| Error::Source("Migration run declaration cannot be encoded".into()))?;
-    let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
-    files
-        .update(
-            UpdateRequest {
-                path: path.clone(),
-                claim_id: None,
-            },
-            move |current| {
-                let bytes = bytes.clone();
-                let declaration = declaration.clone();
-                Box::pin(async move {
-                    if let Some(current) = current {
-                        let current = current
-                            .decode()
-                            .map_err(|error| FileError::rejected("invalid", error.to_string()))?;
-                        if serde_json::from_slice::<RunDeclaration>(&current).is_ok_and(
-                            |previous| {
-                                process_alive(previous.pid) && previous.pid != declaration.pid
-                            },
-                        ) {
-                            return Err(FileError::rejected(
-                                "locked",
-                                "another migration run holds the task",
-                            ));
-                        }
-                    }
-                    Ok(bytes.lock().unwrap().take().map(Bytes::new))
-                })
-            },
-        )
-        .await
-        .map_err(|error| match error {
-            FileError::Rejected { reason, .. } if reason == "locked" => {
-                Error::Object("Another migration run holds this task".into())
-            }
-            error => error.into(),
-        })?;
-    Ok(RunGuard {
-        files: files.clone(),
-        path,
-    })
 }
 
 impl Ledger {
@@ -148,6 +80,7 @@ impl Ledger {
         let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
         self.files
             .write(
+                &Ctx::root().unwrap(),
                 WriteRequest {
                     path: self.at(relative),
                     permissions: Permissions::Preserve,
@@ -191,7 +124,7 @@ impl Ledger {
     /// process refuses a second run; a dead one is reclaimed.
     pub async fn lock(&self, id: &str) -> Result<RunGuard> {
         let path = self.at(self.relative(id, "run")?);
-        acquire_run(&self.files, path).await
+        acquire_run(path).await
     }
 
     pub async fn save(&self, task: &TaskState) -> Result<()> {
@@ -231,13 +164,17 @@ impl Ledger {
     }
 
     async fn run_is_live(&self, id: &str) -> Result<bool> {
-        let Some(bytes) = self.read_bytes(self.relative(id, "run")?).await? else {
+        let path = self.at(self.relative(id, "run")?);
+        let Ok(file) = File::options().read(true).write(true).open(path) else {
             return Ok(false);
         };
-        let Ok(declaration) = serde_json::from_slice::<RunDeclaration>(&bytes) else {
-            return Ok(false);
-        };
-        Ok(process_alive(declaration.pid))
+        match file.try_lock() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(error)) => Err(Error::Source(format!(
+                "Migration run lock cannot be inspected: {error}"
+            ))),
+        }
     }
 
     pub async fn state(&self, id: &str) -> Result<TaskState> {
@@ -343,5 +280,23 @@ impl Ledger {
                 "Migration cancellation record is invalid".into(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_second_run_lock_is_refused_until_the_first_guard_drops() {
+        let directory = std::env::temp_dir().join(format!("dim-run-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("run").to_string_lossy().into_owned();
+        let first = acquire_run(path.clone()).await.unwrap();
+        assert!(acquire_run(path.clone()).await.is_err());
+        drop(first);
+        let second = acquire_run(path).await.unwrap();
+        drop(second);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

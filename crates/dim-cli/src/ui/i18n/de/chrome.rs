@@ -119,6 +119,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Nachrichten in der Warteschlange steuern oder löschen"
         }
         "export this conversation" => "dieses Gespräch exportieren",
+        "copy the last assistant message as Markdown" => {
+            "letzte Assistentenantwort als Markdown kopieren"
+        }
+        "No assistant message to copy." => "Keine Assistentenantwort zum Kopieren vorhanden.",
+        "Copied the last assistant message as Markdown." => {
+            "Letzte Assistentenantwort als Markdown kopiert."
+        }
+        "Copy request sent to terminal." => "Kopieranfrage an das Terminal gesendet.",
+        "Could not copy: clipboard unavailable." => {
+            "Kopieren fehlgeschlagen: Zwischenablage nicht verfügbar."
+        }
+        "Usage: /copy" => "Verwendung: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "Die Ansicht hat vor /copy gewechselt. Es wurde nichts kopiert."
+        }
         "That message has already left the queue." => {
             "Diese Nachricht ist nicht mehr in der Warteschlange."
         }
@@ -225,6 +240,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "rename this session" => "diese Sitzung umbenennen",
         "Renamed to {title}" => "Umbenannt in {title}",
         "The Session is now untitled." => "Die Sitzung hat jetzt keinen Titel.",
+        "The report preview expired. Prepare it again." => {
+            "Die Berichtsvorschau ist abgelaufen. Bitte erneut vorbereiten."
+        }
         "This daemon does not support renaming Sessions" => {
             "Dieser Daemon unterstützt das Umbenennen von Sitzungen nicht"
         }
@@ -867,8 +885,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Draft a GitHub issue" => "GitHub-Issue entwerfen",
         "Email the ZIP to {email}" => "ZIP an {email} senden",
         "Enter apply · Esc back" => "Enter anwenden · Esc zurück",
-        "Error diagnostics only; no session text is available." => {
-            "Nur Fehlerdiagnose; es ist kein Sitzungstext verfügbar."
+        "This report contains error diagnostics only; session text is unavailable." => {
+            "Dieser Bericht enthält nur Fehlerdiagnosedaten; Sitzungstext ist nicht verfügbar."
         }
         "Esc back · x stop agent · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc zurück · x Agent stoppen · ↑↓ PgUp PgDn scrollen · Home/End springen"
@@ -876,23 +894,70 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc zurück · ↑↓ PgUp PgDn scrollen · Home/End springen"
         }
-        "Evidence · No recent session activity" => "Belege · Keine aktuelle Sitzungsaktivität",
-        "Evidence · Observed error only" => "Belege · Nur beobachteter Fehler",
-        "Evidence · Recent session activity" => "Belege · Aktuelle Sitzungsaktivität",
-        "Evidence · Timeline omitted" => "Belege · Zeitleiste ausgelassen",
-        "Evidence · Timeline read failed" => "Belege · Zeitleiste nicht lesbar",
-        "Evidence · Timeline unavailable" => "Belege · Zeitleiste nicht verfügbar",
+        "Email text only · the purpose choice does not change the saved ZIP" => {
+            "Nur der E-Mail-Text · die Zweckauswahl ändert die gespeicherte ZIP nicht"
+        }
+        "[x] Sensitive values are redacted" => "[x] Sensible Werte sind geschwärzt",
+        "[ ] Sensitive values are not redacted" => "[ ] Sensible Werte sind nicht geschwärzt",
+        "[x] Include chat context (redacted)" => "[x] Chat-Kontext einschließen (geschwärzt)",
+        "[x] Include chat context (not redacted)" => {
+            "[x] Chat-Kontext einschließen (nicht geschwärzt)"
+        }
+        "[ ] Include chat context" => "[ ] Chat-Kontext einschließen",
+        "[x] Omit recent activity" => "[x] Letzte Aktivität weglassen",
+        "[ ] Omit recent activity" => "[ ] Letzte Aktivität weglassen",
+        "[x] Omit error codes" => "[x] Fehlercodes weglassen",
+        "[ ] Omit error codes" => "[ ] Fehlercodes weglassen",
+        "[x] Omit correlation IDs" => "[x] Korrelations-IDs weglassen",
+        "[ ] Omit correlation IDs" => "[ ] Korrelations-IDs weglassen",
+        "Save the report ZIP locally" => "ZIP lokal speichern (Bericht wird erstellt)",
+        "Open an email draft (saves the ZIP first)" => {
+            "E-Mail-Entwurf öffnen (ZIP wird zuvor gespeichert)"
+        }
+        "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
+            "Enthält App-Version, Systeminfos und Sitzungsdiagnosen; letzte Aktivität, wenn verfügbar."
+        }
+        "Includes app version, system info, provider errors, and recent activity when available. No chat text." => {
+            "Enthält App-Version, Systeminfos, Anbieter-Fehlerdetails und letzte Aktivität, wenn verfügbar. Kein Chattext."
+        }
+        "No chat text is included; without it the team may be unable to debug the bug." => {
+            "Kein Chattext enthalten; ohne ihn kann das Team den Fehler womöglich nicht analysieren."
+        }
+        "Built on your computer. Nothing is sent until you choose to share it." => {
+            "Auf Ihrem Rechner erstellt. Nichts wird gesendet, bis Sie es teilen."
+        }
+        "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
+            "Enthält letzte Chatnachrichten. Offensichtliche Geheimnisse werden entfernt; vor dem Teilen prüfen."
+        }
+        "Includes recent chat messages. Common credentials are still removed; other sensitive text stays. Review before sharing." => {
+            "Enthält letzte Chatnachrichten. Gängige Zugangsdaten werden weiterhin entfernt; anderer sensibler Text bleibt. Vor dem Teilen prüfen."
+        }
+        "Review the preview before sharing: chat messages may contain sensitive information." => {
+            "Prüfen Sie die Vorschau vor dem Teilen: Chat kann Sensibles enthalten."
+        }
+        "Recent activity · no records to include" => {
+            "Letzte Aktivität · keine Einträge zum Aufnehmen"
+        }
+        "Recent activity · included in the diagnostics" => {
+            "Letzte Aktivität · in den Diagnosedaten enthalten"
+        }
+        "Recent activity · not included in the report" => {
+            "Letzte Aktivität · nicht im Bericht enthalten"
+        }
+        "Recent activity · could not be read" => "Letzte Aktivität · nicht lesbar",
+        "Recent activity · unavailable" => "Letzte Aktivität · nicht verfügbar",
+        "Recent activity · no records; only the error is included" => {
+            "Letzte Aktivität · keine Einträge; nur der Fehler ist enthalten"
+        }
         "Generate report" => "Bericht erstellen",
-        "Generate/save never uploads. Share manually after saving." => {
-            "Erstellen und Speichern laden nichts hoch. Nach dem Speichern manuell teilen."
+        "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
+            "Nichts wird hochgeladen. Die ZIP-Datei bleibt auf diesem Computer, bis du sie teilst."
         }
         "Generating report…" => "Bericht wird erstellt…",
         "Give feedback on Discord" => "Feedback auf Discord geben",
         "Input" => "Eingabe",
         "Invalid report ZIP" => "Ungültiges Bericht-ZIP",
-        "Local generation makes zero model requests." => {
-            "Lokales Erstellen stellt keine Modellanfragen."
-        }
+        "Local generation does not call a model." => "Die lokale Generierung ruft kein Modell auf.",
         "Model · Generate locally" => "Modell · Lokal erstellen",
         "New" => "Neu",
         "No content changes." => "Keine inhaltlichen Änderungen.",
@@ -901,10 +966,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened Discord" => "Discord geöffnet",
         "Opened GitHub issue draft" => "GitHub-Issue-Entwurf geöffnet",
         "Options" => "Optionen",
-        "Options must fit within 1 KiB" => "Optionen dürfen höchstens 1 KiB groß sein",
-        "Options · for example: omit timeline, keep error codes" => {
-            "Optionen · zum Beispiel: Zeitleiste auslassen, Fehlercodes behalten"
-        }
         "Prepare report again" => "Bericht erneut vorbereiten",
         "Preparing report…" => "Bericht wird vorbereitet…",
         "Prompt saved; applies to new Sessions" => "Prompt gespeichert; gilt für neue Sessions",
@@ -914,15 +975,15 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Read-only: you can watch this agent or stop it." => {
             "Schreibgeschützt: Du kannst diesen Agenten beobachten oder stoppen."
         }
-        "Redact [ ]" => "Schwärzen [ ]",
-        "Redact [x]" => "Schwärzen [x]",
+        "[x] Redact" => "[x] Schwärzen",
+        "[ ] Redact" => "[ ] Schwärzen",
         "Redact is off. The ZIP may contain sensitive text from recent messages." => {
             "Schwärzen ist aus. Das ZIP kann sensiblen Text aus aktuellen Nachrichten enthalten."
         }
         "Refresh report plan" => "Berichtsplan aktualisieren",
         "Report ready" => "Bericht bereit",
-        "Report this error" => "Diesen Fehler melden",
-        "Report this session" => "Diese Sitzung melden",
+        "Create an error report" => "Fehlerbericht erstellen",
+        "Create a session report" => "Sitzungsbericht erstellen",
         "Resetting {field}; the old text is kept in {path}" => {
             "{field} wird zurückgesetzt; der alte Text bleibt in {path}"
         }
@@ -931,7 +992,75 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Running…" => "Läuft…",
         "Save ZIP" => "ZIP speichern",
         "Saved ZIP" => "ZIP gespeichert",
-        "Session model" => "Sitzungsmodell",
+        "Only diagnostics are included. No chat text." => {
+            "Es sind nur Diagnosedaten enthalten. Kein Gesprächstext."
+        }
+        "This report has no chat text." => "Dieser Bericht enthält keinen Gesprächstext.",
+        "Conversation included; redaction does not remove all sensitive text." => {
+            "Gespräch einbezogen; Schwärzen entfernt nicht den gesamten sensiblen Text."
+        }
+        "Conversation included without redaction." => "Gespräch ohne Schwärzung einbezogen.",
+        "Conversation requested; check the updated preview." => {
+            "Gespräch angefordert; prüfe die aktualisierte Vorschau."
+        }
+        "Report plan included conversation without permission." => {
+            "Der Berichtsplan enthielt ein Gespräch ohne Berechtigung."
+        }
+        "[ ] Include conversation" => "[ ] Gespräch einbeziehen",
+        "[x] Include conversation" => "[x] Gespräch einbeziehen",
+        "Review the ZIP before sharing; it may contain sensitive text." => {
+            "Prüfe die ZIP-Datei vor dem Teilen; sie kann sensible Daten enthalten."
+        }
+        "Preview ZIP files" => "ZIP-Dateien anzeigen",
+        "Preview pending" => "Vorschau wird vorbereitet",
+        "Preview unavailable" => "Vorschau nicht verfügbar",
+        "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn scrollen · Esc zurück",
+        "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
+            "PgUp/PgDn Details · ↑↓ bewegen · Enter auswählen · Esc schließen"
+        }
+        "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
+            "PgUp/PgDn Details · ↑↓ bewegen · Enter/Leertaste auswählen · Esc schließen"
+        }
+        "No plan preview was generated; the email draft needs a matching preview." => {
+            "Es gibt keine Plan-Vorschau zum Abgleich; der E-Mail-Entwurf benötigt eine passende Vorschau."
+        }
+        "Generated files differ from the plan preview. Email is unavailable." => {
+            "Erzeugte Dateien weichen von der Planvorschau ab. E-Mail ist nicht verfügbar."
+        }
+        "Email unavailable without matching plan and ZIP previews." => {
+            "E-Mail ist ohne übereinstimmende Plan- und ZIP-Vorschauen nicht verfügbar."
+        }
+        "(o) Investigation only" => "(o) Nur zur Fehlersuche",
+        "( ) Investigation only" => "( ) Nur zur Fehlersuche",
+        "(o) Allow team-internal regression testing" => "(o) Teaminterne Regressionstests erlauben",
+        "( ) Allow team-internal regression testing" => "( ) Teaminterne Regressionstests erlauben",
+        "Preview report files" => "Berichtsdateien anzeigen",
+        "Email is for investigating this report only, not regression testing." => {
+            "Die E-Mail dient nur der Untersuchung dieses Berichts, nicht Regressionstests."
+        }
+        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
+            "Diese ZIP darf für teaminterne Regressionstests verwendet werden. Sie wird nicht an externe Modellanbieter weitergegeben, für Training verwendet oder veröffentlicht."
+        }
+        "Open email draft" => "E-Mail-Entwurf öffnen",
+        "Email details" => "E-Mail-Angaben",
+        "To: {email}" => "An: {email}",
+        "Subject: {subject}" => "Betreff: {subject}",
+        "Attach the saved ZIP manually. If no draft opens, use these details. Nothing was sent." => {
+            "Hänge das gespeicherte ZIP manuell an. Wenn kein Entwurf geöffnet wird, nutze diese Angaben. Es wurde nichts gesendet."
+        }
+        "Could not launch email. Compose manually and attach the saved ZIP." => {
+            "E-Mail konnte nicht geöffnet werden. Verfasse die Nachricht manuell und hänge das gespeicherte ZIP an."
+        }
+        "Compose manually and attach the saved ZIP. Nothing was sent." => {
+            "Verfasse die Nachricht manuell und hänge das gespeicherte ZIP an. Es wurde nichts gesendet."
+        }
+        "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
+            "Gespeichertes ZIP fehlt, ist nicht lesbar oder wurde geändert. Speichere eine neue Kopie."
+        }
+        "Current model" => "Aktuelles Modell",
+        "Mail purpose · email text only; it does not change the ZIP" => {
+            "E-Mail-Zweck · nur im E-Mail-Text; ändert die ZIP nicht"
+        }
         "Skills instructions" => "Skills-Anweisungen",
         "Some options were unsupported." => "Einige Optionen werden nicht unterstützt.",
         "Tab also picks tool headers · Enter/Space toggle the focused tool" => {
@@ -950,7 +1079,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "agent result" => "Agent-Ergebnis",
         "built-in" => "integriert",
         "custom" => "benutzerdefiniert",
-        "report the current session" => "die aktuelle Sitzung melden",
+        "create a local report for this session" => {
+            "einen lokalen Bericht für diese Sitzung erstellen"
+        }
         "skills replaces the marker and call shape; the skill tool and list stay · r reset" => {
             "skills ersetzt Markierung und Aufrufform; Skill-Tool und -Liste bleiben · r zurücksetzen"
         }
@@ -1031,7 +1162,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y allow · a always · n reject · ←→/Tab move · Enter confirm" => {
             "y erlauben · a immer · n ablehnen · ←→/Tab bewegen · Enter bestätigen"
         }
-        "{count} in background · /tasks" => "{count} im Hintergrund · /tasks",
+        "1 subagent" => "1 Subagent",
+        "{count} subagents" => "{count} Subagenten",
+        "1 loop" => "1 Schleife",
+        "{count} loops" => "{count} Schleifen",
+        "Loops unavailable" => "Schleifen nicht verfügbar",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}: {error} Dein Text bleibt in {path}"
         }
@@ -1042,6 +1177,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "Normal",
         "Code Mode" => "Code-Modus",
         "Shell" => "Shell",
+        "Paused" => "Pausiert",
+        "Pausing" => "Wird pausiert",
+        "Resuming" => "Wird fortgesetzt",
+        "Activities" => "Aktivitäten",
+        "Only the first page of activities is shown" => {
+            "Nur die erste Seite der Aktivitäten wird angezeigt"
+        }
+        "Final result" => "Endergebnis",
+        "The preview is cut; the run archive holds the whole result" => {
+            "Die Vorschau ist gekürzt; das Laufarchiv enthält das ganze Ergebnis"
+        }
+        "No result yet" => "Noch kein Ergebnis",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p pausieren · r fortsetzen · x Workflow stoppen · Esc zurück"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p pausieren · r fortsetzen · x Workflow stoppen · Esc schließen"
+        }
         _ => return None,
     })
 }

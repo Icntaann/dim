@@ -238,7 +238,7 @@ Dim 的部件如何消费总线事件，以及 Dim 定义了哪些公开总线�
 - **考虑过的现有机制：**
   - 在实例中按名字查找贡献，靠 `rutis/service` 事件或目录列表。不采用：所有者要从框架内部（哪些行提供了哪些名字）
     得知贡献方在调用时本来就知道的事。
-  - 向所有者登记已经存在：部件登记处（§2）和 `sessionLifecycle.hold`，后者由 bridge 绑定到发起调用的行
+  - 向所有者登记已经存在：部件登记处（§2）和 `sessionLifecycle.observeFault`，后者由 bridge 绑定到发起调用的行
     （`caller_row`）。经调用方的 `ctx.effect` 做的登记在调用方卸载时撤下；bridge 能把其他语言的函数作为可调用的
     引用传过来（`RemoteFunction`）。
 - **所需机制：**每个所有者为它的贡献提供 `register`：ToolRegistry 管工具和工具来源，PromptRegistry 管提示词来源，
@@ -416,7 +416,7 @@ App Server 的根提供 `rutis_bridge::LocalId("dim-daemon")`，它与每个 ses
 一个 `rutis_loader::runtime::SessionResolver::npm(catalog, "session-node")` 放在解析链末尾，解析两个运行时的行：
 `py:<module>` 在 `py` 的 session 上，其他外来名字在 `session-node` 上，由 Node 运行时解析 npm 名称。它在 loader
 挂载之前接到 loader 上（`attach`），loader 运行后跟随每个运行时行（`follow_row`）。Dim 的 `SnapshotResolver`
-包住它，只做 rutis 不做的事：按 `provides` 快照检查每一行，并把各自的包交给使用 `workflowFiles` 的行。配置了运行时
+包住它，只做 rutis 不做的事：按 `provides` 快照检查每一行。配置了运行时
 路径时，准入等待每个运行时的行（`SessionRows::key(row)`）；RuntimeManager 取得的运行时是可选的，所以启动从不等下载。
 `plugin.reload` 就是 `Loader::reload(row)`；没有解析器缓存。
 

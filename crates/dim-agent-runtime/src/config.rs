@@ -1,6 +1,5 @@
 use dim_agent_types::ModelSelection;
 pub use dim_agent_types::{ModelId, ToolMode};
-use rutis::host::CtxHost;
 use rutis::service;
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -46,6 +45,12 @@ pub struct SessionConfig {
     /// out of a Session whose client cannot read child batches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_tools: Vec<String>,
+    /// The Skills this Session offers, by name, fixed at creation; absent:
+    /// every Skill its `cwd` resolves. A selection narrows what the Session's
+    /// Skill list shows and what its `skill` tool loads; a name the catalog
+    /// does not hold is not offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
     /// Fixed at creation; only the collaboration host creates members.
     #[serde(default)]
     pub collaboration_role: CollaborationRole,
@@ -203,6 +208,7 @@ impl Default for SessionConfig {
             system_prompt: String::new(),
             tools: Some(vec!["echo".into(), "wait".into(), "branch".into()]),
             excluded_tools: Vec::new(),
+            skills: None,
             collaboration_role: CollaborationRole::Leader,
             interactive: default_interactive(),
             language: None,
@@ -440,7 +446,7 @@ impl BranchLifecycle {
 /// faults its work reported and the holds accepted detached work took. It is
 /// the owner state the runtime and the `sessionScope` face both read, so it
 /// offers no service block: the face is [`crate::SessionScope`], whose `phase`,
-/// `reportFault` and `hold` operations are the only cross-scope reach.
+/// `reportFault` and `keep` operations are the only cross-scope reach.
 ///
 /// Its Agent publishes it (`Active`) and the runtime records `Closed` after
 /// close or failed assembly. Closing follows the Session's close admission:
@@ -454,8 +460,8 @@ pub(crate) struct SessionActivity {
     faults: crate::FaultReporter,
     /// Live holds, with [`RELEASING`] set once an idle release is decided.
     holds: Arc<AtomicUsize>,
-    /// What this Session's caller rows own: their holds and fault
-    /// observations, settled when the row unloads.
+    /// Fault observations this Session's caller rows own, settled when the
+    /// calling row unloads.
     foreign: Arc<Mutex<ForeignResources>>,
 }
 
@@ -562,17 +568,10 @@ pub struct SessionLifecycle {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FaultQuery {}
-/// What a row owns in a Session until it releases it or unloads: one hold, or
-/// one fault observation. `owner` is the row that took it, so a release names
-/// the row it belongs to.
-pub(crate) struct Foreign {
-    owner: rutis::host::InstanceId,
-    disposer: rutis::Disposer,
-}
 #[derive(Default)]
 pub(crate) struct ForeignResources {
     next: u64,
-    entries: std::collections::HashMap<u64, Foreign>,
+    entries: std::collections::HashMap<u64, rutis::Disposer>,
 }
 pub(crate) type FaultListener = Arc<
     dyn Fn(Option<crate::SessionFault>) -> rutis::host::BoxFuture<'static, Result<(), rutis::Error>>
@@ -619,15 +618,6 @@ impl SessionLifecycle {
     pub(crate) fn advance(&self, next: SessionPhase) {
         self.activity.advance(next);
     }
-    /// An activity hold for parts in other languages: the id of a hold the
-    /// calling row owns. It lasts until [`Self::release`] releases it or the
-    /// calling row unloads, which releases every hold the row still has. No
-    /// hold (`None`, `null` in TypeScript) once the Session is closing or its
-    /// idle release is decided.
-    pub fn hold(&self, ctx: &rutis::Ctx) -> Option<u64> {
-        self.activity.hold(ctx)
-    }
-
     /// Observes the current failure and subsequent reports until release or caller unload.
     pub fn observe_fault(
         &self,
@@ -637,9 +627,9 @@ impl SessionLifecycle {
         self.activity.observe_fault(ctx, listener)
     }
 
-    /// Releases a hold or fault observation. The caller's unload also releases it.
+    /// Releases a fault observation. The caller's unload also releases it.
     pub async fn release(&self, id: u64) -> std::result::Result<bool, crate::AgentError> {
-        self.activity.release_any(id).await
+        self.activity.release_observation(id).await
     }
     /// True while a hold exists or once a release has been decided.
     pub(crate) fn held(&self) -> bool {
@@ -657,13 +647,6 @@ impl SessionLifecycle {
 }
 
 impl SessionActivity {
-    /// An activity hold the calling row owns: the id lasts until the row
-    /// releases it or unloads. No hold once the Session is closing or its idle
-    /// release is decided.
-    pub(crate) fn hold(&self, caller: &rutis::Ctx) -> Option<u64> {
-        self.own(caller, self.take_hold()?).ok()
-    }
-
     /// Observes the current failure and every later report until the calling
     /// row releases the observation or unloads.
     pub(crate) fn observe_fault(
@@ -690,32 +673,14 @@ impl SessionActivity {
         Ok(id)
     }
 
-    /// Releases a hold or fault observation `caller`'s row took. An id of
-    /// another row is refused, and an id that is already gone answers `false`.
-    pub(crate) async fn release(
-        &self,
-        caller: &rutis::Ctx,
-        id: u64,
-    ) -> std::result::Result<bool, crate::AgentError> {
-        if let Some(entry) = self.foreign.lock().unwrap().entries.get(&id)
-            && entry.owner != caller.instance()
-        {
-            return Err(crate::AgentError::InvalidInput(
-                "hold belongs to another row".into(),
-            ));
-        }
-        self.release_any(id).await
-    }
-
-    pub(crate) async fn release_any(
+    pub(crate) async fn release_observation(
         &self,
         id: u64,
     ) -> std::result::Result<bool, crate::AgentError> {
-        let Some(entry) = self.foreign.lock().unwrap().entries.remove(&id) else {
+        let Some(disposer) = self.foreign.lock().unwrap().entries.remove(&id) else {
             return Ok(false);
         };
-        entry
-            .disposer
+        disposer
             .dispose()
             .await
             .map_err(crate::AgentError::Framework)?;
@@ -738,13 +703,7 @@ impl SessionActivity {
             }
             Ok(())
         })?;
-        foreign.entries.insert(
-            id,
-            Foreign {
-                owner: caller.instance(),
-                disposer,
-            },
-        );
+        foreign.entries.insert(id, disposer);
         Ok(id)
     }
 }

@@ -6,7 +6,7 @@ use dim_agent_capabilities::{
     file_storage::FileStoragePlugin,
     hooks::{HookSourcesHost, NoHookSources},
     host::{
-        SessionFileError, SessionFileErrorCode, SessionFileHost, SessionFilesHost,
+        SessionFileError, SessionFileErrorCode, SessionFiles, SessionFilesService,
         StoredSessionFile,
     },
     host_platform::{HostFacts, HostPlatform, ShellStatus},
@@ -74,7 +74,7 @@ impl DynPlugin for GraphPlatform {
 /// Graph-only `sessionFiles`, which SessionStore provides in a host with
 /// native storage. The graph stores no files.
 struct GraphFiles;
-impl SessionFileHost for GraphFiles {
+impl SessionFilesService for GraphFiles {
     fn put(
         &self,
         _: String,
@@ -190,7 +190,7 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
         root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(Arc::new(
             MemorySkillSettings::default(),
         ))))?;
-        root.provide_as::<SessionFilesHost>(Arc::new(SessionFilesHost::new(Arc::new(GraphFiles))))?;
+        root.provide_as::<SessionFiles>(Arc::new(SessionFiles(Arc::new(GraphFiles))))?;
         root.provide_at::<dyn ExecutionSettingsRead>(
             Key::of(),
             dim_agent_capabilities::execution_settings::fixed(Default::default()),

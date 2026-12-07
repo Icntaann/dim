@@ -1,6 +1,6 @@
 //! Session file facts and on-demand worktree membership.
 use crate::{
-    host::{HostError, HostFuture, SessionFilesHost},
+    host::{HostError, HostFuture, SessionFiles},
     host_platform::{
         HostPlatform, HostPlatformError, OutputLimits, SpawnWithStdinRequest, SpawnWithStdinStatus,
     },
@@ -26,7 +26,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// A canonical Git common directory and worktree root. This records a
 /// repository relationship, not permission, creation or deletion authority.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorktreeDirectory {
     pub repository: PathBuf,
     pub root: PathBuf,
@@ -55,7 +56,7 @@ impl WorktreeAssociation {
     }
 }
 
-/// What `worktreeAssociations.associate` fails with: `{code, message}`.
+/// What `store.associateWorktree` fails with: `{code, message}`.
 #[derive(Debug, serde::Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum WorktreeAssociationError {
@@ -72,7 +73,7 @@ pub type WorktreeAssociationWrite = Arc<
         + Sync,
 >;
 
-/// The `worktreeAssociations` face: the association store records a verified
+/// The `store.associateWorktree` operation: the association store records a verified
 /// directory and its Session subtree atomically. The owner binds its write; a
 /// Rust reader calls [`Self::associate`] directly and a part of another
 /// language calls the same operation by name.
@@ -140,7 +141,7 @@ pub fn install(builder: &mut AgentBuilder) {
 struct Facts {
     config: Arc<SessionConfig>,
     platform: Arc<HostPlatform>,
-    files: Arc<SessionFilesHost>,
+    files: Arc<SessionFiles>,
     grants: Arc<SessionGrantsHost>,
     worktrees: Arc<Worktrees>,
 }
@@ -165,6 +166,7 @@ impl ReadFileAccessFacts for Facts {
                 .map_err(HostError::failed)?;
             let owned = self
                 .files
+                .0
                 .owns(session_id, path.clone())
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
@@ -217,7 +219,7 @@ impl ReadFileAccessFacts for Facts {
 struct FileAccessFactsPlugin {
     config: Key<SessionScope>,
     platform: Key<HostPlatform>,
-    files: Key<SessionFilesHost>,
+    files: Key<SessionFiles>,
     grants: Key<SessionGrantsHost>,
     identity: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,

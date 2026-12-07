@@ -1,5 +1,5 @@
-//! Task records and files in `pluginFiles` (Modality §2, A.4, format version
-//! 1).
+//! Task records and files in `pluginFiles` (Modality §2, A.4, format versions
+//! 1 and 2).
 //!
 //! Everything lives under the Modality root: `modality/tasks/<task_id>/task.json`
 //! is the record, `input/` holds the inline inputs, `result/` the result files
@@ -12,14 +12,23 @@ use dim_agent_types::ModelId;
 use dim_app_server::plugin_files::{
     NameRequest, PluginFileError, PluginFiles, WithLock, WithLockChange,
 };
+use rutis::Ctx;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
-/// The record format this build reads and writes (A.4).
+/// The record format a management submission writes (A.4): the fields
+/// `origin/main` wrote, byte for byte.
 pub const FORMAT_VERSION: u32 = 1;
+/// The record format a Session submission writes (A.4, [#2242]): format 1 plus
+/// the submitting `session_id`, so a reloaded owner can answer who submitted
+/// the task.
+///
+/// [#2242]: https://github.com/arcships/dim/issues/2242
+pub const SESSION_FORMAT_VERSION: u32 = 2;
 /// Every task directory, relative to the plugin files root.
 pub const TASKS_DIR: &str = "modality/tasks";
 /// The cache directory host targets read and write, relative to the plugin
@@ -107,8 +116,9 @@ pub enum Executor {
     },
 }
 
-/// One input file of a record (A.4): an inline file under `input/`, or the
-/// caller's `node_path`, which Modality reads once and never copies.
+/// One input file of a record (A.4): an input stored under `input/`. Both an
+/// inline file and a caller's `node_path` are copied there before the task
+/// runs, and the record names the stored copy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputFile {
@@ -148,13 +158,17 @@ pub struct TaskError {
     pub message: String,
 }
 
-/// One task record (A.4), format version 1.
+/// One task record (A.4), format version 1 or 2.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRecord {
     pub version: u32,
     pub task_id: String,
     pub client_task_id: Option<String>,
+    /// The Session that submitted the task (format 2); a management submission
+    /// omits it, so its record keeps format 1 byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// The revision of this write; every write increments it (A.4).
     pub revision: u64,
     pub category: String,
@@ -179,7 +193,7 @@ pub struct TaskRecord {
 pub enum StoreError {
     /// The file store refused the operation.
     Files(PluginFileError),
-    /// The stored text is not a version 1 task record of this shape.
+    /// The stored text is not a task record this build reads.
     Invalid(String),
 }
 impl From<PluginFileError> for StoreError {
@@ -217,15 +231,30 @@ pub enum Write {
     Discarded(Option<TaskRecord>),
 }
 
-fn parse(text: &str) -> Result<TaskRecord, serde_json::Error> {
-    serde_json::from_str(text)
+fn parse(text: &str) -> Result<TaskRecord, String> {
+    let record: TaskRecord = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    match record.version {
+        FORMAT_VERSION if record.session_id.is_some() => {
+            Err("format 1 task record carries a session id".into())
+        }
+        SESSION_FORMAT_VERSION if record.session_id.is_none() => {
+            Err("format 2 task record carries no session id".into())
+        }
+        FORMAT_VERSION | SESSION_FORMAT_VERSION => Ok(record),
+        version => Err(format!("unsupported task record format {version}")),
+    }
 }
 
 /// Reads a task record, or `None` when it does not exist. The file's lock is
 /// taken and the bytes are left unchanged.
-pub async fn load(files: &PluginFiles, task_id: &str) -> Result<Option<TaskRecord>, StoreError> {
+pub async fn load(
+    files: &PluginFiles,
+    caller: &Ctx,
+    task_id: &str,
+) -> Result<Option<TaskRecord>, StoreError> {
     let value = files
         .with_lock(
+            caller,
             WithLock {
                 name: record_name(task_id),
             },
@@ -236,7 +265,7 @@ pub async fn load(files: &PluginFiles, task_id: &str) -> Result<Option<TaskRecor
                         Err(error) => {
                             return Err(PluginFileError::Rejected {
                                 reason: "modality".into(),
-                                message: error.to_string(),
+                                message: error,
                             });
                         }
                     };
@@ -259,8 +288,12 @@ pub async fn load(files: &PluginFiles, task_id: &str) -> Result<Option<TaskRecor
 }
 
 /// Writes the first revision of a new record. The file must not exist yet.
-pub async fn create(files: &PluginFiles, record: TaskRecord) -> Result<TaskRecord, StoreError> {
-    match write(files, record, Expect::Revision(0)).await? {
+pub async fn create(
+    files: &PluginFiles,
+    caller: &Ctx,
+    record: TaskRecord,
+) -> Result<TaskRecord, StoreError> {
+    match write(files, caller, record, Expect::Revision(0)).await? {
         Write::Written(record) => Ok(record),
         Write::Discarded(_) => Err(StoreError::Invalid("task id already exists".into())),
     }
@@ -270,6 +303,7 @@ pub async fn create(files: &PluginFiles, record: TaskRecord) -> Result<TaskRecor
 /// record; `record.revision` becomes one more than the current revision.
 pub async fn write(
     files: &PluginFiles,
+    caller: &Ctx,
     record: TaskRecord,
     expect: Expect,
 ) -> Result<Write, StoreError> {
@@ -277,6 +311,7 @@ pub async fn write(
     let record = Arc::new(Mutex::new(Some(record)));
     let value = files
         .with_lock(
+            caller,
             WithLock { name },
             move |text| {
                 let mut record = record
@@ -291,7 +326,7 @@ pub async fn write(
                             Err(error) => {
                                 return Err(PluginFileError::Rejected {
                                     reason: "modality".into(),
-                                    message: error.to_string(),
+                                    message: error,
                                 });
                             }
                         },
@@ -357,34 +392,108 @@ pub async fn write(
     }
 }
 
-/// Writes an inline input file of `task_id`.
-pub async fn write_input(
-    files: &PluginFiles,
-    task_id: &str,
-    name: &str,
-    bytes: Vec<u8>,
-) -> Result<(), StoreError> {
-    write_chunks(files, input_name(task_id, name), bytes).await?;
-    Ok(())
+/// Why streaming one input failed: its base64 bytes were not valid, its
+/// source did not end at the admitted length, or the store refused the write.
+#[derive(Debug)]
+pub enum InputWriteError {
+    Decode,
+    Length,
+    Store(StoreError),
 }
 
-/// Replaces `name` with `bytes` through the async chunk source.
-pub async fn write_chunks(
+/// What the source itself reported, kept apart from a store failure so the
+/// caller can answer the three kinds differently.
+#[derive(Clone, Copy)]
+enum SourceFailure {
+    Decode,
+    Length,
+}
+
+/// Classifies one source read failure: `InvalidData` is the source's own
+/// bytes being invalid, and is recorded so the caller answers `Decode`; any
+/// other source error is reported as a `Store` failure, as before.
+fn source_error(error: io::Error, failed: &Mutex<Option<SourceFailure>>) -> PluginFileError {
+    if error.kind() == io::ErrorKind::InvalidData {
+        *failed.lock().unwrap() = Some(SourceFailure::Decode);
+        PluginFileError::InvalidData
+    } else {
+        PluginFileError::Io(error.to_string())
+    }
+}
+
+/// Streams exactly `admitted` bytes of `source` into `input/<name>` of
+/// `task_id` and returns those bytes and their SHA-256. The copy stops at
+/// `admitted`: a source that ends earlier, or yields one more byte, is
+/// `Length`, and the extra byte is read to detect it without being handed to
+/// the store. A source that fails with `InvalidData` is `Decode`; any other
+/// failure is `Store`.
+pub async fn write_input(
     files: &PluginFiles,
-    name: String,
-    bytes: Vec<u8>,
-) -> Result<(), StoreError> {
-    let bytes = Arc::new(Mutex::new(Some(bytes)));
-    files
-        .write(NameRequest { name }, move || {
-            let bytes = bytes.clone();
-            Box::pin(async move {
-                let next = bytes.lock().unwrap().take();
-                Ok(next.map(Bytes::new))
-            })
-        })
-        .await?;
-    Ok(())
+    caller: &Ctx,
+    task_id: &str,
+    name: &str,
+    admitted: u64,
+    source: impl Read + Send + 'static,
+) -> Result<(u64, String), InputWriteError> {
+    let digest = Digest::default();
+    let source = Arc::new(Mutex::new(source));
+    let counted = digest.clone();
+    let failed = Arc::new(Mutex::new(None::<SourceFailure>));
+    let source_failed = failed.clone();
+    let result = files
+        .write(
+            caller,
+            NameRequest {
+                name: input_name(task_id, name),
+            },
+            move || {
+                let source = source.clone();
+                let digest = counted.clone();
+                let failed = source_failed.clone();
+                Box::pin(async move {
+                    let mut buffer = vec![0; 64 * 1024];
+                    let remaining = admitted.saturating_sub(digest.bytes());
+                    if remaining == 0 {
+                        let mut probe = [0u8; 1];
+                        let count = source
+                            .lock()
+                            .unwrap()
+                            .read(&mut probe)
+                            .map_err(|error| source_error(error, &failed))?;
+                        if count == 0 {
+                            return Ok(None);
+                        }
+                        *failed.lock().unwrap() = Some(SourceFailure::Length);
+                        return Err(PluginFileError::Io(
+                            "the input is longer than its admitted length".into(),
+                        ));
+                    }
+                    let wanted = buffer.len().min(remaining as usize);
+                    let count = source
+                        .lock()
+                        .unwrap()
+                        .read(&mut buffer[..wanted])
+                        .map_err(|error| source_error(error, &failed))?;
+                    if count == 0 {
+                        *failed.lock().unwrap() = Some(SourceFailure::Length);
+                        return Err(PluginFileError::Io(
+                            "the input is shorter than its admitted length".into(),
+                        ));
+                    }
+                    digest.update(&buffer[..count]);
+                    Ok(Some(Bytes::new(&buffer[..count])))
+                })
+            },
+        )
+        .await;
+    match result {
+        Ok(()) => Ok((digest.bytes(), digest.sha256())),
+        Err(error) => match *failed.lock().unwrap() {
+            Some(SourceFailure::Decode) => Err(InputWriteError::Decode),
+            Some(SourceFailure::Length) => Err(InputWriteError::Length),
+            None => Err(InputWriteError::Store(error.into())),
+        },
+    }
 }
 
 /// The byte count and SHA-256 of what a streamed write read.
@@ -451,6 +560,7 @@ pub fn sha256(bytes: &[u8]) -> String {
 /// bytes written and their SHA-256.
 pub async fn write_result(
     files: &PluginFiles,
+    caller: &Ctx,
     task_id: &str,
     name: &str,
     source: impl Read + Send + 'static,
@@ -460,6 +570,7 @@ pub async fn write_result(
     let counted = digest.clone();
     files
         .write(
+            caller,
             NameRequest {
                 name: result_name(task_id, name),
             },
@@ -485,45 +596,43 @@ pub async fn write_result(
     Ok((digest.bytes(), digest.sha256()))
 }
 
-/// Copies the result file `source_name` to `result_name` page by page,
-/// answering the byte count and digest. `cap` refuses a source over the
-/// limit before any byte is written.
-pub async fn write_result_from(
+/// A result copied to a private staging file before the caller's count hook
+/// runs, so the bytes published after the hook are exactly the staged bytes.
+pub struct StagedResult {
+    pub staging: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// Copies `source_name` to a private staging file and answers the bytes and
+/// digest of that snapshot. A source that changes size while it is read fails
+/// instead of being published short or mixed.
+pub async fn stage_result_from(
     files: &Arc<PluginFiles>,
+    caller: &Ctx,
     task_id: &str,
-    name: &str,
     source_name: &str,
-    cap: Option<u64>,
-) -> Result<(u64, String), StoreError> {
-    let first = files
-        .read(dim_app_server::plugin_files::Read {
-            name: source_name.to_owned(),
-            offset: 0,
-            length: dim_app_server::plugin_files::PAGE_BYTES,
-        })
-        .await?;
-    let Some(_) = first.data else {
-        return Err(StoreError::Invalid("the result source is missing".into()));
-    };
-    if cap.is_some_and(|cap| first.size > cap) {
-        return Err(StoreError::Invalid(
-            "the result source exceeds its size limit".into(),
-        ));
-    }
+    max_bytes: Option<u64>,
+) -> Result<StagedResult, StoreError> {
+    let staging = format!("{}/.stage-{}", result_dir_name(task_id), Uuid::new_v4());
     let digest = Digest::default();
     let counted = digest.clone();
     let files_ref = files.clone();
     let source_name = source_name.to_owned();
     let offset = Arc::new(Mutex::new(0u64));
+    let expected = Arc::new(Mutex::new(None::<u64>));
     let page = offset.clone();
+    let wanted = expected.clone();
     files
         .write(
+            caller,
             NameRequest {
-                name: result_name(task_id, name),
+                name: staging.clone(),
             },
             move || {
                 let source_name = source_name.clone();
                 let page = page.clone();
+                let wanted = wanted.clone();
                 let digest = counted.clone();
                 let files_ref = files_ref.clone();
                 Box::pin(async move {
@@ -531,6 +640,87 @@ pub async fn write_result_from(
                     let reply = files_ref
                         .read(dim_app_server::plugin_files::Read {
                             name: source_name.clone(),
+                            offset: at,
+                            length: dim_app_server::plugin_files::PAGE_BYTES,
+                        })
+                        .await?;
+                    let mut wanted = wanted.lock().unwrap();
+                    let size = *wanted.get_or_insert(reply.size);
+                    if reply.size != size {
+                        return Err(PluginFileError::Io(
+                            "the result source changed size while it was read".into(),
+                        ));
+                    }
+                    let Some(data) = reply.data else {
+                        if at < size {
+                            return Err(PluginFileError::Io(
+                                "the result source shrank while it was read".into(),
+                            ));
+                        }
+                        return Ok(None);
+                    };
+                    let bytes = data
+                        .decode()
+                        .map_err(|error| PluginFileError::Io(error.to_string()))?;
+                    if bytes.is_empty() {
+                        if at < size {
+                            return Err(PluginFileError::Io(
+                                "the result source shrank while it was read".into(),
+                            ));
+                        }
+                        return Ok(None);
+                    }
+                    *page.lock().unwrap() = at + bytes.len() as u64;
+                    digest.update(&bytes);
+                    if max_bytes.is_some_and(|max| at.saturating_add(bytes.len() as u64) > max) {
+                        return Err(PluginFileError::Io(
+                            "the result exceeds the remaining artifact budget".into(),
+                        ));
+                    }
+                    Ok(Some(Bytes::new(&bytes)))
+                })
+            },
+        )
+        .await?;
+    Ok(StagedResult {
+        staging,
+        bytes: digest.bytes(),
+        sha256: digest.sha256(),
+    })
+}
+
+/// Copies a staged result to its final name and verifies that the bytes and
+/// digest are unchanged. The staging file is removed on both outcomes.
+pub async fn commit_staged_result(
+    files: &Arc<PluginFiles>,
+    caller: &Ctx,
+    task_id: &str,
+    name: &str,
+    staged: &StagedResult,
+) -> Result<(), StoreError> {
+    let final_name = result_name(task_id, name);
+    let digest = Digest::default();
+    let counted = digest.clone();
+    let files_ref = files.clone();
+    let staging = staged.staging.clone();
+    let offset = Arc::new(Mutex::new(0u64));
+    let page = offset.clone();
+    files
+        .write(
+            caller,
+            NameRequest {
+                name: final_name.clone(),
+            },
+            move || {
+                let staging = staging.clone();
+                let page = page.clone();
+                let digest = counted.clone();
+                let files_ref = files_ref.clone();
+                Box::pin(async move {
+                    let at = *page.lock().unwrap();
+                    let reply = files_ref
+                        .read(dim_app_server::plugin_files::Read {
+                            name: staging,
                             offset: at,
                             length: dim_app_server::plugin_files::PAGE_BYTES,
                         })
@@ -551,39 +741,85 @@ pub async fn write_result_from(
             },
         )
         .await?;
-    Ok((digest.bytes(), digest.sha256()))
+    let bytes = digest.bytes();
+    let sha256 = digest.sha256();
+    let _ = files
+        .remove(
+            caller,
+            NameRequest {
+                name: staged.staging.clone(),
+            },
+        )
+        .await;
+    if bytes != staged.bytes || sha256 != staged.sha256 {
+        let _ = files.remove(caller, NameRequest { name: final_name }).await;
+        return Err(StoreError::Invalid(
+            "the staged result changed while it was committed".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Removes a staging file whose result is not going to be published.
+pub async fn discard_staged_result(files: &PluginFiles, caller: &Ctx, staged: &StagedResult) {
+    let _ = files
+        .remove(
+            caller,
+            NameRequest {
+                name: staged.staging.clone(),
+            },
+        )
+        .await;
 }
 
 /// Removes one result file of `task_id`, if it exists.
 pub async fn remove_result(
     files: &PluginFiles,
+    caller: &Ctx,
     task_id: &str,
     name: &str,
 ) -> Result<(), StoreError> {
     files
-        .remove(NameRequest {
-            name: result_name(task_id, name),
-        })
+        .remove(
+            caller,
+            NameRequest {
+                name: result_name(task_id, name),
+            },
+        )
         .await?;
     Ok(())
 }
 
 /// Removes the task's work directory, if it exists.
-pub async fn remove_work(files: &PluginFiles, task_id: &str) -> Result<(), StoreError> {
+pub async fn remove_work(
+    files: &PluginFiles,
+    caller: &Ctx,
+    task_id: &str,
+) -> Result<(), StoreError> {
     files
-        .remove(NameRequest {
-            name: work_name(task_id),
-        })
+        .remove(
+            caller,
+            NameRequest {
+                name: work_name(task_id),
+            },
+        )
         .await?;
     Ok(())
 }
 
 /// Removes the whole task directory with its inputs and results.
-pub async fn remove_task(files: &PluginFiles, task_id: &str) -> Result<(), StoreError> {
+pub async fn remove_task(
+    files: &PluginFiles,
+    caller: &Ctx,
+    task_id: &str,
+) -> Result<(), StoreError> {
     files
-        .remove(NameRequest {
-            name: task_dir(task_id),
-        })
+        .remove(
+            caller,
+            NameRequest {
+                name: task_dir(task_id),
+            },
+        )
         .await?;
     Ok(())
 }

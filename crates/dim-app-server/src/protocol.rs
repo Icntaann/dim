@@ -1,10 +1,9 @@
 use dim_agent_capabilities::methods::{RpcError, params};
 use dim_agent_runtime::{ModelId, PermissionPolicy};
-use dim_agent_types::{AgentEvent, InputMode, JS_MAX_SAFE_INTEGER, JsonObject, UserInput, v1};
 pub use dim_agent_types::{ClearPreference, ModelPreferenceUpdate, PreferenceUpdate};
+use dim_agent_types::{InputMode, JS_MAX_SAFE_INTEGER, JsonObject, UserInput, v1};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
 
 pub const PROTOCOL_VERSION: u32 = 4;
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -331,6 +330,11 @@ pub const LOCAL_EXECUTION_METHODS: [&str; 10] = [
     "session.mcp.app.call",
 ];
 
+/// The request member `session.branch_create` accepts: a line's `title`.
+/// A client sends it only when `hello.features` names this feature, because
+/// an older daemon's request type refuses unknown fields.
+pub const BRANCH_CREATE_TITLE_FEATURE: &str = "session.branch_create.title";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpStateResult {
@@ -500,6 +504,11 @@ pub struct Hello {
     pub client_kind: ClientKind,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub client_name: Option<String>,
+    /// Capabilities this connection asks the daemon to project. Older daemons
+    /// reject the unknown member with invalid_params, so clients retry hello
+    /// once without it.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -674,6 +683,10 @@ pub struct SessionIds {
 pub const CATALOG_SESSION_IDS_MAX: usize = 200;
 
 impl SessionIds {
+    pub(crate) fn into_vec(self) -> Vec<String> {
+        self.ids.into_iter().collect()
+    }
+
     /// The entries the request submitted, before deduplication.
     pub fn submitted(&self) -> usize {
         self.submitted
@@ -723,6 +736,12 @@ impl<'de> Deserialize<'de> for SessionIds {
 /// workspace, a one-element list and a reordered list are one filter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Workspaces(std::collections::BTreeSet<String>);
+
+impl Workspaces {
+    pub(crate) fn into_vec(self) -> Vec<String> {
+        self.0.into_iter().collect()
+    }
+}
 
 impl<'de> Deserialize<'de> for Workspaces {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -846,6 +865,10 @@ pub struct Submit {
     pub user: Option<UserInput>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub mode: Option<InputMode>,
+    /// The turn's provider web-search switch; sent only when the daemon
+    /// advertises `session.submit.webSearch`.
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub web_search: Option<bool>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -965,6 +988,8 @@ pub struct BranchCreate {
     #[serde(deserialize_with = "cursor")]
     pub at: u64,
     pub prompt: String,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub title: Option<String>,
 }
 
 /// Methods still decoded by the built-in protocol cannot be shadowed by
@@ -1475,6 +1500,9 @@ pub struct BranchCursor {
 pub struct SessionRecord {
     pub info: SessionInfo,
     pub default_branch: BranchCursor,
+    /// The default line's active turn, on protocol v3 and later; absent while
+    /// no started turn is running or stopping.
+    pub turn_id: Option<String>,
 }
 /// The `session.attach` reply: the attached Session's directory record, as
 /// `session.summaries` gives it, plus the preferences its adopted
@@ -1489,6 +1517,10 @@ pub struct AttachResult {
     /// (design §14, §15).
     #[serde(rename = "defaultBranch")]
     pub default_branch: BranchCursor,
+    /// The active turn of the default line, read with its `running` above
+    /// (#2290); absent while the line is idle or reloading, and on v1/v2.
+    #[serde(rename = "turnId", skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
     #[serde(rename = "catalogProviderId", skip_serializing_if = "Option::is_none")]
     pub catalog_provider_id: Option<String>,
     #[serde(rename = "capabilitySnapshot", skip_serializing_if = "Option::is_none")]
@@ -1608,7 +1640,7 @@ pub struct AgentInfo {
 }
 #[derive(Debug, Serialize)]
 pub struct SubmitResult {
-    pub event: Arc<AgentEvent>,
+    pub event: crate::tree_protocol::ProductEvent,
     /// Work the submit checks did not do, for the caller to show: each warning
     /// names the check that raised it (Hooks A.6.2). Absent when empty, and
     /// never filled for protocol v1 or v2.
@@ -1618,7 +1650,9 @@ pub struct SubmitResult {
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum InputLookupResult {
-    Accepted { event: Arc<AgentEvent> },
+    Accepted {
+        event: crate::tree_protocol::ProductEvent,
+    },
     Unknown,
 }
 #[derive(Debug, Serialize)]

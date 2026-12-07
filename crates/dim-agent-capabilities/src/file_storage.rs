@@ -18,7 +18,6 @@
 use rutis::host::ErrorKind;
 use rutis::{Ctx, Plugin};
 use std::{
-    collections::HashMap,
     ffi::{OsStr, OsString},
     fs::{File, Permissions as FsPermissions, TryLockError},
     io::{self, Read, Write},
@@ -32,11 +31,40 @@ use uuid::Uuid;
 
 mod service;
 pub use service::{
-    AddRoot, AddedRoot, Bytes, ClaimRequest, Claimed, Entry, FileError, ImportRequest, Listing,
-    Name, PAGE_LIMIT, PathRequest, Permissions, ReadReply, ReadRequest, ReleaseRequest,
-    RemoveTarget, RootPathReply, RootRef, Stat, StatKind, UpdateRequest, Updated, WHOLE_LIMIT,
-    WriteRequest, Written,
+    AddRoot, AddedRoot, Bytes, CHUNK_LIMIT, Entry, FileError, FileStorageRoots, ImportRequest,
+    Listing, Name, PAGE_LIMIT, PathRequest, Permissions, ReadReply, ReadRequest, RemoveTarget,
+    RootPathReply, RootRef, Stat, StatKind, UpdateRequest, Updated, WHOLE_LIMIT, WriteRequest,
+    Written,
 };
+
+/// Whether process `pid` started no later than `created_at` (Unix
+/// milliseconds), using the platform's own start time where available.
+pub fn process_owns_marker(pid: u32, created_at: u64) -> io::Result<bool> {
+    native::process_owns_marker(pid, created_at)
+}
+
+/// The wall-clock start of process `pid` in Unix milliseconds.
+pub fn process_started_at(pid: u32) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        let pid = libc::pid_t::try_from(pid).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "process id is out of range")
+        })?;
+        native::process_started_at(pid)
+    }
+    #[cfg(windows)]
+    {
+        native::process_started_at(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "process start time is unavailable on this platform",
+        ))
+    }
+}
 
 /// Read-only lifetime observations for filesystem flow tests.
 #[cfg(feature = "testing")]
@@ -77,6 +105,8 @@ pub(crate) type Result<T> = std::result::Result<T, FileStorageError>;
 pub(crate) enum FileStorageError {
     #[error("invalid storage path: {0}")]
     InvalidPath(&'static str),
+    #[error("a parent directory is absent: {0}")]
+    MissingParent(String),
     #[error("file storage is closed")]
     Closed,
     #[error("file operation cancelled before commit")]
@@ -159,20 +189,7 @@ struct State {
     /// One slot per authorized root, in registration order.
     roots: Vec<Root>,
     active: usize,
-    claims: HashMap<Uuid, Arc<Claim>>,
     cleanup_errors: Vec<io::Error>,
-}
-
-/// A held account marker: the published `auth.json.lock` and the nonce it
-/// carries. `gate` settles an `update` that runs under the claim before a
-/// release removes the marker.
-struct Claim {
-    path: FilePath,
-    parent: File,
-    name: OsString,
-    nonce: Vec<u8>,
-    marker: Mutex<Option<File>>,
-    gate: tokio::sync::Mutex<()>,
 }
 
 /// What this generation holds for one authorized root. A released slot holds
@@ -337,7 +354,6 @@ impl FileStorage {
             state: Mutex::new(State {
                 roots: handles.into_iter().map(Root::held).collect(),
                 active: 0,
-                claims: HashMap::new(),
                 cleanup_errors: Vec::new(),
             }),
             stopping: CancellationToken::new(),
@@ -594,7 +610,13 @@ impl FileStorage {
         let (parent, name) = tokio::task::spawn_blocking(move || -> Result<(File, OsString)> {
             owner.check(&cancel)?;
             let (root, _) = owner.root_handle(root)?;
-            Ok(native::parent(root, &relative)?)
+            native::parent(root, &relative).map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    FileStorageError::MissingParent(error.to_string())
+                } else {
+                    FileStorageError::Io(error)
+                }
+            })
         })
         .await??;
         Ok((operation, parent, name))
@@ -702,29 +724,17 @@ impl FileStorage {
         self.stopping.cancel();
         loop {
             let changed = self.drained.notified();
-            let claims = {
+            {
                 let mut state = self.state.lock().unwrap();
                 if state.active == 0 {
                     state.roots.clear();
-                    Some(std::mem::take(&mut state.claims))
-                } else {
-                    None
+                    let errors = std::mem::take(&mut state.cleanup_errors);
+                    return if errors.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(FileStorageError::Release(errors))
+                    };
                 }
-            };
-            if let Some(claims) = claims {
-                for claim in claims.into_values() {
-                    let _gate = claim.gate.lock().await;
-                    let marker = claim.marker.lock().unwrap().take();
-                    if let Some(marker) = marker {
-                        release_account(&claim.parent, &marker, Some(&claim.nonce))?;
-                    }
-                }
-                let errors = std::mem::take(&mut self.state.lock().unwrap().cleanup_errors);
-                return if errors.is_empty() {
-                    Ok(())
-                } else {
-                    Err(FileStorageError::Release(errors))
-                };
             }
             changed.await;
         }
@@ -876,7 +886,6 @@ fn replace_file(
             temp.set_permissions(permissions)?;
         }
         temp.sync_all()?;
-        owner.check(cancel)?;
         native::replace(&temp, &temporary_directory, name, parent, name)?;
         native::sync_replacement(&temp, &temporary_directory, parent)
             .map_err(FileStorageError::Unsynced)
@@ -1469,6 +1478,7 @@ impl Plugin for FileStoragePlugin {
                 .await
                 .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))
         })?;
+        ctx.provide(FileStorageRoots::new(storage.clone()))?;
         ctx.provide_as::<FileStorage>(storage)?;
         Ok(())
     }
@@ -1838,7 +1848,7 @@ mod native {
     }
 
     #[cfg(target_os = "macos")]
-    fn process_started_at(pid: libc::pid_t) -> io::Result<u64> {
+    pub(super) fn process_started_at(pid: libc::pid_t) -> io::Result<u64> {
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of_val(&info) as libc::c_int;
         let inspected = unsafe {
@@ -1857,7 +1867,7 @@ mod native {
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn process_started_at(pid: libc::pid_t) -> io::Result<u64> {
+    pub(super) fn process_started_at(pid: libc::pid_t) -> io::Result<u64> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid process start time");
         let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
         let stat = String::from_utf8_lossy(&stat);
@@ -1886,7 +1896,7 @@ mod native {
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
-    fn process_started_at(_: libc::pid_t) -> io::Result<u64> {
+    pub(super) fn process_started_at(_: libc::pid_t) -> io::Result<u64> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "process start time is unavailable on this platform",
@@ -2429,7 +2439,7 @@ mod unsupported {
         _: &OsString,
         _: &File,
         _: &OsString,
-        _: Option<&Permissions>,
+        _: Option<&FsPermissions>,
     ) -> io::Result<File> {
         Err(unsupported())
     }

@@ -32,7 +32,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const SOURCE: &str = "session-title";
 
-/// Installs SessionTitle in a host profile that provides Settings and the store.
+/// Installs SessionTitle in a host profile that provides Settings and SessionStore.
 pub fn install(builder: &mut AgentBuilder) {
     builder.plugin(|names| Ok(Box::new(SessionTitlePlugin::new(names)?)));
 }
@@ -322,7 +322,7 @@ impl Owner {
     /// `maxLength`, as the first manual title. A `Conflict` means another
     /// writer titled the Session first, and that title wins.
     async fn initial(&self, requested: String) {
-        let stored = self.store.title(&self.id).await;
+        let stored = self.store.metadata(&self.id).await;
         let Ok(stored) = stored else {
             tracing::info!(target: "session_title", outcome = "initial_failed", "the title record is unreadable");
             return;
@@ -358,7 +358,7 @@ impl Owner {
             if !self.current(epoch) || document.as_ref().is_ok_and(|d| !d.enabled) {
                 return Ok("skipped");
             }
-            let stored = self.store.title(&self.id).await;
+            let stored = self.store.metadata(&self.id).await;
             if !self.current(epoch) || stored.as_ref().is_ok_and(|m| m.title.is_some()) {
                 return Ok("skipped");
             }
@@ -732,7 +732,7 @@ impl Owner {
             return Err(RpcError::invalid("Invalid title length"));
         }
         for _ in 0..=3 {
-            let stored = self.store.title(&self.id).await;
+            let stored = self.store.metadata(&self.id).await;
             if self.stop.is_cancelled() || cancel.is_cancelled() {
                 return Err(reloading());
             }

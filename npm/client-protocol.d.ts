@@ -123,17 +123,21 @@ export type UserInput = { content: Array<Record<string, unknown>> }
 /** A stored image content block. */
 export type ImageBlock = { type: "image"; source: { type: "file"; mediaType: string; fileId: string } }
 
-/** One run of a message's own content: the operator's text, or a stored image, in the order it was written. */
-export type OperatorBlock = { type: "text"; text: string } | ImageBlock
+/** The text shown for a stored attachment and its durable Session file reference. */
+export type AttachmentBlock = { type: "attachment"; text: string; fileId: string; name: string; mediaType?: string; bytes: number }
+
+/** A user message's own content in the order it was written. */
+export type OperatorBlock = { type: "text"; text: string } | ImageBlock | AttachmentBlock
 
 /** A stored image a withdrawn message carried, and the offset it keeps its place at in the draft. */
 export type RestoredImage = { at: number; image: ImageBlock }
+export type RestoredBlock = RestoredImage | { at: number; attachment: AttachmentBlock }
 
 /**
  * Local files and pasted text held until the message is accepted, plus the
- * stored images a withdrawn queue message carried, which are sent unchanged.
+ * stored files a withdrawn queue message carried, which retain their identities.
  */
-export type DraftAttachments = { images: File[]; pastes: string[]; restored?: RestoredImage[]; onProgress?: (percent: number) => void }
+export type DraftAttachments = { images: File[]; pastes: string[]; restored?: RestoredBlock[]; onProgress?: (percent: number) => void }
 
 /** `session.submit.mode`: held for the next turn, or steered into the running one. */
 export type SubmitMode = "queue" | "steer"
@@ -161,7 +165,10 @@ export type ToolMode = "normal" | "codemode" | "shell"
 export type ToolModeState = { mode: ToolMode; effective: ToolMode }
 
 /** A message the server holds in the queue of a running branch: the operator's own blocks in order, one line of them, its Skills and its stored images. */
-export type QueuedInput = { id: string; text: string; skills?: string[]; hooks?: number; content: OperatorBlock[]; user: UserInput }
+export type QueuedInput = { id: string; sequence: number; text: string; skills?: string[]; hooks?: number; content: OperatorBlock[]; user: UserInput }
+
+/** Replacement for `session.input.withdraw`: provide new content or reuse the original input at its branch sequence. */
+export type WithdrawSteer = { steer: UserInput; steerSequence?: never } | { steerSequence: number; steer?: never }
 
 /**
  * `session.input.withdraw`: the queued input was removed, or the server had already adopted it.
@@ -172,6 +179,38 @@ export type WithdrawResult =
   | { status: "notHeld"; warnings?: SubmitWarning[] }
 
 /** The Timeline facts the projection folds; every other kind is `other`. */
+/** A published MCP tool's entry and server-side name; v3+ projections only. */
+export type McpToolIdentity = { serverId: string; toolName: string }
+
+/** The risk vocabulary a permission decision reports; an unknown value means reject. */
+export type PermissionRisk =
+  | "read_filesystem"
+  | "write_filesystem"
+  | "execute_process"
+  | "network"
+  | "session"
+  | "unclassified"
+
+/** Where an MCP tool's entry came from. */
+export type McpToolSource = "temporary" | "user" | "project" | "plugin"
+
+/**
+ * Which connection supplied a temporary MCP tool, relative to the connection
+ * reading the approval: `self` supplied it, `other` is another live
+ * connection, and `unknown` means no connection is recorded or the recorded
+ * one has closed.
+ */
+export type McpToolOwner = "self" | "other" | "unknown"
+
+/** The entry and server-side tool name an approval's MCP tool came from; `owner` is present only for `temporary`. */
+export type McpToolOrigin = { source: McpToolSource; server: string; tool: string; owner?: McpToolOwner }
+
+/** An approval's structured tool identity; `risk` is absent only from a daemon that predates it. */
+export type ApprovalToolMeta = { name: string; risk?: PermissionRisk; mcp?: McpToolOrigin }
+
+/** One tool declaration in `context/configured`'s lightweight projection. */
+export type ConfiguredTool = { name: string; source: string; mcp?: McpToolIdentity }
+
 export type EventContent =
   | { kind: "input"; text?: string; user?: UserInput; content: OperatorBlock[]; skills?: string[]; hooks?: number; blocks: RawBlock[] }
   | { kind: "source-input"; text: string; mode?: string; blocks: RawBlock[] }
@@ -181,7 +220,7 @@ export type EventContent =
   | { kind: "permission-changed"; policy: PermissionPolicy }
   | { kind: "branch-start" }
   | { kind: "session-forked" }
-  | { kind: "branch-create"; branchId: string; at: number | undefined; prompt: string; source: BranchSource }
+  | { kind: "branch-create"; branchId: string; at: number | undefined; prompt: string; title?: string; source: BranchSource }
   | { kind: "branch-create-failed"; branchId: string; status: "failed" | "cancelled"; error: string }
   | { kind: "branch-end"; source: BranchSource; ancestor?: string }
   | { kind: "branch-ended"; branchId: string; source: BranchSource; ancestor?: string }
@@ -189,13 +228,13 @@ export type EventContent =
   | { kind: "model-start"; requestId: string }
   | { kind: "thinking"; requestId: string; delta: string }
   | { kind: "text"; requestId: string; delta: string }
-  | { kind: "tool-use-start"; requestId: string; callId: string; name: string }
-  | { kind: "tool-use"; requestId: string; callId: string; name: string; input: Record<string, unknown> }
+  | { kind: "tool-use-start"; requestId: string; callId: string; name: string; mcp?: McpToolIdentity }
+  | { kind: "tool-use"; requestId: string; callId: string; name: string; input: Record<string, unknown>; mcp?: McpToolIdentity }
   | { kind: "tool-call"; requestId: string; asks: AskCall[] }
   | { kind: "tool-completed"; requestId: string; callId: string; result: ToolResult }
   | { kind: "tool-result"; requestId: string; results: Array<{ callId: string; result: ToolResult }> }
   | { kind: "model-end"; requestId: string; error?: string; presentation?: ProviderPresentation; failure?: ModelFailure; cancelled?: string }
-  | { kind: "context-configured"; model: ModelId }
+  | { kind: "context-configured"; model: ModelId; tools?: ConfiguredTool[] }
   | { kind: "other" }
 
 /** A provider's own wording for a failure; it wins over the kind's line. */
@@ -240,6 +279,8 @@ export type BranchCreateResult = {
   parentBranchId?: string
   branchPoint?: number
   createEvent?: number
+  /** The line's short name; absent on the root and on older servers. */
+  title?: string
   /** Work a submit check did not do; absent when it raised none. */
   warnings?: SubmitWarning[]
 }
@@ -262,7 +303,12 @@ export type ModelProgress = {
   thinkingStartedAt?: number
   /** The retry this request is waiting to make, while it sleeps. */
   retry?: ModelRetryProgress
+  /** Started calls whose arguments are not complete, in start order. */
+  tools?: ModelProgressTool[]
 }
+
+/** A started call whose arguments are not complete. */
+export type ModelProgressTool = { callId: string; name: string; arguments: string; mcp?: McpToolIdentity }
 
 /** A retry a request is waiting for, shown while it sleeps. */
 export type ModelRetryProgress = {
@@ -283,8 +329,10 @@ export type ApprovalRequest = {
   requestId: string
   /** The tool call that asks, when a tool asks. */
   callId?: string
-  call: { name: string; input: Record<string, unknown> }
+  call: { name: string; input: Record<string, unknown>; mcp?: McpToolIdentity }
   reason: string
+  /** Present only when the connection declared "session.approval.tool". */
+  tool?: ApprovalToolMeta
 }
 
 /** One question of an `ask_user` call, as the model wrote it and the boundary checked it. */
@@ -322,12 +370,13 @@ export type MemberApprovalDescriptor = {
   delegationId: string
   member: { agentId: string; sessionId: string; branchId: string }
   requestId: string
-  call: { name: string; input: Record<string, unknown> }
+  call: { name: string; input: Record<string, unknown>; mcp?: McpToolIdentity }
   reason: string
 }
 export type MemberApprovalDetail = { state: "pending"; approvalId: string; descriptor: MemberApprovalDescriptor } | { state: "ended" }
 
-export type StateNotice = { sessionId: string; branchId: string; running: boolean; stopping: boolean }
+/** `turnId` is the active turn on protocol v3 and later, absent while the line is idle or reloading (#2290). */
+export type StateNotice = { sessionId: string; branchId: string; running: boolean; stopping: boolean; turnId?: string }
 export type HistoryQuery = { after?: number; through?: number; limit: number }
 export type SubmitInput = { user: UserInput; mode: "queue" | "steer"; submissionId: string }
 export type JsonValue = null | boolean | number | string | JsonValue[] | JsonObject;
@@ -342,6 +391,8 @@ export interface AgentEvent {
   type: string;
   name: string;
   data: JsonObject;
+  /** v3 and later on `branch/create`: the line's title, carried in the envelope because the event data keeps the shape earlier clients decode. */
+  title?: string;
   /** v4 only: the outer call of a child tool batch. */
   parent_call_id?: string;
   /** Extension events only: the producer's reading switches. */

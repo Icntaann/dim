@@ -10,7 +10,7 @@
 
 use crate::workspace_tools::background::{BackgroundExec, StartError, StartRequest, WaitError};
 use crate::{
-    host::{HostError, SessionFilesHost},
+    host::{HostError, SessionFiles},
     host_platform::{
         HostPlatform, HostPlatformError, OutputRequest, ShellCommandStart, ShellEdition,
         ShellJobStart, ShellRequest, ShellStatus, ShellWrite, TaskRequest, WaitReply, WaitRequest,
@@ -126,7 +126,7 @@ pub struct ShellSession {
     host: Arc<HostPlatform>,
     /// SessionStore's output ownership (ADR 013); absent in hosts without
     /// native storage, where shell output has no owner.
-    owner: Option<Arc<SessionFilesHost>>,
+    owner: Option<Arc<SessionFiles>>,
     session_id: String,
     /// Owns every shell task's terminal, notice and recovery.
     background: Arc<BackgroundExec>,
@@ -143,7 +143,7 @@ impl ShellSession {
     pub fn new(
         config: ShellSessionConfig,
         host: Arc<HostPlatform>,
-        owner: Option<Arc<SessionFilesHost>>,
+        owner: Option<Arc<SessionFiles>>,
         session_id: String,
         background: Arc<BackgroundExec>,
     ) -> Self {
@@ -1020,6 +1020,7 @@ impl ShellSession {
             ));
         }
         owner
+            .0
             .register(self.session_id.clone(), path.to_path_buf())
             .await
             .map_err(|failure| failure.to_string())
@@ -1262,7 +1263,7 @@ impl DynPlugin for ShellSessionPlugin {
             );
             let branch_lifecycle = ctx.require_at(&self.branch_lifecycle)?;
             let identity = branch_lifecycle.identity();
-            let owner = ctx.get::<SessionFilesHost>();
+            let owner = ctx.get::<SessionFiles>();
             let home = host
                 .info()
                 .await
@@ -1403,10 +1404,7 @@ fn ended_text(data: &ExecEndedData) -> String {
         ToolContent::Text(text) => text.clone(),
         ToolContent::Blocks(blocks) => blocks
             .iter()
-            .filter_map(|block| match block {
-                dim_agent_types::ContentBlock::Text { text } => Some(text.as_str()),
-                dim_agent_types::ContentBlock::Image { .. } => None,
-            })
+            .filter_map(dim_agent_types::ToolContentBlock::text)
             .collect::<Vec<_>>()
             .join("\n"),
     }

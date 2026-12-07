@@ -11,6 +11,7 @@ use dim_agent_capabilities::host_platform::{HostFacts, HostPlatform, ShellStatus
 use dim_agent_capabilities::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, MockTools},
+    approval::{Approval, ApprovalToolMetas},
     defaults,
     history::HistoryRenderer,
     host::*,
@@ -740,6 +741,80 @@ impl Env {
             .unwrap()
             .unwrap();
     }
+    async fn tool_named(&self, session: &Session, server_id: &str, original: &str) -> String {
+        self.turn(session, Action::Text).await;
+        let request = self.model.requests.lock().unwrap().last().unwrap().clone();
+        request
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|tool| {
+                tool.metadata.as_ref().is_some_and(|metadata| {
+                    metadata.mcp_server_id.as_deref() == Some(server_id)
+                        && metadata.mcp_original_tool_name.as_deref() == Some(original)
+                })
+            })
+            .unwrap_or_else(|| panic!("{server_id}/{original} was not declared"))
+            .name
+            .clone()
+    }
+    async fn call_until_approval(
+        &self,
+        session: &Session,
+        name: String,
+    ) -> (String, ApprovalToolMeta) {
+        *self.model.actions.lock().unwrap() = VecDeque::from([
+            Action::Call {
+                pause: false,
+                name: Some(name),
+            },
+            Action::Text,
+        ]);
+        session
+            .submit("go".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        let approval_id = tokio::time::timeout(FLOW_GUARD, async {
+            loop {
+                if let Ok(events) = chain_events(session, "main", ..).await
+                    && let Some(id) = events.iter().rev().find_map(|event| match &event.kind {
+                        EventKind::ApprovalRequest(data) => Some(data.approval_id.clone()),
+                        _ => None,
+                    })
+                {
+                    return id;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a tool call reaches Approval");
+        let metas = session
+            .line("main")
+            .unwrap()
+            .get::<ApprovalToolMetas>()
+            .expect("the branch publishes approval tool identities");
+        let meta = metas
+            .get(&approval_id)
+            .map(|identity| identity.meta().clone())
+            .expect("the request records its tool");
+        (approval_id, meta)
+    }
+    async fn allow(&self, session: &Session, approval_id: &str) {
+        session
+            .line("main")
+            .unwrap()
+            .service::<Approval>()
+            .unwrap()
+            .decide(approval_id.into(), ApprovalDecision::Allow)
+            .await
+            .unwrap();
+        tokio::time::timeout(FLOW_GUARD, session.idle("main"))
+            .await
+            .unwrap()
+            .unwrap();
+    }
     async fn close(self) {
         self.agent.close().await.unwrap();
         self.stop.cancel();
@@ -827,6 +902,58 @@ async fn adopted(session: &Session, version: Option<&str>) {
                         .tool_sources
                         .iter()
                         .find(|s| s.key == "mcp:docs")
+                        .map(|s| s.version.as_str()),
+                ),
+                _ => None,
+            }) == Some(version)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+async fn ready_id(session: &Session, id: &str) -> String {
+    let mcp = session.session_service::<McpSession>().unwrap();
+    let mut changed = mcp.subscribe();
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            if let Some(McpSourceState::Ready { version }) =
+                changed.borrow_and_update().servers.get(id)
+            {
+                return version.clone();
+            }
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap()
+}
+async fn adopted_key(session: &Session, key: &str, version: Option<&str>) {
+    let registry = session.session_service::<ToolSourcesView>().unwrap();
+    let mut changed = registry.subscribe();
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            let current = changed
+                .borrow_and_update()
+                .0
+                .get(key)
+                .and_then(|s| s.adopted.clone());
+            if current.as_deref() == version {
+                break;
+            }
+            changed.changed().await.unwrap();
+        }
+        loop {
+            let events = chain_events(session, "main", ..).await.unwrap();
+            if events.iter().rev().find_map(|e| match &e.kind {
+                EventKind::ContextConfigured(c) => Some(
+                    c.settings
+                        .tool_sources
+                        .iter()
+                        .find(|s| s.key == key)
                         .map(|s| s.version.as_str()),
                 ),
                 _ => None,
@@ -1134,6 +1261,169 @@ async fn temporary_mcp_binds_calls_isolates_and_disposes_without_settings_writes
     );
     assert_eq!(std::fs::read(env.home.join("mcp.json")).unwrap(), settings);
     assert!(!env.home.join("project/.mcp.json").exists());
+    env.close().await;
+}
+
+#[tokio::test]
+async fn a_real_mcp_tool_read_names_its_identity() {
+    let env = Env::new().await;
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    ready(&session).await;
+    env.turn(&session, Action::Text).await;
+    let tool = env
+        .model
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .tools
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|tool| {
+            tool.metadata
+                .as_ref()
+                .and_then(|metadata| metadata.mcp_original_tool_name.as_deref())
+                == Some("lookup/item")
+        })
+        .expect("the real MCP tool is adopted")
+        .name
+        .clone();
+    env.turn(
+        &session,
+        Action::Call {
+            pause: false,
+            name: Some(tool.clone()),
+        },
+    )
+    .await;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let (request_id, call_id) = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolUse(data) if data.call.name == tool => {
+                Some((data.request_id.clone(), data.call.id.clone()))
+            }
+            _ => None,
+        })
+        .expect("the call was written");
+    let read = temporary(
+        &session,
+        "session.tool.get",
+        json!({
+            "sessionId": session.id(),
+            "branchId": "main",
+            "requestId": request_id,
+            "callId": call_id,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read["call"]["call"]["mcp"],
+        json!({"serverId": "docs", "toolName": "lookup/item"}),
+        "{read}"
+    );
+    env.close().await;
+}
+
+#[tokio::test]
+async fn a_temporary_binding_read_keeps_identity_after_expiry() {
+    let env = Env::new().await;
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    ready(&session).await;
+    let binding = uuid::Uuid::new_v4().to_string();
+    temporary(
+        &session,
+        "session.mcp_temporary.attach",
+        json!({"bindingId":binding,"servers":{"client":configuration(&env.url,"temporary")}}),
+    )
+    .await
+    .unwrap();
+    env.turn(&session, Action::Text).await;
+    let tool = env
+        .model
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .tools
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|tool| {
+            tool.metadata.as_ref().is_some_and(|metadata| {
+                metadata.mcp_server_id.as_deref()
+                    == Some(format!("temporary:{binding}:client").as_str())
+            })
+        })
+        .expect("the temporary tool is adopted")
+        .name
+        .clone();
+    env.turn(
+        &session,
+        Action::Call {
+            pause: false,
+            name: Some(tool.clone()),
+        },
+    )
+    .await;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let (request_id, call_id) = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolUse(data) if data.call.name == tool => {
+                Some((data.request_id.clone(), data.call.id.clone()))
+            }
+            _ => None,
+        })
+        .expect("the temporary call was written");
+    let read = || {
+        temporary(
+            &session,
+            "session.tool.get",
+            json!({
+                "sessionId": session.id(),
+                "branchId": "main",
+                "requestId": request_id,
+                "callId": call_id,
+            }),
+        )
+    };
+    let expected = json!({
+        "serverId": format!("temporary:{binding}:client"),
+        "toolName": "lookup/item",
+    });
+    assert_eq!(read().await.unwrap()["call"]["call"]["mcp"], expected);
+    let deleted = env.remote.deletes.load(Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    tokio::time::timeout(FLOW_GUARD, async {
+        while env.remote.deletes.load(Ordering::SeqCst) == deleted {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the abandoned temporary binding expires");
+    assert_eq!(
+        temporary(
+            &session,
+            "session.mcp_temporary.renew",
+            json!({"bindingId":binding}),
+        )
+        .await
+        .unwrap_err()
+        .data
+        .unwrap()
+        .app_error,
+        "mcp_binding_missing"
+    );
+    assert_eq!(read().await.unwrap()["call"]["call"]["mcp"], expected);
     env.close().await;
 }
 
@@ -2689,7 +2979,7 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
             ran = events.iter().any(|event| {
                 matches!(&event.kind, EventKind::ToolResult(data)
                     if matches!(&data.results[0].result.content, ToolContent::Blocks(blocks)
-                        if blocks.iter().any(|block| matches!(block, ContentBlock::Image { .. }))))
+                        if blocks.iter().any(|block| matches!(block, ToolContentBlock::Image { .. }))))
             });
             if ran {
                 break;
@@ -2704,7 +2994,7 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
         assert_eq!(result.is_error, Some(false));
         assert_eq!(result.structured_content, Some(JsonObject::from_iter([("capture".into(), json!("complete"))])));
         let ToolContent::Blocks(blocks) = &result.content else { panic!("expected image tool blocks") };
-        assert!(matches!(&blocks[..], [ContentBlock::Text {text}, ContentBlock::Text {text: omitted}, ContentBlock::Image {source}, ContentBlock::Text {text: structured}]
+        assert!(matches!(&blocks[..], [ToolContentBlock::Text {text}, ToolContentBlock::Text {text: omitted}, ToolContentBlock::Image {source}, ToolContentBlock::Text {text: structured}]
             if text == "screenshot captured" && omitted == "[Image omitted: the image cannot be sent to this model.]" && source.source_type == ImageSourceType::File && structured == r#"{"capture":"complete"}"#), "{blocks:?}");
         let bodies = requests.lock().unwrap().clone();
         let next = bodies
@@ -2839,7 +3129,7 @@ async fn a_view_mounts_its_document_and_calls_the_entry_it_came_from() {
         .unwrap();
     assert_eq!(
         chart_call.content,
-        ToolContent::Blocks(vec![ContentBlock::Text {
+        ToolContent::Blocks(vec![ToolContentBlock::Text {
             text: "chart-ok".into()
         }])
     );
@@ -4208,5 +4498,191 @@ async fn a_stdio_entry_with_a_relative_cwd_starts() {
     .await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
     ready(&session).await;
+    env.close().await;
+}
+
+fn expected_mcp(name: String, source: McpToolSource, server: &str, tool: &str) -> ApprovalToolMeta {
+    ApprovalToolMeta {
+        name,
+        risk: Some(PermissionRisk::Unclassified),
+        mcp: Some(McpToolOrigin {
+            source,
+            server: server.into(),
+            tool: tool.into(),
+            owner: None,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn a_temporary_mcp_approval_names_the_client_server_and_tool() {
+    let env = Env::new().await;
+    let session = env.session(false, PermissionPreset::WorkspaceWrite).await;
+    ready(&session).await;
+    let binding = uuid::Uuid::new_v4().to_string();
+    temporary(
+        &session,
+        "session.mcp_temporary.attach",
+        json!({"bindingId":binding,"servers":{"ops": configuration(&env.url,"temporary")}}),
+    )
+    .await
+    .unwrap();
+    let server_id = format!("temporary:{binding}:ops");
+    let name = env.tool_named(&session, &server_id, "lookup/item").await;
+    let (approval_id, meta) = env.call_until_approval(&session, name.clone()).await;
+    assert_eq!(
+        meta,
+        expected_mcp(name, McpToolSource::Temporary, "ops", "lookup/item")
+    );
+    env.allow(&session, &approval_id).await;
+    env.close().await;
+}
+
+#[tokio::test]
+async fn a_user_mcp_approval_names_the_configuration_entry() {
+    let env = Env::new().await;
+    let session = env.session(false, PermissionPreset::WorkspaceWrite).await;
+    ready(&session).await;
+    let name = env.tool_named(&session, "docs", "lookup/item").await;
+    let (approval_id, meta) = env.call_until_approval(&session, name.clone()).await;
+    assert_eq!(
+        meta,
+        expected_mcp(name, McpToolSource::User, "docs", "lookup/item")
+    );
+    env.allow(&session, &approval_id).await;
+    env.close().await;
+}
+
+#[tokio::test]
+async fn a_project_mcp_approval_names_the_configuration_entry() {
+    let env = Env::new().await;
+    env.update(
+        SettingsScope::Project(1),
+        "docs",
+        McpChange::Put(serde_json::from_value(configuration(&env.url, "project")).unwrap()),
+    )
+    .await;
+    env.update(
+        SettingsScope::Project(1),
+        "docs",
+        McpChange::SetEnabled(true),
+    )
+    .await;
+    let session = env.session(true, PermissionPreset::WorkspaceWrite).await;
+    ready(&session).await;
+    let name = env.tool_named(&session, "docs", "lookup/item").await;
+    let (approval_id, meta) = env.call_until_approval(&session, name.clone()).await;
+    assert_eq!(
+        meta,
+        expected_mcp(name, McpToolSource::Project, "docs", "lookup/item")
+    );
+    env.allow(&session, &approval_id).await;
+    env.close().await;
+}
+
+#[tokio::test]
+async fn a_plugin_mcp_approval_names_the_plugin_entry() {
+    let env = Env::new().await;
+    let dir = env.home.join("plugin-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    env.directory
+        .register_plugin(
+            "fixture".into(),
+            dir,
+            json!({"mcpServers":{"docs": configuration(&env.url, "plugin")}}),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let session = env.session(false, PermissionPreset::WorkspaceWrite).await;
+    let version = ready_id(&session, "fixture:docs").await;
+    adopted_key(&session, "mcp:fixture:docs", Some(&version)).await;
+    let name = env
+        .tool_named(&session, "fixture:docs", "lookup/item")
+        .await;
+    let (approval_id, meta) = env.call_until_approval(&session, name.clone()).await;
+    assert_eq!(
+        meta,
+        expected_mcp(name, McpToolSource::Plugin, "fixture:docs", "lookup/item")
+    );
+    env.allow(&session, &approval_id).await;
+    env.close().await;
+}
+
+#[tokio::test]
+async fn a_user_entry_named_like_another_source_stays_a_user_entry() {
+    let id = "temporary:00000000-0000-0000-0000-000000000000:ops";
+    let env = Env::with_config(
+        |_, _| {},
+        |url, _| json!({"mcpServers":{id: configuration(url, "user")}}),
+    )
+    .await;
+    let session = env.session(false, PermissionPreset::WorkspaceWrite).await;
+    let version = ready_id(&session, id).await;
+    adopted_key(&session, &format!("mcp:{id}"), Some(&version)).await;
+    let name = env.tool_named(&session, id, "lookup/item").await;
+    let (approval_id, meta) = env.call_until_approval(&session, name.clone()).await;
+    assert_eq!(
+        meta,
+        expected_mcp(name, McpToolSource::User, id, "lookup/item")
+    );
+    env.allow(&session, &approval_id).await;
+    env.close().await;
+}
+
+#[tokio::test]
+async fn a_project_entry_named_like_another_source_stays_a_project_entry() {
+    let id = "foo:ops";
+    let env = Env::new().await;
+    env.update(
+        SettingsScope::Project(1),
+        id,
+        McpChange::Put(serde_json::from_value(configuration(&env.url, "project")).unwrap()),
+    )
+    .await;
+    env.update(SettingsScope::Project(1), id, McpChange::SetEnabled(true))
+        .await;
+    let session = env.session(true, PermissionPreset::WorkspaceWrite).await;
+    let version = ready_id(&session, id).await;
+    adopted_key(&session, &format!("mcp:{id}"), Some(&version)).await;
+    let name = env.tool_named(&session, id, "lookup/item").await;
+    let (approval_id, meta) = env.call_until_approval(&session, name.clone()).await;
+    assert_eq!(
+        meta,
+        expected_mcp(name, McpToolSource::Project, id, "lookup/item")
+    );
+    env.allow(&session, &approval_id).await;
+    env.close().await;
+}
+
+#[tokio::test]
+async fn a_pending_temporary_approval_keeps_its_tool_meta_across_replay() {
+    let env = Env::new().await;
+    let session = env.session(false, PermissionPreset::WorkspaceWrite).await;
+    ready(&session).await;
+    let binding = uuid::Uuid::new_v4().to_string();
+    temporary(
+        &session,
+        "session.mcp_temporary.attach",
+        json!({"bindingId":binding,"servers":{"ops": configuration(&env.url,"temporary")}}),
+    )
+    .await
+    .unwrap();
+    let server_id = format!("temporary:{binding}:ops");
+    let name = env.tool_named(&session, &server_id, "lookup/item").await;
+    let (approval_id, meta) = env.call_until_approval(&session, name).await;
+    let mut replayed = None;
+    session
+        .line("main")
+        .unwrap()
+        .service::<Approval>()
+        .unwrap()
+        .replay(|request, tool| {
+            if request.approval_id == approval_id {
+                replayed = tool.map(|identity| identity.meta().clone());
+            }
+        });
+    assert_eq!(replayed, Some(meta));
+    session.close().await.unwrap();
     env.close().await;
 }

@@ -1,7 +1,9 @@
 //! Connection-bound reports for the App Server's product profiles.
 
+mod conversation;
 mod draft;
 mod evidence;
+pub mod redaction;
 mod render;
 
 use dim_agent_capabilities::{methods::SessionMethods, timeline_tree::TimelineTree};
@@ -50,6 +52,7 @@ impl DynPlugin for Report {
 }
 
 struct ReportSession {
+    platform: Key<dim_agent_capabilities::host_platform::HostPlatform>,
     methods: Key<SessionMethods>,
     lifecycle: Key<SessionLifecycle>,
     scope: Key<SessionScope>,
@@ -62,6 +65,7 @@ impl ReportSession {
             methods: names.key()?,
             lifecycle: names.key()?,
             scope: names.key()?,
+            platform: names.key()?,
             tree: names.key()?,
         })
     }
@@ -78,15 +82,24 @@ impl DynPlugin for ReportSession {
             self.lifecycle.erase(),
             self.scope.erase(),
             self.tree.erase(),
+            self.platform.erase(),
         ]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let methods = ctx.require_at(&self.methods)?;
+            let platform = ctx
+                .require_at(&self.platform)?
+                .info()
+                .await
+                .map_err(|error| rutis::Error::msg(error.to_string()))?;
+            let scope = ctx.require_at(&self.scope)?;
             let session = draft::Session {
                 lifecycle: ctx.require_at(&self.lifecycle)?,
-                scope: ctx.require_at(&self.scope)?,
+                id: scope.session_id(),
+                scope,
+                home: platform.home,
                 tree: ctx.require_at(&self.tree)?,
             };
             draft::register(ctx, &methods, "session.report", Some(session))?;

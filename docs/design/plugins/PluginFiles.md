@@ -4,7 +4,7 @@ Owner: [plugin_files.rs](../../../crates/dim-app-server/src/plugin_files.rs).
 
 Provides the process-scoped `pluginFiles` data face: one versioned text-record
 format and raw byte files under the host-selected plugin root. It owns the
-`{version, text}` envelope, the 8 MiB whole-buffer and 16 MiB text-frame limits
+`{version, text}` envelope, the 8 MiB whole-buffer limit and the 16 MiB inner-text limit
 and the fixed error codes. Locks, generations and durability belong to
 [FileStorage](../architecture/rust-agent/plugins/FileStorage.md).
 
@@ -17,7 +17,9 @@ The composition root chooses the root; JS cannot register roots.
 
 No Timeline events. The root is a host value, not a permission. Each operation
 admits against the generation's stop signal; close drains accepted operations
-and waits for them. A failed operation leaves the file unchanged.
+and waits for them. A failed operation leaves the file unchanged. There is no
+per-scope close: a row's drain is its unload, and the generation's drain is its
+plugin close.
 
 ## Operations
 
@@ -45,7 +47,7 @@ callback is called once.
 and whether the page reaches the end. An absent file answers `data: null`.
 `readBytes` answers the whole file, refusing one over 8 MiB with
 `invalid_data`; `replaceBytes` writes at most 8 MiB in one atomic replacement.
-`write` pulls its source one chunk at a time with the same replacement rules.
+`write` pulls its source one chunk at a time, each at most 8 MiB, with the same replacement rules.
 
 `createDirectory` creates `name` and every missing parent with mode `0700` and
 answers the absolute path, for handing a work directory to a helper process.
@@ -60,7 +62,7 @@ and a byte replacement is one `replaceBytes`.
 ## Errors
 
 One `PluginFileError` with a code: `closed`, `cancelled`, `invalid_path`,
-`invalid_data`, `rejected` (a `withLock` callback failure, with its own
+`invalid_data`, `rejected` (a `withLock` or `write` source failure, with its own
 `reason`) and `unsynced` (the change is visible but its durability was not
 confirmed). `io` covers the remaining storage failures. A cancelled operation
 is `cancelled`, never `closed`.

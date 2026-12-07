@@ -1775,3 +1775,283 @@ async fn the_session_id_filter_seeks_the_named_set_instead_of_scanning_the_catal
         "the control: the activity index scans the catalog for a named set: {lines:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
+async fn postgres_catalog_and_revisioned_titles_survive_restart() {
+    use dim_app_server::storage::{MetadataError, SessionStore, Title, TitleSource};
+    let store = Store::new();
+    let config = || ServerConfig {
+        session_postgres_url_file: Some(
+            std::env::var_os("DIM_TEST_POSTGRES_URL_FILE")
+                .unwrap()
+                .into(),
+        ),
+        ..store.config()
+    };
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut ids = Vec::new();
+    let mut cwds = Vec::new();
+    for child in ["first", "second"] {
+        let cwd = store.0.join(child);
+        std::fs::create_dir(&cwd).unwrap();
+        let mut params = create(json!([]));
+        params["cwd"] = json!(cwd);
+        params["systemPrompt"] = json!("Context\0boundary");
+        let reply = client.rpc("session.create", params).await;
+        assert_ok(&reply);
+        let id = reply["result"]["sessionId"].as_str().unwrap().to_owned();
+        ids.push(id);
+        cwds.push(cwd);
+    }
+    let created = client
+        .rpc("session.catalog", json!({"sessionIds":ids}))
+        .await;
+    assert_ok(&created);
+    let initial = created["result"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["sessionId"] == ids[0])
+        .unwrap();
+    let preview = "Opening\0Ä preview";
+    super::deletion::turn(&mut client, &ids[0], preview).await;
+    let title = Title {
+        text: "İΟΣ\0%_".into(),
+        source: TitleSource::Manual,
+    };
+    let metadata = server.service::<SessionStore>().unwrap();
+    assert_eq!(metadata.metadata(&ids[0]).await.unwrap().revision, 0);
+    assert_eq!(
+        metadata
+            .set_title(&ids[0], 0, Some(title.clone()))
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        metadata.set_title(&ids[0], 0, None).await,
+        Err(MetadataError::Conflict)
+    ));
+    for query in ["i\u{307}ος\0%_", "opening\0ä", "%_"] {
+        let reply = client
+            .rpc(
+                "session.catalog",
+                json!({"sessionIds":ids,"query":query,"withPreview":true}),
+            )
+            .await;
+        assert_ok(&reply);
+        let rows = reply["result"]["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{reply}");
+        assert_eq!(rows[0]["sessionId"], ids[0]);
+        assert_eq!(rows[0]["preview"], preview);
+        assert_eq!(rows[0]["title"], title.text);
+        assert!(rows[0]["updatedAt"].as_u64().unwrap() > initial["updatedAt"].as_u64().unwrap());
+    }
+    for (method, mut query, entries, field) in [
+        (
+            "session.catalog",
+            json!({"sessionIds":ids, "limit":1}),
+            "sessions",
+            "sessionId",
+        ),
+        (
+            "session.workspace.summaries",
+            json!({"cwds":cwds, "limit":1}),
+            "workspaces",
+            "cwd",
+        ),
+    ] {
+        let first = client.rpc(method, query.clone()).await;
+        assert_ok(&first);
+        assert_eq!(first["result"][entries].as_array().unwrap().len(), 1);
+        query["cursor"] = json!(first["result"]["nextCursor"].as_str().unwrap());
+        let second = client.rpc(method, query).await;
+        assert_ok(&second);
+        assert_eq!(second["result"][entries].as_array().unwrap().len(), 1);
+        assert_ne!(
+            first["result"][entries][0][field],
+            second["result"][entries][0][field]
+        );
+        assert!(second["result"]["nextCursor"].is_null());
+    }
+    drop((metadata, client, agent));
+    server.shutdown();
+    server.join().await.unwrap();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let metadata = server.service::<SessionStore>().unwrap();
+    let restored = metadata.metadata(&ids[0]).await.unwrap();
+    assert_eq!(restored.revision, 1);
+    assert_eq!(restored.title, Some(title));
+    let restored = client
+        .rpc(
+            "session.catalog",
+            json!({"sessionIds":ids,"withPreview":true}),
+        )
+        .await;
+    assert_ok(&restored);
+    assert_eq!(restored["result"]["sessions"][0]["preview"], preview);
+    assert_eq!(metadata.set_title(&ids[0], 1, None).await.unwrap(), 2);
+    assert_eq!(metadata.metadata(&ids[0]).await.unwrap().title, None);
+    for id in &ids {
+        assert_ok(&client.rpc("session.delete", json!({"sessionId":id})).await);
+        assert!(matches!(
+            metadata.metadata(id).await,
+            Err(MetadataError::NotFound)
+        ));
+    }
+    let empty = client
+        .rpc("session.catalog", json!({"sessionIds":ids}))
+        .await;
+    assert_ok(&empty);
+    assert!(empty["result"]["sessions"].as_array().unwrap().is_empty());
+    drop((metadata, client, agent));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A PostgreSQL catalog read cancelled with `session.catalog.cancel` answers
+/// `cancelled` only after its SQL left the server; one whose connection
+/// closed stops its SQL too, and so does a cancelled `worktreeOrigins` read
+/// (session catalog §3.6, #2606). A held table lock keeps each read waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
+async fn postgres_cancelled_reads_stop_their_sql_before_answering() {
+    use dim_app_server::storage::SessionStore;
+    use tokio_util::sync::CancellationToken;
+    /// Backends other than `locker`'s waiting on a lock in a query on `table`.
+    async fn waiting(locker: &tokio_postgres::Client, table: &str) -> usize {
+        locker
+            .query(
+                "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid() \
+                 AND state = 'active' AND wait_event_type = 'Lock' AND query LIKE $1",
+                &[&format!("%{table}%")],
+            )
+            .await
+            .unwrap()
+            .len()
+    }
+    async fn until_waiting(locker: &tokio_postgres::Client, table: &str) {
+        for _ in 0..600 {
+            if waiting(locker, table).await > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no read waited on {table}");
+    }
+    let url_file = std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").unwrap();
+    let url = std::fs::read_to_string(&url_file).unwrap();
+    let store = Store::new();
+    let config = ServerConfig {
+        session_postgres_url_file: Some(url_file.into()),
+        ..store.config()
+    };
+    let (server, _agent) = launch_with_agent(Arc::new(MockTools), config).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let cwd = store.0.join("work");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut params = create(json!([]));
+    params["cwd"] = json!(cwd);
+    let reply = client.rpc("session.create", params.clone()).await;
+    assert_ok(&reply);
+    let id = reply["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(&client.rpc("session.catalog", json!({})).await);
+
+    let (locker, connection) = tokio_postgres::connect(url.trim(), tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    locker
+        .batch_execute(
+            "BEGIN; LOCK TABLE session_catalog, session_worktrees IN ACCESS EXCLUSIVE MODE",
+        )
+        .await
+        .unwrap();
+
+    // An explicit cancel answers after the SQL stopped.
+    let read = client.send("session.catalog", json!({})).await;
+    until_waiting(&locker, "session_catalog").await;
+    assert_ok(
+        &client
+            .rpc("session.catalog.cancel", json!({"requestId": read}))
+            .await,
+    );
+    let cancelled = client
+        .response_with_timeout(read, Duration::from_secs(10))
+        .await;
+    assert_eq!(
+        cancelled["error"]["data"]["appError"], "cancelled",
+        "{cancelled}"
+    );
+    assert_eq!(
+        waiting(&locker, "session_catalog").await,
+        0,
+        "the cancelled read's SQL ended before the answer"
+    );
+
+    // A closed connection stops its read's SQL.
+    let mut leaving = Client::new_version(&server, false, 3).await;
+    leaving.send("session.catalog", json!({})).await;
+    until_waiting(&locker, "session_catalog").await;
+    drop(leaving);
+    let mut stopped = false;
+    for _ in 0..200 {
+        if waiting(&locker, "session_catalog").await == 0 {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(stopped, "the closed connection's read stopped its SQL");
+
+    // A cancelled worktreeOrigins read answers after its SQL stopped.
+    let sessions = server.service::<SessionStore>().unwrap();
+    let token = CancellationToken::new();
+    let origins = tokio::spawn({
+        let sessions = sessions.clone();
+        let id = id.clone();
+        let token = token.clone();
+        async move {
+            sessions
+                .worktree_origins(
+                    &[id],
+                    Arc::new(move || {
+                        let token = token.clone();
+                        Box::pin(async move {
+                            token.cancelled().await;
+                            Ok(())
+                        })
+                    }),
+                )
+                .await
+        }
+    });
+    until_waiting(&locker, "session_worktrees").await;
+    token.cancel();
+    assert!(matches!(
+        origins.await.unwrap(),
+        Err(dim_agent_runtime::AgentError::Cancelled(_))
+    ));
+    assert_eq!(
+        waiting(&locker, "session_worktrees").await,
+        0,
+        "the cancelled origins read's SQL ended before the answer"
+    );
+
+    // Reads and writes on the same server proceed once the lock is gone.
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    assert_ok(&client.rpc("session.catalog", json!({})).await);
+    assert_ok(&client.rpc("session.create", params).await);
+    assert!(
+        sessions
+            .worktree_origins(&[id], Arc::new(|| Box::pin(std::future::pending())))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}

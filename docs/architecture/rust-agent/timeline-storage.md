@@ -7,10 +7,10 @@
 ## 1. 结构与所有权
 
 SessionStore 在进程名 `store` 下提供[仓储数据接口](../../design/resource-faces.md#52-session-rows)。
-Rust named binding 与 HostDispatch 持有同一个 owner；grant、语言、创建、分叉、删除、目录查询及
+`store` 服务由 SessionStore 的 `#[rutis::service(name = "store")]` 方法生成，Rust 与其他语言调用同一组方法（#2564）；grant、语言、创建、分叉、删除、目录查询及
 worktree 清理都调用原实现。AgentBuilder 使用的 TimelineStore 端口仍由该 owner 提供，
-同一 backend 在其 provider 创建时绑定 Session 数据面 `timelineStore`：Rust 端口与 HostDispatch 共用该 binding，读操作直接委托后端；完成观察由原 publish callback 接入 rutis 的异步事件队列。原生发布仍同步，writer 与关闭排空没有增加第二套实现。`sessionFiles`、`sessionMetadata` 和
-`worktreeAssociations` 保持各自的现有接口。
+同一 backend 在其 provider 创建时绑定 Session 数据面 `timelineStore`：Rust 端口与 HostDispatch 共用该 binding，读操作直接委托后端；完成观察由原 publish callback 接入 rutis 的异步事件队列。原生发布仍同步，writer 与关闭排空没有增加第二套实现。`sessionFiles`、`store` 和
+`store.associateWorktree` 保持各自的现有接口。
 
 `store` 是受信任插件的进程仓储接口，不按调用插件限制 Session id；它不是客户端删除或分叉工作流。
 创建由生命周期 owner 先保留准入身份、检查协议版本与配置并应用版本限制，存储准备成功后再初始化和发布，失败则回滚。
@@ -18,7 +18,7 @@ worktree 清理都调用原实现。AgentBuilder 使用的 TimelineStore 端口�
 分叉前由生命周期 owner 验证来源角色、已发布的 main 切点、批次/上下文边界和静止点，传入去掉 `initialTitle` 的来源存储配置文本；仓储保持文本字节，不追加运行时配置限制。
 创建、分叉、删除共用 native 边界的 Session id 单个正常路径分量校验，拒绝绝对路径、父目录与多级路径，在碰触存储和输出目录前返回 `invalid`。
 
-`removeWorktree` 在所有权锁内复核并把要删的规范化根登记进内存的正在删除集合，随后放锁、等待回调，回调返回后再取锁删除目录记录；登记与删除在同一个任务里结束，调用方放弃这次调用既不停止删除，也不提前清除登记。回调不在锁内，删除期间落在登记路径上、其下或其中的 Session 创建、分叉、关联、目录记录删除与再次删除都被拒绝，worktree 创建不选这样的路径，不相关路径照常放行；worktree 创建在锁内把选中的目录登记进对称的正在创建集合，删除碰到它也拒绝，创建自己的失败清除在同一把锁内把这条登记交接成正在删除；不取此锁的读取不受影响。回调失败不删除目录记录，也不留下登记。
+`removeWorktree` 在所有权锁内复核并把要删的规范化根登记进内存的正在删除集合，随后放锁、等待回调，回调返回后再取锁删除目录记录；登记与删除在同一个任务里结束，调用方放弃这次调用既不停止删除，也不提前清除登记。回调不在锁内，删除期间落在登记路径上、其下或其中的 Session 创建、分叉、关联、目录记录删除与再次删除都被拒绝，不相关路径照常放行；不取此锁的读取不受影响。回调失败不删除目录记录，也不留下登记。worktree 创建与它自己的删除在 ManagedWorktrees 的路径表里互斥，不进入这个集合。
 `removeUnregisteredDirectory` 在同一把锁内复核目录记录中没有根在该目录或其下的条目、存储中没有 Session 的 cwd 在该目录或其下，再把规范化路径登记进同一集合，放锁后运行调用方的删除（删除前只用文件系统检查复核未登记条件）；调用方放弃这次调用既不停止删除，也不提前清除登记。
 `store.catalog` 返回数据库页（数据库 sequence，行内 `closed=false`），客户端需要的 live sequence 与关闭状态仍由生命周期 owner 用 AgentIndex 补齐。原生错误分类不变：未知 Session 的 addGrant 为外键 `storage`，removeGrant 幂等成功，语言更新为 `closed`；未知协议版本仍由数据库返回 `storage`，调用方须先检查。
 
@@ -59,9 +59,9 @@ Session 创建时由 SessionScope 以 Session 名字 `timelineStore` 同时提�
 | 数据 | 编码 |
 | --- | --- |
 | 事件 | 一行一事件：分支、sequence、事件 ID、kind、正文、before 轨迹、原子批次终点 |
-| 请求内容 | `context/prepare`、`model/call` 的 `request.messages` 存为 Session 内容表中按内容寻址的列表节点，每个节点是一条消息和前一条消息节点的地址，相邻请求共用相同前缀的节点；`tools`、`system` 按内容哈希存入，每种内容一份；事件正文只保存最后一个节点的地址、列表长度与 `tools`、`system` 的编号 |
+| 请求内容 | `context/prepare`、`model/call` 的 `request.messages` 存为 Session 内容表中按内容寻址的列表节点，每个节点是一条消息和前一条消息节点的地址，相邻请求共用相同前缀的节点；`tools`、`system`、`capability_snapshot`（v60）按内容哈希存入，每种内容一份；超过 1024 字节的 `ProviderResponseOutput`（`step/model-content` 的 `data.response_output` 与 `Message.response_output`，v60）共享 `'response-output'` 内容行去重；事件正文只保存顶层引用与列表长度 |
 | 模型输出 | 同一分支同一请求连续的 `step/thinking` 或 `step/text` 合并为一个输出行：行内按顺序保存各事件的 ID、sequence、`create_at`、`tags`、`delta`，共享 `turn_id`、`request_id`。追加条件与 1 秒/4 KB 阈值以[物理编码](../../design/appserver/native-storage-format.md#持久化-json-类型)为准；合并不改变逻辑事件与批次 |
-| 读取 | 还原为原事件；一次读取（`read_segments`、`read_page`）的各页共用一个解码内容缓存，相同内容只解码一次，共享引用。缓存按内容正文计不超过 64 MiB，将超出时先清空，调用结束即释放。恢复只读取目录；导出在实际事件遍历中读取并复核所需请求正文 |
+| 读取 | 还原为原事件；一次读取（`query`、内部 `read_stored_page` 与导出 `read_range`）的各页共用一个解码内容缓存，相同内容只解码一次，共享引用。缓存按内容正文计不超过 64 MiB，将超出时先清空，调用结束即释放。恢复只读取目录；导出在实际事件遍历中读取并复核所需请求正文 |
 
 `ModelRequest` 的 `messages` 元素、`tools`、`system` 在内存中以 `Arc` 持有，序列化结果不变。
 
@@ -119,7 +119,7 @@ v36 的文本候选索引由写事务维护：`timeline_text` 记录属性与事
 | --- | --- | --- |
 | `HistoryRenderer::context(through)` | 最近有效快照的 `resume` 起的祖先链和本分支后缀；没有快照时是完整前缀 | 分页读取，页按事件计数、不与原子批次对齐，每页释放读连接；不扫描快照恢复位置之前的请求正文 |
 | `trace(sequence)` | 命中事件的物理行 | 合并行完整解码后按逻辑序号过滤；trace 只返回指定事件的轨迹 |
-| 分段读取 | 固定水位，按键 seek；内部读段可切开原子批次，`TimelineStore::read/read_segments` 的最终区间终点须为批次边界 | 每段结束释放读连接；合并行完整解码后截取，不在锁内解码无限历史 |
+| 分段读取 | 固定水位，按键 seek；导入分页（`SqliteTimelineStore::read_stored_page`）与导出内部读段按页推进，公开页读通过 `batch_end` / `batch_end_at` 与 `query` 保持批次边界 | 每段结束释放读连接；合并行完整解码后截取，不在锁内解码无限历史 |
 | 恢复 | 读取Session配置和分支目录，检查目录关系；不遍历历史事件或内容做准入校验 | 无校验缓存或释放时刷新；实际owner读取所需对象，错误由该读取返回，见[恢复读取边界](../../design/appserver/restore-validation.md) |
 
 存储服务的所有业务读取（历史、目录、校验、设置、Provider 与 Session 文件）走按需创建的只读连接，至多四个：空闲连接先被复用，全部繁忙时再创建一个，到达上限后在该连接池上休眠等待一个连接返回。连续读取复用同一连接的 SQLite 页缓存，不为每个读取片段轮换并重复填满多份缓存；目录扫描这类长读只占其中一个连接。执行中及排队的读取全部结束后关闭多出来的连接，空闲只保留一个。读取在语句开始时的最后提交上运行，不进入写连接的互斥锁。
@@ -149,7 +149,7 @@ fork 与 Session 删除在复制连接上分块提交（事件与快照每 256 �
 | `state` | 投影在 `resume` 之前的状态：`retain_from` 锚点、prompt 条目与 revision、已投递的上下文基线、已提交但未采用的输入、最新 `context/configured`、未闭合的输出与工具 |
 
 - 写入：ContextPolicy 在 completed 事实被采用后构建快照，`Timeline::save_snapshot` 等锚点发布后才写缓存；构建或保存失败只记录告警，不回滚事实、不重做模型工作。
-- 读取：`Timeline::checkpoint` 按解释器选候选，校验锚点 ID、sequence、completed 种类、游标，并按 `resume.event_id` 定位后校验 resume 位于固定祖先链和 source through 之内（按 ID 查不到时用记录的位置）；锚点事件是单个事件，按该 sequence 读一条事件查询（本分支热窗口中已有的取同一条），不从锚点读到截点，锚点位于原子批次内部时也一样；解码失败、摘要不符、越界或孤立快照一律忽略并回退完整事实重放。默认解释器有两个读取入口：`HistoryRenderer::rendered_context` 返回上下文与其渲染，校验检查点的那次渲染就是调用方使用的渲染，没有检查点时也在这里渲染一次；`HistoryRenderer::context` 只返回上下文，有检查点时渲染一次用于校验并丢弃结果，没有检查点时不渲染。两者的检查点渲染失败——或按 id 找不到 resume 事件、折叠为空——都回退完整重放（`rendered_context` 渲染该重放，`context` 不渲染）；读取必需事实的错误不被吞掉。事件查看使用 `context`；预算校验只查询最新 usage、它对应的模型调用及必要边界，匹配 provider 基线时才读取那一次旧请求。
+- 读取：SQLite 的 `latest_snapshot` 直接按 `timeline_events` 列头 `(session_id, branch_id, sequence, event_id)` 校验锚点，不解析 `e.body` JSON；`Timeline::checkpoint` 按解释器选候选，校验锚点 ID、sequence、completed 种类、游标，并按 `resume.event_id` 定位后校验 resume 位于固定祖先链和 source through 之内（按 ID 查不到时用记录的位置）；锚点事件是单个事件，按该 sequence 读一条事件查询（本分支热窗口中已有的取同一条），不从锚点读到截点，锚点位于原子批次内部时也一样；解码失败、摘要不符、越界或孤立快照一律忽略并回退完整事实重放。默认解释器有两个读取入口：`HistoryRenderer::rendered_context` 返回上下文与其渲染，校验检查点的那次渲染就是调用方使用的渲染，没有检查点时也在这里渲染一次；`HistoryRenderer::context` 只返回上下文，有检查点时渲染一次用于校验并丢弃结果，没有检查点时不渲染。两者的检查点渲染失败——或按 id 找不到 resume 事件、折叠为空——都回退完整重放（`rendered_context` 渲染该重放，`context` 不渲染）；读取必需事实的错误不被吞掉。事件查看使用 `context`；预算校验只查询最新 usage、它对应的模型调用及必要边界，匹配 provider 基线时才读取那一次旧请求。
 - 投影从 `state` 开始重放 `resume` 起的事件，并丢弃游标及其之前的条目。编码与摘要规则见[存储格式](../../design/appserver/native-storage-format.md#可丢弃恢复快照)。
 
 ### 使用方

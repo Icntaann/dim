@@ -544,6 +544,7 @@ async fn the_minimal_execution_assembly_passes_the_assembly_check() {
                 source: BranchSource::Host {
                     operation_id: "check".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -570,6 +571,7 @@ async fn a_line_carries_the_identity_entry_without_the_branch_tool() {
                 source: BranchSource::Host {
                     operation_id: "test".into(),
                 },
+                title: None,
             },
         )
         .await

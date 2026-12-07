@@ -2,7 +2,7 @@
 //! one title per Session with a revision, changed only by a revision-checked
 //! `setTitle` and announced on the Session's broadcast channel after each
 //! commit. The title never enters a Timeline.
-use super::{SessionStore, SqliteStorage};
+use super::{SessionStore, timeline::SessionBackend};
 use dim_agent_capabilities::session_broadcast::{SessionNotice, notify};
 use dim_agent_runtime::AgentError;
 use rusqlite::{
@@ -23,22 +23,29 @@ pub enum TitleSource {
     /// Set through `session.rename`.
     Manual,
 }
-impl ToSql for TitleSource {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(match self {
+impl TitleSource {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
             Self::Auto => "auto",
             Self::Manual => "manual",
         }
-        .into())
+    }
+    pub(super) fn from_stored(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "manual" => Some(Self::Manual),
+            _ => None,
+        }
+    }
+}
+impl ToSql for TitleSource {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(self.as_str().into())
     }
 }
 impl FromSql for TitleSource {
     fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        match value.as_str()? {
-            "auto" => Ok(Self::Auto),
-            "manual" => Ok(Self::Manual),
-            _ => Err(FromSqlError::InvalidType),
-        }
+        Self::from_stored(value.as_str()?).ok_or(FromSqlError::InvalidType)
     }
 }
 
@@ -83,7 +90,10 @@ impl From<SessionMetadata> for TitleFields {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// Serialized in snake case, so other languages see the codes `conflict`,
+/// `not_found` and `storage`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MetadataError {
     /// `expectedRevision` is not the current revision.
     #[error("the title revision changed")]
@@ -112,7 +122,6 @@ impl From<rusqlite::Error> for MetadataError {
 #[derive(Clone)]
 pub(super) struct Titles(Arc<TitleWriter>);
 struct TitleWriter {
-    db: Arc<SqliteStorage>,
     /// SessionStore's context, which announces commits.
     ctx: Ctx,
     /// Orders each admission against `close`.
@@ -123,9 +132,8 @@ struct TitleWriter {
     turn: tokio::sync::Mutex<()>,
 }
 impl Titles {
-    pub(super) fn new(db: Arc<SqliteStorage>, ctx: Ctx) -> Self {
+    pub(super) fn new(ctx: Ctx) -> Self {
         Self(Arc::new(TitleWriter {
-            db,
             ctx,
             admission: Mutex::new(()),
             writes: TaskTracker::new(),
@@ -146,6 +154,7 @@ impl Titles {
 impl TitleWriter {
     async fn settle(
         self: Arc<Self>,
+        backend: SessionBackend,
         session_id: String,
         expected_revision: u64,
         title: Option<Title>,
@@ -153,11 +162,23 @@ impl TitleWriter {
         let _turn = self.turn.lock().await;
         #[cfg(feature = "testing")]
         testing::pause(&session_id).await;
-        let (id, written) = (session_id.clone(), title.clone());
-        let revision = self
-            .db
-            .run(move |connection| Ok(write(connection, &id, expected_revision, written.as_ref())))
-            .await??;
+        let revision = match backend {
+            SessionBackend::Sqlite(timeline) => {
+                let (id, written) = (session_id.clone(), title.clone());
+                timeline
+                    .db
+                    .run(move |connection| {
+                        Ok(write(connection, &id, expected_revision, written.as_ref()))
+                    })
+                    .await??
+            }
+            SessionBackend::Postgres(timeline) => {
+                timeline
+                    .db
+                    .set_title(&session_id, expected_revision, title.as_ref())
+                    .await?
+            }
+        };
         let data = TitleFields::from(SessionMetadata { revision, title });
         notify(
             &self.ctx,
@@ -172,19 +193,20 @@ impl TitleWriter {
     }
 }
 
+#[rutis::service(name = "store")]
 impl SessionStore {
     /// The Session's title and revision. Never loads the Session.
-    pub async fn title(&self, session_id: &str) -> Result<SessionMetadata, MetadataError> {
-        self.metadata(session_id).await
-    }
-
     pub async fn metadata(&self, session_id: &str) -> Result<SessionMetadata, MetadataError> {
-        let id = session_id.to_owned();
-        self.titles
-            .0
-            .db
-            .run_read(move |connection| Ok(read(connection, &id)))
-            .await?
+        match &self.backend {
+            SessionBackend::Sqlite(timeline) => {
+                let id = session_id.to_owned();
+                timeline
+                    .db
+                    .run_read(move |connection| Ok(read(connection, &id)))
+                    .await?
+            }
+            SessionBackend::Postgres(timeline) => timeline.db.metadata(session_id).await,
+        }
     }
     /// Commits `title` as revision `expected_revision + 1` and announces it.
     /// The call is the handover: unless SessionStore is closing, it admits
@@ -203,9 +225,12 @@ impl SessionStore {
             if titles.writes.is_closed() {
                 Err(MetadataError::Storage("SessionStore is closing".into()))
             } else {
-                let write = titles
-                    .clone()
-                    .settle(session_id.to_owned(), expected_revision, title);
+                let write = titles.clone().settle(
+                    self.backend.clone(),
+                    session_id.to_owned(),
+                    expected_revision,
+                    title,
+                );
                 Ok(titles.writes.spawn_on(write, titles.ctx.handle()))
             }
         };
@@ -273,6 +298,8 @@ fn write(
     Ok(revision)
 }
 
+/// Holds a title write for race flow tests. Feature `testing` only;
+/// production builds have no hook.
 #[cfg(feature = "testing")]
 pub mod testing {
     use std::sync::Mutex;

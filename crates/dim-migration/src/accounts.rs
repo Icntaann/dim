@@ -4,6 +4,7 @@ use crate::{
     source::{Source, fingerprint},
 };
 use dim_agent_capabilities::file_storage::{Bytes, UpdateRequest};
+use rutis::{Ctx, host::CtxHost};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -25,10 +26,8 @@ async fn insert(
     target
         .files
         .update(
-            UpdateRequest {
-                path,
-                claim_id: None,
-            },
+            &Ctx::root().unwrap(),
+            UpdateRequest { path },
             move |current| {
                 let slot = slot.clone();
                 let id = id.clone();
@@ -65,6 +64,7 @@ async fn insert(
                     doc.insert(receipt, Value::String(digest));
                     let bytes = serde_json::to_vec_pretty(doc)
                         .map_err(|error| rejected(error.to_string()))?;
+                    *slot.lock().unwrap() = Some(Outcome::Imported);
                     Ok(Some(Bytes::new(bytes)))
                 })
             },
@@ -392,10 +392,8 @@ async fn import_mcp(
     target
         .files
         .update(
-            UpdateRequest {
-                path,
-                claim_id: None,
-            },
+            &Ctx::root().unwrap(),
+            UpdateRequest { path },
             move |current| {
                 let slot = slot.clone();
                 let id = id.clone();
@@ -443,6 +441,7 @@ async fn import_mcp(
                     doc[receipt] = Value::String(digest);
                     let bytes = serde_json::to_vec_pretty(&doc)
                         .map_err(|error| rejected(error.to_string()))?;
+                    *slot.lock().unwrap() = Some(Outcome::Imported);
                     Ok(Some(Bytes::new(bytes)))
                 })
             },

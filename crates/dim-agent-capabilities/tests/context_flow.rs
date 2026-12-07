@@ -919,6 +919,12 @@ mod digest;
 mod evidence_visibility;
 #[path = "context_flow/manual_compaction.rs"]
 mod manual_compaction;
+#[path = "context_flow/provider_output.rs"]
+mod provider_output;
+
+#[path = "context_flow/provider_route_usage.rs"]
+mod provider_route_usage;
+
 #[path = "context_flow/pinning.rs"]
 mod pinning;
 #[path = "context_flow/product_summary.rs"]
@@ -1711,16 +1717,16 @@ async fn restoring_each_preparation_handoff_settles_without_replaying_work() {
                 .iter()
                 .find(|event| matches!(event.kind, EventKind::TurnEnd(_)))
                 .unwrap();
-            let batch = store
-                .read(
-                    &TimelineKey {
-                        session_id: "restore".into(),
-                        branch_id: "main".into(),
-                    },
-                    result.sequence..=end.sequence,
-                )
-                .await
-                .unwrap();
+            let batch = dim_agent_runtime::testing::store_records(
+                store.as_ref(),
+                &TimelineKey {
+                    session_id: "restore".into(),
+                    branch_id: "main".into(),
+                },
+                result.sequence..=end.sequence,
+            )
+            .await
+            .unwrap();
             assert_eq!(batch.len(), 2);
             assert!(
                 batch.iter().all(|record| record.batch_end == end.sequence),

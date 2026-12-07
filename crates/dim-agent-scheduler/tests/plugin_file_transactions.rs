@@ -31,6 +31,7 @@ impl DynPlugin for Probe {
             tokio::spawn(async move {
                 let created = files
                     .with_lock(
+                        &Ctx::root().unwrap(),
                         dim_app_server::plugin_files::WithLock {
                             name: "scheduler/runs.json".into(),
                         },
@@ -46,6 +47,7 @@ impl DynPlugin for Probe {
                     .await;
                 let read = files
                     .with_lock(
+                        &Ctx::root().unwrap(),
                         dim_app_server::plugin_files::WithLock {
                             name: "scheduler/runs.json".into(),
                         },
@@ -61,6 +63,7 @@ impl DynPlugin for Probe {
                     .await;
                 let refused = files
                     .with_lock(
+                        &Ctx::root().unwrap(),
                         dim_app_server::plugin_files::WithLock {
                             name: "scheduler/invalid.json".into(),
                         },
