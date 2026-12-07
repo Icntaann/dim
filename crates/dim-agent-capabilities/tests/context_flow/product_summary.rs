@@ -57,9 +57,13 @@ async fn projected(session: &dim_agent_runtime::Session, branch: &str) -> Vec<Me
 
 /// Asks the branch to compact and waits for that command's fact.
 async fn compact_now(session: &dim_agent_runtime::Session) -> (u64, Vec<Arc<AgentEvent>>) {
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap(),
+    )
+    .unwrap();
     let events = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = match chain_events(session, "main", ..).await {
@@ -536,9 +540,13 @@ async fn every_summary_request_fits_the_window_for_cjk_history() {
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap(),
+    )
+    .unwrap();
     let events = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(&session, "main", ..).await.unwrap();
@@ -910,9 +918,13 @@ async fn compact_first_turn(session: &dim_agent_runtime::Session) -> Vec<Arc<Age
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap(),
+    )
+    .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(session, "main", ..).await.unwrap();
@@ -1573,7 +1585,8 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
         )
         .await;
         let adopted = session
-            .get::<PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
             .unwrap()
             .unwrap()
             .configuration
@@ -1618,7 +1631,10 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
             .unwrap(),
         });
         dim_agent_capabilities::prompt::configure_loaded(
-            session.service::<Prompt>("main").unwrap(),
+            session
+                .line("main")
+                .and_then(|owner| owner.service::<Prompt>())
+                .unwrap(),
             Some(selected.clone()),
             Vec::new(),
         )
@@ -1630,7 +1646,8 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
             .unwrap();
         session.idle("main").await.unwrap();
         let usage = session
-            .service::<ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await
@@ -1973,7 +1990,8 @@ async fn a_stored_allowance_from_before_the_rule_is_repaired_at_the_request() {
     );
 
     let adopted = session
-        .get::<PromptSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.get::<PromptSnapshot>())
         .unwrap()
         .unwrap()
         .configuration
@@ -2006,7 +2024,8 @@ fn startup_selection(adopted: ModelSelection, auto_compact_window: u64) -> Model
 fn adopted_selection(session: &dim_agent_runtime::Session) -> ModelSelection {
     use dim_agent_capabilities::prompt_state::PromptSnapshot;
     let adopted = session
-        .get::<PromptSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.get::<PromptSnapshot>())
         .unwrap()
         .unwrap()
         .configuration
@@ -2059,7 +2078,8 @@ async fn a_startup_window_at_a_fifth_of_the_window_compacts_instead_of_drifting(
     .await;
     dim_agent_capabilities::prompt::configure_loaded(
         session
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
             .unwrap(),
         Some(startup_selection(
             adopted_selection(&session),
@@ -2137,7 +2157,8 @@ async fn a_startup_window_scales_the_retained_tail_and_the_next_attempt() {
     .await;
     dim_agent_capabilities::prompt::configure_loaded(
         session
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
             .unwrap(),
         Some(startup_selection(
             adopted_selection(&session),
@@ -2217,7 +2238,8 @@ async fn the_regrowth_share_debounces_compactions_at_a_narrow_window() {
     .await;
     dim_agent_capabilities::prompt::configure_loaded(
         session
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
             .unwrap(),
         Some(startup_selection(
             adopted_selection(&session),
@@ -2287,7 +2309,8 @@ async fn the_summary_target_scales_with_the_compaction_budget() {
     }
     dim_agent_capabilities::prompt::configure_loaded(
         session
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
             .unwrap(),
         Some(startup_selection(adopted_selection(&session), 2_000)),
         Vec::new(),
@@ -2377,7 +2400,8 @@ async fn repeated_compaction_at_the_minimum_window_stays_on_time() {
     .await;
     dim_agent_capabilities::prompt::configure_loaded(
         session
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
             .unwrap(),
         Some(startup_selection(
             adopted_selection(&session),
@@ -2484,7 +2508,8 @@ async fn invariance_session(
     if let Some(window) = window {
         dim_agent_capabilities::prompt::configure_loaded(
             session
-                .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
                 .unwrap(),
             Some(startup_selection(adopted_selection(&session), window)),
             Vec::new(),

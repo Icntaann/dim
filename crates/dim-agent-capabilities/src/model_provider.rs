@@ -136,8 +136,8 @@ impl ModelProvider {
                     Box::new(facts)
                 });
                 tracing::error!(
-                    session_id = %self.lifecycle.session_id(),
-                    branch_id = %self.lifecycle.branch_id(),
+                    session_id = %self.lifecycle.identity().session_id,
+                    branch_id = %self.lifecycle.identity().branch_id,
                     turn_id = %turn_id,
                     request_id = %request_id,
                     provider_id = %provider_id,
@@ -489,8 +489,8 @@ impl ModelProvider {
     ) -> dim_agent_runtime::Result<()> {
         let span = tracing::info_span!(
             "model.invoke",
-            session_id = %self.lifecycle.session_id(),
-            branch_id = %self.lifecycle.branch_id(),
+            session_id = %self.lifecycle.identity().session_id,
+            branch_id = %self.lifecycle.identity().branch_id,
             turn_id = %call.turn_id,
             request_id = %call.request_id,
             outcome = tracing::field::Empty,
@@ -831,7 +831,7 @@ impl DynPlugin for ModelProviderPlugin {
                                         .and_then(|result| result);
                                 if let Err(error) = result {
                                     worker.errors.lock().unwrap().push(error.clone());
-                                    failures.fail(error);
+                                    failures.fail(error.into());
                                 }
                             });
                             Ok(())

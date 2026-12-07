@@ -15,7 +15,8 @@ pub(crate) async fn respond(
     decision: ApprovalDecision,
 ) -> Result<(), RpcError> {
     let approval = session
-        .service::<Approval>(branch_id)
+        .line(branch_id)
+        .and_then(|owner| owner.service::<Approval>())
         .map_err(|error| match error {
             AgentError::UnknownBranch(_) => RpcError::invalid("Approval branch does not exist"),
             AgentError::BranchEnded(_) => RpcError::invalid("Approval branch has ended"),
@@ -40,7 +41,10 @@ pub(crate) fn replay(
 ) {
     for entry in lines(session).unwrap_or_default() {
         let id = entry.id;
-        if let Ok(approval) = session.service::<Approval>(&id) {
+        if let Ok(approval) = session
+            .line(&id)
+            .and_then(|owner| owner.service::<Approval>())
+        {
             approval.replay(|request, tool| notify(&id, request, tool));
         }
     }

@@ -2605,7 +2605,10 @@ async fn node_object_faces_use_session_and_branch_owners_across_the_bridge() {
         }
     };
     session.idle("main").await.unwrap();
-    let background = session.service::<BackgroundExec>("main").unwrap();
+    let background = session
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while background.output(task.clone()).await.unwrap() != "bridge-output" {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3168,10 +3171,9 @@ async fn finished_exec_pages_cover_tails_ended_lines_and_sparse_rows() {
             .into(),
         )
         .unwrap();
-    let mut published = timeline.watch();
     settled(
         "the orphan end publishes",
-        published.wait_for(|(sequence, closed)| *sequence >= orphan.sequence || *closed),
+        timeline.published(orphan.sequence),
     )
     .await
     .unwrap();

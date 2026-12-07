@@ -110,11 +110,15 @@ impl rutis::host::DynPlugin for ProbePlugin {
                 },
             )?;
             let probe = self.0.clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "approval-test-gate",
-                &["input/message", "step/tool-call", "permission/changed"],
-                move |event| {
+                "approval-test-gate".to_owned(),
+                vec![
+                    "input/message".to_owned(),
+                    "step/tool-call".to_owned(),
+                    "permission/changed".to_owned(),
+                ],
+                Arc::new(move |event| {
                     let gate = match &event.kind {
                         EventKind::InputMessage(data) => matches!(
                             data.user.as_ref().map(|user| user.content.as_slice()),
@@ -164,7 +168,7 @@ impl rutis::host::DynPlugin for ProbePlugin {
                         }
                         Ok(())
                     })
-                },
+                }),
             )?;
             Ok(rutis::host::Effect::Done)
         })
@@ -711,7 +715,8 @@ async fn a_policy_change_ends_pending_questions_for_every_attached_client() {
             request_id
         );
         session
-            .service::<dim_agent_capabilities::permission::Permission>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>())
             .unwrap()
             .update(
                 0,
@@ -760,7 +765,8 @@ async fn a_policy_change_ends_pending_questions_for_every_attached_client() {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             session
-                .service::<Approval>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<Approval>())
                 .unwrap()
                 .respond(request_id.as_str().unwrap(), ApprovalDecision::Allow)
                 .await,
@@ -793,7 +799,8 @@ async fn automatic_permission_settlement_cannot_overtake_a_committed_denial() {
         let request_id = request_v2(&mut owner, &session).await;
         *probe.deny_on_policy_change.lock().unwrap() = Some(request_id.as_str().unwrap().into());
         let permission = session
-            .service::<dim_agent_capabilities::permission::Permission>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>())
             .unwrap();
         let update = tokio::spawn(async move {
             permission
@@ -807,7 +814,8 @@ async fn automatic_permission_settlement_cannot_overtake_a_committed_denial() {
         wait_events(&session, "approval/respond", 1).await;
         assert_eq!(
             session
-                .get::<dim_agent_capabilities::permission::PermissionState>("main")
+                .line("main")
+                .map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>())
                 .unwrap()
                 .unwrap()
                 .policy
@@ -977,7 +985,10 @@ async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
         let probe = Arc::new(Probe::default());
         let (server, session, mut client, _) =
             setup_store(false, probe.clone(), 3, store.clone()).await;
-        let approval = session.service::<Approval>("main").unwrap();
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
         let admission = tokio::spawn(async move {
             approval
                 .admit(
@@ -1003,7 +1014,8 @@ async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
         let (release, gate) = std::sync::mpsc::channel();
         *probe.cancel_gate.lock().unwrap() = Some(gate);
         let permission = session
-            .service::<dim_agent_capabilities::permission::Permission>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>())
             .unwrap();
         permission
             .update(
@@ -1267,7 +1279,10 @@ async fn dispatcher_failure_releases_an_accepted_response_waiter() {
             .await;
         wait_events(&session, "approval/respond", 1).await;
         probe.dispatcher.lock().unwrap().as_ref().unwrap().fail(
-            dim_agent_runtime::AgentError::fault("approval test", "dispatch failed"),
+            dim_agent_runtime::SessionFault::from(dim_agent_runtime::AgentError::fault(
+                "approval test",
+                "dispatch failed",
+            )),
         );
         probe.release.notify_one();
         assert!(client.response(response).await.get("error").is_some());

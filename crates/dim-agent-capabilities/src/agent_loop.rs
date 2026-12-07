@@ -422,7 +422,7 @@ impl AgentLoop {
                 .map_err(|panic| AgentError::fault("Loop", dim_agent_runtime::panic_message(panic)))
                 .and_then(|result| result);
             if let Err(error) = result {
-                owner.dispatcher.fail(error);
+                owner.dispatcher.fail(error.into());
             }
         });
     }
@@ -1387,11 +1387,11 @@ impl AgentLoop {
                     owner.dispatcher.fail(AgentError::fault(
                         "Loop",
                         dim_agent_runtime::panic_message(panic),
-                    ));
+                    ).into());
                     return;
                 }
             };
-            let submitted = (|| {
+            let submitted: std::result::Result<(), AgentError> = (|| {
                 let mut slot = owner.turn.lock().unwrap();
                 let Some(turn) = slot
                     .as_mut()
@@ -1454,7 +1454,9 @@ impl AgentLoop {
                 Ok(())
             })();
             if let Err(error) = submitted {
-                owner.dispatcher.fail(error);
+                owner
+                    .dispatcher
+                    .fail(dim_agent_runtime::SessionFault::from(error));
             }
         });
         result_cancel
@@ -2022,8 +2024,8 @@ impl DynPlugin for LoopPlugin {
                 history,
                 preparation: ctx.require_at(&self.preparation)?,
                 guide,
-                branch: lifecycle.branch_id().clone(),
-                session_id: lifecycle.session_id().clone(),
+                branch: lifecycle.identity().branch_id,
+                session_id: lifecycle.identity().session_id,
                 policy,
                 tasks: TaskTracker::new(),
                 lifecycle: ctx.cancellation_token(),

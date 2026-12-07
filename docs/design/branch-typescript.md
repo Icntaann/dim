@@ -48,9 +48,9 @@ every instance of that group; a row gets the nearest enclosing instance. Its met
 | --- | --- | --- | --- |
 | `timelineTree` | `session` | `TimelineTree` | `directory()`, `line(id)`, `read(line, query)`, `create({parent, at, options, open}, cancelled)`, `end(id, source, finalMessage)`, `setDefault(id, source)`, `pageEnd(id, after, limit, through)`, `batchEnd(id, sequence)`, `display(id)`, `endCommitted(id)`, `adoptedConfiguration(id, through)` |
 | `branchLine` | `branch` | `BranchLine` | `view()` → `{role, parent, ending, cursors}` |
-| `dispatcher` | `branch` | `Dispatcher` | `consume(name, keys, rebuild, handler)`, `listen(name, keys, handler)`, `committed()`, `notify()`, `sequence()`, `changed()` |
-| `branchLifecycle` | `branch` | `BranchLifecycle` | `activated()`, `closing()` |
-| `timeline` | `branch` | `Timeline` | `append({type, name, data, tags?})` → the committed event; `query(query)` (the one bounded read, `include_publishing` for the branch's not-yet-published facts), `ancestors()`, `sequence()`, `committed()`, `hasPending()` |
+| `dispatcher` | `branch` | `Dispatcher` | `consume(name, keys, rebuild, handler)`, `listen(name, keys, handler)`, `committed()`, `sequence()`, `fail(fault)`, `notify()`, `dispatch()`, `reached(sequence)` |
+| `branchLifecycle` | `branch` | `BranchLifecycle` | `activated()`, `closing()`, `phase()`, `identity()`, `endedCommitted()`, `isEnded()` |
+| `timeline` | `branch` | `Timeline` | `branchId()`, `ancestors()`, `append({type, name, data, tags?})`, `appendWithCreateAt(draft, createAt)`, `sequence()`, `committed()`, `hasPending()`, `failure()`, `bound(through)`, `query(query)` (the one bounded read, `include_publishing` for the branch's not-yet-published facts), `batchEnd(sequence)`, `batchEndAt(sequence)`, `segments(through)`, `saveSnapshot(snapshot)`, `publicationState()`, `published(sequence)` |
 | `timelineContext` | `branch` | `TimelineContext` | `identity()` → `{sessionId, branchId}` |
 
 The data methods were added for this purpose; the existing ones that return handles or take Rust
@@ -62,17 +62,23 @@ closures stay as they are for Rust callers:
   event page ends on an atomic batch boundary so the next one can start there. A line's own input
   is `timelineContext.input`, not the tree's. `create` takes the caller's cancellation explicitly
   (§Cancellation); `end` is [timeline branches](timeline-branches.md#10-ending-a-line).
-- `Dispatcher::listen` is `subscribe` in data form. Its `&Ctx` parameter is the calling row's
-  context, so the subscription belongs to that row and ends when it unloads or restarts. The
-  handler receives the committed event by value; its throw or rejection is the subscriber's handler
-  failure and follows the native Dispatcher failure path.
-- `Dispatcher::committed`, `local` and `history` are the Timeline's committed reads for the
-  subscription's rebuild (§Subscription).
-- `Dispatcher::notify`, `sequence` and `changed` expose native dispatch progress/wakeup helpers; they do not replace ordered `listen` delivery.
-- `timelineContext.identity()` returns the branch's Session and branch ids as data.
+- `Dispatcher::listen` registers an ordered fact listener on the calling row's `&Ctx`, so the
+  subscription belongs to that row and ends when it unloads or restarts. Rust and other languages
+  call the same `consume` and `listen` operations. The handler receives the committed event by
+  value; its throw or rejection is the subscriber's handler failure and follows the native
+  Dispatcher failure path.
+- `Dispatcher::committed` gives the branch's committed cutoff for a subscription's rebuild
+  (§Subscription), read through `timeline.query`.
+- `Dispatcher::fail`, `notify`, `sequence`, `dispatch`, and `reached` expose native dispatch
+  progress and failure reporting; they do not replace ordered `listen`/`consume` delivery.
+- `timelineContext.identity()` returns the branch's Session and branch ids as data (and
+  `branchLifecycle.identity()` serves the same ids during branch assembly before `timelineContext`
+  is mounted).
 - `Timeline` is exported as the branch Timeline native capabilities use. The generator exports every
-  public `&self` method that crosses languages: `append`, `ancestors`, `sequence`, `committed` and
-  `hasPending`; `before`, snapshots and the generic reads do not cross. `close` is crate-private:
+  public `&self` method that crosses languages (`branchId`, `ancestors`, `append`,
+  `appendWithCreateAt`, `sequence`, `committed`, `hasPending`, `failure`, `bound`, `query`,
+  `batchEnd`, `batchEndAt`, `segments`, `saveSnapshot`, `publicationState`, and `published`);
+  `before` and Rust-only callback helpers stay native. `close` is crate-private:
   closing a branch's Timeline is part of the branch close that its TimelineTree settles in order
   (principles §2), and a part that closed it directly left the branch's Session unable to close.
   `append` takes an

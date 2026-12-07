@@ -356,9 +356,13 @@ async fn manual_cut_points_keep_the_physical_scale_under_a_narrow_window() {
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap(),
+    )
+    .unwrap();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     let result = result_for(&events, command).unwrap();
     let ContextCompactionResult::Completed { diagnostics, .. } = &result.outcome else {
@@ -465,7 +469,10 @@ async fn steers_wait_for_compaction_and_explicit_interrupts_still_cancel() {
         strategy.hold.store(true, Ordering::SeqCst);
         if trigger == CompactionTrigger::Manual {
             dim_agent_capabilities::agent_loop::compact(
-                &session.service::<AgentLoop>("main").unwrap(),
+                &session
+                    .line("main")
+                    .and_then(|owner| owner.service::<AgentLoop>())
+                    .unwrap(),
             )
             .unwrap();
         } else {
@@ -709,9 +716,13 @@ async fn a_manual_compaction_with_no_turn_writes_only_its_facts() {
         .await
         .unwrap();
     turns(&session, &[first().as_str(), "second", "third"]).await;
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap(),
+    )
+    .unwrap();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     let after: Vec<_> = events
         .iter()
@@ -807,9 +818,13 @@ async fn a_checkpointed_step_renders_its_context_once() {
         .await
         .unwrap();
     turns(&session, &[first().as_str(), "second", "third"]).await;
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap(),
+    )
+    .unwrap();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     assert!(matches!(
         result_for(&events, command).unwrap().outcome,
@@ -846,9 +861,13 @@ async fn a_checkpointed_step_renders_its_context_once() {
     let checkpoint = (default.decode_checkpoint)(&snapshot, anchor).unwrap();
     store.context_pages.lock().unwrap().clear();
     RENDERS.store(0, Ordering::SeqCst);
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap(),
+    )
+    .unwrap();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     assert!(result_for(&events, command).is_some());
     assert!(
@@ -918,7 +937,10 @@ async fn a_manual_compaction_keeps_at_most_the_latest_turn() {
             .unwrap();
         turns(&session, &[first().as_str(), latest.as_str()]).await;
         let command = dim_agent_capabilities::agent_loop::compact(
-            &session.service::<AgentLoop>("main").unwrap(),
+            &session
+                .line("main")
+                .and_then(|owner| owner.service::<AgentLoop>())
+                .unwrap(),
         )
         .unwrap();
         let events = until(&session, |events| result_for(events, command).is_some()).await;
@@ -972,9 +994,13 @@ async fn a_manual_compaction_inside_a_turn_runs_at_the_next_step_boundary() {
         .await
         .unwrap();
     model.entered.notified().await;
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap(),
+    )
+    .unwrap();
     let mut dispatch = session.dispatch_watch("main").unwrap();
     while dispatch.borrow().sequence < command {
         dispatch.changed().await.unwrap();
@@ -1123,7 +1149,7 @@ impl DynPlugin for OpeningReads {
                 .await?;
                 return Ok(Effect::Done);
             }
-            if identity.branch_id() != "main" {
+            if identity.identity().branch_id != "main" {
                 timeline_events(&timeline, TimelineQueryScope::Chain, ..=0).await?;
                 let (context, reads) = TASK_READS
                     .scope(Default::default(), async {
@@ -1196,9 +1222,13 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
         .await
         .unwrap();
     turns(&session, &[first().as_str(), "second", "third"]).await;
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap(),
+    )
+    .unwrap();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     let fact = events.last().unwrap().sequence;
     let messages = projected(&session, "main").await;
@@ -1346,9 +1376,13 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
             .collect::<Vec<_>>(),
         messages
     );
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap(),
+    )
+    .unwrap();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     assert!(matches!(
         &result_for(&events, command).unwrap().outcome,
@@ -1410,7 +1444,10 @@ async fn an_interrupt_cancels_a_running_step_and_a_pending_command() {
         .unwrap();
     turns(&session, &[first().as_str(), "second", "third"]).await;
     strategy.hold.store(true, Ordering::SeqCst);
-    let loop_service = session.service::<AgentLoop>("main").unwrap();
+    let loop_service = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap();
     let command = dim_agent_capabilities::agent_loop::compact(&loop_service).unwrap();
     strategy.entered.notified().await;
     session.interrupt("main", "user stop".into()).unwrap();
@@ -1472,9 +1509,13 @@ async fn a_reload_during_a_step_settles_it_without_another_strategy_call() {
     turns(&session, &[first().as_str(), "second", "third"]).await;
     let before = projected(&session, "main").await;
     strategy.hold.store(true, Ordering::SeqCst);
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap(),
+    )
+    .unwrap();
     strategy.entered.notified().await;
     let view = reload.0.lock().unwrap().last().cloned().unwrap();
     view.restart().await.unwrap();
@@ -1492,9 +1533,13 @@ async fn a_reload_during_a_step_settles_it_without_another_strategy_call() {
     );
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(strategy.calls.load(Ordering::SeqCst), 1);
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap(),
+    )
+    .unwrap();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     assert!(matches!(
         result_for(&events, command).unwrap().outcome,
@@ -1532,9 +1577,13 @@ async fn a_failed_manual_compaction_lets_the_turn_continue_and_recovery_compacts
         .await
         .unwrap();
     model.entered.notified().await;
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap(),
+    )
+    .unwrap();
     let mut dispatch = session.dispatch_watch("main").unwrap();
     while dispatch.borrow().sequence < command {
         dispatch.changed().await.unwrap();
@@ -1649,7 +1698,10 @@ async fn repeated_and_concurrent_requests_join_the_outstanding_command() {
         .unwrap();
     turns(&session, &[first().as_str(), "second", "third"]).await;
     let before = session.sequence("main").unwrap();
-    let loop_service = session.service::<AgentLoop>("main").unwrap();
+    let loop_service = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap();
     strategy.hold.store(true, Ordering::SeqCst);
     let concurrent: Vec<_> = (0..4)
         .map(|_| {
@@ -1724,9 +1776,13 @@ async fn a_second_command_consumed_while_one_is_outstanding_is_skipped() {
         .unwrap();
     turns(&session, &[first().as_str(), "second", "third"]).await;
     strategy.hold.store(true, Ordering::SeqCst);
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap(),
+    )
+    .unwrap();
     strategy.entered.notified().await;
     let raw = timeline
         .get()

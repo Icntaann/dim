@@ -326,11 +326,32 @@ const sessionId: string = session.sessionId;
 const restored: boolean = session.restored;
 const config: SessionConfig = session.config;
 const published: boolean = await branch.sessionLifecycle.activated();
-const held = await branch.sessionLifecycle.hold();
-const released: boolean = held === null ? false : await branch.sessionLifecycle.release(held);
-void sessionId; void restored; void config; void published; void released;
-// @ts-expect-error a hold is the id the row releases, not an object.
-const handle: { release(): void } = await branch.sessionLifecycle.hold();
+const keptValue: { kept: number } = await branch.sessionScope.keep(async () => ({ kept: 1 }));
+const keptVoid: null = await branch.sessionScope.keep(async () => {});
+const keptSync: number = await branch.sessionScope.keep(() => 42);
+const keptSyncVoid: null = await branch.sessionScope.keep(() => {});
+const faultWatch: number | bigint = await branch.sessionLifecycle.observeFault(() => {});
+const faultReleased: boolean = await branch.sessionLifecycle.release(faultWatch);
+const storeHead: number | bigint = await branch.timelineStore.head({ sessionId: sessionId, branchId: 'main' });
+const storeSnap: import('dimcode/plugin').TimelineRecoverySnapshot | null = await branch.timelineStore.latestSnapshot({
+  sessionId: sessionId, branchId: 'main', through: storeHead, interpreter: 'sdk',
+});
+const routedStoreHead: number | bigint = await branch.sessionScope.call({
+  service: 'timelineStore', method: 'head', args: [{ sessionId: sessionId, branchId: 'main' }],
+});
+void sessionId; void restored; void config; void published;
+void keptValue; void keptVoid; void keptSync; void keptSyncVoid;
+void faultReleased; void storeSnap; void routedStoreHead;
+// @ts-expect-error sessionLifecycle.hold was replaced by sessionScope.keep(work).
+void branch.sessionLifecycle.hold();
+// @ts-expect-error sessionScope.hold does not exist; use keep(work).
+void branch.sessionScope.hold();
+// @ts-expect-error keep work returns BridgeJsonValue or void, not a Date.
+void branch.sessionScope.keep(async () => new Date());
+// @ts-expect-error keep sync work returns BridgeJsonValue or void, not a Date.
+void branch.sessionScope.keep(() => new Date());
+// @ts-expect-error timelineStore.commits carries a listener and is not routable.
+void branch.sessionScope.call({ service: 'timelineStore', method: 'commits', args: [{ sessionId: sessionId }, () => {}] });
 const cancelled = () => new Promise<void>(() => {});
 void branch.dispatcher.listen('counter', ['input/message'], async event => {
   const sequence: number | bigint = event.sequence;
@@ -341,6 +362,12 @@ void branch.dispatcher.consume('counter', ['input/message'],
   async () => 1n,
   async event => { void (event.sequence as number | bigint) });
 const cutoff: number | bigint = await branch.dispatcher.committed();
+const dispatchState: { sequence: number | bigint; failure?: unknown } = await branch.dispatcher.dispatch();
+const reached: Promise<void> = branch.dispatcher.reached(cutoff);
+const failedDispatch: Promise<void> = branch.dispatcher.fail({ closed: 'branch closed' });
+void [dispatchState, reached, failedDispatch];
+// @ts-expect-error dispatcher.changed was replaced by dispatch() and reached().
+void branch.dispatcher.changed();
 const own: Awaited<ReturnType<Services['timeline']['query']>> = await branch.timeline.query({
   scope: 'branch', include_publishing: true, through: cutoff,
   query: { select: { kind: 'fields', fields: ['id', 'kind'] } },

@@ -226,7 +226,6 @@ impl Approval {
         pinned: Option<LegacyAlias>,
     ) -> Result<(), HostError> {
         let mut policies = self.policy.subscribe();
-        let mut dispatched = self.dispatcher.watch();
         let admission = self
             .permission
             .admit_decision_pinned(&call.call, &call.source, risk, &cancel, &pinned)
@@ -307,12 +306,10 @@ impl Approval {
             unreachable!("before transforms keep the event key");
         };
         let response = async {
-            let mut publication = self.timeline.watch();
-            let arrived = publication.wait_for(|&(head, closed)| head >= event.sequence || closed);
             tokio::select! {
                 answer = &mut received => return answer,
-                published = arrived => {
-                    if published.is_ok_and(|head| head.0 >= event.sequence) {
+                published = self.timeline.published(event.sequence) => {
+                    if published.is_ok() {
                         self.attention.changed();
                     }
                 }
@@ -341,18 +338,11 @@ impl Approval {
                             HostError::Cancelled(CAPABILITY_RELOADING.into())
                         })?;
                     }
-                    let through = loop {
-                        let state = dispatched.borrow_and_update().clone();
-                        if let Some(error) = state.failure {
-                            return Err(HostError::failed(error.to_string()));
-                        }
-                        if state.sequence >= self.timeline.committed() {
-                            break state.sequence;
-                        }
-                        dispatched.changed().await.map_err(|_| {
-                            HostError::Cancelled(CAPABILITY_RELOADING.into())
-                        })?;
-                    };
+                    let through = self.timeline.committed();
+                    self.dispatcher
+                        .reached(through)
+                        .await
+                        .map_err(|fault| HostError::failed(AgentError::from(fault).to_string()))?;
                     self.permission
                         .decide_pinned(&checked, risk, &cancel, &pinned)
                         .await
@@ -377,8 +367,8 @@ impl Approval {
                             reason,
                         }).into(),
                         |event| {
-                            if let Some(error) = self.dispatcher.failure() {
-                                return Err(error);
+                            if let Some(fault) = self.dispatcher.dispatch().failure {
+                                return Err(fault.into());
                             }
                             if through + 1 != event.sequence
                                 || settle(
@@ -401,34 +391,20 @@ impl Approval {
                     self.attention.changed();
                     let terminal = committed.map_err(|error| HostError::failed(error.to_string()))?;
                     pending.disarm();
-                    let mut published = self.timeline.watch();
-                    loop {
-                        if let Some(error) = self
-                            .timeline
-                            .failure()
-                            .or_else(|| self.dispatcher.failure())
-                        {
-                            return Err(HostError::failed(error.to_string()));
-                        }
-                        let (sequence, closed) = *published.borrow_and_update();
-                        if sequence >= terminal.sequence {
-                            break;
-                        }
-                        if closed {
-                            return Err(HostError::Cancelled(CAPABILITY_RELOADING.into()));
-                        }
-                        tokio::select! {
-                            _ = cancel.cancelled() =>
-                                return Err(HostError::Cancelled(CANCELLED.into())),
-                            changed = published.changed() => {
-                                changed.map_err(|_| {
-                                    HostError::Cancelled(CAPABILITY_RELOADING.into())
-                                })?;
-                            }
-                            changed = dispatched.changed() => {
-                                changed.map_err(|_| {
-                                    HostError::Cancelled(CAPABILITY_RELOADING.into())
-                                })?;
+                    tokio::select! {
+                        _ = cancel.cancelled() =>
+                            return Err(HostError::Cancelled(CANCELLED.into())),
+                        settled = self.timeline.published(terminal.sequence) => {
+                            if let Err(fault) = settled {
+                                let error = self
+                                    .timeline
+                                    .failure()
+                                    .map(AgentError::from)
+                                    .or_else(|| {
+                                        self.dispatcher.dispatch().failure.map(AgentError::from)
+                                    })
+                                    .unwrap_or_else(|| AgentError::from(fault));
+                                return Err(HostError::failed(error.to_string()));
                             }
                         }
                     }
@@ -778,7 +754,10 @@ impl DynPlugin for ApprovalPlugin {
             let policy = ctx.require_at(&self.policy)?;
             let metas = Arc::new(StateCell::new(ApprovalToolMetas::default()));
             let service = Arc::new(Approval {
-                attention: AttentionSource::new(ctx, &ctx.require_at(&self.identity)?.session_id()),
+                attention: AttentionSource::new(
+                    ctx,
+                    &ctx.require_at(&self.identity)?.identity().session_id,
+                ),
                 timeline,
                 dispatcher: dispatcher.clone(),
                 permission,

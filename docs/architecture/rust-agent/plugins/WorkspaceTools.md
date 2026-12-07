@@ -716,10 +716,10 @@ releases no lock across a read: the page opens the registered file itself.
 | --- | --- |
 | `B:Dispatcher` | Replay commands, then consume command ends and interrupts in dispatch order. |
 | `B:Timeline` | Commit ends/notices, recovered ones included. |
-| `B:BranchLifecycle` | This branch's phase, and its `session_id`/`branch_id` for Rust-only reads. |
+| `B:BranchLifecycle` | This branch's phase, and its identity as one value (`identity()` carries `session_id` and `branch_id`). |
 | `P:HostPlatform` | Read retained task output and stop a running task. |
 | `S:GuideEntries` | Register the exec notification's entry for this branch, until this part unloads. |
-| `S:SessionLifecycle` | `hold()`: each running task holds the Session, so an idle unload waits for it. |
+| `S:SessionScope` | `keep()`: each running task holds the Session from before `exec/started` until its `exec/ended` settles. |
 
 ### Events and lifetime
 

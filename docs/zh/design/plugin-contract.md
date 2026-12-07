@@ -101,11 +101,11 @@ process (root)                 process parts: storage, catalogs, connections, Ag
 | `eventHub` | 进程 | EventHub | 已设计，未实现 | 生产方声明来源并发布事件；EventHub 经 Agents 的 `sessions` 把它投递给订阅了的 Session ([EventHub](plugins/EventHub.md)) |
 | `collaborationMembers` | 进程 | Collaboration | 提案 | [ExternalAgent 成员注册需求](plugins/ExternalAgent.md#92-collaboration-成员提供方) |
 | `timelineTree` | `session` | TimelineTree | 是 | 按分支 id 的 `input`、`create`、`list`、`info` |
-| `sessionScope` | `session` | SessionScope | 是 | `describe()`：`{sessionId, restored, config, agent}`（身份、是否恢复、创建配置、所属 Agent） |
-| `sessionLifecycle` | `session` | SessionScope | 是 | `activated`、`closing`、`unloading`、`hold`、`release`：hold 是调用方的行拥有的 id，由 `release(id)` 或该行卸载结束。`reportFault` 上报故障，`failure` 读取当前故障，`observeFault` 订阅。调用 `release(id)` 或卸载该行会结束订阅。 |
-| `timeline` | `branch` | BranchScope | 是，`before` 除外 | `append`、已发布序号与事件查询（§5.4）；查询随其声明到达其他语言 |
-| `dispatcher` | `branch` | BranchScope | 是，`consume`、`listen` 和读取；它们的 Rust 形式就是同一个 `consume`，以及仅限 Rust 的 `subscribe` | 有序消费（§5.2） |
-| `branchLifecycle` | `branch` | BranchScope | 是 | `activated`、`closing`。开场回执仅限 Rust：分支私有的 `BranchOpening` 键不是服务名。 |
+| `sessionScope` | `session` | SessionScope | 是 | `sessionId()`、`phase()`、`describe()`（`{sessionId, restored, config, agent}`：身份、是否恢复、创建配置、所属 Agent）、`reportFault(fault)`、`keep(work)`（在 `work` 运行期间保持 Session 不被空闲释放；关闭或已决定空闲释放时直接返回 `Closed` 而不调用 `work`；在返回、报错、panic、桥接调用被中断或调用方行卸载时释放；Node JS 运行时不取消出站 Promise，因此存活的 Node 行靠 `work` 结算、断连或行卸载结束持有）、`call`、`lineCall` |
+| `sessionLifecycle` | `session` | SessionScope | 是 | `activated`、`closing`、`unloading`、`reportFault`、`failure`、`observeFault`、`release`：`unloading()` 表示 Session 正因空闲释放而非业务关闭离开；`reportFault` 上报故障，`failure` 读取当前故障，`observeFault` 订阅，调用 `release(id)` 或卸载该行会结束该故障订阅。 |
+| `timeline` | `branch` | BranchScope | 是，`before` 除外 | `append`、`appendWithCreateAt`、`sequence`、`committed`、`hasPending`、`failure`、`bound`、`query`（§5.4）、`batchEnd`、`batchEndAt`、`segments`、`saveSnapshot`、`publicationState`、`published` |
+| `dispatcher` | `branch` | BranchScope | 是 | 有序消费与进度（§5.2）：`consume`、`listen`、`committed`、`sequence`、`fail`、`notify`、`dispatch`、`reached`（Rust 与其他语言使用同一数据面） |
+| `branchLifecycle` | `branch` | BranchScope | 是 | `activated`、`closing`、`phase`、`identity`、`endedCommitted`、`isEnded`。开场回执仅限 Rust：分支私有的 `BranchOpening` 键不是服务名。 |
 | `timelineContext` | `branch` | BranchScope | 是 | `{sessionId, branchId}` |
 
 Rust 宿主端口和注册表在阶段 2 获得名称和组。
@@ -301,10 +301,10 @@ Dispatcher 处理函数可能在发布（`activated`）之前收到开启阶段�
   `SessionLifecycle`（[作者指南](../../typescript-plugin-authoring.md#plugin-shape-and-lifetime)）。
   该行从 C4 的 setup 而不是从服务得知自己的 Session id。
 - **考虑过的现有机制：**C4 的逐行 setup 带有 id，但不带阶段。分支行已有 `branchLifecycle`。
-- **所需机制：**`sessionLifecycle`（`activated`、`closing`、`hold`）和 `sessionScope`
-  （`{sessionId, restored}`）作为 `session` 中的服务目录服务，带 serde 形状，与 `branch` 中已有的
-  `branchLifecycle` 和 `timelineContext` 并列。`hold` 返回一个句柄，由一次调用或该行的卸载释放；在 serde 形式中，
-  句柄是一个 hold id，由 `release(id)` 结束，hold 本身是调用方的行的一项清理。`sessionScope` 暴露 C4 的 setup 携带的创建时配置，
+- **所需机制：**`sessionScope`（`describe`、`phase`、`reportFault`、`keep`）和 `sessionLifecycle`
+  （`activated`、`closing`、`unloading`、`observeFault`、`release`）作为 `session` 中的服务目录服务，带 serde 形状，与 `branch` 中已有的
+  `branchLifecycle` 和 `timelineContext` 并列。`sessionScope.keep(work)` 在 `work` 运行期间持有活动持有而不暴露跨调用的公开 hold id，
+  关闭或已决定空闲释放时直接返回 `Closed`，并在返回、报错、panic、调用被中断或调用方行卸载时释放。`sessionScope.describe()` 暴露 C4 的 setup 携带的创建时配置，
   因此 setup 随之去掉。进程作用域没有：进程部件经 rutis 生命周期跟随宿主的启动与关闭。
 - **影响：**对 Timeline 没有影响。它暴露现有的阶段。
 - **所有者：**Dim 运行时（SessionScope）和 App Server（服务目录）。已在阶段 4 交付

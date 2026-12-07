@@ -501,7 +501,7 @@ impl DynPlugin for McpSessionPlugin {
                     ctx.clone(),
                     loader,
                     self.session,
-                    (*session).clone(),
+                    ctx.require_at(&self.identity)?,
                 ),
                 entries: Mutex::default(),
                 names: Mutex::default(),

@@ -111,7 +111,8 @@ async fn approval_request(session: &Session) -> ApprovalRequestData {
     for _ in 0..400 {
         let mut pending = None;
         session
-            .service::<Approval>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
             .unwrap()
             .replay(|request, _| {
                 pending.get_or_insert_with(|| request.clone());
@@ -171,7 +172,10 @@ async fn workspace_write_asks_for_each_external_mutation() {
     let outside = dirs.dir("work-sibling");
     let product = product(&dirs).await;
     let session = session(&product, &cwd).await;
-    let permission = session.service::<Permission>("main").unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
     let version = permission
         .update(
             0,
@@ -239,7 +243,8 @@ async fn workspace_write_asks_for_each_external_mutation() {
             std::os::unix::fs::symlink(&dirs.home, cwd.join("escape")).unwrap();
         }
         session
-            .service::<Approval>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
             .unwrap()
             .respond(&first.approval_id, ApprovalDecision::Allow)
             .await
@@ -278,7 +283,8 @@ async fn workspace_write_asks_for_each_external_mutation() {
             assert_ne!(request.approval_id, first.approval_id);
             assert_eq!(std::fs::read_to_string(&target).unwrap(), old);
             session
-                .service::<Approval>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<Approval>())
                 .unwrap()
                 .respond(&request.approval_id, decision)
                 .await
@@ -295,7 +301,8 @@ async fn workspace_write_asks_for_each_external_mutation() {
         }
     }
     let state = session
-        .get::<dim_agent_capabilities::permission::PermissionState>("main")
+        .line("main")
+        .map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>())
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -307,7 +314,8 @@ async fn workspace_write_asks_for_each_external_mutation() {
         (PermissionPreset::FullAccess, true),
     ] {
         let version = session
-            .get::<dim_agent_capabilities::permission::PermissionState>("main")
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>())
             .unwrap()
             .unwrap()
             .version;
@@ -419,7 +427,8 @@ async fn a_turn_reads_writes_and_runs_an_approved_command_with_real_tools() {
     assert_eq!(request.call.name, "exec");
     assert!(!cwd.join("ran.txt").exists(), "exec must wait for approval");
     session
-        .service::<Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
         .unwrap()
         .respond(&request.approval_id, ApprovalDecision::Allow)
         .await
@@ -526,7 +535,8 @@ async fn a_denied_command_has_no_side_effect() {
         .unwrap();
     let request = approval_request(&session).await;
     session
-        .service::<Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
         .unwrap()
         .respond(&request.approval_id, ApprovalDecision::Deny)
         .await
