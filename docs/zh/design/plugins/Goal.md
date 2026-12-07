@@ -127,7 +127,8 @@ sequenceDiagram
   participant IQ as InputQueue 与 Loop
   CLI->>Rpc: session.goal.set
   Rpc->>GS: sessionMethods call(MethodCall)
-  GS->>TL: Branch::inputs [goal:state 记录（Append）、set 触发器（Queue）]，一次提交，回复 {sequence}
+  GS->>G: SessionScope::line_call(branchId, goalLine, change)，回复 {sequence}
+  G->>TL: Timeline::append_batch_registered [goal:state 记录（Append）、set 触发器（Queue）]，一次提交
   TL-->>G: Dispatcher：input/message 记录，然后触发器（折叠：active）
   TL-->>IQ: input/applied 记录、input/applied 触发器、turn/start、input/consumed
   IQ->>TL: 在 N 处 turn/end completed
@@ -150,7 +151,8 @@ sequenceDiagram
   participant G as goal（分支）
   Model->>TE: goal_update completed，summary
   TE->>GS: 已注册的 execute(ToolCall)
-  GS->>TL: Branch::inputs [goal:state 记录 status="completed"（Append）、completed 触发器（Append）]，一次提交
+  GS->>G: SessionScope::line_call(branchId, goalLine, change)
+  G->>TL: Timeline::append_batch_registered [goal:state 记录 status="completed"（Append）、completed 触发器（Append）]，一次提交
   GS-->>TE: ToolResult "goal_update recorded: completed."
   TL-->>G: Dispatcher：input/message 记录，然后触发器（折叠：completed 请求/状态）
   TE->>TL: 整批完成后写 step/tool-result
@@ -387,7 +389,7 @@ C7 的输入是结束回合的 `turn_id`、该回合是否由续跑驱动（两�
 ### A.5 模型可见文本
 
 每条输入都是一条没有 `user` 内容、带一个 raw 块的 `input/message`：标记
-`<dim-goal kind="..." ...>`、换行、转义后的正文、换行、`</dim-goal>`（A2）；起始 clear 另外带上要退役的旧 key。变更触发器带 `kind="goal"` 且没有 key；状态记录带 `kind="state"` 和 key `goal:state`；续跑不带 key，也不是变更。每次变更经 `Branch::inputs` 把两条这样的输入作为一个原子批次提交：记录在前，触发器在后。一条 `InputWrite` 可携带任意多个 `RawBlock`（[session access A.1](../contracts/session-access.md#a1-sessions-服务)）；除起始 clear 外只有变更批次使用一条以上的输入，记录正是经该批次进入触发器的轮次。
+`<dim-goal kind="..." ...>`、换行、转义后的正文、换行、`</dim-goal>`（A2）；起始 clear 另外带上要退役的旧 key。变更触发器带 `kind="goal"` 且没有 key；状态记录带 `kind="state"` 和 key `goal:state`；续跑不带 key，也不是变更。每次变更经 `SessionScope::line_call` 交给本线的 `goalLine`，由分支 owner 经 `Timeline::append_batch_registered` 把两条这样的输入作为一个原子批次提交：记录在前，触发器在后。一条 `InputWrite` 可携带任意多个 `RawBlock`（[session access A.1](../contracts/session-access.md#a1-sessions-服务)）；除起始 clear 外只有变更批次使用一条以上的输入，记录正是经该批次进入触发器的轮次。
 
 编码：目标文本、summary 与每个属性值中的 `&`、`<`、`>`、`"` 写成 `&amp;`、`&lt;`、`&gt;`、`&quot;`，因此用户或模型的文本无法伪造模型会当作 Goal 的标记。该编码可逆：折叠与客户端依次把 `&quot;`、`&gt;`、`&lt;`、`&amp;` 替换回原字符来解码。每个自由文本字段各占一个元素：目标文本位于 `<objective>` 与 `</objective>` 之间，已完成目标的结果位于 `<result>` 与 `</result>` 之间，受阻目标的阻碍位于 `<blocker>` 与 `</blocker>` 之间。元素内容经过转义，而编码会映射 `<` 与 `>`，因此内容中不可能出现闭合标签，边界是精确的：值里的标题行、闭合标签或空行都能逐字节往返。折叠与两个客户端都读取标签之间的内容再解码；它们都不再按标题行切分正文。模型读到的是编码后的形式。
 
