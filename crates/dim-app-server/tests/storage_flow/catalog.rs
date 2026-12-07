@@ -237,6 +237,7 @@ async fn catalog_projection_preserves_the_preview_window_and_commits_atomically(
         .into();
     store.close().await.unwrap();
     db.close().await.unwrap();
+    super::downgrade_v62_to_v60(&connection);
     let v21 = database.0.with_extension("v21.sqlite");
     let old = Connection::open(&v21).unwrap();
     old.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
@@ -284,8 +285,11 @@ async fn catalog_projection_preserves_the_preview_window_and_commits_atomically(
     drop(old);
     let database = Database(v21);
     drop(connection);
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 21);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(21));
     let connection = Connection::open(&database.0).unwrap();
     let after: Vec<_> = ["boundary", "late", "image", "empty", "failed"]
         .map(|id| {
@@ -422,8 +426,11 @@ async fn a_v33_store_recomputes_the_catalog_activity_time_on_upgrade() {
     ];
     drop(connection);
 
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 33);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(33));
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
@@ -443,6 +450,5 @@ async fn a_v33_store_recomputes_the_catalog_activity_time_on_upgrade() {
     drop(connection);
     db.close().await.unwrap();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), None);
     db.close().await.unwrap();
 }

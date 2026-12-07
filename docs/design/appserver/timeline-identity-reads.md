@@ -27,9 +27,9 @@ Scope: 原生 Store 的查询执行。关联问题：[#1320](https://github.com/
 
 ## 2. 已知 ID 的定位
 
-普通物理行已有 `timeline_events_by_id(session_id,event_id)`。合并输出的一行包含多个逻辑事件，不能用这个索引定位内部 ID。
+普通物理行已有 `timeline_events_by_id(session_id, uuid_id, event_id)`（v62 起规范 UUID 存 16 字节 `BLOB` 且 `uuid_id = 1`，非规范与历史 ID 以 `uuid_id = 0` 原样存 UTF-8 字节）。合并输出的一行包含多个逻辑事件，不能用这个索引定位内部 ID。
 
-新增输出身份 locator 只登记 `step/text`、`step/thinking`，不复制普通事件索引。其字段为 Session、事件 ID、分支、物理行起点和逻辑序号；具体 schema 归原生格式。
+输出身份 locator（`timeline_output_ids`）只登记 `step/text`、`step/thinking`，不复制普通事件索引。其主键为 `(session_id, uuid_id, event_id)`，记录分支、物理行起点和逻辑序号；具体 schema 归[原生格式](native-storage-format.md)。
 
 ```text
 一批 ID

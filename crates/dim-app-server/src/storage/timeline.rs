@@ -539,9 +539,14 @@ impl SqliteTimelineStore {
     }
     /// A reader for one read call.
     fn reader(&self, request_bodies: RequestBodies) -> Reader {
+        let binary_hashes = self.db.format >= super::sqlite::FORMAT;
         match request_bodies {
-            RequestBodies::Rebuild => Reader::new(self.content_budget),
-            RequestBodies::Unused => Reader::without_request_bodies(self.content_budget),
+            RequestBodies::Rebuild => {
+                Reader::with_binary_hashes(self.content_budget, binary_hashes)
+            }
+            RequestBodies::Unused => {
+                Reader::without_request_bodies_with_format(self.content_budget, binary_hashes)
+            }
         }
     }
     /// One page of complete batches with rebuilt requests, retaining each stored
@@ -744,20 +749,33 @@ impl SqliteStorage {
             return Ok(0);
         }
         let (session, branch) = (key.session_id, key.branch_id);
+        let v62 = self.format >= super::sqlite::FORMAT;
         let row = self
             .run_read(move |connection| {
+                let sql = if v62 {
+                    "SELECT last_sequence, \
+                            CASE WHEN sequence = last_sequence OR ?3 >= last_sequence \
+                                 THEN batch_end \
+                                 ELSE COALESCE( \
+                                   json_extract(body, '$.records[' || (?3 - sequence) || '].batch_end'), \
+                                   last_sequence) \
+                            END \
+                     FROM timeline_events \
+                     WHERE session_id = ?1 AND branch_id = ?2 AND sequence <= ?3 \
+                     ORDER BY sequence DESC LIMIT 1"
+                } else {
+                    "SELECT last_sequence, COALESCE(CASE json_extract(body, '$.encoding') \
+                           WHEN 'event' THEN json_extract(body, '$.record.batch_end') \
+                           ELSE (SELECT json_extract(value, '$.batch_end') \
+                                 FROM json_each(body, '$.records') \
+                                 WHERE json_extract(value, '$.event.sequence') = ?3) \
+                         END, last_sequence) \
+                     FROM timeline_events \
+                     WHERE session_id = ?1 AND branch_id = ?2 AND sequence <= ?3 \
+                     ORDER BY sequence DESC LIMIT 1"
+                };
                 connection
-                    .prepare_cached(
-                        "SELECT last_sequence, COALESCE(CASE json_extract(body, '$.encoding') \
-                               WHEN 'event' THEN json_extract(body, '$.record.batch_end') \
-                               ELSE (SELECT json_extract(value, '$.batch_end') \
-                                     FROM json_each(body, '$.records') \
-                                     WHERE json_extract(value, '$.event.sequence') = ?3) \
-                             END, last_sequence) \
-                             FROM timeline_events \
-                             WHERE session_id = ?1 AND branch_id = ?2 AND sequence <= ?3 \
-                             ORDER BY sequence DESC LIMIT 1",
-                    )
+                    .prepare_cached(sql)
                     .map_err(error)?
                     .query_row(params![session, branch, sql_sequence(sequence)?], |row| {
                         Ok((read_sequence(row, 0)?, row.get::<_, i64>(1)?))
@@ -1279,7 +1297,7 @@ impl SqliteTimelineStore {
             "timeline_member_terminals",
             "timeline_member_nodes",
             "timeline_text",
-            "timeline_text_tails",
+            "timeline_text_watermarks",
             "timeline_snapshots",
             "timeline_events",
             "timeline_branches",
@@ -3306,6 +3324,7 @@ fn insert_branch(connection: &Connection, session: &str, info: &BranchRecord) ->
         ])
         .map_err(error)?;
     super::members::branch(connection, session, &info.id)?;
+    super::text::seed_watermark(connection, session, &info.id)?;
     Ok(())
 }
 fn writer_operation<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -3329,28 +3348,44 @@ fn transaction<'a>(
                 tracing::error!(db_path = %path.display(), adapter = "rust", phase = "BEGIN", pid = std::process::id(), sqlite_code = ?failure.sqlite_error_code(), %failure, "storage.transaction");
                 error(failure)
             })?;
-        let written = sessions.try_for_each(|(batches, prepared, default)| {
+        let written: Result<()> = sessions.try_for_each(|(batches, prepared, default)| {
             let mut insert = tx
                 .prepare_cached("INSERT OR IGNORE INTO timeline_content VALUES (?1, ?2, ?3, ?4)")
                 .map_err(error)?;
             let session = &batches[0].key.session_id;
             for row in &prepared.content {
+                let hash_bytes = super::compact::decode_hex32(&row.hash)?;
                 insert
-                    .execute(params![session, row.hash, row.kind, row.body])
+                    .execute(params![session, &hash_bytes[..], row.kind, row.body])
                     .map_err(error)?;
             }
             let mut outputs = BTreeMap::new();
-            let mut tails = super::text::TextTails::default();
+            let mut non_output_branches = BTreeSet::new();
+            let mut written_seqs: BTreeMap<String, u64> = BTreeMap::new();
             batches
                 .iter()
                 .zip(&prepared.lists)
                 .try_for_each(|(batch, lists)| {
-                    write_batch(&tx, batch, lists, default, &mut outputs, &mut tails)
+                    *written_seqs.entry(batch.key.branch_id.clone()).or_default() +=
+                        batch.events.len() as u64;
+                    write_batch(
+                        &tx,
+                        batch,
+                        lists,
+                        default,
+                        &mut outputs,
+                        &mut non_output_branches,
+                    )
                 })?;
             for (branch, output) in &mut outputs {
                 flush_output(&tx, session, branch, output)?;
             }
-            tails.flush(&tx, session)
+            for branch in non_output_branches {
+                let budget = super::text::CATCH_UP_LIMIT
+                    .max(written_seqs.get(&branch).copied().unwrap_or(0));
+                super::text::catch_up_branch(&tx, session, &branch, budget)?;
+            }
+            Ok(())
         });
         match written {
         Ok(()) => tx.commit().map_err(|failure| {
@@ -3433,11 +3468,124 @@ enum OutputDirty {
 struct OutputRow {
     sequence: u64,
     last_sequence: u64,
+    batch_end: u64,
     kind: String,
     flags: (bool, bool),
     bytes: usize,
     dirty: OutputDirty,
     row: Row,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single shared v62 timeline_events row writer"
+)]
+pub(super) fn insert_timeline_event_row(
+    connection: &Connection,
+    session: &str,
+    branch: &str,
+    sequence: u64,
+    last_sequence: u64,
+    batch_end: u64,
+    kind: &str,
+    body: &str,
+    flags: (bool, bool),
+    cols: &super::compact::EventColumns,
+) -> Result<()> {
+    connection
+        .prepare_cached(
+            "INSERT INTO timeline_events (\
+                session_id, branch_id, sequence, last_sequence, batch_end, kind, body, \
+                uuid_id, event_id, context_render, context_state, \
+                request_id, turn_id, input_id, submission_id, \
+                scope_kind, scope_timeline, scope_id, scope_status, \
+                epoch, source_branch, source_sequence, \
+                branch_interrupt, has_user\
+             ) VALUES (\
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, \
+                ?8, ?9, ?10, ?11, \
+                ?12, ?13, ?14, ?15, \
+                ?16, ?17, ?18, ?19, \
+                ?20, ?21, ?22, \
+                ?23, ?24\
+             )",
+        )
+        .map_err(error)?
+        .execute(params![
+            session,
+            branch,
+            sql_sequence(sequence)?,
+            sql_sequence(last_sequence)?,
+            sql_sequence(batch_end.max(last_sequence))?,
+            kind,
+            body,
+            cols.uuid_id,
+            cols.event_id,
+            i64::from(flags.0),
+            i64::from(flags.1),
+            cols.request_id,
+            cols.turn_id,
+            cols.input_id,
+            cols.submission_id,
+            cols.scope_kind,
+            cols.scope_timeline,
+            cols.scope_id,
+            cols.scope_status,
+            cols.epoch,
+            cols.source_branch,
+            cols.source_sequence,
+            cols.branch_interrupt,
+            cols.has_user,
+        ])
+        .map_err(error)?;
+    Ok(())
+}
+
+/// Inserts one imported `StoredEvent` into `timeline_events` with all v62
+/// structured columns populated (for offline importers such as `dim-migration`).
+pub fn insert_imported_event(
+    connection: &Connection,
+    session: &str,
+    branch: &str,
+    record: &StoredEvent,
+) -> Result<()> {
+    let event = &record.event;
+    let sequence = event.sequence;
+    let batch_end = record.batch_end.max(sequence);
+    let mut value = serde_json::to_value(event.as_ref()).map_err(error)?;
+    let row = match &event.kind {
+        EventKind::Text(data) | EventKind::Thinking(data) => {
+            let fields = value["data"]
+                .as_object_mut()
+                .ok_or_else(|| error("output data is missing in imported event"))?;
+            fields.remove("turn_id");
+            fields.remove("request_id");
+            Row::Output {
+                turn_id: data.turn_id.clone(),
+                request_id: data.request_id.clone(),
+                started_at: event.create_at,
+                records: vec![WireEvent::plain(value, batch_end)],
+            }
+        }
+        _ => Row::Event {
+            record: Box::new(WireEvent::plain(value, batch_end)),
+        },
+    };
+    let kind = event.kind.key();
+    let cols = super::compact::EventColumns::from_row(kind, &row)?;
+    let body = serde_json::to_string(&row).map_err(error)?;
+    insert_timeline_event_row(
+        connection,
+        session,
+        branch,
+        sequence,
+        sequence,
+        batch_end,
+        kind,
+        &body,
+        event.context_flags(),
+        &cols,
+    )
 }
 
 fn json_len<T: Serialize>(value: &T) -> Result<usize> {
@@ -3467,35 +3615,33 @@ fn flush_output(
         OutputDirty::Insert => {
             let body = serde_json::to_string(&output.row).map_err(error)?;
             debug_assert_eq!(body.len(), output.bytes);
-            connection
-                .prepare_cached(
-                    "INSERT INTO timeline_events VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)",
-                )
-                .map_err(error)?
-                .execute(params![
-                    session,
-                    branch,
-                    sql_sequence(output.sequence)?,
-                    sql_sequence(output.last_sequence)?,
-                    output.kind,
-                    body,
-                    i64::from(output.flags.0),
-                    i64::from(output.flags.1),
-                ])
-                .map_err(error)?;
+            let cols = super::compact::EventColumns::from_row(&output.kind, &output.row)?;
+            insert_timeline_event_row(
+                connection,
+                session,
+                branch,
+                output.sequence,
+                output.last_sequence,
+                output.batch_end,
+                &output.kind,
+                &body,
+                output.flags,
+                &cols,
+            )?;
         }
         OutputDirty::Update => {
             let body = serde_json::to_string(&output.row).map_err(error)?;
             debug_assert_eq!(body.len(), output.bytes);
             connection
                 .prepare_cached(
-                    "UPDATE timeline_events SET last_sequence = ?3, body = ?4 WHERE session_id = ?1 AND branch_id = ?2 AND sequence = ?5",
+                    "UPDATE timeline_events SET last_sequence = ?3, batch_end = ?4, body = ?5 WHERE session_id = ?1 AND branch_id = ?2 AND sequence = ?6",
                 )
                 .map_err(error)?
                 .execute(params![
                     session,
                     branch,
                     sql_sequence(output.last_sequence)?,
+                    sql_sequence(output.batch_end.max(output.last_sequence))?,
                     body,
                     sql_sequence(output.sequence)?,
                 ])
@@ -3513,7 +3659,7 @@ fn write_batch(
     lists: &[Vec<Option<ListReferences>>],
     default: &str,
     outputs: &mut BTreeMap<String, OutputRow>,
-    tails: &mut super::text::TextTails,
+    non_output_branches: &mut BTreeSet<String>,
 ) -> Result<()> {
     #[cfg(test)]
     if let Some(fault) = batch.fault {
@@ -3528,37 +3674,38 @@ fn write_batch(
         let mut wire = codec::encode(record, lists.iter().cloned())?;
         let kind = record.event.kind.key();
         if !output_row(kind) {
-            super::text::write_event(
-                connection,
-                &batch.key.session_id,
-                &batch.key.branch_id,
-                sequence,
-                &wire.event,
-                tails,
-            )?;
+            non_output_branches.insert(batch.key.branch_id.clone());
         }
         wire.externalize_arrays(connection, &batch.key.session_id)?;
         wire.externalize_response_output(connection, &batch.key.session_id)?;
         match &record.event.kind {
             EventKind::Text(data) | EventKind::Thinking(data) => {
                 if !outputs.contains_key(&batch.key.branch_id) {
-                    let previous: Option<(u64, u64, String, String, i64, i64)> = connection
-                        .prepare_cached("SELECT sequence, last_sequence, kind, body, context_render, context_state FROM timeline_events WHERE session_id = ?1 AND branch_id = ?2 ORDER BY sequence DESC LIMIT 1")
+                    let previous: Option<(u64, u64, u64, String, String, i64, i64)> = connection
+                        .prepare_cached("SELECT sequence, last_sequence, batch_end, kind, body, context_render, context_state FROM timeline_events WHERE session_id = ?1 AND branch_id = ?2 ORDER BY sequence DESC LIMIT 1")
                         .map_err(error)?
                         .query_row(params![batch.key.session_id, batch.key.branch_id], |row| {
                             Ok((
                                 read_sequence(row, 0)?,
                                 read_sequence(row, 1)?,
-                                row.get(2)?,
+                                read_sequence(row, 2)?,
                                 row.get(3)?,
                                 row.get(4)?,
                                 row.get(5)?,
+                                row.get(6)?,
                             ))
                         })
                         .optional()
                         .map_err(error)?;
-                    if let Some((sequence, last_sequence, previous_kind, body, render, state)) =
-                        previous
+                    if let Some((
+                        sequence,
+                        last_sequence,
+                        batch_end,
+                        previous_kind,
+                        body,
+                        render,
+                        state,
+                    )) = previous
                         && previous_kind == kind
                         && body.len() < 4096
                     {
@@ -3569,6 +3716,7 @@ fn write_batch(
                             OutputRow {
                                 sequence,
                                 last_sequence,
+                                batch_end,
                                 kind: previous_kind,
                                 flags: (render != 0, state != 0),
                                 bytes,
@@ -3596,14 +3744,6 @@ fn write_batch(
                         .then_some(previous.sequence)
                 });
                 let physical = merge_sequence.unwrap_or(sequence);
-                super::text::write_event(
-                    connection,
-                    &batch.key.session_id,
-                    &batch.key.branch_id,
-                    physical,
-                    &wire.event,
-                    tails,
-                )?;
                 let output_data = wire.event["data"]
                     .as_object_mut()
                     .ok_or_else(|| error("output data is missing in event encoding"))?;
@@ -3627,6 +3767,7 @@ fn write_batch(
                     };
                     records.push(wire);
                     previous.last_sequence = sequence;
+                    previous.batch_end = previous.batch_end.max(record.batch_end.max(sequence));
                     previous.bytes += added;
                     if previous.dirty == OutputDirty::Clean {
                         previous.dirty = OutputDirty::Update;
@@ -3653,6 +3794,7 @@ fn write_batch(
                     OutputRow {
                         sequence,
                         last_sequence: sequence,
+                        batch_end: record.batch_end.max(sequence),
                         kind: kind.into(),
                         flags: record.event.context_flags(),
                         bytes,
@@ -3767,23 +3909,23 @@ fn insert_event(
     row: &Row,
 ) -> Result<usize> {
     let body = serde_json::to_string(row).map_err(error)?;
-    connection
-        .prepare_cached("INSERT INTO timeline_events VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8)")
-        .map_err(error)?
-        .execute(params![
-            key.session_id,
-            key.branch_id,
-            sql_sequence(sequence)?,
-            kind,
-            body,
-            match row {
-                Row::Event { record } => record.event["id"].as_str(),
-                Row::Output { .. } => None,
-            },
-            i64::from(flags.0),
-            i64::from(flags.1),
-        ])
-        .map_err(error)?;
+    let batch_end = match row {
+        Row::Event { record } => record.batch_end.max(sequence),
+        Row::Output { .. } => sequence,
+    };
+    let cols = super::compact::EventColumns::from_row(kind, row)?;
+    insert_timeline_event_row(
+        connection,
+        &key.session_id,
+        &key.branch_id,
+        sequence,
+        sequence,
+        batch_end,
+        kind,
+        &body,
+        flags,
+        &cols,
+    )?;
     Ok(body.len())
 }
 /// A stored row whose records are decoded in order, across connection holds.
@@ -4338,16 +4480,18 @@ fn copy_fork_rows(
             )
             .map_err(error)?;
             super::members::branch(tx, fork, id)?;
+            super::text::seed_watermark(tx, fork, id)?;
         }
         Ok(((), false))
     })?;
     committed.set(true);
     for (array, length) in arrays {
+        let array_blob = super::compact::decode_hex32(array)?;
         let mut after = 0;
         while after < *length {
             let end = after.saturating_add(COPY_CONTENT as u64).min(*length);
             chunk(connection, |tx| {
-                let copied=tx.execute("INSERT INTO timeline_array_elements(session_id,array_id,element_index,content_ref,array_length) SELECT ?2,array_id,element_index,content_ref,array_length FROM timeline_array_elements WHERE session_id=?1 AND array_id=?3 AND element_index>=?4 AND element_index<?5",params![source,fork,array,sql_sequence(after)?,sql_sequence(end)?]).map_err(error)?;
+                let copied=tx.execute("INSERT INTO timeline_array_elements(session_id,array_id,element_index,content_ref,array_length) SELECT ?2,array_id,element_index,content_ref,array_length FROM timeline_array_elements WHERE session_id=?1 AND array_id=?3 AND element_index>=?4 AND element_index<?5",params![source,fork,&array_blob[..],sql_sequence(after)?,sql_sequence(end)?]).map_err(error)?;
                 if u64::try_from(copied).map_err(error)? != end - after {
                     return Err(error("incomplete array during fork"));
                 }
@@ -4362,7 +4506,7 @@ fn copy_fork_rows(
             tx.execute(
                 "INSERT INTO timeline_content (session_id, hash, kind, body) \
                  SELECT ?2, hash, kind, body FROM timeline_content \
-                 WHERE session_id=?1 AND hash IN (SELECT value FROM json_each(?3))",
+                 WHERE session_id=?1 AND hash IN (SELECT unhex(value) FROM json_each(?3) WHERE unhex(value) IS NOT NULL)",
                 params![source, fork, hashes],
             )
             .map_err(error)?;
@@ -4374,8 +4518,21 @@ fn copy_fork_rows(
         let end = (after + COPY_EVENTS).min(at);
         chunk(connection, |tx| {
             tx.execute(
-                "INSERT INTO timeline_events (session_id, branch_id, sequence, last_sequence, kind, body, event_id, context_render, context_state) \
-                 SELECT ?2, branch_id, sequence, last_sequence, kind, body, event_id, context_render, context_state FROM timeline_events \
+                "INSERT INTO timeline_events (\
+                    session_id, branch_id, sequence, last_sequence, batch_end, kind, body, \
+                    uuid_id, event_id, context_render, context_state, \
+                    request_id, turn_id, input_id, submission_id, \
+                    scope_kind, scope_timeline, scope_id, scope_status, \
+                    epoch, source_branch, source_sequence, \
+                    branch_interrupt, has_user\
+                 ) \
+                 SELECT ?2, branch_id, sequence, last_sequence, batch_end, kind, body, \
+                        uuid_id, event_id, context_render, context_state, \
+                        request_id, turn_id, input_id, submission_id, \
+                        scope_kind, scope_timeline, scope_id, scope_status, \
+                        epoch, source_branch, source_sequence, \
+                        branch_interrupt, has_user \
+                 FROM timeline_events \
                  WHERE session_id=?1 AND branch_id='main' AND sequence>?3 AND sequence<=?4",
                 params![source, fork, sql_sequence(after)?, sql_sequence(end)?],
             )
@@ -4385,32 +4542,19 @@ fn copy_fork_rows(
                 .query(params![fork, sql_sequence(after)?, sql_sequence(end)?])
                 .map_err(error)?;
             while let Some(row) = rows.next().map_err(error)? {
-                super::text::row_through(
-                    tx,
-                    fork,
-                    ROOT_BRANCH_ID,
-                    read_sequence(row, 0).map_err(error)?,
-                    &row.get::<_, String>(2).map_err(error)?,
-                    at,
-                )?;
                 let kind: String = row.get(1).map_err(error)?;
+                let body: String = row.get(2).map_err(error)?;
                 if output_row(&kind) {
                     super::identities::row(
                         tx,
                         fork,
                         ROOT_BRANCH_ID,
                         read_sequence(row, 0).map_err(error)?,
-                        &row.get::<_, String>(2).map_err(error)?,
+                        &body,
                         at,
                     )?;
                 }
-                super::members::row(
-                    tx,
-                    fork,
-                    ROOT_BRANCH_ID,
-                    &row.get::<_, String>(1).map_err(error)?,
-                    &row.get::<_, String>(2).map_err(error)?,
-                )?;
+                super::members::row(tx, fork, ROOT_BRANCH_ID, &kind, &body)?;
             }
             Ok(())
         })?;
@@ -4421,8 +4565,8 @@ fn copy_fork_rows(
         let end = (after + COPY_SNAPSHOTS).min(at);
         chunk(connection, |tx| {
             tx.execute(
-                "INSERT INTO timeline_snapshots (session_id, branch_id, sequence, interpreter, event_id, state) \
-                 SELECT ?2, branch_id, sequence, interpreter, event_id, state FROM timeline_snapshots \
+                "INSERT INTO timeline_snapshots (session_id, branch_id, sequence, interpreter, uuid_id, event_id, state) \
+                 SELECT ?2, branch_id, sequence, interpreter, uuid_id, event_id, state FROM timeline_snapshots \
                  WHERE session_id=?1 AND branch_id='main' AND sequence>?3 AND sequence<=?4",
                 params![source, fork, sql_sequence(after)?, sql_sequence(end)?],
             )
@@ -4500,7 +4644,6 @@ fn copy_fork_rows(
                 branch_id: ROOT_BRANCH_ID.into(),
             };
             let wire = codec::encode(&forked, std::iter::empty())?;
-            super::text::event(tx, fork, ROOT_BRANCH_ID, at + 1, &wire.event)?;
             insert_event(
                 tx,
                 &key,
@@ -4571,7 +4714,7 @@ fn drop_timeline_rows(
         "timeline_member_terminals",
         "timeline_member_nodes",
         "timeline_text",
-        "timeline_text_tails",
+        "timeline_text_watermarks",
         "timeline_snapshots",
         "timeline_events",
         "timeline_content",
@@ -4701,7 +4844,7 @@ async fn fork_references(
             length: *length,
         };
         let session = source.to_owned();
-        db.run_read(move |connection| super::arrays::check(connection, &session, &array))
+        db.run_read(move |connection| super::arrays::check(connection, &session, &array, true))
             .await?;
         let mut after = 0;
         while after < *length {
@@ -4915,32 +5058,31 @@ impl TimelineStore for SqliteTimelineStore {
             self.db
                 .run(move |connection| {
                     let sequence = sql_sequence(snapshot.sequence)?;
-                    let anchor_id: Option<String> = connection
+                    let (uuid_id, event_id) = super::compact::encode_event_id(&snapshot.event_id);
+                    let anchor: Option<(i64, Vec<u8>)> = connection
                         .prepare_cached(
-                            "SELECT COALESCE(\
-                                e.event_id, \
-                                (SELECT o.event_id FROM timeline_output_ids o \
-                                 WHERE o.session_id=e.session_id AND o.branch_id=e.branch_id \
-                                   AND o.physical_sequence=e.sequence AND o.logical_sequence=e.sequence)\
-                             ) FROM timeline_events e \
-                             WHERE e.session_id=?1 AND e.branch_id=?2 AND e.sequence=?3",
+                            "SELECT e.uuid_id, e.event_id FROM timeline_events e \
+                             WHERE e.session_id=?1 AND e.branch_id=?2 AND e.sequence=?3 AND e.event_id IS NOT NULL \
+                             UNION ALL \
+                             SELECT o.uuid_id, o.event_id FROM timeline_output_ids o \
+                             WHERE o.session_id=?1 AND o.branch_id=?2 AND o.physical_sequence=?3 AND o.logical_sequence=?3 \
+                             LIMIT 1",
                         )
                         .map_err(error)?
                         .query_row(params![key.session_id, key.branch_id, sequence], |row| {
-                            row.get(0)
+                            Ok((row.get(0)?, row.get(1)?))
                         })
                         .optional()
-                        .map_err(error)?
-                        .flatten();
-                    let Some(anchor_id) = anchor_id else {
+                        .map_err(error)?;
+                    let Some((anchor_uuid, anchor_bytes)) = anchor else {
                         return Err(error("snapshot anchor is missing"));
                     };
-                    if anchor_id != snapshot.event_id {
+                    if anchor_uuid != uuid_id || anchor_bytes != event_id {
                         return Err(error("snapshot anchor is not the identified event"));
                     }
                     connection
                         .prepare_cached(
-                            "INSERT OR REPLACE INTO timeline_snapshots VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            "INSERT OR REPLACE INTO timeline_snapshots (session_id, branch_id, sequence, interpreter, uuid_id, event_id, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                         )
                         .map_err(error)?
                         .execute(params![
@@ -4948,7 +5090,8 @@ impl TimelineStore for SqliteTimelineStore {
                             key.branch_id,
                             sequence,
                             snapshot.interpreter,
-                            snapshot.event_id,
+                            uuid_id,
+                            event_id,
                             snapshot.state
                         ])
                         .map_err(error)?;
@@ -4966,22 +5109,74 @@ impl TimelineStore for SqliteTimelineStore {
         Box::pin(async move {
             let key = key.clone();
             let interpreter = interpreter.to_owned();
-            self.db.run_read(move |connection| {
-                connection.query_row(
-                    "SELECT s.sequence, s.event_id, s.interpreter, s.state FROM timeline_snapshots s JOIN timeline_events e ON e.session_id=s.session_id AND e.branch_id=s.branch_id AND e.sequence=s.sequence AND e.event_id=s.event_id WHERE s.session_id=?1 AND s.branch_id=?2 AND s.sequence<=?3 AND s.interpreter=?4 AND typeof(s.sequence)='integer' AND s.sequence>0 AND typeof(s.event_id)='text' AND typeof(s.state)='text' ORDER BY s.sequence DESC LIMIT 1",
-                    params![key.session_id, key.branch_id, sql_sequence(through)?, interpreter],
-                    |row| {
-                        Ok(RecoverySnapshot {
-                            sequence: read_sequence(row, 0)?,
-                            event_id: row.get(1)?,
-                            interpreter: row.get(2)?,
-                            state: row.get(3)?,
+            let v62 = self.db.format >= super::sqlite::FORMAT;
+            self.db
+                .run_read(move |connection| {
+                    if v62 {
+                        let row: Option<(u64, i64, Vec<u8>, String, String)> = connection
+                            .query_row(
+                                "SELECT s.sequence, s.uuid_id, s.event_id, s.interpreter, s.state \
+                                 FROM timeline_snapshots s \
+                                 JOIN timeline_events e \
+                                   ON e.session_id=s.session_id AND e.branch_id=s.branch_id \
+                                  AND e.sequence=s.sequence \
+                                  AND e.uuid_id=s.uuid_id AND e.event_id=s.event_id \
+                                 WHERE s.session_id=?1 AND s.branch_id=?2 AND s.sequence<=?3 AND s.interpreter=?4 \
+                                   AND typeof(s.sequence)='integer' AND s.sequence>0 \
+                                   AND typeof(s.uuid_id)='integer' AND s.uuid_id IN (0, 1) \
+                                   AND typeof(s.event_id)='blob' AND typeof(s.state)='text' \
+                                 ORDER BY s.sequence DESC LIMIT 1",
+                                params![
+                                    key.session_id,
+                                    key.branch_id,
+                                    sql_sequence(through)?,
+                                    interpreter
+                                ],
+                                |row| {
+                                    Ok((
+                                        read_sequence(row, 0)?,
+                                        row.get(1)?,
+                                        row.get(2)?,
+                                        row.get(3)?,
+                                        row.get(4)?,
+                                    ))
+                                },
+                            )
+                            .optional()
+                            .map_err(error)?;
+                        row.map(|(sequence, uuid_id, bytes, interpreter, state)| {
+                            Ok(RecoverySnapshot {
+                                sequence,
+                                event_id: super::compact::decode_event_id(uuid_id, &bytes)?,
+                                interpreter,
+                                state,
+                            })
                         })
-                    },
-                )
-                .optional()
-                .map_err(error)
-            }).await
+                        .transpose()
+                    } else {
+                        connection
+                            .query_row(
+                                "SELECT s.sequence, s.event_id, s.interpreter, s.state FROM timeline_snapshots s JOIN timeline_events e ON e.session_id=s.session_id AND e.branch_id=s.branch_id AND e.sequence=s.sequence AND e.event_id=s.event_id WHERE s.session_id=?1 AND s.branch_id=?2 AND s.sequence<=?3 AND s.interpreter=?4 AND typeof(s.sequence)='integer' AND s.sequence>0 AND typeof(s.event_id)='text' AND typeof(s.state)='text' ORDER BY s.sequence DESC LIMIT 1",
+                                params![
+                                    key.session_id,
+                                    key.branch_id,
+                                    sql_sequence(through)?,
+                                    interpreter
+                                ],
+                                |row| {
+                                    Ok(RecoverySnapshot {
+                                        sequence: read_sequence(row, 0)?,
+                                        event_id: row.get(1)?,
+                                        interpreter: row.get(2)?,
+                                        state: row.get(3)?,
+                                    })
+                                },
+                            )
+                            .optional()
+                            .map_err(error)
+                    }
+                })
+                .await
         })
     }
 }
