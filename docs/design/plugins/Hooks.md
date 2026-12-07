@@ -207,7 +207,7 @@ sequenceDiagram
 
 ### 3.5 Loading and reads at hook points
 
-Hooks registers the Dispatcher handover at the current committed position without querying history. It does not rebuild commands, approvals, tool arguments, pending-input identities or continuation progress. Commands start only after branch activation. Historical trigger events never start commands; a tool result marked `settlement: capability_reloading` is recovery settlement and does not trigger `PostToolUseFailure`. Other results in the same batch retain their ordinary behavior.
+Hooks registers the Dispatcher handover at the current committed position without querying history. It does not rebuild commands, approvals, tool arguments, pending-input identities or continuation progress. Commands start only after branch activation. Historical trigger events never start commands; a tool result marked `settlement: capability_reloading` is recovery settlement and does not trigger `PostToolUseFailure`. A tool result marked `settlement: unoffered` is the corrective refusal of a call outside the request's final declaration (for a Code Mode child, outside what its request delegated); it starts no `PostToolUseFailure` either, and the exclusion is per call, so a declared call that its Permission or a `PreToolUse` hook refuses keeps its ordinary failure point. Other results in the same batch retain their ordinary behavior.
 
 | Decision | Read and boundary |
 | --- | --- |
