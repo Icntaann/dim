@@ -249,12 +249,9 @@ impl Output {
     /// Unloading stops the wait: its progress goes with this generation.
     pub async fn release(&mut self, unloading: &CancellationToken) {
         let target = self.timeline.committed();
-        let mut published = self.timeline.watch();
-        while !published.borrow().1 && published.borrow().0 < target {
-            tokio::select! {
-                changed = published.changed() => if changed.is_err() { break },
-                _ = unloading.cancelled() => break,
-            }
+        tokio::select! {
+            _ = self.timeline.published(target) => {}
+            _ = unloading.cancelled() => {}
         }
         self.clear_progress();
     }
@@ -715,7 +712,6 @@ async fn parse_output(
     let mut content_seen = false;
     let mut response_output = None;
     let mut stop_seen = false;
-    let mut published = output.timeline.watch();
     loop {
         // A cancelled request ends at once; a stop lets the host end its
         // stream, so the calls it started still close.
@@ -733,6 +729,7 @@ async fn parse_output(
             continue;
         }
         let until = show_at.unwrap_or_else(Instant::now);
+        let next_handoff = output.handoffs.front().map(|(sequence, _)| *sequence);
         let next = tokio::select! {
             biased;
             _ = cancel.cancelled(), if !stop_seen => {
@@ -748,11 +745,13 @@ async fn parse_output(
                 }
                 continue;
             }
-            changed = published.changed(), if !output.handoffs.is_empty() => {
-                if changed.is_ok() {
-                    output.show(|_| {});
-                } else {
+            result = output.timeline.published(next_handoff.unwrap_or(0)),
+                if next_handoff.is_some() =>
+            {
+                if result.is_err() {
                     output.handoffs.clear();
+                } else {
+                    output.show(|_| {});
                 }
                 continue;
             }

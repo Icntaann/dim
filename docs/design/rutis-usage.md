@@ -315,7 +315,7 @@ These requirements concern how Dim uses rutis. They follow
   - Finding contributions by name in the instance, from `rutis/service` events or a catalog listing.
     Rejected: the owner would learn from framework internals (which rows provide which names) what
     the contributor already knows when it calls.
-  - Registration with an owner already exists: the part registry (§2) and `sessionLifecycle.hold`,
+  - Registration with an owner already exists: the part registry (§2) and `sessionLifecycle.observeFault`,
     which the bridge ties to the calling row (`caller_row`). A registration made through the
     caller's `ctx.effect` is withdrawn when the caller unloads, and the bridge passes a function of
     another language as a callable reference (`RemoteFunction`).

@@ -463,6 +463,8 @@ async fn a_partial_replay_fails_and_writes_nothing() {
     host.close().await.unwrap();
 }
 
+type DeletedGate = (oneshot::Sender<()>, oneshot::Receiver<Result<()>>);
+
 /// [`MemoryTimelineStore`] that holds the publication of the append carrying
 /// the second input.
 #[derive(Default)]
@@ -473,6 +475,7 @@ struct GatedStore {
     inputs: AtomicUsize,
     entered: Mutex<Option<oneshot::Sender<()>>>,
     release: Mutex<Option<oneshot::Receiver<()>>>,
+    deleted_gate: Mutex<Option<DeletedGate>>,
     query_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     submission_queries: AtomicUsize,
 }
@@ -489,6 +492,15 @@ impl GatedStore {
         *self.release.lock().unwrap() = Some(held);
         self.inputs.store(0, Ordering::SeqCst);
         self.armed.store(true, Ordering::SeqCst);
+        (waiting, release)
+    }
+
+    /// Holds the publication callback of the next batch carrying an
+    /// `input/deleted` event until the caller sends its outcome.
+    fn hold_next_deleted(&self) -> (oneshot::Receiver<()>, oneshot::Sender<Result<()>>) {
+        let (entered, waiting) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        *self.deleted_gate.lock().unwrap() = Some((entered, held));
         (waiting, release)
     }
 }
@@ -553,6 +565,23 @@ impl TimelineStore for GatedStore {
                     );
                 }
             }
+        }
+        if events
+            .iter()
+            .any(|stored| matches!(stored.event.kind, EventKind::InputDeleted(_)))
+            && let Some((entered, release)) = self.deleted_gate.lock().unwrap().take()
+        {
+            return self.memory.append(
+                key,
+                events,
+                Box::new(move |result| {
+                    tokio::spawn(async move {
+                        let _ = entered.send(());
+                        let outcome = release.await.unwrap_or(result);
+                        publish(outcome);
+                    });
+                }),
+            );
         }
         self.memory.append(key, events, publish)
     }
@@ -844,4 +873,203 @@ async fn concurrent_non_input_writes_do_not_retry_submission_checks_while_input_
             .is_none()
     );
     host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
+    use dim_agent_capabilities::{
+        input_queue::{InputQueue, InputQueuePlugin, PendingRequest, Withdrawal},
+        prompt_guide::PromptGuidePlugin,
+        timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
+    };
+    use dim_agent_types::InputWithdrawData;
+    use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
+
+    struct QuietLoopState(tokio::sync::watch::Sender<LoopSnapshot>);
+    impl LoopState for QuietLoopState {
+        fn state(&self) -> LoopSnapshot {
+            LoopSnapshot::default()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
+            self.0.subscribe()
+        }
+    }
+    struct QuietLoop(Key<dyn LoopState>);
+    impl DynPlugin for QuietLoop {
+        fn name(&self) -> &str {
+            "QuietLoop"
+        }
+        fn injects(&self) -> Vec<TypeKey> {
+            Vec::new()
+        }
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::host::BoxFuture<'a, rutis::Result<Effect>> {
+            Box::pin(async move {
+                ctx.provide_at(
+                    self.0.clone(),
+                    Arc::new(QuietLoopState(
+                        tokio::sync::watch::channel(LoopSnapshot::default()).0,
+                    )) as Arc<dyn LoopState>,
+                )?;
+                Ok(Effect::Done)
+            })
+        }
+    }
+
+    let store = Arc::new(GatedStore::default());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_agent_capabilities::register_names(&mut builder);
+    builder.require_feature(
+        Feature::new("TimelineTree")
+            .session("TimelineTree", |names| {
+                Ok(Box::new(TimelineTreePlugin::new(names)?))
+            })
+            .branch("TreeTimeline", |names| {
+                Ok(Box::new(TreeTimelinePlugin::new(names)?))
+            }),
+    );
+    builder.require_feature(Feature::new("Prompt").session("PromptGuide", |names| {
+        Ok(Box::new(PromptGuidePlugin::new(names)?))
+    }));
+    builder.require_feature(Feature::new("InputQueue").branch("InputQueue", |names| {
+        Ok(Box::new(InputQueuePlugin::new(names)?))
+    }));
+    builder.require_feature(
+        Feature::new("QuietLoop")
+            .branch("QuietLoop", |names| Ok(Box::new(QuietLoop(names.key()?)))),
+    );
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+    let host = MinimalHost::start(&builder).await.unwrap();
+    let session = host
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let queue = session
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
+    let timeline = session.line_of("main").unwrap().timeline().clone();
+
+    session
+        .input(input("test:withdraw-start", "hold the queue"), "main")
+        .await
+        .unwrap();
+    let delayed = session
+        .input(input("test:withdraw-delayed", "delayed"), "main")
+        .await
+        .unwrap();
+    assert!(
+        queue
+            .pending(PendingRequest {
+                input_id: delayed.id.clone(),
+                published_cutoff: Some(delayed.sequence),
+            })
+            .await
+            .unwrap()
+            .pending
+    );
+
+    let (entered, release) = store.hold_next_deleted();
+    let withdrawing = tokio::spawn({
+        let queue = queue.clone();
+        let input_id = delayed.id.clone();
+        async move {
+            queue
+                .withdraw(InputWithdrawData {
+                    input_id,
+                    reason: None,
+                    steer: None,
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !withdrawing.is_finished(),
+        "plain withdrawal must wait until input/deleted is published"
+    );
+    release.send(Ok(())).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), withdrawing)
+        .await
+        .expect("withdrawal wakes when publication finishes with no later events")
+        .unwrap()
+        .unwrap();
+    let Withdrawal::Deleted { sequence } = outcome.withdrawal else {
+        panic!("expected Deleted, got {:?}", outcome.withdrawal);
+    };
+    assert!(timeline.sequence() >= sequence);
+
+    let mut raced = Vec::new();
+    for i in 0..25 {
+        raced.push(
+            session
+                .input(input(&format!("test:withdraw-race-{i}"), "race"), "main")
+                .await
+                .unwrap(),
+        );
+    }
+    for item in raced {
+        let (entered, release) = store.hold_next_deleted();
+        tokio::spawn(async move {
+            let _ = entered.await;
+            let _ = release.send(Ok(()));
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            queue.withdraw(InputWithdrawData {
+                input_id: item.id.clone(),
+                reason: None,
+                steer: None,
+            }),
+        )
+        .await
+        .expect("racing publication must never lose a withdrawal wakeup")
+        .unwrap();
+        assert!(matches!(outcome.withdrawal, Withdrawal::Deleted { .. }));
+    }
+
+    let failing = session
+        .input(input("test:withdraw-fail", "fail"), "main")
+        .await
+        .unwrap();
+    let (entered, release) = store.hold_next_deleted();
+    let failed = tokio::spawn({
+        let queue = queue.clone();
+        let input_id = failing.id.clone();
+        async move {
+            queue
+                .withdraw(InputWithdrawData {
+                    input_id,
+                    reason: None,
+                    steer: None,
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    release
+        .send(Err(AgentError::Storage("disk full".into())))
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), failed)
+        .await
+        .expect("storage failure wakes a waiting withdrawal")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentError::PublicationUnknown(_)),
+        "storage failure reports unknown publication: {error:?}"
+    );
+    assert!(
+        host.close().await.is_err(),
+        "closing a host after a storage fault surfaces that fault"
+    );
 }

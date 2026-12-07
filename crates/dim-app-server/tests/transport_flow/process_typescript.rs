@@ -1343,7 +1343,10 @@ async fn node_timeline_store_observes_native_commits_without_blocking_other_sess
         })
         .await
         .unwrap();
-        assert!(observed.iter().all(|item| item["result"] == "committed"));
+        assert!(
+            observed.iter().all(|item| item["failure"].is_null()),
+            "{observed:?}"
+        );
         observed_sessions.push(json!(observed));
         let through: Vec<_> = observed
             .iter()
@@ -1646,12 +1649,12 @@ async fn node_timeline_store_observes_native_commits_without_blocking_other_sess
         assert_eq!(observed[0]["through"], 1);
         if let Err(error) = result {
             assert_eq!(
-                observed[0]["result"],
-                json!({"code":"storage","message":error.to_string()})
+                observed[0]["failure"],
+                json!({"storage": error.to_string()})
             );
             assert_eq!(native.head(&key).await.unwrap(), 0);
         } else {
-            assert_eq!(observed[0]["result"], "committed");
+            assert!(observed[0]["failure"].is_null(), "{observed:?}");
             assert_eq!(native.head(&key).await.unwrap(), 1);
         }
         native.rollback_session(id).await.unwrap();

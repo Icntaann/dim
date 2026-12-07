@@ -789,8 +789,9 @@ impl Env {
         .await
         .expect("a tool call reaches Approval");
         let metas = session
-            .get::<ApprovalToolMetas>("main")
+            .line("main")
             .unwrap()
+            .get::<ApprovalToolMetas>()
             .expect("the branch publishes approval tool identities");
         let meta = metas
             .get(&approval_id)
@@ -800,7 +801,9 @@ impl Env {
     }
     async fn allow(&self, session: &Session, approval_id: &str) {
         session
-            .service::<Approval>("main")
+            .line("main")
+            .unwrap()
+            .service::<Approval>()
             .unwrap()
             .decide(approval_id.into(), ApprovalDecision::Allow)
             .await
@@ -4670,7 +4673,9 @@ async fn a_pending_temporary_approval_keeps_its_tool_meta_across_replay() {
     let (approval_id, meta) = env.call_until_approval(&session, name).await;
     let mut replayed = None;
     session
-        .service::<Approval>("main")
+        .line("main")
+        .unwrap()
+        .service::<Approval>()
         .unwrap()
         .replay(|request, tool| {
             if request.approval_id == approval_id {

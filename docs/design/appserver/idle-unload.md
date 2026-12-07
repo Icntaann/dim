@@ -141,29 +141,34 @@ S2 §8.6 listed "a Collaboration member relation" as a holder. D2 narrows it to 
 
 ### 5.1 Activity hold
 
-The runtime adds a generic hold to `SessionLifecycle`, the Session service that Session and branch parts
-reach as `Keyed<SessionLifecycle>` (R1):
+The runtime adds a scoped activity hold to `sessionScope`, the Session data face that Session and branch parts
+reach as `Keyed<SessionScope>` (R1):
 
 ```rust
-impl SessionLifecycle {
-    /// None once the Session is closing or being released.
-    pub fn hold(&self) -> Option<SessionHold>;
+impl SessionScope {
+    /// Holds the Session against idle release while `work` runs.
+    /// Returns `Closed` without calling `work` once the Session is closing or being released.
+    pub async fn keep<F>(&self, caller: &Ctx, work: F) -> Result<serde_json::Value>
+    where
+        F: FnOnce() -> BoxFuture<'static, Result<serde_json::Value>>;
 }
-/// Dropping it releases the hold.
-pub struct SessionHold { /* private */ }
 ```
 
-An owner takes one hold for each piece of accepted detached work, before the open turn or lease that admitted the work
-ends, and drops it once the work's last fact is committed. The hold carries no identity, result or cancellation; the
-owner keeps its task, as lifecycle §4 requires. `unload_if_idle()` refuses while any hold exists. Its hold check and
-its decision are one step: a hold taken before the decision makes it refuse, and a hold requested after it returns
-`None`, as on a closing Session. `Session::close()` ignores holds and ends the work as it does today. `Session::idle()`,
-`session.idle` and `timelineContext.idle` are unchanged: they still exclude detached work (S2 D10).
+An owner keeps one `sessionScope.keep(work)` call open for each piece of accepted detached work, started before the
+open turn or lease that admitted the work ends, and settles `work` once the work's last fact is committed. No public
+cross-call hold id is exposed: the hold ends before `keep` returns or errors, and also on panic, dropped/interrupted
+bridge call, connection loss, or caller row unload. (Over Node JS, `@arcships/rutis-runtime` does not cancel outbound
+Promises, so a live Node row ends `keep` when `work` settles, on disconnect, or on row unload.) The hold carries no
+identity, result or cancellation; the owner keeps its task, as lifecycle §4 requires. `unload_if_idle()` refuses while
+any hold exists. Its hold check and its decision are one step: a hold taken before the decision makes it refuse, and a
+`keep` requested after it returns `Closed` without calling `work`, as on a closing Session. `Session::close()` ignores
+holds and ends the work as it does today. `Session::idle()`, `session.idle` and `timelineContext.idle` are unchanged:
+they still exclude detached work (S2 D10).
 
 | Owner | Takes the hold | Drops it | After the drop |
 | --- | --- | --- | --- |
 | BackgroundExec (R2) | In `start`, before `exec/started` is appended (a tool call, so a turn is open) | When the supervising task has committed `exec/ended`, or the start was refused | `exec/ended` is undispatched until its handler has appended the wake input, so the branch is not idle until the woken turn ends |
-| ShellInput (R3) | At the second admission, with the spawn and registration under the registry lock (the Rpc call holds a lease then) | When the run task ends: after the recorded input's append returns, at exit in `private` mode, or on termination | The recorded Append input is applied at dispatch and starts no turn |
+| ShellInput (R3) | At the second admission, via `sessionScope.keep(work)` acquired before entering the registry lock and bound to the run's registry entry (the Rpc call holds a lease then) | When the run task ends: after the recorded input's append returns, at exit in `private` mode, or on termination | The recorded Append input is applied at dispatch and starts no turn |
 | Collaboration, leader side (R4) | With the `Request` that holds the member's lease, created while the leader's tool call waits for its delivery | When `collaboration/result` is committed and the `Request` removed | The result's dispatch posts the result input, which wakes the leader |
 
 Every hold is therefore taken while a lease or an open turn already keeps the Session loaded, and released only after
@@ -413,8 +418,8 @@ measures. Nothing new reaches clients.
 
 ### 11.1 R1. Runtime: Session activity hold
 
-Status: implemented. `SessionLifecycle::take_hold()` and `SessionHold` are in
-[config.rs](../../../crates/dim-agent-runtime/src/config.rs), `Session::unload_if_idle()` checks them in the order §6.1
+Status: implemented. `SessionActivity::take_hold` and `sessionScope.keep(work)` are in
+[config.rs](../../../crates/dim-agent-runtime/src/config.rs) and [route.rs](../../../crates/dim-agent-runtime/src/route.rs), `Session::unload_if_idle()` checks them in the order §6.1
 shows, and [session_lifecycle.rs](../../../tests/integration/tests/session_lifecycle.rs) carries the verification. No
 owner takes a hold until R2 to R4.
 
@@ -422,9 +427,9 @@ owner takes a hold until R2 to R4.
 | --- | --- |
 | Blocked by | [Lifecycle §5](../../architecture/rust-agent/lifecycle.md#5-stop-与-close) defers whether in-flight detached work blocks an idle release and how it is recognised; `unload_if_idle()` does not check it, and owners cancel the work when they unload (§2). [Event-driven flows §3](../../architecture/rust-agent/event-driven-flows.md#3-后台任务停止与自动唤醒) leaves in-flight work recognition undesigned until a need arises; automatic idle unload is that need. D3 requires that an idle release never cancels accepted work |
 | Existing mechanisms considered | `Session::idle` and Loop idle: exclude detached work by contract (S2 D10). Owners' public facts: ShellInput writes none, and a host reading them would interpret plugin events (rule 4). Agents' leases: an App Server type that dim-agent-capabilities cannot reach, checked outside the commit-lock step. `SessionLifecycle::closing()`: tells owners when to stop, not the runtime when not to release |
-| Generic capability | `SessionLifecycle::take_hold() -> Option<SessionHold>`, reachable from Session and branch parts through `Keyed<SessionLifecycle>`. `None` once the Session is closing or being released. Dropping the hold releases it. It carries no identity or business meaning. `Session::unload_if_idle()` returns `false` while any hold exists; the hold check and the release decision are one step (a hold taken before it refuses the release; one requested after it gets `None`). A refusal caused by a hold takes no commit lock. `close()`, `idle()` and the facade's other calls are unchanged. Lifecycle §4's "no shared in-flight count" stays true for execution: a hold reports nothing and cancels nothing; it only vetoes an idle release. The foreign form, `hold(ctx)`/`release(id)`, registers the hold's cleanup and inserts its record under one lock: a row unloading at that moment either sees the record and drops it or takes no hold. Narrowing that lock lets the cleanup miss the record, and no later unload removes it, so every `unload_if_idle()` of the Session refuses |
+| Generic capability | `sessionScope.keep(work)`, reachable from Session and branch parts through `Keyed<SessionScope>`. It acquires a Session activity hold atomically against idle release and closing; once the Session is closing or an idle release has been decided it returns `Closed` without calling `work`. Otherwise it invokes `work` outside any commit lock and releases the hold before returning `work`'s reply or error (and also on panic, dropped call, or caller row unload). It carries no public hold id or business meaning. `Session::unload_if_idle()` returns `false` while any hold exists; the hold check and the release decision are one step (a hold taken before it refuses the release; one requested after it gets `Closed`). A refusal caused by a hold takes no commit lock. `close()`, `idle()` and the facade's other calls are unchanged. Lifecycle §4's "no shared in-flight count" stays true for execution: a hold reports nothing and cancels nothing; it only vetoes an idle release |
 | Effect on sequence, batch, interrupt, reload | None on sequence or batch: no event. Interrupt: unchanged; a branch close cancels the branch's detached work, and the owner drops its holds as the work ends. Reload: a reloading owner's work ends as today and its holds drop with it. Close: never delayed or refused by holds |
-| Verification | A runtime test with a test capability: `unload_if_idle()` is `false` while it holds, `true` after the drop; a hold requested after a release has started is `None`; `close()` succeeds while a hold is held. The lifecycle §4/§5 and event-driven flows §3 updates come with it; the BackgroundExec page changes with R2 (§14) |
+| Verification | A runtime test with a test capability: `unload_if_idle()` is `false` while `sessionScope.keep(work)` holds, `true` after `work` settles or the call/bridge is interrupted; a `keep` requested after a release has started returns `Closed` without calling `work`; `close()` succeeds while a hold is held. The lifecycle §4/§5 and event-driven flows §3 updates come with it; the BackgroundExec page changes with R2 (§14) |
 | Owner and issue | Runtime lifecycle, core mechanisms lane (eric8810, [roadmap §3.5](../roadmap.md#35-按人按批次)); tracked in [#126](https://github.com/arcships/dim/issues/126) until split |
 
 ### 11.2 R2 to R4. Owners take holds
@@ -434,9 +439,9 @@ no observable effect except that an explicit `unload_if_idle()` refuses.
 
 | # | Owner | Change | Test and documents |
 | --- | --- | --- | --- |
-| R2 | BackgroundExec ([background.rs](../../../crates/dim-agent-capabilities/src/workspace_tools/background.rs)) | Add `Keyed<SessionLifecycle>` to its dependencies. One hold per task, taken in `start` before `exec/started` and dropped after the supervising task commits `exec/ended` or the start is refused; no hold (`None`) refuses the start as a closing branch does | `idle_unload_stops_tasks_and_a_restart_wakes_for_every_unreported_end`: the unload refuses while the task runs and succeeds after its end and woken turn; the recovery half is unchanged. The BackgroundExec page's unload sentence then covers reload and close only. `xtask check` |
-| R3 | ShellInput ([shell_input.rs](../../../crates/dim-agent-capabilities/src/shell_input.rs)) | One hold per run, taken in the second admission with the spawn and registration and dropped when the run task ends; `None` refuses the run `session_closed` | A flow test: a `!` run continues after its client disconnects and is recorded while the host's unload is refused. ShellInput §3.2, §4.1, Appendix B and A.5 lose "a host's idle unload" as a way a run ends |
-| R4 | Collaboration ([collaboration.rs](../../../crates/dim-app-server/src/collaboration.rs)) | The leader's `CollaborationSession` injects `Keyed<SessionLifecycle>`; each `Request` holds a hold on the leader beside its lease on the member, dropped when the request is settled and removed. `None` happens only while the leader is closing, which Collaboration already settles | A flow test: a leader with an open request and no client stays loaded until the member's result, then both unload after `G` |
+| R2 | BackgroundExec ([background.rs](../../../crates/dim-agent-capabilities/src/workspace_tools/background.rs)) | Add `Keyed<SessionScope>` to its dependencies. One `sessionScope.keep(work)` hold per task, taken in `start` before `exec/started` and released after the supervising task commits `exec/ended` or the start is refused; `Closed` refuses the start as a closing branch does | `idle_unload_stops_tasks_and_a_restart_wakes_for_every_unreported_end`: the unload refuses while the task runs and succeeds after its end and woken turn; the recovery half is unchanged. The BackgroundExec page's unload sentence then covers reload and close only. `xtask check` |
+| R3 | ShellInput ([shell_input.rs](../../../crates/dim-agent-capabilities/src/shell_input.rs)) | One `sessionScope.keep(work)` hold per run, acquired at the second admission and bound to the run's registry entry, released when the run task ends; `Closed` refuses the run `session_closed` | A flow test: a `!` run continues after its client disconnects and is recorded while the host's unload is refused. ShellInput §3.2, §4.1, Appendix B and A.5 lose "a host's idle unload" as a way a run ends |
+| R4 | Collaboration ([collaboration.rs](../../../crates/dim-app-server/src/collaboration.rs)) | The leader's `CollaborationSession` injects `Keyed<SessionScope>`; each `Request` holds a `sessionScope.keep(work)` hold on the leader beside its lease on the member, released when the request is settled and removed. `Closed` happens only while the leader is closing, which Collaboration already settles | A flow test: a leader with an open request and no client stays loaded until the member's result, then both unload after `G` |
 
 R2 implemented ([#201](https://github.com/arcships/dim/pull/201)).
 [background.rs](../../../crates/dim-agent-capabilities/src/workspace_tools/background.rs) takes the hold in `start`

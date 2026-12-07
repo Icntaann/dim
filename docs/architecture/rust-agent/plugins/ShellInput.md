@@ -15,7 +15,8 @@ working directory, through the Session methods `shell.run`, `shell.stop` and
 | `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `S:GuideEntries` | Register the shell-input marker's guide entry at Session scope, until this plugin unloads. |
 | `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
-| `S:SessionLifecycle` | `closing()` ends a run without writing; `hold()` keeps the Session from an idle unload while a run is registered. |
+| `S:SessionLifecycle` | `closing()` ends a run without writing. |
+| `S:SessionScope` | `keep()` keeps the Session from an idle unload while a run is registered and ends the hold once the run is recorded. |
 | `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `S:SessionMethods` | Register the `shell` namespace from `apply`, until this generation unloads. |
 
@@ -71,10 +72,10 @@ A run is prepared, admitted and registered before its process starts. The
 preparation is raced against the call's token; the second admission reads that
 token, the generation token, the Session phase and the remembered stops, so a
 call interrupted before the spawn starts nothing and leaves its `runId` unused.
-The hold is kept in the run's registry entry, so it drops when the run task
-removes the run after its last fact, before `shell.stop` or the reply sees the
-end; while it is held `Session::unload_if_idle()` refuses, so an idle unload
-never ends a run (idle unload R3). The host starts the process after the
+The run holds the Session through `sessionScope.keep(work)` via a release guard kept in the run's
+registry entry, so it is released when the run task removes the run after its last fact, before
+`shell.stop` or the reply sees the end; while it is held `Session::unload_if_idle()` refuses, so an
+idle unload never ends a run (idle unload R3). The host starts the process after the
 registry lock is released; a failed start withdraws the entry and leaves its
 `runId` unused. The disposer closes the tracker under the same lock, so no run
 starts after the tracker closed. The write's ending check is followed by no

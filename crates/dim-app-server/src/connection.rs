@@ -375,7 +375,7 @@ impl Connection {
             .filter(|line| !ended_head(session, &line.id).unwrap_or(None).is_some())
         {
             let line = rpc_line(rpc.index.as_ref(), session.id(), &branch.id)?;
-            let dispatched = line.dispatch_watch().borrow().clone();
+            let dispatched = line.dispatch();
             let publication = line.publication();
             if dispatched.failure.is_some()
                 || publication.has_pending()
@@ -1840,7 +1840,8 @@ impl Connection {
             }
             Call::PermissionGet(p) => {
                 let state = session
-                    .get::<PermissionState>(&p.branch_id)?
+                    .line(&p.branch_id)
+                    .map(|owner| owner.get::<PermissionState>())?
                     .ok_or_else(RpcError::reloading)?;
                 Reply::Permission(PermissionResult {
                     version: state.version,
@@ -1849,7 +1850,8 @@ impl Connection {
             }
             Call::PermissionUpdate(p) => {
                 let version = session
-                    .service::<Permission>(&p.branch_id)?
+                    .line(&p.branch_id)
+                    .and_then(|owner| owner.service::<Permission>())?
                     .update(p.expected_version, p.policy.clone())
                     .await
                     .map_err(|error| match error {
@@ -1870,8 +1872,10 @@ impl Connection {
                 if p.task_id.is_empty() {
                     return Err(RpcError::invalid("taskId must not be empty"));
                 }
-                let result = session
-                    .service::<BackgroundExec>(&p.branch_id)?
+                let exec = session
+                    .line(&p.branch_id)
+                    .and_then(|owner| owner.service::<BackgroundExec>())?;
+                let result = exec
                     .stop(p.task_id)
                     .await
                     .map_err(|error| match error {
@@ -1894,7 +1898,8 @@ impl Connection {
             }
             Call::SessionSkills(p) => {
                 let skills = session
-                    .service::<SkillsBranch>(&p.branch_id)?
+                    .line(&p.branch_id)
+                    .and_then(|owner| owner.service::<SkillsBranch>())?
                     .list()
                     .map_err(skills_error)?;
                 Reply::SessionSkills(SessionSkillsResult { skills })
@@ -1909,7 +1914,10 @@ impl Connection {
                 };
                 let route_owner = rpc.ctx.get::<crate::provider::ProviderService>();
                 let current = session
-                    .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch)?
+                    .line(&branch)
+                    .map(|owner| {
+                        owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                    })?
                     .and_then(|state| state.configuration);
                 let scoped_target = p.startup.is_none() && p.provider_id.is_some();
                 let startup_input = p.startup.is_some();
@@ -1959,7 +1967,10 @@ impl Connection {
                         ));
                     }
                     let state = session
-                        .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch)?
+                        .line(&branch)
+                        .map(|line| {
+                            line.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                        })?
                         .ok_or_else(RpcError::reloading)?;
                     let current = state
                         .configuration
@@ -2016,10 +2027,10 @@ impl Connection {
                                     ),
                                 ));
                             }
+                            use dim_agent_capabilities::prompt_state::PromptSnapshot;
                             let state = session
-                                .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(
-                                    &branch,
-                                )?
+                                .line(&branch)?
+                                .get::<PromptSnapshot>()
                                 .ok_or_else(RpcError::reloading)?;
                             let current = state.configuration.ok_or_else(|| {
                             RpcError::invalid(
@@ -2075,7 +2086,10 @@ impl Connection {
                 // branch adopted: the record names the profile whose prompt
                 // the branch runs, so it carries over until another adoption.
                 if let Some(agent_id) = session
-                    .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch)?
+                    .line(&branch)
+                    .map(|owner| {
+                        owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                    })?
                     .and_then(|state| state.configuration)
                     .and_then(|configuration| configuration.metadata)
                     .and_then(|metadata| metadata.agent_id)
@@ -2219,7 +2233,8 @@ impl Connection {
         if let Some(source) = &source {
             let adopted = source
                 .session
-                .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(ROOT_BRANCH_ID)?
+                .line(ROOT_BRANCH_ID)
+                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())?
                 .and_then(|state| state.configuration.clone())
                 .ok_or_else(|| RpcError::invalid("Source Session has no adopted model"))?;
             config.model = dim_agent_types::ModelSelection {

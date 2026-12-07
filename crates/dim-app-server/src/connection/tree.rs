@@ -62,7 +62,8 @@ impl Connection {
             .line_ended_aware(&session, &branch)
             .map(|line| line.publication())?;
         let adopted = session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch)?
+            .line(&branch)
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())?
             .and_then(|state| state.configuration);
         let selected = &session.config().model;
         let (provider_id, model_id, metadata, snapshot) = match &adopted {
@@ -383,7 +384,7 @@ impl Connection {
         let session = self.session(rpc, &params.session_id)?;
         let branch = params.branch_id.as_deref().expect("validated branchId");
         let line = self.line(&session, branch).ok();
-        let mut dispatched = line.as_ref().map(|line| line.dispatch_watch());
+        let dispatched = line.as_ref().map(|line| line.dispatch());
         // A line that ended between the selection and the read is served at
         // its fixed head, which only the tree knows.
         let head = match &line {
@@ -394,7 +395,7 @@ impl Connection {
         };
         let position = dispatched
             .as_ref()
-            .map_or(head, |dispatched| dispatched.borrow().sequence);
+            .map_or(head, |dispatched| dispatched.sequence);
         let through = match params.through {
             Some(through) => {
                 if through > position {
@@ -411,30 +412,34 @@ impl Connection {
         if params.before.is_some_and(|before| before > through) {
             return Err(RpcError::invalid("History cursor exceeds fixed position"));
         }
-        if let Some(dispatched) = &mut dispatched {
-            loop {
-                let state = dispatched.borrow().clone();
-                if let Some(error) = state.failure {
-                    // Dispatch is already faulted. Retrying the read cannot advance it.
-                    return Err(RpcError::from(error).for_failed_read());
-                }
-                if state.sequence >= through {
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    _ = self.closed.cancelled() => return Err(RpcError::wire(-32000, "Connection closed")),
-                    _ = rpc.unloading.cancelled() => return Err(RpcError::reloading()),
-                    changed = dispatched.changed() => {
-                        if changed.is_err() {
-                            // The line ended while the call waited: its stored
-                            // head is complete and a read of it serves that.
-                            let ended = ended_head(&session, branch)
-                                .map_err(RpcError::from_session_read)?;
-                            if ended.is_none() {
-                                return Err(RpcError::closed());
-                            }
-                            break;
+        if let Some(line) = &line
+            && dispatched.as_ref().is_some_and(|dispatched| {
+                dispatched.sequence < through || dispatched.failure.is_some()
+            })
+        {
+            tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => return Err(RpcError::wire(-32000, "Connection closed")),
+                _ = rpc.unloading.cancelled() => return Err(RpcError::reloading()),
+                reached = line.reached(through) => match reached {
+                    Ok(()) => {}
+                    Err(error) => {
+                        if let Some(failure) = line.dispatch().failure {
+                            // Dispatch is already faulted. Retrying the read cannot advance it.
+                            return Err(
+                                RpcError::from(dim_agent_runtime::AgentError::from(failure))
+                                    .for_failed_read(),
+                            );
+                        }
+                        // The line ended while the call waited: its stored
+                        // head is complete and a read of it serves that.
+                        let ended = ended_head(&session, branch)
+                            .map_err(RpcError::from_session_read)?;
+                        if ended.is_none() {
+                            return Err(
+                                RpcError::from(dim_agent_runtime::AgentError::from(error))
+                                    .for_failed_read(),
+                            );
                         }
                     }
                 }
@@ -839,7 +844,10 @@ impl Connection {
             // answered from the tree at the published head without replaying
             // or waiting.
             None if tree.end_committed(branch.clone()).map_err(RpcError::from)? => None,
-            None => match session.service::<Prompt>(&branch) {
+            None => match session
+                .line(&branch)
+                .and_then(|owner| owner.service::<Prompt>())
+            {
                 Ok(prompt) => {
                     match dim_agent_capabilities::prompt::adopted_configuration(&prompt).await {
                         // The line ended or began closing after the check above:

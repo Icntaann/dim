@@ -398,11 +398,11 @@ impl rutis::host::DynPlugin for PendingDispatchPart {
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
             let gate = self.gate.clone();
-            ctx.require_at(&self.dispatcher)?.subscribe(
+            ctx.require_at(&self.dispatcher)?.listen(
                 ctx,
-                "pending-dispatch-gate",
-                &["input/message"],
-                move |event| {
+                "pending-dispatch-gate".to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(move |event| {
                     let gate = gate.clone();
                     Box::pin(async move {
                         if matches!(&event.kind, EventKind::InputMessage(data)
@@ -413,16 +413,16 @@ impl rutis::host::DynPlugin for PendingDispatchPart {
                         }
                         Ok(())
                     })
-                },
+                }),
             )?;
             let marker = self.gate.marker.clone();
             let snapshot = self.gate.clone();
             if let Some(marker) = marker {
-                ctx.require_at(&self.dispatcher)?.subscribe(
+                ctx.require_at(&self.dispatcher)?.listen(
                     ctx,
-                    "pending-snapshot-gate",
-                    &["input/message"],
-                    move |event| {
+                    "pending-snapshot-gate".to_owned(),
+                    vec!["input/message".to_owned()],
+                    Arc::new(move |event| {
                         let marker = marker.clone();
                         let snapshot = snapshot.clone();
                         Box::pin(async move {
@@ -435,7 +435,7 @@ impl rutis::host::DynPlugin for PendingDispatchPart {
                             }
                             Ok(())
                         })
-                    },
+                    }),
                 )?;
             }
             Ok(rutis::host::Effect::Done)
@@ -471,11 +471,11 @@ impl rutis::host::DynPlugin for PendingClosePart {
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
             let gate = self.gate.clone();
-            ctx.require_at(&self.dispatcher)?.subscribe(
+            ctx.require_at(&self.dispatcher)?.listen(
                 ctx,
-                "pending-close-gate",
-                &["stop/interrupt"],
-                move |event| {
+                "pending-close-gate".to_owned(),
+                vec!["stop/interrupt".to_owned()],
+                Arc::new(move |event| {
                     let gate = gate.clone();
                     Box::pin(async move {
                         if matches!(&event.kind,
@@ -487,7 +487,7 @@ impl rutis::host::DynPlugin for PendingClosePart {
                         }
                         Ok(())
                     })
-                },
+                }),
             )?;
             Ok(rutis::host::Effect::Done)
         })
@@ -728,12 +728,14 @@ async fn launch_policy_cap_matches_the_shared_scheduler_contract() {
     let saved = json!({"preset":"workspace-write","allowedTools":[],"disallowedTools":[]});
     let starter = client_session(&mut client, &agent, saved.clone()).await;
     let effective = starter
-        .get::<PermissionState>("main")
+        .line("main")
+        .map(|owner| owner.get::<PermissionState>())
         .unwrap()
         .unwrap()
         .policy;
     starter
-        .service::<Permission>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
         .unwrap()
         .update(
             0,
@@ -764,7 +766,11 @@ async fn assert_launched(client: &mut Client, agent: &Agent, reply: &Value, expe
     assert!(!session.config().interactive);
     assert_eq!(session.config().permission_policy, policy(expected.clone()));
     assert_eq!(
-        session.get::<PermissionState>("main").unwrap().unwrap(),
+        session
+            .line("main")
+            .map(|owner| owner.get::<PermissionState>())
+            .unwrap()
+            .unwrap(),
         PermissionState {
             version: 0,
             policy: policy(expected),
@@ -794,7 +800,8 @@ async fn launch_caps_the_policy_by_the_starters_current_policy_or_the_host_defau
     let starter = client_session(&mut client, &agent, json!({"preset":"full-access"})).await;
     let narrowed = json!({"preset":"workspace-write","allowedTools":["confirm","echo"],"disallowedTools":["wait"]});
     starter
-        .service::<Permission>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
         .unwrap()
         .update(0, policy(narrowed.clone()))
         .await
@@ -1955,7 +1962,13 @@ async fn a_launch_fails_reloading_while_the_starters_permission_reloads() {
     rules.hold.send_replace(true);
     let (restarted, ()) = tokio::join!(server.restart("Agents"), async {
         rules.held.notified().await;
-        assert!(starter.get::<PermissionState>("main").unwrap().is_none());
+        assert!(
+            starter
+                .line("main")
+                .map(|owner| owner.get::<PermissionState>())
+                .unwrap()
+                .is_none()
+        );
         let reply = sessions.call("launch", request.clone()).await;
         assert_eq!(reply["error"]["code"], "reloading", "{reply}");
         assert_eq!(reply["error"]["retryable"], true);
@@ -1970,7 +1983,12 @@ async fn a_launch_fails_reloading_while_the_starters_permission_reloads() {
     });
     restarted.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while starter.get::<PermissionState>("main").unwrap().is_none() {
+        while starter
+            .line("main")
+            .map(|owner| owner.get::<PermissionState>())
+            .unwrap()
+            .is_none()
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -2367,7 +2385,8 @@ async fn node_session_permissions_reads_live_policy_and_survives_index_reload() 
     let starter = client_session(&mut client, &agent, json!({"preset":"full-access"})).await;
     let at = json!({"sessionId":starter.id(),"branchId":"main"});
     let mut inputs = starter
-        .on::<dim_agent_runtime::InputSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.on::<dim_agent_runtime::InputSnapshot>())
         .unwrap()
         .unwrap();
     tokio::time::timeout(
@@ -2393,7 +2412,8 @@ async fn node_session_permissions_reads_live_policy_and_survives_index_reload() 
     let narrowed =
         json!({"preset":"read-only","allowedTools":["confirm"],"disallowedTools":["blocked"]});
     let changed = starter
-        .service::<Permission>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
         .unwrap()
         .update(0, policy(narrowed.clone()))
         .await
@@ -2441,7 +2461,13 @@ async fn node_session_permissions_reads_live_policy_and_survives_index_reload() 
     rules.hold.send_replace(true);
     let (restarted, ()) = tokio::join!(server.restart("Agents"), async {
         rules.held.notified().await;
-        assert!(starter.get::<PermissionState>("main").unwrap().is_none());
+        assert!(
+            starter
+                .line("main")
+                .map(|owner| owner.get::<PermissionState>())
+                .unwrap()
+                .is_none()
+        );
         let owner = sessions
             .context
             .get()
@@ -2472,7 +2498,12 @@ async fn node_session_permissions_reads_live_policy_and_survives_index_reload() 
     });
     restarted.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while starter.get::<PermissionState>("main").unwrap().is_none() {
+        while starter
+            .line("main")
+            .map(|owner| owner.get::<PermissionState>())
+            .unwrap()
+            .is_none()
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -2768,9 +2799,7 @@ async fn submission_ids_survive_restart_and_legacy_duplicates_stay_ambiguous() {
         let committed = legacy.committed();
         guarded(
             "the legacy branch publishes its commit",
-            legacy
-                .watch()
-                .wait_for(|&(published, _)| published >= committed),
+            legacy.published(committed),
         )
         .await
         .unwrap();
