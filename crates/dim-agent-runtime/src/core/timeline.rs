@@ -14,7 +14,7 @@ use rutis::service;
 use rutis::{Ctx, Disposer, Event};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     num::NonZeroU64,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex},
@@ -127,6 +127,7 @@ struct Data {
     hot: VecDeque<StoredEvent>,
     allocated: u64,
     published: u64,
+    last_input_sequence: u64,
     closing: bool,
     closed: bool,
     failure: Option<AgentError>,
@@ -206,6 +207,7 @@ impl Timeline {
             data: Mutex::new(Data {
                 allocated: sequence,
                 published: sequence,
+                last_input_sequence: sequence,
                 ..Default::default()
             }),
             commit: Mutex::new(()),
@@ -293,21 +295,30 @@ impl Timeline {
         expected: Option<u64>,
         admit: impl FnOnce() -> Result<()>,
     ) -> Result<Appended> {
+        let mut checked_through = 0;
+        let mut matched = HashMap::new();
         loop {
-            let through = self.committed();
-            let found = match &data.submission_id {
-                Some(id) => self.submission(id, through).await?,
-                None => None,
-            };
+            if let Some(id) = data.submission_id.as_deref() {
+                let through = self.committed();
+                if through > checked_through {
+                    let from = (checked_through > 0).then_some(checked_through + 1);
+                    self.submissions_in(&[id], from, through, &mut matched)
+                        .await?;
+                    checked_through = through;
+                }
+            }
             let _append = AppendGuard::enter()?;
             let _commit = self.0.commit.lock().unwrap();
             if expected.is_some_and(|expected| self.committed() != expected) {
                 return Ok(Appended::Moved);
             }
-            if data.submission_id.is_some() && self.committed() != through {
-                continue;
+            if let Some(id) = data.submission_id.as_deref() {
+                let ids = HashSet::from([id]);
+                if !self.scan_hot_submissions(&ids, checked_through, &mut matched)? {
+                    continue;
+                }
             }
-            if let Some(input) = found {
+            if let Some(input) = data.submission_id.as_deref().and_then(|id| matched.get(id)) {
                 return Ok(Appended::Existing(input.sequence));
             }
             admit()?;
@@ -326,8 +337,9 @@ impl Timeline {
         admit: impl FnOnce() -> Result<()>,
     ) -> Result<AppendedBatch> {
         let mut ids = HashSet::with_capacity(inputs.len());
+        let mut ordered = Vec::with_capacity(inputs.len());
         for input in &inputs {
-            let Some(id) = &input.submission_id else {
+            let Some(id) = input.submission_id.as_deref() else {
                 return Err(AgentError::InvalidInput(
                     "every input in a batch must carry a submission id".into(),
                 ));
@@ -337,25 +349,30 @@ impl Timeline {
                     "submission id {id} appears more than once in one batch"
                 )));
             }
+            ordered.push(id);
         }
+        let mut checked_through = 0;
+        let mut matched = HashMap::new();
         loop {
             let through = self.committed();
-            let mut found = Vec::with_capacity(inputs.len());
-            let mut pending = Vec::new();
-            for input in &inputs {
-                let id = input
-                    .submission_id
-                    .as_deref()
-                    .expect("validated submission id");
-                match self.submission(id, through).await? {
-                    Some(input) => found.push(input.sequence),
-                    None => pending.push(id),
-                }
+            if through > checked_through {
+                let from = (checked_through > 0).then_some(checked_through + 1);
+                self.submissions_in(&ordered, from, through, &mut matched)
+                    .await?;
+                checked_through = through;
             }
             let _append = AppendGuard::enter()?;
             let _commit = self.0.commit.lock().unwrap();
-            if self.committed() != through {
+            if !self.scan_hot_submissions(&ids, checked_through, &mut matched)? {
                 continue;
+            }
+            let mut found = Vec::with_capacity(inputs.len());
+            let mut pending = Vec::new();
+            for &id in &ordered {
+                match matched.get(id) {
+                    Some(input) => found.push(input.sequence),
+                    None => pending.push(id),
+                }
             }
             if pending.is_empty() {
                 return Ok(AppendedBatch::Existing(found));
@@ -382,77 +399,146 @@ impl Timeline {
         id: &str,
         through: u64,
     ) -> Result<Option<SubmissionInput>> {
-        let reply = self
-            .query(TimelineQuery {
-                scope: TimelineQueryScope::Branch,
-                from: None,
-                through: Some(through),
-                include_publishing: true,
-                query: QuerySpec {
-                    filter: Some(QueryFilter::And {
-                        conditions: vec![
-                            QueryFilter::Compare {
-                                left: QueryOperand::Field {
-                                    path: "kind".into(),
+        let mut matched = HashMap::new();
+        self.submissions_in(&[id], None, through, &mut matched)
+            .await?;
+        Ok(matched.remove(id))
+    }
+    /// Looks up all committed inputs matching `ids` in `from..=through`.
+    /// Every id in `ids` must be distinct; more than one match for any id is ambiguous.
+    async fn submissions_in(
+        &self,
+        ids: &[&str],
+        from: Option<u64>,
+        through: u64,
+        matched: &mut HashMap<String, SubmissionInput>,
+    ) -> Result<()> {
+        const CHUNK: usize = 500;
+        if ids.is_empty() || through == 0 || from.is_some_and(|start| start > through) {
+            return Ok(());
+        }
+        let from = from.map(|sequence| TimelinePosition {
+            branch_id: self.0.key.branch_id.clone(),
+            sequence,
+        });
+        for chunk in ids.chunks(CHUNK) {
+            let single = match chunk {
+                [id] => Some(*id),
+                _ => None,
+            };
+            let id_filter = match single {
+                Some(id) => QueryFilter::Compare {
+                    left: QueryOperand::Field {
+                        path: "data.submission_id".into(),
+                    },
+                    comparison: QueryComparison::Eq,
+                    right: QueryOperand::Value { value: id.into() },
+                },
+                None => QueryFilter::In {
+                    value: QueryOperand::Field {
+                        path: "data.submission_id".into(),
+                    },
+                    values: chunk.iter().map(|id| (*id).into()).collect(),
+                },
+            };
+            let fields = if single.is_some() {
+                vec!["id".into(), "position.sequence".into()]
+            } else {
+                vec![
+                    "data.submission_id".into(),
+                    "id".into(),
+                    "position.sequence".into(),
+                ]
+            };
+            // For N distinct ids, N + 1 rows either exhausts all matches (<= N rows)
+            // or contains at least one duplicate id by the pigeonhole principle.
+            let limit = NonZeroU64::new((chunk.len() + 1) as u64)
+                .expect("submission batch limit is nonzero");
+            let reply = self
+                .query(TimelineQuery {
+                    scope: TimelineQueryScope::Branch,
+                    from: from.clone(),
+                    through: Some(through),
+                    include_publishing: true,
+                    query: QuerySpec {
+                        filter: Some(QueryFilter::And {
+                            conditions: vec![
+                                QueryFilter::Compare {
+                                    left: QueryOperand::Field {
+                                        path: "kind".into(),
+                                    },
+                                    comparison: QueryComparison::Eq,
+                                    right: QueryOperand::Value {
+                                        value: "input/message".into(),
+                                    },
                                 },
-                                comparison: QueryComparison::Eq,
-                                right: QueryOperand::Value {
-                                    value: "input/message".into(),
-                                },
+                                id_filter,
+                            ],
+                        }),
+                        select: QuerySelect::Fields { fields },
+                        group_by: Vec::new(),
+                        pick: None,
+                        order_by: Vec::new(),
+                    },
+                    page: Some(QueryPage { limit, after: None }),
+                })
+                .await?;
+            let QueryOutput::Rows { rows } = reply.result else {
+                unreachable!("submission lookup selects input identities")
+            };
+            for row in rows {
+                let (submission_id, id, sequence) = if let Some(single_id) = single {
+                    let Ok(
+                        [
+                            QueryValue::Value {
+                                value: serde_json::Value::String(id),
                             },
-                            QueryFilter::Compare {
-                                left: QueryOperand::Field {
-                                    path: "data.submission_id".into(),
-                                },
-                                comparison: QueryComparison::Eq,
-                                right: QueryOperand::Value { value: id.into() },
+                            QueryValue::Value {
+                                value: serde_json::Value::Number(sequence),
                             },
                         ],
-                    }),
-                    select: QuerySelect::Fields {
-                        fields: vec!["id".into(), "position.sequence".into()],
-                    },
-                    group_by: Vec::new(),
-                    pick: None,
-                    order_by: Vec::new(),
-                },
-                page: Some(QueryPage {
-                    limit: NonZeroU64::new(2).expect("two inputs distinguish ambiguity"),
-                    after: None,
-                }),
-            })
-            .await?;
-        let QueryOutput::Rows { mut rows } = reply.result else {
-            unreachable!("submission lookup selects input identities")
-        };
-        if rows.len() > 1 {
-            return Err(AgentError::AmbiguousSubmission(id.into()));
+                    ) = <[_; 2]>::try_from(row.values)
+                    else {
+                        return Err(AgentError::fault(
+                            "timeline.input",
+                            "a submission has no event identity or position",
+                        ));
+                    };
+                    (single_id.to_owned(), id, sequence)
+                } else {
+                    let Ok(
+                        [
+                            QueryValue::Value {
+                                value: serde_json::Value::String(submission_id),
+                            },
+                            QueryValue::Value {
+                                value: serde_json::Value::String(id),
+                            },
+                            QueryValue::Value {
+                                value: serde_json::Value::Number(sequence),
+                            },
+                        ],
+                    ) = <[_; 3]>::try_from(row.values)
+                    else {
+                        return Err(AgentError::fault(
+                            "timeline.input",
+                            "a submission has no event identity or position",
+                        ));
+                    };
+                    (submission_id, id, sequence)
+                };
+                let sequence = sequence
+                    .as_u64()
+                    .expect("event sequences are unsigned integers");
+                if matched
+                    .insert(submission_id.clone(), SubmissionInput { id, sequence })
+                    .is_some()
+                {
+                    return Err(AgentError::AmbiguousSubmission(submission_id));
+                }
+            }
         }
-        let Some(row) = rows.pop() else {
-            return Ok(None);
-        };
-        let Ok(
-            [
-                QueryValue::Value {
-                    value: serde_json::Value::String(id),
-                },
-                QueryValue::Value {
-                    value: serde_json::Value::Number(sequence),
-                },
-            ],
-        ) = <[_; 2]>::try_from(row.values)
-        else {
-            return Err(AgentError::fault(
-                "timeline.input",
-                "a submission has no event identity or position",
-            ));
-        };
-        Ok(Some(SubmissionInput {
-            id,
-            sequence: sequence
-                .as_u64()
-                .expect("event sequences are unsigned integers"),
-        }))
+        Ok(())
     }
     /// Commits a batch; the caller holds the append guard and commit lock.
     fn commit(
@@ -560,6 +646,14 @@ impl Timeline {
                 return Err(AgentError::Closed(self.0.key.branch_id.clone()));
             }
             data.allocated = last_sequence;
+            if let Some(sequence) = records
+                .iter()
+                .rev()
+                .find(|record| matches!(record.event.kind, EventKind::InputMessage(_)))
+                .map(|record| record.event.sequence)
+            {
+                data.last_input_sequence = sequence;
+            }
             data.hot.extend(records.iter().cloned());
         }
         let weak = Arc::downgrade(&self.0);
@@ -617,15 +711,57 @@ impl Timeline {
         let data = self.0.data.lock().unwrap();
         data.failure.is_none() && data.allocated > data.published
     }
-    #[service(skip)]
-    pub fn failure(&self) -> Option<AgentError> {
-        self.0
-            .data
-            .lock()
-            .unwrap()
-            .failure
+    fn failure_in(&self, data: &Data) -> Option<AgentError> {
+        data.failure
             .clone()
             .or_else(|| self.0.faults.failure().filter(AgentError::is_storage))
+    }
+    fn scan_hot_submissions(
+        &self,
+        ids: &HashSet<&str>,
+        checked_through: u64,
+        matched: &mut HashMap<String, SubmissionInput>,
+    ) -> Result<bool> {
+        let data = self.0.data.lock().unwrap();
+        if let Some(error) = self.failure_in(&data) {
+            return Err(error);
+        }
+        if data.last_input_sequence <= checked_through {
+            return Ok(true);
+        }
+        let Some(first) = data.hot.front().map(|record| record.event.sequence) else {
+            return Ok(false);
+        };
+        let Some(last) = data.hot.back().map(|record| record.event.sequence) else {
+            return Ok(false);
+        };
+        if first > checked_through + 1 || last != data.allocated {
+            return Ok(false);
+        }
+        let start = (checked_through + 1 - first) as usize;
+        for record in data.hot.iter().skip(start) {
+            if let EventKind::InputMessage(message) = &record.event.kind
+                && let Some(submission_id) = message.submission_id.as_deref()
+                && ids.contains(submission_id)
+                && matched
+                    .insert(
+                        submission_id.to_owned(),
+                        SubmissionInput {
+                            id: record.event.id.clone(),
+                            sequence: record.event.sequence,
+                        },
+                    )
+                    .is_some()
+            {
+                return Err(AgentError::AmbiguousSubmission(submission_id.to_owned()));
+            }
+        }
+        Ok(true)
+    }
+    #[service(skip)]
+    pub fn failure(&self) -> Option<AgentError> {
+        let data = self.0.data.lock().unwrap();
+        self.failure_in(&data)
     }
     fn through(&self, through: Option<u64>) -> Result<u64> {
         through.map_or_else(|| Ok(self.committed()), |through| self.bound(through))

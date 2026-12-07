@@ -1610,17 +1610,35 @@ async fn submission_identity_queries_use_the_index_for_hits_and_misses() {
             .await
             .unwrap();
         let mut measured = Vec::new();
-        for (id, count) in [(format!("submission-{size}"), 1), ("missing".into(), 0)] {
+        for (id_filter, limit, count) in [
+            (
+                eq("data.submission_id", json!(format!("submission-{size}"))),
+                2,
+                1,
+            ),
+            (eq("data.submission_id", json!("missing")), 2, 0),
+            (
+                QueryFilter::In {
+                    value: QueryOperand::Field {
+                        path: "data.submission_id".into(),
+                    },
+                    values: vec![
+                        json!("submission-1"),
+                        json!(format!("submission-{size}")),
+                        json!("missing"),
+                    ],
+                },
+                4,
+                2,
+            ),
+        ] {
             let mut query = fields(&["id"]);
             query.filter = Some(QueryFilter::And {
-                conditions: vec![
-                    eq("kind", json!("input/message")),
-                    eq("data.submission_id", json!(id)),
-                ],
+                conditions: vec![eq("kind", json!("input/message")), id_filter],
             });
             store.record_query_statistics();
             let result = store
-                .query(&scope(size), &query, Some(&page(2)))
+                .query(&scope(size), &query, Some(&page(limit)))
                 .await
                 .unwrap();
             let stats = store.take_query_statistics();
@@ -1635,8 +1653,12 @@ async fn submission_identity_queries_use_the_index_for_hits_and_misses() {
                     .flat_map(|s| &s.plan)
                     .any(|line| line.contains("SEARCH")
                         && line.contains("timeline_input_submissions")
-                        && line.contains("<expr>=?")),
+                        && line.contains("<expr>")),
                 "submission identity must constrain the expression index: {stats:?}"
+            );
+            assert!(
+                stats.iter().all(|s| s.full_scan_steps == 0),
+                "submission identity lookup must not full-scan: {stats:?}"
             );
             measured.push(stats.iter().map(|s| s.vm_steps).sum::<i32>());
         }
