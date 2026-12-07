@@ -35,6 +35,7 @@ original text.
 | [025 — The plugin runtime baseline is rutis 0.23](025-rutis-0-23.md) | Proposed | Follows 015; sets the rutis version baseline and the protocol-5 upgrade rule |
 | [026 — Verification tiers, test coverage and CI governance](026-verification-tiers-and-ci-governance.md) | Proposed | Extends 008; defines three operational test states, verification tiers (L0–L4), form-only doc checks and CI governance |
 | [027 — 跨作用域访问按 id 直达所有者](027-cross-scope-access-by-id.md) | Proposed | Supersedes the "Reach other Sessions" row of 002 D2; follows design rules §7 |
+| [028 — Sandbox reads are named](028-sandbox-reads.md) | Proposed | Extends 010 and 011; implements the read half of 012 D2; qualifies 011's "no replacement" for home stores |
 
 Source baseline: [initial foundation parent](https://github.com/arcships/dim/commit/aaaffa5768e031d781abb73e45b1915b05dc2aa0).
 This baseline includes lifecycle fixes not necessarily present on the default branch.
