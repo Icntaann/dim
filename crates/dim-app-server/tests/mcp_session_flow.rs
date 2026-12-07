@@ -7037,13 +7037,12 @@ async fn stored_configuration(store: &MemoryTimelineStore, session: &str) -> Con
         branch_id: "main".into(),
     };
     let head = store.head(&key).await.unwrap();
-    store
-        .read(&key, 1..=head)
+    dim_agent_runtime::testing::store_events(store, &key, 1..=head)
         .await
         .unwrap()
         .iter()
         .rev()
-        .find_map(|record| match &record.event.kind {
+        .find_map(|event| match &event.kind {
             EventKind::ContextConfigured(data) => Some(data.clone()),
             _ => None,
         })
