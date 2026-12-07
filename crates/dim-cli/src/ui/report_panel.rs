@@ -164,6 +164,11 @@ impl Panel {
                     self.note =
                         t("Generated files differ from the plan preview. Email is unavailable.")
                             .into();
+                } else if planned.is_none() && !self.files_match {
+                    self.note = t(
+                        "No plan preview was generated; the email draft needs a matching preview.",
+                    )
+                    .into();
                 }
                 self.generated = Some(report);
                 self.focus = 0;
@@ -456,7 +461,7 @@ impl Panel {
         match control {
             Save => {
                 if self.saved.is_none() {
-                    self.save(workspace, true);
+                    self.save(workspace, false);
                 }
             }
             Preview => self.preview(),

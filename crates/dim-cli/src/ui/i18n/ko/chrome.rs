@@ -957,6 +957,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
             "PgUp/PgDn 세부 정보 · ↑↓ 이동 · Enter/Space 선택 · Esc 닫기"
         }
+        "No plan preview was generated; the email draft needs a matching preview." => {
+            "대조할 미리 보기가 없습니다. 메일 초안에는 일치하는 미리 보기가 필요합니다."
+        }
         "Generated files differ from the plan preview. Email is unavailable." => {
             "생성된 파일이 보고서 계획 미리보기와 다릅니다. 이메일을 사용할 수 없습니다."
         }

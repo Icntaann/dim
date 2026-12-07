@@ -1005,6 +1005,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
             "PgUp/PgDn detail · ↑↓ pindah · Enter/Spasi pilih · Esc tutup"
         }
+        "No plan preview was generated; the email draft needs a matching preview." => {
+            "Tidak ada pratinjau rencana untuk dicocokkan; draf email butuh pratinjau yang cocok."
+        }
         "Generated files differ from the plan preview. Email is unavailable." => {
             "File yang dihasilkan berbeda dari pratinjau rencana. Email tidak tersedia."
         }

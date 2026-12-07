@@ -987,6 +987,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
             "PgUp/PgDn 詳細 · ↑↓ 移動 · Enter/Space 選択 · Esc 閉じる"
         }
+        "No plan preview was generated; the email draft needs a matching preview." => {
+            "照合できるプレビューがありません。メール下書きには一致するプレビューが必要です。"
+        }
         "Generated files differ from the plan preview. Email is unavailable." => {
             "生成されたファイルがレポート計画のプレビューと一致しません。メールは利用できません。"
         }

@@ -27976,6 +27976,31 @@ mod tests {
                         )));
                         assert!(!screen.contains(t("Open email draft")));
                         assert!(!screen.contains(t("Email details")));
+                        // An explicit save writes the ZIP once and keeps the
+                        // mismatch reason visible without opening a draft.
+                        press(&mut app, KeyCode::Enter);
+                        assert_eq!(
+                            std::fs::read_dir(home.path()).unwrap().count(),
+                            1,
+                            "{outcome}"
+                        );
+                        assert!(mail.is_empty(), "{outcome}");
+                        let Some(Prompt::Report(report)) = &app.prompt else {
+                            panic!("expected result")
+                        };
+                        let screen = report.render(110, 20, &app.palette).join("\n");
+                        assert!(screen.contains(t(
+                            "Email unavailable without matching plan and ZIP previews."
+                        )));
+                    }
+                    if outcome == "old" {
+                        let Some(Prompt::Report(report)) = &app.prompt else {
+                            panic!("expected result")
+                        };
+                        let screen = report.render(110, 20, &app.palette).join("\n");
+                        assert!(screen.contains(t(
+                            "No plan preview was generated; the email draft needs a matching preview."
+                        )));
                     }
                     continue;
                 }

@@ -909,6 +909,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
             "PgUp/PgDn 詳情 · ↑↓ 切換 · Enter/空白鍵 選擇 · Esc 關閉"
         }
+        "No plan preview was generated; the email draft needs a matching preview." => {
+            "沒有可比對的計畫預覽；開啟郵件草稿需要與產生結果一致的預覽。"
+        }
         "Generated files differ from the plan preview. Email is unavailable." => {
             "產生的檔案與預覽不一致，無法起草郵件。"
         }

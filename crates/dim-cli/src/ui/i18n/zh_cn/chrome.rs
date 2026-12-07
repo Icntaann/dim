@@ -593,6 +593,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
             "PgUp/PgDn 详情 · ↑↓ 切换 · Enter/空格 选择 · Esc 关闭"
         }
+        "No plan preview was generated; the email draft needs a matching preview." => {
+            "没有可核对的计划预览；打开邮件草稿需要与生成结果一致的预览。"
+        }
         "Generated files differ from the plan preview. Email is unavailable." => {
             "生成的文件与预览不一致，无法起草邮件。"
         }

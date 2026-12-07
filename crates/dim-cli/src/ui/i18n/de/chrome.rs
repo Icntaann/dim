@@ -900,8 +900,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline omitted" => "Belege · Zeitleiste ausgelassen",
         "Evidence · Timeline read failed" => "Belege · Zeitleiste nicht lesbar",
         "Evidence · Timeline unavailable" => "Belege · Zeitleiste nicht verfügbar",
-        "[x] Sensitive values are redacted" => "[x] Sensible Werte sind geschwärzt",
-        "[ ] Sensitive values are not redacted" => "[ ] Sensible Werte sind nicht geschwärzt",
         "Email purpose · affects the email text only, not the saved ZIP" => {
             "E-Mail-Zweck · betrifft nur den E-Mail-Text, nicht die gespeicherte ZIP"
         }
@@ -1032,6 +1030,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close" => {
             "PgUp/PgDn Details · ↑↓ bewegen · Enter/Leertaste auswählen · Esc schließen"
+        }
+        "No plan preview was generated; the email draft needs a matching preview." => {
+            "Es gibt keine Plan-Vorschau zum Abgleich; der E-Mail-Entwurf benötigt eine passende Vorschau."
         }
         "Generated files differ from the plan preview. Email is unavailable." => {
             "Erzeugte Dateien weichen von der Planvorschau ab. E-Mail ist nicht verfügbar."
