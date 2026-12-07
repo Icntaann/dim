@@ -17,62 +17,17 @@ pub(super) const RESPONSE_OUTPUT_THRESHOLD: usize = 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WireEvent {
+pub(super) struct WireEvent<T = WireTrace> {
     pub event: Value,
     refs: Option<Refs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<arrays::Reference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_output: Option<String>,
-    trace: Option<WireTrace>,
+    trace: Option<T>,
     pub batch_end: u64,
 }
-/// The wire fields a query read needs. A before trace is skipped rather than
-/// parsed: query reads return an event without its trace, and a trace can dwarf
-/// the record it belongs to.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct WireEventHead {
-    pub event: Value,
-    refs: Option<Refs>,
-    #[serde(default)]
-    pub changes: Option<arrays::Reference>,
-    #[serde(default)]
-    pub response_output: Option<String>,
-    #[serde(default, rename = "trace")]
-    _trace: Option<serde::de::IgnoredAny>,
-    pub batch_end: u64,
-}
-/// A record that a stored output row restores its row-level turn and request
-/// identity onto.
-pub(super) trait OutputWire: Sized {
-    fn restore(self, turn_id: &str, request_id: &str) -> Result<Self>;
-}
-impl OutputWire for WireEvent {
-    fn restore(mut self, turn_id: &str, request_id: &str) -> Result<Self> {
-        let data = self
-            .event
-            .get_mut("data")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| error("output data is missing"))?;
-        data.insert("turn_id".into(), turn_id.into());
-        data.insert("request_id".into(), request_id.into());
-        Ok(self)
-    }
-}
-impl OutputWire for WireEventHead {
-    fn restore(mut self, turn_id: &str, request_id: &str) -> Result<Self> {
-        let data = self
-            .event
-            .get_mut("data")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| error("output data is missing"))?;
-        data.insert("turn_id".into(), turn_id.into());
-        data.insert("request_id".into(), request_id.into());
-        Ok(self)
-    }
-}
-impl WireEventHead {
+impl WireEvent<serde::de::IgnoredAny> {
     /// The record with the fields a query read consumes and no before trace.
     pub(super) fn into_wire(self) -> WireEvent {
         WireEvent {
@@ -134,7 +89,7 @@ struct WireDraft {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WireTrace {
+pub(super) struct WireTrace {
     event_id: String,
     original: WireDraft,
     steps: Vec<WireStep>,

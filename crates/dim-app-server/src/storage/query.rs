@@ -1,7 +1,7 @@
 use super::{
-    codec::{Reader, WireEvent, WireEventHead},
+    codec::{Reader, WireEvent},
     sqlite::error,
-    timeline::{Row, read_sequence},
+    timeline::read_sequence,
 };
 use dim_agent_runtime::{
     AgentError, QueryComparison, QueryCursor, QueryEvent, QueryFilter, QueryOperand, QueryOrderKey,
@@ -1793,30 +1793,54 @@ fn project_wire(
     }
 }
 
-/// One stored physical row, decoded for a query read. `records` is indexed by
-/// the logical sequence offset within the row, which is the packing contract an
-/// output row writes.
-struct DecodedRow {
-    branch: String,
-    first: u64,
-    records: Vec<Option<WireEvent>>,
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+enum QueryEncoding {
+    Event,
+    #[default]
+    Output,
 }
-impl DecodedRow {
-    fn decode(branch: String, first: u64, body: &str) -> Result<Self> {
-        let row: Row<WireEventHead> = serde_json::from_str(body).map_err(error)?;
-        Ok(Self {
-            branch,
-            first,
-            records: row
-                .into_wires()?
-                .into_iter()
-                .map(|wire| Some(wire.into_wire()))
-                .collect(),
-        })
-    }
-    fn take(&mut self, sequence: u64) -> Option<WireEvent> {
-        let index = usize::try_from(sequence.checked_sub(self.first)?).ok()?;
-        self.records.get_mut(index)?.take()
+
+/// Borrow record slices directly from SQLite's JSON text. An internally tagged
+/// enum would buffer every nested value (including traces) to choose its variant.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryBody<'a> {
+    #[serde(default)]
+    encoding: QueryEncoding,
+    #[serde(borrow)]
+    record: Option<&'a serde_json::value::RawValue>,
+    #[serde(default, borrow)]
+    records: Vec<&'a serde_json::value::RawValue>,
+    turn_id: Option<String>,
+    request_id: Option<String>,
+    #[serde(rename = "started_at")]
+    _started_at: Option<u64>,
+}
+
+impl QueryBody<'_> {
+    fn selected(&self, offset: usize) -> Result<WireEvent> {
+        let record = match self.encoding {
+            QueryEncoding::Event if offset == 0 => self.record,
+            QueryEncoding::Event => None,
+            QueryEncoding::Output => self.records.get(offset).copied(),
+        }
+        .ok_or_else(|| error("selected event is missing from its stored interval"))?;
+        let mut wire: WireEvent<serde::de::IgnoredAny> =
+            serde_json::from_str(record.get()).map_err(error)?;
+        if let QueryEncoding::Output = self.encoding {
+            let (Some(turn), Some(request)) = (&self.turn_id, &self.request_id) else {
+                return Err(error("output row is missing its turn or request id"));
+            };
+            let data = wire
+                .event
+                .get_mut("data")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| error("output data is missing"))?;
+            data.insert("turn_id".into(), turn.as_str().into());
+            data.insert("request_id".into(), request.as_str().into());
+        }
+        Ok(wire.into_wire())
     }
 }
 
@@ -1836,34 +1860,46 @@ fn selected_wires(
             .collect::<Vec<_>>(),
     )
     .expect("selected positions are JSON values");
-    // One row per distinct physical row, not per wanted position: a packed
-    // output row supplies several logical events, and its body is parsed once.
-    let sql = "WITH wanted(branch,seq) AS (
-           SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?2)
-         ), physical AS (
-           SELECT e.branch_id AS branch,e.sequence AS first,e.body AS body
-           FROM wanted w CROSS JOIN timeline_events e ON e.session_id=?1 AND e.branch_id=w.branch
-             AND e.sequence=(SELECT p.sequence FROM timeline_events p
+    // Group only integer rowids and result slots. Fetch the body after grouping
+    // so SQLite's sorter never holds copies of large unselected traces.
+    let sql = "WITH wanted(slot,branch,seq) AS (
+           SELECT key,json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?2)
+         ), covering AS MATERIALIZED (
+           SELECT slot,(SELECT p.rowid FROM timeline_events p
                WHERE p.session_id=?1 AND p.branch_id=w.branch AND p.sequence<=w.seq
-                 AND p.last_sequence>=w.seq ORDER BY p.sequence DESC LIMIT 1)
-           GROUP BY e.branch_id,e.sequence
+                 AND p.last_sequence>=w.seq ORDER BY p.sequence DESC LIMIT 1) AS physical_id
+           FROM wanted w
+         ), selected AS (
+           SELECT physical_id,json_group_array(slot) AS slots FROM covering GROUP BY physical_id
          )
-         SELECT branch,first,body FROM physical ORDER BY branch,first";
+         SELECT e.sequence,s.slots,e.body FROM selected s CROSS JOIN timeline_events e
+           WHERE e.rowid=s.physical_id";
     let mut statement = connection.prepare_cached(sql).map_err(error)?;
-    let mut rows = statement
-        .query_map(params![&scope.key.session_id, &wanted], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                read_sequence(row, 1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(error)?
-        .map(|row| {
-            let (branch, first, body) = row.map_err(error)?;
-            DecodedRow::decode(branch, first, &body)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut wires: Vec<Option<WireEvent>> = (0..positions.len()).map(|_| None).collect();
+    #[cfg(feature = "testing")]
+    let mut row_count = 0;
+    {
+        let mut rows = statement
+            .query(params![&scope.key.session_id, &wanted])
+            .map_err(error)?;
+        while let Some(row) = rows.next().map_err(error)? {
+            let first = read_sequence(row, 0).map_err(error)?;
+            let slots: Vec<usize> =
+                serde_json::from_slice(row.get_ref(1).map_err(error)?.as_bytes().map_err(error)?)
+                    .map_err(error)?;
+            let body: QueryBody<'_> =
+                serde_json::from_slice(row.get_ref(2).map_err(error)?.as_bytes().map_err(error)?)
+                    .map_err(error)?;
+            for slot in slots {
+                let offset = usize::try_from(positions[slot].1 - first).map_err(error)?;
+                wires[slot] = Some(body.selected(offset)?);
+            }
+            #[cfg(feature = "testing")]
+            {
+                row_count += 1;
+            }
+        }
+    }
     #[cfg(feature = "testing")]
     {
         let parameters = [
@@ -1876,25 +1912,14 @@ fn selected_wires(
             &statement,
             sql,
             &parameters,
-            rows.len(),
+            row_count,
             "selected_events",
         )?;
     }
-    let mut wires = Vec::with_capacity(positions.len());
-    for &(ordinal, sequence) in positions {
-        let branch = &scope.segments[ordinal].branch_id;
-        let end = rows.partition_point(|row| (&row.branch, row.first) <= (branch, sequence));
-        let row = rows[..end]
-            .iter()
-            .rposition(|row| row.branch == *branch)
-            .ok_or_else(|| error("selected event is missing from its stored interval"))?;
-        wires.push(
-            rows[row]
-                .take(sequence)
-                .ok_or_else(|| error("selected event is missing from its stored interval"))?,
-        );
-    }
-    Ok(wires)
+    wires
+        .into_iter()
+        .map(|wire| wire.ok_or_else(|| error("selected event is missing from its stored interval")))
+        .collect()
 }
 
 fn safe_filter(filter: &QueryFilter) -> Option<QueryFilter> {

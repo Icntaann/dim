@@ -750,8 +750,8 @@ pub(super) fn row(
     }) {
         return Ok(());
     }
-    let stored: super::timeline::Row = serde_json::from_str(encoded).map_err(error)?;
-    let super::timeline::Row::Event { record } = stored else {
+    let super::timeline::Row::Event { record } = serde_json::from_str(encoded).map_err(error)?
+    else {
         return Err(error("member origin or terminal has an output encoding"));
     };
     raw_event(connection, session, branch, kind, &record.event, PROFILES)
@@ -841,8 +841,8 @@ fn backfill_profiles(connection: &Connection, profiles: &[Profile]) -> Result<()
     let mut rows = statement.query([]).map_err(error)?;
     while let Some(row) = rows.next().map_err(error)? {
         let body: String = row.get(2).map_err(error)?;
-        let stored: super::timeline::Row = serde_json::from_str(&body).map_err(error)?;
-        let super::timeline::Row::Event { record } = stored else {
+        let super::timeline::Row::Event { record } = serde_json::from_str(&body).map_err(error)?
+        else {
             return Err(error("a member fact has output encoding"));
         };
         raw_event(

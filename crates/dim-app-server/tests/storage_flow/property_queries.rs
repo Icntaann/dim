@@ -6,6 +6,105 @@ use dim_agent_runtime::{
 use serde_json::{Value, json};
 use std::num::NonZeroU64;
 
+/// Frozen v60 JSON decouples this query check from the current writer.
+#[tokio::test]
+async fn frozen_query_rows_keep_branch_order_and_the_legacy_output_default() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    let parent = vec![
+        record(
+            1,
+            EventKind::Extension(
+                ExtensionEvent::new("property", "value", json!({"label":"parent"})).unwrap(),
+            ),
+        ),
+        record(
+            2,
+            EventKind::BranchCreate(BranchCreateData {
+                at: BranchCreateAt::Sequence { sequence: 1 },
+                source: BranchSource::Host {
+                    operation_id: "make-child".into(),
+                },
+                branch: "child".into(),
+                prompt: "child".into(),
+                title: None,
+            }),
+        ),
+    ];
+    let child = vec![
+        text_with_id(1, "left", "child-1"),
+        text_with_id(2, "right", "child-2"),
+    ];
+    for (branch, records) in [("main", parent), ("child", child)] {
+        append(&store, key("properties", branch), records.clone())
+            .await
+            .unwrap();
+        memory
+            .append(
+                key("properties", branch),
+                records,
+                Box::new(|reply| reply.unwrap()),
+            )
+            .unwrap();
+    }
+    let physical = Connection::open(&database.0).unwrap();
+    for (branch, body) in [
+        (
+            "main",
+            r#"{"encoding":"event","record":{"event":{"id":"event-1","sequence":1,"create_at":1001,"tags":["stored"],"type":"property","name":"value","data":{"label":"parent"}},"trace":null,"refs":null,"batch_end":1}}"#,
+        ),
+        (
+            "child",
+            r#"{"turn_id":"turn","request_id":"request","started_at":1001,"records":[
+          {"event":{"id":"child-1","sequence":1,"create_at":1001,"tags":["stored"],"type":"step","name":"text","data":{"delta":"left"}},"refs":null,"batch_end":1},
+          {"event":{"id":"child-2","sequence":2,"create_at":1002,"tags":["stored"],"type":"step","name":"text","data":{"delta":"right"}},"refs":null,"batch_end":2}],"encoding":"output"}"#,
+        ),
+    ] {
+        assert_eq!(physical.execute("UPDATE timeline_events SET body=?1 WHERE session_id='properties' AND branch_id=?2 AND sequence=1", params![body, branch]).unwrap(), 1);
+    }
+    let mut chain = scope(2);
+    chain.key.branch_id = "child".into();
+    chain.segments[0].through = 1;
+    chain.segments.push(TimelineReadSegment {
+        branch_id: "child".into(),
+        from: 1,
+        through: 2,
+        stored_through: 2,
+        tail: vec![],
+    });
+    let mut query = fields(&["position", "data"]);
+    query.order_by = vec![QueryOrder {
+        key: QueryOrderKey::Position,
+        direction: TimelineQueryDirection::Descending,
+    }];
+    parity(&store, &memory, &chain, &query).await;
+    query.select = QuerySelect::Events;
+    parity(&store, &memory, &chain, &query).await;
+
+    // The old exact-position query accepted an output envelope without its tag.
+    assert_eq!(physical.execute("UPDATE timeline_events SET body=json_remove(body,'$.encoding') WHERE session_id='properties' AND branch_id='child' AND sequence=1", []).unwrap(), 1);
+    chain.segments.remove(0);
+    query.order_by.clear();
+    query.filter = Some(QueryFilter::In {
+        value: QueryOperand::Field {
+            path: "position.sequence".into(),
+        },
+        values: vec![json!(1), json!(2)],
+    });
+    parity(&store, &memory, &chain, &query).await;
+    drop(physical);
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn position_projection_returns_inline_and_packed_coordinates_without_a_second_body_query() {
     let database = Database::new();

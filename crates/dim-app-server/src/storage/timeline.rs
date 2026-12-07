@@ -1,8 +1,8 @@
 use super::{
     SqliteStorage, WorktreeDirectory,
     codec::{
-        self, CONTENT_BUDGET, ContentRow, ListReferences, OutputWire, Previous, Reader,
-        RequestBodies, Values, WireEvent,
+        self, CONTENT_BUDGET, ContentRow, ListReferences, Previous, Reader, RequestBodies, Values,
+        WireEvent,
     },
     files,
     metadata::Titles,
@@ -1230,8 +1230,7 @@ impl RoundWriter<'_> {
                 Ok(Some((None, parent)))
             })?;
             if let Some((sequence, body)) = found {
-                let row: Row = serde_json::from_str(&body).map_err(error)?;
-                let Row::Event { record } = row else {
+                let Row::Event { record } = serde_json::from_str(&body).map_err(error)? else {
                     return Err(error("request row is an output row"));
                 };
                 let Some(refs) = record.list()?.cloned() else {
@@ -3372,47 +3371,29 @@ fn transaction<'a>(
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "encoding", rename_all = "lowercase", deny_unknown_fields)]
-pub(super) enum Row<W = WireEvent> {
+pub(super) enum Row {
     Event {
-        record: Box<W>,
+        record: Box<WireEvent>,
     },
     Output {
         turn_id: String,
         request_id: String,
         started_at: u64,
-        records: Vec<W>,
+        records: Vec<WireEvent>,
     },
 }
-impl<W> Row<W> {
-    pub(super) fn wires_mut(&mut self) -> &mut [W] {
+impl Row {
+    pub(super) fn wires_mut(&mut self) -> &mut [WireEvent] {
         match self {
             Row::Event { record } => std::slice::from_mut(record),
             Row::Output { records, .. } => records,
         }
     }
-    pub(super) fn wires(&self) -> &[W] {
+    pub(super) fn wires(&self) -> &[WireEvent] {
         match self {
             Row::Event { record } => std::slice::from_ref(record),
             Row::Output { records, .. } => records,
         }
-    }
-}
-impl<W: OutputWire> Row<W> {
-    /// The row's records in storage order, with its output row-level turn and
-    /// request identity restored on each.
-    pub(super) fn into_wires(self) -> Result<Vec<W>> {
-        Ok(match self {
-            Row::Event { record } => vec![*record],
-            Row::Output {
-                turn_id,
-                request_id,
-                records,
-                ..
-            } => records
-                .into_iter()
-                .map(|wire| wire.restore(&turn_id, &request_id))
-                .collect::<Result<_>>()?,
-        })
     }
 }
 /// Whether a row of `kind` is written as an output row: several deltas of one
@@ -3817,14 +3798,35 @@ struct Fetched {
 impl Fetched {
     fn parse(first: u64, last: u64, kind: String, body: &str) -> Result<Self> {
         let row: Row = serde_json::from_str(body).map_err(error)?;
-        if matches!(row, Row::Output { .. }) && !output_row(&kind) {
-            return Err(error("output row has invalid event kind"));
-        }
+        let wires = match row {
+            Row::Event { record } => VecDeque::from([*record]),
+            Row::Output {
+                turn_id,
+                request_id,
+                records,
+                ..
+            } => {
+                if !output_row(&kind) {
+                    return Err(error("output row has invalid event kind"));
+                }
+                records
+                    .into_iter()
+                    .map(|mut wire| {
+                        let data = wire.event["data"]
+                            .as_object_mut()
+                            .ok_or_else(|| error("output data is missing"))?;
+                        data.insert("turn_id".into(), turn_id.clone().into());
+                        data.insert("request_id".into(), request_id.clone().into());
+                        Ok(wire)
+                    })
+                    .collect::<Result<_>>()?
+            }
+        };
         Ok(Self {
             first,
             last,
             kind,
-            wires: VecDeque::from(row.into_wires()?),
+            wires,
             records: vec![],
         })
     }
