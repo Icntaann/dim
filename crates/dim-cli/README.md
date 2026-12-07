@@ -1700,6 +1700,20 @@ Tab ──────► Command { area, Inspect { id } } ─► schedule.histo
 
 `dimcode login [PROVIDER]`, `dimcode account PROVIDER` and `dimcode logout PROVIDER` work on every Provider whose `provider.management` entry carries an `account` descriptor ([Provider management §3.1](../../docs/design/appserver/provider-management.md#31-read-models)). The descriptor's `namespace` names the methods (`<namespace>.login.begin` for device, `<namespace>.login.browser.begin`, `.login.browser.complete`, `.login.status`, `.login.cancel` and `<namespace>.logout`), and its `loginMethods` say which flow a Provider offers. No Provider id is compared. Without a PROVIDER, `login` lists the described accounts; `--help` lists the forms without starting a daemon.
 
+With a registered Google desktop client in the build, the local flow is:
+
+```text
+dimcode login google-ai-ultra
+    -> Google consent in the browser
+    -> Loopback callback to Dim
+    -> dimcode models google-ai-ultra
+```
+
+`dimcode account google-ai-ultra` shows sign-in status.
+`dimcode logout google-ai-ultra` removes the local grant. Model requests use
+the signed-in user's quota through Gemini Interactions. Google may process
+prompts, code and tool results under its terms for unpaid services.
+
 The `account` namespace is the Dim account, a [managed provider plugin](../dim-app-server/README.md#managed-provider-plugins) compiled into the account build of `dimcode` (built with `DIM_OAUTH_CLIENT_ID_CN` and `DIM_OAUTH_CLIENT_ID_GLOBAL` set); no Node runtime, plugin package or extraction is involved. Its calls also carry `providerId` and the account directory. Browser login opens the authorization URL when desktop integration is available, and also prints it. Paste the callback URL into the hidden prompt; `--redirect-uri URI` supplies the provider's registered redirect address. The default is Dim's registered `http://localhost:54321/auth/callback`. No local callback listener is started. The server validates state and performs the exchange. EOF, `Ctrl+C` or expiration cancels an uncompleted attempt.
 
 ```bash

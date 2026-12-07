@@ -27,6 +27,14 @@ The Dim account (`dimcode-api-oauth`) is the Rust plugin in [`crates/dim-oauth`]
 
 The account's OAuth client IDs never enter the repository. `dimcode` reads `DIM_OAUTH_CLIENT_ID_CN` and `DIM_OAUTH_CLIENT_ID_GLOBAL` at compile time: with both set it is the account build, with neither the API-key build, and with only one the build fails. Locally they come from `.env.dev` or the environment, so `./dev` builds the account build when they are set; release CI reads them from the repository secrets of the same names. No Node, package or extraction is involved. Development uses its own home, so a development login never touches the product home's `auth.json`.
 
+Google AI Ultra uses a Google Desktop app client registered to Dim. Set
+`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SEC` together at build time to enable it.
+Release and nightly builds read the matching GitHub secrets. Both values are
+embedded in the native application and can be recovered from the binary.
+User tokens and DPoP private keys stay in the selected Dim home's protected
+credential store. Google must grant the client `generative-language.peruserquota`
+and the user must have an eligible plan.
+
 Native account sharing reads the optional build-time secret `DIM_REMOTE_ACCESS_PROFILES`. Each issuer selects its manager and registered native clients. Its absence leaves LAN and Tailscale usable. Keep deployment values in the private build environment.
 
 ## CLI and daemon lifecycle
