@@ -23,6 +23,8 @@ pub(super) struct CountContextReads {
     attempts: AtomicUsize,
     /// The branch and bounds of every query read, in call order.
     pub(super) queries: std::sync::Mutex<Vec<(String, RangeInclusive<u64>)>>,
+    /// The branch, bounds and page limit of every `QuerySelect::Events` query.
+    pub(super) event_queries: std::sync::Mutex<Vec<EventQuery>>,
     /// The kinds of every query, in call order.
     pub(super) query_kinds: std::sync::Mutex<Vec<Vec<String>>>,
     pub(super) property_queries: std::sync::Mutex<Vec<QuerySpec>>,
@@ -52,6 +54,8 @@ pub(super) struct CountContextReads {
 }
 /// A branch, a range and which read of it, counted from 1.
 pub(super) type ReadOccurrence = (String, RangeInclusive<u64>, usize);
+/// A branch, a range and the page limit of one `QuerySelect::Events` query.
+pub(super) type EventQuery = (String, RangeInclusive<u64>, Option<u64>);
 
 /// One page a context fold read: the branch it read, where it began, the skip
 /// it asked for, and where it ended.
@@ -275,6 +279,13 @@ impl TimelineStore for CountContextReads {
                     .lock()
                     .unwrap()
                     .push((segment.branch_id.clone(), segment.from..=segment.through));
+                if matches!(query.select, QuerySelect::Events) {
+                    self.event_queries.lock().unwrap().push((
+                        segment.branch_id.clone(),
+                        segment.from..=segment.through,
+                        page.map(|page| page.limit.get()),
+                    ));
+                }
                 self.gate(&segment.branch_id, &(segment.from..=segment.through))
                     .await?;
             }
@@ -1803,12 +1814,20 @@ async fn each_model_step_reads_full_context_for_policy_and_streams_otherwise() {
             .await
             .unwrap();
         for input in ["x".repeat(1_500), "next".into(), "third".into()] {
+            store.event_queries.lock().unwrap().clear();
             let positions = store.positions.load(Ordering::SeqCst);
             session
                 .submit(input, InputMode::Queue, "main")
                 .await
                 .unwrap();
             session.idle("main").await.unwrap();
+            let event_queries = store.event_queries.lock().unwrap().clone();
+            assert!(
+                event_queries.iter().all(|(_, range, limit)| {
+                    *range.end() != u64::MAX && limit.is_some_and(|limit| limit <= 256)
+                }),
+                "policy={policy}; a model step issued an unbounded event read: {event_queries:?}"
+            );
             let positions = store.positions.load(Ordering::SeqCst) - positions;
             if policy {
                 assert!(

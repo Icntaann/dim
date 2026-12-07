@@ -5818,7 +5818,15 @@ async fn a_parent_read_carries_the_effects_its_tool_results_declared() {
         .await
         .unwrap();
     soon(session.idle("main")).await.unwrap();
-    let child = open_line(&session, "check the parser").await;
+    let before = line_ids(&session);
+    let created = tool_call(
+        &session,
+        "main",
+        r#"{"action":"create","prompt":"check the parser","idleNotice":"none"}"#,
+    )
+    .await;
+    assert_eq!(created.is_error, None, "{:?}", created.content);
+    let child = wait_new_line(&session, &before).await;
     let path = "/work/src/parse.py";
     let command = format!("cargo test --locked {}", "x".repeat(200));
     for call in [
@@ -5831,13 +5839,52 @@ async fn a_parent_read_carries_the_effects_its_tool_results_declared() {
             .unwrap();
         soon(session.idle("main")).await.unwrap();
     }
+    store.queries.lock().unwrap().clear();
     store.clear_event_queries();
-    let page = page_of(&tool_call(&session, &child, r#"{"action":"read","branch":"main"}"#).await);
+    let registry = probe
+        .tool_registry
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the Session registers its tools");
+    registry.definitions();
+    let result = registry
+        .contributed("branch")
+        .expect("the branch tool")
+        .handler
+        .execute(
+            ToolCall {
+                id: "parent-read".into(),
+                name: "branch".into(),
+                input: serde_json::json!({"action": "read", "branch": "main"})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            },
+            ToolExecutionContext {
+                turn_id: "parent-read".into(),
+                request_id: "parent-read".into(),
+                branch_id: child.clone(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(branch, _)| branch == "main"),
+        "branch read must query main"
+    );
     assert_eq!(
         store.event_queries_for("main"),
         0,
         "branch reads must not decode whole stored events"
     );
+    let page = page_of(&result);
     let items = page["items"].as_array().expect("page items");
     let results: Vec<&serde_json::Value> = items
         .iter()
