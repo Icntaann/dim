@@ -218,10 +218,12 @@ pub(crate) fn identity(definition: &ToolDefinition) -> Option<(&str, &str)> {
 
 /// The former spelling `definition` answers to when `owners` and `origin`
 /// agree on one holder: exactly one `(source key, tool name)` holds the
-/// identity, and it is the one the record names. Anything else is
-/// `Ambiguous` — another handler shares the identity, or the one left is not
-/// the one first observed — so no grant or exact Hook may select it. An
-/// explicit deny still reads the spelling in both cases.
+/// identity, and either the branch's chain names that holder or the chain
+/// names no holder for the identity, so the request's single bound
+/// declaration decides. Anything else is `Ambiguous` — another handler
+/// shares the identity, or the one left is not the one the chain names — so
+/// no grant or exact Hook may select it. An explicit deny still reads the
+/// spelling in both cases.
 pub(crate) fn legacy_alias<'a>(
     definition: &ToolDefinition,
     owners: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
@@ -238,7 +240,8 @@ pub(crate) fn legacy_alias<'a>(
     let (source_key, tool_name) = owners.into_iter().next().expect("one owner");
     match origin {
         Some(origin) if origin.owns(source_key, tool_name) => LegacyAlias::Unique(alias),
-        _ => LegacyAlias::Ambiguous(alias),
+        Some(_) => LegacyAlias::Ambiguous(alias),
+        None => LegacyAlias::Unique(alias),
     }
 }
 

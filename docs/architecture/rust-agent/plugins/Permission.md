@@ -55,7 +55,8 @@ the same tool. Derivation reads the registration, never the name's shape: a look
 digest answers only to its own rules. A saved grant in the former opaque spelling acts only on the handler named
 by the first persisted configuration in the branch's own chain that declares that `(mcpServerId, mcpOriginalToolName)`
 identity: each branch derives its own record from that configuration, so the decision no longer depends on a live
-source observation. A configuration written before the readable minting carries the source keys of
+source observation. A branch whose chain names no holder for the identity decides from the single declaration its
+request bound; a second bound declaration leaves it ambiguous. A configuration written before the readable minting carries the source keys of
 that same event in `tool_sources`, so an old opaque declaration resolves to the holder and to the readable name
 it mints now; a declaration whose sources are unclear leaves the identity undetermined. While the current
 declarations hold the identity uniquely and it is that recorded holder, the

@@ -67,7 +67,8 @@ exact Hook in the shared old spelling act only on the handler named by the first
 persisted configuration in the branch's own chain that declares that identity:
 each branch derives its own record from that configuration, where the event's
 `tool_sources` resolve a declaration written before the readable minting to its
-holder and the readable name it mints now. While the configured entry is named
+holder and the readable name it mints now. A branch whose chain names no holder decides from the single
+declaration its request bound. While the configured entry is named
 there and remains the unique holder,
 detaching the binding restores its rules; when the binding is named there,
 the configured entry that remains is not the recorded holder and the rules

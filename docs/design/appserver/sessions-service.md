@@ -225,7 +225,8 @@ and the rule meets the registration in any Session whose policy carries it, star
 carry the same `(mcpServerId, mcpOriginalToolName)` share that identity, and the legacy alias acts only on the
 handler named by the first persisted configuration in the branch's own chain that declares it: each branch derives
 its own record from that configuration, so opening or restoring a
-sibling branch in either order does not change it. A configuration written before the readable minting carries
+sibling branch in either order does not change it. A branch whose chain names no holder decides from the single
+declaration its request bound. A configuration written before the readable minting carries
 the source keys of the same event in `tool_sources`, so an old opaque declaration resolves to its holder and the
 readable name it mints now. While the current declarations hold the identity uniquely and it is that recorded
 holder, the alias grants it, and a second bound

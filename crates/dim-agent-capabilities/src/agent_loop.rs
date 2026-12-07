@@ -1281,6 +1281,10 @@ impl AgentLoop {
                     streamed.prompt.clone(),
                 );
                 let history = prefix.messages(entries);
+                owner
+                    .binding
+                    .restore_origins(&owner.timeline)
+                    .await?;
                 let mut settings = match &configuration {
                     Some(data) => crate::host::ModelSettings {
                         provider_id: data.settings.provider_id.clone(),
