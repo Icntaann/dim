@@ -2059,7 +2059,10 @@ impl Branch {
         let results: Vec<_> = data
             .results
             .into_iter()
-            .filter(|item| !crate::tool_executor::is_reload_settled(&item.result))
+            .filter(|item| {
+                !crate::tool_executor::is_reload_settled(&item.result)
+                    && !crate::tool_executor::is_unoffered_settled(&item.result)
+            })
             .collect();
         if results.is_empty() {
             return Ok(());

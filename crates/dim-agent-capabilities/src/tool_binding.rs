@@ -60,6 +60,15 @@ struct State {
     snapshots: HashMap<String, Snapshot>,
 }
 
+/// Why a call may not use the request's binding.
+#[derive(Debug)]
+pub enum AdmitError {
+    /// The request has no active binding.
+    Unbound(String),
+    /// The name is outside the request's visible or delegated set.
+    Unoffered(String),
+}
+
 pub struct ToolBinding {
     registry: Arc<ToolRegistry>,
     /// The first holder of each MCP identity in this branch's persisted
@@ -387,12 +396,11 @@ impl ToolBinding {
 
     /// Whether a call may name `name`: a top-level call only inside the
     /// request's visible set, a Code Mode child only inside its delegated set.
-    pub fn admit(&self, request_id: &str, name: &str, child: bool) -> Result<(), String> {
+    pub fn admit(&self, request_id: &str, name: &str, child: bool) -> Result<(), AdmitError> {
         let state = self.state.lock().unwrap();
-        let snapshot = state
-            .snapshots
-            .get(request_id)
-            .ok_or_else(|| format!("request {request_id} has no active tool binding"))?;
+        let snapshot = state.snapshots.get(request_id).ok_or_else(|| {
+            AdmitError::Unbound(format!("request {request_id} has no active tool binding"))
+        })?;
         let allowed = if child {
             &snapshot.delegated
         } else {
@@ -401,7 +409,7 @@ impl ToolBinding {
         if allowed.contains(name) {
             Ok(())
         } else {
-            Err(unknown_tool(name, allowed))
+            Err(AdmitError::Unoffered(unknown_tool(name, allowed)))
         }
     }
 

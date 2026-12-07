@@ -337,9 +337,16 @@ enum Extra {
     /// [`Served`](Self::Served) plus a registered tool that literally occupies
     /// the former opaque spelling of `lookup`'s identity, without MCP metadata.
     Squatter,
+    /// [`Served`](Self::Served) plus a `before` callback on `model/call` that
+    /// keeps only `read` and `exec`, so a batch that still names `lookup`
+    /// exercises the narrowed-list refusal.
+    Narrowed,
     /// A Code Mode entry tool whose child calls run through the branch's
     /// `ToolExecutor`, with no tool source so the branch adopts no tool part.
     CodeMode,
+    /// [`CodeMode`](Self::CodeMode) whose program first calls a name outside
+    /// its delegated set.
+    CodeModeOutside,
 }
 
 /// The handler of the test's registered `deploy` tool.
@@ -446,6 +453,42 @@ impl DynPlugin for ServedSource {
     }
 }
 
+/// Keeps only `read` and `exec` in the committed `model/call` declaration, so
+/// a batch that still names `lookup` was calling a tool the final list no
+/// longer offered.
+struct NarrowTools {
+    timeline: Key<Timeline>,
+}
+impl DynPlugin for NarrowTools {
+    fn name(&self) -> &str {
+        "NarrowTools"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.timeline.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let timeline = ctx.require_at(&self.timeline)?;
+            timeline.before(ctx, "narrow-tools", &["model/call"], |mut draft| {
+                if let EventKind::ModelCall(call) = &mut draft.kind {
+                    let request = Arc::make_mut(&mut call.request);
+                    if let Some(tools) = request.tools.take() {
+                        request.tools = Some(Arc::new(
+                            tools
+                                .iter()
+                                .filter(|tool| matches!(tool.name.as_str(), "read" | "exec"))
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                        ));
+                    }
+                }
+                Ok(draft)
+            })?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
 /// The name a squatter registers: the former opaque spelling of the `Served`
 /// source's `server`/`lookup_item` identity, which the readable minting left
 /// free for an ordinary registration.
@@ -513,13 +556,23 @@ struct CodeModeControl {
     release: tokio::sync::Notify,
 }
 
-/// The entry tool's handler: one child `read`, then one child `exec`, both
-/// through the branch's `ToolExecutor` as a real Code Mode program does.
+/// The child calls a Code Mode test's program makes.
+#[derive(Clone, Copy)]
+enum CodeModeProgram {
+    /// A delegated `read`, then a delegated `exec`.
+    Delegated,
+    /// A name outside the delegated set, then a delegated `read`.
+    Outside,
+}
+
+/// The entry tool's handler: the program's child calls go through the
+/// branch's `ToolExecutor` as a real Code Mode program does.
 struct CodeModeChild {
     executor: Arc<dim_agent_capabilities::tool_executor::ToolExecutor>,
     control: Arc<CodeModeControl>,
     note: PathBuf,
     mark: PathBuf,
+    program: CodeModeProgram,
 }
 impl ToolHandler for CodeModeChild {
     fn execute(
@@ -538,30 +591,57 @@ impl ToolHandler for CodeModeChild {
                 cancel.child_token(),
             )
             .map_err(|error| HostError::failed(error.to_string()))?;
-            let read = gate
-                .invoke(ToolCall {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    name: "read".into(),
-                    input: serde_json::from_value(serde_json::json!({"path": self.note}))
-                        .expect("child call input"),
-                })
-                .await?;
-            let exec = gate
-                .invoke(ToolCall {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    name: "exec".into(),
-                    input: serde_json::from_value(serde_json::json!({
-                        "command": format!("printf child > {}", self.mark.display())
-                    }))
-                    .expect("child call input"),
-                })
-                .await?;
+            let result = match self.program {
+                CodeModeProgram::Delegated => {
+                    let read = gate
+                        .invoke(ToolCall {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: "read".into(),
+                            input: serde_json::from_value(serde_json::json!({"path": self.note}))
+                                .expect("child call input"),
+                        })
+                        .await?;
+                    let exec = gate
+                        .invoke(ToolCall {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: "exec".into(),
+                            input: serde_json::from_value(serde_json::json!({
+                                "command": format!("printf child > {}", self.mark.display())
+                            }))
+                            .expect("child call input"),
+                        })
+                        .await?;
+                    ToolResult::text(format!(
+                        "{}/{}",
+                        read.is_error != Some(true),
+                        exec.is_error != Some(true)
+                    ))
+                }
+                CodeModeProgram::Outside => {
+                    let outside = gate
+                        .invoke(ToolCall {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: "not_delegated".into(),
+                            input: Default::default(),
+                        })
+                        .await?;
+                    let read = gate
+                        .invoke(ToolCall {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: "read".into(),
+                            input: serde_json::from_value(serde_json::json!({"path": self.note}))
+                                .expect("child call input"),
+                        })
+                        .await?;
+                    ToolResult::text(format!(
+                        "{}/{}",
+                        outside.is_error == Some(true),
+                        read.is_error != Some(true)
+                    ))
+                }
+            };
             gate.close().await;
-            Ok(ToolResult::text(format!(
-                "{}/{}",
-                read.is_error != Some(true),
-                exec.is_error != Some(true)
-            )))
+            Ok(result)
         })
     }
 }
@@ -574,6 +654,7 @@ struct CodeModeChildTool {
     control: Arc<CodeModeControl>,
     note: PathBuf,
     mark: PathBuf,
+    program: CodeModeProgram,
 }
 impl DynPlugin for CodeModeChildTool {
     fn name(&self) -> &str {
@@ -601,6 +682,7 @@ impl DynPlugin for CodeModeChildTool {
                         control: self.control.clone(),
                         note: self.note.clone(),
                         mark: self.mark.clone(),
+                        program: self.program,
                     }),
                 },
             )?;
@@ -814,10 +896,33 @@ impl Env {
                     },
                 ));
             }
-            Extra::CodeMode => {
+            Extra::Narrowed => {
+                builder.require_feature(Feature::new("ServedSource").session(
+                    "ServedSource",
+                    |names| {
+                        Ok(Box::new(ServedSource {
+                            registry: names.key()?,
+                        }))
+                    },
+                ));
+                builder.require_feature(Feature::new("NarrowTools").branch(
+                    "NarrowTools",
+                    |names| {
+                        Ok(Box::new(NarrowTools {
+                            timeline: names.key()?,
+                        }))
+                    },
+                ));
+            }
+            Extra::CodeMode | Extra::CodeModeOutside => {
                 let control = codemode.clone();
                 let note = dir.join("work/note.txt");
                 let mark = dir.join("work/child-ran.txt");
+                let program = if extra == Extra::CodeModeOutside {
+                    CodeModeProgram::Outside
+                } else {
+                    CodeModeProgram::Delegated
+                };
                 builder.require_feature(Feature::new("CodeModeChildTool").branch(
                     "CodeModeChildTool",
                     move |names| {
@@ -827,6 +932,7 @@ impl Env {
                             control: control.clone(),
                             note: note.clone(),
                             mark: mark.clone(),
+                            program,
                         }))
                     },
                 ));
@@ -5816,6 +5922,300 @@ async fn recovery_settlements_start_no_hook_but_new_tool_failures_do() {
     assert_eq!(payloads.len(), before + 1);
     assert_ne!(payloads.last().unwrap()["tool_use_id"], old_call);
     assert_eq!(payloads.last().unwrap()["tool_response"]["is_error"], true);
+    env.close().await;
+}
+
+/// A corrective result for a name the final declaration never offered is one
+/// call's error, not a tool failure: it reaches the model but starts no
+/// `PostToolUseFailure`. A declared call that really fails and a declared call
+/// its `PreToolUse` hook refuses each keep one failure-hook run in the same
+/// batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unoffered_call_skips_the_failure_hook_while_declared_failures_keep_it() {
+    let env = Env::with_tools(Extra::Narrowed, &["read", "exec", "lookup"]).await;
+    let runs = env.path("failure-runs");
+    let before = env.path("before-runs");
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "input=$(cat); printf '%s\\n' \"$input\" >> {}; \
+                 case \"$input\" in *denied-call*) \
+                 printf 'blocked by the guard' >&2; exit 2;; esac",
+                before.display()
+            ),
+        }))],
+        "PostToolUseFailure": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "input=$(cat); printf 'failure\\n' >> {}; \
+                 case \"$input\" in *denied-call*) \
+                 printf '%s' '{{\"hookSpecificOutput\":{{\"additionalContext\":\"last-failure\"}}}}';; esac",
+                runs.display()
+            ),
+        }))],
+    })));
+    let session = env.session().await;
+    turn(
+        &session,
+        "tools: lookup {\"query\":\"x\"} | not_a_tool {} | \
+         exec {\"command\":\"exit 1\"} | exec {\"command\":\"printf denied-call\"}",
+    )
+    .await;
+    // The denied call is the batch's last failure; its context block is
+    // written after every earlier failure hook run finished.
+    let blocks = wait_blocks(&session, "post-tool", 1).await;
+    assert!(blocks[0].contains("last-failure"), "{blocks:?}");
+
+    let local = events(&session).await;
+    let batch = local
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) if data.call_event_id.is_some() => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the batch result");
+    assert_eq!(batch.results.len(), 4, "a call of the batch is missing");
+    let calls: Vec<ToolCall> = local
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolCall(data) => Some(data.calls.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let result_of = |name: &str, needle: Option<&str>| {
+        let call = calls
+            .iter()
+            .find(|call| {
+                call.name == name
+                    && needle.is_none_or(|needle| {
+                        call.input
+                            .get("command")
+                            .and_then(|command| command.as_str())
+                            .is_some_and(|command| command.contains(needle))
+                    })
+            })
+            .unwrap_or_else(|| panic!("no call for {name} {needle:?}"));
+        batch
+            .results
+            .iter()
+            .find(|result| result.call_id == call.id)
+            .unwrap_or_else(|| panic!("{name} has no result"))
+            .result
+            .clone()
+    };
+    let settlement = |result: &ToolResult| {
+        result
+            .structured_content
+            .as_ref()
+            .and_then(|content| content.get("settlement"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    for unoffered in [result_of("lookup", None), result_of("not_a_tool", None)] {
+        assert_eq!(unoffered.is_error, Some(true));
+        assert!(
+            result_text(&unoffered).starts_with("Unknown tool:"),
+            "{}",
+            result_text(&unoffered)
+        );
+        assert_eq!(settlement(&unoffered).as_deref(), Some("unoffered"));
+    }
+    for declared in [
+        result_of("exec", Some("exit 1")),
+        result_of("exec", Some("denied-call")),
+    ] {
+        assert_eq!(declared.is_error, Some(true));
+        assert_eq!(settlement(&declared), None);
+    }
+    assert_eq!(
+        line_count(&runs),
+        2,
+        "only the two declared calls that failed run PostToolUseFailure"
+    );
+    assert_eq!(
+        line_count(&before),
+        2,
+        "PreToolUse sees only the declared calls, never an unoffered one"
+    );
+    env.close().await;
+}
+
+/// A Code Mode child call that genuinely fails still reaches
+/// `PostToolUseFailure`; the unoffered-call exclusion is per call and never
+/// suppresses a delegated failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_mode_child_failure_still_runs_the_failure_hook() {
+    let env = Env::with_tools(Extra::CodeMode, &["read", "exec", "codemode"]).await;
+    let runs = env.path("child-failure-runs");
+    let done = env.path("child-failure-runs.done");
+    let permission = env.path("child-exec-permission");
+    env.sources.set(document(serde_json::json!({
+        "PermissionRequest": [serde_json::json!({
+            "matcher": "Bash",
+            "hooks": [{"type": "command", "command": allowing(&permission)}],
+        })],
+        "PostToolUseFailure": [command(serde_json::json!({
+            "type": "command",
+            "command": format!("printf 'failure\\n' >> {}; : > {}", runs.display(), done.display()),
+        }))],
+    })));
+    // `work/note.txt` stays absent: the child's delegated read fails, while
+    // its exec is allowed and succeeds.
+    let session = env.codemode_session().await;
+    session
+        .submit("tool:codemode {}".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let parent = wait_event(&session, |kind| match kind {
+        EventKind::ToolCall(data) => data
+            .calls
+            .iter()
+            .find(|call| call.name == "codemode")
+            .map(|call| call.id.clone()),
+        _ => None,
+    })
+    .await;
+    env.codemode.started.notified().await;
+    env.codemode.release.notify_one();
+    wait_file(
+        &permission,
+        "the child exec did not reach the permission hook",
+    )
+    .await;
+    wait_file(&done, "the child failure did not run the failure hook").await;
+    wait_event(&session, |kind| match kind {
+        EventKind::ToolResult(data)
+            if data.results.iter().any(|result| result.call_id == parent) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let local = events(&session).await;
+    let result = local
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => data
+                .results
+                .iter()
+                .find(|result| result.call_id == parent)
+                .map(|result| result.result.clone()),
+            _ => None,
+        })
+        .expect("the parent result");
+    assert_eq!(result_text(&result), "false/true");
+    assert_eq!(line_count(&runs), 1);
+    env.close().await;
+}
+
+/// A Code Mode child call outside the request's delegated set gets the same
+/// corrective result as a top-level unoffered call and starts no
+/// `PostToolUseFailure`; a delegated sibling that really fails still runs the
+/// failure hook once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_outside_its_delegated_scope_is_refused_without_the_failure_hook() {
+    let env = Env::with_tools(Extra::CodeModeOutside, &["read", "exec", "codemode"]).await;
+    let runs = env.path("outside-failure-runs");
+    env.sources.set(document(serde_json::json!({
+        "PostToolUseFailure": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "input=$(cat); \
+                 case \"$input\" in \
+                 *'\"tool_name\":\"read\"'*) printf 'read\\n' >> {runs};; \
+                 *'\"tool_name\":\"not_delegated\"'*) printf 'other\\n' >> {runs};; \
+                 esac; \
+                 printf '%s' '{{\"hookSpecificOutput\":{{\"additionalContext\":\"seen\"}}}}'",
+                runs = runs.display()
+            ),
+        }))],
+    })));
+    // `work/note.txt` stays absent: the delegated read fails, while the
+    // out-of-scope call is refused before any handler runs.
+    let session = env.codemode_session().await;
+    session
+        .submit("tool:codemode {}".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let parent = wait_event(&session, |kind| match kind {
+        EventKind::ToolCall(data) => data
+            .calls
+            .iter()
+            .find(|call| call.name == "codemode")
+            .map(|call| call.id.clone()),
+        _ => None,
+    })
+    .await;
+    env.codemode.started.notified().await;
+    env.codemode.release.notify_one();
+    wait_event(&session, |kind| match kind {
+        EventKind::ToolResult(data)
+            if data.results.iter().any(|result| result.call_id == parent) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    // The failing read is the program's last call, so its context block is
+    // written after the out-of-scope item's own point was handled.
+    let blocks = wait_blocks(&session, "post-tool", 1).await;
+    assert!(blocks[0].contains("seen"), "{blocks:?}");
+
+    let local = events(&session).await;
+    let outside_id = local
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolCall(data) => data
+                .calls
+                .iter()
+                .find(|call| call.name == "not_delegated")
+                .map(|call| (event.id.clone(), call.id.clone())),
+            _ => None,
+        })
+        .expect("the out-of-scope child call");
+    let outside = local
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data)
+                if data.call_event_id.as_deref() == Some(outside_id.0.as_str()) =>
+            {
+                data.results
+                    .iter()
+                    .find(|result| result.call_id == outside_id.1)
+                    .map(|result| result.result.clone())
+            }
+            _ => None,
+        })
+        .expect("the out-of-scope child result");
+    assert_eq!(outside.is_error, Some(true));
+    assert!(
+        result_text(&outside).starts_with("Unknown tool:"),
+        "{}",
+        result_text(&outside)
+    );
+    assert_eq!(
+        outside
+            .structured_content
+            .as_ref()
+            .and_then(|content| content.get("settlement"))
+            .and_then(serde_json::Value::as_str),
+        Some("unoffered")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&runs)
+            .unwrap_or_default()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["read"],
+        "the out-of-scope child started the failure hook"
+    );
+    assert_eq!(result_text(&last_result(&session).await), "true/false");
     env.close().await;
 }
 

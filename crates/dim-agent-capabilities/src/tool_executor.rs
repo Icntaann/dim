@@ -165,14 +165,21 @@ async fn run_child(
     let outcome = AssertUnwindSafe(dim_agent_runtime::core::with_parent_call_id(
         child_call_id,
         async {
-            let admitted = admit(
+            let admitted = match admit(
                 &executor.binding,
                 &executor.approval,
                 call.clone(),
                 &context,
                 cancel.clone(),
             )
-            .await?;
+            .await
+            {
+                Ok(admitted) => admitted,
+                Err(AdmissionFailure::Unoffered(message)) => {
+                    return Ok(unoffered_settled(ToolResult::error(message)));
+                }
+                Err(AdmissionFailure::Failed(error)) => return Err(error),
+            };
             let publication = ToolCallPublication::default();
             publication.assign(&executor.timeline, batch.sequence);
             run(admitted, context.clone(), cancel, Some(publication)).await
@@ -538,7 +545,10 @@ impl DynPlugin for ToolExecutorPlugin {
                                                         settle(outcome)
                                                     }
                                                 }
-                                                Ok(Err(error)) => {
+                                                Ok(Err(AdmissionFailure::Unoffered(message))) => {
+                                                    (unoffered_settled(ToolResult::error(message)), "failure")
+                                                }
+                                                Ok(Err(AdmissionFailure::Failed(error))) => {
                                                     let outcome = if matches!(
                                                         error,
                                                         HostError::Cancelled(_)
@@ -686,6 +696,19 @@ struct Admitted {
     call: ToolCall,
 }
 
+/// Why admission refused a call. Only a name outside the request's set is a
+/// corrective refusal the model can recover from; every other refusal is an
+/// ordinary call failure and keeps its Hook behavior.
+enum AdmissionFailure {
+    Unoffered(String),
+    Failed(HostError),
+}
+impl From<HostError> for AdmissionFailure {
+    fn from(error: HostError) -> Self {
+        Self::Failed(error)
+    }
+}
+
 /// Admits one call through Approval. It starts the moment the batch starts
 /// and settles on its own, whatever step is running, so a batch's approval
 /// questions appear together and one call never waits for a sibling's.
@@ -695,15 +718,22 @@ async fn admit(
     call: ToolCall,
     context: &ToolExecutionContext,
     cancel: CancellationToken,
-) -> Result<Admitted, HostError> {
+) -> Result<Admitted, AdmissionFailure> {
     let child = dim_agent_runtime::core::current_parent_call_id().is_some();
     binding
         .admit(&context.request_id, &call.name, child)
-        .map_err(HostError::failed)?;
+        .map_err(|error| match error {
+            crate::tool_binding::AdmitError::Unbound(message) => {
+                AdmissionFailure::Failed(HostError::failed(message))
+            }
+            crate::tool_binding::AdmitError::Unoffered(message) => {
+                AdmissionFailure::Unoffered(message)
+            }
+        })?;
     let tool = match binding.handler(&context.request_id, &call.name) {
         Ok(tool) => tool,
         // An unknown tool is denied here, without an approval question.
-        Err(message) => return Err(HostError::failed(message)),
+        Err(message) => return Err(AdmissionFailure::Failed(HostError::failed(message))),
     };
     let claim = binding.take_claim(&context.request_id, &call.id);
     let risk = tool.handler.risk(&call).or(tool.definition.risk.as_deref());
@@ -1244,6 +1274,27 @@ pub(crate) fn is_reload_settled(result: &ToolResult) -> bool {
         .as_ref()
         .and_then(|content| content.get("settlement"))
         .is_some_and(|value| value == CAPABILITY_RELOADING)
+}
+
+/// The settlement value of a call the request's final declaration never
+/// offered: the model gets its corrective error, but it is not a tool failure.
+const UNOFFERED_SETTLEMENT: &str = "unoffered";
+
+/// Marks a result as the corrective refusal of an unoffered call. The mark is
+/// internal state (`structuredContent`), beside the recovery settlement.
+fn unoffered_settled(mut result: ToolResult) -> ToolResult {
+    result
+        .structured_content
+        .get_or_insert_with(Default::default)
+        .insert("settlement".into(), UNOFFERED_SETTLEMENT.into());
+    result
+}
+pub(crate) fn is_unoffered_settled(result: &ToolResult) -> bool {
+    result
+        .structured_content
+        .as_ref()
+        .and_then(|content| content.get("settlement"))
+        .is_some_and(|value| value == UNOFFERED_SETTLEMENT)
 }
 
 #[cfg(test)]
