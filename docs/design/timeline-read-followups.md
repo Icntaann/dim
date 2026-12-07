@@ -130,3 +130,15 @@ just to test a known request/call. Predicates that require referenced content re
 existing execution path. Position-limited non-output candidate reads apply the exact
 predicate and ordered limit before projecting fields; limiting an incomplete predicate is
 not allowed.
+
+## 合并输出行的单次解码（#2653 第 4 项）
+
+历史读只按物理行读取一次。选中位置先按 `(branch_id, 覆盖该序号的 sequence)` 归并成不同的物理行，每条语句最多带入 128 个位置；SQL 只返回 `branch_id`、`sequence` 和 `body`，不再用 `json_extract`/`json_set`/`json_remove` 为每个逻辑事件重建一段 JSON。Rust 对每行 `body` 只反序列化一次 `Row`，再按既有打包合同取 `records[logical_sequence - sequence]`。同一行服务多个逻辑事件时，后一个事件复用这次解码结果，不重新读取或解析该行。
+
+`Row<WireEventHead>` 与持久化 `Row<WireEvent>` 共用同一份行形状；查询侧的头部类型把 `trace` 当作 `IgnoredAny` 跳过，不构造 before trace。查询返回的事件本来不含 trace，跳过它避免为未返回的数据付出解析和分配。字段投影中需要内容引用的行也走同一批 `selected_wires`，不再逐位置执行 `wire_at`；只选内联字段的查询仍不读取事件体。
+
+读取合同不变：`event` 行恰好一条 record；`output` 行按行内顺序提供连续逻辑事件，行级 `turn_id`/`request_id` 在取记录时补回，`trace` 不返回；`encoding` 缺省按 output 读取；所选下标超出 `records` 长度或物理行缺失时返回原 “selected event is missing” 错误。位置按调用方给出的顺序返回，跨分支、反向页、publishing tail 和原子批次边界都由既有选择层保证。
+
+该改动不修改持久化格式、wire 字段、写入阈值或查询结果类型。代价上限是一条物理行正文（既有 4 KiB 合并阈值加上一个片段），不为查询增加跨语句缓存、服务或持久投影。分页基准仍然读同一份历史，`paged-reads` 与 `reads` 的 release 前后数字随 PR 报告；原型数字不作为交付数字。
+
+验收使用一次性库和冻结 wire fixture，对多 record 输出行比较改前路径、Memory store 与改后 SQLite 的返回事件：`encoding=event`/`output`、行级 turn/request 补回、trace 不返回、跨分支与反向位置。查询统计中 `selected_events` 返回行数是不同物理行数；同一行内的多个逻辑位置不得让它按位置数增长。`store_events` 等既有整行读取路径保持不变。

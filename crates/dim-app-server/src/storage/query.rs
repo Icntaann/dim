@@ -1,6 +1,7 @@
 use super::{
-    codec::{Reader, WireEvent},
+    codec::{Reader, WireEvent, WireEventHead},
     sqlite::error,
+    timeline::{Row, read_sequence},
 };
 use dim_agent_runtime::{
     AgentError, QueryComparison, QueryCursor, QueryEvent, QueryFilter, QueryOperand, QueryOrderKey,
@@ -9,8 +10,7 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::TimelinePosition;
 use rusqlite::{
-    Connection, OptionalExtension, functions::FunctionFlags, params, params_from_iter,
-    types::Value as SqlValue,
+    Connection, functions::FunctionFlags, params, params_from_iter, types::Value as SqlValue,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -1793,25 +1793,31 @@ fn project_wire(
     }
 }
 
-fn wire_at(
-    connection: &Connection,
-    scope: &TimelineReadScope,
-    ordinal: usize,
-    sequence: u64,
-) -> Result<WireEvent> {
-    let branch = &scope.segments[ordinal].branch_id;
-    let encoded: Option<String> = connection.prepare_cached(
-        "SELECT CASE json_extract(body,'$.encoding') WHEN 'event' THEN json_remove(json_extract(body,'$.record'),'$.trace') ELSE
-          json_remove(json_set(json_extract(e.body,'$.records['||(?3-e.sequence)||']'),'$.event.data.turn_id',json_extract(e.body,'$.turn_id'),
-            '$.event.data.request_id',json_extract(e.body,'$.request_id')),'$.trace') END
-         FROM timeline_events e WHERE session_id=?1 AND branch_id=?2 AND sequence<=?3 AND last_sequence>=?3
-         ORDER BY sequence DESC LIMIT 1",
-    ).map_err(error)?.query_row(
-        params![scope.key.session_id,branch,sequence as i64], |row| row.get(0),
-    ).optional().map_err(error)?;
-    let encoded =
-        encoded.ok_or_else(|| error("selected event is missing from its stored interval"))?;
-    serde_json::from_str(&encoded).map_err(error)
+/// One stored physical row, decoded for a query read. `records` is indexed by
+/// the logical sequence offset within the row, which is the packing contract an
+/// output row writes.
+struct DecodedRow {
+    branch: String,
+    first: u64,
+    records: Vec<Option<WireEvent>>,
+}
+impl DecodedRow {
+    fn decode(branch: String, first: u64, body: &str) -> Result<Self> {
+        let row: Row<WireEventHead> = serde_json::from_str(body).map_err(error)?;
+        Ok(Self {
+            branch,
+            first,
+            records: row
+                .into_wires()?
+                .into_iter()
+                .map(|wire| Some(wire.into_wire()))
+                .collect(),
+        })
+    }
+    fn take(&mut self, sequence: u64) -> Option<WireEvent> {
+        let index = usize::try_from(sequence.checked_sub(self.first)?).ok()?;
+        self.records.get_mut(index)?.take()
+    }
 }
 
 fn selected_wires(
@@ -1820,47 +1826,73 @@ fn selected_wires(
     positions: &[(usize, u64)],
     #[cfg(feature = "testing")] statistics: &Statistics,
 ) -> Result<Vec<WireEvent>> {
-    let mut parameters = vec![SqlValue::Text(scope.key.session_id.clone())];
-    let wanted = positions
-        .iter()
-        .enumerate()
-        .map(|(index, &(ordinal, sequence))| {
-            parameters.push(SqlValue::Text(scope.segments[ordinal].branch_id.clone()));
-            parameters.push(SqlValue::Integer(sequence as i64));
-            format!("({index},?{},?{})", parameters.len() - 1, parameters.len())
+    if positions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let wanted = serde_json::to_string(
+        &positions
+            .iter()
+            .map(|&(ordinal, sequence)| (scope.segments[ordinal].branch_id.as_str(), sequence))
+            .collect::<Vec<_>>(),
+    )
+    .expect("selected positions are JSON values");
+    // One row per distinct physical row, not per wanted position: a packed
+    // output row supplies several logical events, and its body is parsed once.
+    let sql = "WITH wanted(branch,seq) AS (
+           SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?2)
+         ), physical AS (
+           SELECT e.branch_id AS branch,e.sequence AS first,e.body AS body
+           FROM wanted w CROSS JOIN timeline_events e ON e.session_id=?1 AND e.branch_id=w.branch
+             AND e.sequence=(SELECT p.sequence FROM timeline_events p
+               WHERE p.session_id=?1 AND p.branch_id=w.branch AND p.sequence<=w.seq
+                 AND p.last_sequence>=w.seq ORDER BY p.sequence DESC LIMIT 1)
+           GROUP BY e.branch_id,e.sequence
+         )
+         SELECT branch,first,body FROM physical ORDER BY branch,first";
+    let mut statement = connection.prepare_cached(sql).map_err(error)?;
+    let mut rows = statement
+        .query_map(params![&scope.key.session_id, &wanted], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                read_sequence(row, 1)?,
+                row.get::<_, String>(2)?,
+            ))
         })
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "WITH wanted(ord,branch,seq) AS (VALUES {wanted})
-         SELECT CASE json_extract(e.body,'$.encoding') WHEN 'event' THEN
-           json_remove(json_extract(e.body,'$.record'),'$.trace') ELSE
-           json_remove(json_set(json_extract(e.body,'$.records['||(w.seq-e.sequence)||']'),
-             '$.event.data.turn_id',json_extract(e.body,'$.turn_id'),
-             '$.event.data.request_id',json_extract(e.body,'$.request_id')),'$.trace') END
-         FROM wanted w JOIN timeline_events e ON e.session_id=?1 AND e.branch_id=w.branch
-           AND e.sequence=(SELECT p.sequence FROM timeline_events p
-             WHERE p.session_id=?1 AND p.branch_id=w.branch AND p.sequence<=w.seq
-               AND p.last_sequence>=w.seq ORDER BY p.sequence DESC LIMIT 1)
-         ORDER BY w.ord"
-    );
-    let mut statement = connection.prepare(&sql).map_err(error)?;
-    let wires = statement
-        .query_map(params_from_iter(&parameters), |row| row.get::<_, String>(0))
         .map_err(error)?
-        .map(|encoded| serde_json::from_str(&encoded.map_err(error)?).map_err(error))
+        .map(|row| {
+            let (branch, first, body) = row.map_err(error)?;
+            DecodedRow::decode(branch, first, &body)
+        })
         .collect::<Result<Vec<_>>>()?;
     #[cfg(feature = "testing")]
-    record_statement(
-        statistics,
-        connection,
-        &statement,
-        &sql,
-        &parameters,
-        "selected_events",
-    )?;
-    if wires.len() != positions.len() {
-        return Err(error("selected event is missing from its stored interval"));
+    {
+        let parameters = [
+            SqlValue::Text(scope.key.session_id.clone()),
+            SqlValue::Text(wanted.clone()),
+        ];
+        record_statement_with_rows(
+            statistics,
+            connection,
+            &statement,
+            sql,
+            &parameters,
+            rows.len(),
+            "selected_events",
+        )?;
+    }
+    let mut wires = Vec::with_capacity(positions.len());
+    for &(ordinal, sequence) in positions {
+        let branch = &scope.segments[ordinal].branch_id;
+        let end = rows.partition_point(|row| (&row.branch, row.first) <= (branch, sequence));
+        let row = rows[..end]
+            .iter()
+            .rposition(|row| row.branch == *branch)
+            .ok_or_else(|| error("selected event is missing from its stored interval"))?;
+        wires.push(
+            rows[row]
+                .take(sequence)
+                .ok_or_else(|| error("selected event is missing from its stored interval"))?,
+        );
     }
     Ok(wires)
 }
@@ -3471,7 +3503,12 @@ pub(super) fn execute(
         }
     }
     let mut properties = properties.into_iter();
-    let stored_events = if matches!(query.select, QuerySelect::Events) {
+    let needs_wires = match &query.select {
+        QuerySelect::Events => true,
+        QuerySelect::Fields { fields } => fields.iter().any(|field| references(field)),
+        _ => false,
+    };
+    let stored_events = if needs_wires {
         positions
             .iter()
             .filter(|&&(ordinal, sequence, _, _)| {
@@ -3521,7 +3558,21 @@ pub(super) fn execute(
                         event_property(event, &segment.branch_id, field)?
                     } else if references(field) {
                         if wire.is_none() {
-                            wire = Some(wire_at(connection, scope, ordinal, sequence)?);
+                            if wires.len() == 0 {
+                                wires = selected_wires(
+                                    connection,
+                                    scope,
+                                    batches.next().expect("stored event batch"),
+                                    #[cfg(feature = "testing")]
+                                    statistics,
+                                )?
+                                .into_iter();
+                            }
+                            wire = Some(
+                                wires
+                                    .next()
+                                    .expect("selected wires preserve stored position order"),
+                            );
                         }
                         project_wire(
                             connection,

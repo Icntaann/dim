@@ -27,6 +27,64 @@ pub(super) struct WireEvent {
     trace: Option<WireTrace>,
     pub batch_end: u64,
 }
+/// The wire fields a query read needs. A before trace is skipped rather than
+/// parsed: query reads return an event without its trace, and a trace can dwarf
+/// the record it belongs to.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WireEventHead {
+    pub event: Value,
+    refs: Option<Refs>,
+    #[serde(default)]
+    pub changes: Option<arrays::Reference>,
+    #[serde(default)]
+    pub response_output: Option<String>,
+    #[serde(default, rename = "trace")]
+    _trace: Option<serde::de::IgnoredAny>,
+    pub batch_end: u64,
+}
+/// A record that a stored output row restores its row-level turn and request
+/// identity onto.
+pub(super) trait OutputWire: Sized {
+    fn restore(self, turn_id: &str, request_id: &str) -> Result<Self>;
+}
+impl OutputWire for WireEvent {
+    fn restore(mut self, turn_id: &str, request_id: &str) -> Result<Self> {
+        let data = self
+            .event
+            .get_mut("data")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| error("output data is missing"))?;
+        data.insert("turn_id".into(), turn_id.into());
+        data.insert("request_id".into(), request_id.into());
+        Ok(self)
+    }
+}
+impl OutputWire for WireEventHead {
+    fn restore(mut self, turn_id: &str, request_id: &str) -> Result<Self> {
+        let data = self
+            .event
+            .get_mut("data")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| error("output data is missing"))?;
+        data.insert("turn_id".into(), turn_id.into());
+        data.insert("request_id".into(), request_id.into());
+        Ok(self)
+    }
+}
+impl WireEventHead {
+    /// The record with the fields a query read consumes and no before trace.
+    pub(super) fn into_wire(self) -> WireEvent {
+        WireEvent {
+            event: self.event,
+            refs: self.refs,
+            changes: self.changes,
+            response_output: self.response_output,
+            trace: None,
+            batch_end: self.batch_end,
+        }
+    }
+}
 /// The content a request record references: one reference per message
 /// (format v16, still read) or its message list (v17, written).
 #[derive(Serialize)]

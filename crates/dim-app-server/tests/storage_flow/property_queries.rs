@@ -102,6 +102,138 @@ async fn position_projection_returns_inline_and_packed_coordinates_without_a_sec
 }
 
 #[tokio::test]
+async fn packed_output_query_reads_each_physical_row_once_and_restores_its_fields() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    let mut records = Vec::new();
+    for sequence in 1..=60u64 {
+        let mut item = text(
+            sequence,
+            &format!("chunk-{sequence:02}-{} ", "a".repeat(80)),
+        );
+        Arc::make_mut(&mut item.event).create_at = 1_000;
+        if sequence == 7 {
+            item.trace = Some(TimelineTrace {
+                event_id: item.event.id.clone(),
+                original: EventDraft::new(EventKind::Text(DeltaData {
+                    turn_id: "turn".into(),
+                    request_id: "request".into(),
+                    delta: "before".into(),
+                })),
+                steps: vec![TraceStep {
+                    handler: "transform".into(),
+                    result: Some(EventDraft::new(item.event.kind.clone())),
+                }],
+            });
+        }
+        records.push(item);
+    }
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|result| result.unwrap()),
+        )
+        .unwrap();
+    let positions = (1..=60).map(|sequence| json!(sequence)).collect::<Vec<_>>();
+    let selected_events_rows = |store: &SqliteTimelineStore| {
+        let statistics = store.take_query_statistics();
+        let rows = statistics
+            .iter()
+            .filter(|statement| statement.stage == "selected_events")
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1, "one event read per query: {statistics:?}");
+        rows[0].rows
+    };
+    let physical = Connection::open(&database.0).unwrap();
+    let covering = |sequence: u64| {
+        physical
+            .query_row(
+                "SELECT count(*) FROM timeline_events WHERE session_id='properties' \
+                 AND branch_id='main' AND sequence<=?1 AND last_sequence>=1",
+                params![sequence as i64],
+                |row| row.get::<_, i64>(0).map(|count| count as usize),
+            )
+            .unwrap()
+    };
+
+    let mut events_query = fields(&[]);
+    events_query.select = QuerySelect::Events;
+    events_query.filter = Some(QueryFilter::In {
+        value: QueryOperand::Field {
+            path: "position.sequence".into(),
+        },
+        values: positions.clone(),
+    });
+    store.record_query_statistics();
+    let actual = store
+        .query(&scope(60), &events_query, Some(&page(20)))
+        .await
+        .unwrap();
+    let expected = memory
+        .query(&scope(60), &events_query, Some(&page(20)))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&actual).unwrap(),
+        serde_json::to_value(&expected).unwrap()
+    );
+    assert_eq!(
+        selected_events_rows(&store),
+        covering(20),
+        "one row fetch covers each packed row in the page"
+    );
+
+    let mut data_query = fields(&["position.sequence", "data"]);
+    data_query.filter = Some(QueryFilter::In {
+        value: QueryOperand::Field {
+            path: "position.sequence".into(),
+        },
+        values: positions,
+    });
+    data_query.order_by = vec![QueryOrder {
+        key: QueryOrderKey::Position,
+        direction: TimelineQueryDirection::Descending,
+    }];
+    store.record_query_statistics();
+    let actual = store
+        .query(&scope(60), &data_query, Some(&page(60)))
+        .await
+        .unwrap();
+    let expected = memory
+        .query(&scope(60), &data_query, Some(&page(60)))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&actual).unwrap(),
+        serde_json::to_value(&expected).unwrap()
+    );
+    assert_eq!(
+        selected_events_rows(&store),
+        covering(60),
+        "one row fetch covers every selected packed position"
+    );
+    assert!(
+        covering(60) < 60,
+        "the fixture must pack several records per row"
+    );
+    drop(physical);
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn indexed_input_controls_do_not_compare_every_selected_identity_against_every_row() {
     let mut costs = Vec::new();
     for size in [16u64, 128] {
