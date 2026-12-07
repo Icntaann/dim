@@ -1,5 +1,17 @@
 # Rust 会话存储格式
 
+## #2400 v61：退役四条无读者的读取索引
+
+v61 是格式决定 `(60, &[])`：不建表、不改列、不搬数据，在启动准入事务里删掉四条二级索引并重写 `agent_store_format` 那一行。四条都没有读者：全仓 SQL 与 `QuerySpec` 编译出的语句没有一条按名引用它们，也没有一条 `INDEXED BY` 指向它们；它们服务的读取条件由保留的索引覆盖。
+
+- **主 schema 的两条**：`timeline_tool_use_starts`（v13 起）与 `timeline_events_positions`（v31 起）不再由 `SCHEMA` 创建，定义移入 `LEGACY_INDEXES`，仍按原范围（v13–v60、v31–v60）逐字识别旧库与备份；`schema_of` 的比较没有放宽，伪造同名定义仍被准入拒绝。
+- **派生的两条**：`timeline_history_anchors` 与 `timeline_policy_turns` 从 `DERIVED_INDEXES` 退役，打开时不再创建或补建；`schema()` 继续按名字忽略旧库里的残留定义，升到 v61 的同一步把它们删掉，不在可写打开时无版本步删除。两者的读取条件都是 `(session_id, branch_id, kind, sequence)` 前缀，由保留的派生索引 `timeline_events_by_kind` 覆盖；最新回合窗口按同一前缀读 `turn/start`，查询计划仍走这条索引。
+- **为什么是格式步**：索引属于格式，v60 的读取方按精确 schema 校验；v61 的库少四个对象，旧读取方在打开时干净拒绝并保留数据，而不是误判结构。反过来，v60 及更早的库带着这些定义仍被 v61 识别，只有升级事务删掉它们。
+- **保留**：`timeline_events_users` 仍有读者（`Present(data.user)` 的编译、`user_presence` 投影与按用户存在性取值），按 #2616 留给包 ⑥ 的热列模型，本步不动它，也不动 v38 前的定义文本与 `from == 37` 的重建。其余 11 条索引（含派生的 `timeline_events_by_kind`）全部保留。
+- **兼容**：导出信封仍为 v1，头部写 `store_format: 61`；`--import-postgres` 继续只读支持 v57–v61；PostgreSQL 物理格式不变，降级是单向的。
+
+**验证。** `storage_flow` 核对新库不再建这四条、v60 库带着四条残留定义时仍被只读打开与导出接受、伪造 `timeline_events_positions` 定义被准入拒绝、升级事务删掉四条而其余 11 条仍在、升级后的库通过备份校验；`transport_flow`、`session_files_flow` 与 `postgres_import` 的旧格式夹具核对 v13–v58 副本仍被识别、v57 与 v61 库可导入 PostgreSQL。
+
 ## #2403 v60：顶层内容寻址（`capability-snapshot`、`response-output`）、统一可达性与列头检查点锚点
 
 v60 是一条**纯增量、零旧行改写**的格式决定 `(59, &[])`（对应 [SQLite Timeline 存储格式演进设计（包 ⑥）](sqlite-timeline-format-evolution.md) §8.2 模型 1）：不建表、不改列、不扫业务表、不改写已有业务行、不改 FTS 结构，启动时在既有的原生准入事务里只重写 `agent_store_format` 那一行。
@@ -304,11 +316,7 @@ migrated, downgraded or interpreted as an admitted format.
 No migration API or startup option is provided. S5c (Session deletion and fork)
 kept v15 unchanged ([S5c decision](#s5c-格式决定)). v13 document bytes remain
 valid in v48, and v16 request rows stay readable as written.
-除格式自身的 SQL 外，每次打开都接受派生索引：`timeline_history_anchors`
-（`(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'input/message')`，
-[latest-turn 窗口 §5.1](session-history-window.md#51-the-derived-index)）、
-`timeline_policy_turns`（`(session_id, branch_id, kind, sequence, event_id) WHERE kind = 'turn/start'`，
-已无读者，删除它要作为格式步骤）、事件查询的
+除格式自身的 SQL 外，每次打开都接受派生索引：事件查询的
 `timeline_events_by_kind`（`(session_id, branch_id, kind, sequence, event_id)`，按 kind
 读取事件而不碰事件体，[ADR 019](../../adr/019-event-query.md) D4）与
 `agent_sessions_session_id_nocase`（`agent_sessions(session_id COLLATE NOCASE)`，#2204
@@ -317,7 +325,9 @@ valid in v48, and v16 request rows stay readable as written.
 WHERE session_id GLOB '*[^0-9A-Za-z_-]*'`，#2204 输出目录冲突检查按它逐个取出
 准入字母表之外的已存 id 再在 Rust 里按文件系统身份规则判断，常规库为空、不扫表）：
 读写打开在启动事务内用
-`CREATE INDEX IF NOT EXISTS` 创建或补建，只读导出只接受它们。它们不含数据，可从其
+`CREATE INDEX IF NOT EXISTS` 创建或补建，只读导出只接受它们。`timeline_history_anchors` 与
+`timeline_policy_turns` 曾同样在每次打开时创建，v61 的格式步把它们退役并删掉旧库里的残余定义
+（[#2400 v61](#2400-v61退役四条无读者的读取索引)）。它们不含数据，可从其
 基表重新推导，读同一份数据不因它们有无而不同，因此不属于格式：启动门禁的
 精确结构比较忽略这些名字，格式标记不变；其余任何多余对象仍按原规则拒绝。代价是早于
 该变更的二进制不认识这些名字，会以 "unsupported SQLite schema … preserved" 拒绝已有这些
@@ -880,7 +890,7 @@ from **v42** to **v43** for InputQueue's
 
 - **已有库**：已写入的行原样有效，不迁移，不改写。
 - **冻结样本**：`crates/dim-agent-types/tests/fixtures/` 不变。v1 wire 的 `input/message` 只有 `{text,mode?}`，没有该字段的视图。
-- **以后加索引时**：若查找延迟需要索引，按 `timeline_tool_use_starts` 的方式从事件正文派生表达式索引，字段仍留在事件中。SQL 结构随之改变，届时单独做格式决定。
+- **以后加索引时**：若查找延迟需要索引，按 `timeline_events_requests` 的方式从事件正文派生表达式索引，字段仍留在事件中。SQL 结构随之改变，届时单独做格式决定。
 
 ### #329 格式决定
 
@@ -1156,9 +1166,7 @@ from **v42** to **v43** for InputQueue's
 | v1 唯一 `agents_default_unique` | `(is_default) WHERE is_default = 1` | 至多一个默认 Agent；不保证其存在 |
 | v27 `agents_by_owner` | `(owner_session_id)` | 删除 owner 时定位它拥有的 Agent；启动时找出无成员或失去 owner 的私有 Agent |
 | v27 `agent_sessions_by_leader` | `(leader_session_id)` | 装载时重建 Team 关系 |
-| 派生（不占格式号）`timeline_history_anchors` | `(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'input/message')` | 最新回合边界与回合提示输入的查找（[latest-turn 窗口](session-history-window.md)） |
-| 派生（不占格式号）`timeline_policy_turns` | `(session_id, branch_id, kind, sequence, event_id) WHERE kind = 'turn/start'` | 无读者：它只服务已删除的 `policy_order`。删除派生索引要作为格式步骤，所以保留它的创建与启动门禁的豁免 |
-| 派生（不占格式号）`timeline_events_by_kind` | `(session_id, branch_id, kind, sequence, event_id)` | 按 kind 的事件查询与它的事件 id（[ADR 019](../../adr/019-event-query.md) D4） |
+| 派生（不占格式号）`timeline_events_by_kind` | `(session_id, branch_id, kind, sequence, event_id)` | 按 kind 的事件查询与它的事件 id（[ADR 019](../../adr/019-event-query.md) D4）；v61 退役 `timeline_history_anchors` 与 `timeline_policy_turns` 后，最新回合边界与回合提示输入的读取按同一前缀走这条索引 |
 | v12 主键 `timeline_snapshots` | `(session_id, branch_id, interpreter, sequence)` | 兼容 interpreter，`sequence<=through ORDER BY sequence DESC LIMIT 1`；连接事件锚点 |
 | v15 主键 `session_files` | `(file_id)` | put 的两次事务与放弃、清扫按文件定点更新和删除 |
 | v15 主键 `session_file_owners` | `(session_id, file_id)` | put 写入 owner；fork 复制、删除和创建回滚按 Session 读取和删除 |
@@ -1186,9 +1194,9 @@ from **v42** to **v43** for InputQueue's
 | `timeline_events_requests` | `(session_id, branch_id, kind, coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')), sequence)`；WHERE 为该 coalesce 表达式 IS NOT NULL | 请求标识等值定位，兼容 inline 与 output 行 |
 | `timeline_events_inputs` | `(session_id, branch_id, kind, json_extract(body,'$.record.event.data.input_id'), sequence)`；WHERE 为该 json_extract 表达式 IS NOT NULL | 输入采纳、删除、应用和撤回关联 |
 | `timeline_events_users` | `(session_id, branch_id, kind, json_type(body,'$.record.event.data.user'), sequence)`；WHERE 为该 json_type 表达式 IS NOT NULL | 用户输入存在性筛选与计数 |
-| `timeline_tool_use_starts` | `(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start'` | 按请求与调用 ID 查找跨页 `step/tool-use-start`，为不带 `call_event_id` 的结果取调用名；查询须使用相同表达式与条件 |
 | `timeline_events_context` | `(session_id, branch_id, sequence) WHERE context_render = 1 OR context_state = 1` | 只取渲染器或 checkpoint 折叠消费的行（v32；v31 的两个部分索引各取其一） |
-| `timeline_events_positions` | `(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction')` | 策略定位：轮次开始与压缩边界（v31） |
+
+v31 起的策略定位索引 `timeline_events_positions` 与跨页 ToolCall 的 `timeline_tool_use_starts` 都没有读者，由 v61 的格式步退役（[#2400 v61](#2400-v61退役四条无读者的读取索引)），索引表中不再列出。
 
 正向页的 `after` 与 `through` 须为批次边界。事件查询的起点是事件序号，落在合并行内部时从覆盖它的物理行开始读、再按序号过滤，且页按事件数截断、不与原子批次对齐（[插件契约 §5.4](../plugin-contract.md#54-the-event-query)），见 [读取边界](../context-read-and-compaction.md#4-读取边界)。区间查询先按主键定位起点之前或等于起点的最后一条物理行，以其 `sequence` 为下界、区间终点为上界，按 `sequence` 读取；没有前驱行时以下界起点读取，并以 `last_sequence >= 起点` 排除不相交的前驱行。合并行覆盖页起点时完整解码，再按内部 sequence 过滤；反向页须纳入 `sequence < before <= last_sequence` 的跨界行，并停在原子批次边界。正向读取按 256 个逻辑序号分段，每段结束释放读连接；恢复不扫描历史；请求列表的遍历每加载至多 256 个节点也释放一次，下一次持有从中断处继续。单条物理行完整解码，允许超过通常页大小。流程测试用 `EXPLAIN QUERY PLAN` 核对正向读取主键的上下界；`timeline_acceptance paged-reads` 测量长历史读/恢复与并发提交延迟；`restore_cost` 在一次性库上经 mock 模型轮次增长 Session，按历史规模测量恢复耗时，并拆分目录校验、事件读取与 `branch/resume` 写入，同时报告每条事件的存储字节数（`cargo run --release --locked -p dim-app-server --example restore_cost -- [plain|tools|product] [1001,3001,10001] [7]`；`product` 使用产品上下文窗口与摘要压缩）；`single-append` 与 `single-partial` 测量单个请求的冷读与重开后第一次写入（`-- [single-append|single-partial] [2000,20000] [7] [chain|last]`）。`timeline_acceptance crashes` 与 `powerloss` 的中断批次含一个请求，恢复后校验行可读、序号连续、每个列表的节点俱在，并核对重启后写入与未中断写入的行逐字节一致。反向历史接口仍为独立协议草案。
 

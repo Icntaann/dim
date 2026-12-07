@@ -280,40 +280,19 @@ those name other methods' outcomes.
 
 ## 5. Storage
 
-### 5.1 The derived index
+### 5.1 The index behind the selections
 
-The index is created at every store open, inside the format transaction, and
-does not take a native format version:
-
-```sql
-CREATE INDEX IF NOT EXISTS timeline_history_anchors
-  ON timeline_events(session_id, branch_id, kind, sequence)
-  WHERE kind IN ('turn/start', 'input/message');
-```
-
-It is not a format step because it carries no data and no decode rule. Every
-supported format's rows produce the same index, it is fully derivable from
-`timeline_events`, and a store with or without it decodes to the same events.
-The gate in `SqliteStorage::open` ([sqlite.rs:244](../../../crates/dim-app-server/src/storage/sqlite.rs#L244))
-still compares the exact schema, except for the derived names: `schema()` omits
-them, so a store of the current format without an index is recognised, upgraded if
-needed, and gets the index in the same transaction; a store with the index is
-recognised the same way. Any other unexpected object still rejects the store.
-
-Consequences:
-
-- The marker stays 29: the index takes no format step, and a newer daemon can
-  open every older store of this format.
-- An older daemon that predates this change rejects a store that already has the
-  index, because its gate does not know the name. Its message says the schema is
-  unsupported; no row is changed, and the newer daemon opens the store again.
-  The alternative, a format bump, has the same downgrade result for a different
-  reason (an unknown version) and would spend a version on a change that carries
-  no data and no decode rule.
-- The index holds one row per turn and one per user input, unlike the per-event
-  indexes that dominate write amplification ([#588](https://github.com/arcships/dim/issues/588));
-  it is a partial index on `kind`, like `timeline_tool_use_starts`
-  ([sqlite.rs:90](../../../crates/dim-app-server/src/storage/sqlite.rs#L90)).
+Every selection in §5.2 filters `(session_id, branch_id, kind, sequence)`, the
+prefix of the derived index `timeline_events_by_kind`
+([ADR 019](../../adr/019-event-query.md) D4). Until v61 a second partial index
+over that prefix, `timeline_history_anchors`
+(`WHERE kind IN ('turn/start', 'input/message')`), was created at every open.
+v61 retired it with the other unread indexes, and the same format step drops a
+residual definition from an older store
+([#2400 v61](native-storage-format.md#2400-v61退役四条无读者的读取索引)).
+The window needs no index of its own: the `turn/start` selection answers from
+`timeline_events_by_kind`, and a store of any supported format, with or without
+the old definition, is still recognised.
 
 ### 5.2 Queries
 
