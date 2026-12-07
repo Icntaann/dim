@@ -2504,9 +2504,7 @@ async fn an_in_use_failure_keeps_its_owner_answer_on_both_paths() {
     let set = env.set("make the tests pass").await;
     env.dispatched("main", set.sequence).await;
 
-    store.fail_next_query(dim_agent_runtime::AgentError::InUse(
-        "fixture lease".into(),
-    ));
+    store.fail_next_query(dim_agent_runtime::AgentError::InUse("fixture lease".into()));
     let error = env
         .goal("set", json!({"objective": "ship it"}))
         .await
@@ -2525,9 +2523,7 @@ async fn an_in_use_failure_keeps_its_owner_answer_on_both_paths() {
         "the write states the owner's in-use message: {error:?}"
     );
 
-    store.fail_next_append(dim_agent_runtime::AgentError::InUse(
-        "fixture lease".into(),
-    ));
+    store.fail_next_append(dim_agent_runtime::AgentError::InUse("fixture lease".into()));
     let reported = env
         .tool(
             "main",
