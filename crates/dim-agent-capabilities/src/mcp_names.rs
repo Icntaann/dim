@@ -137,12 +137,13 @@ impl LegacyAlias {
     }
 }
 
-/// Who owned an MCP identity when the registry first observed it. The record
-/// is written once and never revised: the holder present at that observation
-/// is `Bound`, while two or more holders seen together make it
-/// `Undetermined`, which never grants the former spelling again. A record
-/// restored from persisted configuration has no `source_key`: the
-/// configuration names the declaration, not the source set it came from.
+/// Who owned an MCP identity in the first persisted configuration of a
+/// branch's chain that declares it. The record is derived once from that
+/// Timeline fact and never revised: the holder present there is `Bound`,
+/// while two or more declarations seen together make it `Undetermined`,
+/// which never grants the former spelling again. A record restored from a
+/// persisted configuration has no `source_key` when the configuration names
+/// the declaration but no source set it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LegacyOrigin {
     Bound {
@@ -152,10 +153,9 @@ pub(crate) enum LegacyOrigin {
     Undetermined,
 }
 
-/// The ownership records one branch keeps: who held each MCP identity when
-/// the branch first saw it. Live observations fill missing identities once;
-/// a restore from the branch's own persisted configurations replaces the
-/// record, so history decides before this generation's observations count.
+/// The ownership records one branch derives from its own persisted
+/// configurations: the first declaration of each MCP identity in its chain.
+/// Rebuilt from the chain; a live registry observation never writes it.
 #[derive(Default)]
 pub(crate) struct LegacyOrigins {
     records: Mutex<HashMap<(String, String), LegacyOrigin>>,
@@ -171,36 +171,14 @@ impl LegacyOrigins {
             .cloned()
     }
 
-    /// Writes one record per identity the registry currently observes, only
-    /// where this branch has none: the branch's own first observation. Two or
-    /// more holders seen together leave the identity undetermined forever.
-    pub(crate) fn observe(&self, observed: &HashMap<(String, String), HashSet<(String, String)>>) {
-        let mut records = self.records.lock().unwrap();
-        for (identity, owners) in observed {
-            if records.contains_key(identity) {
-                continue;
-            }
-            let origin = if owners.len() == 1 {
-                let (source_key, tool_name) = owners.iter().next().expect("one owner");
-                LegacyOrigin::Bound {
-                    source_key: Some(source_key.clone()),
-                    tool_name: tool_name.clone(),
-                }
-            } else {
-                LegacyOrigin::Undetermined
-            };
-            records.insert(identity.clone(), origin);
-        }
-    }
-
-    /// Installs the records a branch restored from its own persisted
-    /// configurations, replacing any record this generation already wrote:
-    /// history is what the previous generation first observed.
+    /// Replaces the records with the first holders the branch restored from
+    /// its own persisted configurations.
     pub(crate) fn restore(
         &self,
         restored: impl IntoIterator<Item = ((String, String), LegacyOrigin)>,
     ) {
         let mut records = self.records.lock().unwrap();
+        records.clear();
         for (identity, origin) in restored {
             records.insert(identity, origin);
         }

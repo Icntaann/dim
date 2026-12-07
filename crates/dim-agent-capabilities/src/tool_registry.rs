@@ -338,10 +338,6 @@ pub struct ToolRegistry {
     /// overwrites a later one.
     refreshing: Mutex<()>,
     sources: Mutex<Sources>,
-    /// The ownership records of every open branch: each refresh observes the
-    /// identities it sees once per registered branch table, so no branch's
-    /// record is written by another branch's opening or history.
-    origins: Arc<Registrations<Arc<crate::mcp_names::LegacyOrigins>>>,
     state: watch::Sender<ToolSourcesState>,
 }
 impl ToolRegistry {
@@ -507,17 +503,6 @@ impl ToolRegistry {
             })
             .unwrap_or_default();
         Some((definition, owners))
-    }
-    /// Registers a branch's ownership records, so every refresh observes the
-    /// identities it sees into this branch's table once. Withdrawn when the
-    /// branch part unloads.
-    pub(crate) fn register_origins(
-        &self,
-        ctx: &Ctx,
-        name: &str,
-        records: Arc<crate::mcp_names::LegacyOrigins>,
-    ) -> Result<Arc<Registration<Arc<crate::mcp_names::LegacyOrigins>>>, Error> {
-        self.origins.register(ctx, name, records)
     }
     /// The source set currently offering `name`, when one does.
     pub(crate) fn source_of(&self, name: &str) -> Option<String> {
@@ -757,22 +742,8 @@ impl ToolRegistry {
                 }
             }
         }
-        let mut observed: HashMap<(String, String), HashSet<(String, String)>> = HashMap::new();
-        for set in sources.current.values() {
-            for tool in &set.tools {
-                if let Some((server, original)) = crate::mcp_names::identity(&tool.definition) {
-                    observed
-                        .entry((server.to_owned(), original.to_owned()))
-                        .or_default()
-                        .insert((set.key.clone(), tool.definition.name.clone()));
-                }
-            }
-        }
         sources.replaced.retain(|_, set| set.strong_count() > 0);
         drop(sources);
-        for registration in self.origins.all() {
-            registration.value.observe(&observed);
-        }
         self.state.send_if_modified(|state| {
             let modified = *state != statuses;
             *state = statuses;
@@ -1213,7 +1184,6 @@ impl DynPlugin for ToolRegistryPlugin {
                 config: config.clone(),
                 refreshing: Mutex::default(),
                 sources: Mutex::default(),
-                origins: Arc::default(),
                 state: watch::Sender::new(ToolSourcesState::default()),
             });
             let listener = registry.clone();
@@ -1315,7 +1285,6 @@ mod tests {
             config,
             refreshing: Mutex::default(),
             sources: Mutex::default(),
-            origins: Arc::default(),
             state: watch::Sender::new(ToolSourcesState::default()),
         }
     }
@@ -1347,7 +1316,6 @@ mod tests {
             config,
             refreshing: Mutex::default(),
             sources: Mutex::default(),
-            origins: Arc::default(),
             state: watch::Sender::new(ToolSourcesState::default()),
         };
         let names = |definitions: Vec<dim_agent_types::ToolDefinition>| {

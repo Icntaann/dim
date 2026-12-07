@@ -62,8 +62,9 @@ struct State {
 
 pub struct ToolBinding {
     registry: Arc<ToolRegistry>,
-    /// The ownership records this branch keeps: restored from its own chain
-    /// at opening, then filled once per identity by live observations.
+    /// The first holder of each MCP identity in this branch's persisted
+    /// configurations. Rebuilt from the branch's own chain, never written by
+    /// a live registry observation.
     origins: Arc<crate::mcp_names::LegacyOrigins>,
     state: Mutex<State>,
     changed: tokio::sync::Notify,
@@ -494,14 +495,14 @@ impl ToolBinding {
             .remove(call_id)
     }
 
-    /// Restores the first ownership each MCP identity had in the persisted
-    /// configurations of this branch's chain, oldest first, before this
-    /// generation's live observations count: a restarted branch must not let a
-    /// source that reconnected first take an identity the previous generation
-    /// had already bound. Reads the `name`, MCP metadata and `tool_sources` of
-    /// `settings`: the same event carries the source keys the declarations
-    /// came from, so an old declaration minted a former spelling resolves to
-    /// the holder and the readable name it answers to now.
+    /// Rebuilds the ownership cache from the first declaration each MCP
+    /// identity has in this branch's persisted configurations, oldest first.
+    /// The cache is replaced, never merged: the chain is the only source, so a
+    /// restart cannot let a source that reconnected first take an identity the
+    /// branch's history already named. Reads the `name`, MCP metadata and
+    /// `tool_sources` of `settings`: the same event carries the source keys the
+    /// declarations came from, so an old declaration minted a former spelling
+    /// resolves to the holder and the readable name it answers to now.
     async fn restore_origins(&self, timeline: &Timeline) -> dim_agent_runtime::Result<()> {
         let mut after = None;
         let mut origins = Vec::new();
@@ -644,15 +645,18 @@ impl ToolBinding {
             }
             Ok(())
         } else {
-            self.adopt(prompt, cancel).await
+            self.adopt(prompt, timeline, cancel).await
         }
     }
 
     /// Adopts the registry's current tool part when it differs from the last
-    /// adopted one, and pins its sets at the adoption's sequence.
+    /// adopted one, and pins its sets at the adoption's sequence. A new
+    /// `context/configured` may name an MCP identity for the first time, so the
+    /// branch rebuilds its ownership cache from the chain after it commits.
     async fn adopt(
         &self,
         prompt: &Prompt,
+        timeline: &Timeline,
         cancel: &CancellationToken,
     ) -> dim_agent_runtime::Result<()> {
         let (adoption, sets) = current(&self.registry);
@@ -668,10 +672,13 @@ impl ToolBinding {
         }
         match crate::prompt::adopt_tools(prompt, adoption.clone(), cancel.clone()).await? {
             ToolAdoptOutcome::Adopted { sequence } => {
-                let mut state = self.state.lock().unwrap();
-                state.pins.push((sequence, sets));
-                state.adopted = Some(adoption);
-                state.declares_tools = true;
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.pins.push((sequence, sets));
+                    state.adopted = Some(adoption);
+                    state.declares_tools = true;
+                }
+                self.restore_origins(timeline).await?;
             }
             ToolAdoptOutcome::Unchanged => {
                 let mut state = self.state.lock().unwrap();
@@ -807,7 +814,6 @@ impl DynPlugin for ToolBindingPlugin {
                 state: Mutex::default(),
                 changed: tokio::sync::Notify::new(),
             });
-            registry.register_origins(ctx, &timeline.branch_id(), binding.origins.clone())?;
             let lifecycle = ctx.cancellation_token();
             let tasks = TaskTracker::new();
             let opening_tasks = tasks.clone();
@@ -868,7 +874,8 @@ impl DynPlugin for ToolBindingPlugin {
                 },
             )?;
             binding.reconcile(&prompt, &timeline, &lifecycle).await?;
-            let (watcher, cancel) = (binding.clone(), lifecycle.clone());
+            let (watcher, watcher_timeline, cancel) =
+                (binding.clone(), timeline.clone(), lifecycle.clone());
             tasks.spawn(async move {
                 tokio::select! {
                     _ = cancel.cancelled() => return,
@@ -880,7 +887,7 @@ impl DynPlugin for ToolBindingPlugin {
                         _ = phase.closing() => return,
                         _ = watcher.changed.notified() => {},
                     }
-                    if let Err(error) = watcher.adopt(&prompt, &cancel).await {
+                    if let Err(error) = watcher.adopt(&prompt, &watcher_timeline, &cancel).await {
                         if matches!(error, AgentError::Closed(_)) {
                             return;
                         }
