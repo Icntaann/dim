@@ -466,9 +466,9 @@ fn the_first_interrupt_stops_a_result_transfer() {
     fs::remove_dir_all(&out).unwrap();
 }
 
-/// The real CLI submits its inputs by `node_path` whatever their size: 8 MiB
-/// + 1 and 100 MiB are accepted by the owner, and 100 MiB + 1 comes back as
-/// the owner's refusal unchanged (A.5).
+/// The real CLI submits its inputs by `node_path` whatever their size: one
+/// byte over 8 MiB and 100 MiB are accepted by the owner, and one byte over
+/// 100 MiB comes back as the owner's refusal unchanged (A.5).
 #[test]
 fn large_inputs_go_by_node_path_and_an_over_budget_one_is_refused() {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
