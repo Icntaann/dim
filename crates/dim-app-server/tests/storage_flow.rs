@@ -2597,6 +2597,215 @@ async fn branch_end_events_restore_unchanged_and_the_line_stays_ended() {
     db.close().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tree_read_keeps_batch_cutoff_and_rejects_sqlite_sequence_gaps() {
+    use dim_agent_capabilities::timeline_tree::TimelineTree;
+    use dim_agent_runtime::{
+        QueryCursor, QueryOutput, QueryPage, QuerySelect, QuerySpec, TimelineQuery,
+    };
+
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("session", &SessionConfig::default())
+        .await
+        .unwrap();
+    let source = BranchSource::Tool {
+        turn_id: "turn".into(),
+        request_id: "request".into(),
+        call_id: "call".into(),
+    };
+    let ended = EventKind::BranchEnded(BranchEndedData {
+        branch: "child".into(),
+        end_event: 5,
+        source: source.clone(),
+        ancestor: None,
+    });
+    let end = EventKind::BranchEnd(BranchEndData {
+        source: source.clone(),
+        ancestor: None,
+        final_message: None,
+    });
+    append(
+        &store,
+        key("session", "main"),
+        vec![
+            record(
+                1,
+                EventKind::InputMessage(InputMessageData::text("m1", Some(InputMode::Append))),
+            ),
+            record(
+                2,
+                EventKind::InputMessage(InputMessageData::text("m2", Some(InputMode::Append))),
+            ),
+            record(
+                3,
+                EventKind::BranchCreate(BranchCreateData {
+                    at: BranchCreateAt::Sequence { sequence: 1 },
+                    source,
+                    branch: "child".into(),
+                    prompt: "work".into(),
+                }),
+            ),
+            record(4, ended),
+            record(
+                5,
+                EventKind::InputMessage(InputMessageData::text("m5", Some(InputMode::Append))),
+            ),
+        ],
+    )
+    .await
+    .unwrap();
+    let mut batch_first = record(
+        2,
+        EventKind::InputMessage(InputMessageData::text("c2", Some(InputMode::Append))),
+    );
+    batch_first.batch_end = 3;
+    let mut batch_second = record(
+        3,
+        EventKind::InputMessage(InputMessageData::text("c3", Some(InputMode::Append))),
+    );
+    batch_second.batch_end = 3;
+    append(
+        &store,
+        key("session", "child"),
+        vec![
+            record(
+                1,
+                EventKind::BranchStart(BranchStartData {
+                    parent: Some("main".into()),
+                    create_event: Some(3),
+                }),
+            ),
+            batch_first,
+            batch_second,
+            record(
+                4,
+                EventKind::InputMessage(InputMessageData::text("c4", Some(InputMode::Append))),
+            ),
+            record(5, end),
+        ]
+        .into_iter()
+        .map(|stored| StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: format!("child-{}", stored.event.id),
+                ..(*stored.event).clone()
+            }),
+            ..stored
+        })
+        .collect(),
+    )
+    .await
+    .unwrap();
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_agent_capabilities::defaults::mock_hosts(&mut builder);
+    dim_agent_capabilities::defaults::install(&mut builder);
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = agent
+        .restore_session("session".into(), Default::default())
+        .await
+        .unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
+
+    let plain = |through: Option<u64>, limit: u64, after: Option<QueryCursor>| TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from: None,
+        through,
+        include_publishing: false,
+        query: QuerySpec {
+            filter: None,
+            select: QuerySelect::Events,
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::new(limit).unwrap(),
+            after,
+        }),
+    };
+
+    let first = tree
+        .read("child".into(), plain(Some(4), 2, None))
+        .await
+        .unwrap();
+    assert_eq!(first.through, 4);
+    let QueryOutput::Events { events } = first.result else {
+        panic!("expected events")
+    };
+    assert_eq!(
+        events
+            .iter()
+            .map(|row| row.event.sequence)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "page limit landing inside an atomic batch returns the whole batch"
+    );
+    let next = first.next.expect("continuation carries frozen cutoff");
+    let second = tree
+        .read("child".into(), plain(None, 2, Some(next)))
+        .await
+        .unwrap();
+    assert_eq!(second.through, 4);
+    assert!(second.next.is_none());
+    let QueryOutput::Events { events } = second.result else {
+        panic!("expected events")
+    };
+    assert_eq!(
+        events
+            .iter()
+            .map(|row| row.event.sequence)
+            .collect::<Vec<_>>(),
+        vec![4]
+    );
+    let full = tree
+        .read("child".into(), plain(Some(5), 10, None))
+        .await
+        .unwrap();
+    let QueryOutput::Events { events } = full.result else {
+        panic!("expected events")
+    };
+    assert_eq!(events.len(), 5);
+    assert!(full.next.is_none());
+
+    let connection = Connection::open(&database.0).unwrap();
+    for branch in ["child", "main"] {
+        assert_eq!(
+            connection
+                .execute(
+                    "DELETE FROM timeline_events \
+                     WHERE session_id = 'session' AND branch_id = ?1 AND sequence = 2",
+                    [branch],
+                )
+                .unwrap(),
+            1
+        );
+    }
+    drop(connection);
+
+    for branch in ["child", "main"] {
+        let error = tree
+            .read(branch.into(), plain(Some(5), 10, None))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, AgentError::Storage(message) if message.contains("sequence gap")),
+            "branch {branch}: expected sequence gap storage error, got {error:?}"
+        );
+    }
+
+    agent.close().await.unwrap();
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
 /// A stored Session on its root and one open child line, as the next process
 /// finds it: the Session id and the child line's id, with the database closed.
 async fn stored_two_line_session(database: &Database) -> (String, String) {

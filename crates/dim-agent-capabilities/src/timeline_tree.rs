@@ -756,6 +756,24 @@ impl TimelineTree {
         read::adopted_configuration(self, id, through).await
     }
 }
+fn contiguous_page(
+    events: Vec<dim_agent_runtime::QueryEvent>,
+    after: u64,
+    end: u64,
+) -> Result<Vec<Arc<AgentEvent>>> {
+    let expected = end - after;
+    if events.len() as u64 != expected
+        || events.iter().zip(after + 1..=end).any(|(row, sequence)| {
+            row.position.sequence != sequence || row.event.sequence != sequence
+        })
+    {
+        return Err(AgentError::Storage(
+            "Timeline read contains a sequence gap".into(),
+        ));
+    }
+    Ok(events.into_iter().map(|row| row.event).collect())
+}
+
 /// One page of an open line's own facts after `after`, at most `limit`, never
 /// past `through`, ending on an atomic batch: a page that reaches its limit
 /// inside one runs to that batch's end, so an open and an ended line's pages
@@ -807,7 +825,7 @@ async fn open_page(
     let QueryOutput::Events { events } = reply.result else {
         unreachable!("event selection returns events")
     };
-    Ok(events.into_iter().map(|row| row.event).collect())
+    contiguous_page(events, after, end)
 }
 
 impl TimelineTree {
@@ -1622,7 +1640,7 @@ impl TimelineTree {
         let QueryOutput::Events { events } = reply.result else {
             unreachable!("event selection returns events")
         };
-        Ok(events.into_iter().map(|row| row.event).collect())
+        contiguous_page(events, after, end)
     }
     async fn query(
         &self,
