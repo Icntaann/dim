@@ -559,9 +559,27 @@ async fn authorized_workspace(
 ) -> Result<Option<(usize, discovery::Workspace)>, RpcError> {
     let Some(cwd) = cwd else { return Ok(None) };
     let canonical = canonical_cwd(&cwd).await?;
-    let root = crate::settings::authorize_project(settings, canonical.clone(), stopping)
+    let canonical_str = canonical
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| error(SettingsError::Invalid("project cwd must be UTF-8").into()))?;
+    let root = settings
+        .authorize_project(
+            crate::settings::AuthorizeProject { cwd: canonical_str },
+            dim_agent_capabilities::host::cancelled_on(stopping),
+        )
         .await
-        .map_err(|e| error(e.into()))?;
+        .map_err(|face| match face {
+            crate::settings::SettingsFaceError::Closed => RpcError::reloading(),
+            crate::settings::SettingsFaceError::Cancelled => {
+                RpcError::app(-32000, "operation_interrupted", face.to_string())
+            }
+            crate::settings::SettingsFaceError::Invalid
+            | crate::settings::SettingsFaceError::InvalidDocument { .. } => {
+                RpcError::app(-32000, "mcp_invalid_config", face.to_string())
+            }
+            _ => RpcError::app(-32000, "mcp_settings_read", face.to_string()),
+        })?;
     Ok(Some((
         root,
         discovery::Workspace {

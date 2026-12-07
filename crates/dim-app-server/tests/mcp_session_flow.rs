@@ -526,13 +526,15 @@ fn mcp_host_rows(builder: &mut AgentBuilder, home: &Path) {
 /// Authorizes `home`'s project in the host's Settings.
 async fn authorize_project(host: &MinimalHost, home: &Path) {
     let settings = host.root().get::<Settings>().unwrap();
-    dim_app_server::settings::authorize_project(
-        &settings,
-        home.join("project"),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    settings
+        .authorize_project(
+            dim_app_server::settings::AuthorizeProject {
+                cwd: home.join("project").to_string_lossy().into_owned(),
+            },
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+        )
+        .await
+        .unwrap();
 }
 /// The credential variable names a test host reports to MCP.
 fn credentials_host(names: BTreeSet<String>) -> CredentialVariablesHost {
@@ -2890,7 +2892,7 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
                     },
                 )),
             ))
-            .session_value(Arc::new(dim_agent_capabilities::permission::NoCommandRules) as Arc<dyn dim_agent_capabilities::permission::ReadCommandRules>);
+            .session_value(Arc::new(dim_agent_capabilities::permission::PermissionRules::empty()));
         dim_agent_aimux::install(&mut builder);
         mcp::install(&mut builder);
         mcp_host_rows(&mut builder, &home);

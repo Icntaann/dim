@@ -1,7 +1,7 @@
 use crate::local_support;
 
 use dim_agent_capabilities::{
-    execution_settings::{ExecutionSettingsRead, Switches, from_read},
+    execution_settings::{ExecutionSettings, Switches},
     host::HostError,
     settings::{SettingsChanged, SettingsScope, settings_changes},
 };
@@ -29,12 +29,12 @@ fn changed(env: &Env, revision: &str) {
 struct Execution(Arc<Mutex<Switches>>);
 impl Execution {
     /// The switches as the face's `read` answers them.
-    fn host(&self) -> Arc<dyn ExecutionSettingsRead> {
+    fn host(&self) -> Arc<ExecutionSettings> {
         let settings = self.0.clone();
-        from_read(move |_| {
+        Arc::new(ExecutionSettings::from_read(move |_| {
             let settings = *settings.lock().unwrap();
             Box::pin(async move { Ok(settings) })
-        })
+        }))
     }
 }
 impl Execution {
@@ -160,9 +160,9 @@ impl Held {
             open: tokio::sync::watch::channel(false).0,
         })
     }
-    fn host(self: &Arc<Self>) -> Arc<dyn ExecutionSettingsRead> {
+    fn host(self: &Arc<Self>) -> Arc<ExecutionSettings> {
         let held = self.clone();
-        from_read(move |cancel| {
+        Arc::new(ExecutionSettings::from_read(move |cancel| {
             let held = held.clone();
             Box::pin(async move {
                 let mut open = held.open.subscribe();
@@ -177,7 +177,7 @@ impl Held {
                     } => Ok(held.settings),
                 }
             })
-        })
+        }))
     }
     fn release(&self) {
         self.open.send_replace(true);

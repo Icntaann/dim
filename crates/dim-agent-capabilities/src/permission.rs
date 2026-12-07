@@ -111,16 +111,74 @@ pub enum PermissionUpdateError {
     Failed(String),
 }
 
+/// The `permissionRules` reply: the user's command rules in force now.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PermissionRulesReply {
+    pub rules: Vec<CommandRule>,
+}
+
+/// What `permissionRules` fails with: `{code, message}`.
+#[derive(Debug, serde::Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum PermissionRulesError {
+    #[error("{message}")]
+    Failed { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
+}
+
+impl From<HostError> for PermissionRulesError {
+    fn from(error: HostError) -> Self {
+        match error {
+            HostError::Cancelled(message) => Self::Cancelled { message },
+            HostError::Failed { message, .. } => Self::Failed { message },
+        }
+    }
+}
+
 /// The user's command rules, read when a command call is decided. Errors are
 /// `Failed` (unreadable) or `Cancelled`.
 pub trait ReadCommandRules: Send + Sync + 'static {
     fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>>;
 }
-/// The rules of a host without a rules source.
-pub struct NoCommandRules;
-impl ReadCommandRules for NoCommandRules {
-    fn rules(&self, _: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
-        Box::pin(async { Ok(Vec::new()) })
+
+/// The `permissionRules` Session data face: Permission and plugins of other
+/// languages read the user's command rules through this face.
+pub struct PermissionRules(Arc<dyn ReadCommandRules>);
+
+impl PermissionRules {
+    pub fn new(read: Arc<dyn ReadCommandRules>) -> Self {
+        Self(read)
+    }
+
+    /// The rules of a host without a rules source.
+    pub fn empty() -> Self {
+        struct Empty;
+        impl ReadCommandRules for Empty {
+            fn rules(&self, _: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+        Self(Arc::new(Empty))
+    }
+}
+
+impl dim_agent_runtime::PublicService for PermissionRules {}
+
+#[rutis::service(name = "permissionRules")]
+impl PermissionRules {
+    /// The user's command rules in force now.
+    pub async fn rules(
+        &self,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<PermissionRulesReply, PermissionRulesError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        let rules = call_until_cancelled(cancelled, cancel.clone(), self.0.rules(cancel))
+            .await
+            .map_err(PermissionRulesError::from)?;
+        Ok(PermissionRulesReply { rules })
     }
 }
 
@@ -136,7 +194,7 @@ struct Inner {
 pub struct Permission {
     timeline: Arc<Timeline>,
     state: Arc<StateCell<PermissionState>>,
-    rules: Arc<dyn ReadCommandRules>,
+    rules: Arc<PermissionRules>,
     /// Held for reads after publication: the optional facts and platform are
     /// looked up at decision time, never while the part loads.
     ctx: Ctx,
@@ -291,16 +349,14 @@ impl Permission {
             _ => None,
         };
         let rules = match command {
-            Some(_) => match crate::port_faces::read(
-                cancel.clone(),
-                || HostError::Cancelled("command rules read cancelled".into()),
-                |cancel| self.rules.rules(cancel),
-            )
-            .await
-            {
-                Ok(rules) => Some(Ok(rules)),
-                Err(HostError::Cancelled(reason)) => return Err(HostError::Cancelled(reason)),
-                read => Some(read),
+            Some(_) => match self.rules.rules(crate::host::cancelled_on(cancel)).await {
+                Ok(reply) => Some(Ok(reply.rules)),
+                Err(PermissionRulesError::Cancelled { message }) => {
+                    return Err(HostError::Cancelled(message));
+                }
+                Err(PermissionRulesError::Failed { message }) => {
+                    Some(Err(HostError::failed(message)))
+                }
             },
             None => None,
         };
@@ -750,7 +806,7 @@ pub struct PermissionPlugin {
     state: Key<StateCell<PermissionState>>,
     permission: Key<Permission>,
     config: Key<SessionScope>,
-    rules: Key<dyn ReadCommandRules>,
+    rules: Key<PermissionRules>,
     facts: Key<FileAccessFacts>,
     identity: Key<SessionScope>,
     platform: Key<HostPlatform>,

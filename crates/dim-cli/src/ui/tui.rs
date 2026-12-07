@@ -15947,7 +15947,7 @@ mod tests {
         ));
         app.apply(Update::SuggestionSetting(Ok(SuggestionSetting {
             revision: "r1".into(),
-            document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettings {
+            document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionConfig {
                 enabled: false,
                 max_chars: 80,
             },
@@ -15981,7 +15981,7 @@ mod tests {
         ));
         app.apply(Update::SuggestionSetting(Ok(SuggestionSetting {
             revision: "r2".into(),
-            document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettings {
+            document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionConfig {
                 enabled: true,
                 max_chars: 80,
             },

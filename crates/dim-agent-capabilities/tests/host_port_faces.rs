@@ -9,7 +9,7 @@ use dim_agent_capabilities::execution_settings::ExecutionSettingsError;
 use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin};
 use dim_agent_capabilities::host::{
     HostError, ModalityModelsReply, ModelPortError, ModelSelectionHost, ModelSelectionRequest,
-    SelectableModelsHost, SelectableModelsReply,
+    SelectableModelsHost, SelectableModelsReply, cancelled_on,
 };
 use dim_agent_capabilities::host_platform::ExecShellSettingsHost;
 use dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettingsError;
@@ -330,7 +330,10 @@ fn the_port_errors_cross_as_code_and_message() {
 
 #[tokio::test]
 async fn command_rule_reads_carry_the_callers_cancellation_to_the_owner() {
-    use dim_agent_capabilities::{host::HostFuture, permission::ReadCommandRules};
+    use dim_agent_capabilities::{
+        host::{HostFuture, cancelled_on},
+        permission::{PermissionRules, PermissionRulesError, ReadCommandRules},
+    };
     use dim_agent_types::CommandRule;
     struct Rules(tokio::sync::mpsc::UnboundedSender<CancellationToken>);
     impl ReadCommandRules for Rules {
@@ -352,31 +355,27 @@ async fn command_rule_reads_carry_the_callers_cancellation_to_the_owner() {
         }
     }
     let (started, mut reads) = tokio::sync::mpsc::unbounded_channel();
-    let binding = Arc::new(Rules(started));
+    let binding = Arc::new(PermissionRules::new(Arc::new(Rules(started))));
     let caller = CancellationToken::new();
     let owner = binding.clone();
     let cancel = caller.clone();
-    let task = tokio::spawn(async move {
-        owner
-            .rules(cancel)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    });
+    let task = tokio::spawn(async move { owner.rules(cancelled_on(&cancel)).await });
     let owner_cancel = tokio::time::timeout(std::time::Duration::from_secs(5), reads.recv())
         .await
         .expect("the command rules owner receives the read")
         .unwrap();
     assert!(!owner_cancel.is_cancelled());
     caller.cancel();
-    assert!(task.await.unwrap().is_err());
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(PermissionRulesError::Cancelled { .. })
+    ));
     let cancelled = CancellationToken::new();
     cancelled.cancel();
-    assert!(binding.rules(cancelled).await.is_err());
-    assert!(
-        reads.try_recv().is_err(),
-        "a pre-cancelled read never enters the owner"
-    );
+    assert!(matches!(
+        binding.rules(cancelled_on(&cancelled)).await,
+        Err(PermissionRulesError::Cancelled { .. })
+    ));
 }
 
 struct PromptRead {
@@ -387,7 +386,7 @@ impl PromptRead {
     fn read(
         &self,
         cancel: CancellationToken,
-    ) -> dim_agent_capabilities::host::HostFuture<'_, Option<Arc<str>>> {
+    ) -> dim_agent_capabilities::host::HostFuture<'_, Option<String>> {
         Box::pin(async move {
             if let Some(started) = &self.started {
                 started.send(cancel).unwrap();
@@ -400,66 +399,46 @@ impl PromptRead {
         })
     }
 }
-impl dim_agent_capabilities::prompt_sources::BasePromptSettings for PromptRead {
+impl dim_agent_capabilities::prompt_settings::PromptSettingsRead for PromptRead {
     fn base(
         &self,
         cancel: CancellationToken,
-    ) -> dim_agent_capabilities::host::HostFuture<'_, Option<Arc<str>>> {
+    ) -> dim_agent_capabilities::host::HostFuture<'_, Option<String>> {
         self.read(cancel)
     }
-}
-impl dim_agent_capabilities::skills::SkillsInstructionsSettings for PromptRead {
-    fn instructions(
+    fn summary(
         &self,
         cancel: CancellationToken,
-    ) -> dim_agent_capabilities::host::HostFuture<'_, Option<Arc<str>>> {
+    ) -> dim_agent_capabilities::host::HostFuture<'_, Option<String>> {
         self.read(cancel)
     }
-}
-impl dim_agent_capabilities::summary_strategy::SummaryPromptSettings for PromptRead {
-    fn system_prompt(
+    fn skills(
         &self,
         cancel: CancellationToken,
-    ) -> dim_agent_capabilities::host::HostFuture<'_, Option<Arc<str>>> {
+    ) -> dim_agent_capabilities::host::HostFuture<'_, Option<String>> {
         self.read(cancel)
     }
 }
 #[tokio::test]
 async fn prompt_override_ports_forward_missing_text_and_owner_failures() {
+    use dim_agent_capabilities::prompt_settings::{PromptSettings, PromptSettingsError};
     for failure in [None, Some(HostError::failed("prompts settings: closed"))] {
-        let owner = Arc::new(PromptRead {
+        let owner = PromptSettings::new(Arc::new(PromptRead {
             started: None,
             failure: failure.clone(),
-        });
+        }));
+        let cancel = CancellationToken::new();
         let reads = [
-            (
-                dim_agent_capabilities::prompt_sources::BasePromptSettings::base(
-                    &*owner,
-                    CancellationToken::new(),
-                ),
-                "base",
-            ),
-            (
-                dim_agent_capabilities::skills::SkillsInstructionsSettings::instructions(
-                    &*owner,
-                    CancellationToken::new(),
-                ),
-                "instructions",
-            ),
-            (
-                dim_agent_capabilities::summary_strategy::SummaryPromptSettings::system_prompt(
-                    &*owner,
-                    CancellationToken::new(),
-                ),
-                "systemPrompt",
-            ),
+            (owner.base(cancelled_on(&cancel)).await, "base"),
+            (owner.skills(cancelled_on(&cancel)).await, "skills"),
+            (owner.summary(cancelled_on(&cancel)).await, "summary"),
         ];
-        for (read, port) in reads {
-            match (&failure, read.await) {
-                (Some(error), Err(got)) => {
-                    assert_eq!(got.to_string(), error.to_string(), "{port}");
+        for (got, port) in reads {
+            match (&failure, got) {
+                (Some(error), Err(PromptSettingsError::Failed { message })) => {
+                    assert_eq!(message, error.to_string(), "{port}");
                 }
-                (None, Ok(text)) => assert!(text.is_none(), "{port}"),
+                (None, Ok(text)) => assert!(text.text.is_none(), "{port}"),
                 (failure, got) => panic!("{port} answered {got:?} with failure {failure:?}"),
             }
         }

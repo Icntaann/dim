@@ -7,7 +7,7 @@ use crate::local_support;
 use dim_agent_capabilities::{
     approval::Approval,
     defaults,
-    execution_settings::{Switches, fixed},
+    execution_settings::{ExecutionSettings, Switches},
     history::HistoryRenderer,
     host::*,
     host_platform::{
@@ -15,7 +15,7 @@ use dim_agent_capabilities::{
         ShellStatus, testing,
     },
     model_provider::ModelProviderPlugin,
-    permission::{NoCommandRules, Permission, ReadCommandRules},
+    permission::{Permission, PermissionRules},
     skill_settings::SkillSettingsHost,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
     workspace_tools::WorkspaceToolsConfig,
@@ -41,7 +41,7 @@ async fn product(dirs: &Dirs) -> Product {
     }))
     .unwrap();
     facts.home = dirs.home.clone();
-    facts.execution = Some(fixed(Switches::default()));
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches::default())));
     let platform = testing::platform_with(facts);
     let model = Arc::new(ScriptedModel::default());
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -50,7 +50,7 @@ async fn product(dirs: &Dirs) -> Product {
         .process_value(Arc::new(ModelHost(model.clone())))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(None)))
-        .session_value(Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>)
+        .session_value(Arc::new(PermissionRules::empty()))
         .session_value(Arc::new(CompactionStrategyHost(None)))
         .require_feature(
             Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {

@@ -1171,6 +1171,17 @@ async fn serve_with_project(store: &Store, grace: Duration) -> Served {
     .await
 }
 
+fn project_root(
+    settings: &dim_app_server::settings::Settings,
+    cwd: &std::path::Path,
+) -> Option<usize> {
+    settings
+        .authorized_projects()
+        .into_iter()
+        .find(|authorized| std::path::Path::new(&authorized.cwd) == cwd)
+        .map(|authorized| authorized.root)
+}
+
 /// A Session that stops using a project gives up its root descriptor; the
 /// authorization keeps the index, and the next operation opens the directory
 /// again.
@@ -1191,8 +1202,7 @@ async fn an_unloaded_session_releases_its_project_root() {
         )
         .await;
     assert_ok(&created);
-    let root = dim_app_server::settings::project_root(&settings, &project)
-        .expect("the creation authorized the project");
+    let root = project_root(&settings, &project).expect("the creation authorized the project");
     assert!(
         testing::root_held(&files, root),
         "the Session holds the project's directory"
@@ -1203,13 +1213,19 @@ async fn an_unloaded_session_releases_its_project_root() {
     })
     .await;
     assert_eq!(
-        dim_app_server::settings::project_root(&settings, &project),
+        project_root(&settings, &project),
         Some(root),
         "the unload kept the authorization"
     );
     let cancel = CancellationToken::new();
     assert_eq!(
-        dim_app_server::settings::authorize_project(&settings, project, &cancel)
+        settings
+            .authorize_project(
+                dim_app_server::settings::AuthorizeProject {
+                    cwd: project.to_string_lossy().into_owned(),
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
+            )
             .await
             .unwrap(),
         root
@@ -1242,8 +1258,7 @@ async fn a_closed_session_releases_its_project_root() {
         .await;
     assert_ok(&created);
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    let root = dim_app_server::settings::project_root(&settings, &project)
-        .expect("the creation authorized the project");
+    let root = project_root(&settings, &project).expect("the creation authorized the project");
     assert!(testing::root_held(&files, root));
     let released = testing::root_releases(&files, root);
     assert_ok(&client.rpc("session.close", json!({"sessionId": id})).await);
@@ -1252,13 +1267,19 @@ async fn a_closed_session_releases_its_project_root() {
         "the close released the project's descriptor"
     );
     assert_eq!(
-        dim_app_server::settings::project_root(&settings, &project),
+        project_root(&settings, &project),
         Some(root),
         "the close kept the authorization"
     );
     let cancel = CancellationToken::new();
     assert_eq!(
-        dim_app_server::settings::authorize_project(&settings, project, &cancel)
+        settings
+            .authorize_project(
+                dim_app_server::settings::AuthorizeProject {
+                    cwd: project.to_string_lossy().into_owned(),
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
+            )
             .await
             .unwrap(),
         root
@@ -1304,8 +1325,7 @@ async fn a_runtime_close_releases_the_project_root_a_load_registers() {
     // load is what registers the ownership this test never holds itself.
     assert_ok(&client.rpc("session.attach", json!({"sessionId": id})).await);
     let session = agent.get_session(&id).expect("the use loaded the Session");
-    let root = dim_app_server::settings::project_root(&settings, &project)
-        .expect("the load authorized the project");
+    let root = project_root(&settings, &project).expect("the load authorized the project");
     assert!(
         testing::root_held(&files, root),
         "the loaded Session holds the project's directory"
@@ -1317,7 +1337,7 @@ async fn a_runtime_close_releases_the_project_root_a_load_registers() {
     })
     .await;
     assert_eq!(
-        dim_app_server::settings::project_root(&settings, &project),
+        project_root(&settings, &project),
         Some(root),
         "the runtime close kept the authorization"
     );
@@ -1346,8 +1366,7 @@ async fn a_deleted_session_releases_its_project_root() {
         .await;
     assert_ok(&created);
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    let root = dim_app_server::settings::project_root(&settings, &project)
-        .expect("the creation authorized the project");
+    let root = project_root(&settings, &project).expect("the creation authorized the project");
     assert!(testing::root_held(&files, root));
     let released = testing::root_releases(&files, root);
     assert_ok(&client.rpc("session.delete", json!({"sessionId": id})).await);
@@ -1356,7 +1375,7 @@ async fn a_deleted_session_releases_its_project_root() {
         "the delete released the project's descriptor"
     );
     assert_eq!(
-        dim_app_server::settings::project_root(&settings, &project),
+        project_root(&settings, &project),
         Some(root),
         "the delete kept the authorization"
     );
@@ -1391,8 +1410,7 @@ async fn an_agent_close_releases_its_sessions_project_roots() {
         )
         .await;
     assert_ok(&created);
-    let root = dim_app_server::settings::project_root(&settings, &project)
-        .expect("the creation authorized the project");
+    let root = project_root(&settings, &project).expect("the creation authorized the project");
     assert!(testing::root_held(&files, root));
     let released = testing::root_releases(&files, root);
     assert_ok(
@@ -1405,7 +1423,7 @@ async fn an_agent_close_releases_its_sessions_project_roots() {
         "the Agent close released its Session's project"
     );
     assert_eq!(
-        dim_app_server::settings::project_root(&settings, &project),
+        project_root(&settings, &project),
         Some(root),
         "the Agent close kept the authorization"
     );
@@ -1437,8 +1455,7 @@ async fn one_of_two_sessions_in_a_project_keeps_its_root_in_use() {
         assert_ok(&created);
         sessions.push(created["result"]["sessionId"].as_str().unwrap().to_owned());
     }
-    let root = dim_app_server::settings::project_root(&settings, &project)
-        .expect("the creations authorized the project");
+    let root = project_root(&settings, &project).expect("the creations authorized the project");
     assert!(testing::root_held(&files, root));
     let cancel = CancellationToken::new();
     let scope = SettingsScope::Project(root);
@@ -1507,8 +1524,7 @@ async fn a_replaced_project_directory_is_served_after_a_session_is_created() {
         )
         .await;
     assert_ok(&created);
-    let root = dim_app_server::settings::project_root(&settings, &project)
-        .expect("the creation authorized the project");
+    let root = project_root(&settings, &project).expect("the creation authorized the project");
     assert!(testing::root_held(&files, root));
     let cancel = CancellationToken::new();
     let scope = SettingsScope::Project(root);
@@ -1543,7 +1559,7 @@ async fn a_replaced_project_directory_is_served_after_a_session_is_created() {
         .await;
     assert_ok(&created);
     assert_eq!(
-        dim_app_server::settings::project_root(&settings, &project),
+        project_root(&settings, &project),
         Some(root),
         "the registration kept the authorization and its index"
     );

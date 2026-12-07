@@ -7,7 +7,7 @@ use dim_agent_capabilities::{
     host_platform::{HostFacts, HostPlatform, ShellStatus, testing},
     model_provider::ModelProviderPlugin,
     permission::{
-        AdmissionDecision, AdviseTool, Decision, NoCommandRules, Permission, PermissionState,
+        AdmissionDecision, AdviseTool, Decision, Permission, PermissionRules, PermissionState,
         PermissionUpdateError, ReadCommandRules, ToolAdviceReply, ToolAdviceRequest,
     },
     prompt::InitialPromptConfiguration,
@@ -311,7 +311,7 @@ async fn ruled_agent(tools: Arc<RiskTools>, rules: Arc<dyn ReadCommandRules>) ->
         )))
         .session_data_value(Arc::new(PromptHost(Arc::new(EmptyPromptHost))))
         .session_value(Arc::new(InitialPromptConfiguration::fixed(None)))
-        .session_value(rules.clone() as Arc<dyn ReadCommandRules>);
+        .session_value(Arc::new(PermissionRules::new(rules.clone())));
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);
@@ -350,7 +350,7 @@ async fn granted_agent_with(
         )))
         .session_data_value(Arc::new(PromptHost(Arc::new(EmptyPromptHost))))
         .session_value(Arc::new(InitialPromptConfiguration::fixed(None)))
-        .session_value(Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>)
+        .session_value(Arc::new(PermissionRules::empty()))
         .session_value(Arc::new(SessionGrantsHost(grants)))
         .process_value(Arc::new(SessionFiles(files)))
         .process_value(Arc::new(platform));
@@ -2065,7 +2065,7 @@ impl DynPlugin for AdviceOwner {
 /// Permission, and `rules` bound in place of its empty host.
 async fn advised_agent(
     tools: Arc<RiskTools>,
-    rules: Arc<dyn ReadCommandRules>,
+    rules: Arc<PermissionRules>,
     advisors: Vec<(&'static str, Arc<dyn AdviseTool>)>,
 ) -> (MinimalHost, Advised) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -2075,7 +2075,7 @@ async fn advised_agent(
         )))
         .session_data_value(Arc::new(PromptHost(Arc::new(EmptyPromptHost))))
         .session_value(Arc::new(InitialPromptConfiguration::fixed(None)))
-        .session_value(rules.clone() as Arc<dyn ReadCommandRules>);
+        .session_value(rules);
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);
@@ -2202,7 +2202,7 @@ async fn advisors_are_asked_in_name_order_and_an_ask_refines_an_allow() {
     let (zeta, _) = advisor("zeta", Advice::Allow, asked.clone());
     let (agent, _mounted) = advised_agent(
         Arc::new(RiskTools::default()),
-        Arc::new(NoCommandRules),
+        Arc::new(PermissionRules::empty()),
         vec![("zeta", zeta), ("alpha", alpha), ("mid", mid)],
     )
     .await;
@@ -2278,7 +2278,7 @@ async fn full_access_keeps_advisor_questions_without_repeating_advice() {
     );
     let (agent, _mounted) = advised_agent(
         Arc::new(RiskTools::default()),
-        Arc::new(NoCommandRules),
+        Arc::new(PermissionRules::empty()),
         vec![("hooks", hooks)],
     )
     .await;
@@ -2334,7 +2334,7 @@ async fn a_policy_change_during_advice_does_not_leave_a_stale_question() {
     let (hooks, handles) = advisor("hooks", Advice::Pause, asked.clone());
     let (agent, _mounted) = advised_agent(
         Arc::new(RiskTools::default()),
-        Arc::new(NoCommandRules),
+        Arc::new(PermissionRules::empty()),
         vec![("hooks", hooks)],
     )
     .await;
@@ -2390,7 +2390,7 @@ async fn an_allow_advice_admits_a_call_the_preset_would_ask_about() {
     let (hooks, handles) = advisor("hooks", Advice::Allow, asked.clone());
     let (agent, _mounted) = advised_agent(
         Arc::new(RiskTools::default()),
-        Arc::new(NoCommandRules),
+        Arc::new(PermissionRules::empty()),
         vec![("hooks", hooks)],
     )
     .await;
@@ -2437,7 +2437,7 @@ async fn a_deny_advice_wins_over_an_allow_and_an_ask() {
     let (zeta, _) = advisor("zeta", Advice::Deny("zeta denies"), asked.clone());
     let (agent, _mounted) = advised_agent(
         Arc::new(RiskTools::default()),
-        Arc::new(NoCommandRules),
+        Arc::new(PermissionRules::empty()),
         vec![("zeta", zeta), ("mid", mid), ("alpha", alpha)],
     )
     .await;
@@ -2474,7 +2474,7 @@ async fn a_second_registration_of_the_same_name_fails() {
     let (second, _) = advisor("second", Advice::Allow, asked.clone());
     let (agent, mounted) = advised_agent(
         Arc::new(RiskTools::default()),
-        Arc::new(NoCommandRules),
+        Arc::new(PermissionRules::empty()),
         vec![("hooks", first), ("hooks", second)],
     )
     .await;
@@ -2502,7 +2502,7 @@ async fn a_registration_is_withdrawn_when_its_part_unloads() {
     let (hooks, _handles) = advisor("hooks", Advice::Allow, asked.clone());
     let (agent, mounted) = advised_agent(
         Arc::new(RiskTools::default()),
-        Arc::new(NoCommandRules),
+        Arc::new(PermissionRules::empty()),
         vec![("hooks", hooks)],
     )
     .await;
@@ -2562,7 +2562,7 @@ async fn advisors_are_not_asked_when_the_policy_denies() {
     let (hooks, _handles) = advisor("hooks", Advice::Allow, asked.clone());
     let (agent, _mounted) = advised_agent(
         Arc::new(RiskTools::default()),
-        Arc::new(NoCommandRules),
+        Arc::new(PermissionRules::empty()),
         vec![("hooks", hooks)],
     )
     .await;
@@ -2630,7 +2630,7 @@ async fn advisors_are_not_asked_when_a_command_rule_denies() {
     )]);
     let (agent, _mounted) = advised_agent(
         Arc::new(RiskTools::default()),
-        rules,
+        Arc::new(PermissionRules::new(rules)),
         vec![("hooks", hooks)],
     )
     .await;
@@ -2673,7 +2673,7 @@ async fn advisors_are_not_asked_on_the_recheck_after_an_answer() {
     let (hooks, _handles) = advisor("hooks", Advice::None, asked.clone());
     let (agent, _mounted) = advised_agent(
         Arc::new(RiskTools::default()),
-        Arc::new(NoCommandRules),
+        Arc::new(PermissionRules::empty()),
         vec![("hooks", hooks)],
     )
     .await;
@@ -2724,7 +2724,7 @@ async fn an_advisor_error_counts_as_none() {
     let (broken, _) = advisor("broken", Advice::Error, asked.clone());
     let (agent, _mounted) = advised_agent(
         Arc::new(RiskTools::default()),
-        Arc::new(NoCommandRules),
+        Arc::new(PermissionRules::empty()),
         vec![("broken", broken), ("allow", allow)],
     )
     .await;
@@ -2760,7 +2760,7 @@ async fn cancelling_the_batch_fails_the_admission_and_the_advisor_sees_it() {
     let (hooks, handles) = advisor("hooks", Advice::Hold, asked.clone());
     let (agent, _mounted) = advised_agent(
         Arc::new(RiskTools::default()),
-        Arc::new(NoCommandRules),
+        Arc::new(PermissionRules::empty()),
         vec![("hooks", hooks)],
     )
     .await;
@@ -2819,7 +2819,7 @@ async fn cancelling_the_batch_drops_an_advice_that_never_answers() {
     let (hooks, handles) = advisor("hooks", Advice::Hang, asked.clone());
     let (agent, _mounted) = advised_agent(
         Arc::new(RiskTools::default()),
-        Arc::new(NoCommandRules),
+        Arc::new(PermissionRules::empty()),
         vec![("hooks", hooks)],
     )
     .await;
@@ -2868,7 +2868,7 @@ async fn an_advisor_withdrawn_while_its_advice_is_pending_counts_as_none() {
     let (hooks, handles) = advisor("hooks", Advice::Hold, asked.clone());
     let (agent, mounted) = advised_agent(
         Arc::new(RiskTools::default()),
-        Arc::new(NoCommandRules),
+        Arc::new(PermissionRules::empty()),
         vec![("hooks", hooks)],
     )
     .await;

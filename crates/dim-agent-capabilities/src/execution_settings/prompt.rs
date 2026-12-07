@@ -4,10 +4,10 @@
 //! serves its read. This module appends a snapshot of the
 //! effective switches and registers the single `settings` tool. It does not
 //! register a Prompt source.
-use super::{ExecutionSettingsRead, SOURCE, Switches};
+use super::{ExecutionSettings, SOURCE, Switches};
 use crate::{
     branch_input::{append_own, append_own_dispatched},
-    host::ToolExecutionContext,
+    host::{ToolExecutionContext, cancelled_on},
     settings::{SettingsChanged, settings_changes},
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
 };
@@ -109,7 +109,7 @@ struct Arguments {
 }
 
 struct SettingsHandler {
-    host: Arc<dyn ExecutionSettingsRead>,
+    host: Arc<ExecutionSettings>,
 }
 impl SettingsHandler {
     async fn answer(&self, call: &ToolCall, cancel: CancellationToken) -> ToolResult {
@@ -117,7 +117,7 @@ impl SettingsHandler {
             Ok(arguments) => arguments,
             Err(error) => return ToolResult::error(format!("invalid settings arguments: {error}")),
         };
-        let settings = match self.host.read(cancel).await {
+        let settings = match self.host.read(cancelled_on(&cancel)).await {
             Ok(settings) => settings,
             Err(error) => return ToolResult::error(format!("execution settings: {error}")),
         };
@@ -184,7 +184,7 @@ fn definition() -> ToolDefinition {
 }
 
 struct SettingsTool {
-    host: Key<dyn ExecutionSettingsRead>,
+    host: Key<ExecutionSettings>,
     tools: Key<ToolRegistry>,
 }
 impl SettingsTool {
@@ -219,7 +219,7 @@ impl DynPlugin for SettingsTool {
 }
 
 struct SettingsSnapshotBranch {
-    host: Key<dyn ExecutionSettingsRead>,
+    host: Key<ExecutionSettings>,
     timeline: Key<Timeline>,
     phase: Key<BranchLifecycle>,
     opening: Key<BranchOpening>,
@@ -294,7 +294,8 @@ impl DynPlugin for SettingsSnapshotBranch {
                         // without progress; half of it leaves the receipt room
                         // to append and dispatch what it read.
                         let bound = RETRY.min(opening_budget / 2);
-                        let read = tokio::time::timeout(bound, host.read(lifecycle.clone())).await;
+                        let read =
+                            tokio::time::timeout(bound, host.read(cancelled_on(&lifecycle))).await;
                         match read {
                             Ok(Ok(settings)) => {
                                 let current = snapshot(settings);
@@ -344,7 +345,7 @@ impl DynPlugin for SettingsSnapshotBranch {
                     if pending {
                         let read = tokio::select! {
                             _ = phase.closing() => return,
-                            result = host.read(lifecycle.child_token()) => result,
+                            result = host.read(cancelled_on(&lifecycle.child_token())) => result,
                         };
                         match read {
                             Ok(settings) => {
@@ -410,10 +411,10 @@ mod tests {
 
     fn handler() -> SettingsHandler {
         SettingsHandler {
-            host: crate::execution_settings::fixed(Switches {
+            host: Arc::new(ExecutionSettings::fixed(Switches {
                 sandbox: true,
                 network: false,
-            }),
+            })),
         }
     }
 

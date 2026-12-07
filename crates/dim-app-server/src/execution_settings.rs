@@ -1,18 +1,19 @@
-//! Execution settings source and the read-only host port.
+//! Execution settings source and the `executionSettings` data face provider.
 //!
 //! The source is a declared Settings document (`execution.json`, user scope)
 //! with the two switches. The App Server owns the source; HostPlatform reads
-//! the port at process preparation.
+//! `executionSettings` at process preparation.
 use crate::methods::ManagementMethods;
 use crate::protocol::Empty;
-use crate::settings::{Settings, SettingsScope, SourceDeclaration};
-use dim_agent_capabilities::execution_settings::{
-    ExecutionSettingsError, ExecutionSettingsRead, SOURCE, Switches,
+use crate::settings::{
+    ReadSettings, Settings, SettingsFaceError, SettingsScope, SourceDeclaration, SourceId,
 };
-use dim_agent_capabilities::host::{CancelledFn, HostError, HostFuture, call_until_cancelled};
+use dim_agent_capabilities::execution_settings::{
+    ExecutionSettings, ExecutionSettingsRead, SOURCE, Switches,
+};
+use dim_agent_capabilities::host::{HostError, HostFuture, cancelled_on};
 use dim_agent_capabilities::host_platform::{HostPlatform, SandboxBackend};
 use dim_agent_capabilities::methods::{Interruption, MethodCall, MethodDecl, params, reply};
-use dim_agent_runtime::PublicService;
 use dim_agent_runtime::{Names, PartRegistry};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -45,8 +46,7 @@ impl DynPlugin for ExecutionSettingsPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let parts = ctx.require_at(&self.parts)?;
-            crate::settings::register_declared(
-                &settings,
+            let source = settings.register(
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),
@@ -65,60 +65,41 @@ impl DynPlugin for ExecutionSettingsPlugin {
             )?;
             let owner = Arc::new(ExecutionSettingsOwner {
                 settings: settings.clone(),
+                source,
             });
-            ctx.provide_at::<dyn ExecutionSettingsRead>(Key::of(), owner)?;
+            ctx.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::new(owner)))?;
             dim_agent_capabilities::execution_settings::prompt::register_parts(ctx, &parts)?;
             Ok(Effect::Done)
         })
     }
 }
 
-/// The owner of the `execution` source: the switches on the wire and through
-/// the port are the same read.
-#[derive(Clone)]
-pub struct ExecutionSettingsOwner {
+/// The owner of the `execution` source: reads the document through `Settings`
+/// so both Rust consumers and foreign plugins see the exact same `executionSettings` face.
+struct ExecutionSettingsOwner {
     settings: Arc<Settings>,
-}
-
-impl ExecutionSettingsOwner {
-    async fn read_switches(
-        &self,
-        cancel: &CancellationToken,
-    ) -> std::result::Result<Switches, ExecutionSettingsError> {
-        let snapshot =
-            crate::settings::read_declared(&self.settings, SOURCE, SettingsScope::User, cancel)
-                .await
-                .map_err(|error| ExecutionSettingsError::Failed {
-                    message: error.to_string(),
-                })?;
-        serde_json::from_value(snapshot.document).map_err(|error| ExecutionSettingsError::Failed {
-            message: error.to_string(),
-        })
-    }
+    source: SourceId,
 }
 
 impl ExecutionSettingsRead for ExecutionSettingsOwner {
     fn read(&self, cancel: CancellationToken) -> HostFuture<'_, Switches> {
         Box::pin(async move {
-            self.read_switches(&cancel)
+            let document = self
+                .settings
+                .read(
+                    ReadSettings {
+                        source: self.source.clone(),
+                        scope: SettingsScope::User,
+                    },
+                    cancelled_on(&cancel),
+                )
                 .await
-                .map_err(|error| HostError::failed(error.to_string()))
+                .map_err(|error| match error {
+                    SettingsFaceError::Cancelled => HostError::Cancelled(error.to_string()),
+                    error => HostError::failed(error.to_string()),
+                })?;
+            serde_json::from_value(document).map_err(|error| HostError::failed(error.to_string()))
         })
-    }
-}
-
-impl PublicService for ExecutionSettingsOwner {}
-
-#[rutis::service(name = "executionSettings")]
-impl ExecutionSettingsOwner {
-    /// The switches in force now; a read that cannot produce the document
-    /// fails process preparation rather than running unsandboxed.
-    pub async fn read(
-        &self,
-        cancelled: CancelledFn,
-    ) -> std::result::Result<Switches, ExecutionSettingsError> {
-        let cancel = CancellationToken::new();
-        call_until_cancelled(cancelled, cancel.clone(), self.read_switches(&cancel)).await
     }
 }
 

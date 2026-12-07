@@ -16,7 +16,6 @@ pub use catalog::{
 pub use install::selection_path;
 pub use session::{SkillsBranch, SkillsBranchPlugin, SkillsPlugin};
 
-use crate::host::HostFuture;
 use crate::skill_settings::SkillInstallation;
 use dim_agent_runtime::{AgentBuilder, PartRegistry, PartScope};
 use rutis::{Ctx, Error};
@@ -25,7 +24,6 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
-use tokio_util::sync::CancellationToken;
 
 /// The parts the Skills plugin registers.
 const PARTS: [&str; 2] = ["Skills", "SkillsBranch"];
@@ -54,12 +52,6 @@ impl SkillsConfig {
             instructions: self.instructions.as_deref().map(str::to_owned),
         }
     }
-}
-
-/// The host's user override of [`INSTRUCTIONS`]. `None` keeps the factory
-/// configuration or the built-in text.
-pub trait SkillsInstructionsSettings: Send + Sync + 'static {
-    fn instructions(&self, cancel: CancellationToken) -> HostFuture<'_, Option<Arc<str>>>;
 }
 
 /// Requires the Session and branch parts in the profile and adds the

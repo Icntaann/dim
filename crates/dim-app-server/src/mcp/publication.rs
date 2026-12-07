@@ -455,11 +455,11 @@ impl Projection {
         })
     }
     async fn refresh(&mut self, settings: &Settings, cancel: &CancellationToken) {
-        let projects: Vec<(usize, std::path::PathBuf)> =
-            crate::settings::authorized_projects(settings)
-                .into_iter()
-                .map(|project| (project.root, project.cwd))
-                .collect();
+        let projects: Vec<(usize, std::path::PathBuf)> = settings
+            .authorized_projects()
+            .into_iter()
+            .map(|project| (project.root, std::path::PathBuf::from(project.cwd)))
+            .collect();
         let enablement = if projects.is_empty() {
             Ok(McpProjectEnablement::default())
         } else {

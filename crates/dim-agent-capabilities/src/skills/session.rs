@@ -171,7 +171,7 @@ pub struct SkillsPlugin {
     factory: Option<Key<super::SkillsConfig>>,
     /// The host's user override of the instructions, when the host provides
     /// one.
-    settings: Option<Key<dyn super::SkillsInstructionsSettings>>,
+    settings: Option<Key<crate::prompt_settings::PromptSettings>>,
 }
 impl SkillsPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -190,8 +190,8 @@ impl SkillsPlugin {
                 .then(|| names.key::<super::SkillsConfig>())
                 .transpose()?,
             settings: names
-                .registered::<dyn super::SkillsInstructionsSettings>()
-                .then(|| names.key::<dyn super::SkillsInstructionsSettings>())
+                .registered::<crate::prompt_settings::PromptSettings>()
+                .then(|| names.key::<crate::prompt_settings::PromptSettings>())
                 .transpose()?,
         })
     }
@@ -269,7 +269,7 @@ impl DynPlugin for SkillsPlugin {
             // The factory configuration's text replaces the built-in
             // instructions ([`super::SkillsConfig`]); the host's user
             // override fills in when the factory sets none
-            // (`super::SkillsInstructionsSettings` port).
+            // (`promptSettings.skills`).
             let factory = match &self.factory {
                 Some(key) => ctx.require_at(key)?.instructions.clone(),
                 None => None,
@@ -283,11 +283,15 @@ impl DynPlugin for SkillsPlugin {
                     };
                     match settings {
                         Some(settings) => match settings
-                            .instructions(ctx.cancellation_token().child_token())
+                            .skills(crate::host::cancelled_on(
+                                &ctx.cancellation_token().child_token(),
+                            ))
                             .await
                         {
-                            Ok(Some(text)) => text,
-                            Ok(None) => super::INSTRUCTIONS.into(),
+                            Ok(reply) => match reply.text {
+                                Some(text) => Arc::from(text),
+                                None => super::INSTRUCTIONS.into(),
+                            },
                             Err(error) => {
                                 tracing::warn!(%error, "skills instructions setting was not read");
                                 super::INSTRUCTIONS.into()

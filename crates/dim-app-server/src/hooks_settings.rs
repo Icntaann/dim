@@ -182,7 +182,13 @@ impl ReadHookSources for SettingsHookSources {
             let mut sources = vec![user_source(&user.revision, user.document)];
             // A hook point reads; it never authorizes. The Session's own
             // creation registered its root.
-            if let Some(root) = crate::settings::project_root(&self.settings, &cwd) {
+            if let Some(root) = self
+                .settings
+                .authorized_projects()
+                .into_iter()
+                .find(|project| Path::new(&project.cwd) == cwd)
+                .map(|project| project.root)
+            {
                 sources.push(self.project(root, &projects.document, &cancel).await?);
             }
             sources.extend(plugin_sources(plugins.document));
@@ -220,9 +226,14 @@ impl SettingsHookSources {
         projects: &HooksProjects,
         _cancel: &CancellationToken,
     ) -> Result<HookSourceSnapshot, dim_agent_capabilities::host::HostError> {
-        let workspace = crate::settings::project_path(&self.settings, root).map_err(host_error)?;
-        let workspace_key = workspace.to_string_lossy().into_owned();
-        let path = workspace.join(PROJECT_FILE);
+        let workspace_key = self
+            .settings
+            .authorized_projects()
+            .into_iter()
+            .find(|project| project.root == root)
+            .map(|project| project.cwd)
+            .ok_or_else(|| host_error(SettingsError::Invalid("unauthorized project")))?;
+        let path = PathBuf::from(&workspace_key).join(PROJECT_FILE);
         let state = match self
             .files
             .read(ReadRequest {
@@ -397,6 +408,18 @@ struct SetHookProject {
     cwd: String,
     enabled: bool,
     expected_revision: String,
+}
+
+fn face_error(error: crate::settings::SettingsFaceError) -> RpcError {
+    let kind = match &error {
+        crate::settings::SettingsFaceError::Closed => return RpcError::reloading(),
+        crate::settings::SettingsFaceError::Cancelled => "operation_interrupted",
+        crate::settings::SettingsFaceError::Conflict => "hooks_conflict",
+        crate::settings::SettingsFaceError::Invalid
+        | crate::settings::SettingsFaceError::InvalidDocument { .. } => "hooks_invalid",
+        _ => "hooks_failed",
+    };
+    RpcError::app(-32000, kind, error.to_string())
 }
 
 fn error(error: SettingsError) -> RpcError {
@@ -768,11 +791,21 @@ impl DynPlugin for HooksSettingsPlugin {
                                 let snapshot = match p.cwd {
                                     Some(cwd) => {
                                         let cwd = canonical_cwd(&cwd).await?;
-                                        let root = crate::settings::authorize_project(
-                                            &settings, cwd, &stopping,
-                                        )
-                                        .await
-                                        .map_err(error)?;
+                                        let cwd =
+                                            cwd.to_str().map(str::to_owned).ok_or_else(|| {
+                                                error(SettingsError::Invalid(
+                                                    "project cwd must be UTF-8",
+                                                ))
+                                            })?;
+                                        let root = settings
+                                            .authorize_project(
+                                                crate::settings::AuthorizeProject { cwd },
+                                                dim_agent_capabilities::host::cancelled_on(
+                                                    &stopping,
+                                                ),
+                                            )
+                                            .await
+                                            .map_err(face_error)?;
                                         reader
                                             .authorized(root, &user, &projects, &plugins, &stopping)
                                             .await
@@ -826,14 +859,24 @@ impl DynPlugin for HooksSettingsPlugin {
                             "hooks.set_enabled" => {
                                 let p: SetHookProject = params(value)?;
                                 let cwd = canonical_cwd(&p.cwd).await?;
-                                let root =
-                                    crate::settings::authorize_project(&settings, cwd, &stopping)
-                                        .await
-                                        .map_err(error)?;
-                                let workspace = crate::settings::project_path(&settings, root)
-                                    .map_err(error)?
-                                    .to_string_lossy()
-                                    .into_owned();
+                                let cwd = cwd.to_str().map(str::to_owned).ok_or_else(|| {
+                                    error(SettingsError::Invalid("project cwd must be UTF-8"))
+                                })?;
+                                let root = settings
+                                    .authorize_project(
+                                        crate::settings::AuthorizeProject { cwd },
+                                        dim_agent_capabilities::host::cancelled_on(&stopping),
+                                    )
+                                    .await
+                                    .map_err(face_error)?;
+                                let workspace = settings
+                                    .authorized_projects()
+                                    .into_iter()
+                                    .find(|project| project.root == root)
+                                    .map(|project| project.cwd)
+                                    .ok_or_else(|| {
+                                        error(SettingsError::Invalid("unauthorized project"))
+                                    })?;
                                 let snapshot = crate::settings::read_typed::<HooksProjects>(
                                     &settings,
                                     SettingsScope::User,
@@ -934,12 +977,21 @@ mod tests {
             "an unauthorized workspace has no project source"
         );
         assert!(
-            crate::settings::project_root(&settings, &project).is_none(),
+            !settings
+                .authorized_projects()
+                .iter()
+                .any(|authorized| Path::new(&authorized.cwd) == project),
             "a hook point authorized a project"
         );
 
         // The management path authorizes, then the same read sees the source.
-        crate::settings::authorize_project(&settings, project.clone(), &cancel)
+        settings
+            .authorize_project(
+                crate::settings::AuthorizeProject {
+                    cwd: project.to_string_lossy().into_owned(),
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
+            )
             .await
             .unwrap();
         let snapshot = sources.sources(&project, cancel.clone()).await.unwrap();

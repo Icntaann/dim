@@ -116,8 +116,7 @@ impl DynPlugin for ProjectSource {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.0)?;
-            dim_app_server::settings::register_declared(
-                &settings,
+            settings.register(
                 ctx,
                 SourceDeclaration {
                     source: "example".into(),
@@ -232,7 +231,11 @@ async fn node_settings_typescript_owner_reads_and_writes() {
 
     let read = owner(&mut client, &session, "read", user.clone()).await;
     assert_eq!(read["ok"], true, "{read}");
-    assert_eq!(read["value"]["document"], json!({"maxResults": 5}));
+    assert_eq!(read["value"], json!({"maxResults": 5}));
+    let wrong_id = json!({"source":{"instance":"0","source":"example"},"scope":"user"});
+    let invalid_read = owner(&mut client, &session, "read", wrong_id.clone()).await;
+    assert_eq!(invalid_read["ok"], false, "{invalid_read}");
+    assert_eq!(invalid_read["error"]["code"], "invalid", "{invalid_read}");
     let loader = server.service::<rutis_loader::Loader>().unwrap();
     let id = loader
         .get(OWNER)
@@ -241,43 +244,75 @@ async fn node_settings_typescript_owner_reads_and_writes() {
         .unwrap()
         .instance()
         .to_string();
-    let declarations = owner(&mut client, &session, "declared", json!({"instanceId":id})).await;
+    let declarations = owner(&mut client, &session, "declared", json!({"instance":id})).await;
+    let fixture_sources: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../runtime/fixtures/settings-owner.settings.json"
+    ))
+    .unwrap();
+    let expected_declarations: Vec<Value> = fixture_sources
+        .iter()
+        .map(|declaration| {
+            json!({
+                "id": {"instance": id, "source": declaration["source"]},
+                "schema": declaration["schema"],
+                "project": declaration.get("projectFile").is_some(),
+                "userOnly": declaration.get("userOnly").cloned().unwrap_or_else(|| json!([])),
+                "writeOnlyHint": true,
+            })
+        })
+        .collect();
+    assert_eq!(declarations, json!(expected_declarations));
     assert_eq!(
-        declarations,
-        serde_json::from_str::<Value>(include_str!(
-            "../../../../runtime/fixtures/settings-owner.settings.json"
-        ))
-        .unwrap()
-    );
-    assert_eq!(
-        owner(&mut client, &session, "declared", json!({"instanceId":"0"})).await,
+        owner(&mut client, &session, "declared", json!({"instance":"0"})).await,
         json!([])
     );
-    let first = read["value"]["revision"].clone();
+    let user_read = owner(&mut client, &session, "read_user", user.clone()).await;
+    assert_eq!(user_read["ok"], true, "{user_read}");
+    assert_eq!(user_read["value"]["document"], json!({"maxResults": 5}));
+    let first = user_read["value"]["revision"].clone();
     let write = |revision: &Value, document: Value| json!({"source":"example","scope":"user","expectedRevision":revision,"document":document});
     let written = owner(
         &mut client,
         &session,
-        "update",
-        write(&first, json!({"maxResults": 7})),
+        "change",
+        json!({"source":"example","scope":"user","document":{"maxResults": 7}}),
     )
     .await;
-    assert_eq!(
-        written["value"]["document"],
-        json!({"maxResults": 7}),
-        "{written}"
-    );
-    let second = written["value"]["revision"].clone();
+    assert_eq!(written["ok"], true, "{written}");
+    assert_eq!(written["value"], json!({"maxResults": 7}), "{written}");
+    let after_first = owner(&mut client, &session, "read_user", user.clone()).await;
+    assert_eq!(after_first["ok"], true, "{after_first}");
+    let second = after_first["value"]["revision"].clone();
     assert_ne!(second, first);
-    for (document, revision, code) in [
-        (json!({"maxResults": 8}), &first, "conflict"),
-        (json!({"maxResults": 0}), &second, "invalid_document"),
-    ] {
-        let rejected = owner(&mut client, &session, "update", write(revision, document)).await;
-        assert_eq!(rejected["ok"], false, "{rejected}");
-        assert_eq!(rejected["error"]["code"], code, "{rejected}");
-    }
-    let read = owner(&mut client, &session, "read", user.clone()).await;
+
+    let conflict = owner(
+        &mut client,
+        &session,
+        "replace_user",
+        write(&first, json!({"maxResults": 8})),
+    )
+    .await;
+    assert_eq!(conflict["ok"], false, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "conflict", "{conflict}");
+    let bad_doc = owner(
+        &mut client,
+        &session,
+        "change",
+        json!({"source":"example","scope":"user","document":{"maxResults": 0}}),
+    )
+    .await;
+    assert_eq!(bad_doc["ok"], false, "{bad_doc}");
+    assert_eq!(bad_doc["error"]["code"], "invalid_document", "{bad_doc}");
+    let bad_id = owner(
+        &mut client,
+        &session,
+        "change",
+        json!({"source":{"instance":"0","source":"example"},"scope":"user","document":{"maxResults": 8}}),
+    )
+    .await;
+    assert_eq!(bad_id["ok"], false, "{bad_id}");
+    assert_eq!(bad_id["error"]["code"], "invalid", "{bad_id}");
+    let read = owner(&mut client, &session, "read_user", user.clone()).await;
     assert_eq!(read["value"]["revision"], second);
 
     let service = json!({"kind":"web","apiKey":"web-search"});
@@ -292,23 +327,49 @@ async fn node_settings_typescript_owner_reads_and_writes() {
     let rejected = owner(
         &mut client,
         &session,
-        "update",
-        write(
-            &third,
-            json!({"maxResults": 7, "searchService": {"kind":"other","apiKey":"web-search"}}),
-        ),
+        "change",
+        json!({
+            "source":"example","scope":"user",
+            "document":{"maxResults": 7, "searchService": {"kind":"other","apiKey":"web-search"}}
+        }),
     )
     .await;
-    assert_eq!(rejected["error"]["code"], "user_only_field", "{rejected}");
+    assert_eq!(rejected["ok"], false, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "user_only", "{rejected}");
+    let refused = owner(
+        &mut client,
+        &session,
+        "change",
+        json!({
+            "source":"example","scope":"user",
+            "reject":{"code":"owner_rule","message":"refused by owner"}
+        }),
+    )
+    .await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"]["code"], "rejected", "{refused}");
+    assert_eq!(
+        refused["error"]["data"]["reason"], "owner_rule",
+        "{refused}"
+    );
     let kept = owner(
         &mut client,
         &session,
-        "update",
-        write(&third, json!({"maxResults": 9, "searchService": service})),
+        "change",
+        json!({
+            "source":"example","scope":"user",
+            "document":{"maxResults": 9, "searchService": service}
+        }),
     )
     .await;
     assert_eq!(kept["ok"], true, "{kept}");
-    let fourth = kept["value"]["revision"].clone();
+    assert_eq!(
+        kept["value"],
+        json!({"maxResults": 9, "searchService": service})
+    );
+    let after_kept = owner(&mut client, &session, "read_user", user.clone()).await;
+    let fourth = after_kept["value"]["revision"].clone();
+    assert_ne!(fourth, third);
 
     // Item 3: one change per successful write on either path, none for a
     // rejected one, in the §4.5 shape.
@@ -472,7 +533,7 @@ async fn node_settings_clients_and_declaration_boundaries() {
             failing(vec![declaration(), declaration()]),
             "settings source example",
         ),
-        (failing(vec![malformed]), "settings request"),
+        (failing(vec![malformed]), "unknown field"),
     ] {
         let (server, _) =
             launch_with_agent(Arc::new(MockTools), config(&home, rows(vec![row]))).await;

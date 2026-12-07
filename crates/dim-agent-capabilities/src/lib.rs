@@ -33,6 +33,7 @@ pub use port_faces::Empty;
 pub mod prompt;
 pub mod prompt_guide;
 pub mod prompt_registry;
+pub mod prompt_settings;
 pub mod prompt_sources;
 pub mod prompt_state;
 pub mod prompt_suggestion;
@@ -96,11 +97,14 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<host::CompactionStrategyHost>(catalog, session);
     catalog.register_shared_instance("promptHost", SESSION_GROUP);
     register::<host::ToolHost>(catalog, session);
-    register::<dyn permission::ReadCommandRules>(catalog, Some(SESSION_GROUP));
-    register::<dyn execution_settings::ExecutionSettingsRead>(catalog, None);
-    register::<dyn prompt_sources::BasePromptSettings>(catalog, None);
-    register::<dyn skills::SkillsInstructionsSettings>(catalog, None);
-    register::<dyn summary_strategy::SummaryPromptSettings>(catalog, None);
+    register::<permission::PermissionRules>(catalog, session);
+    catalog.register_shared_instance(name_of::<permission::PermissionRules>(), SESSION_GROUP);
+    register::<execution_settings::ExecutionSettings>(catalog, None);
+    catalog.register_shared(name_of::<execution_settings::ExecutionSettings>());
+    register::<prompt_settings::PromptSettings>(catalog, None);
+    catalog.register_shared(name_of::<prompt_settings::PromptSettings>());
+    register::<prompt_suggestion::PromptSuggestionSettings>(catalog, None);
+    catalog.register_shared(name_of::<prompt_suggestion::PromptSuggestionSettings>());
     register::<hooks::HookSourcesHost>(catalog, session);
     register::<hooks::HooksRuntime>(catalog, session);
     register::<input_queue::SubmitChecks>(catalog, session);
@@ -153,7 +157,6 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<workspace_tools::mentions::MentionIndex>(catalog, None);
     register::<skill_settings::SkillSettingsHost>(catalog, None);
     catalog.register_shared(name_of::<environment_clients::SessionClientsHost>());
-    catalog.register_shared(name_of::<dyn execution_settings::ExecutionSettingsRead>());
     catalog.register_shared(name_of::<toolchain::ToolchainSourceHost>());
     catalog.register_shared("skillsCatalog");
 }

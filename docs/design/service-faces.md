@@ -349,8 +349,8 @@ eventSubscriptions.list {sessionId} -> reply
 这些读取操作持有 owner 的闭包，Rust 绑定直接调用类型化操作；dispatcher 只在跨语言边界解码请求、调用同一个操作并编码回复，不写第二份业务逻辑。Rust 调用不经过 JSON，也不为读取另起桥接任务。每次异步调用持有独立的子取消 token：取消或丢弃调用会取消该次 owner 读取，不取消调用方的父 token。跨语言回复使用 `cancellable_future`，放弃等待会丢弃同一个读取；owner 的生命周期仍约束其工作。
 
 ```text
-executionSettings.read({}) -> {sandbox, network}
-  -> error {code: failed, message}
+executionSettings.read(cancelled) -> {sandbox, network}
+  -> error {code: failed | cancelled, message}
 execShellSettingsHost.read({}) -> {revision, executablePath, shells, configError}
   -> error {code, message}
 execShellSettingsHost.update({expectedRevision, executablePath?}) -> same reply
@@ -361,8 +361,8 @@ hostPlatform.stderrTail({taskId, limit?}) -> {data, truncated}
   -> error {code, message}
 toolchainSourceHost.list({}) -> {toolchains: [{bin, root}]}             # sync
   -> error {code: failed, message}
-promptSuggestionSettings.read({}) -> {enabled, maxChars}
-  -> error {code: failed, message}
+promptSuggestionSettings.read(cancelled) -> {enabled, maxChars}
+  -> error {code: failed | cancelled, message}
 providerService.selectableModels({}) -> {models: [ModelCapabilitySnapshot]}
 providerService.selectableForModality({}) -> {models: [ModalityModelSnapshot]}
 providerService.resolve({explicit?: ModelId, cwd?, reasoningEffort?: string}) -> ModelSelection

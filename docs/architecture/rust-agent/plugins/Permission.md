@@ -59,7 +59,7 @@ rules are unchanged. A client updating the preset sends the tool lists it read, 
 | Service | Purpose |
 | --- | --- |
 | `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent. |
-| `S:dyn ReadCommandRules` | Read the user's command rules when deciding a command call; the App Server's `permissionRules` owner serves the same rules on the wire. |
+| `S:PermissionRules` | Read the user's command rules when deciding a command call through the `permissionRules` Session data face. |
 | `B:Dispatcher` | Replay local policies, apply committed policy changes and settle update waiters. |
 | `B:Timeline` | Write changes and read ancestor policies. |
 

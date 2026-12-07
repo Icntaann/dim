@@ -629,8 +629,9 @@ async fn launch_prompt_sources(
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
-    builder.session_value(Arc::new(dim_agent_capabilities::permission::NoCommandRules)
-        as Arc<dyn dim_agent_capabilities::permission::ReadCommandRules>);
+    builder.session_value(Arc::new(
+        dim_agent_capabilities::permission::PermissionRules::empty(),
+    ));
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_app_server::collaboration::install(&mut builder);

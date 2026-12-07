@@ -1,6 +1,6 @@
 use super::*;
 use dim_agent_capabilities::approval::{AdmitCall, Approval};
-use dim_agent_capabilities::permission::ReadCommandRules;
+use dim_agent_capabilities::permission::{PermissionRules, ReadCommandRules};
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::tool_executor::ToolExecutor;
 use dim_agent_runtime::SessionLines;
@@ -198,7 +198,7 @@ async fn setup_store(
     store: Arc<dyn dim_agent_runtime::TimelineStore>,
 ) -> (RunningServer, Session, Client, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
-    let rules: Arc<dyn ReadCommandRules> = probe.clone();
+    let rules = Arc::new(PermissionRules::new(probe.clone()));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     builder
@@ -293,7 +293,7 @@ async fn setup_store_tools(
         .session_value(Arc::new(
             dim_agent_capabilities::prompt::InitialPromptConfiguration::fixed(None),
         ))
-        .session_data_value(Arc::new(CommandRules(probe.clone())));
+        .session_value(Arc::new(PermissionRules::new(probe.clone())));
     defaults::install_with_prompt_capability(
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,

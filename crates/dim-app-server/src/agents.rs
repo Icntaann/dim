@@ -1414,15 +1414,17 @@ impl AgentIndex {
                         ));
                     }
                     if let Some(settings) = &self.settings {
-                        crate::settings::authorize_project(
-                            settings,
-                            config.cwd.clone().into(),
-                            &self.stopping,
-                        )
-                        .await
-                        .map_err(|error| {
-                            AgentError::fault("project authorization", error.to_string())
-                        })?;
+                        settings
+                            .authorize_project(
+                                crate::settings::AuthorizeProject {
+                                    cwd: config.cwd.clone(),
+                                },
+                                dim_agent_capabilities::host::cancelled_on(&self.stopping),
+                            )
+                            .await
+                            .map_err(|error| {
+                                AgentError::fault("project authorization", error.to_string())
+                            })?;
                         ownership = Some(self.directory.own(id, &host.agent_id, &config.cwd));
                     }
                 }
@@ -2042,7 +2044,11 @@ impl AgentIndex {
         let options = CreateSessionOptions::default().prepare(id.clone(), move |id: String| {
             Box::pin(async move {
                 if let Some(settings) = settings {
-                    crate::settings::authorize_project(&settings, cwd.into(), &stopping)
+                    settings
+                        .authorize_project(
+                            crate::settings::AuthorizeProject { cwd },
+                            dim_agent_capabilities::host::cancelled_on(&stopping),
+                        )
                         .await
                         .map_err(|error| {
                             AgentError::fault("project authorization", error.to_string())

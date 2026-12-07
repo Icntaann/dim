@@ -1,8 +1,9 @@
 //! The execution switches the host applies at process start. The storage is a
 //! Settings source owned by the App Server, which serves it as
-//! `executionSettings`; this module holds the value and the Rust port, and has
-//! no settings or file dependency.
-use crate::host::HostFuture;
+//! `executionSettings`; this module holds the value and the `executionSettings`
+//! data face, and has no settings or file dependency.
+use crate::host::{CancelledFn, HostError, HostFuture, call_until_cancelled};
+use dim_agent_runtime::PublicService;
 use rutis::host::BoxFuture;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -26,41 +27,50 @@ pub struct Switches {
 pub enum ExecutionSettingsError {
     #[error("{message}")]
     Failed { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
 }
 
-/// The Rust port of the `executionSettings` owner, for consumers outside the
-/// App Server: the owner serves the same read on the wire. The caller's
-/// cancellation is the call's own token, and a read changes nothing.
+impl From<HostError> for ExecutionSettingsError {
+    fn from(error: HostError) -> Self {
+        match error {
+            HostError::Cancelled(message) => Self::Cancelled { message },
+            HostError::Failed { message, .. } => Self::Failed { message },
+        }
+    }
+}
+
+/// Host implementation behind [`ExecutionSettings`]: reads the switches in
+/// force now.
 pub trait ExecutionSettingsRead: Send + Sync + 'static {
     fn read(&self, cancel: CancellationToken) -> HostFuture<'_, Switches>;
 }
 
-/// The read an assembly with no stored source serves: the switches it was
-/// built with, such as an evaluation or the architecture graph (ADR 011 D1).
-pub fn fixed(switches: Switches) -> Arc<dyn ExecutionSettingsRead> {
-    struct Fixed(Switches);
-    impl ExecutionSettingsRead for Fixed {
-        fn read(&self, _: CancellationToken) -> HostFuture<'_, Switches> {
-            let switches = self.0;
-            Box::pin(async move { Ok(switches) })
-        }
-    }
-    Arc::new(Fixed(switches))
-}
+/// The `executionSettings` data face: both Rust capabilities and plugins of
+/// other languages read the switches through this face.
+pub struct ExecutionSettings(Arc<dyn ExecutionSettingsRead>);
 
-/// A read an assembly supplies as a closure: `fixed` covers the constant
-/// case, and this covers a fixture that must fail or wait.
-pub fn from_read<F>(read: F) -> Arc<dyn ExecutionSettingsRead>
-where
-    F: Fn(
-            CancellationToken,
-        ) -> BoxFuture<'static, std::result::Result<Switches, crate::host::HostError>>
-        + Send
-        + Sync
-        + 'static,
-{
-    struct Read<F>(F);
-    impl<F> ExecutionSettingsRead for Read<F>
+impl ExecutionSettings {
+    pub fn new(read: Arc<dyn ExecutionSettingsRead>) -> Self {
+        Self(read)
+    }
+
+    /// The read an assembly with no stored source serves: the switches it was
+    /// built with, such as an evaluation or the architecture graph (ADR 011 D1).
+    pub fn fixed(switches: Switches) -> Self {
+        struct Fixed(Switches);
+        impl ExecutionSettingsRead for Fixed {
+            fn read(&self, _: CancellationToken) -> HostFuture<'_, Switches> {
+                let switches = self.0;
+                Box::pin(async move { Ok(switches) })
+            }
+        }
+        Self(Arc::new(Fixed(switches)))
+    }
+
+    /// A read an assembly supplies as a closure: `fixed` covers the constant
+    /// case, and this covers a fixture that must fail or wait.
+    pub fn from_read<F>(read: F) -> Self
     where
         F: Fn(
                 CancellationToken,
@@ -70,9 +80,39 @@ where
             + Sync
             + 'static,
     {
-        fn read(&self, cancel: CancellationToken) -> HostFuture<'_, Switches> {
-            (self.0)(cancel)
+        struct Read<F>(F);
+        impl<F> ExecutionSettingsRead for Read<F>
+        where
+            F: Fn(
+                    CancellationToken,
+                )
+                    -> BoxFuture<'static, std::result::Result<Switches, crate::host::HostError>>
+                + Send
+                + Sync
+                + 'static,
+        {
+            fn read(&self, cancel: CancellationToken) -> HostFuture<'_, Switches> {
+                (self.0)(cancel)
+            }
         }
+        Self(Arc::new(Read(read)))
     }
-    Arc::new(Read(read))
+}
+
+impl PublicService for ExecutionSettings {}
+
+#[rutis::service(name = "executionSettings")]
+impl ExecutionSettings {
+    /// The switches in force now; a read that cannot produce the document
+    /// fails process preparation rather than running unsandboxed.
+    pub async fn read(
+        &self,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<Switches, ExecutionSettingsError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(cancelled, cancel.clone(), self.0.read(cancel))
+            .await
+            .map_err(ExecutionSettingsError::from)
+    }
 }

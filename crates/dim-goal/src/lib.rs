@@ -74,8 +74,7 @@ impl DynPlugin for GoalPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
-            dim_app_server::settings::register_declared(
-                &settings,
+            settings.register(
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),

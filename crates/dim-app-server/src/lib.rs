@@ -1268,22 +1268,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 names,
             )?))
         })?);
-        dim_agent_runtime::names::register::<
-            dyn dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettingsRead,
-        >(builder.catalog_mut(), None);
-        builder
-            .catalog_mut()
-            .register_shared("promptSuggestionSettings");
-        dim_agent_runtime::names::register::<
-            dyn dim_agent_capabilities::prompt_sources::BasePromptSettings,
-        >(builder.catalog_mut(), None);
-        dim_agent_runtime::names::register::<
-            dyn dim_agent_capabilities::skills::SkillsInstructionsSettings,
-        >(builder.catalog_mut(), None);
-        dim_agent_runtime::names::register::<
-            dyn dim_agent_capabilities::summary_strategy::SummaryPromptSettings,
-        >(builder.catalog_mut(), None);
-        builder.catalog_mut().register_shared("promptSettings");
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(
                 prompt_suggestion_settings::PromptSuggestionSettingsPlugin::new(names)?,
@@ -1816,7 +1800,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         "managedSearch",
         "auxiliaryModel",
         "settings",
-        "executionSettings",
         "ocrHelper",
     ] {
         catalog.register_shared(name);
@@ -1827,14 +1810,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
 pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
     for (name, reason) in [
         ("promptSourcesBranch", "hot-path"),
-        // The prompt, execution and command-rule ports are Rust traits the App
-        // Server resolves in-process; the data faces are `promptSettings`,
-        // `executionSettings`, `promptSuggestionSettings` and `permissionRules`.
-        ("basePromptSettings", "owner-api"),
-        ("skillsInstructionsSettings", "owner-api"),
-        ("summaryPromptSettings", "owner-api"),
-        ("promptSuggestionSettingsRead", "owner-api"),
-        ("readCommandRules", "owner-api"),
         ("agentIndex", "owner-api"),
         ("compactionStrategyHost", "hot-path"),
         ("configurationPublisher", "hot-path"),

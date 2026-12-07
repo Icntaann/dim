@@ -130,6 +130,31 @@ export interface SessionClientsHost {
 }
 
 /**
+ * The switches the host applies at process start: the `execution` settings
+ * document, and the `read` reply of `executionSettings`.
+ */
+export type Switches = {
+  sandbox: boolean
+  network: boolean
+}
+
+/** What `executionSettings` fails with: `{code, message}`. */
+export type ExecutionSettingsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
+
+/**
+ * The `executionSettings` data face: both Rust capabilities and plugins of
+ * other languages read the switches through this face.
+ */
+export interface ExecutionSettings {
+  /**
+   * The switches in force now; a read that cannot produce the document
+   * fails process preparation rather than running unsandboxed.
+   * @throws {ExecutionSettingsErrorThrown}
+   */
+  read(cancelled: () => void | Promise<void>): Promise<Switches>
+}
+
+/**
  * One worktree association to record: the Session, the Git common directory
  * and worktree root it belongs to, and the Session's verified subtree. The
  * paths are UTF-8 strings, as every path that crosses is ([service faces
@@ -1070,6 +1095,40 @@ export interface ReservedMethods {
   check(request: ReservedMethodsRequest): Promise<void>
 }
 
+export type CommandMatch = "exact" | "prefix"
+
+export type CommandRuleDecision = "allow" | "deny"
+
+/**
+ * A user's rule for commands of process-starting tool calls; `command` is
+ * compared word by word.
+ */
+export type CommandRule = {
+  command: string
+  match: CommandMatch
+  decision: CommandRuleDecision
+}
+
+/** The `permissionRules` reply: the user's command rules in force now. */
+export type PermissionRulesReply = {
+  rules: CommandRule[]
+}
+
+/** What `permissionRules` fails with: `{code, message}`. */
+export type PermissionRulesError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
+
+/**
+ * The `permissionRules` Session data face: Permission and plugins of other
+ * languages read the user's command rules through this face.
+ */
+export interface PermissionRules {
+  /**
+   * The user's command rules in force now.
+   * @throws {PermissionRulesErrorThrown}
+   */
+  rules(cancelled: () => void | Promise<void>): Promise<PermissionRulesReply>
+}
+
 export type Decision =
   | { decision: "allow" }
   | { decision: "ask"; reason: string }
@@ -1306,6 +1365,40 @@ export interface Prompt {
 }
 
 /**
+ * The `promptSettings` reply: the user override text in force, or none when
+ * no override is set.
+ */
+export type PromptText = {
+  text?: string | null
+}
+
+/** What `promptSettings` fails with: `{code, message}`. */
+export type PromptSettingsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
+
+/**
+ * The `promptSettings` data face: one owner serves the three independent
+ * prompt override reads to both Rust capabilities and plugins of other
+ * languages.
+ */
+export interface PromptSettings {
+  /**
+   * The user's replacement of `dim/base`, when set.
+   * @throws {PromptSettingsErrorThrown}
+   */
+  base(cancelled: () => void | Promise<void>): Promise<PromptText>
+  /**
+   * The user's replacement of the compaction summary prompt, when set.
+   * @throws {PromptSettingsErrorThrown}
+   */
+  summary(cancelled: () => void | Promise<void>): Promise<PromptText>
+  /**
+   * The user's replacement of the Skills instructions, when set.
+   * @throws {PromptSettingsErrorThrown}
+   */
+  skills(cancelled: () => void | Promise<void>): Promise<PromptText>
+}
+
+/**
  * The operator's reply-language choices, by their stable wire codes. The
  * names are the ones the operator selects, named in English for the prompt
  * text ([PromptSources §3]).
@@ -1336,6 +1429,32 @@ export interface SessionLanguage {
    * value is not this face's operation.
    */
   get(): Promise<SessionLanguageReply>
+}
+
+/**
+ * The `prompt-suggestion` document. The Settings boundary applies the
+ * defaults and the range before the part reads it, so both members are
+ * present in every document either of them reads; a missing one is an error,
+ * never an invented value.
+ */
+export type PromptSuggestionConfig = {
+  enabled: boolean
+  maxChars: number
+}
+
+/** What `promptSuggestionSettings` fails with: `{code, message}`. */
+export type PromptSuggestionSettingsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
+
+/**
+ * The `promptSuggestionSettings` data face: both PromptSuggestion and plugins
+ * of other languages read the feature's switch and length limit through it.
+ */
+export interface PromptSuggestionSettings {
+  /**
+   * The feature's switch and length limit in force now.
+   * @throws {PromptSuggestionSettingsErrorThrown}
+   */
+  read(cancelled: () => void | Promise<void>): Promise<PromptSuggestionConfig>
 }
 
 /** Identifies the call an event belongs to. */
@@ -3080,6 +3199,207 @@ export interface PluginFiles {
   remove(request: NameRequest): Promise<void>
 }
 
+/** A JSON Schema source an owner registers (§3.1). */
+export type SourceDeclaration = {
+  source: string
+  userFile: string
+  /** Present when the source also has project scope. */
+  projectFile?: string | null
+  /** JSON Schema (draft 2020-12) whose root is `type: object`. */
+  schema: import('./plugin.js').BridgeJsonValue
+  /** JSON Pointers to members reachable through `properties`. */
+  userOnly?: string[]
+}
+
+/**
+ * A registered source as its owner names it: the row that registered it and
+ * the source name. An id of another row is `invalid` to `read` and `change`.
+ */
+export type SourceId = {
+  instance: string
+  source: string
+}
+
+/**
+ * What `settings` fails with: `{code, message}` (§6). A refused change keeps
+ * the fixed code `rejected` and carries the owner's own code in `reason`.
+ */
+export type SettingsFaceError =
+  | { code: "invalid" }
+  | { code: "unknown_source" }
+  | { code: "invalid_scope"; message: string }
+  | { code: "invalid_document"; message: string }
+  | { code: "user_only"; pointer: string }
+  | { code: "conflict" }
+  | { code: "rejected"; reason: string; message: string }
+  | { code: "unsynced"; message: string }
+  | { code: "storage"; message: string }
+  | { code: "closed" }
+  | { code: "cancelled" }
+
+/**
+ * `"user"` or `{"project": root}`. `root` is the project root number
+ * Settings assigned in this process, never a durable identity.
+ */
+export type SettingsScope = "user" | { project: number | bigint }
+
+/** `read` request: the owner's binding and the scope it reads. */
+export type ReadSettings = {
+  source: SourceId
+  scope: SettingsScope
+}
+
+/** `change` request: the owner's binding and the scope it changes. */
+export type Change = {
+  source: SourceId
+  scope: SettingsScope
+}
+
+/**
+ * `read_user`, `replace_user` and `agent_read` requests: a source name, as a
+ * client names it.
+ */
+export type ReadUser = {
+  source: string
+  scope: SettingsScope
+}
+
+export type SettingsSnapshot<D> = {
+  revision: string
+  document: D
+}
+
+/**
+ * `replace_user` request: the whole document under the revision the client
+ * held when it edited it.
+ */
+export type ReplaceUser = {
+  source: string
+  scope: SettingsScope
+  expectedRevision: string
+  document: import('./plugin.js').BridgeJsonValue
+}
+
+/**
+ * The document an agent may read (§1.2): `write_only` names the pointers
+ * whose member held a value and was hidden.
+ */
+export type AgentDocument = {
+  document: import('./plugin.js').BridgeJsonValue
+  writeOnly: string[]
+}
+
+/** `agent_set` request: one member to set, by JSON Pointer. */
+export type AgentSet = {
+  source: string
+  scope: SettingsScope
+  pointer: string
+  value: import('./plugin.js').BridgeJsonValue
+}
+
+/** `declared_sources` request: one row, or every row when absent. */
+export type DeclaredSources = {
+  instance?: string | null
+}
+
+/**
+ * One declared source as its registration row sees it: the id it reads and
+ * changes by, the schema, the user-only pointers and whether any member is
+ * hidden from agents.
+ */
+export type DeclaredSource = {
+  id: SourceId
+  schema: import('./plugin.js').BridgeJsonValue
+  /** Whether the source also has project scope; never its file name. */
+  project: boolean
+  userOnly: string[]
+  writeOnlyHint: boolean
+}
+
+/** `authorize_project` request: the working directory to admit. */
+export type AuthorizeProject = {
+  cwd: string
+}
+
+/** A project directory newly authorized for project sources. */
+export type ProjectAuthorized = {
+  root: number | bigint
+  cwd: string
+}
+
+/**
+ * The `settings` face over the owner's documents (§4.2). `SettingsEngine`
+ * holds them; this type is the only way in, for this process and for every
+ * other language. Only `register` reads the caller's row identity, to
+ * withdraw the registration when that row unloads; `read` and `change` check
+ * the `SourceId` the registering row received.
+ */
+export interface Settings {
+  /**
+   * Registers a declared source until the calling row unloads, and answers
+   * the id its owner reads and changes it by. A gone caller row is
+   * refused; the row's `apply` fails.
+   * @throws {SettingsFaceErrorThrown}
+   */
+  register(declaration: SourceDeclaration): Promise<SourceId>
+  /**
+   * The owner's document as it stands: no revision, because an owner
+   * states changes, not versions.
+   * @throws {SettingsFaceErrorThrown}
+   */
+  read(request: ReadSettings, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
+  /**
+   * Applies one change to the owner's document. Settings serializes the
+   * writes, fills defaults, checks the schema and runs `change` again when
+   * the stored document moved; user-only members stay the user's.
+   * @throws {SettingsFaceErrorThrown}
+   */
+  change(request: Change, change: (arg0: import('./plugin.js').BridgeJsonValue) => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
+  /**
+   * A client's draft read: the stored document and the revision it was
+   * read at. A write is accepted only at the revision the client held.
+   * @throws {SettingsFaceErrorThrown}
+   */
+  readUser(request: ReadUser, cancelled: () => void | Promise<void>): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
+  /**
+   * A client's whole-document write at the revision it read; a stale
+   * revision is `conflict`, and a client may change user-only members.
+   * @throws {SettingsFaceErrorThrown}
+   */
+  replaceUser(request: ReplaceUser, cancelled: () => void | Promise<void>): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
+  /**
+   * The document an agent may read: every `writeOnly` member is hidden and
+   * its pointer listed.
+   * @throws {SettingsFaceErrorThrown}
+   */
+  agentRead(request: ReadUser, cancelled: () => void | Promise<void>): Promise<AgentDocument>
+  /**
+   * Sets one member as an agent: user-only and `writeOnly` members are
+   * refused, and the answer is the document as `agent_read` returns it.
+   * @throws {SettingsFaceErrorThrown}
+   */
+  agentSet(request: AgentSet, cancelled: () => void | Promise<void>): Promise<AgentDocument>
+  /**
+   * The declared sources the row `instance` registered and still holds,
+   * each with the id it reads and changes by. Without `instance`, every
+   * declared source of this process.
+   */
+  declaredSources(request: DeclaredSources): Promise<DeclaredSource[]>
+  /**
+   * Admits `cwd` as a project root: opens the directory, records the root
+   * number and announces the authorization once. The same `cwd` answers the
+   * same number.
+   * @throws {SettingsFaceErrorThrown}
+   */
+  authorizeProject(request: AuthorizeProject, cancelled: () => void | Promise<void>): Promise<number | bigint>
+  /**
+   * The authorized projects of this process generation, each with the number
+   * its scopes carry. The table only grows; a reload rebuilds it from the
+   * admissions.
+   */
+  authorizedProjects(): Promise<ProjectAuthorized[]>
+}
+
 export type CatalogResult = {
   sessions: import('./plugin.js').StoreSessionSummary[]
   nextCursor?: string | null
@@ -3430,6 +3750,9 @@ export type ErrorThrown = RustError<"Error", string, undefined>
 /** What a method returning `Err(ExecShellSettingsError)` throws. */
 export type ExecShellSettingsErrorThrown = RustError<"ExecShellSettingsError", "invalid" | "conflict" | "unavailable" | "storage", ExecShellSettingsError>
 
+/** What a method returning `Err(ExecutionSettingsError)` throws. */
+export type ExecutionSettingsErrorThrown = RustError<"ExecutionSettingsError", "failed" | "cancelled", ExecutionSettingsError>
+
 /** What a method returning `Err(FileError)` throws. */
 export type FileErrorThrown = RustError<"FileError", "invalid" | "missing_parent" | "too_large" | "rejected" | "io" | "unsynced" | "cancelled" | "closed", FileError>
 
@@ -3454,8 +3777,17 @@ export type MetadataErrorThrown = RustError<"MetadataError", "conflict" | "not_f
 /** What a method returning `Err(OutputPageError)` throws. */
 export type OutputPageErrorThrown = RustError<"OutputPageError", "read" | "unknown" | "unavailable" | "closed" | "invalidLimit", OutputPageError>
 
+/** What a method returning `Err(PermissionRulesError)` throws. */
+export type PermissionRulesErrorThrown = RustError<"PermissionRulesError", "failed" | "cancelled", PermissionRulesError>
+
 /** What a method returning `Err(PluginFileError)` throws. */
 export type PluginFileErrorThrown = RustError<"PluginFileError", "closed" | "cancelled" | "invalid_path" | "invalid_data" | "rejected" | "unsynced" | "io", PluginFileError>
+
+/** What a method returning `Err(PromptSettingsError)` throws. */
+export type PromptSettingsErrorThrown = RustError<"PromptSettingsError", "failed" | "cancelled", PromptSettingsError>
+
+/** What a method returning `Err(PromptSuggestionSettingsError)` throws. */
+export type PromptSuggestionSettingsErrorThrown = RustError<"PromptSuggestionSettingsError", "failed" | "cancelled", PromptSuggestionSettingsError>
 
 /** What a method returning `Err(ReservedMethodsError)` throws. */
 export type ReservedMethodsErrorThrown = RustError<"ReservedMethodsError", "reserved", ReservedMethodsError>
@@ -3477,6 +3809,9 @@ export type SessionInstanceErrorThrown = RustError<"SessionInstanceError", "Crea
 
 /** What a method returning `Err(SessionsError)` throws. */
 export type SessionsErrorThrown = RustError<"SessionsError", "rejected" | "no_session" | "session_closing" | "session_reloading" | "session_unavailable" | "no_line" | "no_service" | "not_data_face" | "method_not_routable" | "wrong_scope" | "routed" | "agent_unknown" | "session_closed" | "branch_missing" | "branch_ended" | "reloading" | "future_sequence" | "ambiguous" | "publication_unknown" | "failed", SessionsError>
+
+/** What a method returning `Err(SettingsFaceError)` throws. */
+export type SettingsFaceErrorThrown = RustError<"SettingsFaceError", "invalid" | "unknown_source" | "invalid_scope" | "invalid_document" | "user_only" | "conflict" | "rejected" | "unsynced" | "storage" | "closed" | "cancelled", SettingsFaceError>
 
 /** What a method returning `Err(ShellCommandError)` throws. */
 export type ShellCommandErrorThrown = RustError<"ShellCommandError", string, ShellCommandError>
@@ -3505,6 +3840,7 @@ export interface Services {
   approval: Approval
   contextPreparation: ContextPreparation
   sessionClientsHost: SessionClientsHost
+  executionSettings: ExecutionSettings
   worktreeAssociations: WorktreeAssociations
   fsHost: FileStorage
   credentialVariablesHost: CredentialVariablesHost
@@ -3514,10 +3850,13 @@ export interface Services {
   inputQueue: InputQueue
   submitChecksFace: SubmitChecksFace
   reservedMethods: ReservedMethods
+  permissionRules: PermissionRules
   permission: Permission
   initialPromptConfiguration: InitialPromptConfiguration
   prompt: Prompt
+  promptSettings: PromptSettings
   sessionLanguage: SessionLanguage
+  promptSuggestionSettings: PromptSuggestionSettings
   shellSession: ShellSession
   skillsConfig: SkillsConfig
   timelineTree: TimelineTree
@@ -3542,6 +3881,7 @@ export interface Services {
   processActivity: ProcessActivity
   mcpSession: McpSession
   pluginFiles: PluginFiles
+  settings: Settings
   store: SessionStore
   listenAddresses: ListenAddresses
   uiResources: UiResources
@@ -3569,6 +3909,7 @@ export type SessionFaces = {
   collaborationConfig: CollaborationConfig
   initialPromptConfiguration: InitialPromptConfiguration
   mcpSession: McpSession
+  permissionRules: Omit<PermissionRules, 'rules'>
   questions: Questions
   sessionLanguage: SessionLanguage
   sessionLoader: SessionLoader

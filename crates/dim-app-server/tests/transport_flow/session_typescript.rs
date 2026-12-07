@@ -3215,8 +3215,8 @@ async fn node_session_typescript_closed_connection_does_not_hide_an_undeclared_n
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_command_rules_share_the_native_owner_and_survive_another_session_closing() {
     use dim_agent_capabilities::{
-        host::{HostError, HostFuture},
-        permission::ReadCommandRules,
+        host::{HostError, HostFuture, cancelled_on},
+        permission::{PermissionRules, ReadCommandRules},
     };
     use dim_agent_types::{CommandMatch, CommandRule, CommandRuleDecision};
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -3254,7 +3254,7 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
         mode: AtomicU8::new(0),
         started,
     });
-    let binding: Arc<dyn ReadCommandRules> = owner.clone();
+    let binding = Arc::new(PermissionRules::new(owner.clone()));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install_with_prompt_capability(
         &mut builder,
@@ -3296,7 +3296,10 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
     process_typescript::select_model(&mut client).await;
     let first = new_session(&mut client, json!([])).await;
     let second = new_session(&mut client, json!([])).await;
-    let expected = binding.rules(CancellationToken::new()).await.unwrap();
+    let expected = binding
+        .rules(cancelled_on(&CancellationToken::new()))
+        .await
+        .unwrap();
     for id in [&first, &second] {
         let reply = when_served(
             &mut client,
@@ -3307,7 +3310,12 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
         assert_eq!(reply["result"], json!({"sessionId":id, "reply":expected}));
     }
     owner.mode.store(1, Ordering::SeqCst);
-    assert!(binding.rules(CancellationToken::new()).await.is_err());
+    assert!(
+        binding
+            .rules(cancelled_on(&CancellationToken::new()))
+            .await
+            .is_err()
+    );
     let failed = client
         .rpc("session.commandrules.read", json!({"sessionId":first}))
         .await;
@@ -3315,7 +3323,7 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
     assert_eq!(
         failed["result"]["error"],
         json!({
-            "code":"unavailable", "message":"command rules source unavailable"
+            "code":"failed", "message":"command rules source unavailable"
         })
     );
     owner.mode.store(2, Ordering::SeqCst);
@@ -3365,9 +3373,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         routing::get,
     };
     use dim_agent_capabilities::{
-        host::PromptHost,
-        permission::{NoCommandRules, ReadCommandRules},
-        prompt::InitialPromptConfiguration,
+        host::PromptHost, permission::PermissionRules, prompt::InitialPromptConfiguration,
         prompt_registry::PromptRegistryPlugin,
     };
     use dim_agent_runtime::PromptSourceTarget;
@@ -3449,7 +3455,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
     builder
-        .session_value(Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>)
+        .session_value(Arc::new(PermissionRules::empty()))
         .require_feature(
             Feature::new("PromptRegistry").session("PromptRegistry", |names| {
                 Ok(Box::new(PromptRegistryPlugin::new(names)?))

@@ -16,7 +16,8 @@ Settings 为不是用 Rust 写的插件提供业务来源。这类插件在启�
 （[ADR 007](../../adr/007-plugin-configuration.md) D5）：来源名、文件、JSON Schema（含 `default` 值）和
 仅限用户的字段（§3.1）。随后 Settings 在 JSON 文档上提供三样东西：
 
-- 进程服务 `settings`，供所有者使用：`register`、`read`、`update`（按 revision 做 CAS）和 `projects`；
+- 进程服务 `settings`，供所有者使用：`register`、`read`、`change`、`read_user`、`replace_user`、
+  `agent_read`、`agent_set`、`declared_sources`、`authorize_project` 和 `authorized_projects`；
 - 客户端管理方法 `settings.read`、`settings.update`、`settings.sources` 和 `settings.projects`；
 - 与 S8a 相同的 rutis 事件 `settings.changed` 和 `settings.project_authorized`。它们的载荷改为
   可序列化。没有 `subscribe(source)`。
@@ -191,21 +192,29 @@ Settings 在内存中保存已登记的来源（声明已编译），各自保�
 
 | 方法 | 模式 | 请求 | 回复 |
 | --- | --- | --- | --- |
-| `register` | async | 一份声明（§3.1） | 无；被拒绝时 reject |
-| `read` | async | `{source, scope: Scope}` | `Snapshot` |
-| `update` | async | `{source, scope: Scope, expectedRevision, document}` | `Snapshot`（保存后的文档） |
-| `declaredBy` | sync | `{instanceId: string}`，加载器实例 ID 的十进制字符串 | 该实例已注册且仍有效的 JSON Schema 声明，按来源名称排序。无有效声明时返回空数组。 |
-| `projects` | sync | `{}` | `{projects: [{root, cwd}]}`：当前已授权的项目根 |
+| `register` | sync | 一份声明（§3.1） | `{instance, source}`：所有者用于读取和修改该来源的 id |
+| `read` | async | `{source: id, scope: Scope}`、`cancelled` | 应用默认值后的文档 |
+| `change` | async | `{source: id, scope: Scope}`、变更回调、`cancelled` | 变更后的文档 |
+| `read_user` | async | `{source, scope: Scope}`、`cancelled` | `Snapshot`：文档及其 revision |
+| `replace_user` | async | `{source, scope: Scope, expectedRevision, document}`、`cancelled` | `Snapshot`（保存后的文档） |
+| `agent_read` | async | `{source, scope: Scope}`、`cancelled` | `{document, writeOnly}`：隐藏 `writeOnly` 成员后的文档 |
+| `agent_set` | async | `{source, scope: Scope, pointer, value}`、`cancelled` | `{document, writeOnly}`，同 `agent_read` |
+| `declared_sources` | sync | `{instance?}`（加载器实例 ID 的十进制字符串） | 该实例登记的声明列表（含 id）；省略 `instance` 时返回全部 |
+| `authorize_project` | async | `{cwd}`、`cancelled` | 本进程世代的项目根编号；相同 `cwd` 返回相同编号 |
+| `authorized_projects` | sync | 无 | `[{root, cwd}]`：当前已授权的项目根 |
 
 - `register` 是调用行的登记，在该行卸载时撤回。它在该行自己的 `apply` 中调用；被拒绝（§3.1）时
-  reject 而不返回信封，因此像每个所有者的 `register` 一样使该 `apply` 失败。
-- `update` 是 CAS：`expectedRevision` 不是当前 revision 时以 `conflict` 失败。
-- `update` 是所有者写入。已保存的文档与新文档在任一 `userOnly` 指针处不同（值改变、新增或删除）
-  时以 `user_only_field` 失败。比较的是应用默认值后的文档。
-- 所有者先读 `projects`，之后跟随 `settings/projects`（§4.4）。
-- 取消：调用方丢弃调用。已提交的写入保持已提交，与 S8a 相同。
-- `read`、`update` 和 `projects` 的错误（§6）：`unknown_source`、`invalid_scope`、`invalid_document`、
-  `user_only_field`、`conflict`、`unsynced`、`failed`、`closed`、`cancelled`。
+  使该 `apply` 失败。返回值是 `read` 和 `change` 所用的 id；不属于登记行的 id 返回 `invalid`。
+- `change` 是所有者写入：回调给出 `current → next`，Settings 填充默认值、校验 schema，并在文档
+  并发更新时自动重试；触及任一 `userOnly` 指针时以 `user_only` 失败；回调自身拒绝时返回
+  `rejected`，并在 `reason` 中携带所有者错误码。
+- `read_user`/`replace_user` 是客户端草稿路径：`expectedRevision` 过期时以 `conflict` 失败，
+  客户端写入允许改动 `userOnly` 字段。
+- `agent_read`/`agent_set` 是 agent 路径（§1.2）：隐藏并拒绝写入 `writeOnly` 成员。
+- 所有者先读 `authorized_projects`，之后跟随 `settings/projects`（§4.4）。
+- 取消：异步方法接收取消回调 `cancelled`。已提交的写入保持已提交，与 S8a 相同。
+- 错误（§6）：`invalid`、`unknown_source`、`invalid_scope`、`invalid_document`、`user_only`、
+  `conflict`、`rejected`、`unsynced`、`storage`、`closed`、`cancelled`。
 
 只有 `register` 使用调用方身份，以便随调用行撤回登记。所有权来自登记它的行：每个来源只有一个所有者，
 只有那个包针对它编写。这是进程内
@@ -273,61 +282,59 @@ Settings 在内存中保存已登记的来源（声明已编译），各自保�
 
 ### 4.5 Rust 绑定
 
-`Settings` 绑定公开公共 `settings` 数据面的 owner 操作，提供
-`register(ctx, declaration)`、`read(source, scope, cancel)`、
-`update(source, scope, expected, document, cancel)` 和 `projects()`。
-Dispatcher 调用这些相同操作；原生消费者直接调用，无需 JSON 转换。登记仍绑定调用者生命周期，
-更新仍是不能修改 user-only 字段的 owner 写入。来源注册、校验和持久化仍由同一个 Settings owner 承担。
+`Settings` 是 `dim-app-server::settings` 中唯一的 `#[rutis::service(name = "settings")]` 数据面。
+Rust 调用方与跨语言插件直接调用相同的操作：`register`、`read`、`change`、`read_user`、
+`replace_user`、`agent_read`、`agent_set`、`declared_sources`、`authorize_project` 和
+`authorized_projects`。登记绑定调用行生命周期，`change` 保留 user-only 字段。内部的
+`SettingsEngine` 负责来源登记、校验和持久化。
 
-`SettingsService` 保留下述原生 `BusinessDocument` 和客户端管理路径。
-PluginManager 的声明式来源工具也通过它读取并进行 owner 写入。此绑定不使声明式操作可见
-原生来源，也不改变 §4.3 和 §7 的本地客户端边界。
+原生 `BusinessDocument` 所有者使用泛型辅助函数（`register_typed`、`read_typed`、`replace_typed`、
+`change_typed`）以及超出 JSON Schema 规则时的 `register_declared_checked`。此绑定不使声明式
+操作可见原生来源，也不改变 §4.3 和 §7 的本地客户端边界。
 
-在 `dim-app-server::settings` 中（S8a 的类型，只在注明处改动）：
+在 `dim-app-server::settings` 中：
 
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum SettingsScope { User, Project(usize) }            // + Serialize/Deserialize
+pub enum SettingsScope { User, Project(usize) }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SettingsChanged { pub source: String,           // 原为 &'static str
+pub struct SettingsChanged { pub source: String,
                              pub scope: SettingsScope, pub revision: String }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectAuthorized { pub root: usize, pub cwd: PathBuf }   // + Serialize/Deserialize
+pub struct ProjectAuthorized { pub root: usize, pub cwd: String }
 
 /// 一份声明（§3.1），即 `register` 收到的内容。
 pub struct SourceDeclaration { pub source: String, pub user_file: String,
                                pub project_file: Option<String>, pub schema: serde_json::Value,
                                pub user_only: Vec<String> }
 
-pub enum Writer { Owner, Client }
-
-impl SettingsService {
-    /// 登记 `D`（或一份声明），直到拥有 `ctx` 的插件卸载。
-    pub fn register<D: BusinessDocument>(&self, ctx: &Ctx) -> rutis::Result<()>;
-    pub fn register_declared(&self, ctx: &Ctx, declaration: SourceDeclaration) -> rutis::Result<()>;
-    pub fn declarations(&self) -> Vec<SourceDeclaration>;
-    pub async fn read_declared(&self, source: &str, scope: SettingsScope,
-                               cancel: &CancellationToken) -> Result<SettingsSnapshot<Value>>;
-    pub async fn update_declared(self: &Arc<Self>, source: &str, scope: SettingsScope,
-                                 expected: &str, document: Value, writer: Writer,
-                                 cancel: &CancellationToken) -> Result<SettingsSnapshot<Value>>;
+impl Settings {
+    pub fn register(&self, caller: &Ctx, declaration: SourceDeclaration) -> Result<SourceId, SettingsFaceError>;
+    pub async fn read(&self, request: ReadSettings, cancelled: CancelledFn) -> Result<Value, SettingsFaceError>;
+    pub async fn change<F>(&self, request: Change, change: F, cancelled: CancelledFn) -> Result<Value, SettingsFaceError>;
+    pub async fn read_user(&self, request: ReadUser, cancelled: CancelledFn) -> Result<SettingsSnapshot<Value>, SettingsFaceError>;
+    pub async fn replace_user(&self, request: ReplaceUser, cancelled: CancelledFn) -> Result<SettingsSnapshot<Value>, SettingsFaceError>;
+    pub async fn agent_read(&self, request: ReadUser, cancelled: CancelledFn) -> Result<AgentDocument, SettingsFaceError>;
+    pub async fn agent_set(&self, request: AgentSet, cancelled: CancelledFn) -> Result<AgentDocument, SettingsFaceError>;
+    pub fn declared_sources(&self, request: DeclaredSources) -> Vec<DeclaredSource>;
+    pub async fn authorize_project(&self, request: AuthorizeProject, cancelled: CancelledFn) -> Result<usize, SettingsFaceError>;
+    pub fn authorized_projects(&self) -> Vec<ProjectAuthorized>;
 }
 ```
 
-- `declarations()` 是 `settings.sources`（§4.3）背后的登记级列表：每个已登记的声明来源按名字排序，
-  从不列 Rust 来源。与 `declared_by` 不同，它不按登记光纤过滤。
+- `declared_sources(DeclaredSources { instance: None })` 是 `settings.sources`（§4.3）背后的登记级
+  列表：每个已登记的声明来源按名字排序，从不列 Rust 来源；传入 `instance: Some(id)` 则按登记行过滤。
 - 两种登记都是拥有 `ctx` 的插件的副作用，在它卸载时撤回，并在同一份登记状态下检查（§3.1）。
-  `register_declared` 用 `jsonschema` 编译 schema。进程级所有者在 `apply` 中登记：Mcp（`mcp`、
+  `Settings::register` 用 `jsonschema` 编译 schema。进程级所有者在 `apply` 中登记：Mcp（`mcp`、
   `mcp-projects`、`mcp-plugins`）、SkillsCatalog（`skills`）、PermissionRules（`permission`）、
   CollaborationModelPolicy（`collaboration`）和 App Server 的 ExecutionSettings（`execution`）。
   App Server 还登记 `compaction`（`compaction.json`，仅用户作用域）：默认压缩窗口与按模型的覆盖，
   其匹配顺序、软上限与塑形下限属于 [ContextCompaction](../plugins/ContextCompaction.md#511-持久化窗口2235-pr-1b)（#2235 PR 1b）。
   其他插件中的读取方只读；对某个名字用不是其已登记类型的
-  `read::<D>`/`update::<D>` 得到 `UnknownSource`。`settings` 服务的 `register` 以调用行的上下文调用
-  `register_declared`。
+  `read_typed::<D>`/`replace_typed::<D>` 得到 `UnknownSource`。
 - `execution` 只有用户作用域：它不声明项目文件，因此项目作用域的读或写会被拒绝。它持有两个布尔值
   `sandbox` 和 `network`，默认都是 `false`，revision 就是普通的 CAS revision。TUI 的 `Process isolation` 控件
   和任何本地管理客户端使用 `settings.read`/`settings.update`；所有者的读取方通过
@@ -359,21 +366,21 @@ impl SettingsService {
   `SettingsMethods` 的行列为 `settings` 的所有者。
 ## 5. 流程
 
-### 5.1 所有者读取与更新
+### 5.1 所有者读取与变更
 
 ```
- TS 所有者                settings（HostDispatch）     SettingsService            存储
-   | read {web, "user"} ---->| 解码请求                 |                          |
-   |                         | read_declared ---------->| 文件 / user/web 行 ----->|
+ TS 所有者                settings（#[rutis::service]） SettingsEngine             存储
+   | read {id, "user"} ----->| 解码请求                 |                          |
+   |                         | declared_of+read_source->| 文件 / user/web 行 ----->|
    |                         |                          | 默认值、schema 检查      |
-   |<-- {revision r1, document} -------------------------|                          |
-   | update {web, "user", r1, doc'} ->| update_declared(Owner)                       |
+   |<-- document ---------------------------------------|                          |
+   | change {id, "user"}, fn>| declared_of+change 循环->| 读取 -> fn(cur) -> next  |
    |                         |                          | 默认值、schema           |
    |                         |                          | 与当前文档比较仅限用户字段
-   |                         |                          |   不同：user_only_field  |
-   |                         |                          | CAS r1 ------------------>| 替换
+   |                         |                          |   不同：user_only        |
+   |                         |                          | CAS --------------------->| 替换
    |                         |                          | 发出 settings.changed {web, "user", r2}
-   |<-- {revision r2, document} -------------------------|                          |
+   |<-- document ---------------------------------------|                          |
 ```
 
 仅限用户字段的比较与 CAS 在同一个 lease（或原生事务）内进行，比较对象是将被替换的文档。
@@ -383,23 +390,23 @@ impl SettingsService {
 ```
  客户端            Rpc              Settings（managementMethods）
    | settings.read {web, "user"} ---->| {r2, doc}
-   | settings.update {web, "user", r2, 带 searchService 的 doc} -> update_declared(Client)
+   | settings.update {web, "user", r2, 带 searchService 的 doc} -> replace_user
    |<-- {r3, doc}                     | 发出 settings.changed {web, "user", r3}
  TS 所有者（其工具要求改 searchService）
-   | update {web, "user", r3, 带另一个 searchService 的 doc} -> user_only_field，不写入
+   | change {id, "user"}, fn -------->| user_only，不写入
 ```
 
 ### 5.3 登记
 
 ```
- 所有者行 apply                   settings（HostDispatch）     SettingsService
+ 所有者行 apply                   settings（#[rutis::service]） SettingsEngine
    | register(declaration) ------->| caller = 调用行            |
-   |                               | register_declared -------->| 解析（拒绝未知字段）
+   |                               | register_declared_checked->| 解析（拒绝未知字段）
    |                               |                            | 检查名字、文件、指针
    |                               |                            | 编译 schema；应用默认值后的 {} 合法
    |                               |                            | 名字或文件已登记？拒绝
    |                               |                            | 记录；撤回 = 调用方卸载
-   |<-- resolve（或 reject：该行的 apply 失败） ---------------|
+   |<-- SourceId {instance, source}（或拒绝：apply 失败） ------|
  所有者行卸载 -> 它的来源被撤回；文档留在 home 中
 ```
 
@@ -409,16 +416,18 @@ impl SettingsService {
 
 | 代码（服务 / wire） | 何时 | 重试 |
 | --- | --- | --- |
+| `invalid` | `SourceId` 不属于登记该来源的行 | 否 |
 | `unknown_source` / `settings_unknown_source` | 没有登记该名字的来源，或（在这些路径上）它是 Rust 来源 | 其所有者登记后 |
 | `invalid_scope` / 参数无效 | 来源没有 `projectFile` 却用项目作用域，或根未授权 | 授权项目后 |
 | `invalid_document` / 参数无效 | 违反 schema 或文档不是对象 | 否；不写入 |
 | `invalid_document` / `settings_failed` | 持久化文件或行无效（读取时） | 用户修复后 |
-| `user_only_field` | 所有者写入改动了仅限用户的字段 | 否；由用户经客户端修改 |
-| `conflict` / `settings_conflict` | `expectedRevision` 过期 | 重新读取后重试 |
+| `user_only` | 所有者写入改动了仅限用户的字段 | 否；由用户经客户端修改 |
+| `rejected` | 所有者 `change` 回调拒绝变更，或 agent 写入 `writeOnly` 成员 | 否 |
+| `conflict` / `settings_conflict` | `replace_user` 的 `expectedRevision` 过期 | 重新读取后重试 |
 | `unsynced` / `settings_unsynced` | 新内容已就位并已通知，但未能同步到磁盘 | 重试前先读取 |
-| `failed` / `settings_failed` | 存储、持久化或 worker 失败 | 重试前先读取 |
+| `storage` / `settings_failed` | 存储、持久化或 worker 失败 | 重试前先读取 |
 | `closed` / reloading | Settings 正在卸载 | 是 |
-| `cancelled` | 调用被丢弃或取消 | 由调用方决定 |
+| `cancelled` | 调用被取消 | 由调用方决定 |
 
 ## 7. 安全
 
@@ -506,10 +515,11 @@ App Server 流程测试（`crates/dim-app-server/tests/settings_flow.rs`，以�
 TypeScript 行）：
 
 1. 一个 TypeScript 测试包登记来源 `example`（用户文件、项目文件、带 `default` 的 schema、一个
-   仅限用户的指针）。第一次 `read` 返回默认文档，revision 为 `missing`。用该 revision `update`
-   保存文档并返回新 revision。过期 revision 以 `conflict` 失败。违反 schema 时失败且不写入。
-2. 客户端 `settings.update` 修改仅限用户的字段。所有者随后改动该字段的 `update` 以
-   `user_only_field` 失败；保持该字段不变的 `update` 成功。
+   仅限用户的指针）并获得 `SourceId`。第一次 `read` 返回默认文档，`readUser` 的 revision 为 `missing`。
+   所有者 `change` 保存文档并推进 revision；`replaceUser` 使用过期 revision 时以 `conflict` 失败。违反
+   schema 时失败且不写入。
+2. 客户端 `settings.update` 修改仅限用户的字段。所有者随后改动该字段的 `change` 以
+   `user_only` 失败；保持该字段不变的 `change` 成功。
 3. `settings_changes("example")` 上的 Rust 监听器在两条路径的每次成功写入后收到
    `{source, scope, revision}`，被拒绝的写入后收不到。载荷序列化为 §4.4 的 JSON 形态。
 4. 原生配置：用户作用域保存在 `user/example` 行；现有 v13 行不变。未授权根上的项目作用域以

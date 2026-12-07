@@ -2143,7 +2143,9 @@ impl Manager {
             .get(&row)
             .and_then(|entry| entry.view)
             .map(|view| {
-                crate::settings::declared_sources(&settings, Some(&view.instance().to_string()))
+                settings.declared_sources(crate::settings::DeclaredSources {
+                    instance: Some(view.instance().to_string()),
+                })
             })
             .unwrap_or_default();
         Ok((Some(settings), sources))

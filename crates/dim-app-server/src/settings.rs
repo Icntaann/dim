@@ -12,7 +12,6 @@ use dim_agent_runtime::{Names, Registrations};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
 use rutis::{Ctx, Event};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     any::TypeId,
@@ -25,9 +24,9 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use declared::Declared;
 pub use declared::{
-    AgentDocument, AgentSet, AuthorizeProject, Change, ChangeRejection, DeclaredSource,
-    DeclaredSources, DocumentChange, DocumentCheck, LocalChange, Read, ReadUser, ReplaceUser,
-    Settings, SourceDeclaration, SourceId,
+    AgentDocument, AgentSet, AuthorizeProject, Change, DeclaredSource, DeclaredSources,
+    DocumentCheck, ReadSettings, ReadUser, ReplaceUser, Settings, SettingsFaceError,
+    SourceDeclaration, SourceId,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -74,10 +73,6 @@ pub enum SettingsError {
     /// A source id names another row's registration.
     #[error("invalid settings source id")]
     InvalidSource,
-    /// The owner's change refused the document. `code` is the owner's own
-    /// reason and crosses as the wire `reason`.
-    #[error("settings change was refused: {reason}")]
-    Rejected { reason: String, message: String },
 }
 impl From<FileError> for SettingsError {
     fn from(error: FileError) -> Self {
@@ -129,7 +124,6 @@ impl SettingsError {
             | Self::Registration { .. } => "invalid_document",
             Self::UserOnlyField(_) => "user_only",
             Self::Conflict => "conflict",
-            Self::Rejected { .. } => "rejected",
             Self::Storage(FileError::Unsynced { .. }) => "unsynced",
             Self::Closed => "closed",
             Self::Cancelled => "cancelled",
@@ -148,7 +142,7 @@ pub struct ProjectAuthorized {
     #[serde(skip)]
     pub name: String,
     pub root: usize,
-    pub cwd: PathBuf,
+    pub cwd: String,
 }
 impl Event for ProjectAuthorized {
     const NAME: &'static str = "";
@@ -321,12 +315,9 @@ impl SettingsEngine {
     }
     pub(crate) async fn authorize_project(
         self: &Arc<Self>,
-        cwd: PathBuf,
+        cwd: String,
         cancel: &CancellationToken,
     ) -> Result<usize> {
-        if cwd.to_str().is_none() {
-            return Err(SettingsError::Invalid("project cwd must be UTF-8"));
-        }
         let task = {
             let _guard = self.gate.lock().unwrap();
             self.check_open(cancel)?;
@@ -335,14 +326,18 @@ impl SettingsEngine {
             self.updates.spawn(async move {
                 let root = owner
                     .roots
-                    .add_root(AddRoot {
-                        path: cwd.to_string_lossy().into_owned(),
-                    })
+                    .add_root(AddRoot { path: cwd.clone() })
                     .await?
                     .root;
                 let _guard = owner.gate.lock().unwrap();
                 owner.check_open(&cancel)?;
-                if owner.projects.lock().unwrap().insert(cwd.clone(), root) != Some(root) {
+                if owner
+                    .projects
+                    .lock()
+                    .unwrap()
+                    .insert(PathBuf::from(&cwd), root)
+                    != Some(root)
+                {
                     owner.emit(ProjectAuthorized {
                         name: project_authorizations(),
                         root,
@@ -354,9 +349,6 @@ impl SettingsEngine {
         };
         task.await?
     }
-    pub(crate) fn project_root(&self, cwd: &Path) -> Option<usize> {
-        self.projects.lock().unwrap().get(cwd).copied()
-    }
     pub(crate) fn project_path(&self, root: usize) -> Result<PathBuf> {
         self.projects
             .lock()
@@ -366,12 +358,12 @@ impl SettingsEngine {
             .map(|(path, _)| path.clone())
             .ok_or(SettingsError::Invalid("unauthorized project"))
     }
-    pub(crate) fn project_sources(&self) -> Vec<(usize, PathBuf)> {
+    pub(crate) fn project_sources(&self) -> Vec<(usize, String)> {
         self.projects
             .lock()
             .unwrap()
             .iter()
-            .map(|(path, index)| (*index, path.clone()))
+            .map(|(path, index)| (*index, path.to_string_lossy().into_owned()))
             .collect()
     }
     /// Releases the directory descriptor held for `cwd`'s authorized root. The
@@ -523,14 +515,15 @@ impl SettingsEngine {
                 .await
                 .map(|(_, snapshot)| snapshot);
         }
-        let reply = self
-            .files
-            .read(ReadRequest {
+        let reply = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(SettingsError::Cancelled),
+            reply = self.files.read(ReadRequest {
                 path,
                 offset: None,
                 length: None,
-            })
-            .await?;
+            }) => reply?,
+        };
         let bytes = match reply.data {
             None => None,
             Some(data) => Some(data.decode()?),
@@ -705,21 +698,7 @@ pub fn register_typed<D: BusinessDocument>(
         .map_err(|error| registration_failed(D::NAMESPACE, error.to_string()))
 }
 
-/// The Rust spelling of a JSON Schema source's `register`: the same operation
-/// the wire serves, for an owner in this process.
-pub fn register_declared(
-    settings: &Settings,
-    ctx: &Ctx,
-    declaration: SourceDeclaration,
-) -> rutis::Result<SourceId> {
-    let source = declaration.source.clone();
-    settings
-        .0
-        .register_declared_checked(ctx, declaration, None)
-        .map_err(|error| registration_failed(&source, error.to_string()))
-}
-
-/// [`register_declared`] with the owner's rule beyond the schema, which runs
+/// [`Settings::register`] with the owner's rule beyond the schema, which runs
 /// after the schema on every write and read.
 pub fn register_declared_checked(
     settings: &Settings,
@@ -757,43 +736,6 @@ pub async fn replace_typed<D: BusinessDocument>(
         .await
 }
 
-/// The owner's read of a declared source it registered in its `apply`, by the
-/// source name it declared.
-pub async fn read_declared(
-    settings: &Settings,
-    source: &str,
-    scope: SettingsScope,
-    cancel: &CancellationToken,
-) -> Result<SettingsSnapshot<Value>> {
-    settings.0.read_user(source, scope, cancel).await
-}
-
-/// A client's draft read of a declared source, by name.
-pub async fn read_user(
-    settings: &Settings,
-    source: &str,
-    scope: SettingsScope,
-    cancel: &CancellationToken,
-) -> Result<SettingsSnapshot<Value>> {
-    settings.0.read_user(source, scope, cancel).await
-}
-
-/// A client's whole-document write of a declared source at the revision it
-/// read.
-pub async fn replace_user(
-    settings: &Arc<Settings>,
-    source: &str,
-    scope: SettingsScope,
-    expected: &str,
-    document: Value,
-    cancel: &CancellationToken,
-) -> Result<SettingsSnapshot<Value>> {
-    settings
-        .0
-        .replace_user(source, scope, expected, document, cancel)
-        .await
-}
-
 /// The owner's one change of its typed document: `change` is the current
 /// document in, the next document out, and Settings serializes, validates and
 /// retries the write.
@@ -806,88 +748,9 @@ pub async fn change_typed<D: BusinessDocument>(
     settings.0.change::<D>(scope, change, cancel).await
 }
 
-/// The owner's change of a declared source: `change` states the next document
-/// from the current one, and Settings serializes, validates and retries it.
-pub async fn change_declared(
-    settings: &Arc<Settings>,
-    source: &str,
-    scope: SettingsScope,
-    change: impl Fn(&Value) -> std::result::Result<Value, ChangeRejection> + Send + Sync + 'static,
-    cancel: &CancellationToken,
-) -> Result<Value> {
-    settings
-        .0
-        .change_declared(source, scope, Arc::new(LocalChange(change)), cancel)
-        .await
-        .map(|snapshot| snapshot.document)
-}
-
-/// The document an agent may read.
-pub async fn agent_read(
-    settings: &Settings,
-    source: &str,
-    scope: SettingsScope,
-    cancel: &CancellationToken,
-) -> Result<AgentDocument> {
-    settings.0.agent_read(source, scope, cancel).await
-}
-
-/// Sets one member as an agent; user-only and `writeOnly` members are refused.
-pub async fn agent_set(
-    settings: &Arc<Settings>,
-    source: &str,
-    scope: SettingsScope,
-    pointer: String,
-    value: Value,
-    cancel: &CancellationToken,
-) -> Result<AgentDocument> {
-    settings
-        .0
-        .agent_set(source, scope, pointer, value, cancel)
-        .await
-}
-
-/// The declared sources of one row, or of every row when `instance` is none.
-pub fn declared_sources(settings: &Settings, instance: Option<&str>) -> Vec<DeclaredSource> {
-    settings.0.declared_sources(instance)
-}
-
-/// The authorized projects of this process generation.
-pub fn authorized_projects(settings: &Settings) -> Vec<ProjectAuthorized> {
-    settings
-        .0
-        .project_sources()
-        .into_iter()
-        .map(|(root, cwd)| ProjectAuthorized {
-            name: project_authorizations(),
-            root,
-            cwd,
-        })
-        .collect()
-}
-
-/// Admits `cwd` as a project root and answers the number its scopes carry.
-pub async fn authorize_project(
-    settings: &Arc<Settings>,
-    cwd: PathBuf,
-    cancel: &CancellationToken,
-) -> Result<usize> {
-    settings.0.authorize_project(cwd, cancel).await
-}
-
 /// Releases the directory descriptor held for `cwd`'s authorized root.
-pub fn release_project(settings: &Settings, cwd: &Path) {
+pub(crate) fn release_project(settings: &Settings, cwd: &Path) {
     settings.0.release_project(cwd);
-}
-
-/// The number `cwd` was authorized with, when it was.
-pub fn project_root(settings: &Settings, cwd: &Path) -> Option<usize> {
-    settings.0.project_root(cwd)
-}
-
-/// The working directory a root number stands for, when it stands for one.
-pub fn project_path(settings: &Settings, root: usize) -> Result<PathBuf> {
-    settings.0.project_path(root)
 }
 
 fn registration_failed(source: &str, reason: String) -> rutis::Error {

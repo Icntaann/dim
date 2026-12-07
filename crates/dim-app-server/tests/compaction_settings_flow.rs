@@ -16,7 +16,7 @@ use dim_app_server::grok_oauth::GrokOAuthPlugin;
 use dim_app_server::managed_provider::ManagedProvidersPlugin;
 use dim_app_server::methods::{ManagementMethods, ManagementMethodsPlugin};
 use dim_app_server::provider::{ModelPreferences, ProviderPlugin, ProviderService};
-use dim_app_server::settings::{Settings, SettingsError, SettingsPlugin, SettingsScope};
+use dim_app_server::settings::{Settings, SettingsPlugin, SettingsScope};
 use dim_app_server::settings_methods::SettingsMethodsPlugin;
 use dim_app_server::storage::SqliteStoragePlugin;
 use rutis::Ctx;
@@ -58,7 +58,14 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
         let settings = root.get::<Settings>().unwrap();
 
         // defaults before any write: auto, no per-model entries
-        let initial = dim_app_server::settings::read_user(&settings, COMPACTION_SOURCE, SettingsScope::User, &cancel)
+        let initial = settings
+            .read_user(
+                dim_app_server::settings::ReadUser {
+                    source: COMPACTION_SOURCE.into(),
+                    scope: SettingsScope::User,
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -69,12 +76,15 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
 
         // the write boundary accepts every valid shape
         let document = json!({"default": "40%", "models": {"p/m": 400000, "m": "128k", "bare/auto": "auto", "wide/m": "100%", "tiny/m": "0.05%", "exact/m": "100.0%", "cap/k": "900719925474k", "cap/plain": "999999999999999", "cap/m": "999999999m"}});
-        let saved = dim_app_server::settings::replace_user(&settings,
-                COMPACTION_SOURCE,
-                SettingsScope::User,
-                &initial.revision,
-                document.clone(),
-                                &cancel,
+        let saved = settings
+            .replace_user(
+                dim_app_server::settings::ReplaceUser {
+                    source: COMPACTION_SOURCE.into(),
+                    scope: SettingsScope::User,
+                    expected_revision: initial.revision.clone(),
+                    document: document.clone(),
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
             )
             .await
             .unwrap();
@@ -128,16 +138,22 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
             json!({"models": {"p/m": "9999999999m"}}),
             json!({"unexpected": "auto"}),
         ] {
-            let attempt = dim_app_server::settings::replace_user(&settings,
-                    COMPACTION_SOURCE,
-                    SettingsScope::User,
-                    &saved.revision,
-                    invalid.clone(),
-                                        &cancel,
+            let attempt = settings
+                .replace_user(
+                    dim_app_server::settings::ReplaceUser {
+                        source: COMPACTION_SOURCE.into(),
+                        scope: SettingsScope::User,
+                        expected_revision: saved.revision.clone(),
+                        document: invalid.clone(),
+                    },
+                    dim_agent_capabilities::host::cancelled_on(&cancel),
                 )
                 .await;
             assert!(
-                matches!(attempt, Err(SettingsError::Document(_))),
+                matches!(
+                    attempt,
+                    Err(dim_app_server::settings::SettingsFaceError::InvalidDocument { .. })
+                ),
                 "{invalid} must fail as a document violation: {:?}",
                 attempt.map(|read| read.document)
             );
@@ -146,7 +162,14 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
         // integer decode rejects 400000.0, so no write the model stacks
         // cannot read can be accepted (E2's choice: reject).
         // nothing of the invalid writes landed
-        let current = dim_app_server::settings::read_user(&settings, COMPACTION_SOURCE, SettingsScope::User, &cancel)
+        let current = settings
+            .read_user(
+                dim_app_server::settings::ReadUser {
+                    source: COMPACTION_SOURCE.into(),
+                    scope: SettingsScope::User,
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
+            )
             .await
             .unwrap();
         assert_eq!(current.document, document);
@@ -155,15 +178,18 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
         // a CAS conflict is reported, not retried
         assert!(
             matches!(
-                dim_app_server::settings::replace_user(&settings,
-                        COMPACTION_SOURCE,
-                        SettingsScope::User,
-                        &initial.revision,
-                        json!({"default": "auto"}),
-                                                &cancel,
+                settings
+                    .replace_user(
+                        dim_app_server::settings::ReplaceUser {
+                            source: COMPACTION_SOURCE.into(),
+                            scope: SettingsScope::User,
+                            expected_revision: initial.revision.clone(),
+                            document: json!({"default": "auto"}),
+                        },
+                        dim_agent_capabilities::host::cancelled_on(&cancel),
                     )
                     .await,
-                Err(SettingsError::Conflict)
+                Err(dim_app_server::settings::SettingsFaceError::Conflict)
             ),
             "a stale revision conflicts"
         );

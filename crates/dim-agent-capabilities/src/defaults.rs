@@ -8,7 +8,7 @@ use crate::{
     host::*,
     input_queue::InputQueuePlugin,
     model_provider::ModelProviderPlugin,
-    permission::{NoCommandRules, PermissionPlugin, ReadCommandRules},
+    permission::{PermissionPlugin, PermissionRules},
     prompt::{InitialPromptConfiguration, PromptPlugin},
     prompt_sources::PromptSourcesConfig,
     session_broadcast::{SessionBroadcastEndPlugin, SessionBroadcastPlugin},
@@ -75,7 +75,7 @@ fn install_profile(
     builder
         .session_data_value(Arc::new(PromptHost(host)))
         .session_value(Arc::new(InitialPromptConfiguration::fixed(initial)))
-        .session_value(Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>);
+        .session_value(Arc::new(PermissionRules::empty()));
     install_with_prompt_capability_and_branch(builder, model, true, branch_text);
 }
 

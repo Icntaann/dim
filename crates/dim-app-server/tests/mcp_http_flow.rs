@@ -1743,13 +1743,18 @@ async fn node_stdio_sdk_discovery_call_cancel_and_process_cleanup() {
             )
             .unwrap();
             Some(
-                dim_app_server::settings::authorize_project(
-                    &fixture.root.get::<Settings>().unwrap(),
-                    workspace,
-                    &cancel,
-                )
-                .await
-                .unwrap(),
+                fixture
+                    .root
+                    .get::<Settings>()
+                    .unwrap()
+                    .authorize_project(
+                        dim_app_server::settings::AuthorizeProject {
+                            cwd: workspace.to_string_lossy().into_owned(),
+                        },
+                        dim_agent_capabilities::host::cancelled_on(&cancel),
+                    )
+                    .await
+                    .unwrap(),
             )
         } else {
             None

@@ -970,13 +970,16 @@ impl Owner {
     /// unreadable document is logged and `Err(())`: the decision stops without
     /// an automatic input.
     async fn limit(&self) -> Result<Option<u64>, ()> {
-        let snapshot = match dim_app_server::settings::read_declared(
-            &self.settings,
-            SOURCE,
-            SettingsScope::User,
-            &self.stop,
-        )
-        .await
+        let snapshot = match self
+            .settings
+            .read_user(
+                dim_app_server::settings::ReadUser {
+                    source: SOURCE.into(),
+                    scope: SettingsScope::User,
+                },
+                dim_agent_capabilities::host::cancelled_on(&self.stop),
+            )
+            .await
         {
             Ok(snapshot) => snapshot,
             Err(error) => {

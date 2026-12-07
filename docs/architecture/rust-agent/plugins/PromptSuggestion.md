@@ -23,17 +23,16 @@ storage, no replay, no `model/usage` event.
 
 | Service | Purpose |
 | --- | --- |
-| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
-| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
+| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent. |
 | `S:SessionLifecycle` | `closing()` clears the offer before the channel ends. |
 | `S:SessionMethods` | Registers `session.suggestion` from `apply`, until this generation unloads. |
 | `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
 | `P:ModelHost` | Invokes the suggestion request. |
 
 The `prompt-suggestion` source, read at each decision, is served by the App
-Server's `promptSuggestionSettings` owner; a Rust consumer reads it through
-the `PromptSuggestionSettingsRead` port, and where the port is absent the
-feature is off. The local-execution profile installs the part
+Server's `promptSuggestionSettings` data face (`PromptSuggestionSettings`),
+and where the service is absent the feature is off. The local-execution profile
+installs the part
 in the mode of its model: a process model resolves each request's connection
 through `ProviderConnectionResolver`, which the part then declares and requires
 as compaction does, and a local model installs it without that dependency and

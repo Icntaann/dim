@@ -10,10 +10,13 @@
 //! [`dim_agent_types::compaction_settings`]; the row adds the write
 //! boundary's schema and the wiring.
 
-use crate::settings::{Settings, SettingsScope, SourceDeclaration};
+use crate::settings::{
+    ReadSettings, Settings, SettingsFaceError, SettingsScope, SourceDeclaration,
+};
 use dim_agent_capabilities::compaction_settings::{
     CompactionSettingsCell, CompactionSettingsError, CompactionSettingsHost,
 };
+use dim_agent_capabilities::host::cancelled_on;
 use dim_agent_runtime::Names;
 use dim_agent_types::compaction_settings::{COMPACTION_WINDOW_RULE, CompactionSettings};
 use rutis::Ctx;
@@ -60,7 +63,7 @@ impl DynPlugin for CompactionSettingsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
-            crate::settings::register_declared_checked(
+            let source = crate::settings::register_declared_checked(
                 &settings,
                 ctx,
                 SourceDeclaration {
@@ -81,21 +84,22 @@ impl DynPlugin for CompactionSettingsPlugin {
             self.cell
                 .set(CompactionSettingsHost(Arc::new(move |cancel| {
                     let settings = settings.clone();
+                    let source = source.clone();
                     Box::pin(async move {
-                        let snapshot = crate::settings::read_declared(
-                            &settings,
-                            COMPACTION_SOURCE,
-                            SettingsScope::User,
-                            &cancel,
-                        )
-                        .await
-                        .map_err(|error| match error {
-                            crate::settings::SettingsError::Cancelled => {
-                                CompactionSettingsError::Cancelled
-                            }
-                            _ => CompactionSettingsError::Storage,
-                        })?;
-                        serde_json::from_value::<CompactionSettings>(snapshot.document)
+                        let document = settings
+                            .read(
+                                ReadSettings {
+                                    source,
+                                    scope: SettingsScope::User,
+                                },
+                                cancelled_on(&cancel),
+                            )
+                            .await
+                            .map_err(|error| match error {
+                                SettingsFaceError::Cancelled => CompactionSettingsError::Cancelled,
+                                _ => CompactionSettingsError::Storage,
+                            })?;
+                        serde_json::from_value::<CompactionSettings>(document)
                             .map_err(|_| CompactionSettingsError::Storage)
                     })
                 })));

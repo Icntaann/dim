@@ -1127,9 +1127,9 @@ async fn node_process_typescript_held_apply_does_not_hold_native_startup() {
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_reads_the_five_host_ports_through_the_product_owners() {
     use dim_agent_capabilities::{
-        execution_settings::ExecutionSettingsRead,
-        host::{ModelSelectionHost, ModelSelectionRequest, SelectableModelsHost},
-        prompt_suggestion::PromptSuggestionSettingsRead,
+        execution_settings::ExecutionSettings,
+        host::{ModelSelectionHost, ModelSelectionRequest, SelectableModelsHost, cancelled_on},
+        prompt_suggestion::PromptSuggestionSettings,
         toolchain::ToolchainSourceHost,
     };
     let home = home();
@@ -1167,9 +1167,9 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
     assert_eq!(
         reply,
         json!({
-            "execution": server.service::<dyn ExecutionSettingsRead>().unwrap().read(cancel.clone()).await.unwrap(),
+            "execution": server.service::<ExecutionSettings>().unwrap().read(cancelled_on(&cancel)).await.unwrap(),
             "toolchains": server.service::<ToolchainSourceHost>().unwrap().list(dim_agent_capabilities::Empty {}).unwrap(),
-            "suggestions": server.service::<dyn PromptSuggestionSettingsRead>().unwrap().read(cancel.clone()).await.unwrap(),
+            "suggestions": server.service::<PromptSuggestionSettings>().unwrap().read(cancelled_on(&cancel)).await.unwrap(),
             "models": models.selectable_models(cancel.clone()).await.unwrap(),
             "modalities": models.selectable_for_modality(cancel).await.unwrap()
         })
@@ -1890,10 +1890,7 @@ async fn node_skills_registration_uses_the_native_catalog_owner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
-    use dim_agent_capabilities::{
-        prompt_sources::BasePromptSettings, skills::SkillsInstructionsSettings,
-        summary_strategy::SummaryPromptSettings,
-    };
+    use dim_agent_capabilities::{host::cancelled_on, prompt_settings::PromptSettings};
     let home = home();
     let mut parts = session_typescript::fixture();
     parts.rows = vec![json!({
@@ -1905,7 +1902,7 @@ async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
     let mut client = Client::new_version(&server, false, 3).await;
     assert_eq!(
         files_available(&mut client, "promptsettingsprobe.read", json!({})).await,
-        json!({"base":null,"skills":null,"summary":null})
+        json!({"base":{"text":null},"skills":{"text":null},"summary":{"text":null}})
     );
     for document in [json!({"base":"B","skills":"K","summary":"S"}), json!({})] {
         let current = client
@@ -1924,20 +1921,23 @@ async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
                 .await,
         );
         let read = files_available(&mut client, "promptsettingsprobe.read", json!({})).await;
-        let base = server.service::<dyn BasePromptSettings>().unwrap();
-        let skills = server.service::<dyn SkillsInstructionsSettings>().unwrap();
-        let summary = server.service::<dyn SummaryPromptSettings>().unwrap();
+        let prompts = server.service::<PromptSettings>().unwrap();
+        let cancel = CancellationToken::new();
         assert_eq!(
             read,
             json!({
-                "base":base.base(CancellationToken::new()).await.unwrap(),
-                "skills":skills.instructions(CancellationToken::new()).await.unwrap(),
-                "summary":summary.system_prompt(CancellationToken::new()).await.unwrap()
+                "base": prompts.base(cancelled_on(&cancel)).await.unwrap(),
+                "skills": prompts.skills(cancelled_on(&cancel)).await.unwrap(),
+                "summary": prompts.summary(cancelled_on(&cancel)).await.unwrap()
             })
         );
         assert_eq!(
             read,
-            json!({"base":document["base"],"skills":document["skills"],"summary":document["summary"]})
+            json!({
+                "base": { "text": document["base"] },
+                "skills": { "text": document["skills"] },
+                "summary": { "text": document["summary"] }
+            })
         );
     }
     drop(client);

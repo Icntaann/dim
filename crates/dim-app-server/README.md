@@ -96,8 +96,9 @@ Settings serves one `settings` face over its documents (`register`, `read`,
 `agent_set`, and the project table's `authorize_project`/`authorized_projects`).
 Business owners define and validate their payloads: MCP types live in
 `mcp/config.rs`, and the Skills owner supplies the existing `SkillSettingsHost`.
-Each owner registers its sources in its `apply` through the Rust binding
-(`register_typed`, `register_declared`); a source is served only while its
+Each owner registers its sources in its `apply` (`Settings::register` for
+declared sources, or `register_typed` for native `BusinessDocument` sources); a
+source is served only while its
 owner is loaded, and its stored document stays when the owner unloads.
 Settings owns source persistence, not approvals or business management methods.
 There is no `configuration.*` RPC namespace.

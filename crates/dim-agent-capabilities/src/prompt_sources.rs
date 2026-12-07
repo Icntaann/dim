@@ -391,12 +391,6 @@ pub struct PromptSourcesConfig {
     pub file_encoding_guidance: Option<Arc<str>>,
 }
 
-/// The host's user override of `dim/base`. `None` keeps this plugin's factory
-/// configuration or the built-in text.
-pub trait BasePromptSettings: Send + Sync + 'static {
-    fn base(&self, cancel: CancellationToken) -> HostFuture<'_, Option<Arc<str>>>;
-}
-
 /// The Session's reply language, when the operator selected one: the live
 /// value the `dim/language` source reads and the App Server's
 /// `session.language.*` methods change. It starts from `SessionConfig.language`
@@ -568,7 +562,7 @@ pub struct PromptSourcesPlugin {
     tools: Key<ToolRegistry>,
     registry: Key<PromptRegistry>,
     language: Key<SessionLanguage>,
-    settings: Option<Key<dyn BasePromptSettings>>,
+    settings: Option<Key<crate::prompt_settings::PromptSettings>>,
     pub today: Today,
     policy: PromptSourcesConfig,
 }
@@ -590,8 +584,8 @@ impl PromptSourcesPlugin {
             registry: names.key()?,
             language: names.key()?,
             settings: names
-                .registered::<dyn BasePromptSettings>()
-                .then(|| names.key::<dyn BasePromptSettings>())
+                .registered::<crate::prompt_settings::PromptSettings>()
+                .then(|| names.key::<crate::prompt_settings::PromptSettings>())
                 .transpose()?,
             today,
             policy,
@@ -634,9 +628,17 @@ impl DynPlugin for PromptSourcesPlugin {
                     None => None,
                 };
                 if let Some(settings) = settings {
-                    match settings.base(ctx.cancellation_token().child_token()).await {
-                        Ok(Some(base)) => policy.base = Some(base),
-                        Ok(None) => {}
+                    match settings
+                        .base(crate::host::cancelled_on(
+                            &ctx.cancellation_token().child_token(),
+                        ))
+                        .await
+                    {
+                        Ok(reply) => {
+                            if let Some(base) = reply.text {
+                                policy.base = Some(Arc::from(base));
+                            }
+                        }
                         Err(error) => {
                             tracing::warn!(%error, "base prompt setting was not read")
                         }

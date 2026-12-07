@@ -1,33 +1,10 @@
 use crate::local_support;
 
 use dim_agent_capabilities::{
-    prompt_sources::{BasePromptSettings, PromptSourcesConfig},
-    skills::SkillsInstructionsSettings,
+    prompt_settings::PromptSettings, prompt_sources::PromptSourcesConfig,
 };
 use local_support::*;
 use std::sync::Arc;
-
-/// A host base-prompt override fixed at construction.
-struct FixedBase(&'static str);
-impl BasePromptSettings for FixedBase {
-    fn base(
-        &self,
-        _: tokio_util::sync::CancellationToken,
-    ) -> dim_agent_capabilities::host::HostFuture<'_, Option<Arc<str>>> {
-        Box::pin(async move { Ok(Some(self.0.into())) })
-    }
-}
-
-/// A host Skills-instructions override fixed at construction.
-struct FixedInstructions(&'static str);
-impl SkillsInstructionsSettings for FixedInstructions {
-    fn instructions(
-        &self,
-        _: tokio_util::sync::CancellationToken,
-    ) -> dim_agent_capabilities::host::HostFuture<'_, Option<Arc<str>>> {
-        Box::pin(async move { Ok(Some(self.0.into())) })
-    }
-}
 
 /// The host's user overrides replace the built-in base and Skills texts, and
 /// the assembly's factory configuration still wins over them.
@@ -42,8 +19,11 @@ async fn host_overrides_replace_the_policy_texts() {
     let env = env(
         &dirs,
         Options {
-            base_prompt: Some(Arc::new(FixedBase("CUSTOM-BASE"))),
-            skills_instructions: Some(Arc::new(FixedInstructions("CUSTOM-SKILLS"))),
+            prompt_settings: Some(Arc::new(PromptSettings::fixed(
+                Some("CUSTOM-BASE".into()),
+                None,
+                Some("CUSTOM-SKILLS".into()),
+            ))),
             ..Options::default()
         },
     )
@@ -112,8 +92,11 @@ async fn factory_texts_outrank_host_overrides() {
                 base: Some("FACTORY-BASE".into()),
                 ..Default::default()
             }),
-            base_prompt: Some(Arc::new(FixedBase("HOST-BASE"))),
-            skills_instructions: Some(Arc::new(FixedInstructions("HOST-SKILLS"))),
+            prompt_settings: Some(Arc::new(PromptSettings::fixed(
+                Some("HOST-BASE".into()),
+                None,
+                Some("HOST-SKILLS".into()),
+            ))),
             ..Options::default()
         },
     )

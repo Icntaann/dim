@@ -7,7 +7,7 @@ use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::toolchain::ToolchainSourceHost;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
-    execution_settings::{ExecutionSettingsRead, Switches, fixed},
+    execution_settings::{ExecutionSettings, Switches},
     file_storage::FileStoragePlugin,
     history::HistoryRenderer,
     host::*,
@@ -310,7 +310,7 @@ async fn platform(extra: &[(&str, &str)]) -> HostFacts {
     env.retain(|(key, _)| key != "SHELL");
     env.push(("SHELL".into(), "/bin/bash".into()));
     let mut facts = HostFacts::from_process(resolve_shell(Ok(None), &env).await).unwrap();
-    facts.execution = Some(fixed(Switches::default()));
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches::default())));
     facts.env.extend(
         extra
             .iter()
@@ -409,10 +409,9 @@ impl Harness {
             Ok(Box::new(Probe::new(names, hook, probes.clone())?))
         }));
         let agent = MinimalHost::start_with(&builder, |root, _| {
-            root.provide_at::<dyn ExecutionSettingsRead>(
-                Key::of(),
-                Arc::clone(&fixed(Switches::default())),
-            )?;
+            root.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::fixed(
+                Switches::default(),
+            )))?;
             root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
             Ok(())
         })

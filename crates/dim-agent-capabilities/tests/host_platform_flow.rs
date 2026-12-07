@@ -1,6 +1,6 @@
 //! HostPlatform acceptance on Unix (`docs/architecture/rust-agent/plugins/HostPlatform.md`).
 use base64::Engine;
-use dim_agent_capabilities::execution_settings::{ExecutionSettingsRead, Switches, fixed};
+use dim_agent_capabilities::execution_settings::{ExecutionSettings, Switches};
 use dim_agent_capabilities::host_platform::*;
 use dim_agent_capabilities::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use rutis::host::CtxHost;
@@ -10,6 +10,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd},
     os::unix::ffi::OsStrExt,
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 use tokio::io::AsyncReadExt;
@@ -422,9 +423,7 @@ async fn unchanged_shell_preferences_reuse_detection_and_edits_recover() {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     let _execution = root
-        .provide_as::<dyn ExecutionSettingsRead>(dim_agent_capabilities::execution_settings::fixed(
-            Default::default(),
-        ))
+        .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root
         .provide(dim_agent_capabilities::toolchain::ToolchainSourceHost::fixed(vec![]))
@@ -564,7 +563,7 @@ fn confined_facts(settings: Switches) -> HostFacts {
         reason: String::new(),
     })
     .unwrap();
-    facts.execution = Some(fixed(settings));
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(settings)));
     facts
 }
 fn confined_platform(settings: Switches) -> HostPlatform {
@@ -1471,7 +1470,7 @@ async fn the_host_platform_service_starts_and_waits_for_a_command() {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     let _execution = root
-        .provide_as::<dyn ExecutionSettingsRead>(fixed(Default::default()))
+        .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
     let plugin = root.plugin(
@@ -1648,7 +1647,7 @@ async fn the_host_platform_service_serves_a_shell() {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     let _execution = root
-        .provide_as::<dyn ExecutionSettingsRead>(fixed(Default::default()))
+        .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
     let plugin = root.plugin(
@@ -1773,7 +1772,7 @@ async fn the_host_platform_service_runs_a_command_with_stdin() {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     let _execution = root
-        .provide_as::<dyn ExecutionSettingsRead>(fixed(Default::default()))
+        .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
     let plugin = root.plugin(
@@ -1833,7 +1832,7 @@ async fn the_host_platform_service_runs_a_confined_helper() {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     let _execution = root
-        .provide_as::<dyn ExecutionSettingsRead>(fixed(Default::default()))
+        .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
     let plugin = root.plugin(
@@ -1892,7 +1891,7 @@ async fn the_host_platform_service_removes_output_and_composes_a_path() {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     let _execution = root
-        .provide_as::<dyn ExecutionSettingsRead>(fixed(Default::default()))
+        .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
     let plugin = root.plugin(
@@ -1955,7 +1954,7 @@ async fn a_wait_timeout_leaves_the_command_running() {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     let _execution = root
-        .provide_as::<dyn ExecutionSettingsRead>(fixed(Default::default()))
+        .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
     let plugin = root.plugin(
@@ -2041,7 +2040,7 @@ async fn output_removal_refuses_traversal_and_links() {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     let _execution = root
-        .provide_as::<dyn ExecutionSettingsRead>(fixed(Default::default()))
+        .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
     let plugin = root.plugin(
@@ -2126,7 +2125,7 @@ async fn remove_output_directory_accepts_a_symlinked_home() {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     let _execution = root
-        .provide_as::<dyn ExecutionSettingsRead>(fixed(Default::default()))
+        .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
     let plugin = root.plugin(
@@ -2164,7 +2163,7 @@ async fn a_shell_burst_completes_without_a_private_subscriber() {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     let _execution = root
-        .provide_as::<dyn ExecutionSettingsRead>(fixed(Default::default()))
+        .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
     let plugin = root.plugin(
@@ -2275,7 +2274,7 @@ async fn a_shell_command_capture_is_owned_by_the_host() {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     let _execution = root
-        .provide_as::<dyn ExecutionSettingsRead>(fixed(Default::default()))
+        .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
     let plugin = root.plugin(
@@ -2504,7 +2503,7 @@ async fn a_job_write_terminalizes_and_reads_its_output() {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     let _execution = root
-        .provide_as::<dyn ExecutionSettingsRead>(fixed(Default::default()))
+        .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
     let plugin = root.plugin(
@@ -2631,7 +2630,7 @@ async fn a_job_without_a_pid_stays_running_until_the_shell_sweep() {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     let _execution = root
-        .provide_as::<dyn ExecutionSettingsRead>(fixed(Default::default()))
+        .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
     let plugin = root.plugin(
@@ -2988,10 +2987,10 @@ async fn confine_none_starts_without_the_sandbox() {
         reason: String::new(),
     })
     .unwrap();
-    facts.execution = Some(fixed(Switches {
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
         sandbox: true,
         network: false,
-    }));
+    })));
     let platform = testing::platform_with(facts);
     let task_id = "unconfined".to_owned();
     platform
@@ -4149,7 +4148,7 @@ async fn a_started_process_reads_the_product_home_as_dimcode_home() {
     let build = Default::default();
     let names = dim_agent_runtime::Names::copy(&catalog, &build);
     let _execution = root
-        .provide(ExecutionSettingsHost::fixed(Default::default()))
+        .provide(ExecutionSettings::fixed(Default::default()))
         .unwrap();
     let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
     let platform = root.plugin(

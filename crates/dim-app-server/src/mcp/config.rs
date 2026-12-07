@@ -1805,10 +1805,12 @@ pub(crate) fn workspace(settings: &Settings, scope: SettingsScope) -> Result<Str
     let SettingsScope::Project(root) = scope else {
         return Err(SettingsError::Invalid("not a project MCP source"));
     };
-    crate::settings::project_path(settings, root)?
-        .to_str()
-        .map(str::to_owned)
-        .ok_or(SettingsError::Invalid("project cwd must be UTF-8"))
+    settings
+        .authorized_projects()
+        .into_iter()
+        .find(|project| project.root == root)
+        .map(|project| project.cwd)
+        .ok_or(SettingsError::Invalid("unauthorized project"))
 }
 
 /// What a connection's configuration needs besides the declared entry: the

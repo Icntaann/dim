@@ -717,7 +717,12 @@ async fn a_loaded_session_keeps_its_project_when_its_announcement_fails() {
         index.session(&stored.session).is_some(),
         "the runtime loaded the Session before the announcement"
     );
-    let root = crate::settings::project_root(&settings, &stored.directory.canonicalize().unwrap())
+    let canonical = stored.directory.canonicalize().unwrap();
+    let root = settings
+        .authorized_projects()
+        .into_iter()
+        .find(|authorized| std::path::Path::new(&authorized.cwd) == canonical)
+        .map(|authorized| authorized.root)
         .expect("the restore authorized the project");
     assert!(
         index
@@ -755,7 +760,11 @@ async fn a_runtime_close_ends_the_project_ownership_it_did_not_start() {
     let settings = server.service::<Settings>().unwrap();
     let project = stored.directory.canonicalize().unwrap();
     let usage = index.acquire(&stored.session).await.unwrap();
-    let root = crate::settings::project_root(&settings, &project)
+    let root = settings
+        .authorized_projects()
+        .into_iter()
+        .find(|authorized| std::path::Path::new(&authorized.cwd) == project)
+        .map(|authorized| authorized.root)
         .expect("the restore authorized the project");
     assert!(
         testing::root_held(&files, root),
@@ -826,7 +835,11 @@ async fn a_delayed_close_watcher_keeps_the_ownership_of_the_load_after_it() {
     let project = stored.directory.canonicalize().unwrap();
 
     let first = index.acquire(&stored.session).await.unwrap();
-    let root = crate::settings::project_root(&settings, &project)
+    let root = settings
+        .authorized_projects()
+        .into_iter()
+        .find(|authorized| std::path::Path::new(&authorized.cwd) == project)
+        .map(|authorized| authorized.root)
         .expect("the restore authorized the project");
     assert!(
         testing::root_held(&files, root),

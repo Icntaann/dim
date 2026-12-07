@@ -86,8 +86,9 @@ async fn start(home: &Path) -> RunningServer {
         dim_agent_capabilities::model_provider::ModelProviderPlugin::process,
     );
     builder
-        .session_value(Arc::new(dim_agent_capabilities::permission::NoCommandRules)
-            as Arc<dyn dim_agent_capabilities::permission::ReadCommandRules>)
+        .session_value(Arc::new(
+            dim_agent_capabilities::permission::PermissionRules::empty(),
+        ))
         .require_feature(
             Feature::new("PromptRegistry").session("PromptRegistry", |names| {
                 Ok(Box::new(

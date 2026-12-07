@@ -5,10 +5,12 @@
 use crate::{
     methods::ManagementMethods,
     protocol::Empty,
-    settings::{DeclaredSource, ReadUser, ReplaceUser, Settings, SettingsError},
+    settings::{
+        DeclaredSource, DeclaredSources, ReadUser, ReplaceUser, Settings, SettingsFaceError,
+    },
 };
 use dim_agent_capabilities::{
-    file_storage::FileError,
+    host::cancelled_on,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
 };
 use dim_agent_runtime::Names;
@@ -16,7 +18,7 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::Serialize;
 use serde_json::Value;
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 /// The JSON Schema dialect of every declared source's `schema`: the one
 /// `Declared::compile` validates with (`settings/declared.rs`).
@@ -72,7 +74,7 @@ struct ProjectListing {
     /// `{project: root}` (§4.1). It is not a durable identity.
     root: usize,
     /// The canonical working directory the root stands for.
-    cwd: PathBuf,
+    cwd: String,
 }
 
 impl From<DeclaredSource> for SourceListing {
@@ -92,18 +94,16 @@ impl From<DeclaredSource> for SourceListing {
 }
 
 /// The client path's wire errors (§4.3).
-fn wire(error: SettingsError) -> RpcError {
+fn wire(error: SettingsFaceError) -> RpcError {
     let kind = match &error {
-        SettingsError::InvalidScope(_)
-        | SettingsError::Document(_)
-        | SettingsError::DocumentShape { .. } => {
+        SettingsFaceError::InvalidScope { .. } | SettingsFaceError::InvalidDocument { .. } => {
             return RpcError::invalid(error.to_string());
         }
-        SettingsError::Closed => return RpcError::reloading(),
-        SettingsError::Cancelled => "operation_interrupted",
-        SettingsError::UnknownSource => "settings_unknown_source",
-        SettingsError::Conflict => "settings_conflict",
-        SettingsError::Storage(FileError::Unsynced { .. }) => "settings_unsynced",
+        SettingsFaceError::Closed => return RpcError::reloading(),
+        SettingsFaceError::Cancelled => "operation_interrupted",
+        SettingsFaceError::UnknownSource => "settings_unknown_source",
+        SettingsFaceError::Conflict => "settings_conflict",
+        SettingsFaceError::Unsynced { .. } => "settings_unsynced",
         _ => "settings_failed",
     };
     RpcError::app(-32000, kind, error.to_string())
@@ -153,9 +153,10 @@ impl DynPlugin for SettingsMethodsPlugin {
                     Box::pin(async move {
                         match method.as_str() {
                             "settings.read" => {
-                                let ReadUser { source, scope } = params(value)?;
+                                let request: ReadUser = params(value)?;
                                 reply(
-                                    crate::settings::read_user(&service, &source, scope, &stopping)
+                                    service
+                                        .read_user(request, cancelled_on(&stopping))
                                         .await
                                         .map_err(wire)?,
                                 )
@@ -163,23 +164,18 @@ impl DynPlugin for SettingsMethodsPlugin {
                             "settings.update" => {
                                 let update: ReplaceUser = params(value)?;
                                 reply(
-                                    crate::settings::replace_user(
-                                        &service,
-                                        &update.source,
-                                        update.scope,
-                                        &update.expected_revision,
-                                        update.document,
-                                        &stopping,
-                                    )
-                                    .await
-                                    .map_err(wire)?,
+                                    service
+                                        .replace_user(update, cancelled_on(&stopping))
+                                        .await
+                                        .map_err(wire)?,
                                 )
                             }
                             "settings.sources" => {
                                 let _: Empty = params(value)?;
                                 reply(SourcesReply {
                                     dialect: DIALECT,
-                                    sources: crate::settings::declared_sources(&service, None)
+                                    sources: service
+                                        .declared_sources(DeclaredSources { instance: None })
                                         .into_iter()
                                         .map(SourceListing::from)
                                         .collect(),
@@ -188,7 +184,8 @@ impl DynPlugin for SettingsMethodsPlugin {
                             "settings.projects" => {
                                 let _: Empty = params(value)?;
                                 reply(ProjectsReply {
-                                    projects: crate::settings::authorized_projects(&service)
+                                    projects: service
+                                        .authorized_projects()
                                         .into_iter()
                                         .map(|project| ProjectListing {
                                             root: project.root,

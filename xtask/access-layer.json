@@ -453,8 +453,15 @@
   ],
   "removed": [
     "agentConfig",
+    "basePromptSettingsHost",
+    "commandRules",
+    "executionSettingsHost",
+    "promptSuggestionSettingsHost",
     "sessionConfig",
     "sessionIdentity",
+    "settingsService",
+    "skillsInstructionsSettingsHost",
+    "summaryPromptSettingsHost",
     "timelineIdentity"
   ]
 }

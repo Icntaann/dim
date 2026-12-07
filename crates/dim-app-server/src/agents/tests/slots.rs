@@ -637,7 +637,11 @@ async fn a_closing_session_does_not_release_the_root_a_restore_owns() {
     let project = store.0.canonicalize().unwrap();
     let first = super::launch(&index, None, &project).await;
     let second = super::launch(&index, None, &project).await;
-    let root = crate::settings::project_root(&settings, &project)
+    let root = settings
+        .authorized_projects()
+        .into_iter()
+        .find(|authorized| std::path::Path::new(&authorized.cwd) == project)
+        .map(|authorized| authorized.root)
         .expect("the launches authorized the project");
     assert!(testing::root_held(&files, root));
 
@@ -706,7 +710,11 @@ async fn a_refused_restore_settles_the_ownership_of_its_cancelled_caller() {
         async move { index.acquire(&session).await }
     });
     held.entered().await;
-    let root = crate::settings::project_root(&settings, &project)
+    let root = settings
+        .authorized_projects()
+        .into_iter()
+        .find(|authorized| std::path::Path::new(&authorized.cwd) == project)
+        .map(|authorized| authorized.root)
         .expect("the restore authorized the project");
     assert!(testing::root_held(&files, root));
     assert!(

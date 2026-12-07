@@ -264,13 +264,20 @@ impl Plugin {
             for source in &sources {
                 let name = &source.id.source;
                 shown.push(
-                    match crate::settings::agent_read(&settings, name, SettingsScope::User, cancel)
+                    match settings
+                        .agent_read(
+                            crate::settings::ReadUser {
+                                source: name.clone(),
+                                scope: SettingsScope::User,
+                            },
+                            dim_agent_capabilities::host::cancelled_on(cancel),
+                        )
                         .await
                     {
                         Ok(view) => json!({
                             "source": name,
                             "document": view.document,
-                            "writeOnly": view.write_only,
+                            "writeOnlySet": view.write_only,
                             "schema": source.schema,
                             "userOnly": source.user_only,
                         }),
@@ -299,20 +306,22 @@ impl Plugin {
                 })?,
         };
         let source_name = source.id.source.clone();
-        let view = crate::settings::agent_set(
-            &settings,
-            &source_name,
-            SettingsScope::User,
-            format!("/{member}"),
-            value,
-            cancel,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let view = settings
+            .agent_set(
+                crate::settings::AgentSet {
+                    source: source_name.clone(),
+                    scope: SettingsScope::User,
+                    pointer: format!("/{member}"),
+                    value,
+                },
+                dim_agent_capabilities::host::cancelled_on(cancel),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
         Ok(json!({
             "source": source_name,
             "document": view.document,
-            "writeOnly": view.write_only,
+            "writeOnlySet": view.write_only,
         }))
     }
 }

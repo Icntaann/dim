@@ -1,7 +1,7 @@
 //! Local execution profile diagnostics for graph generation and plugin documentation checks.
 use dim_agent_capabilities::{
     defaults,
-    execution_settings::ExecutionSettingsRead,
+    execution_settings::ExecutionSettings,
     file_storage::FileStorage,
     file_storage::FileStoragePlugin,
     hooks::{HookSourcesHost, NoHookSources},
@@ -11,7 +11,7 @@ use dim_agent_capabilities::{
     },
     host_platform::{HostFacts, HostPlatform, ShellStatus},
     model_provider::ModelProviderPlugin,
-    permission::{NoCommandRules, ReadCommandRules},
+    permission::PermissionRules,
     skill_settings::SkillSettingsHost,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
     toolchain::ToolchainSourceHost,
@@ -38,7 +38,7 @@ const TOOLS: [&str; 8] = [
 struct GraphPlatform {
     home: PathBuf,
     storage: Key<FileStorage>,
-    execution: Key<dyn ExecutionSettingsRead>,
+    execution: Key<ExecutionSettings>,
     toolchain: Key<ToolchainSourceHost>,
 }
 impl DynPlugin for GraphPlatform {
@@ -170,7 +170,7 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
         }))
     });
     defaults::mock_model_hosts(&mut builder);
-    builder.session_value(Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>);
+    builder.session_value(Arc::new(PermissionRules::empty()));
     builder.session_value(Arc::new(HookSourcesHost(Arc::new(NoHookSources))));
     defaults::install_local_execution(
         &mut builder,
@@ -191,10 +191,9 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
             MemorySkillSettings::default(),
         ))))?;
         root.provide_as::<SessionFiles>(Arc::new(SessionFiles(Arc::new(GraphFiles))))?;
-        root.provide_at::<dyn ExecutionSettingsRead>(
-            Key::of(),
-            dim_agent_capabilities::execution_settings::fixed(Default::default()),
-        )?;
+        root.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::fixed(
+            Default::default(),
+        )))?;
         root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
         Ok(())
     })

@@ -487,7 +487,14 @@ async fn project_entries_start_disabled_and_only_the_users_record_enables_them()
         json!({"mcpServers":{"shared":config}}).to_string(),
     )
     .unwrap();
-    let other = dim_app_server::settings::authorize_project(&fixture.settings, other, &cancel)
+    let other = fixture
+        .settings
+        .authorize_project(
+            dim_app_server::settings::AuthorizeProject {
+                cwd: other.to_string_lossy().into_owned(),
+            },
+            dim_agent_capabilities::host::cancelled_on(&cancel),
+        )
         .await
         .unwrap();
     assert!(matches!(
