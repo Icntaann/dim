@@ -29,11 +29,11 @@ Issue: [#2403](https://github.com/arcships/dim/issues/2403)、[#2402](https://gi
 
 | 类别 | v53 实测问题 | 现行 v58 代码中的结构成因 |
 | --- | --- | --- |
-| JSON 表达式索引 | 事件索引约 517 MiB；回放去表达式索引降 WAL 2.7 MB/s | `timeline_events_requests`、`timeline_events_turns`、`timeline_events_inputs`、`timeline_input_submissions`、`timeline_events_scopes`、`timeline_events_source_positions` 全部对 `body` 运行 `json_extract` / `coalesce` |
+| JSON 表达式索引 | 事件索引约 517 MiB；回放去表达式索引降 WAL 2.7 MB/s | `SqliteStorage::SCHEMA` 共定义 **9 个**求值 `json_extract`/`json_type` 的索引：`timeline_events_branch_interrupts`（`sqlite.rs:210`）、`timeline_events_requests`（`:214`）、`timeline_events_inputs`（`:218`）、`timeline_events_users`（`:222`）、`timeline_input_submissions`（`:226`）、`timeline_events_turns`（`:230`）、`timeline_events_scopes`（`:234`）、`timeline_events_source_positions`（`:238`）、`timeline_tool_use_starts`（`:250`）；其中 8 个有活跃读者，1 个（`timeline_tool_use_starts`）无活跃读者（详见 §4.1） |
 | 文本标识重复 | 标识符文本合计约 1,114 MiB（占全库 32%） | 36 B 文本 UUID（`event_id`）与 64 B 十六进制内容哈希（`timeline_content.hash`）在表和索引中重复 |
 | 顶层大对象重复 | `capabilitySnapshot` 占 78 MB（全库不同内容约 4 KB）；v58 新增 `response_output` 可同时出现在 `step/model-content` 与助手消息节点 | 目前仅对请求消息链表、`tools`、`system` 与大数组元素做内容寻址 |
 | 边界读解析 `body` | `batch_end_at` 须解析物理行 JSON；`latest_snapshot` 须解析 `$.record.event.id/sequence` | `batch_end` 未独立成列；检查点锚点查询同时读列与 `body` JSON |
-| 逐增量 FTS 文档 | 全文索引约 870 MiB，占 v53 并发回放 WAL 的 40%（8.2 MB/s） | 每个 `step/text`、`step/thinking` 增量各建一条 `timeline_text` + FTS5 postings，并同步维护 `timeline_text_tails` |
+| 逐增量 FTS 文档 | 全文索引约 870 MiB，占 v53 并发回放 WAL 的 40%（8.2 MB/s） | 非排除核心事件均写 `property='data'` 文档；`step/thinking` 与 `step/text` 逐增量各写一条 `property='data'`，其中 `step/text` 还额外逐增量写 `property='data.delta'` 并同步维护 `timeline_text_tails`（199 字符重叠窗口仅覆盖 `step/text`，见 `text.rs:119-155`） |
 
 > 口径说明：原始 v53 Python 回放（`synchronous=OFF`，20.4 MB/s WAL）与 `#2499` 的 v57 Rust 默认耐久基线（6.213 MB/s WAL，91.48 pages/round）分属不同驱动与负载。本设计实施阶段的每一项收益，均须以当前主干 v58+（含 `#2614` 后的代码）在一次性库、默认耐久设置下同口径对比前后。
 
@@ -73,6 +73,22 @@ Issue: [#2403](https://github.com/arcships/dim/issues/2403)、[#2402](https://gi
 | `submission_id` | `BLOB`（可空） | 仅 `kind = 'input/message'` 且 `data.submission_id` 为 JSON 字符串时写入 | 替代 `timeline_input_submissions` 表达式索引 |
 | `scope_kind`, `scope_timeline`, `scope_id`, `scope_status` | `TEXT`（可空） | 仅 `kind = 'context/scope'` 且对应路径为 JSON 字符串时写入 | 替代 `timeline_events_scopes` 表达式索引（[timeline-state-read-indexes](timeline-state-read-indexes.md)） |
 | `epoch`, `source_branch`, `source_sequence` | `TEXT` / `INTEGER`（可空） | 仅 `kind = 'context-usage/recovered'` 且 `epoch` 为字符串、`current.at.branch/sequence` 为安全整数时写入 | 替代 `timeline_events_source_positions` 表达式索引（数值排序无需 JSON 解析） |
+| `branch_interrupt` | `INTEGER NOT NULL DEFAULT 0 CHECK (branch_interrupt IN (0, 1))` | 仅 `kind = 'stop/interrupt'` 且 `data.scope == 'branch'` 时置 `1` | 替代 `timeline_events_branch_interrupts`（`sqlite.rs:210`），同步将 `members.rs:382` 改为读列条件 |
+| `has_user` | `INTEGER NOT NULL DEFAULT 0 CHECK (has_user IN (0, 1))` | 仅普通事件 `data.user` 字段存在（非缺失，含扩展事件显式 JSON `null`，严格等价现行 `json_type(body,'$.record.event.data.user') IS NOT NULL` 与 `QueryFilter::Present` 语义）时置 `1` | 替代 `timeline_events_users`（`sqlite.rs:222`），同步将 `query.rs:1190, 1466, 1530` 的 `Present(data.user)` 改为读列条件 |
+
+**全部 9 个现行 JSON 表达式索引的逐一处置清单**（对齐 `SqliteStorage::SCHEMA`）：
+
+| # | 现行索引（`sqlite.rs`） | 活跃读者 | 处置方式 | 目标索引 / 备注 |
+| --- | --- | --- | --- | --- |
+| 1 | `timeline_events_branch_interrupts`（`:210`） | `members.rs:382` | **热列替换** | `(session_id, branch_id, sequence) WHERE branch_interrupt = 1` |
+| 2 | `timeline_events_requests`（`:214`） | `query.rs` | **热列替换** | `(session_id, branch_id, kind, request_id, sequence) WHERE request_id IS NOT NULL` |
+| 3 | `timeline_events_inputs`（`:218`） | `query.rs` | **热列替换** | `(session_id, branch_id, kind, input_id, sequence) WHERE input_id IS NOT NULL` |
+| 4 | `timeline_events_users`（`:222`） | `query.rs:1190, 1466, 1530` | **热列替换** | `(session_id, branch_id, kind, sequence) WHERE has_user = 1` |
+| 5 | `timeline_input_submissions`（`:226`） | `query.rs` | **热列替换** | `(session_id, branch_id, submission_id, sequence) WHERE kind = 'input/message' AND submission_id IS NOT NULL` |
+| 6 | `timeline_events_turns`（`:230`） | `query.rs` | **热列替换** | `(session_id, branch_id, kind, turn_id, sequence) WHERE turn_id IS NOT NULL` |
+| 7 | `timeline_events_scopes`（`:234`） | `query.rs` | **热列替换** | `(session_id, branch_id, kind, scope_kind, scope_timeline, scope_id, scope_status, sequence) WHERE kind = 'context/scope'` |
+| 8 | `timeline_events_source_positions`（`:238`） | `query.rs` | **热列替换** | `(session_id, branch_id, kind, epoch, source_branch, source_sequence, sequence) WHERE kind = 'context-usage/recovered'` |
+| 9 | `timeline_tool_use_starts`（`:250`） | **无活跃读者** | **A4 退役移除** | 仅在 `SCHEMA` 中定义，无任何查询路径引用；由 A4 移除，若 A4 尚未落地则随模型 2 一并删除，不迁为热列索引 |
 
 **标量类型与合并行边界规则**：
 - 若某扩展事件或异常记录在对应路径存了非预期 JSON 类型（例如把数字写进 `data.request_id` 或把非整数浮点写进 `data.current.at.sequence`），对应热列保持 `NULL`，该行不进入对应部分索引；查询编译器对非预期类型的查询条件或 `IS NULL` 谓词仍沿用通用精确求值，不改变 `QueryValue` 标量相等与排序语义。
@@ -164,7 +180,7 @@ session_content_roots(conn, session_id, branch_cut?)
 ```
 
 - **回收安全不变式**：`dimcode daemon vacuum` 在删除任何行前，对全库每个 Session 通过上述唯一入口计算完整可达闭包并执行 `assert_held`；任一 Session 缺失被引用的内容行则整次回收拒绝执行且不改动数据库。
-- **`CANDIDATE_KINDS` 明确登记**：统一可达性覆盖全部顶层种类后，明确允许回收不可达的 `'node'`、`'message'`、`'tools'`、`'system'`、`'capability-snapshot'`、`'response-output'`（不回收 `'array-element'`，其生命周期仍由数组定位器与 Session 级联删除负责），避免新增内容种类变成只增不回收的孤立垃圾。
+- **`CANDIDATE_KINDS` 扩展提案（待 §12.3 Q4 确认）**：在统一可达性覆盖全部顶层种类后，建议允许 `reclaim::obsolete_content` 回收不可达的 `'node'`、`'message'`、`'tools'`、`'system'`、`'capability-snapshot'`、`'response-output'`（不回收 `'array-element'`，其生命周期仍由数组定位器与两阶段 Session 删除负责），避免新增内容种类变成只增不回收的孤立垃圾。
 
 ---
 
@@ -172,7 +188,7 @@ session_content_roots(conn, session_id, branch_cut?)
 
 ### 6.1 保留成员 AVL
 
-保留 `timeline_member_nodes`、`timeline_member_roots`、`timeline_member_origins`、`timeline_member_terminals` 与现有 13 个 Profile（`input/v1`、`tool/v1`、`exec/v1`、`collaboration/v1`、`input-handover/v1`、`prepare/v1`、`model-call/v1`、`model-start/v1`、`compaction-attempt/v1`、`compaction-command/v1`、`approval/v1`、`collaboration-delivery/v1`、`exec-wake/v1`）：
+保留 `timeline_member_nodes`、`timeline_member_roots`、`timeline_member_origins`、`timeline_member_terminals` 与现有 **13 个** Profile（`members.rs:57`：`input/v1`、`tool/v1`、`exec/v1`、`collaboration/v1`、`input-handover/v1`、`prepare/v1`、`model-call/v1`、`model-start/v1`、`compaction-attempt/v1`、`compaction-command/v1`、`approval/v1`、`collaboration-delivery/v1`、`exec-wake/v1`；注：早期 `#2402` 笔记曾按旧版本记为 11 个，以现行代码 13 个为准）：
 
 - 既有合同 [timeline-member-index §6](timeline-member-index.md#6-成本和边界) 明确禁止用普通 B-tree `(from, to)` 区间表替代版本化 AVL，因为固定历史 `through < head` 下的 2D 区间查询会随已结束历史线性退化；
 - `tool/v1` 的多值数组分组、`exec-wake/v1` 的中断代资格与多 tag 闭合、`exec/v1` 已结束 origins（`pick:First`）及每分支序号 0 空根标记均依赖当前成员树结构。
@@ -187,39 +203,44 @@ session_content_roots(conn, session_id, branch_cut?)
    - 当某次请求的输出闭合（收到同 `request_id` 的 `step/model-output-end`，或分支/轮次终止结算）时，按 `(session_id, branch_id, request_id)` 将该次输出的完整 `step/text` 文本合并为**一条** `property = 'data.delta'` 的 FTS doc，以及对应输出的聚合 `data` doc（记录该输出覆盖的逻辑序号起止范围 `[first_seq, last_seq]`，命中后返回该范围物理行作为候选）。
    - 非增量核心事件仍按原覆盖范围每事件一条 doc。
 2. **显式水位表保证延后写与崩溃恢复零漏召回**：
-   - 新增持久化水位表：
+   - 新增持久化水位表（与 `timeline_text` / `timeline_text_tails` 一致，不建指向 `timeline_branches` 的外键，以兼容现行两阶段删除与 `PRAGMA foreign_key_check`）：
      ```sql
      CREATE TABLE timeline_text_watermarks (
          session_id TEXT NOT NULL,
          branch_id TEXT NOT NULL,
          indexed_through INTEGER NOT NULL CHECK (indexed_through >= 0),
-         PRIMARY KEY (session_id, branch_id),
-         FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id)
+         PRIMARY KEY (session_id, branch_id)
      );
      ```
+   - **水位初始化与空行兜底（防止 `NULL` 漏召回）**：
+     - 每次创建分支、fork 分支、或模型 1 升级后存在未证明建完索引的分支时，均将 `timeline_text_watermarks(session_id, branch_id, indexed_through)` 显式初始化为 `0`；
+     - 同时，查询 SQL 对水位读取**一律使用 `COALESCE(w.indexed_through, 0)`**（记为 `W_eff`）：即使极端情况下缺行，`W_eff = 0`，`[lo, min(hi, 0)]` 为空而 `(0, hi]` 覆盖全部 `[lo, hi]`，绝不会因为 `min(hi, NULL)` 为 `NULL` 或 `sequence > NULL` 为假而返回空候选集。
    - 写入轮提交事件事实时，**不必同步写 FTS**（或在达到有界窗口 / 输出闭合后于独立轻量批次刷新）；每次刷新 FTS 时，在同一 SQLite 事务内写入截至某个**已闭合输出边界** `W` 的全部 FTS doc，并将 `indexed_through` 推进到 `W`（绝不把水位推进到尚未闭合的流式输出内部）。
-   - **查询侧无条件兜底**：执行 `TextCandidate` 查询时，对每个可见分支段 `[lo, hi]`：
-     - 区间 `[lo, min(hi, indexed_through)]` 使用 FTS 索引收窄候选；
-     - 区间 `(indexed_through, hi]`（含正在流式输出的增量、尚未刷入 FTS 的尾部、以及进程崩溃重启后遗留的未索引后缀）**全部作为物理候选放行**，交由精确求值器验证！
-   - **崩溃恢复与有界追赶**：守护进程重启后，若某分支 `indexed_through < branch_head`，无需在启动事务阻塞重建——任何查询都会通过 `(indexed_through, hi]` 自动保持 100% 召回正确性，同时后台/空闲维护任务或该分支下一次闭合写入按每批不超过 256 个逻辑序号分块把 `indexed_through` 追平至最新闭合边界。
-   - **fork / 删除 / 重建**：fork 复制源分支前缀至 `cut` 时，将新分支的 `indexed_through` 设为 `min(source.indexed_through, cut)` 并复制该范围内的 `timeline_text` 映射及对应 FTS postings（或设 `indexed_through = 0` 交由有界重建）；删除 Session 时同事务清理水位、元数据和 FTS postings。
+   - **查询侧无条件兜底**：执行 `TextCandidate` 查询时，对每个可见分支段 `[lo, hi]`，令 `W_eff = COALESCE(indexed_through, 0)`：
+     - 区间 `[lo, min(hi, W_eff)]` 使用 FTS 索引收窄候选；
+     - 区间 `(W_eff, hi]`（含新建分支首刷前、升级/fork 后首刷前、正在流式输出的增量、尚未刷入 FTS 的尾部、以及进程崩溃重启后遗留的未索引后缀）**全部作为物理候选放行**，交由精确求值器验证。
+   - **崩溃恢复与有界追赶**：守护进程重启后，若某分支 `W_eff < branch_head`，无需在启动事务阻塞重建——任何查询都会通过 `(W_eff, hi]` 自动保持 100% 召回正确性，同时后台/空闲维护任务或该分支下一次闭合写入按每批不超过 256 个逻辑序号分块把 `indexed_through` 追平至最新闭合边界。
+   - **fork 与两阶段删除**：
+     - **fork**：因 `timeline_text_fts` 为无内容表（`content=''`），无法在不重分词正文的前提下直接拷贝倒排表；fork 默认将新分支的 `timeline_text_watermarks.indexed_through` 设为 `0`（立即可通过 `(0, hi]` 保证 100% 召回），并交由上述每批 ≤ 256 序号的有界追赶重建 FTS。
+     - **两阶段删除**：现行删除在 Phase 1 关外键删除 `timeline_branches`（`timeline.rs:4494`、`sqlite.rs:2453`），在 Phase 2 `drop_timeline_rows` 按 256 行分批可重试删除 `timeline_text` / `timeline_text_tails`（`timeline.rs:4522-4523`）。`timeline_text_watermarks` 纳入 Phase 2 `drop_timeline_rows` 同批可重试清理；即使 Phase 1 后崩溃重启，`PRAGMA foreign_key_check` 仍成立，重试删除可安全清净残余水位与 FTS 行。
+   - **`timeline_text` / `timeline_text_partition` 紧凑键（对齐 `#2402`）**：
+     - **模型 1**（纯增量不改写历史行）保持现有 `timeline_text` 列类型（`TEXT` `property`/`partition_key`）不变，仅新增水位表；
+     - **模型 2**（离线写新库全量重建 FTS）将 `property` 收敛为整数枚举（`0 = data`，`1 = data.delta`），并将 `partition_key` 改为紧凑二进制键（沿用 §4.2 的编码规则，减少 `timeline_text` 与 `timeline_text_partition` 索引宽度），同时记录输出文档的逻辑序号起止范围 `[first_seq, last_seq]`。
 
-### 6.3 守住 `QueryFilter::TextCandidate` 公开超集合同
+### 6.3 守住 `QueryFilter::TextCandidate` 公开超集合同（已确认）
 
-`QueryFilter::TextCandidate` 的公开合同承诺：返回“分区拼接后的目标属性经 Unicode 小写化后包含全部词项的超集”（`properties.rs`），`MemoryTimelineStore` 对完整 `data` JSON 序列化文本做匹配。
+`QueryFilter::TextCandidate` 的公开合同承诺：返回“分区拼接后的目标属性经 Unicode 小写化后包含全部词项的超集”（`properties.rs`），`MemoryTimelineStore` 对完整 `data` JSON 序列化文本做匹配。[#2400 维护者决定](https://github.com/arcships/dim/issues/2400#issuecomment-7462046726) 已确认 **FTS 保持公开超集合同不变（选项 K1）**，不收紧运行时合同：
 
 - **不能静默丢失仅出现在 JSON 键名、UUID、十六进制哈希或短词中的命中**。
-- 本设计给出两种清晰选项供维护者拍板（默认 **选项 K1**）：
-  - **选项 K1（默认，保持公开合同不变）**：
-    - FTS 继续只对已证明覆盖的内容剪枝：若决定在非增量 `data` doc 中省略 JSON 键名或 UUID/十六进制以节省体积（v53 抽样 553 → 418 MiB，−25%），查询编译器必须在执行计划中做**声音守卫（sound guard）**：只有当所有词项均长度 ≥ 3、为纯 ASCII trigram 字符、不匹配被排除的 UUID/hex 形态，**且**确认不会只命中被省略的 JSON 键名时，才允许 FTS 剪枝；无法证明覆盖时，自动退回放行该段候选给精确求值器（保证永远不违反超集合同）。
-    - 在实施前，用真实语料对仓内全部 **5 处**非 narrative 调用点（`timeline_tree.rs` 3 处、`collaboration.rs` 1 处、`dim-goal/src/branch.rs` 1 处）分别在长历史下测命中与未命中的读取字节，确认哪些调用点可以去掉 `TextCandidate` 改走热列/结构化条件。
-  - **选项 K2（显式收紧合同）**：将 `TextCandidate` 公开合同正式收紧为“仅覆盖标量字符串值，不承诺命中 JSON 键名”，并同步更新 `MemoryTimelineStore` 与文档。此选项跨入运行时机制，若选择须按 §11 向运行时所有者提需求。
+- **声音守卫（sound guard）**：若在非增量 `data` doc 中省略 JSON 键名或 UUID/十六进制以节省体积（v53 抽样 553 → 418 MiB，−25%），查询编译器必须在执行计划中做声音守卫：只有当所有词项均长度 ≥ 3、为纯 ASCII trigram 字符、不匹配被排除的 UUID/hex 形态，**且**确认不会只命中被省略的 JSON 键名时，才允许 FTS 剪枝；无法证明覆盖时，自动放行该段候选给精确求值器（保证永远不违反超集合同）。
+- **非 narrative 调用点核验**：在实施前，用真实语料对仓内全部 **5 处**非 narrative 调用点（`timeline_tree.rs` 3 处、`collaboration.rs` 1 处、`dim-goal/src/branch.rs` 1 处）分别在长历史下测命中与未命中的读取字节，确认哪些调用点可改为热列/结构化条件。
+- *（已否决替代方案）* 收紧 `TextCandidate` 公开合同为“仅覆盖标量值文本”（原备选 K2）会跨入 `dim-agent-runtime` 合同并改变内存后端语义，本次不采用。
 
 ---
 
 ## 7. 查询执行与边界
 
-- **热列谓词下推**：查询编译器对 §4.1 中的热列直接生成列等值/范围/排序 SQL（如 `e.request_id = ?`、`e.turn_id = ?`、`e.input_id = ?`、`e.submission_id = ?`、`e.scope_kind = ? ...`、`e.epoch = ? AND e.source_branch = ? ORDER BY e.source_sequence DESC, e.sequence DESC`），移除 `coalesce(json_extract(...))` 与针对 `body` 的冗余类型守卫；保留对 `Row::Output` 合并行内逻辑事件的展开与精确定位。
+- **热列谓词下推**：查询编译器对 §4.1 中的全部热列直接生成列等值/范围/排序 SQL（`e.request_id = ?`、`e.turn_id = ?`、`e.input_id = ?`、`e.submission_id = ?`、`e.has_user = 1`、`e.scope_kind = ? ...`、`e.epoch = ? AND e.source_branch = ? ORDER BY e.source_sequence DESC, e.sequence DESC`），移除 `coalesce(json_extract(...))` 与针对 `body` 的冗余类型守卫；`members.rs:382` 同步改用 `e.branch_interrupt = 1`；保留对 `Row::Output` 合并行内逻辑事件的展开与精确定位。
 - **跨页与关联可见性**：外层分页游标绝不截断 `EXISTS`/`NOT EXISTS` 内层可见历史与未落盘尾部（沿用既有 `input_identity_relations_keep_the_full_ancestor_range_across_pages_and_tails` 等验收场景）。
 - **`batch_end_at` 与 `latest_snapshot`**：均直接读 `timeline_events` 列，不解析 `body` JSON。
 - **上下文索引（A1 衔接）**：保持 A1 的 `= 1` 物理谓词以命中 `timeline_events_context`。
@@ -240,8 +261,10 @@ session_content_roots(conn, session_id, branch_cut?)
 
 | 类别 | 适用改动 | 升级方式 | 优点与约束 |
 | --- | --- | --- | --- |
-| **模型 1：纯增量、零旧行改写格式步**（同 v17/v52 模式） | 仅新增顶层内容种类（`'capability-snapshot'`、`'response-output'`）+ 统一可达性入口；或新增 FTS 水位表（老库启动时可置 `indexed_through = 0` 或仅对新写/后台分块推进） | 启动准入事务内仅改 schema/标记，**不扫描、不改写业务行**；旧行按既有编码永久可读，单向升版本，旧 daemon 启动即拒读 | 毫秒级启动、零锁阻塞、零双表共存；但**不能**把存量 `TEXT` ID/哈希原地变紧凑，也**不能**把存量行回填进新热列 |
-| **模型 2：离线写新库迁移**（`dimcode daemon migrate`） | 为全库引入 §4.1 热列 + 去掉全部 JSON 表达式索引 + §4.2 16B 二进制 UUID + §4.3 32B 二进制哈希 + §6.2 重建按 output 的 FTS | 停机持有库租约，按 Session 分批流式写入临时新库文件（`<db>.migrate-staging`），写完执行全库校验（schema + 标记 + `integrity_check` + `foreign_key_check` + `assert_held` + 往返校验），通过后原子保留旧库备份并切换替换；中断可安全重试 | 保持 **100% 全库单一格式门禁**、不锁活跃守护进程、输出即紧凑文件**无需再 `VACUUM`**、旧程序干净拒读；代价是迁移期间需停机与约 0.5–1× 临时磁盘余量 |
+| **模型 1：纯增量、零旧行改写格式步**（同 v17/v52 模式） | 仅新增顶层内容种类（`'capability-snapshot'`、`'response-output'`）+ 统一可达性入口；以及可选新增 `timeline_text_watermarks`（见下方说明） | 启动准入事务内仅改 schema/标记，**不扫描、不改写业务行**；旧行按既有编码永久可读，单向升版本，旧 daemon 启动即拒读 | 毫秒级启动、零锁阻塞、零双表共存；但**不能**把存量 `TEXT` ID/哈希原地变紧凑，也**不能**把存量行回填进新热列 |
+| **模型 2：离线写新库迁移**（`dimcode daemon migrate`） | 为全库引入 §4.1 全部热列 + 移除全部 9 个 JSON 表达式索引（8 个由热列索引替换，1 个 `timeline_tool_use_starts` 由 A4/本步退役）+ §4.2 16B 二进制 UUID + §4.3 32B 二进制哈希 + §6.2 重建按 output 与紧凑键的 FTS | 停机持有库租约，按 Session 分批流式写入临时新库文件（`<db>.migrate-staging`），写完执行全库校验（schema + 标记 + `integrity_check` + `foreign_key_check` + `assert_held` + 往返校验），通过后原子保留旧库备份并切换替换；中断可安全重试 | 保持 **100% 全库单一格式门禁**、不锁活跃守护进程、输出即紧凑文件**无需再 `VACUUM`**、旧程序干净拒读；代价是迁移期间需停机与约 0.5–1× 临时磁盘余量 |
+
+- **模型 1 的 FTS 过渡明确规则**：若模型 1 一并引入 `timeline_text_watermarks` 与按 output 延后写，既有旧分支**保留**升级前已同步建好的旧逐 delta FTS 文档，并在升级事务中为每个既有分支种子写入 `indexed_through = timeline_branches.sequence`（因升级前旧格式保证每个已提交事件均同步写入 `timeline_text`，该前缀 `[1, old_head]` 已证明完整覆盖，且不再改写历史行）；升级后的新写入（`sequence > old_head`）与新建/fork 分支（`indexed_through = 0`）走按 output 建 doc 与水位延后刷入，绝不将 `indexed_through` 越过任何未证明已索引的区间推进，且若某个未闭合流式输出横跨 `old_head`，该输出闭合时按该 `request_id` 完整文本重建单条 `data.delta` doc 以保证跨边界短语召回。若模型 1 不改 FTS，则把按 output 建 doc、水位表与紧凑 `timeline_text` 键完整留给模型 2 离线重建（彻底消除新旧文档粒度混存）。
 
 **实施建议**：
 - 若希望尽快先收割最安全、无停机的收益，可将**模型 1（顶层 `'capability-snapshot'`/`'response-output'` 去重 + 统一可达性 + F3 检查点列校验准备）**与**模型 2（热列去 JSON 表达式索引 + 二进制 16B ID / 32B 哈希 + 按 output 重建 FTS）**明确分开；或若希望用户只经历一次格式升级，则全部收敛进一次**模型 2 离线新库迁移**。
@@ -274,9 +297,9 @@ session_content_roots(conn, session_id, branch_cut?)
 
 | 模块 | 变更 | 理由 |
 | --- | --- | --- |
-| `dim-app-server` 存储层（`sqlite.rs`、`timeline.rs`、`codec.rs`、`query.rs`、`text.rs`、`identities.rs`、`reclaim.rs`、`backup.rs`、`export.rs`、`postgres/import.rs`） | 热列与索引、二进制 UUID/哈希、新增顶层内容种类、统一可达性、列头快照锚点、FTS 输出单元与水位表、离线迁移命令与新格式步骤 | 全部属于原生存储所有者的内部格式与查询执行职责 |
+| `dim-app-server` 存储层（`sqlite.rs`、`timeline.rs`、`codec.rs`、`query.rs`、`members.rs`、`text.rs`、`identities.rs`、`reclaim.rs`、`backup.rs`、`export.rs`、`postgres/import.rs`） | 热列与索引（含 `branch_interrupt`/`has_user`）、二进制 UUID/哈希、新增顶层内容种类、统一可达性、列头快照锚点、FTS 输出单元与水位表、两阶段删除扩展、离线迁移命令与新格式步骤 | 全部属于原生存储所有者的内部格式与查询执行职责 |
 | `dim-cli`（若采用模型 2） | 增加/接入离线迁移维护子命令 `daemon migrate`（与现有 `daemon vacuum` 同层） | 仅暴露存储维护入口，不新增业务语义 |
-| `dim-agent-types`、冻结 fixtures、`Timeline`、`Dispatcher`、`TimelineStore` 端口、`QuerySpec`、`HistoryRenderer`、全部业务 Capability、客户端协议 | **无变更**（若 §6.3 选用默认选项 K1） | 存储编码对上层完全透明 |
+| `dim-agent-types`、冻结 fixtures、`Timeline`、`Dispatcher`、`TimelineStore` 端口、`QuerySpec`、`HistoryRenderer`、全部业务 Capability、客户端协议 | **无变更** | 存储编码对上层完全透明；`TextCandidate` 维持既有公开超集合同（§6.3） |
 
 ### 10.2 所有者设计三问（[principles §7.1](../../architecture/rust-agent/principles.md#71-设计三问)）
 
@@ -300,7 +323,7 @@ session_content_roots(conn, session_id, branch_cut?)
 | §4 规则 5（原子批次） | 不变：事件行、热列、顶层内容行、成员索引与快照锚点在同一 SQLite 事务内原子提交；FTS 延后刷入经水位表与查询尾部放行保持对外一致 |
 | §4 规则 6（模型上下文入口） | 不变：读取还原出逐字段相等的原始事件，模型上下文路径不受影响 |
 | §4 规则 7（只经公开事件与服务交互） | 存储层不读取任何插件的内部状态 |
-| §4 规则 8（基础设施不变） | 基础设施（Timeline、Dispatcher、事件信封、装配、Session/分支门面、`TimelineStore` 端口、`QuerySpec`）在默认选项 K1 下零改动；需求完全源于存储自身的体积/读写成本并在存储层内闭环 |
+| §4 规则 8（基础设施不变） | 基础设施（Timeline、Dispatcher、事件信封、装配、Session/分支门面、`TimelineStore` 端口、`QuerySpec`）零改动；需求完全源于存储自身的体积/读写成本并在存储层内闭环 |
 | §4 规则 9（只存决策事实） | 不新增任何 Timeline 事件 |
 | §7.2 所有者评审检查 | 跨插件调用仍落于既有操作；不交出连接/资源句柄；无转发门面或仅 Rust 公开面；无调用方业务概念渗入存储接口；一次格式步只对应一套确定 schema |
 | ADR 002 D1（作用域随状态） | 进程作用域（存储连接池、文件锁与持久化库属进程级资源） |
@@ -313,13 +336,7 @@ session_content_roots(conn, session_id, branch_cut?)
 
 ## 11. Requirements raised to mechanism owners
 
-- **在默认选项 K1 下：无（None）。** 全部热列、二进制标识、顶层大对象内容寻址、统一可达性、列头检查点锚点与水位驱动 FTS 均在 App Server 原生 SQLite 存储所有者内闭环，无需修改运行时或任何业务 Capability。
-- **条件性需求（仅当评审选择 §6.3 选项 K2 时生效）**：
-  - **被哪条合同挡住**：`QueryFilter::TextCandidate`（`dim-agent-runtime` 属性查询合同）要求返回分区拼接完整属性（含 JSON 键名与 UUID）的超集。
-  - **现有机制为何不够**：若要彻底从 FTS 倒排项中移除 JSON 键名与 UUID 且不在查询期回退扫描，调用方必须不依赖命中键名或 UUID。
-  - **所需通用能力**：在 `TextCandidate` 合同中明确区分“完整属性匹配”与“标量文本值匹配”，并在内存后端保持一致求值。
-  - **对序号、批次、中断、重载的影响**：无，仅影响属性查询的文本候选召回定义。
-  - **所有者与 issue**：`dim-agent-runtime` 机制所有者，关联 `#2402`。
+**无（None）。** 在已确认保留 `TextCandidate` 公开超集合同的前提下（§6.3），全部热列、二进制标识、顶层大对象内容寻址、统一可达性、列头检查点锚点与水位驱动 FTS 均在 App Server 原生 SQLite 存储所有者内闭环，无需向 `dim-agent-runtime` 或其他业务 Capability 所有者提出机制需求。
 
 ---
 
@@ -332,9 +349,10 @@ session_content_roots(conn, session_id, branch_cut?)
 1. **逐字段无损往返**：基于 `#2499` 适配到 `main` 的语料，覆盖普通事件、合并输出行跨轮追加、原子批次、v58 新增事件与字段（`step/provider-tool`、`step/source`、`input/message.web_search`、`ModelContentData.response_output`、`Message.response_output`）、`before` trace drafts、规范 UUID（v4/v7）、非规范 UUID 拼写以及历史非 UUID ID（`event-1`、`event-{seq}`）与引用。
 2. **统一可达性与空间回收闭环**：执行“迁移/写入 → `vacuum` → `fork` → 删源 Session → 按任意 `through` 回读目标 Session”逐字段一致；同时验证先删目标 Session 后源 Session 完整可读，且 `assert_held` 与全量解码通过；验证损坏或缺失内容行（含 `'capability-snapshot'`、`'response-output'`）被 `read` 与 `vacuum` 明确拒绝。
 3. **检查点真实命中（F3）**：保存恢复快照后验证 `latest_snapshot` 通过列头命中，并显式断言恢复路径实际采用了目标快照序号（例如篡改 `resume` 之前的旧事件正文确认未被读取），没有静默退化为全量重放。
-4. **查询语料跨后端一致性**：同一份查询语料在 SQLite 新格式、`MemoryTimelineStore` 与 PostgreSQL（本地 Docker）上结果、排序、分组、分页游标与相关 `EXISTS`/`NOT EXISTS`（含跨页与未落盘尾部）完全一致；验证每个热列查询的 `EXPLAIN QUERY PLAN` 均走目标列索引且 `FULLSCAN_STEP = 0`。
-5. **FTS 召回与崩溃恢复**：
-   - 验证按 output 建 doc 与水位驱动延后写：覆盖跨 delta/输出词、未闭合流式尾部、FTS 尚未刷新前崩溃重启后的查询召回与后台补建、UUID/哈希/短词与 JSON 键名查询；
+4. **查询语料跨后端一致性与 9 索引核验**：同一份查询语料在 SQLite 新格式、`MemoryTimelineStore` 与 PostgreSQL（本地 Docker）上结果、排序、分组、分页游标与相关 `EXISTS`/`NOT EXISTS`（含跨页与未落盘尾部、`members.rs:382` 分支中断查询与 `Present(data.user)` 查询）完全一致；验证全部 8 个替换后的热列查询 `EXPLAIN QUERY PLAN` 均走目标列索引且 `FULLSCAN_STEP = 0`，并验证模型 2 库 `sqlite_master` 中不再存在任何旧的 9 个 JSON 表达式索引（含退役的 `timeline_tool_use_starts`）。
+5. **FTS 召回、水位边界与崩溃恢复**：
+   - 验证按 output 建 doc、水位驱动延后写与 `COALESCE(indexed_through, 0)` 兜底：覆盖**新建分支首次刷新前**、**升级后旧分支首次刷新前**、**fork 分支首次刷新前**、缺水位行容错、跨 delta/输出词、未闭合流式尾部、FTS 尚未刷新前崩溃重启后的查询召回与后台补建、UUID/哈希/短词与 JSON 键名查询；
+   - 验证两阶段删除（Phase 1 删 `timeline_branches` 后中断 → 重入 Phase 2 `drop_timeline_rows`）可清净 `timeline_text_watermarks` / `timeline_text` / `timeline_text_fts` 且中间态通过 `PRAGMA foreign_key_check`；
    - 对 5 处非 narrative 调用点（`timeline_tree` ×3、`collaboration` ×1、`dim-goal` ×1）在长历史下分别报告命中与未命中的读取字节。
 6. **迁移、准入、备份与导入**：
    - 模型 2 离线迁移：从一次性 v58+ 真实形态样本库迁移，覆盖中途中断重试、校验失败回滚保留原库、迁移后旧 daemon 拒读并写 `.startup` 诊断、备份与在隔离 home 恢复、只读导出，以及 `--import-postgres` 指纹与双向 `EXCEPT ALL` 一致性。
@@ -351,8 +369,9 @@ session_content_roots(conn, session_id, branch_cut?)
 
 ### 12.3 待维护者确认的问题
 
-1. **格式步拆分（§8.2）**：是否拆为两步——先交付**模型 1（纯增量零重写：`'capability-snapshot'`/`'response-output'` 去重 + 统一可达性 + 水位 FTS）**，再交付**模型 2（离线写新库迁移：热列去 JSON 表达式索引 + 二进制 16B UUID / 32B 哈希）**；还是合并为一次模型 2 离线迁移以减少用户升级次数？
+（注：双后端物理格式独立演进与 `TextCandidate` 维持公开超集合同已在 [#2400 评论](https://github.com/arcships/dim/issues/2400#issuecomment-7462046726) 确认，不再重复列为待决项。）
+
+1. **格式步拆分（§8.2）**：是否拆为两步——先交付**模型 1（纯增量零重写：`'capability-snapshot'`/`'response-output'` 去重 + 统一可达性，以及是否提前引入水位 FTS）**，再交付**模型 2（离线写新库迁移：全部 8 个热列替换 + 移除全部 9 个 JSON 表达式索引 + 16B UUID / 32B 哈希 + 按 output 与紧凑键重建 FTS）**；还是合并为一次模型 2 离线迁移以减少用户升级次数？
 2. **整数代理键（§9）**：若采用模型 2 离线重写，是否仍不引入 `sessions(sid)` / `branches(bid)` / `kinds(kind#)` 整数代理键（保持 15+ 张业务表的 `TEXT` 外键简洁），待二进制 UUID/哈希 + 热列落地后视剩余体积再定？
 3. **关联列紧凑编码（§4.2）**：`request_id`/`turn_id`/`input_id`/`submission_id` 列采用 1 字节标签编码（`0x01 || 16B UUID` / `0x00 || raw UTF-8`）还是直接存原样 UTF-8 `BLOB`（更简单，但索引宽约 20 B）？
-4. **`TextCandidate` 语义（§6.3）**：确认采用默认 **选项 K1**（保持公开超集合同不变，由查询编译器声音守卫放行未证明覆盖的查询），还是开启 **选项 K2**（向运行时所有者提议收紧合同为标量值文本）？
-5. **`CANDIDATE_KINDS` 扩展（§5.2）**：确认统一可达性落地后，允许 `reclaim::obsolete_content` 回收不可达的 `'tools'`、`'system'`、`'capability-snapshot'`、`'response-output'`。
+4. **`CANDIDATE_KINDS` 扩展（§5.2）**：确认统一可达性落地后，是否允许 `reclaim::obsolete_content` 回收不可达的 `'tools'`、`'system'`、`'capability-snapshot'`、`'response-output'`。
