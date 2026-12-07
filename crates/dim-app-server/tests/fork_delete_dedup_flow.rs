@@ -529,6 +529,76 @@ async fn a_plain_fork_keeps_hits_and_a_delete_leaves_no_timeline_rows() {
     fixture.db.close().await.unwrap();
 }
 
+/// A fork interrupted after its first chunk cleans its committed rows up, and
+/// the same fork id retries without a UNIQUE collision and lands on the same
+/// rows a fork that was never interrupted made.
+#[tokio::test]
+async fn an_interrupted_fork_cleanup_and_retry_match_a_fresh_fork() {
+    let fixture = build_source().await;
+    let connection = Connection::open(&fixture._database.0).unwrap();
+    let config = fixture
+        .sessions
+        .session_config_text("source")
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .sessions
+        .fork_session("source", "reference", 601, &config)
+        .await
+        .unwrap();
+    // The failing insert aborts the second copy chunk, after the first chunk
+    // committed (the copy's chunks are 256 rows).
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_fork_chunk BEFORE INSERT ON timeline_events \
+             WHEN NEW.session_id='fork' AND NEW.sequence>256 \
+             BEGIN SELECT RAISE(ABORT, 'injected fork failure'); END",
+        )
+        .unwrap();
+    let failed = fixture
+        .sessions
+        .fork_session("source", "fork", 601, &config)
+        .await;
+    assert!(matches!(failed, Err(AgentError::Storage(_))), "{failed:?}");
+    connection
+        .execute_batch("DROP TRIGGER fail_fork_chunk")
+        .unwrap();
+    // The failed fork's own rows are gone, so the retry's fresh INSERTs
+    // cannot collide with them.
+    for table in TIMELINE_TABLES {
+        let remaining: i64 = connection
+            .prepare(&format!(
+                "SELECT count(*) FROM {table} WHERE session_id='fork'"
+            ))
+            .unwrap()
+            .query_row([], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0, "{table} must be empty after the cleanup");
+    }
+    fixture
+        .sessions
+        .fork_session("source", "fork", 601, &config)
+        .await
+        .unwrap();
+    for table in TIMELINE_TABLES {
+        assert_eq!(
+            table_rows(&connection, table, "fork", 601),
+            table_rows(&connection, table, "reference", 601),
+            "{table} must match a fork that was never interrupted"
+        );
+    }
+    for term in ["coral-reef", "anemonetail"] {
+        assert_eq!(
+            text_hits(&fixture.store, "fork", 601, term).await,
+            text_hits(&fixture.store, "reference", 601, term).await,
+            "term {term:?} hits must match on the retried fork"
+        );
+    }
+    drop(connection);
+    fixture.db.close().await.unwrap();
+}
+
 /// The no-snapshot fixture: exactly 256 rows, so the delete's last chunk is
 /// full (a trailing empty confirm transaction still runs), and no snapshots,
 /// so the fork's snapshot copy loop is skipped entirely.
