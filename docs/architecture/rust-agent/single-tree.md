@@ -364,7 +364,7 @@ Dispatcher 与 before 的精确名称、`*`、`领域/*` 只过滤同一分支�
 | 阶段 | 规定 |
 | --- | --- |
 | 卸载 | 取消自身在途操作并提交终态：工具调用返回错误结果并在 `structuredContent.settlement` 标记重载结算，模型请求以 `Cancelled` 结束；不代其他能力提交事件 |
-| 重载结算 | Loop 收到带重载结算标记的工具结果、或原因为 `capability reloading` 的模型终态时，turn 以 `Failed` 结束，不再推进；新旧两代 Loop 相同 |
+| 重载结算 | Loop 以 `step/tool-result` 信封 tag 为信号（执行器按 call id 写进私有 tags）；`structuredContent.settlement` 只是执行器合成结果上的兼容标记，Loop 不读它。或原因为 `capability reloading` 的模型终态时，turn 以 `Failed` 结束，不再推进；新旧两代 Loop 相同 |
 | 装载：订阅 | 取得依赖后先注册 Dispatcher 订阅 |
 | 装载：重建 | 在能力的重建闸门内用 `query`、界取已提交（`bound: committed`），按自己折叠的 kind 读取本分支已发布事件（不含祖先前缀）并加上尚未发布的尾部，读到的截点 `through` 就是本次读取的截点；旧代处理器和任务在其卸载完成前结束，读取覆盖旧代写出、尚未发布的终态，不等待持久化或 Dispatcher。重建与事件处理共用闸门，处理器跳过序号不大于读到的截点的事件；截点之后的事件只走实时消费 |
 | 装载：失败判定 | 读取到的已提交而没有终态的操作，由所属能力提交失败终态，不执行；未结束的 turn 在其在途操作全部有终态后以 `Failed` 结束，期间不再发起模型请求或派发工具调用 |
