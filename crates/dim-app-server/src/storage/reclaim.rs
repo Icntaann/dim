@@ -38,7 +38,7 @@ use super::{
 };
 use dim_agent_runtime::Result;
 use rusqlite::{Connection, TransactionBehavior, params};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// The top-level content kinds eligible for unreachable reclamation. An
 /// `array-element` row remains owned by its `timeline_array_elements` locator
@@ -84,15 +84,35 @@ fn sessions(connection: &Connection) -> Result<Vec<String>> {
         .map_err(error)
 }
 
-/// Collects direct content roots and array locators from one stored `Row`,
-/// shared by fork and reclamation so both traverse identical edges.
+/// Records an expected `(hash, kind)` edge, rejecting conflicting expectations
+/// for the same content address.
+pub(super) fn insert_expected(
+    roots: &mut BTreeMap<String, &'static str>,
+    hash: String,
+    expected: &'static str,
+) -> Result<()> {
+    if let Some(previous) = roots.insert(hash.clone(), expected)
+        && previous != expected
+    {
+        return Err(error(format!(
+            "content {hash} is referenced as both {previous} and {expected}"
+        )));
+    }
+    Ok(())
+}
+
+/// Collects direct content roots (with each edge's expected kind) and array
+/// locators from one stored `Row`, shared by fork and reclamation so both
+/// traverse identical edges.
 pub(super) fn collect_row_roots(
     row: &Row,
-    roots: &mut BTreeSet<String>,
+    roots: &mut BTreeMap<String, &'static str>,
     arrays: &mut BTreeMap<String, u64>,
 ) -> Result<()> {
     for wire in row.wires() {
-        roots.extend(wire.references().map(str::to_owned));
+        for (kind, hash) in wire.references() {
+            insert_expected(roots, hash.to_owned(), kind)?;
+        }
         for array in wire.array_references() {
             if arrays
                 .insert(array.id.clone(), array.length)
@@ -134,10 +154,11 @@ pub(super) fn array_element_refs_chunk(
     Ok(hashes)
 }
 
-/// The content addresses `session`'s rows reach, directly, through array
-/// locators, or through a node's `parent` and `response_output`.
-fn reachable(connection: &Connection, session: &str) -> Result<BTreeSet<String>> {
-    let mut roots = BTreeSet::new();
+/// The content addresses `session`'s rows reach (paired with each address's
+/// expected `timeline_content.kind`), directly, through array locators, or
+/// through a node's `parent` and `response_output`.
+fn reachable(connection: &Connection, session: &str) -> Result<BTreeMap<String, &'static str>> {
+    let mut roots = BTreeMap::new();
     let mut array_refs = BTreeMap::new();
     let mut after = 0i64;
     loop {
@@ -177,27 +198,33 @@ fn reachable(connection: &Connection, session: &str) -> Result<BTreeSet<String>>
         let mut index = 0;
         while index < *length {
             let end = index.saturating_add(PAGE as u64).min(*length);
-            roots.extend(array_element_refs_chunk(
-                connection, session, id, index, end,
-            )?);
+            for hash in array_element_refs_chunk(connection, session, id, index, end)? {
+                insert_expected(&mut roots, hash, "array-element")?;
+            }
             index = end;
         }
     }
     closure(connection, session, &roots)
 }
 
-/// The roots, every node `parent` they reach, and every `response_output`
-/// referenced by a reached node. Shared by fork and reclamation.
+/// The roots, every node `parent` reached from `"node"` roots, and every
+/// `response_output` referenced by a reached node, preserving expected kinds.
+/// Shared by fork and reclamation.
 pub(super) fn closure(
     connection: &Connection,
     session: &str,
-    roots: &BTreeSet<String>,
-) -> Result<BTreeSet<String>> {
-    if roots.is_empty() {
-        return Ok(BTreeSet::new());
+    roots: &BTreeMap<String, &'static str>,
+) -> Result<BTreeMap<String, &'static str>> {
+    let mut reached = roots.clone();
+    let node_roots: Vec<&str> = roots
+        .iter()
+        .filter_map(|(hash, kind)| (*kind == "node").then_some(hash.as_str()))
+        .collect();
+    if node_roots.is_empty() {
+        return Ok(reached);
     }
-    let roots = serde_json::to_string(roots).map_err(error)?;
-    connection
+    let node_roots = serde_json::to_string(&node_roots).map_err(error)?;
+    let mut statement = connection
         .prepare(
             "WITH RECURSIVE nodes(hash) AS ( \
                SELECT value FROM json_each(?2) \
@@ -205,23 +232,37 @@ pub(super) fn closure(
                  CROSS JOIN timeline_content c ON c.session_id = ?1 AND c.hash = nodes.hash \
                  WHERE c.kind = 'node' AND json_valid(c.body) \
                    AND json_type(c.body, '$.parent') = 'text') \
-             SELECT hash FROM nodes \
-             UNION SELECT json_extract(c.body, '$.response_output') FROM nodes \
+             SELECT hash, 'node' FROM nodes \
+             UNION SELECT json_extract(c.body, '$.response_output'), 'response-output' FROM nodes \
                CROSS JOIN timeline_content c ON c.session_id = ?1 AND c.hash = nodes.hash \
                WHERE c.kind = 'node' AND json_valid(c.body) \
                  AND json_type(c.body, '$.response_output') = 'text'",
         )
-        .map_err(error)?
-        .query_map(params![session, roots], |row| row.get::<_, String>(0))
-        .map_err(error)?
-        .collect::<rusqlite::Result<BTreeSet<_>>>()
-        .map_err(error)
+        .map_err(error)?;
+    let mut rows = statement
+        .query(params![session, node_roots])
+        .map_err(error)?;
+    while let Some(row) = rows.next().map_err(error)? {
+        let hash: String = row.get(0).map_err(error)?;
+        let expected: String = row.get(1).map_err(error)?;
+        let expected = match expected.as_str() {
+            "node" => "node",
+            "response-output" => "response-output",
+            _ => unreachable!("closure emits only node and response-output edges"),
+        };
+        insert_expected(&mut reached, hash, expected)?;
+    }
+    Ok(reached)
 }
 
 /// Fails when `session`'s rows name content the store does not hold or whose
-/// stored body fails hash or JSON integrity checks.
-fn assert_held(connection: &Connection, session: &str, reachable: &BTreeSet<String>) -> Result<()> {
-    let hashes: Vec<&str> = reachable.iter().map(String::as_str).collect();
+/// stored row fails expected-kind, hash, or node-shape integrity checks.
+fn assert_held(
+    connection: &Connection,
+    session: &str,
+    reachable: &BTreeMap<String, &'static str>,
+) -> Result<()> {
+    let hashes: Vec<&str> = reachable.keys().map(String::as_str).collect();
     let mut statement = connection
         .prepare_cached(
             "SELECT j.value, c.kind, c.body \
@@ -241,14 +282,20 @@ fn assert_held(connection: &Connection, session: &str, reachable: &BTreeSet<Stri
                     "Session {session} names content {address}, which the store does not hold"
                 )));
             };
+            let expected = reachable[&address];
+            if kind != expected {
+                return Err(error(format!(
+                    "Session {session} content {address} has kind {kind}, expected {expected}"
+                )));
+            }
             if codec::hash(&kind, &body) != address {
                 return Err(error(format!(
                     "Session {session} content {address} hash mismatch"
                 )));
             }
-            if kind == "node" && serde_json::from_str::<serde_json::Value>(&body).is_err() {
+            if kind == "node" && serde_json::from_str::<codec::Node>(&body).is_err() {
                 return Err(error(format!(
-                    "Session {session} node content {address} is not valid JSON"
+                    "Session {session} node content {address} is not a valid node"
                 )));
             }
         }
@@ -262,9 +309,9 @@ fn assert_held(connection: &Connection, session: &str, reachable: &BTreeSet<Stri
 fn unreached(
     connection: &Connection,
     session: &str,
-    reachable: &BTreeSet<String>,
+    reachable: &BTreeMap<String, &'static str>,
 ) -> Result<Vec<(String, u64)>> {
-    let names = serde_json::to_string(reachable).map_err(error)?;
+    let names = serde_json::to_string(&reachable.keys().collect::<Vec<_>>()).map_err(error)?;
     connection
         .prepare(&format!(
             "SELECT hash, length(CAST(body AS BLOB)) \
@@ -302,15 +349,14 @@ fn unreached(
 pub(super) fn replaced(
     connection: &Connection,
     session: &str,
-    seeds: &BTreeSet<String>,
+    seeds: &BTreeMap<String, &'static str>,
 ) -> Result<Vec<(String, u64)>> {
     let replaced = closure(connection, session, seeds)?;
     let live = reachable(connection, session)?;
-    let orphaned: BTreeSet<String> = replaced.difference(&live).cloned().collect();
     let candidates = unreached(connection, session, &live)?;
     Ok(candidates
         .into_iter()
-        .filter(|(hash, _)| orphaned.contains(hash))
+        .filter(|(hash, _)| replaced.contains_key(hash) && !live.contains_key(hash))
         .collect())
 }
 

@@ -717,6 +717,197 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         drop(connection);
     }
 
+    // Validly hashed targets of the wrong kind must be refused by both `read`
+    // and `vacuum_store` without deleting any content row (including the
+    // original unreferenced target). Covers:
+    // 1. Shared wrong-kind target (`refs.capability_snapshot` -> live `response-output`)
+    // 2. Unshared wrong-kind target (`refs.capability_snapshot` -> unused valid `response-output`)
+    // 3. Child-edge wrong-kind target (`Node.response_output` -> valid `capability-snapshot`)
+    // 4. Array-locator wrong-kind target (`timeline_array_elements.content_ref` -> unused valid `response-output`)
+    {
+        let connection = Connection::open(&database.0).unwrap();
+        let unshared_resp_body = r#"{"modelId":"wrong-kind","endpoint":"e","items":[]}"#;
+        let unshared_resp_hash = content_hash("response-output", unshared_resp_body);
+        connection
+            .execute(
+                "INSERT INTO timeline_content(session_id,hash,kind,body) VALUES ('fork',?1,'response-output',?2)",
+                params![unshared_resp_hash, unshared_resp_body],
+            )
+            .unwrap();
+        let live_resp_hash: String = connection
+            .query_row(
+                "SELECT hash FROM timeline_content WHERE session_id='fork' AND kind='response-output' AND hash!=?1 LIMIT 1",
+                [&unshared_resp_hash],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let cap_hash: String = connection
+            .query_row(
+                "SELECT hash FROM timeline_content WHERE session_id='fork' AND kind='capability-snapshot' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let seq2_body: String = connection
+            .query_row(
+                "SELECT body FROM timeline_events WHERE session_id='fork' AND sequence=2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let snapshot_rows = |conn: &Connection| -> Vec<String> {
+            conn.prepare("SELECT hash || '|' || kind || '|' || body FROM timeline_content WHERE session_id='fork' ORDER BY hash")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let baseline_content = snapshot_rows(&connection);
+
+        for wrong_target in [&live_resp_hash, &unshared_resp_hash] {
+            connection
+                .execute(
+                    "UPDATE timeline_events SET body=json_set(body,'$.record.refs.capability_snapshot',?1) WHERE session_id='fork' AND sequence=2",
+                    [wrong_target],
+                )
+                .unwrap();
+            let err = vacuum_store(database.0.clone()).expect_err(
+                "vacuum must refuse capability_snapshot pointing to wrong content kind",
+            );
+            assert!(
+                err.to_string().contains("expected")
+                    || err.to_string().contains("referenced as both"),
+                "wrong-kind vacuum error: {err}"
+            );
+            assert_eq!(
+                snapshot_rows(&connection),
+                baseline_content,
+                "refused vacuum must leave every content row (including original capability-snapshot) intact"
+            );
+            let db = SqliteStorage::open(database.0.clone()).unwrap();
+            let store = SqliteTimelineStore::new(db.clone());
+            assert!(
+                store.read(&key("fork", "main"), 2..=2).await.is_err(),
+                "read must refuse capability_snapshot pointing to wrong content kind"
+            );
+            store.close().await.unwrap();
+            db.close().await.unwrap();
+        }
+        connection
+            .execute(
+                "UPDATE timeline_events SET body=?1 WHERE session_id='fork' AND sequence=2",
+                [&seq2_body],
+            )
+            .unwrap();
+
+        // Node child-edge wrong kind: re-hashed valid `node` whose `$.response_output`
+        // points to `cap_hash` (`capability-snapshot`).
+        let bad_node_body = serde_json::to_string(&json!({
+            "parent": Value::Null,
+            "message": {"role": "assistant", "content": "bad edge"},
+            "response_output": cap_hash,
+        }))
+        .unwrap();
+        let bad_node_hash = content_hash("node", &bad_node_body);
+        connection
+            .execute(
+                "INSERT INTO timeline_content(session_id,hash,kind,body) VALUES ('fork',?1,'node',?2)",
+                params![bad_node_hash, bad_node_body],
+            )
+            .unwrap();
+        let with_bad_node = snapshot_rows(&connection);
+        connection
+            .execute(
+                "UPDATE timeline_events SET body=json_set(body,'$.record.refs.list',?1,'$.record.refs.length',1) WHERE session_id='fork' AND sequence=2",
+                [&bad_node_hash],
+            )
+            .unwrap();
+        assert!(
+            vacuum_store(database.0.clone()).is_err(),
+            "vacuum must refuse Node.response_output pointing to wrong content kind"
+        );
+        assert_eq!(
+            snapshot_rows(&connection),
+            with_bad_node,
+            "refused vacuum on bad node edge must leave every content row intact"
+        );
+        let db = SqliteStorage::open(database.0.clone()).unwrap();
+        let store = SqliteTimelineStore::new(db.clone());
+        assert!(
+            store.read(&key("fork", "main"), 2..=2).await.is_err(),
+            "read must refuse Node.response_output pointing to wrong content kind"
+        );
+        store.close().await.unwrap();
+        db.close().await.unwrap();
+        connection
+            .execute(
+                "UPDATE timeline_events SET body=?1 WHERE session_id='fork' AND sequence=2",
+                [&seq2_body],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "DELETE FROM timeline_content WHERE session_id='fork' AND hash=?1",
+                [&bad_node_hash],
+            )
+            .unwrap();
+
+        // Array-locator wrong kind: point element 0's `content_ref` to `unshared_resp_hash`.
+        let orig_elem_ref: String = connection
+            .query_row(
+                "SELECT content_ref FROM timeline_array_elements WHERE session_id='fork' AND element_index=0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE timeline_array_elements SET content_ref=?1 WHERE session_id='fork' AND element_index=0",
+                [&unshared_resp_hash],
+            )
+            .unwrap();
+        assert!(
+            vacuum_store(database.0.clone()).is_err(),
+            "vacuum must refuse array locator pointing to wrong content kind"
+        );
+        assert_eq!(
+            snapshot_rows(&connection),
+            baseline_content,
+            "refused vacuum on bad array locator must leave every content row intact"
+        );
+        let db = SqliteStorage::open(database.0.clone()).unwrap();
+        let store = SqliteTimelineStore::new(db.clone());
+        assert!(
+            store.read(&key("fork", "main"), 3..=3).await.is_err(),
+            "read must refuse array locator pointing to wrong content kind"
+        );
+        store.close().await.unwrap();
+        db.close().await.unwrap();
+        connection
+            .execute(
+                "UPDATE timeline_array_elements SET content_ref=?1 WHERE session_id='fork' AND element_index=0",
+                [&orig_elem_ref],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "DELETE FROM timeline_content WHERE session_id='fork' AND hash=?1",
+                [&unshared_resp_hash],
+            )
+            .unwrap();
+        drop(connection);
+
+        // Restoring original references leaves the store healthy and readable.
+        assert_eq!(vacuum_store(database.0.clone()).unwrap().reclaimed.rows, 0);
+        let db = SqliteStorage::open(database.0.clone()).unwrap();
+        let store = SqliteTimelineStore::new(db.clone());
+        let restored = store.read(&key("fork", "main"), 1..=3).await.unwrap();
+        assert_eq!(restored[1].event, original[1].event);
+        store.close().await.unwrap();
+        db.close().await.unwrap();
+    }
+
     // Dual-present corruption (both reference and inline field) must be refused
     // by both `read` and `query`.
     for (sequence, sql) in [

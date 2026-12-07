@@ -4080,7 +4080,7 @@ impl SqliteTimelineStore {
         let (references, arrays) = fork_references(&self.db, source, at).await?;
         let content: Vec<String> = content_closure(&self.db, source, references)
             .await?
-            .into_iter()
+            .into_keys()
             .collect();
         let (source, fork, config) = (source.to_owned(), fork.to_owned(), config.to_owned());
         let reset = fork.clone();
@@ -4707,13 +4707,14 @@ fn drop_fork_rows(connection: &mut Connection, fork: &str) -> Result<bool> {
 }
 
 /// The content rows the events of `source`'s `main` through `at` reference,
-/// parsed in bounded holds on read connections.
+/// paired with each edge's expected kind, parsed in bounded holds on read
+/// connections.
 async fn fork_references(
     db: &Arc<SqliteStorage>,
     source: &str,
     at: u64,
-) -> Result<(BTreeSet<String>, BTreeMap<String, u64>)> {
-    let mut references = BTreeSet::new();
+) -> Result<(BTreeMap<String, &'static str>, BTreeMap<String, u64>)> {
+    let mut references = BTreeMap::new();
     let mut arrays = BTreeMap::new();
     let mut after = 0;
     loop {
@@ -4762,7 +4763,9 @@ async fn fork_references(
                     super::reclaim::array_element_refs_chunk(connection, &session, &id, after, end)
                 })
                 .await?;
-            references.extend(hashes);
+            for hash in hashes {
+                super::reclaim::insert_expected(&mut references, hash, "array-element")?;
+            }
             after = end;
         }
     }
@@ -4774,8 +4777,8 @@ async fn fork_references(
 async fn content_closure(
     db: &Arc<SqliteStorage>,
     source: &str,
-    roots: BTreeSet<String>,
-) -> Result<BTreeSet<String>> {
+    roots: BTreeMap<String, &'static str>,
+) -> Result<BTreeMap<String, &'static str>> {
     if roots.is_empty() {
         return Ok(roots);
     }

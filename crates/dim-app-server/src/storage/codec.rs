@@ -179,30 +179,37 @@ impl<'de> Deserialize<'de> for Refs {
 }
 
 impl Refs {
-    /// The content rows these references name directly; a list names its
-    /// last node, which reaches the others.
-    fn hashes(&self) -> Vec<&str> {
-        let (messages, tools, system, capability_snapshot) = match self {
-            Refs::Messages(refs) => (
-                refs.messages.iter().collect(),
-                &refs.tools,
-                &refs.system,
-                &None,
-            ),
-            Refs::List(refs) => (
-                refs.list.iter().collect::<Vec<_>>(),
-                &refs.tools,
-                &refs.system,
-                &refs.capability_snapshot,
-            ),
-        };
-        messages
-            .into_iter()
-            .chain(tools)
-            .chain(system)
-            .chain(capability_snapshot)
-            .map(String::as_str)
-            .collect()
+    /// The content rows these references name directly, paired with each edge's
+    /// expected `timeline_content.kind`; a list names its last node, which
+    /// reaches the others.
+    fn hashes(&self) -> Vec<(&'static str, &str)> {
+        let mut out = Vec::new();
+        match self {
+            Refs::Messages(refs) => {
+                out.extend(refs.messages.iter().map(|h| ("message", h.as_str())));
+                if let Some(h) = &refs.tools {
+                    out.push(("tools", h.as_str()));
+                }
+                if let Some(h) = &refs.system {
+                    out.push(("system", h.as_str()));
+                }
+            }
+            Refs::List(refs) => {
+                if let Some(h) = &refs.list {
+                    out.push(("node", h.as_str()));
+                }
+                if let Some(h) = &refs.tools {
+                    out.push(("tools", h.as_str()));
+                }
+                if let Some(h) = &refs.system {
+                    out.push(("system", h.as_str()));
+                }
+                if let Some(h) = &refs.capability_snapshot {
+                    out.push(("capability-snapshot", h.as_str()));
+                }
+            }
+        }
+        out
     }
 }
 fn is_model_content(event: &Value) -> bool {
@@ -303,12 +310,13 @@ impl WireEvent {
             None => Err(error("event request references do not match event kind")),
         }
     }
-    /// The content rows this event and its before trace reference directly.
-    pub(super) fn references(&self) -> impl Iterator<Item = &str> {
+    /// The content rows this event and its before trace reference directly,
+    /// paired with each edge's expected `timeline_content.kind`.
+    pub(super) fn references(&self) -> impl Iterator<Item = (&'static str, &str)> {
         self.parts().flat_map(|(_, refs, _, response_output)| {
             refs.into_iter()
                 .flat_map(Refs::hashes)
-                .chain(response_output)
+                .chain(response_output.map(|hash| ("response-output", hash)))
         })
     }
 
