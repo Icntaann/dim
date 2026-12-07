@@ -868,8 +868,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc kembali · ↑↓ PgUp PgDn gulir · Home/End lompat"
         }
-        "Not the saved ZIP · the email purpose affects the email text only" => {
-            "Bukan ZIP yang disimpan · tujuan email hanya memengaruhi teks email"
+        "Email text only · the purpose choice does not change the saved ZIP" => {
+            "Hanya teks email · pilihan tujuan tidak mengubah ZIP yang disimpan"
         }
         "[x] Sensitive values are redacted" => "[x] Nilai sensitif telah disamarkan",
         "[ ] Sensitive values are not redacted" => "[ ] Nilai sensitif tidak disamarkan",

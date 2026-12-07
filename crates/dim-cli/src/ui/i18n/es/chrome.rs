@@ -896,8 +896,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc volver · ↑↓ PgUp PgDn desplazar · Home/End saltar"
         }
-        "Not the saved ZIP · the email purpose affects the email text only" => {
-            "No es el ZIP guardado · la finalidad del correo afecta solo al texto del correo"
+        "Email text only · the purpose choice does not change the saved ZIP" => {
+            "Solo el texto del correo · la finalidad no cambia el ZIP guardado"
         }
         "[x] Sensitive values are redacted" => "[x] Los valores sensibles están ocultos",
         "[ ] Sensitive values are not redacted" => "[ ] Los valores sensibles no están ocultos",

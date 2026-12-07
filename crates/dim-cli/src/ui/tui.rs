@@ -27682,7 +27682,7 @@ mod tests {
         )));
         assert!(
             screen.contains(t(
-                "Not the saved ZIP · the email purpose affects the email text only"
+                "Email text only · the purpose choice does not change the saved ZIP"
             )),
             "{screen}"
         );
@@ -27705,11 +27705,16 @@ mod tests {
                 panic!("expected report panel")
             };
             let narrow = report.render(32, 34, &app.palette).join("\n");
-            // Front-loaded labels keep the distinction visible even when the
-            // rows ellipsize at 32 columns: which action opens a draft, and
-            // that the purpose choice does not affect the saved ZIP.
+            // Front-loaded labels keep the positive email-only meaning and
+            // the draft distinction visible even when the rows ellipsize at
+            // 32 columns.
             assert!(narrow.contains(t("Open an email draft")), "{narrow}");
-            assert!(narrow.contains(t("Not the saved ZIP")), "{narrow}");
+            assert!(narrow.contains(t("Email text only")), "{narrow}");
+            // The same positive meaning in a translated view.
+            crate::ui::i18n::set(crate::locale::Locale::ZhCn);
+            let narrow_zh = report.render(32, 34, &app.palette).join("\n");
+            crate::ui::i18n::set(crate::locale::Locale::En);
+            assert!(narrow_zh.contains("只影响邮件正文"), "{narrow_zh}");
         }
         press(&mut app, KeyCode::Char(' '));
         assert!(matches!(

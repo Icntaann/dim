@@ -599,7 +599,7 @@ impl Panel {
             controls.push(Conversation);
         }
         controls.extend([
-            Header("Not the saved ZIP · the email purpose affects the email text only"),
+            Header("Email text only · the purpose choice does not change the saved ZIP"),
             Scope(MailScope::ReportOnly),
             Scope(MailScope::InternalRegression),
             GenerateSave,

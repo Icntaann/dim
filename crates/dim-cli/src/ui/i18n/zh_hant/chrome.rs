@@ -788,8 +788,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "This report contains error diagnostics only; session text is unavailable." => {
             "報告只含錯誤診斷資訊；無法讀取工作階段內容。"
         }
-        "Not the saved ZIP · the email purpose affects the email text only" => {
-            "不改變儲存的 ZIP · 郵件用途只影響郵件正文"
+        "Email text only · the purpose choice does not change the saved ZIP" => {
+            "只影響郵件正文 · 用途選擇不改變儲存的 ZIP"
         }
         "[x] Sensitive values are redacted" => "[x] 資訊已遮蔽",
         "[ ] Sensitive values are not redacted" => "[ ] 資訊未遮蔽，可能包含敏感內容",

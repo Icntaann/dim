@@ -524,8 +524,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Generate report" => "生成报告",
         "Refresh report plan" => "更新报告预览",
         "Prepare report again" => "重新准备报告",
-        "Not the saved ZIP · the email purpose affects the email text only" => {
-            "不改变保存的 ZIP · 邮件用途只影响邮件正文"
+        "Email text only · the purpose choice does not change the saved ZIP" => {
+            "只影响邮件正文 · 用途选择不改变保存的 ZIP"
         }
         "[x] Sensitive values are redacted" => "[x] 信息已脱敏",
         "[ ] Sensitive values are not redacted" => "[ ] 信息未脱敏，可能包含敏感内容",

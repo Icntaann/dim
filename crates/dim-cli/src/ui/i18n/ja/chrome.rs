@@ -850,8 +850,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc 戻る · ↑↓ PgUp PgDn スクロール · Home/End 移動"
         }
-        "Not the saved ZIP · the email purpose affects the email text only" => {
-            "保存する ZIP は対象外 · メールの用途はメール文にのみ反映"
+        "Email text only · the purpose choice does not change the saved ZIP" => {
+            "メール文のみ · 用途の選択は保存する ZIP を変更しません"
         }
         "[x] Sensitive values are redacted" => "[x] 機密値は秘匿済みです",
         "[ ] Sensitive values are not redacted" => "[ ] 機密値は秘匿されていません",
