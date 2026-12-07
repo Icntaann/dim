@@ -719,7 +719,14 @@ impl Panel {
         let choice = self.generated.is_none()
             && matches!(
                 self.draft_controls().get(self.focus),
-                Some(DraftControl::Redact | DraftControl::Conversation | DraftControl::Scope(_))
+                Some(
+                    DraftControl::Redact
+                        | DraftControl::Conversation
+                        | DraftControl::OmitTimeline
+                        | DraftControl::OmitErrorCodes
+                        | DraftControl::OmitCorrelationIds
+                        | DraftControl::Scope(_)
+                )
             );
         let controls = self.controls();
         let visible = controls.len().min((height / 2).max(1));
@@ -855,7 +862,7 @@ impl Panel {
                 }
                 Some(Target::Error(_)) => {
                     let text = t(
-                        "Includes app version, system info, and provider error details. No chat text.",
+                        "Includes app version, system info, provider errors, and recent activity when available. No chat text.",
                     );
                     if self.expired && self.busy.is_none() {
                         format!(

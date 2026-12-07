@@ -877,8 +877,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "アプリのバージョン、システム情報、セッション診断を含みます。最近のアクティビティは取得できた場合に含まれます。"
         }
-        "Includes app version, system info, and provider error details. No chat text." => {
-            "アプリのバージョン、システム情報、プロバイダーのエラー詳細を含みます。チャット文は含みません。"
+        "Includes app version, system info, provider errors, and recent activity when available. No chat text." => {
+            "アプリのバージョン、システム情報、プロバイダーのエラー詳細、および取得できた場合の最近のアクティビティを含みます。チャット文は含みません。"
         }
         "No chat text is included; without it the team may be unable to debug the bug." => {
             "チャット文は含みません。含めない場合、チームが原因を特定できない可能性があります。"
@@ -927,9 +927,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened GitHub issue draft" => "GitHub Issue の下書きを開きました",
         "Options" => "オプション",
         "Options must fit within 1 KiB" => "オプションは 1 KiB 以内に収めてください",
-        "Options · for example: omit timeline, keep error codes" => {
-            "オプション · 例：omit timeline, keep error codes"
-        }
         "Prepare report again" => "レポートを再準備",
         "Preparing report…" => "レポートを準備しています…",
         "Prompt saved; applies to new Sessions" => {

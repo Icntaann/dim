@@ -855,8 +855,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "앱 버전, 시스템 정보, 세션 진단 정보를 포함합니다. 최근 활동은 캡처된 경우에 포함됩니다."
         }
-        "Includes app version, system info, and provider error details. No chat text." => {
-            "앱 버전, 시스템 정보, 공급자 오류 세부 정보를 포함합니다. 채팅 내용은 없습니다."
+        "Includes app version, system info, provider errors, and recent activity when available. No chat text." => {
+            "앱 버전, 시스템 정보, 공급자 오류 세부 정보, 그리고 캡처된 경우 최근 활동을 포함합니다. 채팅 내용은 없습니다."
         }
         "No chat text is included; without it the team may be unable to debug the bug." => {
             "채팅 내용은 포함되지 않습니다. 포함하지 않으면 팀이 원인을 파악하기 어려울 수 있습니다."
@@ -899,9 +899,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened GitHub issue draft" => "GitHub 이슈 초안을 열었습니다",
         "Options" => "옵션",
         "Options must fit within 1 KiB" => "옵션은 1 KiB를 넘을 수 없습니다",
-        "Options · for example: omit timeline, keep error codes" => {
-            "옵션 · 예: omit timeline, keep error codes"
-        }
         "Prepare report again" => "보고서 다시 준비",
         "Preparing report…" => "보고서를 준비하는 중…",
         "Prompt saved; applies to new Sessions" => "프롬프트를 저장했습니다. 새 세션에 적용됩니다",

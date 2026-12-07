@@ -897,8 +897,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "Berisi versi aplikasi, info sistem, diagnostik sesi, dan aktivitas terbaru jika tersedia."
         }
-        "Includes app version, system info, and provider error details. No chat text." => {
-            "Berisi versi aplikasi, info sistem, dan detail galat penyedia. Tanpa teks obrolan."
+        "Includes app version, system info, provider errors, and recent activity when available. No chat text." => {
+            "Berisi versi aplikasi, info sistem, detail galat penyedia, dan aktivitas terbaru jika tersedia. Tanpa teks obrolan."
         }
         "No chat text is included; without it the team may be unable to debug the bug." => {
             "Tidak ada teks obrolan; tanpanya tim mungkin tidak bisa menganalisis galatnya."
@@ -947,9 +947,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened GitHub issue draft" => "Draf issue GitHub dibuka",
         "Options" => "Opsi",
         "Options must fit within 1 KiB" => "Opsi harus muat dalam 1 KiB",
-        "Options · for example: omit timeline, keep error codes" => {
-            "Opsi · misalnya: omit timeline, keep error codes"
-        }
         "Prepare report again" => "Siapkan laporan lagi",
         "Preparing report…" => "Menyiapkan laporan…",
         "Prompt saved; applies to new Sessions" => "Prompt disimpan; berlaku untuk Sesi baru",

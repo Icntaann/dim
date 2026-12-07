@@ -549,8 +549,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "包含应用版本、系统信息和会话诊断信息，以及可用的最近活动记录。"
         }
-        "Includes app version, system info, and provider error details. No chat text." => {
-            "包含应用版本、系统信息和接口错误详情；不包含聊天内容。"
+        "Includes app version, system info, provider errors, and recent activity when available. No chat text." => {
+            "包含应用版本、系统信息、接口错误详情，以及可用的最近活动记录；不包含聊天内容。"
         }
         "No chat text is included; without it the team may be unable to debug the bug." => {
             "不包含聊天内容；未包含近期对话时，团队可能无法排查问题。"
@@ -576,9 +576,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "最近活动记录 · 没有会话记录，仅包含错误信息"
         }
         "Some options were unsupported." => "部分说明未能应用。",
-        "Options · for example: omit timeline, keep error codes" => {
-            "补充说明（可选）· 例如：不要时间线，保留错误码"
-        }
         "Options must fit within 1 KiB" => "补充说明不得超过 1 KiB",
         "Enter apply · Esc back" => "Enter 应用 · Esc 返回",
         "Save ZIP" => "保存 ZIP",

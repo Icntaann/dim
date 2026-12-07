@@ -813,8 +813,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "包含應用程式版本、系統資訊和工作階段診斷資訊，以及可用的最近活動記錄。"
         }
-        "Includes app version, system info, and provider error details. No chat text." => {
-            "包含應用程式版本、系統資訊和介面錯誤詳情；不包含聊天內容。"
+        "Includes app version, system info, provider errors, and recent activity when available. No chat text." => {
+            "包含應用程式版本、系統資訊、介面錯誤詳情，以及可用的最近活動記錄；不包含聊天內容。"
         }
         "No chat text is included; without it the team may be unable to debug the bug." => {
             "不包含聊天內容；未包含近期對話時，團隊可能無法排查問題。"
@@ -857,9 +857,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened GitHub issue draft" => "已開啟 GitHub Issue 草稿",
         "Options" => "補充說明（選填）",
         "Options must fit within 1 KiB" => "補充說明不得超過 1 KiB",
-        "Options · for example: omit timeline, keep error codes" => {
-            "補充說明（選填）· 例如：不要時間線，保留錯誤碼"
-        }
         "Prepare report again" => "重新準備報告",
         "Preparing report…" => "正在準備報告…",
         "Prompt saved; applies to new Sessions" => "提示詞已儲存；對新工作階段生效",

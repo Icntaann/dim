@@ -27239,7 +27239,7 @@ mod tests {
             };
             let screen = report.render(110, 20, &app.palette).join("\n");
             assert!(screen.contains(t(
-                "Includes app version, system info, and provider error details. No chat text."
+                "Includes app version, system info, provider errors, and recent activity when available. No chat text."
             )));
             assert!(!screen.contains(t("[ ] Include chat context"),));
             assert!(!screen.contains(t(
@@ -27539,6 +27539,73 @@ mod tests {
     }
 
     #[test]
+    fn report_omit_toggles_send_directives_and_update_the_preview() {
+        use crate::report::{Action, Reply, Request};
+
+        let (mut app, sent, _home) = asked();
+        app.session_id = "s1".into();
+        let panel = open_test_report(&mut app);
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Prepared(Some("s1".into()), prepared_report("r1", "p1")),
+        });
+        let plan_assert = |sent: &std::rc::Rc<std::cell::RefCell<Vec<Command>>>, expected: &str| {
+            assert!(matches!(
+                sent.borrow().last(),
+                Some(Command::Report(Request {
+                    action: Action::Plan { instructions, .. },
+                    ..
+                })) if instructions == expected
+            ));
+        };
+        // Omit recent activity: two Downs from the Preview row reach the
+        // OmitTimeline toggle.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        plan_assert(&sent, "omit timeline");
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Plan(prepared_report("r1", "p2").plan),
+        });
+        // Omit error codes keeps the earlier directive.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        plan_assert(&sent, "omit timeline, omit error codes");
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Plan(prepared_report("r1", "p3").plan),
+        });
+        // Omit correlation IDs composes all three directives.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        plan_assert(
+            &sent,
+            "omit timeline, omit error codes, omit correlation ids",
+        );
+        let mut plan = prepared_report("r1", "p4").plan;
+        plan.evidence.timeline = None;
+        plan.evidence.unavailable = Some(crate::report::EvidenceUnavailable::Omitted);
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Plan(plan),
+        });
+        let Some(Prompt::Report(report)) = &app.prompt else {
+            panic!("expected report panel")
+        };
+        assert!(
+            report
+                .render(110, 20, &app.palette)
+                .join("\n")
+                .contains(t("Recent activity · not included in the report"))
+        );
+        // Untoggling one switch keeps the remaining directives.
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        plan_assert(&sent, "omit timeline, omit correlation ids");
+    }
+
+    #[test]
     fn report_first_prepare_failure_keeps_its_reason_without_calling_it_expired() {
         use crate::report::Reply;
 
@@ -27631,6 +27698,21 @@ mod tests {
             panel,
             reply: Reply::Plan(prepared_report("r1", "p2").plan),
         });
+        // At 32 columns the email-purpose header and both generate actions
+        // stay inside the visible control window before anything is pressed.
+        {
+            let Some(Prompt::Report(report)) = &app.prompt else {
+                panic!("expected report panel")
+            };
+            let narrow = report.render(32, 34, &app.palette).join("\n");
+            // The rows may ellipsize at 32 columns, but the purpose header
+            // and both generate actions must stay visible before activation.
+            assert!(narrow.contains(t("Email purpose")), "{narrow}");
+            assert!(
+                narrow.matches(t("Generate report")).count() >= 2,
+                "{narrow}"
+            );
+        }
         press(&mut app, KeyCode::Char(' '));
         assert!(matches!(
             sent.borrow().last(),

@@ -923,8 +923,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "Enthält App-Version, Systeminfos und Sitzungsdiagnosen; letzte Aktivität, wenn verfügbar."
         }
-        "Includes app version, system info, and provider error details. No chat text." => {
-            "Enthält App-Version, Systeminfos und Anbieter-Fehlerdetails. Kein Chattext."
+        "Includes app version, system info, provider errors, and recent activity when available. No chat text." => {
+            "Enthält App-Version, Systeminfos, Anbieter-Fehlerdetails und letzte Aktivität, wenn verfügbar. Kein Chattext."
         }
         "No chat text is included; without it the team may be unable to debug the bug." => {
             "Kein Chattext enthalten; ohne ihn kann das Team den Fehler womöglich nicht analysieren."
@@ -973,9 +973,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened GitHub issue draft" => "GitHub-Issue-Entwurf geöffnet",
         "Options" => "Optionen",
         "Options must fit within 1 KiB" => "Optionen dürfen höchstens 1 KiB groß sein",
-        "Options · for example: omit timeline, keep error codes" => {
-            "Optionen · zum Beispiel: Zeitleiste auslassen, Fehlercodes behalten"
-        }
         "Prepare report again" => "Bericht erneut vorbereiten",
         "Preparing report…" => "Bericht wird vorbereitet…",
         "Prompt saved; applies to new Sessions" => "Prompt gespeichert; gilt für neue Sessions",
