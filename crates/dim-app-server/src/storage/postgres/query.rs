@@ -266,14 +266,12 @@ impl<'a> Bindings<'a> {
             QueryFilter::Compare {
                 left: QueryOperand::Field { path },
                 comparison,
-                right:
-                    QueryOperand::Outer { path: outer_path } | QueryOperand::Root { path: outer_path },
+                right: QueryOperand::Outer { path: other } | QueryOperand::Root { path: other },
             } if outer.is_some() => {
-                self.correlated_comparison(alias, path, *comparison, outer.unwrap(), outer_path)
+                self.correlated_comparison(alias, path, *comparison, outer.unwrap(), other)
             }
             QueryFilter::Compare {
-                left:
-                    QueryOperand::Outer { path: outer_path } | QueryOperand::Root { path: outer_path },
+                left: QueryOperand::Outer { path: other } | QueryOperand::Root { path: other },
                 comparison,
                 right: QueryOperand::Field { path },
             } if outer.is_some() => self.correlated_comparison(
@@ -281,7 +279,7 @@ impl<'a> Bindings<'a> {
                 path,
                 flip_cmp(*comparison),
                 outer.unwrap(),
-                outer_path,
+                other,
             ),
             QueryFilter::In {
                 value: QueryOperand::Field { path },

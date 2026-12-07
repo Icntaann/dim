@@ -3975,8 +3975,7 @@ async fn coalesced_same_round_output_deltas_preserve_splits_identities_tails_and
 }
 
 #[tokio::test]
-async fn text_candidate_terms_match_across_sqlite_and_memory_for_alphanumeric_punctuation_and_fallback()
- {
+async fn text_candidate_terms_match_across_stores_for_alphanumeric_punctuation_and_fallback() {
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let sqlite = SqliteTimelineStore::new(db.clone());
