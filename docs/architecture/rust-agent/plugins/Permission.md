@@ -94,16 +94,17 @@ file-scope fallback, and one without HostPlatform keeps the fallback for relativ
 targets. Neither is an injected dependency, so their absence does not gate the
 part.
 
-For an unpinned call (`Permission::check`, `decide`, `Approval::admit`), `S:ToolRegistry` is looked up when
-the call is decided: it classifies the call's name by the ownership of its MCP identity among the current
-declared tools (above), so one handler derives the legacy minted spelling a rule may carry while two or more
-share the identity and derive no grant. Without it the exact spelling alone matches, as it does for a name
-nothing registered; a grant in the former opaque shape never matches by name, with or without a registry, while
-a deny still matches the literal name.
+For an unpinned call (`Permission::check`, `decide`, `Approval::admit`), `B:ToolBinding` is looked up when
+the call is decided: it classifies the call's name by the current holders of its MCP identity and by this
+branch's record of that identity's original holder (above), so one handler the record names derives the legacy
+minted spelling a rule may carry, while two or more holders, or a holder the record does not name, derive no
+grant. While the chain records no holder for the identity, its one current declaration decides; a second
+declaration still makes it ambiguous, and once the first declaration is recorded the record decides. Without
+the binding the exact spelling alone matches, as it does for a name nothing registered; a grant in the former
+opaque shape never matches by name, with or without a binding, while a deny still matches the literal name.
 The admission of a call the executor has pinned a contribution for takes the classification from the
-declarations its request bound instead — the tools it declared and the source sets it pinned that the registry
-still offers — and the initial decision, a pending approval's re-checks and the retries all use it without
-consulting the registry again.
+declarations its request bound instead — the tools it declared and the source sets it pinned — and the initial
+decision, a pending approval's re-checks and the retries all use it without consulting the registry again.
 
 ### Tool advice
 
