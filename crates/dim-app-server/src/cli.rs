@@ -265,7 +265,7 @@ pub fn run_with(
             .build()?;
         let sessions = runtime.block_on(async {
             let pg =
-                crate::storage::PostgresStorage::open_url_file(std::path::Path::new(&url_file))
+                crate::storage::PostgresStorage::prepare_url_file(std::path::Path::new(&url_file))
                     .await?;
             crate::storage::postgres::import::import_postgres(std::path::Path::new(database), &pg)
                 .await

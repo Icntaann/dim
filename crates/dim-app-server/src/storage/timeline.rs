@@ -3330,6 +3330,7 @@ fn create_session(
         parent: None,
         branch_point: None,
         create_anchor: None,
+        title: None,
     };
     insert_branch(connection, session, &info)?;
     super::catalog::create(connection, session)?;
@@ -3390,12 +3391,17 @@ fn transaction<'a>(
                     .map_err(error)?;
             }
             let mut outputs = BTreeMap::new();
+            let mut tails = super::text::TextTails::default();
             batches
                 .iter()
                 .zip(&prepared.lists)
                 .try_for_each(|(batch, lists)| {
-                    write_batch(&tx, batch, lists, default, &mut outputs)
-                })
+                    write_batch(&tx, batch, lists, default, &mut outputs, &mut tails)
+                })?;
+            for (branch, output) in &mut outputs {
+                flush_output(&tx, session, branch, output)?;
+            }
+            tails.flush(&tx, session)
         });
         match written {
         Ok(()) => tx.commit().map_err(|failure| {
@@ -3468,11 +3474,87 @@ fn sql_sequence(value: u64) -> Result<i64> {
 fn sequence_value(value: i64) -> Result<u64> {
     u64::try_from(value).map_err(|_| error("invalid Timeline sequence"))
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputDirty {
+    Clean,
+    Insert,
+    Update,
+}
+
 struct OutputRow {
     sequence: u64,
+    last_sequence: u64,
     kind: String,
+    flags: (bool, bool),
     bytes: usize,
+    dirty: OutputDirty,
     row: Row,
+}
+
+fn json_len<T: Serialize>(value: &T) -> Result<usize> {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value).map_err(error)?;
+    Ok(counter.0)
+}
+
+fn flush_output(
+    connection: &Connection,
+    session: &str,
+    branch: &str,
+    output: &mut OutputRow,
+) -> Result<()> {
+    match output.dirty {
+        OutputDirty::Clean => return Ok(()),
+        OutputDirty::Insert => {
+            let body = serde_json::to_string(&output.row).map_err(error)?;
+            debug_assert_eq!(body.len(), output.bytes);
+            connection
+                .prepare_cached(
+                    "INSERT INTO timeline_events VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)",
+                )
+                .map_err(error)?
+                .execute(params![
+                    session,
+                    branch,
+                    sql_sequence(output.sequence)?,
+                    sql_sequence(output.last_sequence)?,
+                    output.kind,
+                    body,
+                    i64::from(output.flags.0),
+                    i64::from(output.flags.1),
+                ])
+                .map_err(error)?;
+        }
+        OutputDirty::Update => {
+            let body = serde_json::to_string(&output.row).map_err(error)?;
+            debug_assert_eq!(body.len(), output.bytes);
+            connection
+                .prepare_cached(
+                    "UPDATE timeline_events SET last_sequence = ?3, body = ?4 WHERE session_id = ?1 AND branch_id = ?2 AND sequence = ?5",
+                )
+                .map_err(error)?
+                .execute(params![
+                    session,
+                    branch,
+                    sql_sequence(output.last_sequence)?,
+                    body,
+                    sql_sequence(output.sequence)?,
+                ])
+                .map_err(error)?;
+        }
+    }
+    output.dirty = OutputDirty::Clean;
+    Ok(())
 }
 
 /// Writes `batch`, with `lists` the prepared lists of each of its records.
@@ -3482,6 +3564,7 @@ fn write_batch(
     lists: &[Vec<Option<ListReferences>>],
     default: &str,
     outputs: &mut BTreeMap<String, OutputRow>,
+    tails: &mut super::text::TextTails,
 ) -> Result<()> {
     #[cfg(test)]
     if let Some(fault) = batch.fault {
@@ -3496,72 +3579,117 @@ fn write_batch(
         let mut wire = codec::encode(record, lists.iter().cloned())?;
         let kind = record.event.kind.key();
         if !output_row(kind) {
-            super::text::event(
+            super::text::write_event(
                 connection,
                 &batch.key.session_id,
                 &batch.key.branch_id,
                 sequence,
                 &wire.event,
+                tails,
             )?;
         }
         wire.externalize_arrays(connection, &batch.key.session_id)?;
         match &record.event.kind {
             EventKind::Text(data) | EventKind::Thinking(data) => {
                 if !outputs.contains_key(&batch.key.branch_id) {
-                    let previous: Option<(u64, String, String)> = connection.prepare_cached("SELECT sequence, kind, body FROM timeline_events WHERE session_id = ?1 AND branch_id = ?2 ORDER BY sequence DESC LIMIT 1").map_err(error)?.query_row(params![batch.key.session_id, batch.key.branch_id], |row| Ok((read_sequence(row, 0)?, row.get(1)?, row.get(2)?))).optional().map_err(error)?;
-                    if let Some((sequence, previous_kind, body)) = previous
+                    let previous: Option<(u64, u64, String, String, i64, i64)> = connection
+                        .prepare_cached("SELECT sequence, last_sequence, kind, body, context_render, context_state FROM timeline_events WHERE session_id = ?1 AND branch_id = ?2 ORDER BY sequence DESC LIMIT 1")
+                        .map_err(error)?
+                        .query_row(params![batch.key.session_id, batch.key.branch_id], |row| {
+                            Ok((
+                                read_sequence(row, 0)?,
+                                read_sequence(row, 1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                            ))
+                        })
+                        .optional()
+                        .map_err(error)?;
+                    if let Some((sequence, last_sequence, previous_kind, body, render, state)) =
+                        previous
                         && previous_kind == kind
                         && body.len() < 4096
                     {
+                        let row: Row = serde_json::from_str(&body).map_err(error)?;
+                        let bytes = json_len(&row)?;
                         outputs.insert(
                             batch.key.branch_id.clone(),
                             OutputRow {
                                 sequence,
+                                last_sequence,
                                 kind: previous_kind,
-                                bytes: body.len(),
-                                row: serde_json::from_str(&body).map_err(error)?,
+                                flags: (render != 0, state != 0),
+                                bytes,
+                                dirty: OutputDirty::Clean,
+                                row,
                             },
                         );
                     }
                 }
+                let merge_sequence = outputs.get(&batch.key.branch_id).and_then(|previous| {
+                    let Row::Output {
+                        turn_id,
+                        request_id,
+                        started_at,
+                        ..
+                    } = &previous.row
+                    else {
+                        return None;
+                    };
+                    (previous.kind == kind
+                        && previous.bytes < 4096
+                        && *turn_id == data.turn_id
+                        && *request_id == data.request_id
+                        && record.event.create_at.saturating_sub(*started_at) < 1000)
+                        .then_some(previous.sequence)
+                });
+                let physical = merge_sequence.unwrap_or(sequence);
+                super::text::write_event(
+                    connection,
+                    &batch.key.session_id,
+                    &batch.key.branch_id,
+                    physical,
+                    &wire.event,
+                    tails,
+                )?;
                 let output_data = wire.event["data"]
                     .as_object_mut()
                     .ok_or_else(|| error("output data is missing in event encoding"))?;
                 output_data.remove("turn_id");
                 output_data.remove("request_id");
-                if let Some(previous) = outputs.get_mut(&batch.key.branch_id)
-                    && previous.kind == kind
-                    && previous.bytes < 4096
-                    && let Row::Output {
-                        turn_id,
-                        request_id,
-                        started_at,
-                        records,
-                    } = &mut previous.row
-                    && *turn_id == data.turn_id
-                    && *request_id == data.request_id
-                    && record.event.create_at.saturating_sub(*started_at) < 1000
-                {
+                super::identities::insert(
+                    connection,
+                    &batch.key.session_id,
+                    &batch.key.branch_id,
+                    physical,
+                    &record.event.id,
+                    sequence,
+                )?;
+                if merge_sequence.is_some() {
+                    let previous = outputs
+                        .get_mut(&batch.key.branch_id)
+                        .expect("merge target exists");
+                    let added = 1 + json_len(&wire)?;
+                    let Row::Output { records, .. } = &mut previous.row else {
+                        unreachable!("output cache holds output rows")
+                    };
                     records.push(wire);
-                    let body = serde_json::to_string(&previous.row).map_err(error)?;
-                    connection.prepare_cached("UPDATE timeline_events SET last_sequence = ?3, body = ?4 WHERE session_id = ?1 AND branch_id = ?2 AND sequence = ?5").map_err(error)?.execute(params![batch.key.session_id, batch.key.branch_id, sql_sequence(sequence)?, body, sql_sequence(previous.sequence)?]).map_err(error)?;
-                    super::text::event(
-                        connection,
-                        &batch.key.session_id,
-                        &batch.key.branch_id,
-                        previous.sequence,
-                        &serde_json::to_value(&record.event).map_err(error)?,
-                    )?;
-                    super::identities::insert(
-                        connection,
-                        &batch.key.session_id,
-                        &batch.key.branch_id,
-                        previous.sequence,
-                        &record.event.id,
-                        sequence,
-                    )?;
-                    previous.bytes = body.len();
+                    previous.last_sequence = sequence;
+                    previous.bytes += added;
+                    if previous.dirty == OutputDirty::Clean {
+                        previous.dirty = OutputDirty::Update;
+                    }
                     continue;
+                }
+                if let Some(mut previous) = outputs.remove(&batch.key.branch_id) {
+                    flush_output(
+                        connection,
+                        &batch.key.session_id,
+                        &batch.key.branch_id,
+                        &mut previous,
+                    )?;
                 }
                 let row = Row::Output {
                     turn_id: data.turn_id.clone(),
@@ -3569,41 +3697,29 @@ fn write_batch(
                     started_at: record.event.create_at,
                     records: vec![wire],
                 };
-                let bytes = insert_event(
-                    connection,
-                    &batch.key,
-                    sequence,
-                    kind,
-                    record.event.context_flags(),
-                    &row,
-                )?;
-                super::text::event(
-                    connection,
-                    &batch.key.session_id,
-                    &batch.key.branch_id,
-                    sequence,
-                    &serde_json::to_value(&record.event).map_err(error)?,
-                )?;
-                super::identities::insert(
-                    connection,
-                    &batch.key.session_id,
-                    &batch.key.branch_id,
-                    sequence,
-                    &record.event.id,
-                    sequence,
-                )?;
+                let bytes = json_len(&row)?;
                 outputs.insert(
                     batch.key.branch_id.clone(),
                     OutputRow {
                         sequence,
+                        last_sequence: sequence,
                         kind: kind.into(),
+                        flags: record.event.context_flags(),
                         bytes,
+                        dirty: OutputDirty::Insert,
                         row,
                     },
                 );
             }
             _ => {
-                outputs.remove(&batch.key.branch_id);
+                if let Some(mut previous) = outputs.remove(&batch.key.branch_id) {
+                    flush_output(
+                        connection,
+                        &batch.key.session_id,
+                        &batch.key.branch_id,
+                        &mut previous,
+                    )?;
+                }
                 insert_event(
                     connection,
                     &batch.key,
@@ -3631,10 +3747,17 @@ fn write_batch(
                     BranchCreateAt::Create {} => sequence,
                 }),
                 create_anchor: Some(sequence),
+                title: Some(dim_agent_types::branch_title(
+                    data.title.as_deref(),
+                    &data.prompt,
+                )),
             };
             insert_branch(connection, &batch.key.session_id, &info)?;
         }
         if let EventKind::BranchDefault(data) = &record.event.kind {
+            if let Some(output) = outputs.get_mut(&data.branch) {
+                flush_output(connection, &batch.key.session_id, &data.branch, output)?;
+            }
             // A move is not activity: the catalog takes the new line's own
             // latest activity in this transaction, so an idle move never
             // leaves the catalog recent by the line it left (design §14,
@@ -3678,6 +3801,9 @@ fn write_batch(
             matches!(&record.event.kind, EventKind::InputMessage(input) if input.user.is_some())
         })
     {
+        if let Some(output) = outputs.get_mut(ROOT_BRANCH_ID) {
+            flush_output(connection, &batch.key.session_id, ROOT_BRANCH_ID, output)?;
+        }
         super::catalog::refresh_preview(connection, &batch.key.session_id)?;
     }
     Ok(())
@@ -3877,42 +4003,17 @@ async fn holds<S: Send + 'static>(
     state: S,
     step: impl Fn(&Connection, &mut Reader, &mut S) -> Result<bool> + Send + Sync + 'static,
 ) -> Result<S> {
-    holds_in(db, reader, state, false, step).await
-}
-/// [`holds`] on the writer's connection, for a step that writes.
-async fn holds_writing<S: Send + 'static>(
-    db: &Arc<SqliteStorage>,
-    reader: &mut Reader,
-    state: S,
-    step: impl Fn(&Connection, &mut Reader, &mut S) -> Result<bool> + Send + Sync + 'static,
-) -> Result<S> {
-    holds_in(db, reader, state, true, step).await
-}
-async fn holds_in<S: Send + 'static>(
-    db: &Arc<SqliteStorage>,
-    reader: &mut Reader,
-    mut state: S,
-    writing: bool,
-    step: impl Fn(&Connection, &mut Reader, &mut S) -> Result<bool> + Send + Sync + 'static,
-) -> Result<S> {
     let step = Arc::new(step);
+    let mut state = state;
     loop {
         let (step, mut owned) = (step.clone(), std::mem::take(reader));
-        let (result, owned, returned) = if writing {
-            db.run(move |connection| {
+        let (result, owned, returned) = db
+            .run_read(move |connection| {
                 owned.begin_hold();
                 let result = step(connection, &mut owned, &mut state);
                 Ok((result, owned, state))
             })
-            .await?
-        } else {
-            db.run_read(move |connection| {
-                owned.begin_hold();
-                let result = step(connection, &mut owned, &mut state);
-                Ok((result, owned, state))
-            })
-            .await?
-        };
+            .await?;
         *reader = owned;
         state = returned;
         if result? {
@@ -4922,48 +5023,49 @@ impl TimelineStore for SqliteTimelineStore {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let key = key.clone();
-            let mut reader = self.reader(RequestBodies::Rebuild);
-            let sequence = snapshot.sequence;
-            holds_writing(
-                &self.db,
-                &mut reader,
-                None,
-                move |connection, reader, rows: &mut Option<Rows>| {
-                    let rows = match rows {
-                        Some(rows) => rows,
-                        None => {
-                            rows.insert(Rows::fetch(connection, &key, &(sequence..=sequence))?)
-                        }
+            self.db
+                .run(move |connection| {
+                    let sequence = sql_sequence(snapshot.sequence)?;
+                    let anchor_id: Option<String> = connection
+                        .prepare_cached(
+                            "SELECT COALESCE(\
+                                e.event_id, \
+                                (SELECT o.event_id FROM timeline_output_ids o \
+                                 WHERE o.session_id=e.session_id AND o.branch_id=e.branch_id \
+                                   AND o.physical_sequence=e.sequence AND o.logical_sequence=e.sequence)\
+                             ) FROM timeline_events e \
+                             WHERE e.session_id=?1 AND e.branch_id=?2 AND e.sequence=?3",
+                        )
+                        .map_err(error)?
+                        .query_row(params![key.session_id, key.branch_id, sequence], |row| {
+                            row.get(0)
+                        })
+                        .optional()
+                        .map_err(error)?
+                        .flatten();
+                    let Some(anchor_id) = anchor_id else {
+                        return Err(error("snapshot anchor is missing"));
                     };
-                    if !rows.advance(connection, &key.session_id, reader)? {
-                        return Ok(false);
-                    }
-                    let anchor = rows
-                        .records(&(sequence..=sequence), false)?
-                        .pop()
-                        .ok_or_else(|| error("snapshot anchor is missing"))?;
-                    if anchor.event.id != snapshot.event_id {
+                    if anchor_id != snapshot.event_id {
                         return Err(error("snapshot anchor is not the identified event"));
                     }
                     connection
-                        .execute(
+                        .prepare_cached(
                             "INSERT OR REPLACE INTO timeline_snapshots VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                            params![
-                                key.session_id,
-                                key.branch_id,
-                                sql_sequence(snapshot.sequence)?,
-                                snapshot.interpreter,
-                                snapshot.event_id,
-                                snapshot.state
-                            ],
                         )
+                        .map_err(error)?
+                        .execute(params![
+                            key.session_id,
+                            key.branch_id,
+                            sequence,
+                            snapshot.interpreter,
+                            snapshot.event_id,
+                            snapshot.state
+                        ])
                         .map_err(error)?;
-                    Ok(true)
-                },
-            )
-            .await?;
-            self.finish(reader);
-            Ok(())
+                    Ok(())
+                })
+                .await
         })
     }
     fn latest_snapshot<'a>(
@@ -5035,6 +5137,7 @@ pub(super) fn validate_directory(
     if main.info.parent.is_some()
         || main.info.branch_point.is_some()
         || main.info.create_anchor.is_some()
+        || main.info.title.is_some()
     {
         return Err(error("invalid main branch directory"));
     }

@@ -194,7 +194,7 @@ async fn copy_timeline(
         }
         let target = tx
             .query_one(
-                "SELECT parent,branch_point,create_anchor,sequence FROM timeline_branches
+                "SELECT parent,branch_point,create_anchor,sequence,title FROM timeline_branches
              WHERE session_id=$1 AND branch_id=$2",
                 &[&session, &key.branch_id],
             )
@@ -207,6 +207,25 @@ async fn copy_timeline(
         {
             return Err(error(
                 "Imported branch directory disagrees with the source history",
+            ));
+        }
+        let title: Option<String> = target
+            .get::<_, Option<&[u8]>>(4)
+            .map(|bytes| {
+                std::str::from_utf8(bytes)
+                    .map(str::to_owned)
+                    .map_err(|_| error("PostgreSQL branch title is not valid UTF-8"))
+            })
+            .transpose()?;
+        if title.is_some() != branch.info.parent.is_some()
+            || branch
+                .info
+                .title
+                .as_deref()
+                .is_some_and(|expected| title.as_deref() != Some(expected))
+        {
+            return Err(error(
+                "Imported branch title disagrees with the source history",
             ));
         }
         let snapshot_key = key.clone();
@@ -255,7 +274,16 @@ async fn copy_timeline(
 
 async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &Path) -> Result<i64> {
     let mut client = pg.client().await?;
-    let tx = client.transaction().await.map_err(db_error)?;
+    let mut tx = client.transaction().await.map_err(db_error)?;
+    let mut version = pg.checked_format(&tx).await?;
+    if version.is_none() {
+        // A pending local binding must name an identity that survives a failed transfer.
+        pg.admit_format(&tx, version).await?;
+        tx.commit().await.map_err(db_error)?;
+        pg.initialized.get_or_init(|| ());
+        tx = client.transaction().await.map_err(db_error)?;
+        version = pg.checked_format(&tx).await?;
+    }
     tx.batch_execute("LOCK TABLE agent_sessions, agents, worktree_directories, session_files, session_launch_keys IN ACCESS EXCLUSIVE MODE").await.map_err(db_error)?;
     let previous = tx
         .query_opt(
@@ -272,12 +300,11 @@ async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &Path) ->
                 "PostgreSQL already imported a different SQLite snapshot",
             ));
         }
+        pg.admit_format(&tx, version).await?;
         binding::begin_import(path, pg.store_id())?;
+        tx.commit().await.map_err(db_error)?;
         return Ok(previous.get(2));
     }
-    // The target lock waited for any previous import transaction. A missing receipt
-    // proves that it did not commit, so a failed retry may leave SQLite available.
-    binding::clear_pending_import(path)?;
     let occupied: bool = tx
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM agent_sessions) OR EXISTS(SELECT 1 FROM agents)
@@ -293,7 +320,11 @@ async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &Path) ->
             "PostgreSQL already contains Session data; import requires an empty store",
         ));
     }
+    // Under the target lock, an empty target without a receipt proves a previous
+    // import did not commit. Its pending state can now be cleared for retry.
+    binding::clear_pending_import(path)?;
     let digest = db.run_read(fingerprint).await?;
+    pg.admit_format(&tx, version).await?;
     for table in TABLES {
         copy_table(db, &tx, table).await?;
     }
@@ -339,9 +370,9 @@ pub(crate) async fn import_postgres(database: &Path, pg: &PostgresStorage) -> Re
 pub(in crate::storage) async fn import_locked(path: &Path, pg: &PostgresStorage) -> Result<i64> {
     binding::check_import(path, pg.store_id())?;
     let (db, format) = SqliteStorage::open_read_only(path.to_path_buf())?;
-    if format != STORE_FORMAT {
+    if !(57..=STORE_FORMAT).contains(&format) {
         return Err(error(format!(
-            "SQLite format v{format} must be upgraded to v{STORE_FORMAT} before import"
+            "SQLite format v{format} must be at v57 through v{STORE_FORMAT} before import"
         )));
     }
     let result = transfer(&db, pg, path).await;

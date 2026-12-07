@@ -19,7 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// The native store format this daemon creates and opens.
-pub const FORMAT: u32 = 58;
+pub const FORMAT: u32 = 59;
 /// The oldest schema the startup transaction upgrades: the first step of
 /// `UPGRADES`, which is ordered oldest first.
 const MIN_FORMAT: u32 = UPGRADES[0].0;
@@ -95,7 +95,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 58))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 59))",
     ),
     (
         "settings_documents",
@@ -373,7 +373,7 @@ const V55_COLUMNS: &str = "ALTER TABLE session_worktrees ADD COLUMN source_cwd T
 /// The one-way upgrade steps, oldest first: the format a step starts from
 /// and the `SCHEMA` entries it adds, which are created in `SCHEMA` order,
 /// tables before their indexes. An upgrade also replaces the marker table.
-const UPGRADES: [(u32, &[&str]); 44] = [
+const UPGRADES: [(u32, &[&str]); 45] = [
     (
         13,
         &[
@@ -555,6 +555,9 @@ const UPGRADES: [(u32, &[&str]); 44] = [
     // only. Startup decodes no stored event, so without this a v57 daemon
     // would accept the store and fail on the first such row it decodes.
     (57, &[]),
+    // #2000: the optional `title` on `branch/create`, which a v58 daemon
+    // cannot decode; the marker only.
+    (58, &[]),
 ];
 
 fn format_table(version: u32) -> String {
@@ -1617,6 +1620,16 @@ impl SqliteStorage {
         output_root: Option<PathBuf>,
         session_postgres_store: Option<&str>,
     ) -> Result<Arc<Self>> {
+        Self::open_admitting(path, ctx, output_root, session_postgres_store, || Ok(()))
+    }
+
+    fn open_admitting(
+        path: PathBuf,
+        ctx: Option<&Ctx>,
+        output_root: Option<PathBuf>,
+        session_postgres_store: Option<&str>,
+        admit_target: impl FnOnce() -> Result<()>,
+    ) -> Result<Arc<Self>> {
         let parent = path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -2001,6 +2014,8 @@ impl SqliteStorage {
         if needs_binding {
             super::binding::require_empty_sessions(&connection)?;
         }
+        // The native lease spans qualification, target admission and the local claim.
+        admit_target()?;
         connection.execute_batch("COMMIT").map_err(storage)?;
         if let Some(id) = session_postgres_store.filter(|_| needs_binding) {
             super::binding::claim(&path, id)?;
@@ -3027,7 +3042,7 @@ fn storage_failure(error: AgentError) -> BridgeError {
 
 pub struct SqliteStoragePlugin {
     path: PathBuf,
-    session_postgres_store: Option<String>,
+    session_postgres_store: Option<Arc<super::PostgresStorage>>,
     output_root: Option<PathBuf>,
     assembly: Option<Arc<AssemblyProgress>>,
 }
@@ -3040,8 +3055,11 @@ impl SqliteStoragePlugin {
             assembly: None,
         }
     }
-    pub(crate) fn with_session_postgres_store(mut self, id: String) -> Self {
-        self.session_postgres_store = Some(id);
+    pub(crate) fn with_session_postgres_store(
+        mut self,
+        store: Arc<super::PostgresStorage>,
+    ) -> Self {
+        self.session_postgres_store = Some(store);
         self
     }
     /// The output root the host's Sessions write under, when it is not
@@ -3070,11 +3088,16 @@ impl Plugin for SqliteStoragePlugin {
         let output_root = self.output_root.clone();
         let session_postgres_store = self.session_postgres_store.clone();
         let storage = tokio::task::spawn_blocking(move || {
-            SqliteStorage::open_reporting(
+            let pg = session_postgres_store.as_deref();
+            SqliteStorage::open_admitting(
                 path,
                 Some(&reports),
                 output_root,
-                session_postgres_store.as_deref(),
+                pg.map(super::PostgresStorage::store_id),
+                || match pg {
+                    Some(pg) => tokio::runtime::Handle::current().block_on(pg.admit()),
+                    None => Ok(()),
+                },
             )
         })
         .await
