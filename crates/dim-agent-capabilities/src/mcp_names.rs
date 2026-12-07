@@ -440,4 +440,41 @@ mod tests {
         noncanonical.replace_range(noncanonical.len() - 1.., "B");
         assert!(!is_legacy_spelling(&noncanonical), "{noncanonical}");
     }
+
+    #[test]
+    fn rebuilding_origins_replaces_the_branchs_previous_records() {
+        let origins = LegacyOrigins::default();
+        let kept = ("docs".to_owned(), "lookup/item".to_owned());
+        let dropped = ("rival".to_owned(), "lookup/item".to_owned());
+        origins.restore([
+            (
+                kept.clone(),
+                LegacyOrigin::Bound {
+                    source_key: Some("mcp:docs".into()),
+                    tool_name: "mcp_docs_lookup_item_h111111111111".into(),
+                },
+            ),
+            (dropped.clone(), LegacyOrigin::Undetermined),
+        ]);
+        origins.restore([(
+            kept.clone(),
+            LegacyOrigin::Bound {
+                source_key: Some("mcp:docs".into()),
+                tool_name: "mcp_docs_lookup_item_h222222222222".into(),
+            },
+        )]);
+        assert_eq!(
+            origins.get(&dropped.0, &dropped.1),
+            None,
+            "a rebuilt set keeps no record the chain no longer names"
+        );
+        assert_eq!(
+            origins.get(&kept.0, &kept.1),
+            Some(LegacyOrigin::Bound {
+                source_key: Some("mcp:docs".into()),
+                tool_name: "mcp_docs_lookup_item_h222222222222".into(),
+            }),
+            "the rebuilt set carries the first declaration the chain names"
+        );
+    }
 }
