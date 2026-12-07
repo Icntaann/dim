@@ -115,6 +115,13 @@ fn flatten_and<'a>(filter: &'a QueryFilter, out: &mut Vec<&'a QueryFilter>) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FilterScope<'a> {
+    TopLevel,
+    Candidate,
+    Inner { outer: &'a str, outer_core: bool },
+}
+
 struct Bindings<'a> {
     params: Vec<Box<dyn ToSql + Sync + Send>>,
     exists_scope: Option<&'a TimelineReadScope>,
@@ -250,32 +257,6 @@ impl<'a> Bindings<'a> {
                     "{alias}.{ic} COLLATE \"C\" {cmp} {outer}.{oc} COLLATE \"C\""
                 ))
             }
-            (inner, "kind" | "position.branch_id") if eq_or_ne => {
-                let Some(col) = bytea_column(inner) else {
-                    return Predicate::all(false);
-                };
-                let oc = if outer_path == "kind" {
-                    "kind"
-                } else {
-                    "branch_id"
-                };
-                Predicate::exact(format!(
-                    "{alias}.{col} {cmp} convert_to({outer}.{oc},'UTF8')"
-                ))
-            }
-            ("kind" | "position.branch_id", outer_p) if eq_or_ne => {
-                let Some(col) = bytea_column(outer_p) else {
-                    return Predicate::all(false);
-                };
-                let ic = if inner_path == "kind" {
-                    "kind"
-                } else {
-                    "branch_id"
-                };
-                Predicate::exact(format!(
-                    "convert_to({alias}.{ic},'UTF8') {cmp} {outer}.{col}"
-                ))
-            }
             (inner, outer_p)
                 if eq_or_ne
                     && (inner == "parent_call_id"
@@ -308,22 +289,6 @@ impl<'a> Bindings<'a> {
                 };
                 Predicate::exact(format!("{alias}.{ic} {cmp} {outer}.{oc}"))
             }
-            (
-                "position.sequence" | "create_at",
-                "data.current.at.branch" | "data.current.at.sequence",
-            ) => {
-                let ic = if inner_path == "position.sequence" {
-                    "sequence"
-                } else {
-                    "created_at"
-                };
-                let oc = if outer_path == "data.current.at.branch" {
-                    "source_branch"
-                } else {
-                    "source_sequence"
-                };
-                Predicate::exact(format!("{alias}.{ic} {cmp} {outer}.{oc}"))
-            }
             ("context.state" | "context.render", "context.state" | "context.render")
                 if eq_or_ne =>
             {
@@ -347,8 +312,7 @@ impl<'a> Bindings<'a> {
         &mut self,
         alias: &str,
         payload_alias: Option<&str>,
-        outer: Option<&str>,
-        outer_core: bool,
+        scope: FilterScope<'_>,
         inner_core: bool,
         f: &QueryFilter,
     ) -> Predicate {
@@ -356,9 +320,6 @@ impl<'a> Bindings<'a> {
             QueryFilter::Present {
                 value: QueryOperand::Field { path },
             } => Self::present(alias, path),
-            QueryFilter::Present {
-                value: QueryOperand::Outer { path } | QueryOperand::Root { path },
-            } if outer.is_some() => Self::present(outer.unwrap(), path),
             QueryFilter::Compare {
                 left: QueryOperand::Field { path },
                 comparison,
@@ -373,20 +334,24 @@ impl<'a> Bindings<'a> {
                 left: QueryOperand::Field { path },
                 comparison,
                 right: QueryOperand::Outer { path: other } | QueryOperand::Root { path: other },
-            } if outer.is_some() => Self::correlated_comparison(
-                (alias, path, inner_core),
-                *comparison,
-                (outer.unwrap(), other, outer_core),
-            ),
+            } if let FilterScope::Inner { outer, outer_core } = scope => {
+                Self::correlated_comparison(
+                    (alias, path, inner_core),
+                    *comparison,
+                    (outer, other, outer_core),
+                )
+            }
             QueryFilter::Compare {
                 left: QueryOperand::Outer { path: other } | QueryOperand::Root { path: other },
                 comparison,
                 right: QueryOperand::Field { path },
-            } if outer.is_some() => Self::correlated_comparison(
-                (alias, path, inner_core),
-                flip_cmp(*comparison),
-                (outer.unwrap(), other, outer_core),
-            ),
+            } if let FilterScope::Inner { outer, outer_core } = scope => {
+                Self::correlated_comparison(
+                    (alias, path, inner_core),
+                    flip_cmp(*comparison),
+                    (outer, other, outer_core),
+                )
+            }
             QueryFilter::In {
                 value: QueryOperand::Field { path },
                 values,
@@ -401,27 +366,20 @@ impl<'a> Bindings<'a> {
                 let inner_core = inner_core || conditions.iter().any(filter_implies_core_kind);
                 let terms = conditions
                     .iter()
-                    .map(|f| self.filter(alias, payload_alias, outer, outer_core, inner_core, f))
+                    .map(|f| self.filter(alias, payload_alias, scope, inner_core, f))
                     .collect();
                 combine(terms, true)
             }
             QueryFilter::Or { conditions } => {
                 let terms = conditions
                     .iter()
-                    .map(|f| self.filter(alias, payload_alias, outer, outer_core, inner_core, f))
+                    .map(|f| self.filter(alias, payload_alias, scope, inner_core, f))
                     .collect();
                 combine(terms, false)
             }
             QueryFilter::Not { condition } => {
                 let before = self.params.len();
-                let inner = self.filter(
-                    alias,
-                    payload_alias,
-                    outer,
-                    outer_core,
-                    inner_core,
-                    condition,
-                );
+                let inner = self.filter(alias, payload_alias, scope, inner_core, condition);
                 if inner.exact {
                     // Missing or differently typed fields yield SQL NULL and a query non-match.
                     Predicate::exact(format!("({}) IS NOT TRUE", inner.sql))
@@ -459,13 +417,13 @@ impl<'a> Bindings<'a> {
                     Predicate::all(false)
                 }
             }
-            QueryFilter::Exists { condition } if outer.is_none() => {
-                let Some(scope) = self.exists_scope else {
+            QueryFilter::Exists { condition } if matches!(scope, FilterScope::TopLevel) => {
+                let Some(read_scope) = self.exists_scope else {
                     return Predicate::all(false);
                 };
                 let before = self.params.len();
                 let mut ranges = Vec::new();
-                for segment in &scope.segments {
+                for segment in &read_scope.segments {
                     let high = segment.stored_through.min(segment.through);
                     let low = segment.from;
                     if high > 0 && high >= low {
@@ -494,8 +452,10 @@ impl<'a> Bindings<'a> {
                 let inner = self.filter(
                     "i",
                     sub_payload,
-                    Some(alias),
-                    inner_core,
+                    FilterScope::Inner {
+                        outer: alias,
+                        outer_core: inner_core,
+                    },
                     sub_core,
                     condition,
                 );
@@ -530,7 +490,13 @@ impl<'a> Bindings<'a> {
         match filter {
             QueryFilter::Exists { condition } => {
                 let sub_core = filter_implies_core_kind(condition);
-                inputs.push(self.filter("e", Some("p"), None, false, sub_core, condition));
+                inputs.push(self.filter(
+                    "e",
+                    Some("p"),
+                    FilterScope::Candidate,
+                    sub_core,
+                    condition,
+                ));
                 self.relation_inputs(condition, inputs);
             }
             QueryFilter::TextCandidate {
@@ -679,7 +645,13 @@ impl Plan {
                 let mut exact_conjuncts = Vec::new();
                 let mut residual = Vec::new();
                 for conjunct in conjuncts {
-                    let pred = bindings.filter("e", Some("p"), None, false, outer_core, conjunct);
+                    let pred = bindings.filter(
+                        "e",
+                        Some("p"),
+                        FilterScope::TopLevel,
+                        outer_core,
+                        conjunct,
+                    );
                     if !pred.exact {
                         bindings.relation_inputs(conjunct, &mut inputs);
                         residual.push(conjunct.clone());
@@ -704,7 +676,8 @@ impl Plan {
                     residual_filter = Some(condition.clone());
                 }
             } else {
-                filter = bindings.filter("e", Some("p"), None, false, outer_core, condition);
+                filter =
+                    bindings.filter("e", Some("p"), FilterScope::TopLevel, outer_core, condition);
                 if !filter.exact {
                     bindings.relation_inputs(condition, &mut inputs);
                 }
@@ -1562,5 +1535,58 @@ mod tests {
         };
         assert_eq!(residual_filter, Some(scoped_text_filter));
         assert_eq!(max_placeholder(&sql), scoped_text_plan.params.len() + 4);
+
+        let nested_root_filter = QueryFilter::And {
+            conditions: vec![
+                eq_val("kind", json!("input/consumed")),
+                QueryFilter::Exists {
+                    condition: Box::new(QueryFilter::And {
+                        conditions: vec![
+                            eq_val("kind", json!("approval/request")),
+                            QueryFilter::Exists {
+                                condition: Box::new(QueryFilter::And {
+                                    conditions: vec![
+                                        eq_val("kind", json!("input/message")),
+                                        QueryFilter::Compare {
+                                            left: QueryOperand::Field { path: "id".into() },
+                                            comparison: QueryComparison::Eq,
+                                            right: QueryOperand::Root {
+                                                path: "data.input_id".into(),
+                                            },
+                                        },
+                                    ],
+                                }),
+                            },
+                        ],
+                    }),
+                },
+            ],
+        };
+        let nested_root_plan = Plan::build(
+            &scope,
+            &QuerySpec {
+                filter: Some(nested_root_filter.clone()),
+                select: QuerySelect::Count,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            None,
+        )
+        .unwrap();
+        let PlanMode::Records {
+            sql,
+            residual_filter,
+            ..
+        } = nested_root_plan.mode
+        else {
+            panic!("nested Exists with Root must stay in Records");
+        };
+        assert!(
+            !sql.contains("e.input_id"),
+            "candidate collection must not bind Root to the intermediate candidate alias: {sql}"
+        );
+        assert_eq!(residual_filter, Some(nested_root_filter));
+        assert_eq!(max_placeholder(&sql), nested_root_plan.params.len() + 4);
     }
 }

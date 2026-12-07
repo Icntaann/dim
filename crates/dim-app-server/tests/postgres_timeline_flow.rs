@@ -1227,6 +1227,82 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
             },
         ],
     };
+    let nested_root_exists = QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("input/consumed")),
+            QueryFilter::Exists {
+                condition: Box::new(QueryFilter::And {
+                    conditions: vec![
+                        eq("kind", json!("approval/request")),
+                        QueryFilter::Exists {
+                            condition: Box::new(QueryFilter::And {
+                                conditions: vec![
+                                    eq("kind", json!("input/message")),
+                                    QueryFilter::Compare {
+                                        left: QueryOperand::Field { path: "id".into() },
+                                        comparison: QueryComparison::Eq,
+                                        right: QueryOperand::Root {
+                                            path: "data.input_id".into(),
+                                        },
+                                    },
+                                ],
+                            }),
+                        },
+                    ],
+                }),
+            },
+        ],
+    };
+    let nested_root_not_exists = QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("approval/respond")),
+            QueryFilter::Not {
+                condition: Box::new(QueryFilter::Exists {
+                    condition: Box::new(QueryFilter::And {
+                        conditions: vec![
+                            eq("kind", json!("approval/request")),
+                            QueryFilter::Compare {
+                                left: QueryOperand::Field {
+                                    path: "position.sequence".into(),
+                                },
+                                comparison: QueryComparison::Le,
+                                right: QueryOperand::Outer {
+                                    path: "position.sequence".into(),
+                                },
+                            },
+                            QueryFilter::Not {
+                                condition: Box::new(QueryFilter::Exists {
+                                    condition: Box::new(QueryFilter::And {
+                                        conditions: vec![
+                                            eq("kind", json!("approval/request")),
+                                            QueryFilter::Compare {
+                                                left: QueryOperand::Field {
+                                                    path: "position.sequence".into(),
+                                                },
+                                                comparison: QueryComparison::Gt,
+                                                right: QueryOperand::Outer {
+                                                    path: "position.sequence".into(),
+                                                },
+                                            },
+                                            QueryFilter::Compare {
+                                                left: QueryOperand::Field {
+                                                    path: "position.sequence".into(),
+                                                },
+                                                comparison: QueryComparison::Le,
+                                                right: QueryOperand::Root {
+                                                    path: "position.sequence".into(),
+                                                },
+                                            },
+                                        ],
+                                    }),
+                                }),
+                            },
+                        ],
+                    }),
+                }),
+            },
+        ],
+    };
 
     let id_fields = QuerySelect::Fields {
         fields: vec!["id".into(), "position.sequence".into()],
@@ -1242,6 +1318,48 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
     lock.batch_execute("LOCK timeline_request_content IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
+    for filter in [&nested_root_exists, &nested_root_not_exists] {
+        for select in [QuerySelect::Exists, QuerySelect::Count] {
+            let spec = QuerySpec {
+                filter: Some(filter.clone()),
+                select,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            };
+            let expected = memory.query(&full_scope, &spec, None).await.unwrap();
+            let actual = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                pg.query(&full_scope, &spec, None),
+            )
+            .await
+            .expect("nested Root query unexpectedly read timeline_request_content")
+            .unwrap();
+            assert_eq!(json!(actual), json!(expected));
+            assert_eq!(
+                json!(local.query(&full_scope, &spec, None).await.unwrap()),
+                json!(expected)
+            );
+        }
+    }
+    let nested_root_count = pg
+        .query(
+            &full_scope,
+            &QuerySpec {
+                filter: Some(nested_root_exists.clone()),
+                select: QuerySelect::Count,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        nested_root_count.result,
+        QueryOutput::Count { count: 2 }
+    ));
     for spec in [
         QuerySpec {
             filter: Some(open_approval.clone()),
@@ -1281,6 +1399,13 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
         },
         QuerySpec {
             filter: Some(numeric_extension),
+            select: id_fields.clone(),
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        QuerySpec {
+            filter: Some(nested_root_exists),
             select: id_fields.clone(),
             group_by: vec![],
             pick: None,
