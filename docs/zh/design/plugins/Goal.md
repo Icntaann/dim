@@ -465,7 +465,7 @@ Goal 消费 `branch/start`、`session/forked`、`branch/create`、`branch/create
 | --- | --- |
 | 加载 | 在 Dispatcher 上注册（`"Goal"`，`consume`），订阅并持有匹配的事件；其重建先用 `timeline.query`（含发布事实）走便宜路径或折叠本分支自己的事实，并以回复的 `through` 作为截点 `S`。在任何实时事件之前：若最新的 `turn/end` 不是 `decided` 且目标为 active，执行其决策一次，包括 C7 的一次有界 `step/tool-call` 读取；若 `branch/start` 已消费、未 `decided` 且继承的 key 存活，执行起始 clear 决策一次；对未回答的变更触发器写一条记录 |
 | 消费 | 对 `S` 之后的每个实时事件，Dispatcher 处理器推进折叠结果，并对 `branch/start`、`turn/end`、`stop/interrupt`、`input/deleted`、变更触发器与 cancelled 的 `exec/ended` 决策（A.4、§2）；需要时登记写入任务，不等待即返回。turn/end 任务在写入前读取 Settings，并在续跑驱动了结束回合时读取其一次有界的 `step/tool-call` 进度页（C7，见复核） |
-| 写入 | 来源为 `goal` 的 `input/message`，`submissionId: "goal:<uuid>"`，带标记和模式，经分支的公开输入入口 `Branch::input` 写入，由它在边界校验并追加 `input/message`（[interrupt](../../../architecture/rust-agent/interrupt.md)）。Session 部分的调用以同样方式写入，从不查询折叠结果 |
+| 写入 | 来源为 `goal` 的 `input/message`，`submissionId: "goal:<uuid>"`，带标记和模式，经分支的公开输入入口 `Branch::input` 写入，由它在边界校验并追加 `input/message`（[interrupt](../../../architecture/rust-agent/interrupt.md)）。Session 部分的调用经 `SessionScope::line_call` 交给本线的 `goalLine`，由分支 owner 经 `Timeline::append_batch_registered` 以原子批次写入（记录在前，触发器在后），变更调用不查询折叠结果 |
 | 消费路径 | InputQueue 追加 `input/applied`；Loop 追加 `input/consumed`。Goal 从不写 Steer |
 | 复核 | turn/end 任务读取 Settings，并在续跑驱动了结束回合时读取其进度，然后基于相同决定轮次的已消费状态复核（[time-bus](../../../architecture/rust-agent/time-bus.md) §4）；之后的事实在序号上先于写入，由 InputQueue、Loop 和折叠结果处理 |
 | 卸载 | 卸载清理函数结束订阅和在途写入任务；在追加前被取消的任务不写任何内容。关闭暂停先追平折叠再写，追不平就不写 |
