@@ -3,7 +3,7 @@
 //! work contract of `event-driven-flows.md` §3. The capability owns the task
 //! table, writes `exec/started` / `exec/ended`, and wakes the branch at the
 //! dispatch of every `exec/ended` that is not `cancelled`. Each running task
-//! holds its Session (`SessionLifecycle::take_hold`) until its `exec/ended` is
+//! holds its Session (`sessionScope.keep`) until its `exec/ended` is
 //! appended, so an idle unload never ends it (idle unload §5, R2).
 use super::exec::{background_result, recovered_result};
 use crate::{
@@ -16,8 +16,8 @@ use crate::{
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, Dispatcher, Names, QueryComparison, QueryFilter, QueryOperand,
-    QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, SessionLifecycle,
-    Timeline, TimelineQuery, TimelineQueryScope,
+    QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Timeline, TimelineQuery,
+    TimelineQueryScope,
 };
 use dim_agent_types::*;
 use rutis::Ctx;
@@ -26,7 +26,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub struct StartRequest {
@@ -253,8 +253,9 @@ pub struct BackgroundExec {
     platform: Arc<crate::host_platform::HostPlatform>,
     timeline: Arc<Timeline>,
     from: Option<TimelinePosition>,
-    /// Gives each task its Session hold.
-    session: Arc<SessionLifecycle>,
+    /// Gives each task its Session hold, which this part's row owns.
+    scope: Arc<dim_agent_runtime::SessionScope>,
+    ctx: Ctx,
     /// Parent of every task's cancellation; cancelled on unload and branch close.
     lifecycle: CancellationToken,
     /// Supervising tasks, each holding one process until `exec/ended`.
@@ -274,15 +275,33 @@ impl BackgroundExec {
         #[cfg(feature = "testing")]
         testing::pause(&request.output_path).await;
         let _handover = self.tasks.token();
-        let hold = if self.state.lock().unwrap().closing {
-            None
-        } else {
-            self.session.take_hold()
-        };
-        let Some(hold) = hold else {
+        if self.state.lock().unwrap().closing {
             stop_owner(&self.platform, &request.host_task_id).await;
             return Err(StartError::Closing);
-        };
+        }
+        let (acquired_tx, acquired_rx) = oneshot::channel::<()>();
+        let release_hold = CancellationToken::new();
+        let wait_hold = release_hold.clone();
+        let release_hold = release_hold.drop_guard();
+        let hold_scope = self.scope.clone();
+        let hold_ctx = self.ctx.clone();
+        let hold_task = self.tasks.spawn(async move {
+            let _ = hold_scope
+                .keep(&hold_ctx, move || {
+                    Box::pin(async move {
+                        let _ = acquired_tx.send(());
+                        wait_hold.cancelled().await;
+                        Ok(serde_json::Value::Null)
+                    })
+                })
+                .await;
+        });
+        if acquired_rx.await.is_err() {
+            drop(release_hold);
+            let _ = hold_task.await;
+            stop_owner(&self.platform, &request.host_task_id).await;
+            return Err(StartError::Closing);
+        }
         let cancel = self.lifecycle.child_token();
         let description = request.description.clone();
         let host_task_id = request.host_task_id.clone();
@@ -326,6 +345,8 @@ impl BackgroundExec {
                     self.state.lock().unwrap().tasks.remove(&task_id);
                 }
                 stop_owner(&self.platform, &host_task_id).await;
+                drop(release_hold);
+                let _ = hold_task.await;
                 return Err(if self.state.lock().unwrap().closing {
                     StartError::Closing
                 } else {
@@ -369,15 +390,13 @@ impl BackgroundExec {
                         task_id: host_task_id,
                     })
                     .await;
-                drop(hold);
+                drop(release_hold);
+                let _ = hold_task.await;
                 if let Ok(event) = &ended {
-                    let mut publication = owner.timeline.watch();
-                    let _ = publication
-                        .wait_for(|(sequence, closed)| *sequence >= event.sequence || *closed)
-                        .await;
-                    let published = publication.borrow().0;
-                    if published < event.sequence
-                        && let Some(error) = owner.timeline.failure()
+                    let published = owner.timeline.published(event.sequence).await.is_ok()
+                        || owner.timeline.publication_state().published >= event.sequence;
+                    if !published
+                        && let Some(error) = owner.timeline.failure().map(AgentError::from)
                     {
                         ended = Err(error);
                     }
@@ -1068,7 +1087,7 @@ pub struct BackgroundExecPlugin {
     exec: Key<BackgroundExec>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
-    session: Key<SessionLifecycle>,
+    scope: Key<dim_agent_runtime::SessionScope>,
     guide: Key<GuideEntries>,
     lifecycle: Key<BranchLifecycle>,
 }
@@ -1079,7 +1098,7 @@ impl BackgroundExecPlugin {
             exec: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
-            session: names.key()?,
+            scope: names.key()?,
             guide: names.key()?,
             lifecycle: names.key()?,
         })
@@ -1094,7 +1113,7 @@ impl DynPlugin for BackgroundExecPlugin {
             self.platform.erase(),
             self.timeline.erase(),
             self.dispatcher.erase(),
-            self.session.erase(),
+            self.scope.erase(),
             self.guide.erase(),
             self.lifecycle.erase(),
         ]
@@ -1103,12 +1122,12 @@ impl DynPlugin for BackgroundExecPlugin {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
-            let session = ctx.require_at(&self.session)?;
+            let scope = ctx.require_at(&self.scope)?;
             let guide = ctx.require_at(&self.guide)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             guide.register(
                 ctx,
-                GuideScope::Branch(lifecycle.branch_id().clone()),
+                GuideScope::Branch(lifecycle.identity().branch_id),
                 GuideEntry {
                     markers: vec!["dim-notification".into()],
                     order: 10,
@@ -1154,7 +1173,8 @@ impl DynPlugin for BackgroundExecPlugin {
                 platform: ctx.require_at(&self.platform)?,
                 timeline,
                 from,
-                session,
+                scope,
+                ctx: ctx.clone(),
                 lifecycle: CancellationToken::new(),
                 tasks: TaskTracker::new(),
                 state: Mutex::new(State::default()),

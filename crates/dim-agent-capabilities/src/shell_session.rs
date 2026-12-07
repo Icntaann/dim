@@ -1262,6 +1262,7 @@ impl DynPlugin for ShellSessionPlugin {
                     .config,
             );
             let branch_lifecycle = ctx.require_at(&self.branch_lifecycle)?;
+            let identity = branch_lifecycle.identity();
             let owner = ctx.get::<SessionFiles>();
             let home = host
                 .info()
@@ -1275,12 +1276,12 @@ impl DynPlugin for ShellSessionPlugin {
                         == dim_agent_runtime::CollaborationRole::Member,
                     output_dir: Path::new(&home)
                         .join(".dim/exec")
-                        .join(branch_lifecycle.session_id())
-                        .join(branch_lifecycle.branch_id()),
+                        .join(&identity.session_id)
+                        .join(&identity.branch_id),
                 }),
                 host,
                 owner,
-                branch_lifecycle.session_id().clone(),
+                identity.session_id,
                 background,
             );
             session.facts = Some((ctx.clone(), self.facts.clone()));

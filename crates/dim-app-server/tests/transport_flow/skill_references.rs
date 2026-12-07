@@ -288,7 +288,8 @@ fn block(name: &str, description: &str, body: &str, file: &std::path::Path) -> S
 
 fn listed_skills(session: &dim_agent_runtime::Session) -> Vec<skills::SkillSummary> {
     session
-        .service::<skills::SkillsBranch>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<skills::SkillsBranch>())
         .unwrap()
         .list()
         .unwrap()

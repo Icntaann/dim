@@ -1595,3 +1595,112 @@ async fn recognized_credentials_are_withheld_from_both_conversation_modes() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_draft_holds_session_across_generation_cancel_until_report_ends() {
+    let home = report_home();
+    let mut builder = report_builder(home.path());
+    defaults::mock_hosts_with_model(
+        &mut builder,
+        HistoryRenderer::default(),
+        Arc::new(FailedModel::default()),
+    );
+    let server = serve(
+        builder,
+        ServerConfig {
+            platform_home: Some(home.path().into()),
+            database_path: Some(home.path().join("sessions.sqlite")),
+            unix_path: Some(home.path().join("server.sock")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut owner = connect(&server).await;
+    let created = owner
+        .rpc("session.create", json!({"cwd": home.path(), "tools":[]}))
+        .await
+        .unwrap();
+    let id = created["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+
+    let submitted = owner
+        .rpc("session.report.prepare", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert!(
+        !session.unload_if_idle().await.unwrap(),
+        "open report draft holds the Session against idle unload"
+    );
+    owner
+        .rpc(
+            "session.report.generate",
+            json!({
+                "sessionId": id,
+                "reportId": submitted["reportId"],
+                "planId": submitted["plan"]["planId"],
+            }),
+        )
+        .await
+        .unwrap();
+    drop(
+        session
+            .pause_if_idle()
+            .expect("generating the report releases its Session hold"),
+    );
+
+    let prepared = owner
+        .rpc("session.report.prepare", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert!(
+        !session.unload_if_idle().await.unwrap(),
+        "open report draft holds the Session against idle unload"
+    );
+
+    let cancel_gen = owner
+        .rpc(
+            "session.report.cancel",
+            json!({
+                "sessionId": id,
+                "reportId": prepared["reportId"],
+                "target": "generation",
+                "planId": prepared["plan"]["planId"],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_gen["cancelled"], false);
+    assert!(
+        !session.unload_if_idle().await.unwrap(),
+        "generation cancel leaves the draft and its hold intact"
+    );
+
+    let replaced = owner
+        .rpc("session.report.prepare", json!({"sessionId": id}))
+        .await
+        .unwrap();
+    assert!(!session.unload_if_idle().await.unwrap());
+
+    let cancel_report = owner
+        .rpc(
+            "session.report.cancel",
+            json!({
+                "sessionId": id,
+                "reportId": replaced["reportId"],
+                "target": "report",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_report["cancelled"], true);
+    assert!(
+        session.unload_if_idle().await.unwrap(),
+        "cancelling the draft releases its Session hold"
+    );
+
+    drop(owner);
+    server.shutdown();
+    server.join().await.unwrap();
+}

@@ -425,7 +425,11 @@ async fn a_session_reads_its_own_file_without_an_approval_request() {
             .await
             .unwrap();
         assert!(!stored.path.starts_with(&work));
-        let before = session.get::<PermissionState>("main").unwrap().unwrap();
+        let before = session
+            .line("main")
+            .map(|owner| owner.get::<PermissionState>())
+            .unwrap()
+            .unwrap();
         session
             .submit(
                 format!("tool:read {}", serde_json::json!({"path": stored.path})),
@@ -461,7 +465,11 @@ async fn a_session_reads_its_own_file_without_an_approval_request() {
             results[0]
         );
         assert_eq!(
-            session.get::<PermissionState>("main").unwrap().unwrap(),
+            session
+                .line("main")
+                .map(|owner| owner.get::<PermissionState>())
+                .unwrap()
+                .unwrap(),
             before
         );
         session.close().await.unwrap();

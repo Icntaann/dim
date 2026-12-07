@@ -350,36 +350,23 @@ impl InputQueue {
     /// Waits until dispatch consumed through `through`; a close or failure
     /// answers what dispatch reached, as the holder's own read does.
     async fn wait_dispatched(&self, through: u64) -> Result<()> {
-        let mut dispatch = self.dispatcher.watch();
         let short = || {
             self.dispatcher
-                .failure()
-                .or_else(|| self.timeline.failure())
+                .dispatch()
+                .failure
+                .map(AgentError::from)
+                .or_else(|| self.timeline.failure().map(AgentError::from))
                 .unwrap_or_else(|| AgentError::Closed("InputQueue".into()))
         };
-        loop {
-            if let Some(error) = self.dispatcher.failure() {
-                return Err(error);
-            }
-            if self.dispatcher.sequence() >= through {
-                return Ok(());
-            }
-            tokio::select! {
-                _ = self.lifecycle.cancelled() => {
-                    return match self.dispatcher.sequence() >= through {
-                        true => Ok(()),
-                        false => Err(self.dispatcher.failure().or_else(|| self.timeline.failure()).unwrap_or_else(|| AgentError::Closed("InputQueue".into()))),
-                    };
-                }
-                result = dispatch.changed() => {
-                    if result.is_err() {
-                        return match self.dispatcher.sequence() >= through {
-                            true => Ok(()),
-                            false => Err(short()),
-                        };
-                    }
-                }
-            }
+        tokio::select! {
+            result = self.dispatcher.reached(through) => match result {
+                Ok(()) => Ok(()),
+                Err(fault) => Err(AgentError::from(fault)),
+            },
+            _ = self.lifecycle.cancelled() => match self.dispatcher.sequence() >= through {
+                true => Ok(()),
+                false => Err(short()),
+            },
         }
     }
 
@@ -469,15 +456,31 @@ impl InputQueue {
                 "withdrawal {sequence} was accepted, but its outcome was not published; check the input after recovery"
             ))
         };
-        let mut publication = self.timeline.watch();
         loop {
             let answered = self.answered.notified();
-            {
+            tokio::pin!(answered);
+            answered.as_mut().enable();
+            let waiting_publish = {
                 let answers = self.answers.lock().unwrap();
-                if let Some(Some((published, answer))) = answers.get(&sequence)
-                    && (answer.1.is_some() || self.timeline.sequence() >= *published)
-                {
-                    return Ok(answer.clone());
+                match answers.get(&sequence) {
+                    Some(Some((published, answer)))
+                        if answer.1.is_some() || self.timeline.sequence() >= *published =>
+                    {
+                        return Ok(answer.clone());
+                    }
+                    Some(Some((published, answer))) => Some((*published, answer.clone())),
+                    _ => None,
+                }
+            };
+            if let Some((published, answer)) = waiting_publish {
+                tokio::select! {
+                    result = self.timeline.published(published) => match result {
+                        Ok(()) => return Ok(answer),
+                        Err(_) => return Err(unknown()),
+                    },
+                    _ = self.lifecycle.cancelled() => {
+                        return Err(unknown());
+                    }
                 }
             }
             if self.timeline.failure().is_some() {
@@ -485,8 +488,10 @@ impl InputQueue {
             }
             tokio::select! {
                 _ = answered => {}
-                result = publication.changed() => {
-                    result.map_err(|_| unknown())?;
+                result = self.timeline.published(u64::MAX) => {
+                    if result.is_err() {
+                        return Err(unknown());
+                    }
                 }
                 _ = self.lifecycle.cancelled() => {
                     return Err(unknown());

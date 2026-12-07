@@ -26,13 +26,13 @@ flowchart LR
   SI -- "start a host task in the Session cwd" --> HP
   SI -- "Branch::input (Append)" --> TC
   TC --> IQ
-  SI -- "cwd, closing(), hold(), run spans" --> SS
+  SI -- "cwd, closing(), keep(), run spans" --> SS
   classDef new fill:#d3f9d8,stroke:#2b8a3e,color:#000
 ```
 
 | Part | Scope | Depends on | Provides |
 | --- | --- | --- | --- |
-| `ShellInputPlugin` | Session | `P:HostPlatform` (as WorkspaceTools uses it), `S:SessionConfig` (`cwd`), `S:TimelineTree`, `S:SessionLifecycle`, `S:SessionIdentity`, `S:sessionMethods` | Registers `shell` with `sessionMethods` |
+| `ShellInputPlugin` | Session | `P:HostPlatform` (as WorkspaceTools uses it), `S:TimelineTree`, `S:SessionLifecycle`, `S:SessionScope`, `S:sessionMethods` | Registers `shell` with `sessionMethods` |
 
 Contracts depended on:
 
@@ -41,7 +41,7 @@ Contracts depended on:
 - `Branch::input` with boundary validation, and InputQueue's Append mode: an Append input is applied at once, consumed with the next model request and never starts a turn.
 - HostPlatform: `spawn` answering a task id and `wait`/`kill`/`output`/`tail`/`read` operating on it; the command construction and `exec`'s output rules stay its own (S7, [A.5](#a5-changes-to-other-plugins)).
 - `SessionLifecycle::closing()`, the plugin generation's cancellation and its `ctx.effect` disposer ([lifecycle](../../architecture/rust-agent/lifecycle.md)).
-- `SessionLifecycle::take_hold()`, the runtime activity hold ([idle Session unload §5.1](../appserver/idle-unload.md#51-activity-hold), R1): `Session::unload_if_idle()` refuses while a hold exists, and `take_hold()` is `None` once the Session is closing or an idle release has been decided.
+- `sessionScope.keep(work)`, the runtime activity hold ([idle Session unload §5.1](../appserver/idle-unload.md#51-activity-hold), R1): `Session::unload_if_idle()` refuses while a `keep` call is active, `keep` returns `Closed` without calling `work` once the Session is closing or an idle release has been decided, and the hold releases when `work` ends or is dropped.
 - The context-block element format for the marker ([session-access A.2](../contracts/session-access.md#a2-source-input-conventions)).
 
 Contracts defined here: the `shell.*` methods and the source marker `dim-shell-input` (kind `command`).
@@ -329,9 +329,9 @@ One input written with `Branch::input` on `branchId`:
 
 | Step | Mechanics |
 | --- | --- |
-| Start | Parse the params (`invalid_params`); admit (below); resolve the branch through `S:TimelineTree`; wait out the preparation hook until the call's token fires; then, under the registry lock in one step, admit again, take the Session hold and register the run with its hold, and start its task in the generation's task tracker, not in the call. The task starts the host process (`spawn`; `spawn_failed`) after the lock is released; a failed start withdraws the entry. A `runId` counts as used once its process has spawned or a stop that came first ended it, so a refused start leaves it free |
-| Admission | Refuses, in this order: an interrupted call (`operation_interrupted`), an unloading generation (`service_reloading`), a closing Session (`session_closed`), a registered run (`shell_busy`), a used `runId` (`duplicate_run`). The second admission then consumes a stop remembered for the `runId`: nothing starts and the reply is `{runId, status: "stopped", output: "", truncated: false, durationMs: 0}`, with nothing recorded and no span. Otherwise it takes the Session hold: `None` once the Session is closing or an idle release has been decided, which refuses the run `session_closed` and leaves its `runId` unused |
-| Hold | One `SessionLifecycle::take_hold()` per run, kept in its registry entry. The task drops it as it removes the run from the registry, after the run's last fact (Write below, the exit for `private`, or termination) and before `shell.stop` or the reply sees the end. While it is held, `Session::unload_if_idle()` refuses; a Session close ignores it (idle unload §5.1) |
+| Start | Parse the params (`invalid_params`); admit (below); resolve the branch through `S:TimelineTree`; wait out the preparation hook until the call's token fires; acquire the Session hold through `sessionScope.keep(work)` (releasing it immediately if admission rejects or the run does not start); then, under the registry lock in one step, admit again, register the run with its hold guard, and start its task in the generation's task tracker, not in the call. The task starts the host process (`spawn`; `spawn_failed`) after the lock is released; a failed start withdraws the entry. A `runId` counts as used once its process has spawned or a stop that came first ended it, so a refused start leaves it free |
+| Admission | Refuses, in this order: an interrupted call (`operation_interrupted`), an unloading generation (`service_reloading`), a closing Session (`session_closed`), a registered run (`shell_busy`), a used `runId` (`duplicate_run`). The second admission then consumes a stop remembered for the `runId`: nothing starts and the reply is `{runId, status: "stopped", output: "", truncated: false, durationMs: 0}`, with nothing recorded and no span. If `sessionScope.keep` returned `Closed` because the Session is closing or an idle release has been decided, the run is refused `session_closed` and its `runId` stays unused |
+| Hold | One `sessionScope.keep(work)` per run, kept alive by the run's registry entry. The task releases it as it removes the run from the registry, after the run's last fact (Write below, the exit for `private`, or termination) and before `shell.stop` or the reply sees the end. While it is held, `Session::unload_if_idle()` refuses; a Session close ignores it (idle unload §5.1) |
 | Run | The task owns a host task id. It reads the paged output from a cursor, sends capped progress (A.1), and waits for the host task to end, `shell.stop`, `SessionLifecycle::closing()` or the generation's cancellation; it then settles the host task |
 | Call | The `shell.run` handler waits for the run's result or the call's cancellation token, whichever comes first. On the token it returns at once and the run is left untouched (Two cancellations below) |
 | Stop | `kill` the host task, wait for its terminal, then status `stopped` with the bounded preview. A stop that finds neither a running run nor a used run with its `runId` is remembered for this generation, for that run's second admission |
@@ -511,13 +511,13 @@ ShellInput is implemented in Rust as the `shell_input` module of dim-agent-capab
 
 | Neutral contract | Rust binding |
 | --- | --- |
-| Plugin | `TypedPlugin`; `Deps = (Keyed<HostPlatform>, Keyed<SessionConfig>, Keyed<TimelineTree>, Keyed<SessionLifecycle>, Keyed<SessionIdentity>, Keyed<SessionMethods>)` |
+| Plugin | `TypedPlugin`; `Deps = (Keyed<HostPlatform>, Keyed<TimelineTree>, Keyed<SessionLifecycle>, Keyed<SessionScope>, Keyed<SessionMethods>)` |
 | Namespace `shell` | `methods.register(ctx, "shell", declarations, handler)` on the `Keyed<SessionMethods>` dependency (`dim_agent_capabilities::methods`), called in `apply` after ShellInput's own effects, so its unload effect runs first. `declarations` holds `MethodDecl { progress: true, ..MethodDecl::new("shell.run", true, Interruption::Report) }`, `MethodDecl::new("shell.stop", true, Interruption::Report)` and `MethodDecl::new("shell.list", false, Interruption::Report)` |
 | Handler | A `Handler`, called with the method name, the params, the call's `CancellationToken` (A.4 Two cancellations) and its `Progress`, returning a future of `Result<Value, RpcError>`. Own errors are `RpcError::app(-32000, "shell_busy", ..)` and the like, and `RpcError::invalid` for `invalid_params`; runtime facade errors convert with `?` (`From<AgentError> for RpcError`) |
 | Progress | The handler's `Progress` argument: `progress.send(json!({"text": text}))`, with `"skipped"` added when bytes were left out. The run task holds a clone; a send after the reply is dropped |
 | Command construction | `HostPlatform::spawn(SpawnRequest, cancelled)` builds the command from `command` and `cwd`, reads the current shell itself, and answers `SpawnReply { taskId, outputPath }` or a `HostPlatformError` (`shell_unavailable`, `spawn_failed`). Preparation is raced against the call's token; the host checks `cancelled` after preparation and before launch |
 | Process | The host owns the task: `wait` answers its terminal preview and status, `output` the paged text past a cursor, `tail` the bounded tail, and `kill` the stop |
-| Run tasks | ShellInput's own `TaskTracker`, separate from the calls `SessionMethods` tracks; each task owns a host task id and watches `ctx.cancelled()` and `SessionLifecycle::closing()`; `ctx.effect` registers the disposer that waits for the tracker. The call's token, the generation token and the Session phase are read under the registry lock at the second admission, and the disposer closes the tracker under that lock. The `SessionHold` from `SessionLifecycle::take_hold()` is taken there too and kept in the run's registry entry, which the task clears after the run's last fact |
+| Run tasks | ShellInput's own `TaskTracker`, separate from the calls `SessionMethods` tracks; each task owns a host task id and watches `ctx.cancelled()` and `SessionLifecycle::closing()`; `ctx.effect` registers the disposer that waits for the tracker. The call's token, the generation token and the Session phase are read under the registry lock at the second admission, and the disposer closes the tracker under that lock. The run acquires its Session hold through `sessionScope.keep(work)` and keeps it until the task clears the registry entry after the run's last fact |
 | Recorded input (A.3) | `timelineContext.input(..)` |
 | Process log | A `tracing` span `shell.run` with `session_id`, `branch_id` and `run_id`, with `outcome` recorded when the run ends |
 

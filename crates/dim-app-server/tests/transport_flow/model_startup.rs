@@ -433,7 +433,11 @@ async fn temporary_startup_connections_execute_all_formats_without_sharing_or_pe
                 );
             }
             let session = server.agent().unwrap().get_session(&sid).unwrap();
-            let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+            let state = session
+                .line("main")
+                .map(|owner| owner.get::<PromptSnapshot>())
+                .unwrap()
+                .unwrap();
             let encoded = serde_json::to_string(&state.configuration).unwrap();
             assert!(!encoded.contains(&credential), "{encoded}");
             assert!(encoded.contains("headerNames"), "{encoded}");
@@ -727,7 +731,8 @@ async fn startup_admission_rejects_unsafe_connections_and_ambiguous_models_witho
         .get_session(declared["result"]["sessionId"].as_str().unwrap())
         .unwrap();
     let snapshot = session
-        .get::<PromptSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.get::<PromptSnapshot>())
         .unwrap()
         .unwrap()
         .configuration
@@ -1034,7 +1039,11 @@ async fn temporary_startup_rebinds_after_restart_and_preserves_parent_cut_connec
         "Bearer private-original"
     );
     let session = server.agent().unwrap().get_session(&sid).unwrap();
-    let state = session.get::<PromptSnapshot>(&child_id).unwrap().unwrap();
+    let state = session
+        .line(&child_id)
+        .map(|owner| owner.get::<PromptSnapshot>())
+        .unwrap()
+        .unwrap();
     assert_eq!(state.configuration.unwrap().provider_id, original);
     submit(&mut client, &member, "main").await;
     session.close().await.unwrap();
@@ -1115,7 +1124,8 @@ async fn forks_and_new_sessions_retain_the_adopted_connection_after_the_source_c
             .await,
     );
     let adopted = source
-        .get::<PromptSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.get::<PromptSnapshot>())
         .unwrap()
         .unwrap()
         .configuration
@@ -1179,7 +1189,8 @@ async fn forks_and_new_sessions_retain_the_adopted_connection_after_the_source_c
         .unwrap()
         .to_owned();
     let adopted = source
-        .get::<PromptSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.get::<PromptSnapshot>())
         .unwrap()
         .unwrap()
         .configuration
@@ -1328,7 +1339,11 @@ async fn the_compaction_window_resolves_percentages_and_floors() {
         let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
         submit(&mut client, &sid, "main").await;
         let session = server.agent().unwrap().get_session(&sid).unwrap();
-        let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        let state = session
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             state
                 .configuration
@@ -1386,7 +1401,11 @@ async fn the_compaction_window_floor_scales_with_the_model_window() {
         let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
         submit(&mut client, &sid, "main").await;
         let session = server.agent().unwrap().get_session(&sid).unwrap();
-        let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        let state = session
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             state
                 .configuration
@@ -2140,7 +2159,8 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
     let ordinary_id = ordinary["result"]["sessionId"].as_str().unwrap().to_owned();
     let ordinary_session = server.agent().unwrap().get_session(&ordinary_id).unwrap();
     let ordinary_state = ordinary_session
-        .get::<PromptSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.get::<PromptSnapshot>())
         .unwrap()
         .unwrap();
     assert!(
@@ -2194,7 +2214,11 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
     let created_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let bound = |id: &str, expected: &str| {
         let session = server.agent().unwrap().get_session(id).unwrap();
-        let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        let state = session
+            .line("main")
+            .map(|owner| owner.get::<PromptSnapshot>())
+            .unwrap()
+            .unwrap();
         let model = &state.configuration.as_ref().unwrap();
         assert_eq!(model.model_id, expected);
         assert_ne!(model.provider_id, "fireworks");
@@ -2260,7 +2284,11 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
     assert_ok(&direct);
     let direct_id = direct["result"]["sessionId"].as_str().unwrap().to_owned();
     let session = server.agent().unwrap().get_session(&direct_id).unwrap();
-    let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+    let state = session
+        .line("main")
+        .map(|owner| owner.get::<PromptSnapshot>())
+        .unwrap()
+        .unwrap();
     let model = state.configuration.as_ref().unwrap();
     assert_eq!(model.model_id, MODEL);
     assert!(

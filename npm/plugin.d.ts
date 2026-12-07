@@ -731,11 +731,7 @@ export interface ManagedSearch {
 export interface WorktreeDirectory { repository: string; root: string }
 /** One Session's recorded managed-worktree creation: the Session, the directory's Git common directory and root, and the canonical source workspace the worktree was created from. */
 export type WorktreeOrigin = { sessionId: string; repository: string; root: string; source: string }
-export interface TimelineReadScope {
-  key: { sessionId: string; branchId: string };
-  through: number;
-  segments: { branchId: string; from: number; through: number; storedThrough: number; tail: AgentEvent[] }[];
-}
+export type TimelineReadScope = import('./branch-services.js').TimelineReadScope;
 export type StoredAgentProfile = {
   name: string; description: string; systemPrompt: string; tools?: string[]; model?: ModelId;
 };
@@ -804,58 +800,20 @@ export type StoreSessionSummary = StoreSessionInfo
     sourceCwd?: string;
   };
 
-/** Session Timeline storage binding; resource-faces §5. Native append stays beside its state owner. */
-export interface StoredTimelineEvent {
-  event: import('./client-protocol.js').AgentEvent;
-  trace: TimelineTrace | null;
-  batchEnd: number;
-}
-export interface TimelineTrace {
-  event_id: string;
-  original: Omit<import('./client-protocol.js').AgentEvent, 'id' | 'sequence' | 'create_at'>;
-  steps: { handler: string; result?: Omit<import('./client-protocol.js').AgentEvent, 'id' | 'sequence' | 'create_at'> }[];
-}
-export interface StoredTimelineBranch {
-  info: { id: string; parent?: string; branch_point?: number; create_anchor?: number; title?: string };
-  sequence: number;
-}
+/** Session Timeline storage binding; resource-faces §5. Generated from TimelineStoreFace's
+ * methods; native append stays beside its state owner. */
+export type StoredTimelineEvent = import('./branch-services.js').StoredEvent;
+export type TimelineTrace = import('./branch-services.js').TimelineTrace;
+export type StoredTimelineBranch = import('./branch-services.js').StoredBranch;
 export interface TimelineRecoverySnapshot {
-  sequence: number;
+  sequence: number | bigint;
   event_id: string;
   interpreter: string;
   state: string;
 }
-export interface TimelineStoreCompletion {
-  subscriptionId: string;
-  batchId: string;
-  branchId: string;
-  through: number;
-  result: 'committed' | { code: string; message: string };
-}
-export type TimelineAppend = { sessionId: string; branchId: string; batchId: string; events: StoredTimelineEvent[] };
-export interface TimelineStore {
-  /** Synchronous admission is host-local; callers across a link are rejected. */
-  append(request: TimelineAppend): { accepted: true };
-  /** Registration completes before return; observe later admissions, without replay of earlier batches. */
-  commits(request: { sessionId: string }, listener: (completion: TimelineStoreCompletion) => void | Promise<void>): Promise<{ subscriptionId: string }>;
-  closeCommits(request: { subscriptionId: string }): Promise<{}>;
-  /** Prepare the backend record; the lifecycle owner initializes and publishes the Agent Session.
-   * The id is caller-selected and admits the same rule as create/fork targets: one to sixty-four characters of `[a-z0-9_-]`, never a Windows reserved device name, rejected with `invalid` before anything is written, as is an id differing from a stored one only by case or sharing its output directory with a stored legacy id; a byte-identical duplicate rejects `storage`. Ids already stored stay readable, deletable and usable as fork sources unchanged. */
-  createSession(request: { sessionId: string; config: SessionConfig }): Promise<{}>;
-  sessionConfig(request: { sessionId: string }): Promise<{ config: SessionConfig | null }>;
-  /** Drain accepted storage writes; does not close the Agent Session or its admission. */
-  releaseSession(request: { sessionId: string }): Promise<{}>;
-  /** Undo a prepared creation after failed initialization and stopped producers; not general Session deletion. */
-  rollbackSession(request: { sessionId: string }): Promise<{}>;
-  branches(request: { sessionId: string }): Promise<{ branches: StoredTimelineBranch[] }>;
-  head(request: { sessionId: string; branchId: string }): Promise<{ sequence: number }>;
-  query(request: { scope: TimelineReadScope; query: import('./branch-services.js').QuerySpec; page?: import('./branch-services.js').QueryPage | null }): Promise<{ result: import('./branch-services.js').QueryOutput; next: import('./branch-services.js').QueryCursor | null }>;
-  trace(request: { sessionId: string; branchId: string; sequence: number }): Promise<{ trace: TimelineTrace | null }>;
-  batchEnd(request: { sessionId: string; branchId: string; sequence: number }): Promise<{}>;
-  batchEndAt(request: { sessionId: string; branchId: string; sequence: number }): Promise<{ sequence: number }>;
-  saveSnapshot(request: { sessionId: string; branchId: string; snapshot: TimelineRecoverySnapshot }): Promise<{}>;
-  latestSnapshot(request: { sessionId: string; branchId: string; through: number; interpreter: string }): Promise<{ snapshot: TimelineRecoverySnapshot | null }>;
-}
+export type TimelineStoreCompletion = import('./branch-services.js').CommitNotice;
+export type TimelineAppend = import('./branch-services.js').TimelineAppend;
+export type TimelineStore = import('./branch-services.js').TimelineStoreFace;
 
 export type FsEntryName = string | { Unix: number[] } | { Windows: number[] };
 

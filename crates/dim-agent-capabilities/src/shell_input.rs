@@ -8,7 +8,7 @@
 //! plugin generation, not to the call that started it: the call's token only
 //! ends the wait for the reply, while the generation's cancellation or the
 //! Session's closing terminates the process tree. A registered run holds the
-//! Session (`SessionLifecycle::take_hold`), so an idle unload never ends it.
+//! Session (`sessionScope.keep`), so an idle unload never ends it.
 use crate::{
     context_block::{element, raw, text},
     host_platform::{
@@ -23,8 +23,8 @@ use crate::{
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    AgentBuilder, AgentError, InputWrite, LineCall, Names, SessionHold, SessionLifecycle,
-    SessionPhase, SessionScope,
+    AgentBuilder, AgentError, InputWrite, LineCall, Names, SessionLifecycle, SessionPhase,
+    SessionScope,
 };
 use dim_agent_types::{InputMessageData, InputMode};
 use rutis::Ctx;
@@ -41,7 +41,10 @@ use tokio::{
     sync::oneshot,
     time::{Instant, MissedTickBehavior},
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::{CancellationToken, DropGuard},
+    task::TaskTracker,
+};
 
 /// The Session method namespace ShellInput provides.
 pub const SHELL_METHODS: &str = "shell";
@@ -115,7 +118,15 @@ struct Running {
     ended: CancellationToken,
     /// Keeps the Session from an idle release until the run leaves the
     /// registry, after its last fact (idle unload §5).
-    _hold: SessionHold,
+    hold_release: DropGuard,
+    hold_task: tokio::task::JoinHandle<()>,
+}
+
+impl Running {
+    async fn release_hold(self) {
+        drop(self.hold_release);
+        let _ = self.hold_task.await;
+    }
 }
 
 #[derive(Default)]
@@ -138,6 +149,8 @@ struct ShellInput {
     tree: Arc<TimelineTree>,
     lifecycle: Arc<SessionLifecycle>,
     identity: Arc<SessionScope>,
+    /// This part's row, which owns each run's Session hold.
+    ctx: Ctx,
     /// This generation's cancellation: with the Session's closing, it ends
     /// every run.
     generation: CancellationToken,
@@ -282,7 +295,7 @@ impl ShellInput {
         if self.generation.is_cancelled() {
             return Err(RpcError::reloading());
         }
-        if self.lifecycle.phase() >= SessionPhase::Closing {
+        if self.identity.phase() >= SessionPhase::Closing {
             return Err(RpcError::closed());
         }
         if registry.running.is_some() {
@@ -302,7 +315,7 @@ impl ShellInput {
 
     /// The Session part is ending: a run then writes nothing.
     fn ending(&self) -> bool {
-        self.generation.is_cancelled() || self.lifecycle.phase() >= SessionPhase::Closing
+        self.generation.is_cancelled() || self.identity.phase() >= SessionPhase::Closing
     }
 
     /// Completes when this generation unloads or its Session starts closing,
@@ -325,14 +338,21 @@ impl ShellInput {
 
     /// Removes the run from the registry, releasing its Session hold. The
     /// caller cancels `ended` after the child is gone.
-    fn withdraw(&self, run_id: &str) {
-        let mut registry = self.registry.lock().unwrap();
-        if registry
-            .running
-            .as_ref()
-            .is_some_and(|running| running.info.run_id == run_id)
-        {
-            registry.running = None;
+    async fn withdraw(&self, run_id: &str) {
+        let ended = {
+            let mut registry = self.registry.lock().unwrap();
+            if registry
+                .running
+                .as_ref()
+                .is_some_and(|running| running.info.run_id == run_id)
+            {
+                registry.running.take()
+            } else {
+                None
+            }
+        };
+        if let Some(running) = ended {
+            running.release_hold().await;
         }
     }
 
@@ -361,7 +381,7 @@ impl ShellInput {
                 task_id: host_task_id.to_owned(),
             })
             .await;
-        self.withdraw(run_id);
+        self.withdraw(run_id).await;
     }
 
     async fn run(
@@ -426,7 +446,7 @@ impl ShellInput {
         };
         let (send, reply) = oneshot::channel();
         let (stop, ended) = (CancellationToken::new(), CancellationToken::new());
-        let info = {
+        {
             let mut registry = self.registry.lock().unwrap();
             self.admit(&registry, &p.run_id, &cancel)?;
             if registry.stopped.remove(&p.run_id) {
@@ -439,42 +459,106 @@ impl ShellInput {
                     "durationMs": 0,
                 }));
             }
-            let hold = self.lifecycle.take_hold().ok_or_else(RpcError::closed)?;
-            let info = RunInfo {
-                run_id: p.run_id,
-                branch_id,
-                mode: p.mode,
-                command: p.command,
-                started_at: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
-            };
-            registry.used.insert(info.run_id.clone());
-            registry.running = Some(Running {
-                info: info.clone(),
-                stop: stop.clone(),
-                ended: ended.clone(),
-                _hold: hold,
-            });
-            info
+        }
+        let (acquired_tx, acquired_rx) = oneshot::channel::<()>();
+        let release_hold = CancellationToken::new();
+        let wait_hold = release_hold.clone();
+        let hold_release = release_hold.drop_guard();
+        let hold_scope = self.identity.clone();
+        let hold_ctx = self.ctx.clone();
+        let hold_task = self.runs.spawn(async move {
+            let _ = hold_scope
+                .keep(&hold_ctx, move || {
+                    Box::pin(async move {
+                        let _ = acquired_tx.send(());
+                        wait_hold.cancelled().await;
+                        Ok(serde_json::Value::Null)
+                    })
+                })
+                .await;
+        });
+        if acquired_rx.await.is_err() {
+            drop(hold_release);
+            let _ = hold_task.await;
+            return Err(RpcError::closed());
+        }
+        let mut hold = Some((hold_release, hold_task));
+        let admitted = {
+            let mut registry = self.registry.lock().unwrap();
+            match self.admit(&registry, &p.run_id, &cancel) {
+                Err(error) => Err(error),
+                Ok(()) if registry.stopped.remove(&p.run_id) => {
+                    registry.used.insert(p.run_id.clone());
+                    Ok(None)
+                }
+                Ok(()) => {
+                    let (hold_release, hold_task) = hold.take().expect("hold acquired");
+                    let info = RunInfo {
+                        run_id: p.run_id.clone(),
+                        branch_id,
+                        mode: p.mode,
+                        command: p.command,
+                        started_at: SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64,
+                    };
+                    registry.used.insert(info.run_id.clone());
+                    registry.running = Some(Running {
+                        info: info.clone(),
+                        stop: stop.clone(),
+                        ended: ended.clone(),
+                        hold_release,
+                        hold_task,
+                    });
+                    Ok(Some(info))
+                }
+            }
+        };
+        let info = match admitted {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                if let Some((hold_release, hold_task)) = hold {
+                    drop(hold_release);
+                    let _ = hold_task.await;
+                }
+                return Ok(json!({
+                    "runId": p.run_id,
+                    "status": "stopped",
+                    "output": "",
+                    "truncated": false,
+                    "durationMs": 0,
+                }));
+            }
+            Err(error) => {
+                if let Some((hold_release, hold_task)) = hold {
+                    drop(hold_release);
+                    let _ = hold_task.await;
+                }
+                return Err(error);
+            }
         };
         if self.ending() || self.runs.is_closed() {
-            self.withdraw(&info.run_id);
+            self.withdraw(&info.run_id).await;
             ended.cancel();
             return Err(RpcError::interrupted());
         }
         if let Err(error) = self.platform.spawn(request, self.launch_cancelled()).await {
-            {
+            let ended_run = {
                 let mut registry = self.registry.lock().unwrap();
                 if registry
                     .running
                     .as_ref()
                     .is_some_and(|running| running.info.run_id == info.run_id)
                 {
-                    registry.running = None;
                     registry.used.remove(&info.run_id);
+                    registry.running.take()
+                } else {
+                    None
                 }
+            };
+            if let Some(running) = ended_run {
+                running.release_hold().await;
             }
             ended.cancel();
             return Err(spawn_failed(error));
@@ -708,7 +792,10 @@ impl ShellInput {
             };
             (Ok(result), outcome)
         };
-        self.registry.lock().unwrap().running = None;
+        let ended_run = self.registry.lock().unwrap().running.take();
+        if let Some(running) = ended_run {
+            running.release_hold().await;
+        }
         ended.cancel();
         span.record("outcome", outcome.as_str());
         let _ = reply.send(result);
@@ -873,6 +960,7 @@ impl DynPlugin for ShellInputPlugin {
                 tree,
                 lifecycle,
                 identity,
+                ctx: ctx.clone(),
                 generation: ctx.cancellation_token(),
                 runs: TaskTracker::new(),
                 launch: tokio::sync::Mutex::new(()),

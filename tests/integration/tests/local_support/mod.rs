@@ -316,16 +316,21 @@ impl DynPlugin for OpeningDispatchHoldPlugin {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let hold = self.hold.clone();
-            dispatcher.subscribe(ctx, "OpeningDispatchHold", &["branch/start"], move |_| {
-                let hold = hold.clone();
-                Box::pin(async move {
-                    if hold.armed.swap(false, Ordering::SeqCst) {
-                        hold.entered.notify_one();
-                        hold.release.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "OpeningDispatchHold".to_owned(),
+                vec!["branch/start".to_owned()],
+                Arc::new(move |_| {
+                    let hold = hold.clone();
+                    Box::pin(async move {
+                        if hold.armed.swap(false, Ordering::SeqCst) {
+                            hold.entered.notify_one();
+                            hold.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -338,11 +343,25 @@ pub struct LifecycleProbe {
     pub events: Mutex<Vec<(String, &'static str)>>,
     pub recorded: Notify,
     lifecycles: Mutex<std::collections::HashMap<String, Arc<SessionLifecycle>>>,
+    scopes: Mutex<std::collections::HashMap<String, Arc<SessionScope>>>,
+    rows: Mutex<std::collections::HashMap<String, rutis::Ctx>>,
     trees: Mutex<std::collections::HashMap<String, Arc<TimelineTree>>>,
     hold_close: std::sync::atomic::AtomicBool,
     pub close_held: Notify,
     pub release_close: Notify,
 }
+/// One live `sessionScope.keep` callback held open by [`LifecycleProbe::keep_open`].
+pub struct KeptHold {
+    release: tokio_util::sync::DropGuard,
+    task: tokio::task::JoinHandle<dim_agent_runtime::Result<serde_json::Value>>,
+}
+impl KeptHold {
+    pub async fn release(self) {
+        drop(self.release);
+        let _ = self.task.await;
+    }
+}
+
 impl LifecycleProbe {
     pub fn hold_next_close(&self) {
         self.hold_close.store(true, Ordering::SeqCst);
@@ -351,6 +370,39 @@ impl LifecycleProbe {
     /// detached work uses it.
     pub fn lifecycle(&self, session: &str) -> Arc<SessionLifecycle> {
         self.lifecycles.lock().unwrap()[session].clone()
+    }
+    /// Runs `sessionScope.keep` in a task and returns a handle once the
+    /// callback is running, or `None` when `keep` refuses before calling it.
+    pub async fn keep_open(&self, session: &str) -> Option<KeptHold> {
+        let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel::<()>();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let wait = stop.clone();
+        let release = stop.drop_guard();
+        let scope = self.scope(session);
+        let row = self.row(session);
+        let task = tokio::spawn(async move {
+            scope
+                .keep(&row, move || {
+                    Box::pin(async move {
+                        let _ = acquired_tx.send(());
+                        wait.cancelled().await;
+                        Ok(serde_json::Value::Null)
+                    })
+                })
+                .await
+        });
+        if acquired_rx.await.is_err() {
+            drop(release);
+            let _ = task.await;
+            return None;
+        }
+        Some(KeptHold { release, task })
+    }
+    pub fn scope(&self, session: &str) -> Arc<SessionScope> {
+        self.scopes.lock().unwrap()[session].clone()
+    }
+    pub fn row(&self, session: &str) -> rutis::Ctx {
+        self.rows.lock().unwrap()[session].clone()
     }
     /// The branch tree commands a part of `session` injects, which reach each
     /// published branch's own operations.
@@ -422,6 +474,12 @@ impl DynPlugin for LifecycleProbePlugin {
                 .lock()
                 .unwrap()
                 .insert(id.clone(), lifecycle.clone());
+            probe
+                .scopes
+                .lock()
+                .unwrap()
+                .insert(id.clone(), identity.clone());
+            probe.rows.lock().unwrap().insert(id.clone(), ctx.clone());
             probe.trees.lock().unwrap().insert(id.clone(), tree);
             probe.record(&id, "applied");
             let task = tokio::spawn(async move {

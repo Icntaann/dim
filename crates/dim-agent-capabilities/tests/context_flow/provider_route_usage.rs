@@ -218,7 +218,9 @@ async fn route_session(
 
 async fn usage(session: &Session) -> dim_agent_capabilities::context_preparation::ContextUsage {
     session
-        .service::<ContextPreparation>("main")
+        .line("main")
+        .unwrap()
+        .service::<ContextPreparation>()
         .unwrap()
         .usage(CancellationToken::new())
         .await
@@ -478,8 +480,14 @@ async fn a_non_replaying_model_switch_reads_no_history() {
 /// Runs one manual compaction and waits for its result: the Loop processes
 /// the command on the branch's next publication.
 async fn compact_and_wait(session: &Session) -> ContextCompactionData {
-    let command = compact(&session.service::<AgentLoop>("main").unwrap())
-        .expect("the manual compaction command");
+    let command = compact(
+        &session
+            .line("main")
+            .unwrap()
+            .service::<AgentLoop>()
+            .unwrap(),
+    )
+    .expect("the manual compaction command");
     let mut published = session
         .publication("main")
         .expect("main is a published line")
@@ -534,7 +542,9 @@ async fn a_manual_cut_before_a_switch_keeps_usage_available() {
         "the manual cut is the latest turn's start, before the route change: {result:?}"
     );
     let usage = session
-        .service::<ContextPreparation>("main")
+        .line("main")
+        .unwrap()
+        .service::<ContextPreparation>()
         .unwrap()
         .usage(CancellationToken::new())
         .await;
@@ -636,7 +646,9 @@ async fn restore_folds_replay_bytes_by_the_current_route() {
         .await
         .unwrap();
     let usage = restored
-        .service::<ContextPreparation>("main")
+        .line("main")
+        .unwrap()
+        .service::<ContextPreparation>()
         .unwrap()
         .usage(CancellationToken::new())
         .await
@@ -671,7 +683,9 @@ async fn restore_folds_replay_bytes_by_the_current_route() {
     .unwrap();
     let restored = agent.restore_session(id, Default::default()).await.unwrap();
     let usage = restored
-        .service::<ContextPreparation>("main")
+        .line("main")
+        .unwrap()
+        .service::<ContextPreparation>()
         .unwrap()
         .usage(CancellationToken::new())
         .await
@@ -764,7 +778,9 @@ async fn a_v5_usage_result_restores_and_compacts_under_v6() {
     .unwrap();
     let restored = agent.restore_session(id, Default::default()).await.unwrap();
     let usage = restored
-        .service::<ContextPreparation>("main")
+        .line("main")
+        .unwrap()
+        .service::<ContextPreparation>()
         .unwrap()
         .usage(CancellationToken::new())
         .await
@@ -784,7 +800,9 @@ async fn a_v5_usage_result_restores_and_compacts_under_v6() {
         "a v5 result stays usable across a compaction cut: {result:?}"
     );
     let after = restored
-        .service::<ContextPreparation>("main")
+        .line("main")
+        .unwrap()
+        .service::<ContextPreparation>()
         .unwrap()
         .usage(CancellationToken::new())
         .await;

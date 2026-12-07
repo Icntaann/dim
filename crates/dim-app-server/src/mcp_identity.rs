@@ -25,7 +25,9 @@ pub(crate) fn from_definitions(tools: &[ToolDefinition]) -> ToolIdentities {
 /// The identities the branch's adopted configuration declares, falling back
 /// to the live registry only when no configuration is readable.
 pub(crate) fn live(session: &Session, branch: &str) -> Option<Arc<ToolIdentities>> {
-    if let Ok(Some(snapshot)) = session.get::<PromptSnapshot>(branch)
+    if let Ok(Some(snapshot)) = session
+        .line(branch)
+        .map(|owner| owner.get::<PromptSnapshot>())
         && let Some(configuration) = snapshot.configuration
     {
         return Some(Arc::new(
