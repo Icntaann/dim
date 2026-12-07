@@ -1035,7 +1035,10 @@ async fn postgres_upgrades_a_format_three_store_written_by_main_and_keeps_reques
     assert_eq!(upgraded.store_id(), store_id);
     let timeline = PostgresTimelineStore::new(upgraded.clone());
     let lines = timeline.branches("format3").await.unwrap();
-    assert_eq!(directory_title(&lines, "line-a").as_deref(), Some("first line"));
+    assert_eq!(
+        directory_title(&lines, "line-a").as_deref(),
+        Some("first line")
+    );
     assert_eq!(
         directory_title(&lines, "line-b").as_deref(),
         Some("另一个名字")
@@ -1116,15 +1119,7 @@ async fn request_content(
         .await
         .unwrap()
         .into_iter()
-        .map(|row| {
-            (
-                row.get(0),
-                row.get(1),
-                row.get(2),
-                row.get(3),
-                row.get(4),
-            )
-        })
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)))
         .collect()
 }
 

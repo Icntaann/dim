@@ -34,8 +34,7 @@ const FORMAT: i32 = 4;
 /// Adds the branch title column and its root-only constraint. A new store and
 /// every store below format 4 run this same step, so a fresh and an upgraded
 /// store have the same column order.
-const ADD_BRANCH_TITLE: &str =
-    "ALTER TABLE timeline_branches ADD COLUMN title BYTEA;
+const ADD_BRANCH_TITLE: &str = "ALTER TABLE timeline_branches ADD COLUMN title BYTEA;
      ALTER TABLE timeline_branches ADD CONSTRAINT timeline_branches_title
          CHECK (branch_id <> 'main' OR title IS NULL)";
 
@@ -276,9 +275,7 @@ impl PostgresStorage {
             tx.batch_execute(include_str!("postgres/schema.sql"))
                 .await
                 .map_err(db_error)?;
-            tx.batch_execute(ADD_BRANCH_TITLE)
-                .await
-                .map_err(db_error)?;
+            tx.batch_execute(ADD_BRANCH_TITLE).await.map_err(db_error)?;
             tx.batch_execute(include_str!("postgres/request.sql"))
                 .await
                 .map_err(db_error)?;
@@ -308,9 +305,7 @@ impl PostgresStorage {
                 request::upgrade(tx).await?;
             }
             if matches!(version, Some(1 | 2 | 3)) {
-                tx.batch_execute(ADD_BRANCH_TITLE)
-                    .await
-                    .map_err(db_error)?;
+                tx.batch_execute(ADD_BRANCH_TITLE).await.map_err(db_error)?;
                 backfill_branch_titles(tx).await?;
                 tx.execute(
                     "UPDATE dim_store_format SET version=$1 WHERE singleton",
