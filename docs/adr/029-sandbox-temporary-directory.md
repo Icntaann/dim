@@ -29,9 +29,15 @@ failed spawn removes it at once.
 
 ### D1. Every sandboxed process tree gets its own directory, on every platform with a backend
 
-Preparation creates one empty directory with mode 0700 and a fresh name under the service's system
-temporary directory, adds it to the writable roots and sets `TMPDIR` to it in the child environment.
-This is the macOS behaviour, applied on Linux as well. Without the sandbox nothing changes.
+Preparation creates one empty directory with mode 0700 and a fresh name under the directory
+`std::env::temp_dir()` names — the per-user `/var/folders/…/T` on macOS, `/tmp` on Linux unless the
+daemon sets `TMPDIR` — adds it to the writable roots and sets `TMPDIR` to it in the child
+environment. This is the macOS behaviour, applied on Linux as well. Without the sandbox nothing
+changes.
+
+The parent is not a grant. Only the created directory is bound, so a daemon whose `TMPDIR` is set
+somewhere else exposes one directory there and not the tree around it. `/tmp`, `/var/tmp` and every
+other entry of the parent stay ungranted.
 
 Failures keep their macOS meaning: if the directory cannot be created, the payload does not run and
 preparation fails as `isolation_unavailable` with a message naming the switch to turn off.
@@ -40,9 +46,15 @@ preparation fails as `isolation_unavailable` with a message naming the switch to
 
 The process tree handle owns the directory. Dropping the handle removes it on a blocking worker; a
 background handoff moves the handle, so BackgroundExec keeps the directory until the task settles; a
-failed spawn removes it at once; a descendant that outlives its reaped command root loses it. If the
-App Server dies, the directory stays in the system temporary area for the operating system's ordinary
-cleanup — no startup sweep, no registry, no recovery.
+failed spawn removes it at once; a descendant that outlives its reaped command root loses it. A
+persistent shell receives one for its lifetime, as the design already states, and keeps it across
+the commands that shell runs. If a removal fails — a non-empty directory, a descendant still holding
+it as its working directory — the handle reports that to its owner and the directory stays; nothing
+retries.
+
+If the App Server dies, the directory stays behind. macOS cleans `/var/folders` by its own rules;
+Linux guarantees nothing, so such a directory lives until the system's temporary-file cleanup or a
+reboot. There is no startup sweep, no registry and no recovery.
 
 ### D3. It is not a grant, a setting or a declaration
 
@@ -50,8 +62,12 @@ cleanup — no startup sweep, no registry, no recovery.
   user has nothing in it, and it disappears with the command, so the closed vocabulary of user-chosen
   reads stays closed.
 - It has no setting and no UI row. The switch already decides whether a command is sandboxed.
-- The process and persistent-shell declarations keep their text. The model reads `TMPDIR` from its
-  environment like any other variable.
+- The process and persistent-shell declarations do not keep their text. Both describe the boundary
+  per platform today: `ISOLATION_SUMMARY` names `$TMPDIR` for macOS and says "write only inside the
+  session workspace" for the other platforms, and the platform list in the failure note does the
+  same. Both must name the directory on Linux too, or the model is told something untrue about the
+  boundary it runs under.
+- The model reads `TMPDIR` from its environment like any other variable.
 - No size bound. An unbounded temporary directory is what the platform does outside the sandbox, and
   a bound needs its own answer to what happens when a build exceeds it.
 
@@ -60,12 +76,26 @@ cleanup — no startup sweep, no registry, no recovery.
 `TMPDIR` names a private directory, not a shared one. Tools that open `/tmp` literally still fail,
 and that is intended: a shared path inside the namespace would be a channel between processes that
 otherwise cannot see each other. Linux gains a writable directory per tree; `/tmp`, `/var/tmp` and
-the user's own `TMPDIR` stay ungranted. macOS behaviour is unchanged.
+the user's own `TMPDIR` stay ungranted as paths, and only the created directory below them is bound.
+macOS behaviour is unchanged.
+
+### D5. Not for host-owned helpers, and not visible to the file tools
+
+A host-owned helper (`spawn_confined_process`) gets no `TMPDIR` from this decision. Its `Confinement`
+names the directories it may write, a temporary directory is not one of them, and the set of system
+services stays closed; a helper that needs one names it in its `write` list.
+
+The directory also lies outside the file-access facts of ADR 014, so `read`, `glob` and `grep` cannot
+reach a file a command left there: the model sees that file only through the command's own output.
+Both are intended — the directory belongs to the process, not to the Session.
 
 ## Consequences
 
 - `prepare_isolated_process` creates the directory on every platform instead of macOS only. The
   `TemporaryDirectory` type, its ownership and its cleanup path already exist and are reused.
+- `ISOLATION_SUMMARY` and the failure note's platform list lose their macOS branch: both name the
+  directory on every platform, and the doc comment above `ISOLATION_SUMMARY` ("Only the macOS
+  default gives each process tree a writable TMPDIR") goes with them.
 - `host-platform-isolation.md` §Temporary directory becomes platform-wide, and the Linux paragraph's
   "The namespace has no `/tmp` and receives no TMPDIR" becomes "no `/tmp`; `TMPDIR` is the
   per-process directory".
@@ -73,7 +103,10 @@ the user's own `TMPDIR` stay ungranted. macOS behaviour is unchanged.
   platform list of what a sandboxed command can write gains the directory.
 - Tests: a sandboxed `mktemp` and a heredoc succeed on Linux; two processes get different
   directories; the directory is gone after the tree settles and present across a background handoff;
-  a creation failure refuses the payload as `isolation_unavailable`.
+  a persistent shell keeps one across the commands it runs; a failed removal is reported to the
+  owner and leaves the directory; a creation failure refuses the payload as
+  `isolation_unavailable`; the declaration text and the failure note name the directory on both
+  platforms.
 - No backend change, no new setting, no Timeline fact.
 
 ## Non-goals
@@ -103,13 +136,16 @@ ADR 028 is untouched; its read vocabulary stays closed because this directory is
 | §4 rule 8 | `TemporaryDirectory` and the tree drop are existing mechanisms; no requirement is raised to the runtime. |
 | §4 rule 9 | No Timeline fact. |
 | ADR 002 D2 | No wiring plugin. |
-| ADR 002 D3 | The dependency shape is unchanged: the process part creates and owns; consumers attach the handle. |
+| ADR 002 D3 | The dependency shape is unchanged: the process part creates the directory, the consumer's process-tree handle owns it (`tree.hold`), and no new dependency is introduced. |
 | ADR 002 D4 | Not configuration at all; no source, no revision, no read at use time. |
 | ADR 002 D5 | Nothing crosses a language boundary. |
 
 ## Ablation
 
-One platform condition removed and two documents corrected. The type, the ownership rule, the drop
-behaviour and the failure path already exist for macOS, so the decision adds no mechanism, no
-setting, no size policy and no registry. If the Linux sentence in the design document is right as
-written, then this decision is unnecessary — that is the test it has to pass in review.
+One platform condition removed, two documents and two text constants corrected. The type, the
+ownership rule, the drop behaviour and the failure path already exist for macOS, so the decision
+adds no mechanism, no setting, no size policy and no registry.
+
+The falsifier: if the design intends the asymmetry rather than describing it, it owes a reason for
+why a Linux command may hold no temporary file and a macOS one may. The present sentence gives none,
+and a boundary that differs by platform without a reason is the defect, not the decision.

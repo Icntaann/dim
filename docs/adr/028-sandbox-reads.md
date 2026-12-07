@@ -50,19 +50,28 @@ next to the system roots it already captures.
 | `npm-cache` | `~/.npm/_cacache` | directory, read-only |
 | `git-config` | `~/.gitconfig`, the XDG git `config`, `ignore` and `attributes`, and each one's canonical target when a dotfile manager makes it a symlink | files, read-only |
 
-An absent field means the default list, which is `toolchains`, `cargo-cache`, `npm-cache` and
-`git-config`; an empty list means no home store. The field is user-scope configuration with the CAS
-revision of the settings service, owned by `ExecutionSettings` as in ADR 011 D1 and read through the
-existing `ExecutionSettingsHost` port. There is no project file and no separate management surface.
-The field is inert while the sandbox is off.
+An absent or empty field means no store: every name below is opt-in. A default would silently widen
+the boundary of every existing sandboxed Linux user, and one of the names carries a credential risk
+of its own — a `~/.gitconfig` may hold `http.extraHeader` or `url.*.insteadOf` with a token in it.
 
-An unknown name fails preparation as `isolation_config_invalid`. A name whose paths are not there
-contributes nothing, exactly as the built-in roots behave today; a path that exists but cannot be
-used — the wrong kind, unreadable, unresolvable — fails the same way, and the message names it.
+The field is user-scope configuration with the CAS revision of the settings service, owned by
+`ExecutionSettings` as in ADR 011 D1 and read through the existing `ExecutionSettingsHost` port. There
+is no project file and no separate management surface. The field is inert while the sandbox is off. A
+client that writes the source without knowing the field must not clear it: an absent `sandboxReads`
+preserves the stored list, and `[]` is the explicit none.
+
+An unknown name is refused at the `settings.update` schema boundary, so the source never holds a
+value preparation would have to reject. A name whose paths are not there contributes nothing, exactly
+as the built-in roots behave today; a path that exists but cannot be used — the wrong kind,
+unreadable, unresolvable — fails preparation as `isolation_config_invalid`, and the message names it.
+
+A name covers a store, not a toolchain installation. `cargo` reached through `~/.cargo/bin`, or a
+version manager such as nvm, is not part of any name; a launcher that is out of reach fails as an
+ordinary command error, not as an isolation failure.
 
 Names rather than paths are the decision: a repository file cannot express `~/.ssh`, a model cannot
 express a device node, and a typo cannot silently widen a grant. Only the names this decision lists
-exist — the four stores above and the three credentials in
+exist — the four stores above and the two credentials in
 [D6](#d6-credentials-are-a-capability-not-a-file); anything else is invalid.
 
 ### D2. Session grants are read-only binds, resolved by the caller
@@ -106,7 +115,8 @@ The existing preparation rules stay and gain three:
 An unknown name, an unusable path or an unusable grant fails preparation as
 `isolation_config_invalid`, and the message names the entry. A path that no longer exists is
 dropped: it can widen nothing, and a deleted cache must not disable the sandbox until the user
-cleans the setting.
+cleans the setting. A grant that falls inside a writable root is reported to the user and not bound;
+it does not fail the command, because the path stays reachable through the writable root anyway.
 
 ### D5. Visibility
 
@@ -122,20 +132,25 @@ is added, and ADR 010's failure note is unchanged.
 
 ### D6. Credentials are a capability, not a file
 
-`gh` and `git push` need a credential, and a credential should be usable without becoming readable:
-anything the model's command can read can be printed into its answer or copied into the workspace,
-and with Network on it can leave the host. The vocabulary therefore prefers a capability over
-content, and names each credential separately so that the user chooses it on purpose:
+`git push` needs a credential, and a credential should be usable without becoming readable: anything
+the model's command can read can be printed into its answer or copied into the workspace, and with
+Network on it can leave the host. The vocabulary therefore prefers a capability over content, and
+names each credential separately so that the user chooses it on purpose:
 
 | Name | What the command gets | Readable by the model | Needs Network |
 | --- | --- | --- | --- |
 | `ssh-agent` | the agent's UNIX socket bound at its own path, `SSH_AUTH_SOCK` set | no: the key never enters the namespace, the agent signs | no; `git commit -S` works offline |
-| `gh-token` | `GH_TOKEN` in the child environment, taken from the daemon's environment | yes: `env` prints it | yes |
 | `ssh-known-hosts` | `~/.ssh/known_hosts` and `~/.ssh/config`, read-only files | no: host names and options, no key material | no |
 
-None of them is in the default list. No name grants `~/.ssh` as a directory, a private key file,
-`~/.git-credentials`, the XDG `credentials` file or `~/.config/gh/hosts.yml`: each hands the model a
-credential it can copy.
+None of them is in the vocabulary by default. No name grants `~/.ssh` as a directory, a private key
+file, `~/.git-credentials`, the XDG `credentials` file or `~/.config/gh/hosts.yml`: each hands the
+model a credential it can copy.
+
+`gh` is not covered in this version. Its token has no capability form that `gh` accepts, so the only
+carrier would be a bearer token in the child environment — readable by every build script and
+carried out of the host with Network on. A daemon that does not export it would also fail every
+sandboxed preparation, which is the wrong failure. `!gh pr create` keeps that workflow outside the
+boundary (ADR 003 D1) until its own decision is taken.
 
 - A credential entry is read-only. A writable credential store would let the model plant an
   `authorized_keys` entry or its own token for a later command on the host.
@@ -143,16 +158,30 @@ credential it can copy.
   path the daemon's own `SSH_AUTH_SOCK` names and is owned by the uid the daemon runs as. Anything
   else fails preparation as `isolation_config_invalid`. `ssh-add -c` on the host turns each signature
   into a user confirmation, which is the layer where such an approval belongs.
-- `gh-token` is the deliberate exception to that preference: a token has no capability form that
-  `gh` accepts, so it is handed over as an environment entry and is readable. It is a token the user
-  issues, scopes and can revoke, not a key; the panel says so, and every offline use — commit
-  signing included — stays on the agent path.
-- Preparation adds `GH_TOKEN` and `SSH_AUTH_SOCK` to the child environment only when the matching
-  entry is selected. The existing allowlist keeps dropping both otherwise, so a daemon that happens
-  to export them grants nothing by accident.
+- The socket is a root of its own kind, not a file. `roots()` accepts only directories and regular
+  files today, and the Seatbelt profile allows an outbound UNIX socket only while Network is on;
+  both have to carry the selected agent: a socket root type in preparation, and a
+  `network-outbound (remote unix-socket (literal …))` rule that does not depend on the switch.
+  `git commit -S` on macOS must work with Network off, and that is an acceptance test.
+- Preparation adds `SSH_AUTH_SOCK` to the child environment only when `ssh-agent` is selected. The
+  existing allowlist keeps dropping it otherwise, so a daemon that happens to export it grants
+  nothing by accident.
 - Where the user does not want a credential inside the sandbox at all, the workflow stays outside
   this boundary: `!` commands run with ordinary spawn (ADR 003 D1), so `!git push` and `!gh pr
   create` keep working with the host's own credentials.
+
+### D7. Only the user's own decision widens the boundary
+
+ADR 012 D3 lets any client that may call the Session's methods write a grant, and the web entry has
+its own allowlist. A grant from a connection that is not `Entry::Local` must therefore not become a
+sandbox root: otherwise a paired client, or a compromised one, turns `~` or `/` into a readable root
+for the next process without the user seeing it. A grant written on a local connection is bound; any
+other keeps its file-tool effect and is not bound, and the approval text says so. This adds no
+identity tier — the connection layer already classifies its entries, and the rule only reads that
+classification.
+
+The same holds for the field: `sandboxReads` is written through `settings.update`, so a connection
+that is not local may read it but not change it.
 
 ## Consequences
 
@@ -160,17 +189,21 @@ credential it can copy.
   `/settings` and local management clients keep their contract. `clients.md`, `settings-service.md`
   and the Chinese mirrors are updated under their owners.
 - `prepare_isolated_process` gains the grant roots as a parameter; `exec` and ShellSession resolve
-  them. `HostPlatform` gains the name-to-path table and the conditional `GH_TOKEN`/`SSH_AUTH_SOCK`
-  pass-through described in D6.
+  them. `HostPlatform` gains the name-to-path table, a socket root type and the conditional
+  `SSH_AUTH_SOCK` pass-through described in D6.
 - `host-platform-isolation.md` states the default store list per platform and replaces the sentence
   that a sandboxed `git` runs without configuration on Linux.
-- Tests: each name resolves to its documented paths and skips a missing one; an unknown name fails
-  as `isolation_config_invalid`; a `dir` and a `file` grant produce `--ro-bind` entries with
-  source equal to destination; a socket path is refused except the agent's; a grant inside a
-  writable root is reported; a grant that disappeared is dropped; a duplicate grant and a grant that
-  repeats a store name are one bind; an `ssh-agent` entry whose path is not a UNIX socket owned by
-  the daemon's uid is refused; `gh-token` absent from the daemon's environment fails as
-  `isolation_config_invalid`, and present reaches the child as `GH_TOKEN`.
+- Tests: each name resolves to its documented paths and skips a missing one; an unknown name is
+  refused by the settings schema; a `dir` and a `file` grant produce `--ro-bind` entries with source
+  equal to destination; a socket path is refused except the agent's; a grant inside a writable root
+  is reported; a grant that disappeared is dropped; a duplicate grant and a grant that repeats a
+  store name are one bind; an `ssh-agent` entry whose path is not a UNIX socket owned by the daemon's
+  uid is refused; `git commit -S` works with Network off against a bound agent; a written source
+  without `sandboxReads` keeps the stored list; a grant and a field write from a non-local entry
+  change neither the boundary nor the source; the `<dim-state>` snapshot carries `sandbox` and
+  `network` only.
+- The Process isolation panel has to show and edit a list of names; today it offers three fixed
+  choices. That is a change in the panel's owner, not a new setting.
 - The CLI's Execution boundary page (`crates/dim-cli/README.md`) owns the sentence that a new grant
   applies to the next process, under its existing owner; the Process isolation panel and the
   declaration text keep their owners. `EnvironmentSettings` owns the snapshot and delivers the two
@@ -185,6 +218,7 @@ credential it can copy.
   vocabulary above).
 - A private key, `~/.ssh` as a directory, `~/.git-credentials`, the XDG `credentials` file or
   `~/.config/gh/hosts.yml` as a grant, and any writable credential store.
+- A `gh` token in the child environment, and therefore `gh` inside the sandbox in this version.
 - Write grants as writable binds; ADR 012 D2's write sentence stays with the file-tool table, and
   its read half is bound as a read-only root.
 - A project-scoped source, a policy file, path patterns, globs or `~` expansion in configuration.
@@ -219,6 +253,7 @@ default, switch surface and failure behaviour are unchanged.
 | ADR 002 D3 | Dependencies keep pointing to owners: the process part reads the process-scoped port, and the Session part resolves grants before calling it. |
 | ADR 002 D4 | Business configuration, read at each process start. |
 | ADR 002 D5 | The store field is a serializable name list; grants keep their existing language-neutral contract. |
+| ADR 012 D3 | D7 reads the connection layer's existing entry classification instead of adding an identity tier; a grant stays a plain user action on the connection that made it. |
 
 ## Ablation
 
