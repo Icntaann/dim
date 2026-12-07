@@ -26,13 +26,13 @@ flowchart LR
   SI -- "在 Session cwd 中构造并 spawn" --> HP
   SI -- "Branch::input（Append）" --> TC
   TC --> IQ
-  SI -- "cwd、closing()、hold()、运行 span" --> SS
+  SI -- "cwd、closing()、keep()、运行 span" --> SS
   classDef new fill:#d3f9d8,stroke:#2b8a3e,color:#000
 ```
 
 | 部分 | 作用域 | 依赖 | 提供 |
 | --- | --- | --- | --- |
-| `ShellInputPlugin` | Session | `P:HostPlatform`（与 WorkspaceTools 的用法相同）、`S:SessionConfig`（`cwd`）、`S:TimelineTree`、`S:SessionLifecycle`、`S:SessionIdentity`、`S:sessionMethods` | 把 `shell` 注册到 `sessionMethods` |
+| `ShellInputPlugin` | Session | `P:HostPlatform`（与 WorkspaceTools 的用法相同）、`S:TimelineTree`、`S:SessionLifecycle`、`S:SessionScope`、`S:sessionMethods` | 把 `shell` 注册到 `sessionMethods` |
 
 依赖的契约：
 
@@ -329,8 +329,8 @@ setsid  o--------------------------------------> own session (POSIX): not reache
 
 | 步骤 | 机制 |
 | --- | --- |
-| 启动 | 解析参数（`invalid_params`）；准入（见下）；通过 `S:TimelineTree` 解析分支；准备阶段与调用的取消令牌竞争；然后在登记表的锁内一步完成：再次准入、取得 Session 持有并连同持有登记运行，并在本代的任务跟踪器中启动它的任务，而不是在调用中运行。任务在锁释放后启动 host 进程（`spawn`；`spawn_failed`）；启动失败会撤回登记项。`runId` 在其进程启动后、或被先到的 stop 结束后才算用过，被拒绝的启动不占用它 |
-| 准入 | 依次拒绝：调用已被中断（`operation_interrupted`）、本代正在卸载（`service_reloading`）、Session 正在关闭（`session_closed`）、已有登记的运行（`shell_busy`）、`runId` 已用过（`duplicate_run`）。第二次准入随后取走为该 `runId` 记住的 stop：什么都不启动，回复 `{runId, status: "stopped", output: "", truncated: false, durationMs: 0}`，不记录，也没有 span。否则它取得 Session 持有：Session 正在关闭或已决定空闲释放时为 `None`，此时以 `session_closed` 拒绝运行，`runId` 保持未使用 |
+| 启动 | 解析参数（`invalid_params`）；准入（见下）；通过 `S:TimelineTree` 解析分支；准备阶段与调用的取消令牌竞争；先经 `sessionScope.keep(work)` 取得 Session 持有（若后续准入拒绝或未启动则立即释放）；然后在登记表的锁内一步完成：再次准入、连同持有守卫登记运行，并在本代的任务跟踪器中启动它的任务，而不是在调用中运行。任务在锁释放后启动 host 进程（`spawn`；`spawn_failed`）；启动失败会撤回登记项。`runId` 在其进程启动后、或被先到的 stop 结束后才算用过，被拒绝的启动不占用它 |
+| 准入 | 依次拒绝：调用已被中断（`operation_interrupted`）、本代正在卸载（`service_reloading`）、Session 正在关闭（`session_closed`）、已有登记的运行（`shell_busy`）、`runId` 已用过（`duplicate_run`）。第二次准入随后取走为该 `runId` 记住的 stop：什么都不启动，回复 `{runId, status: "stopped", output: "", truncated: false, durationMs: 0}`，不记录，也没有 span。若 Session 正在关闭或已决定空闲释放，`sessionScope.keep` 返回 `Closed`，此时以 `session_closed` 拒绝运行，`runId` 保持未使用 |
 | 持有 | 每次运行一个 `sessionScope.keep(work)` 持有，由登记项维持。任务把运行移出登记表时释放它：在运行的最后一个事实之后（下文的写入、`private` 的退出或终止），并在 `shell.stop` 或回复看到运行结束之前。持有期间 `Session::unload_if_idle()` 拒绝；Session 关闭不理会它（空闲卸载 §5.1） |
 | 运行 | 任务持有 host task id。它按游标读取分页输出，发送有上限的进度（A.1），并等待 host 任务结束、`shell.stop`、`SessionLifecycle::closing()` 或本代的取消；随后结算 host 任务 |
 | 调用 | `shell.run` 的处理函数等待运行的结果或调用的取消令牌，先到者为准。令牌触发时它立即返回，运行不受影响（见下文两种取消） |
@@ -511,7 +511,7 @@ ShellInput 用 Rust 实现，为 dim-agent-capabilities 的 `shell_input` 模块
 
 | 中立契约 | Rust 绑定 |
 | --- | --- |
-| 插件 | `TypedPlugin`；`Deps = (Keyed<HostPlatform>, Keyed<SessionConfig>, Keyed<TimelineTree>, Keyed<SessionLifecycle>, Keyed<SessionIdentity>, Keyed<SessionMethods>)` |
+| 插件 | `TypedPlugin`；`Deps = (Keyed<HostPlatform>, Keyed<TimelineTree>, Keyed<SessionLifecycle>, Keyed<SessionScope>, Keyed<SessionMethods>)` |
 | 命名空间 `shell` | 在 `Keyed<SessionMethods>` 依赖（`dim_agent_capabilities::methods`）上调用 `methods.register(ctx, "shell", declarations, handler)`，在 `apply` 中于 ShellInput 自己的 effect 之后调用，因此它的卸载 effect 先运行。`declarations` 为 `MethodDecl { progress: true, ..MethodDecl::new("shell.run", true, Interruption::Report) }`、`MethodDecl::new("shell.stop", true, Interruption::Report)` 和 `MethodDecl::new("shell.list", false, Interruption::Report)` |
 | 处理函数 | 一个 `Handler`，以方法名、参数、调用的 `CancellationToken`（A.4 两种取消）和它的 `Progress` 调用，返回 `Result<Value, RpcError>` 的 future。自己的错误用 `RpcError::app(-32000, "shell_busy", ..)` 等，`invalid_params` 用 `RpcError::invalid`；运行时门面的错误用 `?` 转换（`From<AgentError> for RpcError`） |
 | 进度 | 处理函数的 `Progress` 参数：`progress.send(json!({"text": text}))`，有略去的字节时加上 `"skipped"`。运行任务持有它的克隆；回复之后的发送被丢弃 |

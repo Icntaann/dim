@@ -2216,7 +2216,7 @@ export interface Dispatcher {
   /**
    * Registers an ordered consumer that rebuilds: the subscribe and rebuild
    * steps of the capability reload protocol as one registration (plugin
-   * contract §5.2). It subscribes like [`Self::subscribe`] and holds the
+   * contract §5.2). It subscribes like [`Self::listen`] and holds the
    * facts that match the keys, calls `rebuild` once, which reads the facts
    * the part folds through this branch's `timeline` and returns the cutoff
    * that read took, then delivers the held facts and every later matching
@@ -2224,14 +2224,15 @@ export interface Dispatcher {
    * wait until `rebuild` returns, so work it leaves to do, such as terminals
    * for open operations, is done before them. A `rebuild` failure is
    * returned and lets no live fact through; live failures and the lifetime
-   * are [`Self::subscribe`]'s.
+   * are [`Self::listen`]'s.
    * @throws {AgentErrorThrown}
    */
   consume(name: string, keys: string[], rebuild: () => number | bigint | Promise<number | bigint>, handler: (arg0: import('./plugin.js').BranchEvent) => void | Promise<void>): Promise<void>
   /**
-   * [`Self::subscribe`] in data form, for parts in other languages: the
-   * calling row's `ctx`, owned keys, and a handler taking the committed
-   * event whose failure is the subscriber's handler failure.
+   * Registers an ordered fact listener on the calling row's `ctx`: owned
+   * keys and a handler taking each committed event, whose failure is the
+   * subscriber's handler failure. The subscription ends when the row unloads
+   * or restarts.
    * @throws {AgentErrorThrown}
    */
   listen(name: string, keys: string[], handler: (arg0: import('./plugin.js').BranchEvent) => void | Promise<void>): Promise<void>
@@ -2342,11 +2343,6 @@ export interface Timeline {
    * closed.
    */
   publicationState(): Promise<PublicationState>
-  /**
-   * Waits for the next publication change and answers the state after it;
-   * a Timeline whose channel ended answers its last state.
-   */
-  nextPublication(): Promise<PublicationState>
   /**
    * Waits until this Timeline published through `sequence`: every fact up to
    * it is durable. It answers the failure that stopped the Timeline, and

@@ -1141,17 +1141,6 @@ impl Timeline {
             closed: data.closed,
         }
     }
-    /// Waits for the next publication change and answers the state after it;
-    /// a Timeline whose channel ended answers its last state.
-    pub async fn next_publication(&self) -> PublicationState {
-        let mut changed = self.watch();
-        let _ = changed.changed().await;
-        let state = *changed.borrow_and_update();
-        PublicationState {
-            published: state.0,
-            closed: state.1,
-        }
-    }
     /// Waits until this Timeline published through `sequence`: every fact up to
     /// it is durable. It answers the failure that stopped the Timeline, and
     /// `Closed` once it closed before reaching the position.
@@ -1163,12 +1152,11 @@ impl Timeline {
                 if published >= sequence {
                     return Ok(());
                 }
+                if let Some(error) = self.failure() {
+                    return Err(error);
+                }
                 if closed {
-                    let error = self
-                        .failure()
-                        .map(AgentError::from)
-                        .unwrap_or_else(|| AgentError::Closed("timeline closed".into()));
-                    return Err(error.into());
+                    return Err(AgentError::Closed("timeline closed".into()).into());
                 }
             }
             if changed.changed().await.is_err() {

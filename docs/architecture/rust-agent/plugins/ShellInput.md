@@ -72,10 +72,10 @@ A run is prepared, admitted and registered before its process starts. The
 preparation is raced against the call's token; the second admission reads that
 token, the generation token, the Session phase and the remembered stops, so a
 call interrupted before the spawn starts nothing and leaves its `runId` unused.
-The hold's id is kept in the run's registry entry, so it is released when the run task
-removes the run after its last fact, before `shell.stop` or the reply sees the
-end; while it is held `Session::unload_if_idle()` refuses, so an idle unload
-never ends a run (idle unload R3). The host starts the process after the
+The run holds the Session through `sessionScope.keep(work)` via a release guard kept in the run's
+registry entry, so it is released when the run task removes the run after its last fact, before
+`shell.stop` or the reply sees the end; while it is held `Session::unload_if_idle()` refuses, so an
+idle unload never ends a run (idle unload R3). The host starts the process after the
 registry lock is released; a failed start withdraws the entry and leaves its
 `runId` unused. The disposer closes the tracker under the same lock, so no run
 starts after the tracker closed. The write's ending check is followed by no

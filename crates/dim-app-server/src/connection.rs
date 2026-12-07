@@ -1872,7 +1872,10 @@ impl Connection {
                 if p.task_id.is_empty() {
                     return Err(RpcError::invalid("taskId must not be empty"));
                 }
-                let result = session.line(&p.branch_id).and_then(|owner| owner.service::<BackgroundExec>())?
+                let exec = session
+                    .line(&p.branch_id)
+                    .and_then(|owner| owner.service::<BackgroundExec>())?;
+                let result = exec
                     .stop(p.task_id)
                     .await
                     .map_err(|error| match error {
@@ -2024,7 +2027,10 @@ impl Connection {
                                     ),
                                 ));
                             }
-                            let state = session.line(&branch,).map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())?
+                            use dim_agent_capabilities::prompt_state::PromptSnapshot;
+                            let state = session
+                                .line(&branch)?
+                                .get::<PromptSnapshot>()
                                 .ok_or_else(RpcError::reloading)?;
                             let current = state.configuration.ok_or_else(|| {
                             RpcError::invalid(

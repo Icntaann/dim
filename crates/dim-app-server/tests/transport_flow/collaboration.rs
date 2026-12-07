@@ -740,7 +740,11 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
                     title: None,
 }).await.unwrap();
         assert_ok(&client.rpc("session.model.update", json!({"sessionId":lead,"branchId":"main","providerId":PROVIDER,"modelId":"beta"})).await);
-        let selection = lead_session.line(&child).map(|owner| owner.get::<PromptSnapshot>()).unwrap().unwrap();
+        let selection = lead_session
+            .line(&child)
+            .unwrap()
+            .get::<PromptSnapshot>()
+            .unwrap();
         let child_selection = selection.configuration.unwrap();
         assert_eq!(child_selection.model_id, startup.model_id);
         assert_eq!(child_selection.config, startup.config);
@@ -9357,9 +9361,10 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
                     }
                     let branch = member.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "tool:danger {\"command\":\"child must not execute\"}".into(), source: dim_agent_types::BranchSource::Host { operation_id: "member-child-approval".into() }, title: None }).await.unwrap();
                     poll("member child awaits approval", async || {
+                        use dim_agent_capabilities::approval::Approval;
                         let approval = member
-.line(&branch)
-                            .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
+                            .line(&branch)
+                            .and_then(|owner| owner.service::<Approval>())
                             .ok()?;
                         let mut pending = false;
                         approval.replay(|_, _| pending = true);

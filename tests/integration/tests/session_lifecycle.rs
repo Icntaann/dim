@@ -676,3 +676,156 @@ async fn session_scope_keep_releases_on_value_error_panic_drop_and_refuses_when_
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     env.agent.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bridge_call_interruption_releases_session_scope_keep_while_caller_row_stays_alive() {
+    use rutis::host::CtxHost;
+    use rutis_bridge::session::{
+        Connection, Dispatch, Endpoint, HostDispatch, Reply, Value as RpcValue, host_key,
+        host_key_in, settle,
+    };
+    use rutis_bridge::{LocalId, PeerId, Session as BridgeSession};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    struct RemoteRuntime {
+        target: Mutex<Option<String>>,
+    }
+    impl Dispatch for RemoteRuntime {
+        fn invoke(&self, _: &Connection, _: &str, method: &str, args: RpcValue) -> Reply {
+            match method {
+                "mount" => Ok(RpcValue::Data(json!({
+                    "services": {},
+                    "features": ["rows.v2", "hosts", "leaf"],
+                    "plugins": null,
+                }))),
+                "rows.schema" => Ok(RpcValue::Data(json!({
+                    "inject": ["sessionScope"],
+                    "optional": [],
+                    "provides": {},
+                }))),
+                "hosts.provide" => {
+                    let list = args.json()?;
+                    let name = list[0].as_str().unwrap_or_default();
+                    if let Some(label) = list.get(2).and_then(|value| value.as_str()) {
+                        *self.target.lock().unwrap() = Some(format!("host:{name}\0{label}"));
+                    }
+                    Ok(RpcValue::Undefined)
+                }
+                _ => Ok(RpcValue::Undefined),
+            }
+        }
+    }
+
+    let dirs = Dirs::new();
+    let probe = Arc::new(LifecycleProbe::default());
+    let env = releasable(&dirs, &probe).await;
+    let session = idle_session(&env, &dirs).await;
+    let row = probe.row(session.id());
+    row.provide(LocalId(PeerId::new("dim-host").unwrap()))
+        .unwrap();
+    let diagnostics = session.diagnostics().unwrap();
+    let scope_plugin = diagnostics
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == "SessionScope")
+        .expect("SessionScope runs in the Session group");
+    let session_group = scope_plugin
+        .parent
+        .expect("SessionScope runs inside a Session group");
+    let session_instance = diagnostics
+        .plugins
+        .iter()
+        .find(|plugin| plugin.id == session_group)
+        .expect("Session group")
+        .instance;
+    let dispatch = row
+        .get_at::<dyn HostDispatch>(&host_key_in("sessionScope", session_instance))
+        .expect("sessionScope exports a generated HostDispatch");
+    if row.get_at(&host_key("sessionScope")).is_none() {
+        row.provide_at::<dyn HostDispatch>(host_key("sessionScope"), dispatch)
+            .unwrap();
+    }
+
+    let (host_channel, remote_channel) = rutis_bridge::memory::pair();
+    let remote_runtime = Arc::new(RemoteRuntime {
+        target: Mutex::new(None),
+    });
+    let mut remote_endpoint = Endpoint::rust(PeerId::new("remote-runtime").unwrap());
+    remote_endpoint.capabilities.push("runtime".into());
+    let remote_conn =
+        Connection::open(remote_channel, remote_runtime.clone(), remote_endpoint).unwrap();
+
+    let (greeted, remote_ready) = tokio::join!(
+        BridgeSession::handshake(&row, host_channel),
+        remote_conn.ready()
+    );
+    remote_ready.unwrap();
+    let greeted = greeted.unwrap();
+    let bridge_handle = greeted.handle();
+    let bridge_fiber = row.plugin(greeted);
+    (&bridge_fiber).await.unwrap();
+
+    let remote_row = bridge_handle.run("worker", json!({})).unwrap();
+    remote_row.loaded().await.unwrap();
+    let target = remote_runtime
+        .target
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("bridge leased sessionScope for the remote row");
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_cb = entered.clone();
+    let future_ref = remote_conn
+        .invoke_async(
+            &target,
+            "keep",
+            RpcValue::List(vec![RpcValue::callback(move |_| {
+                entered_cb.notify_one();
+                Ok(RpcValue::future(std::future::pending()))
+            })]),
+        )
+        .await
+        .unwrap();
+    let awaiting = tokio::spawn(settle(future_ref));
+    within("bridge keep enters callback", entered.notified()).await;
+    assert!(
+        !session.unload_if_idle().await.unwrap(),
+        "in-flight bridge keep blocks idle unload"
+    );
+
+    // Interrupt only this single bridge call (sends Cancel + Release so the
+    // host drops AsyncResult and aborts SessionScope::keep) while the calling
+    // row stays alive.
+    awaiting.abort();
+    let _ = awaiting.await;
+
+    let described = settle(
+        remote_conn
+            .invoke_async(&target, "describe", RpcValue::List(vec![]))
+            .await
+            .unwrap(),
+    )
+    .await
+    .expect("calling row stays alive after interrupting one keep call")
+    .json()
+    .unwrap();
+    assert_eq!(described["sessionId"], session.id());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if session.unload_if_idle().await.unwrap() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "bridge call interruption must release the Session hold while the row stays alive"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    within("session closed", session.closed()).await.unwrap();
+    drop(remote_row);
+    drop(remote_conn);
+    env.agent.close().await.unwrap();
+}

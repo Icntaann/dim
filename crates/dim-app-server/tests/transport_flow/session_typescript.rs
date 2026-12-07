@@ -726,8 +726,10 @@ async fn node_session_typescript_broadcast_isolation_fences_and_cleanup() {
 
 /// A Session row's `sessionScope.keep(work)` holds the Session against idle
 /// release while `work` runs, then releases the hold when `work` returns, when
-/// only the call is interrupted while the row stays alive, or when the calling
-/// row unloads with a hung callback.
+/// `work` rejects while the row stays alive, or when the calling row unloads
+/// with a hung callback. Single-call bridge interruption while the caller row
+/// stays alive is verified in `session_lifecycle.rs`, since the Node JS runtime
+/// does not cancel outbound Promises.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
@@ -803,7 +805,7 @@ async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
     drop(worker);
     super::collaboration::unload(&server.agent().unwrap(), &id).await;
 
-    // 2. Rejecting/interrupting only the call while the observer row stays alive releases the hold.
+    // 2. Rejecting `work` while the observer row stays alive releases the hold.
     let id = new_session(&mut client, json!(["echo"])).await;
     controls.recv().await.unwrap();
     let session = server.agent().unwrap().get_session(&id).unwrap();
@@ -864,7 +866,7 @@ async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
         .clone();
     assert_eq!(
         before, after,
-        "interrupting one keep call must keep the observer row alive"
+        "a rejected keep call must keep the observer row alive"
     );
     super::collaboration::unload(&server.agent().unwrap(), &id).await;
 

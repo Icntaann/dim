@@ -729,6 +729,7 @@ async fn parse_output(
             continue;
         }
         let until = show_at.unwrap_or_else(Instant::now);
+        let next_handoff = output.handoffs.front().map(|(sequence, _)| *sequence);
         let next = tokio::select! {
             biased;
             _ = cancel.cancelled(), if !stop_seen => {
@@ -744,8 +745,10 @@ async fn parse_output(
                 }
                 continue;
             }
-            state = output.timeline.next_publication(), if !output.handoffs.is_empty() => {
-                if state.closed {
+            result = output.timeline.published(next_handoff.unwrap_or(0)),
+                if next_handoff.is_some() =>
+            {
+                if result.is_err() {
                     output.handoffs.clear();
                 } else {
                     output.show(|_| {});

@@ -1236,7 +1236,8 @@ async fn updates_are_versioned_per_branch_take_effect_when_dispatched_and_surviv
             )
             .await
             .unwrap();
-        let inherited = session.line(&child).map(|owner| owner.get::<PermissionState>()).unwrap().unwrap();
+        let child_line = session.line(&child).unwrap();
+        let inherited = child_line.get::<PermissionState>().unwrap();
         assert_eq!(
             inherited,
             PermissionState {
@@ -1244,7 +1245,7 @@ async fn updates_are_versioned_per_branch_take_effect_when_dispatched_and_surviv
                 policy: current.policy.clone()
             }
         );
-        let child_permission = session.line(&child).and_then(|owner| owner.service::<Permission>()).unwrap();
+        let child_permission = child_line.service::<Permission>().unwrap();
         child_permission
             .update(0, preset(PermissionPreset::ReadOnly))
             .await

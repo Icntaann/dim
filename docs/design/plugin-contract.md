@@ -109,10 +109,10 @@ Dim service names follow the identity and shape rules in [rutis usage §3](rutis
 | `eventHub` | process | EventHub | designed, not implemented | A producer declares a source and publishes an event; EventHub delivers it to the Sessions subscribed, through Agents' `sessions` ([EventHub](plugins/EventHub.md)) |
 | `collaborationMembers` | process | Collaboration | proposed | [ExternalAgent registration requirement](plugins/ExternalAgent.md#92-collaboration-member-providers) |
 | `timelineTree` | `session` | TimelineTree | yes | `input` by branch id, `create`, `list`, `info` |
-| `sessionScope` | `session` | SessionScope | yes | `describe()`: `{sessionId, restored, config, agent}` - the Session's identity, whether it was restored, the configuration it was created with and the Agent that owns it; `lineCall` resolves one of its own lines |
-| `sessionLifecycle` | `session` | SessionScope | yes | `activated`, `closing`, `unloading`, `hold`, `release`: `unloading()` says the Session is leaving by idle release rather than a business close; a hold is an id the calling row owns, ended by `release(id)` or that row's unload. `reportFault` reports a fault, `failure` reads it and `observeFault` subscribes. The calling row releases its subscription with `release(id)` or on unload. |
-| `timeline` | `branch` | BranchScope | yes, except `before` | `append`, the published sequence and the event query (§5.4); the query reaches other languages with its declaration |
-| `dispatcher` | `branch` | BranchScope | yes, `consume`, `listen` and reads; their Rust forms are the same `consume` and `subscribe`, which is Rust-only | Ordered consumption (§5.2) |
+| `sessionScope` | `session` | SessionScope | yes | `sessionId()`, `phase()`, `describe()` (`{sessionId, restored, config, agent}` — identity, whether restored, creation configuration and owning Agent), `reportFault(fault)`, `keep(work)` (holds the Session against idle release while `work` runs, refusing with `Closed` without calling `work` once closing or idle release is decided, and releasing on return, error, panic, dropped/interrupted bridge call, or caller row unload; the Node JS runtime does not cancel outbound Promises, so a live Node row ends `keep` when `work` settles, on disconnect, or on row unload), `call`, and `lineCall` |
+| `sessionLifecycle` | `session` | SessionScope | yes | `activated`, `closing`, `unloading`, `reportFault`, `failure`, `observeFault`, `release`: `unloading()` says the Session is leaving by idle release rather than a business close; `reportFault` reports a fault, `failure` reads it and `observeFault` subscribes. The calling row ends its fault observation with `release(id)` or on unload. |
+| `timeline` | `branch` | BranchScope | yes, except `before` | `append`, `appendWithCreateAt`, `sequence`, `committed`, `hasPending`, `failure`, `bound`, `query` (§5.4), `batchEnd`, `batchEndAt`, `segments`, `saveSnapshot`, `publicationState`, `published` |
+| `dispatcher` | `branch` | BranchScope | yes | Ordered consumption and progress (§5.2): `consume`, `listen`, `committed`, `sequence`, `fail`, `notify`, `dispatch`, `reached` (same data face in Rust and other languages) |
 | `branchLifecycle` | `branch` | BranchScope | yes | `activated`, `closing`, `phase`, and `identity()`, the branch's `session_id`/`branch_id` as one value; `timelineContext.identity()` serves the same ids once the line's row exists. Opening receipts are Rust-only: the branch-private `BranchOpening` key is not a service name. |
 
 Rust host ports and registries get names and scopes in phase 2. Their public contract follows
@@ -351,13 +351,14 @@ design is merged. R4–R7 concern how Dim uses rutis and are in
   The row learns its Session id from the C4 setup rather than from a service.
 - **Existing mechanisms considered:** C4's per-row setup carries the id but not the phases.
   `branchLifecycle` already exists for branch rows.
-- **Needed:** `sessionScope` (`describe`) and `sessionLifecycle` (`activated`, `closing`, `unloading`,
-  `hold`) as catalog services in `session`, with serde shapes, next to the existing
-  `branchLifecycle` and `timelineContext` in `branch`. `hold` returns a handle released by a call or
-  by the row's unload; in the serde form the handle is a hold id, which `release(id)` ends, and the
-  hold is a cleanup of the calling row. `sessionScope.describe()` exposes the creation-time configuration the C4
-  setup carried, so the setup goes. The process scope gets none: process parts follow the host's
-  start and shutdown through the rutis lifecycle.
+- **Needed:** `sessionScope` (`describe`, `phase`, `reportFault`, `keep`) and `sessionLifecycle`
+  (`activated`, `closing`, `unloading`, `observeFault`, `release`) as catalog services in `session`,
+  with serde shapes, next to the existing `branchLifecycle` and `timelineContext` in `branch`.
+  `sessionScope.keep(work)` acquires an activity hold for the duration of `work` without exposing a
+  cross-call hold id, refusing with `Closed` once closing or idle release is decided and releasing on
+  return, error, panic, interrupted call, or caller row unload. `sessionScope.describe()` exposes the
+  creation-time configuration the C4 setup carried, so the setup goes. The process scope gets none:
+  process parts follow the host's start and shutdown through the rutis lifecycle.
 - **Effect:** none on the Timeline. It exposes the existing phases.
 - **Owner:** Dim runtime (SessionScope) and App Server (catalog). Delivered in phase 4
   ([#376](https://github.com/arcships/dim/issues/376)).

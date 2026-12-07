@@ -458,12 +458,29 @@ impl InputQueue {
         };
         loop {
             let answered = self.answered.notified();
-            {
+            tokio::pin!(answered);
+            answered.as_mut().enable();
+            let waiting_publish = {
                 let answers = self.answers.lock().unwrap();
-                if let Some(Some((published, answer))) = answers.get(&sequence)
-                    && (answer.1.is_some() || self.timeline.sequence() >= *published)
-                {
-                    return Ok(answer.clone());
+                match answers.get(&sequence) {
+                    Some(Some((published, answer)))
+                        if answer.1.is_some() || self.timeline.sequence() >= *published =>
+                    {
+                        return Ok(answer.clone());
+                    }
+                    Some(Some((published, answer))) => Some((*published, answer.clone())),
+                    _ => None,
+                }
+            };
+            if let Some((published, answer)) = waiting_publish {
+                tokio::select! {
+                    result = self.timeline.published(published) => match result {
+                        Ok(()) => return Ok(answer),
+                        Err(_) => return Err(unknown()),
+                    },
+                    _ = self.lifecycle.cancelled() => {
+                        return Err(unknown());
+                    }
                 }
             }
             if self.timeline.failure().is_some() {
@@ -471,7 +488,11 @@ impl InputQueue {
             }
             tokio::select! {
                 _ = answered => {}
-                _ = self.timeline.next_publication() => {}
+                result = self.timeline.published(u64::MAX) => {
+                    if result.is_err() {
+                        return Err(unknown());
+                    }
+                }
                 _ = self.lifecycle.cancelled() => {
                     return Err(unknown());
                 }
