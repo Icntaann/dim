@@ -1581,13 +1581,48 @@ impl TimelineTree {
             session_id: self.session_id.clone(),
             branch_id: id.into(),
         };
-        Ok(self
+        if after > 0 {
+            self.store.batch_end(&key, after).await?;
+        }
+        self.store.batch_end(&key, through).await?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let target = after
+            .saturating_add(u64::try_from(limit).unwrap_or(u64::MAX))
+            .min(through);
+        let end = self.store.batch_end_at(&key, target).await?;
+        if end < target || end > through {
+            return Err(AgentError::Storage(
+                "invalid Timeline batch boundary".into(),
+            ));
+        }
+        let count = end
+            .checked_sub(after)
+            .and_then(NonZeroU64::new)
+            .expect("a page keeps one fact");
+        let scope = self.stored_scope(id, after + 1, end);
+        let reply = self
             .store
-            .read_page(&key, after, limit, through)
-            .await?
-            .into_iter()
-            .map(|record| record.event)
-            .collect())
+            .query(
+                &scope,
+                &QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                Some(&QueryPage {
+                    limit: count,
+                    after: None,
+                }),
+            )
+            .await?;
+        let QueryOutput::Events { events } = reply.result else {
+            unreachable!("event selection returns events")
+        };
+        Ok(events.into_iter().map(|row| row.event).collect())
     }
     async fn query(
         &self,
