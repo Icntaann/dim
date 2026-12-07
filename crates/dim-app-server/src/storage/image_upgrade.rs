@@ -115,7 +115,7 @@ pub(super) fn upgrade(
             .map(|kind| {
                 codec::request(kind)
                     .map(|request| {
-                        codec::encode_list(request, 0, None, None, &mut content, &mut fresh)
+                        codec::encode_list_sqlite(request, 0, None, None, &mut content, &mut fresh)
                     })
                     .transpose()
             })
@@ -126,6 +126,7 @@ pub(super) fn upgrade(
         }
         let mut wire = codec::encode(&record, lists.into_iter())?;
         wire.externalize_arrays(connection, &session)?;
+        wire.externalize_response_output(connection, &session)?;
         let body = serde_json::to_string(&Row::Event {
             record: Box::new(wire),
         })
