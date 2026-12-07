@@ -14,6 +14,7 @@ This index is navigation. Delivery status lives in issues, not here.
 - [Model preferences and Agent configuration](design/model-configuration.md)
 - [Model startup](design/model-startup.md): temporary model, effort and multi-protocol connections with branch/member/compaction inheritance
 - [Agent tool modes](design/agent-tool-modes.md) (#2135): normal, codemode and shell as one choice per Session, the visible and delegated tool surfaces, and the shell tool's place in the product assembly
+- [Provider web search on the official DeepSeek Responses route](design/deepseek-web-search.md)（[中文](zh/design/deepseek-web-search.md)）: the route, per-turn switch, provider-output events, replay record and storage step (#1835)
 - [Model failures](design/model-failures.md)（[中文](zh/design/model-failures.md)）: the failure kind, the fact on the terminal event, who words the line, and retry (#1197)
 - [模型请求重试与任务续接方案](design/research/model-retry-recovery.md)（中文，#1210）：请求重试的可见性、独立恢复能力的边界及所有者合同需求
 - [服务面：跨语言形状的策略、盘点与第一批改造](design/service-faces.md)（中文，Draft）
@@ -30,6 +31,7 @@ This index is navigation. Delivery status lives in issues, not here.
 - [Development plan and priorities](design/roadmap.md)（中文）
 - [Agent context: goals and requirements to define](design/agent-context.md)（中文；branches, compaction, model prompts; requirements, not design）
 - [Migration plugin](design/plugins/Migration.md)（中文；on-demand legacy data import, native-role history, retry and incremental import; implementation plan included）
+- [SessionImport](design/plugins/SessionImport.md): a source-agnostic process face that writes a canonical transcript as native history, so importers in any language stay parsers
 - [Plugin management: requirements](design/plugin-management.md)（中文；one plugin concept, install, reload, replacement; requirements, not design）
 - [插件发现、分发与作者入口](design/plugin-distribution.md)（中文）：GitHub topic、内置官方目录、仓库子目录安装、runtime 选择与文档/skill 分工
 - [Skills installation](design/plugins/Skills.md): preview of a local or Git source without a manifest, selective installation into the user root, update and confirmed removal of loose Skills (#740)

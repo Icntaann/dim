@@ -767,7 +767,24 @@ fn declarations(root: &Path) -> Result<String> {
             "import('./plugin.js').FsEntryName",
         )
         .declared("serde_json::Value", "import('./plugin.js').BridgeJsonValue")
+        .declared("dim_app_server::protocol::SessionIds", "string[]")
+        // The generator reads neither `optional_non_null` decoding nor a
+        // flattened `Option` group, so these keep hand-written shapes (#2606).
+        .declared("dim_app_server::protocol::Workspaces", "string | string[]")
+        .declared(
+            "dim_app_server::protocol::Catalog",
+            "import('./plugin.js').StoreCatalogRequest",
+        )
+        .declared(
+            "dim_app_server::protocol::SessionInfo",
+            "import('./plugin.js').StoreSessionInfo",
+        )
+        .declared(
+            "dim_app_server::protocol::SessionSummary",
+            "import('./plugin.js').StoreSessionSummary",
+        )
         .declared("serde_json::Map", "import('./plugin.js').BridgeJsonObject")
+        .declared("dim_agent_types::NonNullBool", "boolean")
         .declared(
             "dim_agent_types::PermissionPolicy",
             "import('./plugin.js').PermissionPolicy",

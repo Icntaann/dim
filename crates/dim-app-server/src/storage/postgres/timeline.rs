@@ -1,4 +1,4 @@
-use super::{PostgresStorage, catalog, db_error, session, writer};
+use super::{PostgresStorage, catalog, db_error, request, session, writer};
 use crate::protocol::SessionOrigin;
 use dim_agent_runtime::{
     AgentError, BoxFuture, BranchRecord, PublishCallback, QueryPage, QueryResult, QuerySpec,
@@ -35,10 +35,10 @@ pub(super) fn integer(value: u64) -> Result<i64> {
     i64::try_from(value)
         .map_err(|_| AgentError::Storage("Timeline sequence exceeds PostgreSQL range".into()))
 }
-fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(|e| AgentError::Storage(e.to_string()))
 }
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes)
         .map_err(|e| AgentError::Storage(format!("invalid stored Timeline JSON: {e}")))
 }
@@ -61,13 +61,71 @@ fn decode_id(uuid: bool, bytes: &[u8]) -> Result<String> {
         .map_err(|_| AgentError::Storage("invalid stored historical event id".into()))
 }
 // This projection is shared by ranges, ambiguous-commit reconciliation and logical queries.
-pub(super) const RECORDS: &str = "SELECT e.uuid_id,e.event_id,e.sequence,e.batch_end,e.created_at,e.tags,e.parent_call_id,e.trace,p.body FROM timeline_events e JOIN timeline_payloads p USING(session_id,branch_id,sequence)";
-pub(super) fn record(row: &Row) -> Result<StoredEvent> {
+pub(super) const RECORDS: &str = "SELECT e.uuid_id,e.event_id,e.sequence,e.batch_end,e.created_at,e.tags,e.parent_call_id,e.trace,p.body,e.request_refs::text FROM timeline_events e JOIN timeline_payloads p USING(session_id,branch_id,sequence)";
+fn refs(row: &Row, index: usize) -> Result<request::Refs> {
+    Ok(row
+        .get::<_, Option<&str>>(index)
+        .map(|text| decode(text.as_bytes()))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+pub(super) async fn records(
+    client: &impl GenericClient,
+    session: &str,
+    segments: &[Vec<Row>],
+    bodies: bool,
+    traces: bool,
+) -> Result<Vec<Vec<StoredEvent>>> {
+    let lists = segments
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| refs(row, 9))
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let roots = lists
+        .iter()
+        .flatten()
+        .flat_map(|refs| refs.iter().enumerate())
+        .filter(|(i, _)| if *i == 0 { bodies } else { traces })
+        .filter_map(|(_, r)| r.as_ref())
+        .flat_map(request::roots)
+        .collect();
+    let contents = request::Contents::load(client, session, roots).await?;
+    segments
+        .iter()
+        .zip(lists)
+        .map(|(rows, lists)| {
+            rows.iter()
+                .zip(lists)
+                .map(|(row, refs)| record(row, &refs, &contents, bodies, traces))
+                .collect()
+        })
+        .collect()
+}
+fn record(
+    row: &Row,
+    refs: &request::Refs,
+    contents: &request::Contents,
+    bodies: bool,
+    traces: bool,
+) -> Result<StoredEvent> {
     let text = |bytes: &[u8]| {
         std::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| AgentError::Storage("invalid Timeline text".into()))
     };
+    let mut kind = decode(row.get(8))?;
+    if bodies {
+        contents.restore(&mut kind, refs.first().and_then(Option::as_ref))?;
+    }
+    let mut trace = None;
+    if traces {
+        trace = row.get::<_, Option<&[u8]>>(7).map(decode).transpose()?;
+        contents.trace(trace.as_mut(), refs)?;
+    }
     Ok(StoredEvent {
         event: Arc::new(AgentEvent {
             id: decode_id(row.get(0), row.get(1))?,
@@ -75,9 +133,9 @@ pub(super) fn record(row: &Row) -> Result<StoredEvent> {
             create_at: row.get::<_, i64>(4) as u64,
             tags: row.get::<_, Option<&[u8]>>(5).map(decode).transpose()?,
             parent_call_id: row.get::<_, Option<&[u8]>>(6).map(text).transpose()?,
-            kind: decode(row.get(8))?,
+            kind,
         }),
-        trace: row.get::<_, Option<&[u8]>>(7).map(decode).transpose()?,
+        trace,
         batch_end: row.get::<_, i64>(3) as u64,
     })
 }
@@ -86,17 +144,14 @@ async fn range(
     key: &TimelineKey,
     from: i64,
     through: i64,
-) -> Result<Vec<StoredEvent>> {
+) -> Result<Vec<Row>> {
     let sql = format!(
         "{RECORDS} WHERE e.session_id=$1 AND e.branch_id=$2 AND e.sequence BETWEEN $3 AND $4 ORDER BY e.sequence"
     );
     client
         .query(&sql, &[&key.session_id, &key.branch_id, &from, &through])
         .await
-        .map_err(db_error)?
-        .iter()
-        .map(record)
-        .collect()
+        .map_err(db_error)
 }
 pub(crate) async fn insert_root(tx: &Transaction<'_>, id: &str) -> Result<()> {
     tx.execute(
@@ -112,12 +167,12 @@ const EVENT_COLUMNS: &str = "branch_id, sequence, batch_end, event_id, uuid_id, 
     tags, parent_call_id, trace, context_render, context_state, request_id, turn_id, call_id,
     nested_call_id, input_id, submission_id, task_id, op_event_id, call_event_id, approval_id,
     request_event_id, source_call_id, source_operation_id, source_request_id,
-    epoch, source_branch, source_sequence, is_activity, preview, default_branch";
+    epoch, source_branch, source_sequence, is_activity, preview, default_branch, request_refs";
 static INSERT_EVENT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "WITH header AS (INSERT INTO timeline_events(session_id,{EVENT_COLUMNS})
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
-             $21,$22,$23,$24,$25,$26,$27,$28,$29::text::numeric,$30::text::numeric,$31,$32,$33)
+             $21,$22,$23,$24,$25,$26,$27,$28,$29::text::numeric,$30::text::numeric,$31,$32,$33,$36::text::jsonb)
      RETURNING session_id,branch_id,sequence)
      INSERT INTO timeline_payloads SELECT session_id,branch_id,sequence,$34,$35 FROM header"
     )
@@ -137,10 +192,14 @@ pub(super) fn numeric_literal(number: &serde_json::Number) -> String {
     }
 }
 
-async fn insert_event(tx: &Transaction<'_>, key: &TimelineKey, r: &StoredEvent) -> Result<()> {
+async fn insert_event(
+    tx: &Transaction<'_>,
+    key: &TimelineKey,
+    r: &StoredEvent,
+    packed: request::Payload,
+) -> Result<()> {
     let event = &r.event;
     let (uuid, id) = encode_id(&event.id);
-    let payload = encode(&event.kind)?;
     let source: i16 = match event.kind {
         EventKind::InputMessage(_) => 1,
         EventKind::Thinking(_)
@@ -191,7 +250,7 @@ async fn insert_event(tx: &Transaction<'_>, key: &TimelineKey, r: &StoredEvent) 
             &integer(event.create_at)?,
             &event.tags.as_ref().map(encode).transpose()?,
             &event.parent_call_id.as_deref().map(str::as_bytes),
-            &r.trace.as_ref().map(encode).transpose()?,
+            &packed.trace,
             &render,
             &state,
             &core_id("data.request_id")?,
@@ -215,7 +274,8 @@ async fn insert_event(tx: &Transaction<'_>, key: &TimelineKey, r: &StoredEvent) 
             &catalog::event_preview(event),
             &default,
             &source,
-            &payload,
+            &packed.body,
+            &packed.refs,
         ],
     )
     .await
@@ -257,8 +317,9 @@ pub(crate) async fn append_batch(
         end = r.batch_end;
     }
     if first <= head {
-        let committed = range(tx, key, integer(first)?, integer(last)?).await?;
-        if committed.len() != events.len() || encode(&committed)? != encode(&events)? {
+        let rows = range(tx, key, integer(first)?, integer(last)?).await?;
+        let committed = records(tx, &key.session_id, &[rows], true, true).await?;
+        if encode(&committed[0])? != encode(&events)? {
             return Err(AgentError::Storage(
                 "conflicting replay of a committed Timeline batch".into(),
             ));
@@ -270,7 +331,19 @@ pub(crate) async fn append_batch(
             "Timeline sequence is not contiguous".into(),
         ));
     }
-    try_join_all(events.iter().map(|event| insert_event(tx, key, event))).await?;
+    let mut content = request::Batch::default();
+    let payloads = events
+        .iter()
+        .map(|r| content.pack(&r.event.kind, r.trace.as_ref()))
+        .collect::<Result<Vec<_>>>()?;
+    content.write(tx, &key.session_id).await?;
+    try_join_all(
+        events
+            .iter()
+            .zip(payloads)
+            .map(|(r, p)| insert_event(tx, key, r, p)),
+    )
+    .await?;
     tx.execute(
         "UPDATE timeline_branches SET sequence=$3 WHERE session_id=$1 AND branch_id=$2",
         &[&key.session_id, &key.branch_id, &integer(last)?],
@@ -337,6 +410,7 @@ pub(crate) async fn fork_timeline(
         ));
     }
     check_end(tx, &key, through).await?;
+    request::copy(tx, source, dest, cut).await?;
     for (table, cols) in [
         ("timeline_events", EVENT_COLUMNS),
         ("timeline_payloads", "branch_id,sequence,source,body"),
@@ -527,8 +601,9 @@ impl TimelineStore for PostgresTimelineStore {
                     .await?,
                 );
             }
+            let events = records(&*tx, session, &result, true, true).await?;
             tx.commit().await.map_err(db_error)?;
-            Ok(result)
+            Ok(events)
         })
     }
     fn trace<'a>(
@@ -537,11 +612,31 @@ impl TimelineStore for PostgresTimelineStore {
         sequence: u64,
     ) -> BoxFuture<'a, Result<Option<TimelineTrace>>> {
         Box::pin(async move {
-            let row=self.db.client().await?.query_opt("SELECT trace FROM timeline_events WHERE session_id=$1 AND branch_id=$2 AND sequence=$3",&[&key.session_id,&key.branch_id,&integer(sequence)?]).await.map_err(db_error)?;
-            row.as_ref()
-                .and_then(|row| row.get::<_, Option<&[u8]>>(0))
-                .map(decode)
-                .transpose()
+            let mut client = self.db.client().await?;
+            let tx = client
+                .build_transaction()
+                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await
+                .map_err(db_error)?;
+            let row=tx.query_opt("SELECT trace,request_refs::text FROM timeline_events WHERE session_id=$1 AND branch_id=$2 AND sequence=$3 AND trace IS NOT NULL",&[&key.session_id,&key.branch_id,&integer(sequence)?]).await.map_err(db_error)?;
+            let Some(row) = row else { return Ok(None) };
+            let refs = refs(&row, 1)?;
+            let contents = request::Contents::load(
+                &*tx,
+                &key.session_id,
+                refs.iter()
+                    .skip(1)
+                    .flatten()
+                    .flat_map(request::roots)
+                    .collect(),
+            )
+            .await?;
+            let mut trace = decode(row.get(0))?;
+            contents.trace(Some(&mut trace), &refs)?;
+            tx.commit().await.map_err(db_error)?;
+            Ok(Some(trace))
         })
     }
     fn save_snapshot<'a>(
