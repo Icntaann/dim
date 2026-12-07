@@ -2491,3 +2491,54 @@ async fn a_branch_refusal_keeps_its_owner_code_and_message() {
     );
     env.close().await;
 }
+
+/// A store's one-time in-use failure crosses `goalLine` as data: the write RPC
+/// answers the code and message origin/main answers, and the `goal_update`
+/// tool states the owner's message (#2607).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_in_use_failure_keeps_its_owner_answer_on_both_paths() {
+    let store = std::sync::Arc::new(FailingStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let set = env.set("make the tests pass").await;
+    env.dispatched("main", set.sequence).await;
+
+    store.fail_next_query(dim_agent_runtime::AgentError::InUse(
+        "fixture lease".into(),
+    ));
+    let error = env
+        .goal("set", json!({"objective": "ship it"}))
+        .await
+        .expect_err("the in-use failure answers a write");
+    assert_eq!(
+        error.code, -32000,
+        "the write keeps the in-use code: {error:?}"
+    );
+    assert_eq!(
+        error.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("session_invalid_input"),
+        "the write keeps the in-use code: {error:?}"
+    );
+    assert!(
+        error.message.contains("fixture lease is in use"),
+        "the write states the owner's in-use message: {error:?}"
+    );
+
+    store.fail_next_append(dim_agent_runtime::AgentError::InUse(
+        "fixture lease".into(),
+    ));
+    let reported = env
+        .tool(
+            "main",
+            json!({"status": "blocked", "summary": "still blocked"}),
+        )
+        .await;
+    assert_eq!(reported.is_error, Some(true));
+    assert!(
+        tool_text(&reported).contains("fixture lease is in use"),
+        "the tool states the owner's in-use message: {}",
+        tool_text(&reported)
+    );
+    env.close_failed().await;
+}

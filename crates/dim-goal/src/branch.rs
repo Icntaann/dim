@@ -146,6 +146,7 @@ pub struct GoalLine {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum GoalLineFailure {
     InvalidInput(String),
+    InUse(String),
     Closed(String),
     UnknownBranch(String),
     InputBlocked(String),
@@ -177,6 +178,7 @@ impl GoalLineFailure {
     fn of(error: AgentError) -> Self {
         match error {
             AgentError::InvalidInput(message) => Self::InvalidInput(message),
+            AgentError::InUse(message) => Self::InUse(message),
             AgentError::Closed(message) => Self::Closed(message),
             AgentError::UnknownBranch(message) => Self::UnknownBranch(message),
             AgentError::InputBlocked(message) => Self::InputBlocked(message),
@@ -220,6 +222,7 @@ impl GoalLineFailure {
     pub(crate) fn into_agent(self) -> AgentError {
         match self {
             Self::InvalidInput(message) => AgentError::InvalidInput(message),
+            Self::InUse(message) => AgentError::InUse(message),
             Self::Closed(message) => AgentError::Closed(message),
             Self::UnknownBranch(message) => AgentError::UnknownBranch(message),
             Self::InputBlocked(message) => AgentError::InputBlocked(message),
