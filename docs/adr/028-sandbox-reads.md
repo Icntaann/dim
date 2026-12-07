@@ -210,7 +210,7 @@ that is not local may read it but not change it.
   switches only.
 - No backend changes. Windows keeps failing as `isolation_unavailable` under Sandbox.
 - The sandbox's own temporary directory is decided separately
-  ([029](029-sandbox-temporary-directory.md)); this decision grants no writable path.
+  (ADR 029); this decision grants no writable path.
 
 ## Non-goals
 
