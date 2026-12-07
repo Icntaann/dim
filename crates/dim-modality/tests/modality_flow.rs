@@ -8298,72 +8298,102 @@ async fn mixed_and_invalid_inputs_share_the_one_submission_budget() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn management_submissions_at_the_message_frame_boundary() {
-    for ws in [false, true] {
-        let fixture = Arc::new(FixtureAdapter::default());
-        let home = budget_home(if ws { "dm-frame-ws" } else { "dm-frame-ndjson" });
-        let server = start_in(home.clone(), Some(fixture.clone())).await;
-        let mut client = Client::new_version(&server, ws, 3).await;
-        create_task_provider(&mut client).await;
+    let fixture = Arc::new(FixtureAdapter::default());
+    let home = budget_home("dm-frame-ndjson");
+    let server = start_in(home.clone(), Some(fixture.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_task_provider(&mut client).await;
 
-        let accepted = 8 * 1024 * 1024 + 1;
-        let big = vec![0u8; accepted];
-        let task = submit_task(
-            &mut client,
+    let accepted = 8 * 1024 * 1024 + 1;
+    let big = vec![0u8; accepted];
+    let task = submit_task(
+        &mut client,
+        json!({"category":"image","operation":"generate","params":{"prompt":"frame"},
+            "files":[inline_file("big.png","image/png",&big)]}),
+    )
+    .await;
+    assert_eq!(task["params"]["files"][0]["bytes"], accepted);
+    assert_eq!(task["params"]["files"][0]["sha256"], sha256(&big));
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let stored = home.join(format!("modality/tasks/{task_id}/input/big.png"));
+    assert_eq!(file_digest(&stored).0, accepted as u64);
+
+    let submits = fixture.submits();
+    let limit = 16 * 1024 * 1024;
+    let at = padded_request(frame_submit(9001).await, limit);
+    assert_eq!(at.len(), limit);
+    client.raw_text(at).await;
+    let reply = client.response(9001).await;
+    let task_id = reply["result"]["task"]["task_id"]
+        .as_str()
+        .expect("the request at the frame limit is dispatched")
+        .to_owned();
+    assert_eq!(
+        state_of(&wait_terminal(&mut client, &task_id).await),
+        "succeeded"
+    );
+    assert_eq!(
+        fixture.submits(),
+        submits + 1,
+        "the request at the frame limit reaches the adapter"
+    );
+
+    let tasks_before = task_count(&mut client).await;
+    let over = padded_request(frame_submit(9002).await, limit + 1);
+    client.raw_text(over).await;
+    assert!(
+        client.next_message().await.is_none(),
+        "one byte over the frame closes the transport without a reply"
+    );
+    let mut observer = Client::new_version(&server, false, 3).await;
+    assert_eq!(
+        task_count(&mut observer).await,
+        tasks_before,
+        "the request over the frame creates no task"
+    );
+    assert_eq!(
+        fixture.submits(),
+        submits + 1,
+        "the request over the frame calls no adapter"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A bare WebSocket is not a protected local transport, so the management
+/// surface refuses a submission there; its frame boundary is
+/// `transport_limits::boundary_frames_and_oversized_frames_on_both_transports`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bare_websocket_refuses_a_management_submission() {
+    let fixture = Arc::new(FixtureAdapter::default());
+    let home = budget_home("dm-frame-ws");
+    let server = start_in(home.clone(), Some(fixture.clone())).await;
+    let mut client = Client::new_version(&server, true, 3).await;
+    let tasks = home.join("modality/tasks");
+    let before = task_dirs(&tasks);
+
+    let big = vec![0u8; 8 * 1024 * 1024 + 1];
+    let refused = client
+        .rpc(
+            "modality.task.submit",
             json!({"category":"image","operation":"generate","params":{"prompt":"frame"},
                 "files":[inline_file("big.png","image/png",&big)]}),
         )
         .await;
-        assert_eq!(task["params"]["files"][0]["bytes"], accepted);
-        assert_eq!(task["params"]["files"][0]["sha256"], sha256(&big));
-        let task_id = task["task_id"].as_str().unwrap().to_owned();
-        let done = wait_terminal(&mut client, &task_id).await;
-        assert_eq!(state_of(&done), "succeeded", "{done}");
-        let stored = home.join(format!("modality/tasks/{task_id}/input/big.png"));
-        assert_eq!(file_digest(&stored).0, accepted as u64);
+    assert_eq!(
+        refused["error"]["data"]["appError"], "local_transport_required",
+        "the bare WebSocket is refused at the entry: {refused}"
+    );
+    assert_eq!(task_dirs(&tasks), before, "the refusal creates no task");
+    assert_eq!(fixture.submits(), 0, "the refusal calls no adapter");
 
-        let submits = fixture.submits();
-        let limit = 16 * 1024 * 1024;
-        let at = padded_request(frame_submit(9001).await, limit);
-        assert_eq!(at.len(), limit);
-        client.raw_text(at).await;
-        let reply = client.response(9001).await;
-        let task_id = reply["result"]["task"]["task_id"]
-            .as_str()
-            .expect("the request at the frame limit is dispatched")
-            .to_owned();
-        assert_eq!(
-            state_of(&wait_terminal(&mut client, &task_id).await),
-            "succeeded"
-        );
-        assert_eq!(
-            fixture.submits(),
-            submits + 1,
-            "the request at the frame limit reaches the adapter"
-        );
-
-        let tasks_before = task_count(&mut client).await;
-        let over = padded_request(frame_submit(9002).await, limit + 1);
-        client.raw_text(over).await;
-        assert!(
-            client.next_message().await.is_none(),
-            "one byte over the frame closes the transport without a reply"
-        );
-        let mut observer = Client::new_version(&server, ws, 3).await;
-        assert_eq!(
-            task_count(&mut observer).await,
-            tasks_before,
-            "the request over the frame creates no task"
-        );
-        assert_eq!(
-            fixture.submits(),
-            submits + 1,
-            "the request over the frame calls no adapter"
-        );
-
-        server.shutdown();
-        server.join().await.unwrap();
-        std::fs::remove_dir_all(home).unwrap();
-    }
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
