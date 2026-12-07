@@ -4,6 +4,9 @@ mod recall;
 #[path = "storage_flow/state_indexes.rs"]
 mod state_indexes;
 
+#[path = "storage_flow/context_index.rs"]
+mod context_index;
+
 #[path = "storage_flow/array_reads.rs"]
 mod array_reads;
 #[path = "storage_flow/member_queries.rs"]
