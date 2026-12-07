@@ -578,7 +578,7 @@ struct Session {
     face: Arc<Mutex<Option<Ctx>>>,
     home: PathBuf,
     workspace: PathBuf,
-    socket_dir: PathBuf,
+    socket_dir: Option<PathBuf>,
     id: String,
 }
 impl Session {
@@ -599,11 +599,12 @@ impl Session {
         web: bool,
     ) -> Self {
         let home = PathBuf::from("/tmp").join(format!("dm-session-{}", uuid::Uuid::new_v4()));
-        Self::start_in_home(home, preset, allowed, install, web).await
+        Self::start_in_home(home, None, preset, allowed, install, web).await
     }
 
     async fn start_in_home(
         home: PathBuf,
+        socket_dir: Option<PathBuf>,
         preset: PermissionPreset,
         allowed: &[&str],
         install: bool,
@@ -614,18 +615,16 @@ impl Session {
         let workspace = home.join("work").canonicalize().unwrap();
         let model = Arc::new(Script::default());
         let adapter = Arc::new(FixtureAdapter::default());
-        // A short private directory: a home under the worktree's target
-        // directory is deeper than `SUN_LEN` allows.
-        use std::os::unix::fs::DirBuilderExt as _;
-        let socket_dir = PathBuf::from("/tmp").join(format!("dm-session-{}", uuid::Uuid::new_v4()));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&socket_dir)
-            .unwrap();
+        // A home under the worktree's target directory is deeper than
+        // `SUN_LEN` allows; that test passes a short private socket directory.
+        if let Some(dir) = &socket_dir {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
         let config = ServerConfig {
             product_home: Some(home.clone()),
             target_home: Some(home.join("native")),
-            unix_path: Some(socket_dir.join("daemon.sock")),
+            unix_path: Some(home.join("native/daemon.sock")),
             web_assets: web.then(frontend_fixture),
             session_defaults: SessionConfig {
                 tools: None,
@@ -637,6 +636,13 @@ impl Session {
                 ..Default::default()
             },
             ..Default::default()
+        };
+        let config = match &socket_dir {
+            Some(dir) => ServerConfig {
+                unix_path: Some(dir.join("daemon.sock")),
+                ..config
+            },
+            None => config,
         };
         let facts = WorkspaceFacts::new(workspace.clone());
         let fixture = adapter.clone();
@@ -797,7 +803,9 @@ impl Session {
         self.server.shutdown();
         self.server.join().await.unwrap();
         std::fs::remove_dir_all(&self.home).unwrap();
-        let _ = std::fs::remove_dir_all(&self.socket_dir);
+        if let Some(dir) = &self.socket_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -2001,8 +2009,16 @@ fn sparse(path: &Path, bytes: u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_modality_tool_imports_files_up_to_the_submission_budget() {
     let home = session_budget_home("dm-session-budget");
-    let mut session =
-        Session::start_in_home(home, PermissionPreset::FullAccess, &[], true, false).await;
+    let socket_dir = PathBuf::from("/tmp").join(format!("dm-session-{}", uuid::Uuid::new_v4()));
+    let mut session = Session::start_in_home(
+        home,
+        Some(socket_dir),
+        PermissionPreset::FullAccess,
+        &[],
+        true,
+        false,
+    )
+    .await;
 
     let accepted = 8 * 1024 * 1024 + 1u64;
     sparse(&session.workspace.join("small.png"), accepted);
