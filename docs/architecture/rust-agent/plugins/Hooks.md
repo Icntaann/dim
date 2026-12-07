@@ -129,10 +129,13 @@ A Code Mode child call keeps the same request and names a tool the request deleg
 rather than offered, so the delegated declarations `B:ToolBinding` pinned for the
 request join the aliases, read where the result or approval enters the part.
 An event whose source is not a tool call reads the configuration at the triggering
-position. Recovery-settled results start no script, and a result marked
-`settlement: unoffered` is a corrective refusal outside the request's declaration
+position. Recovery-settled results start no script, and one the executor settled
+as `unoffered` is a corrective refusal outside the request's declaration
 (a Code Mode child outside its delegated set), so it starts no failure script
-either; other results in the same batch keep their ordinary points.
+either; other results in the same batch keep their ordinary points. The
+executor carries each call's disposition in the `step/tool-result` envelope's
+private tags, one per settled call, and the part reads the tag of the triggering
+event rather than the call's business result.
 Output validation reads only inputs consumed after that output's trigger, followed
 by input-identity queries; no operator-input ID collection is retained.
 

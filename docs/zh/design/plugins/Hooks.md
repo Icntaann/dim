@@ -207,7 +207,7 @@ sequenceDiagram
 
 ### 3.5 装载与触发时读取
 
-Hooks 在当前已提交位置登记 Dispatcher 交接，不查询历史。不重建旧命令、审批处理、工具参数、待消费输入身份或续行进度。命令仅在分支 activated 后启动。旧触发事件不启动命令；带 `settlement: capability_reloading` 的工具结果属于恢复结算，不触发 PostToolUseFailure。带 `settlement: unoffered` 的工具结果是本次最终声明之外调用的纠错拒绝（Code Mode 子调用以该请求委托的范围为准），同样不启动 `PostToolUseFailure`；豁免按单条调用，已声明工具被 Permission 或 `PreToolUse` Hook 拒绝的仍按原规则进入失败点。同批其它真实结果仍按原规则处理。
+Hooks 在当前已提交位置登记 Dispatcher 交接，不查询历史。不重建旧命令、审批处理、工具参数、待消费输入身份或续行进度。命令仅在分支 activated 后启动。旧触发事件不启动命令；每条调用的处置由执行器决定：能力重载结算属于恢复结算，unoffered 结算是本次最终声明之外调用的纠错拒绝（Code Mode 子调用以该请求委托的范围为准）；两者都不启动 `PostToolUseFailure`，且豁免按单条调用，已声明工具被 Permission 或 `PreToolUse` Hook 拒绝的仍按原规则进入失败点。执行器把每条调用的处置按 call id 写进 `step/tool-result` 信封的私有 tags；Hooks 只读触发事件的 tag，不从调用的业务结果推断处置。同批其它真实结果仍按原规则处理。
 
 | 判断 | 读取与边界 |
 | --- | --- |
