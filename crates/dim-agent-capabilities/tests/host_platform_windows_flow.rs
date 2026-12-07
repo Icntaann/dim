@@ -5,7 +5,7 @@
 use base64::Engine;
 use dim_agent_capabilities::execution_settings::{ExecutionSettings, Switches};
 use dim_agent_capabilities::host_platform::*;
-use std::{ffi::OsString, path::PathBuf, time::Duration};
+use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 /// A platform whose Process isolation switch is off.
