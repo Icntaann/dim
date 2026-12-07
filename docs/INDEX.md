@@ -14,6 +14,7 @@ This index is navigation. Delivery status lives in issues, not here.
 - [Model preferences and Agent configuration](design/model-configuration.md)
 - [Model startup](design/model-startup.md): temporary model, effort and multi-protocol connections with branch/member/compaction inheritance
 - [Agent tool modes](design/agent-tool-modes.md) (#2135): normal, codemode and shell as one choice per Session, the visible and delegated tool surfaces, and the shell tool's place in the product assembly
+- [Tool surface by Session kind](design/tool-surface.md) (#2389): each plugin mounts its tool part from the creation-time Session kind (`collaborationRole`, `interactive`), keeping guide entries wherever their markers arrive and the controls of persisted work in every Session
 - [Provider web search on the official DeepSeek Responses route](design/deepseek-web-search.md)（[中文](zh/design/deepseek-web-search.md)）: the route, per-turn switch, provider-output events, replay record and storage step (#1835)
 - [Model failures](design/model-failures.md)（[中文](zh/design/model-failures.md)）: the failure kind, the fact on the terminal event, who words the line, and retry (#1197)
 - [模型请求重试与任务续接方案](design/research/model-retry-recovery.md)（中文，#1210）：请求重试的可见性、独立恢复能力的边界及所有者合同需求
@@ -127,6 +128,7 @@ This index is navigation. Delivery status lives in issues, not here.
 - [Management methods](design/appserver/management-methods.md)
 - [Provider management for Desktop and CLI](design/appserver/provider-management.md) (#329)（[中文](zh/design/appserver/provider-management.md)）
 - [ChatGPT plan provider](design/appserver/chatgpt-plan.md)
+- [Google AI Ultra plan provider](design/appserver/google-ai-ultra.md)
 - [Settings service](design/appserver/settings-service.md)（[中文](zh/design/appserver/settings-service.md)）
 - [Prompt overrides](design/appserver/prompt-overrides.md) (#1314): the `prompts` Settings source, three owner ports and the client entry
 - [MCP OAuth](design/appserver/mcp-oauth.md)（[中文](zh/design/appserver/mcp-oauth.md)）
