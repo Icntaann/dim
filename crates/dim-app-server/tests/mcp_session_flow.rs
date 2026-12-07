@@ -5701,7 +5701,8 @@ async fn a_tool_the_hook_removed_is_not_suggested() {
 /// reports how many approvals the turn produced.
 async fn call(env: &Env, session: &Session, name: &str) -> usize {
     let approval = session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|line| line.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap();
     let answered = Arc::new(Mutex::new(Vec::new()));
     let watcher = {
@@ -5908,7 +5909,10 @@ async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
         )
         .await
         .unwrap();
-    let permission = session.service::<Permission>("main").unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|line| line.service::<Permission>())
+        .unwrap();
     let mut version = 0;
     ready(&session).await;
 
@@ -6646,7 +6650,10 @@ async fn a_legacy_mcp_identity_first_seen_with_two_handlers_never_restores() {
         )
         .await
         .unwrap();
-    let permission = session.service::<Permission>("main").unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|line| line.service::<Permission>())
+        .unwrap();
     ready(&session).await;
     tokio::time::timeout(FLOW_GUARD, env.remote.listing.notified())
         .await
@@ -7165,7 +7172,8 @@ async fn adopted_on(session: &Session, branch: &str, server: &str, version: &str
 /// approval, and reports how many approvals the turn produced.
 async fn call_on(env: &Env, session: &Session, branch: &str, name: &str) -> usize {
     let approval = session
-        .service::<dim_agent_capabilities::approval::Approval>(branch)
+        .line(branch)
+        .and_then(|line| line.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap();
     let answered = Arc::new(Mutex::new(Vec::new()));
     let watcher = {
@@ -7377,7 +7385,10 @@ async fn a_pre_rename_session_keeps_its_saved_rule_across_upgrade() {
         "the success Hook selects the upgraded tool"
     );
 
-    let permission = restored.service::<Permission>("main").unwrap();
+    let permission = restored
+        .line("main")
+        .and_then(|line| line.service::<Permission>())
+        .unwrap();
     let unpinned = permission
         .check(
             ApprovalCallData {
@@ -7563,7 +7574,10 @@ async fn a_pre_rename_session_with_two_holders_keeps_its_saved_rule_inactive() {
         "the success Hook selects no handler of an undetermined identity"
     );
 
-    let permission = restored.service::<Permission>("main").unwrap();
+    let permission = restored
+        .line("main")
+        .and_then(|line| line.service::<Permission>())
+        .unwrap();
     let version = permission
         .update(
             0,
@@ -7739,7 +7753,10 @@ async fn a_pre_rename_session_with_a_later_source_keeps_the_earlier_holder_inact
         "the success Hook does not follow the identity to the remaining handler"
     );
 
-    let permission = restored.service::<Permission>("main").unwrap();
+    let permission = restored
+        .line("main")
+        .and_then(|line| line.service::<Permission>())
+        .unwrap();
     let version = permission
         .update(
             0,
@@ -8056,7 +8073,8 @@ async fn sibling_branches_restored_keep_their_own_legacy_owner() {
         // watcher instead.
         let configured_permission = fixture
             .restored
-            .service::<Permission>(configured_branch)
+            .line(configured_branch)
+            .and_then(|line| line.service::<Permission>())
             .unwrap();
         let configured_version = configured_permission
             .update(
@@ -8069,7 +8087,11 @@ async fn sibling_branches_restored_keep_their_own_legacy_owner() {
             )
             .await
             .unwrap();
-        let temporary_permission = fixture.restored.service::<Permission>(temp_branch).unwrap();
+        let temporary_permission = fixture
+            .restored
+            .line(temp_branch)
+            .and_then(|line| line.service::<Permission>())
+            .unwrap();
         let temporary_version = temporary_permission
             .update(
                 0,
@@ -8391,7 +8413,10 @@ async fn sibling_branches_opened_in_either_order_keep_their_own_legacy_owner() {
             "{order}: the success Hook follows no identity to another holder"
         );
 
-        let configured_permission = restored.service::<Permission>(&configured_branch).unwrap();
+        let configured_permission = restored
+            .line(&configured_branch)
+            .and_then(|line| line.service::<Permission>())
+            .unwrap();
         let configured_version = configured_permission
             .update(
                 0,
@@ -8403,7 +8428,10 @@ async fn sibling_branches_opened_in_either_order_keep_their_own_legacy_owner() {
             )
             .await
             .unwrap();
-        let temporary_permission = restored.service::<Permission>(&temporary_branch).unwrap();
+        let temporary_permission = restored
+            .line(&temporary_branch)
+            .and_then(|line| line.service::<Permission>())
+            .unwrap();
         let temporary_version = temporary_permission
             .update(
                 0,

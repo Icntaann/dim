@@ -5253,7 +5253,8 @@ async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
         .await;
         asked.push(request.clone());
         let answered = session
-            .service::<dim_agent_capabilities::approval::Approval>("main")
+            .line("main")
+            .and_then(|line| line.service::<dim_agent_capabilities::approval::Approval>())
             .unwrap()
             .respond(&request, ApprovalDecision::Allow)
             .await;

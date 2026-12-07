@@ -3124,7 +3124,8 @@ async fn a_bound_call_keeps_its_saved_verdict_when_the_registry_rotates_before_a
             .await
             .unwrap();
         session
-            .service::<Permission>("main")
+            .line("main")
+            .and_then(|line| line.service::<Permission>())
             .unwrap()
             .update(0, rotation_policy())
             .await
@@ -3197,7 +3198,8 @@ async fn a_pending_approval_keeps_its_saved_verdict_when_the_registry_rotates() 
             "the model rotated the registry"
         );
         session
-            .service::<Permission>("main")
+            .line("main")
+            .and_then(|line| line.service::<Permission>())
             .unwrap()
             .update(0, rotation_policy())
             .await
@@ -3206,7 +3208,8 @@ async fn a_pending_approval_keeps_its_saved_verdict_when_the_registry_rotates() 
         assert_eq!(text(&last_result(&session, "main").await), "looked up");
         assert_eq!(
             session
-                .service::<Approval>("main")
+                .line("main")
+                .and_then(|line| line.service::<Approval>())
                 .unwrap()
                 .respond(&request, ApprovalDecision::Allow)
                 .await,
@@ -3235,7 +3238,8 @@ async fn a_pending_approval_keeps_its_saved_verdict_when_the_registry_rotates() 
             "the model rotated the registry"
         );
         session
-            .service::<Permission>("main")
+            .line("main")
+            .and_then(|line| line.service::<Permission>())
             .unwrap()
             .update(0, rotation_deny_policy())
             .await
@@ -3250,7 +3254,8 @@ async fn a_pending_approval_keeps_its_saved_verdict_when_the_registry_rotates() 
         );
         assert_eq!(
             session
-                .service::<Approval>("main")
+                .line("main")
+                .and_then(|line| line.service::<Approval>())
                 .unwrap()
                 .respond(&request, ApprovalDecision::Allow)
                 .await,

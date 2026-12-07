@@ -3935,7 +3935,8 @@ fn docs_legacy_spelling() -> String {
 /// What `main`'s permission service decides for one call of `tool`.
 async fn decide(session: &Session, tool: &str) -> Decision {
     session
-        .service::<Permission>("main")
+        .line("main")
+        .and_then(|line| line.service::<Permission>())
         .unwrap()
         .decide(
             &dim_agent_types::ApprovalCallData {
