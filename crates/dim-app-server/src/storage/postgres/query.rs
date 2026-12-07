@@ -1,7 +1,8 @@
 use super::{
     PostgresStorage, db_error,
-    timeline::{RECORDS, encode_id, integer, numeric_literal, record},
+    timeline::{RECORDS, encode_id, integer, numeric_literal, records},
 };
+use crate::storage::query::request_content_field;
 use dim_agent_runtime::{
     AgentError, QueryComparison, QueryFilter, QueryOperand, QueryOrderKey, QueryPage, QueryResult,
     QuerySelect, QuerySpec, QueryValue, Result, TimelineQueryDirection, TimelineReadScope,
@@ -186,6 +187,59 @@ fn combine(parts: Vec<Predicate>, and: bool) -> Predicate {
         exact,
     }
 }
+fn content_operand(value: &QueryOperand) -> bool {
+    match value {
+        QueryOperand::Field { path }
+        | QueryOperand::Outer { path }
+        | QueryOperand::Root { path } => request_content_field(path),
+        QueryOperand::Concat { parts } => parts.iter().any(content_operand),
+        QueryOperand::Element { .. } | QueryOperand::Value { .. } => false,
+    }
+}
+fn content_filter(filter: &QueryFilter) -> bool {
+    match filter {
+        QueryFilter::Compare { left, right, .. } => content_operand(left) || content_operand(right),
+        QueryFilter::In { value, .. }
+        | QueryFilter::Present { value }
+        | QueryFilter::Prefix { value, .. }
+        | QueryFilter::Contains { value, .. } => content_operand(value),
+        QueryFilter::Any { field, condition } => {
+            request_content_field(field) || content_filter(condition)
+        }
+        QueryFilter::TextCandidate {
+            field,
+            partition_by,
+            ..
+        } => {
+            request_content_field(field)
+                || partition_by.iter().any(|path| request_content_field(path))
+        }
+        QueryFilter::Or { conditions } | QueryFilter::And { conditions } => {
+            conditions.iter().any(content_filter)
+        }
+        QueryFilter::Not { condition } | QueryFilter::Exists { condition } => {
+            content_filter(condition)
+        }
+    }
+}
+fn needs_request(query: &QuerySpec) -> bool {
+    let select = match &query.select {
+        QuerySelect::Events => true,
+        QuerySelect::Fields { fields } => fields.iter().any(|path| request_content_field(path)),
+        QuerySelect::Characters { field } => request_content_field(field),
+        QuerySelect::Count | QuerySelect::Exists => false,
+    };
+    select
+        || query
+            .group_by
+            .iter()
+            .any(|path| request_content_field(path))
+        || query.order_by.iter().any(
+            |order| matches!(&order.key, QueryOrderKey::Field{path} if request_content_field(path)),
+        )
+        || query.filter.as_ref().is_some_and(content_filter)
+}
+
 pub(super) async fn execute(
     db: &PostgresStorage,
     scope: &TimelineReadScope,
@@ -278,7 +332,7 @@ pub(super) async fn execute(
         .start()
         .await
         .map_err(db_error)?;
-    let mut stored = Vec::with_capacity(scope.segments.len());
+    let mut segments = Vec::with_capacity(scope.segments.len());
     for (ordinal, segment) in scope.segments.iter().enumerate() {
         let mut high = segment.stored_through.min(segment.through);
         let mut low = segment.from;
@@ -306,22 +360,28 @@ pub(super) async fn execute(
                 high = 0;
             }
         }
-        let mut records = Vec::new();
+        let mut segment_records = Vec::new();
         if high > 0 && high >= low {
             let low = integer(low)?;
             let high = integer(high)?;
             let mut params: Vec<&(dyn ToSql + Sync)> =
                 vec![&scope.key.session_id, &segment.branch_id, &low, &high];
             params.extend(bindings.0.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)));
-            for row in tx.query(&sql, &params).await.map_err(db_error)? {
-                records.push(record(&row)?);
-            }
+            segment_records = tx.query(&sql, &params).await.map_err(db_error)?;
             if ordered == Some(false) {
-                records.reverse();
+                segment_records.reverse();
             }
         }
-        stored.push(records);
+        segments.push(segment_records);
     }
+    let stored = records(
+        &*tx,
+        &scope.key.session_id,
+        &segments,
+        needs_request(query),
+        false,
+    )
+    .await?;
     tx.commit().await.map_err(db_error)?;
     evaluate_timeline_query(
         &stored.iter().map(Vec::as_slice).collect::<Vec<_>>(),

@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
-use tokio_postgres::{CancelToken, config::SslMode};
+use tokio_postgres::{CancelToken, Transaction, config::SslMode};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 pub(crate) mod agents;
@@ -17,6 +17,7 @@ pub(crate) mod catalog;
 mod files;
 pub(crate) mod import;
 mod query;
+mod request;
 pub(crate) mod session;
 mod timeline;
 mod writer;
@@ -24,15 +25,18 @@ pub use timeline::PostgresTimelineStore;
 pub(crate) use timeline::{append_batch, fork_timeline, insert_root, save_snapshot};
 
 /// The PostgreSQL Session store format this daemon creates and opens. Opening
-/// a format 2 store adds the branch title column and fills it from the stored
-/// creations in the same transaction before marking format 3; a format 1
-/// store first passes the marker-only v2 step.
-const FORMAT: i32 = 3;
+/// a format 1 or 2 store first runs the request-content migration that writes
+/// format 3; then any store below format 4 adds the branch title column and
+/// fills it from the stored creations. Both steps run in the opening
+/// transaction, before the marker moves to this format.
+const FORMAT: i32 = 4;
 
 pub struct PostgresStorage {
     pool: Pool,
     tls: MakeRustlsConnect,
     store_id: String,
+    /// Set once this identity has been observed or committed on the target.
+    initialized: OnceLock<()>,
     round_trip: Duration,
     pub(in crate::storage) output_root: OnceLock<PathBuf>,
     pub(super) launch_flights: Arc<Mutex<HashMap<String, u64>>>,
@@ -47,8 +51,43 @@ pub(crate) fn db_error(error: tokio_postgres::Error) -> AgentError {
     })
 }
 
+/// Read the target identity under the same lock used to create and upgrade it.
+async fn target_format(tx: &Transaction<'_>) -> Result<Option<(i32, String)>> {
+    tx.batch_execute("SELECT pg_advisory_xact_lock(42002415)")
+        .await
+        .map_err(db_error)?;
+    let namespace = tx.query_one(
+        "SELECT EXISTS(SELECT FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname='dim_store_format'),
+                EXISTS(SELECT FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind IN ('r','p','v','m','f','S'))",
+        &[],
+    ).await.map_err(db_error)?;
+    if namespace.get::<_, bool>(0) {
+        let row = tx
+            .query_one(
+                "SELECT version,store_id FROM dim_store_format WHERE singleton",
+                &[],
+            )
+            .await
+            .map_err(db_error)?;
+        let version = row.try_get(0).map_err(db_error)?;
+        if !matches!(version, 1..=4) {
+            return Err(AgentError::Storage(format!(
+                "unsupported PostgreSQL Session store format v{version}; supported formats are 1, 2 and 3 (upgraded on open) and {FORMAT}"
+            )));
+        }
+        return Ok(Some((version, row.try_get(1).map_err(db_error)?)));
+    }
+    if namespace.get::<_, bool>(1) {
+        return Err(AgentError::Storage(
+            "PostgreSQL schema contains existing tables without a Session store format marker"
+                .into(),
+        ));
+    }
+    Ok(None)
+}
+
 /// Fills every child's directory title from its stored `branch/create` while a
-/// format 2 store opens, inside the caller's startup transaction. Bodies are
+/// format 3 store opens, inside the caller's startup transaction. Bodies are
 /// read a page at a time and written back as arrays, so the upgrade spends
 /// bounded memory and one round trip per page instead of one per child.
 async fn backfill_branch_titles(tx: &tokio_postgres::Transaction<'_>) -> Result<u64> {
@@ -142,6 +181,10 @@ async fn backfill_branch_titles(tx: &tokio_postgres::Transaction<'_>) -> Result<
 
 impl PostgresStorage {
     pub async fn open(url: &str) -> Result<Arc<Self>> {
+        Self::connect(url, true).await
+    }
+
+    async fn connect(url: &str, admit: bool) -> Result<Arc<Self>> {
         let mut config: tokio_postgres::Config = url.parse().map_err(|_| {
             AgentError::InvalidInput("invalid PostgreSQL connection configuration".into())
         })?;
@@ -174,64 +217,58 @@ impl PostgresStorage {
         client.simple_query("SELECT 1").await.map_err(db_error)?;
         let round_trip = started.elapsed();
         let tx = client.transaction().await.map_err(db_error)?;
-        tx.batch_execute("SELECT pg_advisory_xact_lock(42002415)")
-            .await
-            .map_err(db_error)?;
-        let namespace = tx.query_one(
-            "SELECT EXISTS(SELECT FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname='dim_store_format'),
-                    EXISTS(SELECT FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind IN ('r','p','v','m','f','S'))",
-            &[],
-        ).await.map_err(db_error)?;
-        let store_id = if namespace.get::<_, bool>(0) {
-            let row = tx
-                .query_one(
-                    "SELECT version,store_id FROM dim_store_format WHERE singleton",
-                    &[],
-                )
-                .await
-                .map_err(db_error)?;
-            let version = row.try_get::<_, i32>(0).map_err(db_error)?;
-            let version = if version == 1 {
-                // v2 is a marker-only step: the event kinds and optional fields
-                // #1835 adds are decoded on read, so an older daemon must refuse
-                // the store at open. The admission transaction rewrites the
-                // marker and keeps every row, the id included.
-                tx.execute(
-                    "UPDATE dim_store_format SET version = 2 WHERE singleton AND version = 1",
-                    &[],
-                )
-                .await
-                .map_err(db_error)?;
-                2
-            } else {
-                version
-            };
-            if version == 2 {
-                tx.batch_execute(
-                    "ALTER TABLE timeline_branches ADD COLUMN title BYTEA;
-                     ALTER TABLE timeline_branches ADD CONSTRAINT timeline_branches_title
-                         CHECK (branch_id <> 'main' OR title IS NULL)",
-                )
-                .await
-                .map_err(db_error)?;
-                backfill_branch_titles(&tx).await?;
-                tx.execute(
-                    "UPDATE dim_store_format SET version=$1 WHERE singleton",
-                    &[&FORMAT],
-                )
-                .await
-                .map_err(db_error)?;
-            } else if version != FORMAT {
-                return Err(AgentError::Storage(format!(
-                    "unsupported PostgreSQL Session store format v{version}; supported formats are 1 and 2 (upgraded on open) and {FORMAT}"
-                )));
-            }
-            row.try_get(1).map_err(db_error)?
-        } else {
-            if namespace.get::<_, bool>(1) {
-                return Err(AgentError::Storage("PostgreSQL schema contains existing tables without a Session store format marker".into()));
-            }
+        let target = target_format(&tx).await?;
+        let (version, store_id) = match target {
+            Some((version, id)) => (Some(version), id),
+            None => (None, uuid::Uuid::new_v4().to_string()),
+        };
+        let store = Arc::new(Self {
+            pool,
+            tls,
+            store_id,
+            initialized: OnceLock::new(),
+            round_trip,
+            output_root: OnceLock::new(),
+            launch_flights: Default::default(),
+        });
+        if admit {
+            store.admit_format(&tx, version).await?;
+        }
+        tx.commit().await.map_err(db_error)?;
+        if admit || version.is_some() {
+            store.initialized.get_or_init(|| ());
+        }
+        Ok(store)
+    }
+
+    /// A prepared handle names one target. Recheck its identity under the lock
+    /// when the local binding and the operation have admitted a write.
+    async fn checked_format(&self, tx: &Transaction<'_>) -> Result<Option<i32>> {
+        match target_format(tx).await? {
+            Some((version, id)) if id == self.store_id => Ok(Some(version)),
+            None if self.initialized.get().is_none() => Ok(None),
+            _ => Err(AgentError::Storage(
+                "PostgreSQL Session store identity changed during admission".into(),
+            )),
+        }
+    }
+
+    pub(super) async fn admit(&self) -> Result<()> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(db_error)?;
+        let version = self.checked_format(&tx).await?;
+        self.admit_format(&tx, version).await?;
+        tx.commit().await.map_err(db_error)?;
+        self.initialized.get_or_init(|| ());
+        Ok(())
+    }
+
+    async fn admit_format(&self, tx: &Transaction<'_>, version: Option<i32>) -> Result<()> {
+        if version.is_none() {
             tx.batch_execute(include_str!("postgres/schema.sql"))
+                .await
+                .map_err(db_error)?;
+            tx.batch_execute(include_str!("postgres/request.sql"))
                 .await
                 .map_err(db_error)?;
             tx.batch_execute(include_str!("postgres/session.sql"))
@@ -249,24 +286,34 @@ impl PostgresStorage {
             tx.batch_execute(include_str!("postgres/import.sql"))
                 .await
                 .map_err(db_error)?;
-            let id = uuid::Uuid::new_v4().to_string();
             tx.execute(
                 "INSERT INTO dim_store_format VALUES (true,$1,$2)",
-                &[&FORMAT, &id],
+                &[&FORMAT, &self.store_id],
             )
             .await
             .map_err(db_error)?;
-            id
-        };
-        tx.commit().await.map_err(db_error)?;
-        Ok(Arc::new(Self {
-            pool,
-            tls,
-            store_id,
-            round_trip,
-            output_root: OnceLock::new(),
-            launch_flights: Default::default(),
-        }))
+        } else {
+            if matches!(version, Some(1 | 2)) {
+                request::upgrade(tx).await?;
+            }
+            if matches!(version, Some(1 | 2 | 3)) {
+                tx.batch_execute(
+                    "ALTER TABLE timeline_branches ADD COLUMN title BYTEA;
+                     ALTER TABLE timeline_branches ADD CONSTRAINT timeline_branches_title
+                         CHECK (branch_id <> 'main' OR title IS NULL)",
+                )
+                .await
+                .map_err(db_error)?;
+                backfill_branch_titles(tx).await?;
+                tx.execute(
+                    "UPDATE dim_store_format SET version=$1 WHERE singleton",
+                    &[&FORMAT],
+                )
+                .await
+                .map_err(db_error)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn store_id(&self) -> &str {
