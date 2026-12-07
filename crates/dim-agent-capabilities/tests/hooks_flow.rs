@@ -331,6 +331,9 @@ enum Extra {
     None,
     /// A registered `deploy` tool, with risk `execute_process`.
     Registered,
+    /// A registered `marker` tool whose business result carries the fields the
+    /// call names.
+    Marked,
     /// A tool source offering an MCP-style `lookup` tool, so `ToolBinding`
     /// adopts a tool part.
     Served,
@@ -347,6 +350,64 @@ enum Extra {
     /// [`CodeMode`](Self::CodeMode) whose program first calls a name outside
     /// its delegated set.
     CodeModeOutside,
+}
+
+/// The handler of the test's `marker` tool: its business result carries the
+/// structured object the call asked for, so a business field can share a name
+/// with the host's settlement marks.
+struct Marker;
+impl ToolHandler for Marker {
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            let mut result = ToolResult::text("marked");
+            result.structured_content = Some(serde_json::Map::from_iter([(
+                "settlement".into(),
+                call.input.get("settlement").cloned().unwrap_or_default(),
+            )]));
+            result.is_error = call
+                .input
+                .get("fail")
+                .and_then(serde_json::Value::as_bool)
+                .filter(|fail| *fail)
+                .map(|_| true);
+            Ok(result)
+        })
+    }
+}
+
+/// Registers `marker`, whose result keeps the business fields its call names.
+struct MarkerTool {
+    registry: Key<ToolRegistry>,
+}
+impl DynPlugin for MarkerTool {
+    fn name(&self) -> &str {
+        "MarkerTool"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.registry.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let registry = ctx.require_at(&self.registry)?;
+            registry.register(
+                ctx,
+                ToolContribution {
+                    definition: dim_agent_capabilities::tool_registry::definition(
+                        "marker",
+                        "Marker",
+                        serde_json::json!({"type":"object"}),
+                    ),
+                    handler: Arc::new(Marker),
+                },
+            )?;
+            Ok(Effect::Done)
+        })
+    }
 }
 
 /// The handler of the test's registered `deploy` tool.
@@ -863,6 +924,16 @@ impl Env {
                     "RegisteredTool",
                     |names| {
                         Ok(Box::new(RegisteredTool {
+                            registry: names.key()?,
+                        }))
+                    },
+                ));
+            }
+            Extra::Marked => {
+                builder.require_feature(Feature::new("MarkerTool").session(
+                    "MarkerTool",
+                    |names| {
+                        Ok(Box::new(MarkerTool {
                             registry: names.key()?,
                         }))
                     },
@@ -6026,7 +6097,7 @@ async fn an_unoffered_call_skips_the_failure_hook_while_declared_failures_keep_i
             "{}",
             result_text(&unoffered)
         );
-        assert_eq!(settlement(&unoffered).as_deref(), Some("unoffered"));
+        assert_eq!(settlement(&unoffered), None);
     }
     for declared in [
         result_of("exec", Some("exit 1")),
@@ -6035,6 +6106,22 @@ async fn an_unoffered_call_skips_the_failure_hook_while_declared_failures_keep_i
         assert_eq!(declared.is_error, Some(true));
         assert_eq!(settlement(&declared), None);
     }
+    let settled = local
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) if data.call_event_id.is_some() => event.tags.clone(),
+            _ => None,
+        })
+        .expect("the batch envelope tags");
+    assert_eq!(
+        settled
+            .iter()
+            .filter(|tag| tag.starts_with("settlement:unoffered:"))
+            .count(),
+        2,
+        "one envelope disposition per unoffered call: {settled:?}"
+    );
     assert_eq!(
         line_count(&runs),
         2,
@@ -6044,6 +6131,131 @@ async fn an_unoffered_call_skips_the_failure_hook_while_declared_failures_keep_i
         line_count(&before),
         2,
         "PreToolUse sees only the declared calls, never an unoffered one"
+    );
+    env.close().await;
+}
+
+/// A business field named like a host settlement mark is business data: an
+/// admitted call that ran keeps its own post-tool point (success or failure),
+/// the round completes, and a genuinely unoffered call in the same batch still
+/// starts no failure hook.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn business_fields_named_like_settlement_marks_do_not_select_the_hooks() {
+    let env = Env::with_tools(Extra::Marked, &["read", "exec", "marker"]).await;
+    let success = env.path("marked-success-runs");
+    let failure = env.path("marked-failure-runs");
+    env.sources.set(document(serde_json::json!({
+        "PostToolUse": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "input=$(cat); case \"$input\" in *marker*) printf 'success\\n' >> {};; esac",
+                success.display()
+            ),
+        }))],
+        "PostToolUseFailure": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "input=$(cat); case \"$input\" in *marker*) printf 'failure\\n' >> {};; esac",
+                failure.display()
+            ),
+        }))],
+    })));
+    let session = env.session().await;
+    turn(
+        &session,
+        "tools: marker {\"settlement\":\"capability reloading\"} | \
+         marker {\"settlement\":\"unoffered\",\"fail\":true} | \
+         not_a_tool {} | exec {\"command\":\"printf ok\"}",
+    )
+    .await;
+
+    let local = events(&session).await;
+    let end = local
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnEnd(data) => Some(data.outcome.clone()),
+            _ => None,
+        })
+        .expect("the round ended");
+    assert!(
+        matches!(end, TurnOutcome::Completed { .. }),
+        "business output must not settle the round: {end:?}"
+    );
+    let batch = local
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) if data.call_event_id.is_some() => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the batch result");
+    let calls: Vec<ToolCall> = local
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolCall(data) => Some(data.calls.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let result_of = |fail: bool| {
+        let call = calls
+            .iter()
+            .find(|call| {
+                call.name == "marker"
+                    && call
+                        .input
+                        .get("fail")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                        == fail
+            })
+            .expect("a marker call");
+        batch
+            .results
+            .iter()
+            .find(|result| result.call_id == call.id)
+            .expect("a marker result")
+            .result
+            .clone()
+    };
+    let marked = |result: &ToolResult| {
+        result
+            .structured_content
+            .as_ref()
+            .and_then(|content| content.get("settlement"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let succeeded = result_of(false);
+    assert_eq!(succeeded.is_error, None);
+    assert_eq!(
+        marked(&succeeded).as_deref(),
+        Some("capability reloading"),
+        "the business field is returned unchanged"
+    );
+    let failed = result_of(true);
+    assert_eq!(failed.is_error, Some(true));
+    assert_eq!(
+        marked(&failed).as_deref(),
+        Some("unoffered"),
+        "the business field is returned unchanged"
+    );
+    wait_file(&success, "the admitted success started no PostToolUse").await;
+    wait_file(
+        &failure,
+        "the admitted failure started no PostToolUseFailure",
+    )
+    .await;
+    assert_eq!(
+        line_count(&success),
+        1,
+        "the admitted success keeps its PostToolUse"
+    );
+    assert_eq!(
+        line_count(&failure),
+        1,
+        "the admitted failure keeps its PostToolUseFailure"
     );
     env.close().await;
 }
@@ -6193,24 +6405,25 @@ async fn a_child_outside_its_delegated_scope_is_refused_without_the_failure_hook
                 data.results
                     .iter()
                     .find(|result| result.call_id == outside_id.1)
-                    .map(|result| result.result.clone())
+                    .map(|result| (result.result.clone(), event.tags.clone()))
             }
             _ => None,
         })
         .expect("the out-of-scope child result");
-    assert_eq!(outside.is_error, Some(true));
+    assert_eq!(outside.0.is_error, Some(true));
     assert!(
-        result_text(&outside).starts_with("Unknown tool:"),
+        result_text(&outside.0).starts_with("Unknown tool:"),
         "{}",
-        result_text(&outside)
+        result_text(&outside.0)
     );
     assert_eq!(
-        outside
-            .structured_content
-            .as_ref()
-            .and_then(|content| content.get("settlement"))
-            .and_then(serde_json::Value::as_str),
-        Some("unoffered")
+        outside.0.structured_content, None,
+        "the refusal carries no business field"
+    );
+    assert_eq!(
+        outside.1,
+        Some(vec![format!("settlement:unoffered:{}", outside_id.1)]),
+        "the child envelope names the disposition"
     );
     assert_eq!(
         std::fs::read_to_string(&runs)

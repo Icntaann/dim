@@ -1915,11 +1915,15 @@ impl AgentLoop {
                     && data.call_event_id.is_some()
                     && request.call_event_id == data.call_event_id =>
             {
-                if data
-                    .results
-                    .iter()
-                    .any(|item| crate::tool_executor::is_reload_settled(&item.result))
-                {
+                if data.results.iter().any(|item| {
+                    matches!(
+                        crate::tool_executor::SettlementDisposition::of(
+                            event.tags.as_deref(),
+                            &item.call_id
+                        ),
+                        Some(crate::tool_executor::SettlementDisposition::Reload)
+                    )
+                }) {
                     turn.failed = Some(CAPABILITY_RELOADING.into());
                 }
                 self.binding.release(&request.id);

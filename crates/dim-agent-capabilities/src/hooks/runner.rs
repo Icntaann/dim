@@ -2047,6 +2047,62 @@ impl Branch {
         Ok(())
     }
 
+    /// The private envelope tags of the `step/tool-result` event at `trigger`:
+    /// the executor's own record of how each call settled, which the call's
+    /// business result never carries.
+    async fn tool_result_tags(
+        &self,
+        trigger: u64,
+    ) -> dim_agent_runtime::Result<Option<Vec<String>>> {
+        let reply = self
+            .timeline
+            .query(TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: Some(TimelinePosition {
+                    branch_id: self.branch_id.clone(),
+                    sequence: trigger,
+                }),
+                through: Some(trigger),
+                include_publishing: true,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::In {
+                        value: QueryOperand::Field {
+                            path: "kind".into(),
+                        },
+                        values: vec!["step/tool-result".into()],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: vec!["tags".into()],
+                    },
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::MIN,
+                    after: None,
+                }),
+            })
+            .await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("tool-result envelope tags")
+        };
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        match row.values.into_iter().next() {
+            Some(QueryValue::Missing) | None => Ok(None),
+            Some(QueryValue::Value {
+                value: Value::Array(tags),
+            }) => Ok(Some(
+                tags.into_iter()
+                    .filter_map(|tag| tag.as_str().map(str::to_owned))
+                    .collect(),
+            )),
+            _ => unreachable!("tool-result envelope tags"),
+        }
+    }
+
     async fn post_tools(
         self: &Arc<Self>,
         trigger: u64,
@@ -2056,12 +2112,13 @@ impl Branch {
         let Some(call_event_id) = data.call_event_id else {
             return Ok(());
         };
+        let tags = self.tool_result_tags(trigger).await?;
         let results: Vec<_> = data
             .results
             .into_iter()
             .filter(|item| {
-                !crate::tool_executor::is_reload_settled(&item.result)
-                    && !crate::tool_executor::is_unoffered_settled(&item.result)
+                crate::tool_executor::SettlementDisposition::of(tags.as_deref(), &item.call_id)
+                    .is_none()
             })
             .collect();
         if results.is_empty() {
