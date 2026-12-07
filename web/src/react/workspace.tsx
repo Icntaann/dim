@@ -1,7 +1,6 @@
 import { Button, Drawer, ListBox, Modal, Popover } from "@heroui/react"
-import { ArrowLeft, ArrowUp, Check, ChevronDown, ChevronRight, FileText, Folder, GitBranch, Menu, PanelLeftClose, Paperclip, Search, SquarePen, X } from "lucide-react"
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react"
-import { createPortal } from "react-dom"
+import { ArrowLeft, ArrowUp, ArrowUpLeft, Check, ChevronDown, ChevronRight, FileText, Folder, GitBranch, Menu, PanelLeftClose, PanelRight, Paperclip, Search, SquarePen, X } from "lucide-react"
+import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react"
 import { appLocale, translate } from "./i18n"
 import { dimMarkPath } from "../components/brand-mark"
 import { useNewSessionModel } from "../features/chat/new-session-model"
@@ -45,6 +44,8 @@ const readDirectorySettled = () => sessions.loaded || sessions.error !== ""
 const readSidebarCollapsed = () => ui.sidebarCollapsed
 const readExtensionSelection = () => ui.detailOpen ? ui.extension : undefined
 const readDetailWidth = () => ui.detailWidth
+const readHiddenBranches = () => archive.hiddenBranches
+const compactDetailsQuery = "(max-width: 959px)"
 
 const settingsPages = [
   { id: "account", en: "Account", zh: "账户" },
@@ -89,6 +90,10 @@ function currentRoute(url: Pick<Location, "pathname" | "search"> = location): Wo
   catch { return { kind: "missing" } }
 }
 
+function sessionPath(id: string, branchId?: string) {
+  return `/chat/${encodeURIComponent(id)}${branchId === undefined ? "" : `?${new URLSearchParams({ branch: branchId })}`}`
+}
+
 function workspaceReturnPath(): string {
   const path = history.state?.workspaceReturn
   return typeof path === "string" && /^\/(?:chat\/[^?#]+(?:\?[^#]*)?)?$/.test(path) ? path : "/"
@@ -107,7 +112,6 @@ export function WorkspaceApp() {
   const lastPath = useRef(location.pathname + location.search)
   const settingsReturn = useRef(workspaceReturnPath())
   const settingsHeading = useRef<HTMLElement>(null)
-  const [historySlot, setHistorySlot] = useState<HTMLDivElement | null>(null)
   const settingsOpen = route.kind === "settings"
   const [compactSettings, setCompactSettings] = useState(() => matchMedia("(max-width: 719px)").matches)
   const settingsIndex = route.kind === "settings" && route.page === "index"
@@ -244,7 +248,7 @@ export function WorkspaceApp() {
   }, [])
 
   function select(id: string | undefined, replace = false, cwd?: string, branchId?: string) {
-    const path = id === undefined ? `/chat/new${cwd === undefined ? "" : `?${new URLSearchParams({ cwd })}`}` : `/chat/${encodeURIComponent(id)}${branchId === undefined ? "" : `?${new URLSearchParams({ branch: branchId })}`}`
+    const path = id === undefined ? `/chat/new${cwd === undefined ? "" : `?${new URLSearchParams({ cwd })}`}` : sessionPath(id, branchId)
     if (!confirmDiscard()) return
     navigate(path, replace)
     setRoute(id === undefined ? { kind: "new", cwd } : { kind: "session", id, branchId })
@@ -475,7 +479,6 @@ export function WorkspaceApp() {
             {phase !== "connecting" && <Button size="sm" variant="tertiary"
               onPress={() => connection.client.retryNow()}>{text("Reconnect now", "立即重连")}</Button>}
           </div>}
-          <div ref={setHistorySlot} className="rw-workspace-history" />
           {newSessionButton}
         </header>
         <div className="rw-panes">
@@ -520,7 +523,7 @@ export function WorkspaceApp() {
             <Button variant="secondary" onPress={() => select(undefined)}>Open a new session</Button>
           </section>}
           {conversation.kind === "session" && <SessionPane key={conversation.id} id={conversation.id} active={!settingsOpen} branch={conversation.branchId}
-            readOnly={sessionReadOnly} memberParentId={memberParentId} historySlot={historySlot}
+            readOnly={sessionReadOnly} memberParentId={memberParentId}
             sessionDirectoryError={conversationSummary === undefined && memberParentId === undefined ? directoryError : ""}
             connected={phase === "connected"} openSession={select}
             openMember={(memberId, title) => openDelegatedMember(memberId, title, conversation.id)}
@@ -543,7 +546,7 @@ export function WorkspaceApp() {
 function ParentSessionLink({ id, title, open }: { id: string; title: string; open: (id: string) => void }) {
   const locale = useStoreValue(readLocale)
   const text = (en: string, zh: string) => locale === "zh-CN" ? zh : en
-  return <a className="rw-parent-session" href={`/chat/${encodeURIComponent(id)}`} onClick={(event) => {
+  return <a className="rw-parent-session" href={sessionPath(id)} onClick={(event) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
     event.preventDefault()
     open(id)
@@ -560,13 +563,12 @@ function ConversationLoading() {
   </p>
 }
 
-function SessionPane({ id, active, branch, readOnly, memberParentId, historySlot, sessionDirectoryError, connected, openSession, openMember, openBranch, newSession, scheduled, openSettings }: {
+function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDirectoryError, connected, openSession, openMember, openBranch, newSession, scheduled, openSettings }: {
   id: string
   active: boolean
   branch?: string
   readOnly: boolean
   memberParentId?: string
-  historySlot: HTMLDivElement | null
   sessionDirectoryError: string
   connected: boolean
   openSession: (id: string) => void
@@ -596,10 +598,13 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, historySlot
   const extension = directory?.extensions.find(({ pluginName }) => pluginName === selected?.pluginName)
   const panel = extension?.panels.find(({ id }) => id === selected?.panelId)
   const center = branch ?? view?.defaultBranchId ?? ROOT_BRANCH_ID
-  const centerExists = center === ROOT_BRANCH_ID || center === view?.defaultBranchId || view?.lines.some(({ id }) => id === center)
+  const centerLine = view?.lines.find(({ id }) => id === center)
+  const centerExists = center === ROOT_BRANCH_ID || center === view?.defaultBranchId || centerLine !== undefined
+  const parentBranch = centerLine?.parentId
   const centerName = center === ROOT_BRANCH_ID
     ? view && view.defaultBranchId !== ROOT_BRANCH_ID ? translate("lines.rootBranch") : undefined
-    : view?.lines.find(({ id }) => id === center)?.purpose || center
+    : centerLine?.purpose || center
+  const parentBranchLabel = text("Go to parent branch", "跳转到父分支")
   const conversations = new Set([ROOT_BRANCH_ID, ...visited])
   if (centerExists) conversations.add(center)
   useEffect(() => {
@@ -610,15 +615,70 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, historySlot
 
   const hasExtensions = !readOnly && (directory?.extensions.some(({ panels }) => panels.length > 0) || directory?.errors.length || directoryError || showExtension)
   const delegations = useDelegations({ sessionId: id, session: view, active: active && view?.status !== "closed", connected, openMember, openSettings })
-  return <div className="rw-session" data-active={active} data-extension={showExtension} inert={!active}
+  const hiddenBranches = useStoreValue(readHiddenBranches)
+  const branchHeading = useId()
+  const detailsId = useId()
+  const [cardOpen, setCardOpen] = useState(true)
+  const [sheet, setSheet] = useState(false)
+  const [compactDetails, setCompactDetails] = useState(() => matchMedia(compactDetailsQuery).matches)
+  const historySelected = delegations.historyTask !== undefined
+  useEffect(() => {
+    const media = matchMedia(compactDetailsQuery)
+    const update = () => setCompactDetails(media.matches)
+    media.addEventListener("change", update)
+    return () => media.removeEventListener("change", update)
+  }, [])
+  useEffect(() => {
+    if (!active || !compactDetails) setSheet(false)
+    if (active && historySelected) {
+      ui.closeDetail()
+      if (compactDetails) setSheet(true)
+      else setCardOpen(true)
+    }
+  }, [active, historySelected, compactDetails])
+
+  const visibleLines = view?.lines.filter(({ id: branchId }) => branchId === ROOT_BRANCH_ID || !hiddenBranches.some((entry) =>
+    entry.sessionId === id && entry.branchId === branchId)) ?? []
+  const hasBranches = visibleLines.some(({ id }) => id !== ROOT_BRANCH_ID)
+  const hasDetails = hasBranches || delegations.history !== undefined
+  const showDetails = hasDetails && !showExtension
+  const showCard = showDetails && !compactDetails && cardOpen
+  const detailsLabel = text("Session details", "会话详情")
+  const details = <>
+    {hasBranches && !historySelected && <section className="rw-details-section" aria-labelledby={branchHeading}>
+      <h2 id={branchHeading}>{text("Branches", "分支")}</h2>
+      <ul>{visibleLines.map((line) => <li key={line.id}>
+        <button type="button" className="rw-branch-shortcut" aria-current={line.id === center ? "page" : undefined}
+          disabled={line.state.kind === "creation-failed"} onClick={() => { setSheet(false); openBranch(line.id) }}>
+          <GitBranch size={15} aria-hidden="true" />
+          <span>{line.id === ROOT_BRANCH_ID ? translate("lines.rootBranch") : line.purpose || translate("lines.untitledBranch")}</span>
+          {line.id === center ? <Check size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+        </button>
+      </li>)}</ul>
+    </section>}
+    {delegations.history}
+  </>
+  return <div className="rw-session" data-active={active} data-extension={showExtension}
+    data-details={showCard} inert={!active}
     style={showExtension ? { "--rw-extension-width": `${width}px` } as CSSProperties : undefined}>
     {view !== undefined && view.status !== "closed"
       ? <>
-          {historySlot && delegations.history && createPortal(delegations.history, historySlot)}
+          {!compactDetails && showDetails && <Button className="rw-session-details-toggle" size="sm" variant="tertiary" isIconOnly
+            aria-label={detailsLabel} aria-expanded={cardOpen} aria-controls={showCard ? detailsId : undefined} onPress={() => {
+              setCardOpen(!cardOpen)
+              if (cardOpen) delegations.closeHistoryTask()
+            }}><PanelRight size={16} aria-hidden="true" /></Button>}
+          {showCard && <aside id={detailsId} className="rw-session-details" aria-label={detailsLabel}>{details}</aside>}
           <div className="rw-conversation">
             <header className="rw-session-heading">
-              {centerName && <p className="rw-centered-line" title={centerName}><GitBranch size={15} aria-hidden="true" /> <span>{centerName}</span></p>}
-              {(parent || readOnly || hasExtensions) && <div className="rw-conversation-header rw-conversation-tools">
+              {centerName && (parentBranch != null ? <a className="rw-centered-line" href={sessionPath(id, parentBranch)}
+                title={parentBranchLabel} aria-label={`${centerName} · ${parentBranchLabel}`} onClick={(event) => {
+                  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+                  event.preventDefault()
+                  openBranch(parentBranch)
+                }}><GitBranch size={15} aria-hidden="true" /> <span>{centerName}</span> <ArrowUpLeft size={13} aria-hidden="true" /></a>
+                : <p className="rw-centered-line" title={centerName}><GitBranch size={15} aria-hidden="true" /> <span>{centerName}</span></p>)}
+              {(parent || readOnly || hasExtensions || compactDetails && showDetails) && <div className="rw-conversation-header rw-conversation-tools">
                 {parent && <ParentSessionLink {...parent} open={openSession} />}
                 {readOnly && <span className="rw-muted rw-member-readonly">{text("Read-only", "只读")}</span>}
                 {sessionDirectoryError && <span className="rw-extension-error">
@@ -628,11 +688,27 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, historySlot
                 </span>}
                 {hasExtensions && <ExtensionMenu sessionId={id} directory={directory} directoryError={directoryError} connected={connected} active={active} trigger={extensionTrigger}
                   select={(value) => {
+                    delegations.closeHistoryTask()
                     ui.extension = value
                     ui.detailSessionId = id
                     ui.detailOpen = true
                     ui.detailFocused = true
                   }} />}
+                {compactDetails && showDetails && <Modal isOpen={active && sheet} onOpenChange={(next) => {
+                  setSheet(next)
+                  if (!next) delegations.closeHistoryTask()
+                }}>
+                  <Button size="sm" variant="tertiary" isIconOnly aria-label={detailsLabel}><PanelRight size={16} aria-hidden="true" /></Button>
+                  <Modal.Backdrop>
+                    <Modal.Container placement="bottom">
+                      <Modal.Dialog className="rw-session-details-sheet" aria-label={detailsLabel}>
+                        <Modal.Heading>{detailsLabel}</Modal.Heading>
+                        <Modal.CloseTrigger aria-label={text("Close", "关闭")} />
+                        {details}
+                      </Modal.Dialog>
+                    </Modal.Container>
+                  </Modal.Backdrop>
+                </Modal>}
               </div>}
             </header>
             <div className="rw-conversation-slot">

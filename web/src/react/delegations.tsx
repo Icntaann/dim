@@ -1,6 +1,6 @@
 import { Button, Modal, Popover } from "@heroui/react"
-import { ArrowLeft, Bot, CalendarClock, ChevronDown, ChevronRight, History, Terminal } from "lucide-react"
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react"
+import { ArrowLeft, Bot, CalendarClock, ChevronDown, ChevronRight, Terminal } from "lucide-react"
+import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from "react"
 import { ROOT_BRANCH_ID, type Delegation } from "../rpc/protocol"
 import { readBranches, readFinishedBackgroundTasks, readFinishedDelegations, readPendingBackgroundTasks, readPendingDelegations, type BackgroundTask } from "../rpc/read"
 import { readScheduledJobs, type ScheduledJob } from "../rpc/scheduler"
@@ -69,7 +69,7 @@ export function readDelegationInventory(sessionId: string, cancelled: () => bool
 }
 
 type Area = "history" | "subagents" | "background" | "reminders"
-const icons = { history: History, subagents: Bot, background: Terminal, reminders: CalendarClock }
+const icons = { subagents: Bot, background: Terminal, reminders: CalendarClock }
 const isLive = ({ state }: Task) => state === "running" || state === "starting"
 const taskArea = (task: Task): Area => !isLive(task) ? "history" : "prompt" in task ? "subagents" : "background"
 
@@ -84,9 +84,9 @@ type DelegationProps = {
   openSettings: (path: string) => void
 }
 
-function DelegationPanel({ label, closeLabel, open, change, trigger, placement, children }: {
+function DelegationPanel({ label, closeLabel, open, change, trigger, children }: {
   label: string; closeLabel: string; open: boolean; change: (open: boolean) => void
-  trigger: ReactNode; placement: "top start" | "bottom end"; children: ReactNode
+  trigger: ReactNode; children: ReactNode
 }) {
   if (matchMedia("(max-width: 719px)").matches) return <Modal isOpen={open} onOpenChange={change}>
     {trigger}
@@ -102,7 +102,7 @@ function DelegationPanel({ label, closeLabel, open, change, trigger, placement, 
 
   return <Popover isOpen={open} onOpenChange={change}>
     {trigger}
-    <Popover.Content placement={placement} className="rw-delegation-dialog">
+    <Popover.Content placement="top start" className="rw-delegation-dialog">
       <Popover.Dialog aria-label={label}>{children}</Popover.Dialog>
     </Popover.Content>
   </Popover>
@@ -119,6 +119,7 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
   const [jobs, setJobs] = useState<ScheduledJob[]>([])
   const [retry, setRetry] = useState(0)
   const [panel, setPanel] = useState<{ area: Area; task?: Task }>()
+  const historyHeading = useId()
   const scheduleResults = [session, ...Object.values(session?.branches ?? {})].map((branch) => {
     const rows = branch?.rows ?? []
     for (let i = rows.length - 1; i >= 0; i--) {
@@ -212,38 +213,47 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
     })}</ul>
   }
 
-  function render(area: Area, body: ReactNode, count?: number) {
+  function taskDetails(current: Task, back: () => void) {
+    return <>
+      <Button autoFocus size="sm" variant="tertiary" onPress={back}><ArrowLeft size={14} aria-hidden="true" /> {text.back}</Button>
+      <h3>{current.title || text.task}</h3>
+      <p className="rw-muted">{[current.line, "agentId" in current ? current.agentId : undefined, text[current.state]].filter(Boolean).join(" · ")}</p>
+      {"prompt" in current && current.prompt && <p className="rw-delegation-text">{current.prompt}</p>}
+      {"reason" in current && current.reason && <p className="rw-error">{current.reason}</p>}
+      {"description" in current && current.description !== current.title && <p className="rw-delegation-text">{current.description}</p>}
+      {current.result && <p className="rw-delegation-text">{current.result}</p>}
+      {"memberId" in current && current.memberId && <Button size="sm" variant="secondary" onPress={() => {
+        if (current.memberId) { setPanel(undefined); openMember(current.memberId, current.title || text.task) }
+      }}>{text.member}</Button>}
+    </>
+  }
+
+  function render(area: Exclude<Area, "history">, body: ReactNode, count: number) {
     const Icon = icons[area]
     const open = activeArea === area
     return <DelegationPanel key={area} label={text[area]} closeLabel={text.close} open={open}
       change={(next) => setPanel((previous) => next ? { area } : (open ? undefined : previous))}
-      placement={area === "history" ? "bottom end" : "top start"}
-      trigger={<Button className={count === undefined ? undefined : "rw-dock-chip"} size="sm" variant={area === "history" ? "ghost" : "tertiary"}
-        aria-label={area === "history" ? text.history : undefined}>
-        <Icon size={15} aria-hidden="true" />{area === "history" ? <span>{text.history}</span> : text[area]}{count !== undefined && <>
-          <span className="rw-queue-count">{count}</span><span className="rw-dock-chip-caret" aria-hidden="true"><ChevronDown size={13} /></span>
-        </>}
+      trigger={<Button className="rw-dock-chip" size="sm" variant="tertiary">
+        <Icon size={15} aria-hidden="true" />{text[area]}
+        <span className="rw-queue-count">{count}</span><span className="rw-dock-chip-caret" aria-hidden="true"><ChevronDown size={13} /></span>
       </Button>}>
       {open && <section className="rw-delegation-list">
-        {current ? <>
-          <Button autoFocus size="sm" variant="tertiary" onPress={() => setPanel({ area })}><ArrowLeft size={14} aria-hidden="true" /> {text.back}</Button>
-          <h2>{current.title || text.task}</h2>
-          <p className="rw-muted">{[current.line, "agentId" in current ? current.agentId : undefined, text[current.state]].filter(Boolean).join(" · ")}</p>
-          {"prompt" in current && current.prompt && <p className="rw-delegation-text">{current.prompt}</p>}
-          {"reason" in current && current.reason && <p className="rw-error">{current.reason}</p>}
-          {"description" in current && current.description !== current.title && <p className="rw-delegation-text">{current.description}</p>}
-          {current.result && <p className="rw-delegation-text">{current.result}</p>}
-          {"memberId" in current && current.memberId && <Button size="sm" variant="secondary" onPress={() => {
-            if (current.memberId) { setPanel(undefined); openMember(current.memberId, current.title || text.task) }
-          }}>{text.member}</Button>}
-        </> : <><h2>{text[area]}</h2>{body}</>}
+        {current ? taskDetails(current, () => setPanel({ area })) : <><h2>{text[area]}</h2>{body}</>}
       </section>}
     </DelegationPanel>
   }
 
+  const historyTask = activeArea === "history" ? current : undefined
+  const closeHistoryTask = () => setPanel((previous) => historyTask ? undefined : previous)
   return {
-    history: active && (subagents || background) ? render("history", recent.length ? taskList(recent, "history")
-      : loading ? <p role="status">{text.loading}</p> : <p className="rw-muted">{text.empty}</p>) : undefined,
+    history: active && (subagents || background) ? <section className="rw-details-section" aria-labelledby={historyHeading}>
+      <h2 id={historyHeading}>{text.history}</h2>
+      {historyTask ? <div className="rw-delegation-list">{taskDetails(historyTask, closeHistoryTask)}</div>
+        : recent.length ? taskList(recent, "history")
+          : loading ? <p role="status">{text.loading}</p> : <p className="rw-muted">{text.empty}</p>}
+    </section> : undefined,
+    historyTask,
+    closeHistoryTask,
     chips: active && (liveAgents.length > 0 || liveCommands.length > 0 || reminders && jobs.length > 0) ? <>
       {liveAgents.length > 0 && render("subagents", taskList(liveAgents, "subagents"), liveAgents.length)}
       {liveCommands.length > 0 && render("background", taskList(liveCommands, "background"), liveCommands.length)}

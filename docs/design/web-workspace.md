@@ -230,18 +230,27 @@ toast rather than the console alone.
 Opening a Session by ID can still show its history. A Session with a known parent
 links to that parent.
 
-#### Delegation menu and sidebar relationships
+#### Session details and sidebar relationships
 
 Keep the sidebar tree for branches only. Split live work from history in the
-conversation:
+conversation. Like PinaCode's thread details, use a floating card near the
+upper-right corner with compact, directly clickable rows under muted headings.
+The card has inset edges and fits its contents up to the available height.
+The details button toggles the whole card; when closed, the chat takes back
+the space beside it. The card is not a full-height sidebar.
 
 ```text
-Session title bar                                     [Delegation history]
-Transcript: Started [Review cache] and [Run checks]
-                   click either → its task details
-
-[Subagents 2 ▾] [Background tasks 1 ▾] [Scheduled reminders 1 ▾]
-[ Composer                                                               ]
+Session title bar                                     [Details]
+Transcript                            ╭─────────────────────────╮
+  Started [Review cache]              │ Branches                │
+                                      │   [Root branch       →] │
+                                      │   [Check parser      ✓] │
+                                      ├─────────────────────────┤
+                                      │ Delegation history      │
+                                      │   [Run checks Failed ›] │
+                                      ╰─────────────────────────╯
+[Subagents 2 ▾] [Background tasks 1 ▾]
+[Composer                           ]
 ```
 
 - Place one count chip per nonempty category above the composer, beside the
@@ -252,8 +261,8 @@ Transcript: Started [Review cache] and [Run checks]
   screens). Show the task title, state and available result, with the existing
   read-only member action for native subagents. Reminders show the next delivery
   when known and open the existing Scheduled settings page. Paused reminders
-  remain available in Settings. The header history keeps recently settled requests
-  and commands after they leave the chips.
+  remain available in Settings. The history section keeps recently settled
+  requests and commands after they leave the chips.
 - In the transcript, agent and background-command tool rows show the supplied
   task title when present, with an independent disclosure for arguments and output.
   An exact task or request ID in inline code in an assistant reply can open details only if it
@@ -265,10 +274,19 @@ Transcript: Started [Review cache] and [Run checks]
   a protocol operation. Refresh active tasks from the existing Timeline changes.
   Operational errors retain their toast behavior, not a chip.
 
-The existing Session title bar has a transparent **Delegation history** entry
-when at least one task inventory is supported. It does not reserve a separate
-transcript row, uses an icon on narrow screens, and opens an empty state when
-there are no recent results.
+**Delegation history** is a section in the details surface when at least one
+task inventory is supported. It is not a header button, a popover, or a
+collapsible section. Show an empty state when there are no recent results.
+On narrow screens, the details surface is available as a single sheet; the
+sections remain inline within it. Selecting a settled task shows its details
+in the same surface, and Back returns to the section list.
+
+**Branches** is a separate section above history when the Session has a visible
+child branch. Show the root and non-archived child branches as compact shortcut
+rows, marking the current branch. Each row opens that branch's conversation
+directly, without a menu and without setting it as the default. The Session
+sidebar remains the place to archive a branch. Forked Sessions and native
+delegation members are not branch shortcuts.
 
 The workspace sidebar tree contains only branches of each Session. Native
 member Sessions are not branches: they are opened from task details and do not
@@ -364,6 +382,8 @@ opening its transcript. Until a title is available, it shows Untitled branch
 instead of the branch ID. Search matches titles already read and reveals their
 ancestor rows.
 Selecting a branch opens its transcript in the main conversation area.
+A child branch's heading links to its immediate parent. The link selects that
+branch explicitly, including the root, without changing the Session's default.
 A Session title opens its current default conversation. If a child is the
 default, the Session also shows a Root branch row that opens the
 root without changing that default.

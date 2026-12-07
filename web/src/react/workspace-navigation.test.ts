@@ -298,6 +298,42 @@ function readySession(sessionId: string): SessionView {
   }
 }
 
+test("the branch heading opens its immediate parent without switching the Session default", async () => {
+  const id = "parent-branch-link"
+  const parent = "review/parser"
+  const child = "follow-up"
+  const lines = new Lines()
+  lines.directory([
+    { branchId: parent, parentBranchId: "main", branchPoint: 1, head: 4, purpose: "Review parser", state: "open" },
+    { branchId: child, parentBranchId: parent, branchPoint: 3, head: 6, purpose: "Check nested cases", state: "open" },
+  ])
+  sessions.summaries = [{ ...summary(id), title: "Parser review" }]
+  chat.views[id] = { ...readySession(id), defaultBranchId: child, lines: lines.views() }
+  vi.spyOn(sessions, "refresh").mockResolvedValue()
+  vi.spyOn(chat, "open").mockImplementation(() => {})
+  vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
+  try {
+    await withSettings(`/chat/${id}`, async host => {
+      const heading = () => host.querySelector<HTMLAnchorElement>(".rw-session-heading a.rw-centered-line")!
+      expect(heading().textContent).toContain("Check nested cases")
+      expect(heading().getAttribute("href")).toBe(`/chat/${id}?branch=review%2Fparser`)
+      await act(async () => heading().click())
+      expect(location.search).toBe("?branch=review%2Fparser")
+      expect(heading().textContent).toContain("Review parser")
+      await act(async () => heading().click())
+      expect(location.search).toBe("?branch=main")
+      expect(heading()).toBeNull()
+      expect(host.querySelector(".rw-session-heading")?.textContent?.trim()).toBe("Root branch")
+      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Parser review"]')!.click())
+      expect(location.search).toBe("")
+      expect(heading().textContent).toContain("Check nested cases")
+    })
+  } finally {
+    delete chat.views[id]
+    sessions.summaries = []
+  }
+})
+
 test("the final reply can open a child branch with its first message on the existing server", async () => {
   const id = "branch-opening-prompt"
   const session = readySession(id)
@@ -730,6 +766,13 @@ test("live work has its own chips, then settles into history while reminders sta
   const id = "task-overview"
   const session = readySession(id)
   session.methods = ["session.exec.pending", "session.exec.finished", "session.collaboration.pending", "session.collaboration.finished"]
+  const branches = [{ branchId: "main", head: 11, state: "open" },
+    { branchId: "worker", branchPoint: 2, parentBranchId: "main", head: 23, state: "open", purpose: "Review branch" }] as const
+  const lines = new Lines()
+  lines.directory([...branches, { ...branches[1], branchId: "archived", purpose: "Archived branch" }])
+  session.lines = lines.views()
+  const archive = useArchiveStore()
+  archive.archiveBranch({ sessionId: id, branchId: "archived", title: "Archived branch" })
   chat.views[id] = session
   sessions.summaries = [{ ...summary(id), title: "Task overview" }]
   vi.spyOn(sessions, "refresh").mockResolvedValue()
@@ -742,8 +785,7 @@ test("live work has its own chips, then settles into history while reminders sta
   let settled = false
   const call = vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
     switch (method) {
-      case "session.branches": return read({ branches: [{ branchId: "main", head: 11, state: "open" },
-        { branchId: "worker", branchPoint: 2, parentBranchId: "main", head: 23, state: "open", purpose: "Review branch" }] })
+      case "session.branches": return read({ branches })
       case "session.collaboration.pending": return read({ through: 11, next: null, requests: params.branchId === "main" ? [{
         eventId: "request-123", startedAt: 3, delivery: null, request: { prompt: "Inspect the cache", title: "Review cache" },
       }] : [] })
@@ -765,16 +807,31 @@ test("live work has its own chips, then settles into history while reminders sta
   try {
     await withSettings(`/chat/${id}`, async host => {
       const panel = (label: string) => document.querySelector<HTMLElement>(`[role="dialog"][aria-label="${label}"]`)
+      const toggle = host.querySelector<HTMLButtonElement>('button[aria-label="Session details"]')!
+      const details = () => host.querySelector<HTMLElement>('aside[aria-label="Session details"]')
+      const shortcuts = () => details()!.querySelectorAll<HTMLElement>("section")[0]!
+      const delegationHistory = () => [...details()!.querySelectorAll<HTMLElement>("section")].find(
+        section => section.querySelector("h2")?.textContent === "Delegation history")!
       const waitForInventory = (reads: number) => act(async () => {
         await vi.waitFor(() => expect(call.mock.calls.filter(([method]) => method === "session.exec.finished")).toHaveLength(reads))
       })
       await waitForInventory(2)
-      const dock = host.querySelector<HTMLElement>(".rw-composer-chips")!
-      expect(dock.textContent).toBe("Subagents1Background tasks1Scheduled reminders1")
-      await press(host, "Delegation history")
-      expect(panel("Delegation history")?.textContent).toContain("No recent delegations.")
-      await press(host, "Delegation history")
-      await press(dock, "Background tasks1")
+      const dock = () => host.querySelector<HTMLElement>(".rw-composer-chips")!
+      expect(dock().textContent).toBe("Subagents1Background tasks1Scheduled reminders1")
+      expect(shortcuts().querySelector("h2")?.textContent).toBe("Branches")
+      expect(shortcuts().querySelector('[aria-current="page"]')?.textContent).toBe("Root branch")
+      expect(shortcuts().textContent).not.toContain("Archived branch")
+      await press(shortcuts(), "Review branch")
+      expect(location.search).toBe("?branch=worker")
+      expect(shortcuts().querySelector('[aria-current="page"]')?.textContent).toBe("Review branch")
+      expect(chat.views[id]?.defaultBranchId).toBe("main")
+      await press(shortcuts(), "Root branch")
+      expect(location.search).toBe("?branch=main")
+      expect(delegationHistory().textContent).toContain("No recent delegations.")
+      await act(async () => toggle.click())
+      expect(toggle.getAttribute("aria-expanded")).toBe("false")
+      expect(details()).toBeNull()
+      await press(dock(), "Background tasks1")
       const task = [...panel("Background tasks")!.querySelectorAll("button")].find(button => button.textContent === "Check importsReview branchRunning")
       expect(task).toBeDefined()
       await act(async () => task!.click())
@@ -782,12 +839,14 @@ test("live work has its own chips, then settles into history while reminders sta
       settled = true
       await act(async () => { chat.views[id] = { ...session, delegationRevision: 1 } })
       await waitForInventory(4)
-      expect(dock.textContent).toBe("Subagents1Scheduled reminders1")
-      expect(panel("Delegation history")?.textContent).toContain("Import check failed")
-      await press(panel("Delegation history")!, "Back")
-      expect(panel("Delegation history")?.textContent).not.toMatch(/Review cache|Send report/)
-      await press(host, "Delegation history")
-      await press(dock, "Scheduled reminders1")
+      expect(dock().textContent).toBe("Subagents1Scheduled reminders1")
+      expect(toggle.getAttribute("aria-expanded")).toBe("true")
+      expect(panel("Delegation history")).toBeNull()
+      expect(delegationHistory().textContent).toContain("Import check failed")
+      await press(delegationHistory(), "Back")
+      expect(delegationHistory().textContent).not.toMatch(/Review cache|Send report/)
+      expect(shortcuts().querySelector("h2")?.textContent).toBe("Branches")
+      await press(dock(), "Scheduled reminders1")
       const reminders = panel("Scheduled reminders")!
       expect(reminders.textContent).toContain("Send report")
       expect(reminders.textContent).not.toMatch(/Paused report|Reminder elsewhere|Launch work/)
@@ -795,6 +854,7 @@ test("live work has its own chips, then settles into history while reminders sta
       expect(location.pathname).toBe("/settings/scheduled/report")
     })
   } finally {
+    archive.restoreBranch(id, "archived")
     delete chat.views[id]
     sessions.summaries = []
   }
