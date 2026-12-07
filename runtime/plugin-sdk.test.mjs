@@ -356,6 +356,12 @@ void branch.dispatcher.consume('counter', ['input/message'],
   async () => 1n,
   async event => { void (event.sequence as number | bigint) });
 const cutoff: number | bigint = await branch.dispatcher.committed();
+const dispatchState: { sequence: number | bigint; failure?: unknown } = await branch.dispatcher.dispatch();
+const reached: Promise<void> = branch.dispatcher.reached(cutoff);
+const failedDispatch: Promise<void> = branch.dispatcher.fail({ closed: 'branch closed' });
+void [dispatchState, reached, failedDispatch];
+// @ts-expect-error dispatcher.changed was replaced by dispatch() and reached().
+void branch.dispatcher.changed();
 const own: Awaited<ReturnType<Services['timeline']['query']>> = await branch.timeline.query({
   scope: 'branch', include_publishing: true, through: cutoff,
   query: { select: { kind: 'fields', fields: ['id', 'kind'] } },
