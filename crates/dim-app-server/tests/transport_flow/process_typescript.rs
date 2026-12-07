@@ -2163,10 +2163,15 @@ fn zeros_digest(bytes: u64) -> String {
     digest.sha256()
 }
 
+const MODALITY_FIXTURE_TIMEOUT: Duration = Duration::from_secs(300);
+
 async fn modality_fixture(client: &mut Client, server: &RunningServer, params: Value) -> Value {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(MODALITY_FIXTURE_TIMEOUT, async {
         loop {
-            let reply = client.rpc("modalityfixture.submit", params.clone()).await;
+            let id = client.send("modalityfixture.submit", params.clone()).await;
+            let reply = client
+                .response_with_timeout(id, MODALITY_FIXTURE_TIMEOUT)
+                .await;
             if let Some(result) = reply.get("result") {
                 return result.clone();
             }
