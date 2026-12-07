@@ -506,7 +506,10 @@ impl ToolBinding {
     /// event carries the source keys the declarations came from, so an old
     /// declaration minted a former spelling resolves to the holder and the
     /// readable name it answers to now.
-    pub(crate) async fn restore_origins(&self, timeline: &Timeline) -> dim_agent_runtime::Result<()> {
+    pub(crate) async fn restore_origins(
+        &self,
+        timeline: &Timeline,
+    ) -> dim_agent_runtime::Result<()> {
         let mut after = None;
         let mut origins = Vec::new();
         let mut recorded: HashSet<(String, String)> = HashSet::new();
