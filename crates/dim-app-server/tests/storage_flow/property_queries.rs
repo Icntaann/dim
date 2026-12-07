@@ -3883,3 +3883,93 @@ async fn incomplete_query_tails_are_rejected_in_sqlite_and_memory() {
     sqlite.close().await.unwrap();
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn coalesced_same_round_output_deltas_preserve_splits_identities_tails_and_fts() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("coalesce", &SessionConfig::default())
+        .await
+        .unwrap();
+    let mut records = Vec::new();
+    for seq in 1..=60u64 {
+        let delta = match seq {
+            10 => "prefix-cross".to_owned(),
+            11 => "boundary-token ".to_owned(),
+            59 => "中文".repeat(120),
+            60 => "结尾marker".to_owned(),
+            _ => format!("chunk-{seq:02}-{} ", "a".repeat(90)),
+        };
+        let mut item = record(
+            seq,
+            EventKind::Text(TextData {
+                turn_id: "turn-1".into(),
+                request_id: "req-1".into(),
+                delta,
+            }),
+        );
+        Arc::make_mut(&mut item.event).create_at = 1_000;
+        records.push(item);
+    }
+    append(&store, key("coalesce", "main"), records)
+        .await
+        .unwrap();
+
+    let mut query = fields(&["position.sequence", "id"]);
+    query.filter = Some(QueryFilter::TextCandidate {
+        field: "data.delta".into(),
+        partition_by: vec!["kind".into(), "data.request_id".into()],
+        terms: vec!["crossboundary".into()],
+    });
+    let mut read_scope = scope(60);
+    read_scope.key = key("coalesce", "main");
+    let reply = store
+        .query(&read_scope, &query, Some(&page(100)))
+        .await
+        .unwrap();
+    let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+        panic!("expected rows");
+    };
+    assert_eq!(rows.len(), 60);
+
+    let all = store.read(&key("coalesce", "main"), 1..=60).await.unwrap();
+    assert_eq!(all.len(), 60);
+    for (idx, stored) in all.iter().enumerate() {
+        assert_eq!(stored.event.sequence, (idx + 1) as u64);
+    }
+
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    let connection = Connection::open(&database.0).unwrap();
+    let physical_rows: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM timeline_events WHERE session_id='coalesce'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        physical_rows > 1 && physical_rows < 10,
+        "60 ~100B deltas must coalesce into a few ~4KB physical rows, got {physical_rows}"
+    );
+    let output_ids: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM timeline_output_ids WHERE session_id='coalesce'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(output_ids, 60);
+    let tail: String = connection
+        .query_row(
+            "SELECT tail FROM timeline_text_tails WHERE session_id='coalesce' AND branch_id='main' AND request_id='req-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tail.chars().count(), 199);
+    assert!(tail.ends_with("结尾marker"));
+}
