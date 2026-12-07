@@ -1205,6 +1205,34 @@ mod tests {
             drawn_fullscreen(&rows, Detail::Collapsed, 80),
             ["▸ ✓ Read the manifest · 1 tool call"]
         );
+        assert_eq!(
+            drawn(&rows, Detail::Summary, 80)[0],
+            "✓ Ran code · 1 tool call",
+            "the summary header keeps the phrase"
+        );
+    }
+
+    #[test]
+    fn a_blank_program_title_keeps_the_phrase_in_the_header_and_the_summary() {
+        let mut program = call(
+            "codemode",
+            json!({"code": "return 1", "title": "   "}),
+            Some("ok"),
+        );
+        program.call_id = Some("c1".into());
+        program.tool_lookup_done = true;
+        let mut child = call("read", json!({"path": "Cargo.toml"}), Some("manifest"));
+        child.call_id = Some("c2".into());
+        child.parent_call_id = Some("c1".into());
+        let rows = [program, child];
+        assert_eq!(
+            drawn(&rows, Detail::Collapsed, 80),
+            ["✓ Ran code · 1 tool call"]
+        );
+        assert_eq!(
+            drawn(&rows, Detail::Summary, 80)[0],
+            "✓ Ran code · 1 tool call"
+        );
     }
 
     #[test]
