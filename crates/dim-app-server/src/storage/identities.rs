@@ -23,16 +23,15 @@ pub(super) fn insert(
     logical: u64,
 ) -> Result<()> {
     connection
-        .execute(
-            "INSERT INTO timeline_output_ids VALUES(?1,?2,?3,?4,?5)",
-            params![
-                session,
-                id,
-                branch,
-                i64::try_from(physical).map_err(error)?,
-                i64::try_from(logical).map_err(error)?
-            ],
-        )
+        .prepare_cached("INSERT INTO timeline_output_ids VALUES(?1,?2,?3,?4,?5)")
+        .map_err(error)?
+        .execute(params![
+            session,
+            id,
+            branch,
+            i64::try_from(physical).map_err(error)?,
+            i64::try_from(logical).map_err(error)?
+        ])
         .map_err(error)?;
     Ok(())
 }

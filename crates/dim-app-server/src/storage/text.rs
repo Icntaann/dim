@@ -285,6 +285,75 @@ fn index_event(
     Ok(())
 }
 
+pub(super) fn row_needs_index(kind: &str) -> bool {
+    indexed(kind, "data") || kind == "step/text"
+}
+
+pub(super) fn write_row_through(
+    connection: &Connection,
+    session: &str,
+    branch: &str,
+    physical: u64,
+    row: &super::timeline::Row,
+    through: u64,
+    tails: &mut TextTails,
+) -> Result<()> {
+    match row {
+        super::timeline::Row::Event { record } => {
+            let kind = format!(
+                "{}/{}",
+                record.event["type"]
+                    .as_str()
+                    .ok_or_else(|| error("text event has no type"))?,
+                record.event["name"]
+                    .as_str()
+                    .ok_or_else(|| error("text event has no name"))?
+            );
+            if !row_needs_index(&kind) {
+                return Ok(());
+            }
+            if (record.changes.is_some() || record.response_output.is_some())
+                && indexed(&kind, "data")
+            {
+                let mut event = record.event.clone();
+                let mut reader = super::codec::Reader::new(0);
+                loop {
+                    match reader.property(connection, session, record, "data")? {
+                        Some(dim_agent_runtime::QueryValue::Value { value }) => {
+                            event["data"] = value;
+                            break;
+                        }
+                        Some(_) => return Err(error("referenced event has no data object")),
+                        None => reader.begin_hold(),
+                    }
+                }
+                return write_event(connection, session, branch, physical, &event, tails);
+            }
+            write_event(connection, session, branch, physical, &record.event, tails)
+        }
+        super::timeline::Row::Output {
+            turn_id,
+            request_id,
+            records,
+            ..
+        } => {
+            for record in records {
+                if !record.event["sequence"]
+                    .as_u64()
+                    .is_some_and(|sequence| sequence <= through)
+                {
+                    continue;
+                }
+                let mut item = record.event.clone();
+                item["data"]["turn_id"] = turn_id.clone().into();
+                item["data"]["request_id"] = request_id.clone().into();
+                write_event(connection, session, branch, physical, &item, tails)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(super) fn row(
     connection: &Connection,
     session: &str,
