@@ -1887,7 +1887,7 @@ impl Branch {
         }
     }
 
-    fn fold(self: &Arc<Self>, event: AgentEvent) {
+    fn fold(self: &Arc<Self>, event: &AgentEvent) {
         // Every declaration the call's request pinned, visible and
         // delegated: a Code Mode child result or approval arrives while its
         // outer call still holds the request's binding, so the snapshot is
@@ -1905,7 +1905,7 @@ impl Branch {
         };
         let mut view = self.view.lock().unwrap();
         view.last = event.sequence;
-        let job = match event.kind {
+        let job = match &event.kind {
             EventKind::StopInterrupt(_) => {
                 view.interrupted = event.sequence;
                 None
@@ -1928,7 +1928,7 @@ impl Branch {
             }
             EventKind::ToolResult(data) => Some(Job::ToolResults {
                 trigger: event.sequence,
-                data,
+                data: data.clone(),
                 bound: bound.unwrap_or_default(),
             }),
             EventKind::ApprovalRespond(data) => {
@@ -1942,6 +1942,7 @@ impl Branch {
             EventKind::ApprovalRequest(data) => {
                 let cancel = self.pending.register(&data.approval_id, &self.cancel);
                 let owner = self.clone();
+                let data = data.clone();
                 let trigger = event.sequence;
                 let bound = bound.unwrap_or_default();
                 self.tasks.spawn(async move {
@@ -2612,7 +2613,7 @@ impl DynPlugin for HooksBranchPlugin {
                     Arc::new(move |event| {
                         let owner = owner.clone();
                         Box::pin(async move {
-                            owner.fold(event);
+                            owner.fold(&event);
                             Ok(())
                         })
                     }),

@@ -2,7 +2,7 @@ pub mod read;
 
 use crate::{
     context_policy::{CompactionStep, ContextPolicy, configured_request},
-    history::HistoryRenderer,
+    history::{HistoryRenderer, StreamedFold},
     host::{
         CompactionStrategyHost, ContextModelHost, HostError, PrepareModelHost, ToolExecutionContext,
     },
@@ -159,6 +159,10 @@ pub struct AgentLoop {
     turn: Mutex<Option<Turn>>,
     /// Locked after `turn`.
     compaction: Mutex<CompactionSlot>,
+    /// Incremental context fold retained across steps of the active turn only;
+    /// cleared on turn end, interrupt, compaction, rebuild, and unload. Locked
+    /// after `turn`.
+    projection: Mutex<Option<StreamedFold>>,
     observable: Arc<StateCell<LoopSnapshot>>,
     timeline: Arc<Timeline>,
     /// Sequence of the last `stop/interrupt`. Inputs applied before it that
@@ -196,6 +200,9 @@ impl AgentLoop {
 }
 
 impl AgentLoop {
+    fn clear_projection(&self) {
+        *self.projection.lock().unwrap() = None;
+    }
     fn publish(&self, slot: &Option<Turn>) {
         let open = slot.as_ref().filter(|turn| turn.opened_at.is_some());
         let phase = match slot {
@@ -311,6 +318,7 @@ impl AgentLoop {
             return Err(AgentError::fault("Loop", "turn ended twice"));
         }
         turn.ending = true;
+        self.clear_projection();
         let outcome = match &turn.failed {
             Some(error) => TurnOutcome::Failed {
                 error: error.clone(),
@@ -400,6 +408,7 @@ impl AgentLoop {
         if self.lifecycle.is_cancelled() {
             return;
         }
+        self.clear_projection();
         let cancel = self.lifecycle.child_token();
         let command = compaction.command.as_mut().expect("a waiting step");
         command.running = Some(cancel.clone());
@@ -1194,6 +1203,7 @@ impl AgentLoop {
             }
         }
         let mut slot = self.turn.lock().unwrap();
+        self.clear_projection();
         *slot = restored;
         self.publish(&slot);
         match slot.as_mut() {
@@ -1258,10 +1268,12 @@ impl AgentLoop {
                 chain,
                 web_search,
             } = preparation;
+            let previous = owner.projection.lock().unwrap().take();
             let work = AssertUnwindSafe(async {
                 let tool_mode = owner.binding.effective_mode();
                 through = through.max(owner.timeline.sequence());
                 if let Some(mut source) = recovery {
+                    drop(previous);
                     owner
                         .binding
                         .transfer(&source.request_id, &request_id)
@@ -1270,12 +1282,13 @@ impl AgentLoop {
                     source.request_id = request_id.clone();
                     return Ok((source, None));
                 }
-                let streamed = owner
+                let fold = owner
                     .history
-                    .rendered_stream(&owner.timeline, through, 256)
+                    .rendered_stream_incremental(&owner.timeline, through, 256, previous)
                     .await?;
+                let streamed = fold.context();
                 let (prefix, entries, configuration, prompt) = (
-                    crate::context_policy::PolicyContext::from_stream(&streamed),
+                    crate::context_policy::PolicyContext::from_stream(streamed),
                     &streamed.history,
                     &streamed.configuration,
                     streamed.prompt.clone(),
@@ -1365,17 +1378,14 @@ impl AgentLoop {
                     prompt,
                     recovery: None,
                     failure_chain: chain,
-                }, Some(streamed)))
+                }, Some(fold)))
             }).catch_unwind();
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Ok(Err(AgentError::Cancelled("Context read cancelled".into()))),
                 result = work => result,
             };
-            let result: Result<(
-                ContextPrepareData,
-                Option<crate::history::StreamedContext>,
-            )> = match result {
+            let result: Result<(ContextPrepareData, Option<StreamedFold>)> = match result {
                 Ok(result) => result,
                 Err(panic) => {
                     owner.dispatcher.fail(AgentError::fault(
@@ -1411,6 +1421,7 @@ impl AgentLoop {
                     })
                     .or_else(|| request.replaced.then(|| REPLACED_BY_STEER.to_owned()));
                 request.preparation = None;
+                let mut next_fold = None;
                 let kind = match reason {
                     Some(reason) => EventKind::ModelOutputEnd(ModelOutputEndData {
                         turn_id,
@@ -1418,9 +1429,12 @@ impl AgentLoop {
                         outcome: ModelOutputOutcome::Cancelled { reason },
                     }),
                     None => match result {
-                        Ok((source, projection)) => {
-                            if let Some(projection) = projection {
-                                owner.preparation.provide_projection(&source, projection);
+                        Ok((source, fold)) => {
+                            if let Some(fold) = fold {
+                                owner
+                                    .preparation
+                                    .provide_projection(&source, fold.context().clone());
+                                next_fold = Some(fold);
                             }
                             request.source = Some(source.clone());
                             EventKind::ContextPrepare(source)
@@ -1438,6 +1452,9 @@ impl AgentLoop {
                     },
                 };
                 owner.timeline.append(kind.into())?;
+                if let Some(fold) = next_fold {
+                    *owner.projection.lock().unwrap() = Some(fold);
+                }
                 Ok(())
             })();
             if let Err(error) = submitted {
@@ -1473,6 +1490,7 @@ impl AgentLoop {
             }
             EventKind::StopInterrupt(data) => {
                 self.interrupted_at.store(event.sequence, Ordering::Release);
+                self.clear_projection();
                 {
                     let mut compaction = self.compaction.lock().unwrap();
                     match compaction.command.as_ref() {
@@ -1539,6 +1557,7 @@ impl AgentLoop {
                     return Err(AgentError::fault("Loop", "unexpected turn/end"));
                 }
                 *slot = None;
+                self.clear_projection();
                 self.binding.retain_only(None);
                 self.publish(&slot);
                 let mut compaction = self.compaction.lock().unwrap();
@@ -1607,6 +1626,7 @@ impl AgentLoop {
                 return Ok(());
             }
             EventKind::ContextCompaction(data) => {
+                self.clear_projection();
                 let mut compaction = self.compaction.lock().unwrap();
                 let Some(command) = compaction
                     .command
@@ -1995,6 +2015,7 @@ impl DynPlugin for LoopPlugin {
             let service = Arc::new(AgentLoop {
                 turn: Mutex::new(None),
                 compaction: Mutex::new(CompactionSlot::default()),
+                projection: Mutex::new(None),
                 observable: Arc::new(StateCell::new(LoopSnapshot::default())),
                 timeline,
                 interrupted_at: AtomicU64::new(0),
@@ -2017,6 +2038,7 @@ impl DynPlugin for LoopPlugin {
                 owner.lifecycle.cancel();
                 owner.tasks.close();
                 owner.tasks.wait().await;
+                owner.clear_projection();
                 Ok(())
             })?;
             let owner = service.clone();
@@ -2050,7 +2072,7 @@ impl DynPlugin for LoopPlugin {
                     }),
                     Arc::new(move |event| {
                         let owner = owner.clone();
-                        Box::pin(async move { owner.on_event(Arc::new(event)) })
+                        Box::pin(async move { owner.on_event(event) })
                     }),
                 )
                 .await?;
