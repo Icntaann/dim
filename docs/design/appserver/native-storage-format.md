@@ -992,7 +992,7 @@ from **v42** to **v43** for InputQueue's
 [#605](https://github.com/arcships/dim/issues/605) 的存储格式决定：升级到 **v32**，从 v31 原地升级。v31 为两个上下文读取开关各建一个部分索引，键都是 `(session_id, branch_id, sequence)`；同一行两个开关都为 1 时，一次插入维护两个键相同的索引，WAL 多写一页。
 
 - **结构变化**：删除 `timeline_events_render`、`timeline_events_state`，新增 `timeline_events_context (session_id, branch_id, sequence) WHERE context_render = 1 OR context_state = 1`。列、其他索引、持久化 JSON、内容寻址与事件引用均不变。上下文读取的条件本就是 `context_render=1 OR context_state=1`，新索引与它逐字对应；`EXPLAIN QUERY PLAN` 仍按 `(session_id, branch_id, sequence)` 定位并按 `sequence` 顺序返回，不需要临时 B 树。
-- **升级**：沿用 `IMMEDIATE` 启动准入事务。空库直接建 v32。精确匹配且标记相符的 v31 库删除 `timeline_events_render`、`timeline_events_state`，创建 `timeline_events_context` 并重建标记表。v30 及更早的受支持格式先执行已有步骤：v30 步骤只添加两列、按 key 回填两个开关并创建 `timeline_events_positions`，不再创建两个旧索引；本步只创建合并索引，因此不存在“先建旧索引再删”的中间状态。失败回滚，旧业务行与开关值不变。
+- **升级**：沿用 `IMMEDIATE` 启动准入事务。空库直接建 v32。精确匹配且标记相符的 v31 库删除 `timeline_events_render`、`timeline_events_state`，创建 `timeline_events_context` 并重建标记表。v30 及更早的受支持格式先执行已有步骤：v30 步骤只添加两列、按 key 回填两个开关并创建 `timeline_events_positions`（v61 退役，见 [#2400 v61](#2400-v61退役四条无读者的读取索引)），不再创建两个旧索引；本步只创建合并索引，因此不存在“先建旧索引再删”的中间状态。失败回滚，旧业务行与开关值不变。
 - **单向**：v31 守护进程拒绝 v32 库；不降级。准入仍要求精确 SQL 结构及对应标记。
 - **测量**：`timeline_acceptance rounds 0 200 64 consumed`（64 个 Session 每轮各追加一条约 230 字节的 `input/consumed` 行，两个开关都为 1，逐条独立成行）在 v31 与 v32 上交替运行三次，每事件 WAL 中位数分别约 16.0 KB 与 12.4 KB，约少 23%（v32 的 12.3–12.6 KB 对 v31 的 15.7–16.2 KB）。`turn` 事件只置 `context_state`，只用一个部分索引，不受影响。
 - **验证**：`storage_flow.rs` 的 `a_v31_store_upgrades_in_place_once` 用一次性 v31 库核对结构、标记、业务行与开关值，重复打开不再升级；v13 起的各版一次升级到 v32。`timeline_acceptance` 报告改动前后的每事件 WAL 字节，结果写在 PR。
@@ -1001,7 +1001,7 @@ from **v42** to **v43** for InputQueue's
 
 [#708](https://github.com/arcships/dim/issues/708) 的读取边界：`timeline_events` 增加两个 0/1 冗余开关，从 v30 原地升级。
 
-- **新增结构**：`context_render`、`context_state` 两列（`INTEGER NOT NULL DEFAULT 0`）和 `timeline_events_render`、`timeline_events_state`、`timeline_events_positions` 三个部分索引。
+- **新增结构**：`context_render`、`context_state` 两列（`INTEGER NOT NULL DEFAULT 0`）和 `timeline_events_render`、`timeline_events_state`、`timeline_events_positions` 三个部分索引。`timeline_events_positions` 于 v61 退役（见 [#2400 v61](#2400-v61退役四条无读者的读取索引)）。
 - **填充**：核心事件的两列是其 key 的纯函数（`dim_agent_types::context_flags`）；扩展事件的两列取事件自己的值——信封多两个可选布尔 `context_render`、`context_state`，缺省 false，为 false 时不写，由写事件的插件给出，核心不推算。CORE 事件的 wire 结构不变，扩展事件的 payload 契约不变。
 - **回填**：升级事务内加列后按 `CONTEXT_RENDER_KEYS`、`CONTEXT_STATE_KEYS` 填核心事件；已有的扩展事件没有这两个字段，保持 0。提交前库不可用，提交后整体生效。写入、fork、离线导入都按事件自己的值填这两列。
 - **升级**：空库创建 v31；精确匹配且标记相符的 v30 库在现有启动准入事务内执行上述步骤，重建标记表并写入 31。更早的受支持格式先执行已有步骤。失败回滚，旧业务行不变。

@@ -262,7 +262,7 @@ AcpGateway、RemoteGateway、Attachments 与 Hooks 的设计在 `session.input_l
 | 在输入的批次中另写一个事件 | 一个携带标识的新事件 | 仍在 Timeline 中，并且在一个字段就够的地方新增事件（第 9 条） |
 | 把标识放进输入的 raw 块 | 写入方把标识写进自己的标记块，`input/message` 去掉该字段 | 查找就要解析 raw 块，而 [session access A.2](../contracts/session-access.md#a2-来源输入约定) 规定只有产生它的插件才能解释。Rpc 输入没有标记块，事件格式也照样要改 |
 | 调用方选择事件 ID | Timeline 为 `input/message` 接受调用方给的 ID | 事件 ID 由 Timeline 分配。ID 在 Session 内唯一，重复的 ID 会被拒绝，而不是回复第一条输入的回执 |
-| 从事件正文派生的索引 | 像 `timeline_tool_use_starts` 那样，对 `input/message` 行建 `json_extract(body, '$.record.event.data.submission_id')` 表达式索引。SQL 结构改变，需要单独的格式决定 | 现在不需要：分支打开时已读取自身历史，并据此建立内存索引。若这次读取代价过高，这是重开路径，字段仍留在事件中 |
+| 从事件正文派生的索引 | 像 `timeline_events_requests` 那样，对 `input/message` 行建 `json_extract(body, '$.record.event.data.submission_id')` 表达式索引。SQL 结构改变，需要单独的格式决定 | 现在不需要：分支打开时已读取自身历史，并据此建立内存索引。若这次读取代价过高，这是重开路径，字段仍留在事件中 |
 
 出现以下任一情况时重新考虑：
 
