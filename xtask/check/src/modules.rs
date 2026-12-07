@@ -160,6 +160,7 @@ fn analyze(workspace: &Path) -> Result<SourceGraph> {
                             | "dim-cli"
                             | "dim-migration"
                             | "dim-import"
+                            | "dim-import-openwebui"
                             | "dim-session-title"
                             | "dim-goal"
                             | "dim-report"
