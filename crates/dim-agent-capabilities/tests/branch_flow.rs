@@ -8319,17 +8319,96 @@ async fn a_tree_page_refuses_a_through_inside_a_batch() {
         EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append))).into()
     };
     let batch = timeline
-        .append_batch_registered(vec![input("first"), input("second")], |_| Ok(()))
+        .append_batch_registered(
+            vec![input("first"), input("second"), input("third")],
+            |_| Ok(()),
+        )
         .unwrap();
-    let (inside, end) = (batch[0].sequence, batch[1].sequence);
+    let (inside, end) = (batch[0].sequence, batch[2].sequence);
+    let after_batch = timeline.append(input("fourth")).unwrap().sequence;
     let commands = session.session_service::<TimelineTree>().unwrap();
     let refused = |page: Result<Vec<Arc<AgentEvent>>>, ended: bool| {
         assert!(
             matches!(page, Err(AgentError::InvalidInput(ref message)) if message.contains("inside an atomic batch")),
-            "an interior through is refused (ended: {ended})"
+            "an interior boundary is refused (ended: {ended})"
         );
     };
     refused(commands.line_page(child.clone(), 0, 8, inside).await, false);
+    refused(
+        commands.line_page(child.clone(), inside, 8, end).await,
+        false,
+    );
+    let open_batched = commands
+        .read(
+            child.clone(),
+            TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: Some(TimelinePosition {
+                    branch_id: child.clone(),
+                    sequence: inside,
+                }),
+                through: Some(after_batch),
+                include_publishing: false,
+                query: QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: std::num::NonZeroU64::new(1).unwrap(),
+                    after: None,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(open_batched.through, after_batch);
+    let QueryOutput::Events { events } = open_batched.result else {
+        panic!("expected events");
+    };
+    assert_eq!(
+        events
+            .iter()
+            .map(|row| row.event.sequence)
+            .collect::<Vec<_>>(),
+        vec![batch[0].sequence, batch[1].sequence, batch[2].sequence]
+    );
+    let open_next = commands
+        .read(
+            child.clone(),
+            TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: None,
+                through: None,
+                include_publishing: false,
+                query: QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: std::num::NonZeroU64::new(1).unwrap(),
+                    after: open_batched.next,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(open_next.through, after_batch);
+    assert!(open_next.next.is_none());
+    let QueryOutput::Events { events: tail } = open_next.result else {
+        panic!("expected events");
+    };
+    assert_eq!(
+        tail.iter()
+            .map(|row| row.event.sequence)
+            .collect::<Vec<_>>(),
+        vec![after_batch]
+    );
     soon(session.end_branch(
         &child,
         BranchSource::Host {
@@ -8339,6 +8418,47 @@ async fn a_tree_page_refuses_a_through_inside_a_batch() {
     .await
     .unwrap();
     refused(commands.line_page(child.clone(), 0, 8, inside).await, true);
+    refused(
+        commands.line_page(child.clone(), inside, 8, end).await,
+        true,
+    );
+    let ended_batched = commands
+        .read(
+            child.clone(),
+            TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: Some(TimelinePosition {
+                    branch_id: child.clone(),
+                    sequence: inside,
+                }),
+                through: Some(after_batch),
+                include_publishing: false,
+                query: QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: std::num::NonZeroU64::new(1).unwrap(),
+                    after: None,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ended_batched.through, after_batch);
+    let QueryOutput::Events { events } = ended_batched.result else {
+        panic!("expected events");
+    };
+    assert_eq!(
+        events
+            .iter()
+            .map(|row| row.event.sequence)
+            .collect::<Vec<_>>(),
+        vec![batch[0].sequence, batch[1].sequence, batch[2].sequence]
+    );
     let page = commands.line_page(child, 0, 1024, end).await.unwrap();
     assert_eq!(page.last().map(|event| event.sequence), Some(end));
     soon(agent.close()).await.unwrap();
