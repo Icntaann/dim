@@ -74,6 +74,7 @@ pub struct Panel {
     files_match: bool,
     email_pending: bool,
     save_pending: bool,
+    save_error: Option<String>,
     scope: MailScope,
     view: Option<View>,
     scroll: Cell<usize>,
@@ -111,6 +112,7 @@ impl Panel {
             files_match: false,
             email_pending: false,
             save_pending: false,
+            save_error: None,
             scope: MailScope::default(),
             view: None,
             scroll: Cell::new(0),
@@ -173,7 +175,7 @@ impl Panel {
                 self.generated = Some(report);
                 self.focus = 0;
                 if save {
-                    self.save(workspace, false);
+                    self.save(workspace);
                 }
                 if email && self.files_match {
                     self.email(workspace, |uri| Some(open(uri)));
@@ -203,6 +205,7 @@ impl Panel {
         self.expired = false;
         self.busy = None;
         self.save_pending = false;
+        self.save_error = None;
         if self.generated.is_none() {
             self.clear_plan();
             self.focus = 0;
@@ -222,6 +225,13 @@ impl Panel {
             parts.push("omit correlation ids");
         }
         parts.join(", ")
+    }
+
+    /// A plan preview is present, or a generation is in flight on the plan
+    /// that was just taken: the email row stays put so a repeated Enter
+    /// cannot land on Cancel and discard the generation.
+    fn has_plan_preview(&self) -> bool {
+        self.plan.is_some() || self.busy == Some(Busy::Generate)
     }
 
     fn replan(&mut self) -> Option<Action> {
@@ -461,7 +471,7 @@ impl Panel {
         match control {
             Save => {
                 if self.saved.is_none() {
-                    self.save(workspace, false);
+                    self.save(workspace);
                 }
             }
             Preview => self.preview(),
@@ -503,7 +513,7 @@ impl Panel {
         Input::None
     }
 
-    fn save(&mut self, workspace: &Path, clear_note: bool) {
+    fn save(&mut self, workspace: &Path) {
         let result = self
             .generated
             .as_ref()
@@ -513,17 +523,17 @@ impl Panel {
         match result {
             Ok(path) => {
                 self.saved = Some(path);
-                if clear_note {
-                    self.note.clear();
-                }
+                self.save_error = None;
             }
-            Err(error) => self.note = format!("{} {error}", t("Could not save ZIP")),
+            Err(error) => {
+                self.save_error = Some(format!("{} {error}", t("Could not save ZIP")));
+            }
         }
     }
 
     fn email(&mut self, workspace: &Path, open: impl FnOnce(&str) -> Option<bool>) {
         if self.saved.is_none() {
-            self.save(workspace, true);
+            self.save(workspace);
         }
         let Some(path) = &self.saved else {
             return;
@@ -594,7 +604,7 @@ impl Panel {
             Scope(MailScope::InternalRegression),
             GenerateSave,
         ]);
-        if self.plan.is_some() {
+        if self.has_plan_preview() {
             controls.push(GenerateEmail);
         }
         controls.push(Cancel);
@@ -651,7 +661,9 @@ impl Panel {
                         }
                     },
                     Header(label) => t(label),
-                    GenerateSave if self.plan.is_some() => t("Generate report and save it locally"),
+                    GenerateSave if self.has_plan_preview() => {
+                        t("Generate report and save it locally")
+                    }
                     GenerateSave if self.draft.is_some() => t("Refresh report plan"),
                     GenerateSave => t("Prepare report again"),
                     GenerateEmail => t("Generate report, save it, and open an email draft"),
@@ -787,12 +799,17 @@ impl Panel {
             } else {
                 t("Email is for investigating this report only, not regression testing.")
             };
-            format!(
+            let mut body = format!(
                 "{guidance}\n{}\n{}\n{}",
                 t("Built on your computer. Nothing is sent until you choose to share it."),
                 crate::sanitize::safe_line(&report.title),
                 t("ZIP contents: report.md, diagnostics.json")
-            )
+            );
+            if let Some(error) = &self.save_error {
+                body.push_str(error);
+                body.push('\n');
+            }
+            body
         } else {
             let mut body = match &self.target {
                 Some(Target::Session(_)) if !self.include_conversation => {

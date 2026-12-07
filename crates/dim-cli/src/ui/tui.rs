@@ -27924,6 +27924,11 @@ mod tests {
                 assert!(
                     matches!(sent.borrow().last(),Some(Command::Report(crate::report::Request {action:crate::report::Action::Generate(draft),..})) if draft.plan_id == "p1")
                 );
+                // A repeated Enter before the reply must neither resend nor
+                // land on the Cancel row now that the plan is taken.
+                press(&mut app, KeyCode::Enter);
+                assert_eq!(sent.borrow().len(), before + 1);
+                assert!(matches!(app.prompt, Some(Prompt::Report(_))));
                 let generated: GeneratedReport = serde_json::from_value(serde_json::json!({
                     "title":"private-subject-marker", "files": files,
                     "archive":{"base64":archive},
@@ -27976,8 +27981,24 @@ mod tests {
                         )));
                         assert!(!screen.contains(t("Open email draft")));
                         assert!(!screen.contains(t("Email details")));
-                        // An explicit save writes the ZIP once and keeps the
-                        // mismatch reason visible without opening a draft.
+                        // An explicit save keeps the preview reason in a
+                        // separate slot: a failed attempt shows the transient
+                        // save error without losing the reason, and a
+                        // successful retry clears only the save error while
+                        // still writing exactly one ZIP and opening no draft.
+                        std::fs::remove_dir(home.path()).unwrap();
+                        press(&mut app, KeyCode::Enter);
+                        assert!(!home.path().exists(), "{outcome}");
+                        let Some(Prompt::Report(report)) = &app.prompt else {
+                            panic!("expected result")
+                        };
+                        let screen = report.render(110, 20, &app.palette).join("\n");
+                        assert!(screen.contains(t("Could not save ZIP")), "{screen}");
+                        assert!(screen.contains(t(
+                            "Email unavailable without matching plan and ZIP previews."
+                        )));
+                        assert!(mail.is_empty(), "{outcome}");
+                        std::fs::create_dir(home.path()).unwrap();
                         press(&mut app, KeyCode::Enter);
                         assert_eq!(
                             std::fs::read_dir(home.path()).unwrap().count(),
@@ -27989,6 +28010,7 @@ mod tests {
                             panic!("expected result")
                         };
                         let screen = report.render(110, 20, &app.palette).join("\n");
+                        assert!(!screen.contains(t("Could not save ZIP")), "{screen}");
                         assert!(screen.contains(t(
                             "Email unavailable without matching plan and ZIP previews."
                         )));
