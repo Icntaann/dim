@@ -60,7 +60,7 @@ design.
 | Caller | Wants | After this design |
 | --- | --- | --- |
 | User in a client Session | Every capability the product offers | All 23 current tools, including both member approval tools |
-| Leader delegating a survey, review or analysis | A member that sees the tools for the work | No Goal, Scheduler, EventHub or Questions tool; every guide entry whose marker can reach it stays |
+| Leader delegating a survey, review or analysis | A member that sees the tools for the work | No Goal, Scheduler, EventHub or Questions tool; the `session.goal.get` read stays; every guide entry whose marker can reach it stays |
 | Scheduler and Workflow launches (`sessions.launch`) | An unattended run | No `ask_user`, no Scheduler tool, no approval decision; keeps Goal and EventHub |
 | `session.create {interactive: false}` | Same as a launch | Same as a launch |
 | Fork of a Session | Same prefix as the source | Unchanged: the fork copies the configuration, so it mounts the same parts |
@@ -107,10 +107,10 @@ a Session its feature does not serve:
 The mount list `tools` keeps its own contract and is not a generator input: it narrows what the
 Session declares among the parts that mounted (§3.6).
 
-A generator that returns no part mounts nothing for that Session: no tool, no guide entry, no
-`sessionMethods` namespace and no service. The part registry already supports this (`Generator`
-returns `Option`, [parts.rs](../../crates/dim-agent-runtime/src/parts.rs)); no product generator
-uses it yet.
+A generator that returns no part contributes nothing to that Session: no tool, no guide entry, no
+`sessionMethods` namespace and no service of its own. The part registry already supports this
+(`Generator` returns `Option`, [parts.rs](../../crates/dim-agent-runtime/src/parts.rs)); no product
+generator uses it yet.
 
 **A guide entry follows the marker, not the tool.** A guide entry explains a marker the model can
 receive. Where another part of the plugin (a process part or a branch part) can write the marker
@@ -125,8 +125,9 @@ offers both decision tools (§3.5).
 of a namespace ([methods.rs](../../crates/dim-agent-capabilities/src/methods.rs) `register`), so a
 namespace cannot be split between a conditional and an unconditional part. Where a namespace
 mixes methods every Session keeps with methods only some Sessions offer, the unconditional part
-registers the whole namespace and the conditional methods answer with an error in Sessions that
-do not offer them (§3.1).
+registers the namespace: it lists the methods every Session keeps, and either lists the
+conditional ones too and answers with an error where they are not offered (§3.1), or omits them
+(§3.2).
 
 Why the generator and not a central table:
 
@@ -134,8 +135,10 @@ Why the generator and not a central table:
   run. A table in ToolRegistry or assembly would name every feature's tools, which
   [ADR 002 D2](../adr/002-plugin-scope.md#d2-no-wiring-modules) and [design rules §3](../architecture/rust-agent/principles.md)
   forbid.
-- The methods go with the tool. A mount list or exclusion list removes only the declaration,
-  leaving, for example, a callable `session.goal.set` in a Session that can never finish a goal.
+- The methods follow their tool, except where a Session kind must keep a read. A mount list or
+  exclusion list removes only the declaration, leaving a callable `session.goal.set` in a Session
+  that can never finish a goal; the part decides instead, and where a read must stay the
+  unconditional part lists the read and omits the change methods there (§3.2).
 
 Why it keeps the prompt cache:
 
@@ -154,8 +157,9 @@ may show it calling. The Scheduler tools and `ask_user` could not complete their
 Sessions (§1.1). The two approval decision tools could not complete their work in a non-interactive
 leader either: forwarding denies the ask before creating a route (§3.5). `events` and `goal_update`
 could: a member could subscribe itself, and could report a goal that an external client had set on
-it. The persisted work of the removed tools and methods is settled in §3.1 (loops),
-§3.2 (goals) and §3.3 (subscriptions).
+it. The persisted work of the removed tools, and of the methods narrowed with them, is settled in
+§3.1 (loops), §3.2 (goals) and §3.3 (subscriptions); the Goal current-state read stays available
+where `goal_update` does not mount (§3.2).
 
 ### 2.1 Change to an existing contract
 
@@ -180,7 +184,8 @@ confirmation before implementation.
 
 | Part (plugin) | Mounts when | Removed where it does not mount | Stays everywhere |
 | --- | --- | --- | --- |
-| `GoalSession` (Goal) | `collaboration_role == leader` | `goal_update`, `session.goal.*` | `GoalBranch`; new `GoalGuide` part: the `dim-goal` entry |
+| `GoalSession` (Goal) | every Session (unchanged) | — | the `dim-goal` entry and the `session.goal` namespace: a member lists only `session.goal.get`; the change methods register where `GoalTools` mounts |
+| `GoalTools` (Goal) | `collaboration_role == leader` | `goal_update` | — |
 | `SchedulerTools` (Scheduler) | `interactive && collaboration_role == leader` | `schedule`, `loop` | `SchedulerSession`: the `dim-scheduler` entry and the `session.loop` namespace, whose `session.loop.start` answers `scheduler_unavailable` where the tools do not mount |
 | `EventHubSession` (EventHub) | `collaboration_role == leader` | `events` | new `EventHubGuide` part: the `dim-event` / `dim-event-guide` entry |
 | `Questions` (Questions) | `interactive && collaboration_role == leader` | `ask_user`, `session.question.*` | — |
@@ -269,33 +274,50 @@ it ships with the flow test that asserts it (R4).
 Goal's design does not mention roles, and `session.goal.*` has no role check
 ([session.rs](../../crates/dim-goal/src/session.rs)). No product client sets a member's goal: the
 CLI and Web show a member conversation read-only ([member conversations](member-conversation.md)),
-and the leader cannot reach the member's Goal through `agent`. Not mounting `GoalSession` in a
-member removes a tool and a namespace no product caller reaches.
+and the leader cannot reach the member's Goal through `agent`. The model tool moves; the read
+stays.
 
-- Clients already gate on the method table: the CLI checks `session.methods` for
-  `session.goal.set` ([goal.rs](../../crates/dim-cli/src/goal.rs) `available`), and Web reads the
-  goal only when `session.goal.get` is listed ([chat.ts](../../web/src/stores/chat.ts)). A Session
-  without the namespace shows no goal instead of failing.
+- **The tool moves.** `goal_update` moves to a new `GoalTools` Session part, registered only for
+  `collaboration_role == leader`. A member stops declaring the tool. `GoalSession` keeps the rest
+  of its registrations.
+- **The read stays.** `session.goal.get` returns current state, not history: after a reload it
+  returns the in-memory `paused` with reason `interrupted_reload` for a goal whose last persisted
+  state is `active`, and the contract says a history page cannot substitute for the current-state
+  API ([Goal state](plugins/Goal-state-read.md) §4.2). `GoalSession` therefore keeps the whole
+  `session.goal` namespace in every Session, and the namespace keeps its one registrar (§2).
+  Clients already gate on the method table: the CLI's member observation reads the goal only when
+  `session.goal.get` is listed ([member.rs](../../crates/dim-cli/src/session_host/member.rs)),
+  Web reads it on the same condition ([chat.ts](../../web/src/stores/chat.ts)), and the CLI and
+  Web offer goal editing only when `session.goal.set` is listed
+  ([goal.rs](../../crates/dim-cli/src/goal.rs), [ChatPage.vue](../../web/src/features/chat/ChatPage.vue)).
+  A member keeps showing its goal read-only instead of losing it.
+- **Change methods are not listed in a member.** `set`, `edit`, `pause`, `resume` and `clear`
+  register only where `GoalTools` mounts, so a member's method table lists `session.goal.get` and
+  no change method. A member has no `goal_update`, so a model-judged goal set there could not
+  complete, and no product route sets one. R2 records the restriction; it narrows writes only and
+  adds no read: `session.goal.get` keeps its existing Session-scoped visibility, and a client
+  that gates its edit control on `session.goal.set` offers no edit in a member. An external client
+  that changes a member's goal today loses those calls after the upgrade; the read is unaffected.
 - `GoalBranch` stays mounted on every branch: it folds `goal/*` facts and owns the goal's state and
   tasks. On a member branch with no goal it writes no marker: it clears an inherited goal only
   when the branch's history has one ([branch.rs](../../crates/dim-goal/src/branch.rs)
   `decide_start`), and a member's history starts with its own Session.
 - **The guide stays.** `GoalBranch` writes `<dim-goal>` state, continuation and clear blocks
   ([branch.rs](../../crates/dim-goal/src/branch.rs); marker text in [text.rs](../../crates/dim-goal/src/text.rs)),
-  and the only registrar of the `dim-goal` entry is `GoalSession`. Goal adds a `GoalGuide` Session
-  part, registered without a condition, that registers the entry; `GoalSession` keeps the tool and
-  `session.goal.*`. The entry names `goal_update` as the source of `op="completed"` and
-  `op="blocked"` blocks. Those blocks still describe history correctly in a member, so the text is
+  and its only registrar is `GoalSession`, which mounts everywhere under this design. The entry
+  names `goal_update` as the source of `op="completed"` and `op="blocked"` blocks. Those blocks
+  still describe history correctly in a member, and a member cannot start a goal, so the text is
   unchanged.
 - **A goal set on a member before the upgrade** (only an external client can have set it). The
   upgrade restarts the daemon, so the member is restored by a new Goal instance. Goal's reload rule
   applies: the new instance reads the last state, and an `active` goal becomes `paused` in memory
   with reason `interrupted_reload`; only a new `set` or `resume` starts it again
-  ([Goal state](plugins/Goal-state-read.md), items 3 and 4). A member has no `session.goal.*`, so
-  nothing can resume it. The goal ends paused. Its remaining work is not done, and its history and
-  last state stay readable. This is a deliberate capability removal, stated by R2.
-- A non-interactive leader keeps Goal: Workflow or a future launch may set a goal on an unattended
-  run, and the evaluator judge needs no answering counterpart.
+  ([Goal state](plugins/Goal-state-read.md), items 3 and 4). `session.goal.get` reports that
+  `paused` state while the persisted `active` stays in history; a member lists no change method,
+  so nothing can resume it. The goal ends paused. Its remaining work is not done. This is a
+  deliberate restriction of the change methods, stated by R2; the read is retained.
+- A non-interactive leader keeps Goal: `GoalTools` mounts there, Workflow or a future launch may
+  set a goal on an unattended run, and the evaluator judge needs no answering counterpart.
 
 ### 3.3 EventHub
 
@@ -376,13 +398,13 @@ list mounts the full tool set" now means the full set a member Session offers (R
 
 | What | How |
 | --- | --- |
-| Member surface | Collaboration flow test: an `agent request` without `profile.tools` creates a member whose first request declares none of `goal_update`, `schedule`, `loop`, `events`, `ask_user`; its input guide keeps the `dim-goal`, `dim-scheduler` and `dim-event` entries, and its `dim-scheduler` entry carries the sentence for a Session without the `loop` tool (§3.1) |
+| Member surface | Collaboration flow test: an `agent request` without `profile.tools` creates a member whose first request declares none of `goal_update`, `schedule`, `loop`, `events`, `ask_user`; its method table lists `session.goal.get` and no `session.goal` change method; its input guide keeps the `dim-goal`, `dim-scheduler` and `dim-event` entries, and its `dim-scheduler` entry carries the sentence for a Session without the `loop` tool (§3.1) |
 | Launch surface | Flow test: a `sessions.launch` Session declares `goal_update` and `events` and none of `ask_user`, the Scheduler tools or the two member approval tools; `session.question.pending` answers `unknown_method` |
 | Scheduled launch guide | Flow test: a `launch` job's Session receives `<dim-scheduler kind="scheduled-run">` and its first request carries the `dim-scheduler` entry |
 | Subscribed member guide | Flow test: `eventhub.subscribe` on a member, then a publish; the member's request carries `<dim-event>` and the generic `dim-event` entry |
 | Persisted work across upgrade | Flow test with a store written by the previous build that holds a fixed-cadence loop and a self-paced loop, each targeting a member and a non-interactive Session: after restore, `session.loop.list` returns them; the self-paced loop delivers its armed round and then waits; `session.loop.stop` ends them, and the next timer pass writes nothing |
 | Scheduler create method | `session.loop.start` answers `scheduler_unavailable` in a member and a non-interactive Session, and works in an interactive leader, with the `session.loop` namespace registered once |
-| Pre-upgrade member goal | Flow test with a store whose member holds an `active` goal: after restore the goal reads `paused` with `interrupted_reload`, no continuation is written, and the member declares no `goal_update` |
+| Pre-upgrade member goal | Flow test with a store whose member holds an `active` goal: after restore, `session.goal.get` on the member returns `paused` with `interrupted_reload`, the persisted `active` stays in history, no continuation is written, the member declares no `goal_update`, `session.goal.get` stays in its method table, and `session.goal.set` is absent |
 | Member subscription removal | Flow test: a member subscription created before the upgrade is listed by `eventhub.subscriptions` and removed by `eventhub.unsubscribe` |
 | Interactive leader | Compare the default declarations to the §1.1 baseline, including the original schemas for `agent` and both decision tools |
 | Restore and fork | A member created under this rule, restored, and a forked leader declare the same set as before the restore or fork |
@@ -393,8 +415,9 @@ list mounts the full tool set" now means the full set a member Session offers (R
 
 Material uncertainties:
 
-- Whether an external client calls `session.loop.start`, `session.goal.*`
-  or `session.question.*` on a member or non-interactive Session. None in this repository does.
+- Whether an external client calls `session.loop.start`, a `session.goal` change method
+  or `session.question.*` on a member or non-interactive Session. None in this repository does;
+  `session.goal.get` stays available so a goal persisted earlier remains readable.
 - Whether a member should keep `events` for a long-running delegated watch. The design removes the
   tool; a client can still subscribe the member through the management methods.
 
@@ -402,7 +425,7 @@ Material uncertainties:
 
 | Rule | Answer |
 | --- | --- |
-| Principles §1 (bounded parts, Capabilities) | Three new Session parts: `GoalGuide` and `EventHubGuide`, each registering only its plugin's guide entry, and `SchedulerTools`, registering only Scheduler's `schedule` and `loop` tools. None is a Capability. GoalBranch stays the only Capability involved and is unchanged |
+| Principles §1 (bounded parts, Capabilities) | Three new Session parts: `GoalTools`, registering only `goal_update`; `EventHubGuide`, registering only its plugin's guide entry; and `SchedulerTools`, registering only Scheduler's `schedule` and `loop` tools. None is a Capability. GoalBranch stays the only Capability involved and is unchanged |
 | §4.1 commands and results | Unchanged: approval still answers through the member branch's Approval |
 | §4.2 handover | Unchanged |
 | §4.3 before callbacks | None added |
@@ -433,13 +456,13 @@ Implement each mounting change once the owners named below accept the contracts 
 | Effect on sequence, batch, interrupt, reload | None: mounting is decided when the Session opens and on plugin enable or disable, as today. A Session created before the change restores with fewer tools once (§2) |
 | Owner and issue | Session access and overview owners; #2389 |
 
-**R2. Goal: no Goal tool part in a member Session.**
+**R2. Goal: no Goal tool part in a member Session; the current-state read stays.**
 
 | Item | Content |
 | --- | --- |
-| Blocked by | Goal's document defines `GoalSession` for every Session and is silent on roles |
-| Existing mechanisms considered | Keeping `GoalSession` and refusing in the handler: the declaration and namespace remain for no caller |
-| Generic capability | None: Goal's document gains "`GoalSession` mounts only in leader Sessions; a member has no `goal_update` or `session.goal.*`; `GoalBranch` and the new `GoalGuide` part, which registers the `dim-goal` entry, mount everywhere", and states that a goal set on a member before the change restores paused and cannot be resumed (§3.2) |
+| Blocked by | Goal's document says `GoalSession` registers `goal_update`, `session.goal` and the guide in every Session and is silent on roles ([Goal](plugins/Goal.md) A.1) |
+| Existing mechanisms considered | Keeping `goal_update` in `GoalSession` and refusing in the handler: the declaration remains for no caller. Removing the whole part with the tool also removes `session.goal.get`, and clients then hide a goal whose current state is `paused` after reload ([Goal state](plugins/Goal-state-read.md) §4.2) |
+| Generic capability | None: Goal's document gains "`goal_update` registers from `GoalTools`, only in leader Sessions; `GoalSession` keeps the `dim-goal` entry and the `session.goal` namespace in every Session, listing only `session.goal.get` in a member because the change methods register with `GoalTools`; `GoalBranch` mounts everywhere", and states that a goal set on a member before the change restores paused, stays readable through `session.goal.get`, and cannot be resumed (§3.2) |
 | Effect on sequence, batch, interrupt, reload | None beyond §3.2 |
 | Owner and issue | Goal; #2389 |
 
@@ -484,6 +507,8 @@ parts.register(ctx, PartScope::Session, "SchedulerTools", move |mount| {
 A part required with `require_feature` or `require_part` is required to be **registered**, not
 mounted in every Session: the required mounter waits for the registration
 ([parts.rs](../../crates/dim-agent-runtime/src/parts.rs) `missing`) and treats a `None` build as
-nothing to mount. Questions keeps its required status (`require_feature` in
+nothing to mount. Goal splits the other way: `GoalSession` stays registered and mounted in every
+Session because it holds the guide entry and the `session.goal` namespace, and `GoalTools` returns
+`Ok(None)` outside leader Sessions. Questions keeps its required status (`require_feature` in
 [lib.rs](../../crates/dim-agent-questions/src/lib.rs)); Goal is an ordinary plugin row and is not
 required by the product profile.
