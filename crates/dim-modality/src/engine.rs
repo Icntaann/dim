@@ -471,6 +471,48 @@ fn store_caller() -> Ctx {
     Ctx::root().expect("task storage runs inside the runtime")
 }
 
+/// Copies `input` into the task's `input/<name>` and answers its metadata. A
+/// source that ends early or grew past its admitted length, invalid base64
+/// and a storage failure all remove the task directory, so a failed import
+/// leaves neither a record nor stored input bytes.
+async fn import_input(
+    files: &PluginFiles,
+    task_id: &str,
+    input: ResolvedInput,
+) -> Result<InputFile, RpcError> {
+    let result = task::write_input(
+        files,
+        &store_caller(),
+        task_id,
+        &input.name,
+        input.bytes,
+        input.source,
+    )
+    .await;
+    let (bytes, sha256) = match result {
+        Ok(written) => written,
+        Err(error) => {
+            let _ = task::remove_task(files, &store_caller(), task_id).await;
+            return Err(match error {
+                task::InputWriteError::Length => {
+                    invalid_input("Input file changed size during import")
+                }
+                task::InputWriteError::Decode => {
+                    invalid_input(format!("{} is not valid base64", input.name))
+                }
+                task::InputWriteError::Store(error) => storage_error(error.to_string()),
+            });
+        }
+    };
+    Ok(InputFile {
+        name: input.name,
+        media_type: input.media_type,
+        bytes,
+        sha256,
+        node_path: None,
+    })
+}
+
 /// The plugin's shared state: everything the scheduler, the methods and the
 /// running tasks read.
 pub(crate) struct Shared {
@@ -1317,36 +1359,7 @@ impl ModalityTasks {
         }
         let mut metadata = Vec::new();
         for input in inputs {
-            let result = task::write_input(
-                &shared.files,
-                &store_caller(),
-                &task_id,
-                &input.name,
-                input.source,
-            )
-            .await;
-            let (bytes, sha256) = match result {
-                Ok(written) if written.0 == input.bytes => written,
-                Ok(_) => {
-                    let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
-                    return Err(invalid_input("Input file changed size during import"));
-                }
-                Err(task::InputWriteError::Decode) => {
-                    let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
-                    return Err(invalid_input(format!("{} is not valid base64", input.name)));
-                }
-                Err(task::InputWriteError::Store(error)) => {
-                    let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
-                    return Err(storage_error(error.to_string()));
-                }
-            };
-            metadata.push(InputFile {
-                name: input.name,
-                media_type: input.media_type,
-                bytes,
-                sha256,
-                node_path: None,
-            });
+            metadata.push(import_input(&shared.files, &task_id, input).await?);
         }
         record.params["files"] =
             serde_json::to_value(metadata).expect("input metadata is serializable");
@@ -3837,5 +3850,196 @@ mod error_tests {
             ModalityTasksError::from(RpcError::app(-32000, "future_code", "future message"));
         assert_eq!(unknown.code(), "modality_failed");
         assert_eq!(unknown.to_string(), "future message");
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    use dim_agent_capabilities::file_storage::FileStoragePlugin;
+    use dim_agent_runtime::{Names, wait_active};
+    use dim_app_server::plugin_files::PluginFilesPlugin;
+    use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
+
+    /// A test home under the crate's target directory, removed on drop.
+    struct Home(std::path::PathBuf);
+    impl Home {
+        fn new() -> Self {
+            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/input-copy-tests")
+                .join(uuid::Uuid::new_v4().to_string());
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+    }
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A bounded source: it yields `data` and records every byte the copy
+    /// pulls from it.
+    struct CountingSource {
+        data: Vec<u8>,
+        at: usize,
+        pulled: Arc<AtomicU64>,
+    }
+    impl Read for CountingSource {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let count = buffer.len().min(self.data.len() - self.at);
+            buffer[..count].copy_from_slice(&self.data[self.at..self.at + count]);
+            self.at += count;
+            self.pulled.fetch_add(count as u64, Ordering::SeqCst);
+            Ok(count)
+        }
+    }
+
+    async fn mount(home: &std::path::Path) -> Arc<PluginFiles> {
+        let root = Ctx::root().unwrap();
+        let storage = root.plugin(FileStoragePlugin::new(vec![home.to_path_buf()]));
+        let catalog = dim_app_server::catalog();
+        let names = Names::check(&catalog, &[], None);
+        let files = root.plugin(PluginFilesPlugin::new(&names, 0).unwrap());
+        let cancel = CancellationToken::new();
+        wait_active(&root, &[storage, files], Duration::from_secs(30), &cancel)
+            .await
+            .unwrap();
+        root.get::<PluginFiles>().expect("pluginFiles is mounted")
+    }
+
+    /// Creates what `submit_inner` creates before it imports its inputs, with
+    /// `input` false to leave the input directory missing.
+    async fn prepare(files: &PluginFiles, task_id: &str, input: bool) {
+        let name = if input {
+            task::input_dir_name(task_id)
+        } else {
+            task::task_dir(task_id)
+        };
+        files.create_directory(NameRequest { name }).await.unwrap();
+    }
+
+    fn input(name: &str, bytes: u64, source: impl Read + Send + 'static) -> ResolvedInput {
+        ResolvedInput {
+            name: name.into(),
+            media_type: "image/png".into(),
+            bytes,
+            source: Box::new(source),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_input_copy_stops_at_the_admitted_length() {
+        let home = Home::new();
+        let files = mount(&home.0).await;
+        let admitted = 4096u64;
+
+        // One byte past the admitted length: the copy reads the admitted
+        // bytes plus one probe byte, refuses the excess before handing it to
+        // the store, and removes the task directory. The source records every
+        // byte the copy pulls, so 4097 proves it stopped at the probe.
+        prepare(&files, "mt_over", true).await;
+        let pulled = Arc::new(AtomicU64::new(0));
+        let refused = import_input(
+            &files,
+            "mt_over",
+            input(
+                "over.png",
+                admitted,
+                CountingSource {
+                    data: vec![0x5a; admitted as usize + 64 * 1024],
+                    at: 0,
+                    pulled: pulled.clone(),
+                },
+            ),
+        )
+        .await
+        .expect_err("a source longer than the admitted length is refused");
+        let error = ModalityTasksError::from(refused);
+        assert_eq!(error.code(), "invalid_input");
+        assert_eq!(error.message(), "Input file changed size during import");
+        assert_eq!(
+            pulled.load(Ordering::SeqCst),
+            admitted + 1,
+            "the copy pulls the admitted bytes and one probe byte, no more"
+        );
+        assert!(
+            !home.0.join(task::task_dir("mt_over")).exists(),
+            "a refused import removes the task directory"
+        );
+
+        // A source shorter than the admitted length is refused the same way.
+        prepare(&files, "mt_short", true).await;
+        let pulled = Arc::new(AtomicU64::new(0));
+        let refused = import_input(
+            &files,
+            "mt_short",
+            input(
+                "short.png",
+                admitted,
+                CountingSource {
+                    data: vec![0x6b; admitted as usize - 1],
+                    at: 0,
+                    pulled: pulled.clone(),
+                },
+            ),
+        )
+        .await
+        .expect_err("a source shorter than the admitted length is refused");
+        let error = ModalityTasksError::from(refused);
+        assert_eq!(error.code(), "invalid_input");
+        assert_eq!(error.message(), "Input file changed size during import");
+        assert_eq!(pulled.load(Ordering::SeqCst), admitted - 1);
+        assert!(!home.0.join(task::task_dir("mt_short")).exists());
+
+        // Exactly the admitted length succeeds, and the stored bytes and
+        // SHA-256 describe what was copied.
+        prepare(&files, "mt_exact", true).await;
+        let data = vec![0x7c; admitted as usize];
+        let stored = import_input(
+            &files,
+            "mt_exact",
+            input("exact.png", admitted, std::io::Cursor::new(data.clone())),
+        )
+        .await
+        .expect("exactly the admitted length is accepted");
+        assert_eq!(stored.bytes, admitted);
+        assert_eq!(stored.sha256, task::sha256(&data));
+        assert_eq!(
+            std::fs::read(home.0.join(task::input_name("mt_exact", "exact.png"))).unwrap(),
+            data
+        );
+        assert!(home.0.join(task::task_dir("mt_exact")).exists());
+
+        // Invalid base64 keeps its own kind and message.
+        prepare(&files, "mt_decode", true).await;
+        let refused = import_input(
+            &files,
+            "mt_decode",
+            input(
+                "bad.png",
+                3,
+                DecoderReader::new(std::io::Cursor::new(b"AAA!".to_vec()), &STANDARD),
+            ),
+        )
+        .await
+        .expect_err("invalid base64 is refused");
+        let error = ModalityTasksError::from(refused);
+        assert_eq!(error.code(), "invalid_input");
+        assert_eq!(error.message(), "bad.png is not valid base64");
+        assert!(!home.0.join(task::task_dir("mt_decode")).exists());
+
+        // A storage failure keeps its own kind too.
+        prepare(&files, "mt_store", false).await;
+        let refused = import_input(
+            &files,
+            "mt_store",
+            input("store.png", 4, std::io::Cursor::new(vec![1u8; 4])),
+        )
+        .await
+        .expect_err("a missing input directory is a storage failure");
+        assert_eq!(ModalityTasksError::from(refused).code(), "storage_error");
+        assert!(!home.0.join(task::task_dir("mt_store")).exists());
     }
 }

@@ -392,29 +392,54 @@ pub async fn write(
     }
 }
 
-/// Why streaming one input failed: its base64 bytes were not valid, or the
-/// store refused the write.
+/// Why streaming one input failed: its base64 bytes were not valid, its
+/// source did not end at the admitted length, or the store refused the write.
 #[derive(Debug)]
 pub enum InputWriteError {
     Decode,
+    Length,
     Store(StoreError),
 }
 
-/// Streams `source` into `input/<name>` of `task_id` and returns the bytes
-/// written and their SHA-256. A source that fails with `InvalidData` is
-/// `Decode`; any other failure is `Store`.
+/// What the source itself reported, kept apart from a store failure so the
+/// caller can answer the three kinds differently.
+#[derive(Clone, Copy)]
+enum SourceFailure {
+    Decode,
+    Length,
+}
+
+/// Classifies one source read failure: `InvalidData` is the source's own
+/// bytes being invalid, and is recorded so the caller answers `Decode`; any
+/// other source error is reported as a `Store` failure, as before.
+fn source_error(error: io::Error, failed: &Mutex<Option<SourceFailure>>) -> PluginFileError {
+    if error.kind() == io::ErrorKind::InvalidData {
+        *failed.lock().unwrap() = Some(SourceFailure::Decode);
+        PluginFileError::InvalidData
+    } else {
+        PluginFileError::Io(error.to_string())
+    }
+}
+
+/// Streams exactly `admitted` bytes of `source` into `input/<name>` of
+/// `task_id` and returns those bytes and their SHA-256. The copy stops at
+/// `admitted`: a source that ends earlier, or yields one more byte, is
+/// `Length`, and the extra byte is read to detect it without being handed to
+/// the store. A source that fails with `InvalidData` is `Decode`; any other
+/// failure is `Store`.
 pub async fn write_input(
     files: &PluginFiles,
     caller: &Ctx,
     task_id: &str,
     name: &str,
+    admitted: u64,
     source: impl Read + Send + 'static,
 ) -> Result<(u64, String), InputWriteError> {
     let digest = Digest::default();
     let source = Arc::new(Mutex::new(source));
     let counted = digest.clone();
-    let decode_failed = Arc::new(Mutex::new(false));
-    let failed = decode_failed.clone();
+    let failed = Arc::new(Mutex::new(None::<SourceFailure>));
+    let source_failed = failed.clone();
     let result = files
         .write(
             caller,
@@ -424,19 +449,36 @@ pub async fn write_input(
             move || {
                 let source = source.clone();
                 let digest = counted.clone();
-                let failed = failed.clone();
+                let failed = source_failed.clone();
                 Box::pin(async move {
                     let mut buffer = vec![0; 64 * 1024];
-                    let count = source.lock().unwrap().read(&mut buffer).map_err(|error| {
-                        if error.kind() == io::ErrorKind::InvalidData {
-                            *failed.lock().unwrap() = true;
-                            PluginFileError::InvalidData
-                        } else {
-                            PluginFileError::Io(error.to_string())
+                    let remaining = admitted.saturating_sub(digest.bytes());
+                    if remaining == 0 {
+                        let mut probe = [0u8; 1];
+                        let count = source
+                            .lock()
+                            .unwrap()
+                            .read(&mut probe)
+                            .map_err(|error| source_error(error, &failed))?;
+                        if count == 0 {
+                            return Ok(None);
                         }
-                    })?;
+                        *failed.lock().unwrap() = Some(SourceFailure::Length);
+                        return Err(PluginFileError::Io(
+                            "the input is longer than its admitted length".into(),
+                        ));
+                    }
+                    let wanted = buffer.len().min(remaining as usize);
+                    let count = source
+                        .lock()
+                        .unwrap()
+                        .read(&mut buffer[..wanted])
+                        .map_err(|error| source_error(error, &failed))?;
                     if count == 0 {
-                        return Ok(None);
+                        *failed.lock().unwrap() = Some(SourceFailure::Length);
+                        return Err(PluginFileError::Io(
+                            "the input is shorter than its admitted length".into(),
+                        ));
                     }
                     digest.update(&buffer[..count]);
                     Ok(Some(Bytes::new(&buffer[..count])))
@@ -446,8 +488,11 @@ pub async fn write_input(
         .await;
     match result {
         Ok(()) => Ok((digest.bytes(), digest.sha256())),
-        Err(_) if *decode_failed.lock().unwrap() => Err(InputWriteError::Decode),
-        Err(error) => Err(InputWriteError::Store(error.into())),
+        Err(error) => match *failed.lock().unwrap() {
+            Some(SourceFailure::Decode) => Err(InputWriteError::Decode),
+            Some(SourceFailure::Length) => Err(InputWriteError::Length),
+            None => Err(InputWriteError::Store(error.into())),
+        },
     }
 }
 
