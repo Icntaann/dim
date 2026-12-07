@@ -1284,6 +1284,32 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
             1,
         ),
         (
+            &split_scope,
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Fields {
+                    fields: vec!["id".into(), "position.sequence".into()],
+                },
+                group_by: vec![],
+                pick: Some(QueryPick::First),
+                order_by: vec![],
+            },
+            1,
+        ),
+        (
+            &split_scope,
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Fields {
+                    fields: vec!["id".into(), "position.sequence".into()],
+                },
+                group_by: vec![],
+                pick: Some(QueryPick::Last),
+                order_by: vec![],
+            },
+            1,
+        ),
+        (
             &full_scope,
             QuerySpec {
                 filter: Some(has_parent),
@@ -1326,6 +1352,42 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
         }
         assert!(collected >= 1, "expected header rows for {spec:?}");
     }
+    let mut repeated_fields = vec!["id".into(); 832];
+    repeated_fields.push("kind".into());
+    let repeated_id_spec = QuerySpec {
+        filter: None,
+        select: QuerySelect::Fields {
+            fields: repeated_fields,
+        },
+        group_by: vec![],
+        pick: None,
+        order_by: vec![],
+    };
+    let repeated_id_page = QueryPage {
+        limit: NonZeroU64::new(1).unwrap(),
+        after: None,
+    };
+    let repeated_expected = memory
+        .query(&full_scope, &repeated_id_spec, Some(&repeated_id_page))
+        .await
+        .unwrap();
+    let repeated_actual = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        pg.query(&full_scope, &repeated_id_spec, Some(&repeated_id_page)),
+    )
+    .await
+    .expect("repeated header Fields query read payloads or request content")
+    .unwrap();
+    assert_eq!(json!(repeated_actual), json!(repeated_expected));
+    assert_eq!(
+        json!(
+            local
+                .query(&full_scope, &repeated_id_spec, Some(&repeated_id_page))
+                .await
+                .unwrap()
+        ),
+        json!(repeated_expected)
+    );
     lock.rollback().await.unwrap();
 
     let ext_numeric_field_spec = QuerySpec {
@@ -1790,7 +1852,12 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
         .expect("correlated exact page 1 read excluded or page-3 payloads");
     assert!(matches!(
         approval_page1.result,
-        QueryOutput::Rows { ref rows } if rows.len() == 1
+        QueryOutput::Rows { ref rows }
+            if rows.len() == 1
+                && rows[0].values[1]
+                    == dim_agent_runtime::QueryValue::Value {
+                        value: json!("confirm"),
+                    }
     ));
     assert!(approval_page1.next.is_some());
 
