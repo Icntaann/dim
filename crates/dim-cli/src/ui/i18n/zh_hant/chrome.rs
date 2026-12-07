@@ -794,22 +794,30 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline omitted" => "依据 · 已省略工作階段記錄",
         "Evidence · Timeline read failed" => "依据 · 無法讀取工作階段記錄",
         "Evidence · Timeline unavailable" => "依据 · 工作階段記錄不可用",
-        "Choose what to share. Nothing leaves this computer automatically." => {
-            "選擇報告要包含的內容。在你分享之前，任何內容都不會離開本機。"
+        "Email purpose · affects the email text only, not the saved ZIP" => {
+            "郵件用途 · 只影響郵件正文，不改變儲存的 ZIP"
         }
         "[x] Sensitive values are redacted" => "[x] 資訊已遮蔽",
         "[ ] Sensitive values are not redacted" => "[ ] 資訊未遮蔽，可能包含敏感內容",
-        "[x] Include chat context (also redacted)" => "[x] 包含近期對話（同樣會遮蔽）",
-        "[ ] Include chat context (without it the team may be unable to debug)" => {
-            "[ ] 包含近期對話（不包含則可能無法排查問題）"
-        }
+        "[x] Include chat context (redacted)" => "[x] 包含近期對話（已遮蔽）",
+        "[x] Include chat context (not redacted)" => "[x] 包含近期對話（未遮蔽）",
+        "[ ] Include chat context" => "[ ] 包含近期對話",
+        "[x] Omit recent activity" => "[x] 不包含最近活動記錄",
+        "[ ] Omit recent activity" => "[ ] 不包含最近活動記錄",
+        "[x] Omit error codes" => "[x] 不包含錯誤碼",
+        "[ ] Omit error codes" => "[ ] 不包含錯誤碼",
+        "[x] Omit correlation IDs" => "[x] 不包含關聯 ID",
+        "[ ] Omit correlation IDs" => "[ ] 不包含關聯 ID",
         "Generate report and save it locally" => "產生報告並儲存到本機",
-        "Generate report and email it to the Dim team" => "產生報告並寄送回饋郵件給 Dim 團隊",
-        "Includes app version, system info, and error details. No chat text." => {
-            "包含應用程式版本、系統資訊和錯誤詳情；不包含聊天內容。"
+        "Generate report, save it, and open an email draft" => "產生報告並儲存，開啟郵件草稿",
+        "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
+            "包含應用程式版本、系統資訊和工作階段診斷資訊，以及可用的最近活動記錄。"
         }
-        "Includes app version, system info, provider errors, and recent activity. No chat text." => {
-            "包含應用程式版本、系統資訊、介面錯誤詳情和最近活動；不包含聊天內容。"
+        "Includes app version, system info, and provider error details. No chat text." => {
+            "包含應用程式版本、系統資訊和介面錯誤詳情；不包含聊天內容。"
+        }
+        "No chat text is included; without it the team may be unable to debug the bug." => {
+            "不包含聊天內容；未包含近期對話時，團隊可能無法排查問題。"
         }
         "Built on your computer. Nothing is sent until you choose to share it." => {
             "報告在本機產生；在你選擇分享之前，不會傳送任何內容。"
@@ -817,8 +825,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
             "包含近期對話內容；明顯的敏感資訊會被自動遮蔽，分享前請先檢查。"
         }
-        "Includes your recent chat messages without removing secrets. Review before sharing." => {
-            "包含近期對話內容，且未遮蔽敏感資訊；分享前請仔細檢查。"
+        "Includes recent chat messages. Common credentials are still removed; other sensitive text stays. Review before sharing." => {
+            "包含近期對話內容；常見憑證仍會移除，其餘敏感內容會保留。分享前請仔細檢查。"
         }
         "Review the preview before sharing: chat messages may contain sensitive information." => {
             "分享前請檢查預覽：對話內容可能包含敏感資訊。"

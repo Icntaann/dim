@@ -36,6 +36,9 @@ enum DraftControl {
     Preview,
     Redact,
     Conversation,
+    OmitTimeline,
+    OmitErrorCodes,
+    OmitCorrelationIds,
     Scope(MailScope),
     GenerateSave,
     GenerateEmail,
@@ -61,6 +64,9 @@ pub struct Panel {
     expired: bool,
     redact: bool,
     include_conversation: bool,
+    omit_timeline: bool,
+    omit_error_codes: bool,
+    omit_correlation_ids: bool,
     focus: usize,
     caret: Cell<Option<(usize, usize)>>,
     saved: Option<PathBuf>,
@@ -95,6 +101,9 @@ impl Panel {
             expired: false,
             redact: true,
             include_conversation: false,
+            omit_timeline: false,
+            omit_error_codes: false,
+            omit_correlation_ids: false,
             focus: 0,
             caret: Cell::new(None),
             saved: None,
@@ -129,7 +138,12 @@ impl Panel {
                     report_id: prepared.report_id,
                     plan_id: prepared.plan.plan_id.clone(),
                 });
-                if !self.redact || self.include_conversation {
+                if !self.redact
+                    || self.include_conversation
+                    || self.omit_timeline
+                    || self.omit_error_codes
+                    || self.omit_correlation_ids
+                {
                     return self.replan();
                 }
                 self.accept_plan(prepared.plan);
@@ -154,7 +168,7 @@ impl Panel {
                 self.generated = Some(report);
                 self.focus = 0;
                 if save {
-                    self.save(workspace);
+                    self.save(workspace, false);
                 }
                 if email && self.files_match {
                     self.email(workspace, |uri| Some(open(uri)));
@@ -191,6 +205,20 @@ impl Panel {
         self.note = crate::sanitize::safe_line(message);
     }
 
+    fn instructions(&self) -> String {
+        let mut parts = Vec::new();
+        if self.omit_timeline {
+            parts.push("omit timeline");
+        }
+        if self.omit_error_codes {
+            parts.push("omit error codes");
+        }
+        if self.omit_correlation_ids {
+            parts.push("omit correlation ids");
+        }
+        parts.join(", ")
+    }
+
     fn replan(&mut self) -> Option<Action> {
         let (busy, action) = match self.draft.clone() {
             Some(draft) => (
@@ -199,7 +227,7 @@ impl Panel {
                     draft,
                     redact: self.redact,
                     include_conversation: self.include_conversation,
-                    instructions: String::new(),
+                    instructions: self.instructions(),
                 },
             ),
             None => (Busy::Prepare, Action::Prepare(self.target.clone()?)),
@@ -345,6 +373,9 @@ impl Panel {
                             Some(
                                 DraftControl::Redact
                                     | DraftControl::Conversation
+                                    | DraftControl::OmitTimeline
+                                    | DraftControl::OmitErrorCodes
+                                    | DraftControl::OmitCorrelationIds
                                     | DraftControl::Scope(_)
                             )
                         )) =>
@@ -361,6 +392,18 @@ impl Panel {
                         self.include_conversation.toggle();
                         return self.replan().map_or(Input::None, Input::Send);
                     }
+                    OmitTimeline => {
+                        self.omit_timeline.toggle();
+                        return self.replan().map_or(Input::None, Input::Send);
+                    }
+                    OmitErrorCodes => {
+                        self.omit_error_codes.toggle();
+                        return self.replan().map_or(Input::None, Input::Send);
+                    }
+                    OmitCorrelationIds => {
+                        self.omit_correlation_ids.toggle();
+                        return self.replan().map_or(Input::None, Input::Send);
+                    }
                     Scope(scope) => self.scope = scope,
                     GenerateSave | GenerateEmail if self.plan.is_none() => {
                         return self.replan().map_or(Input::None, Input::Send);
@@ -368,7 +411,7 @@ impl Panel {
                     GenerateSave | GenerateEmail => {
                         if let Some(draft) = self.draft.clone() {
                             self.email_pending = matches!(control, DraftControl::GenerateEmail);
-                            self.save_pending = true;
+                            self.save_pending = matches!(control, DraftControl::GenerateSave);
                             self.busy = Some(Busy::Generate);
                             self.planned_files = self.plan.take().and_then(|plan| plan.files);
                             self.note.clear();
@@ -413,7 +456,7 @@ impl Panel {
         match control {
             Save => {
                 if self.saved.is_none() {
-                    self.save(workspace);
+                    self.save(workspace, true);
                 }
             }
             Preview => self.preview(),
@@ -455,25 +498,27 @@ impl Panel {
         Input::None
     }
 
-    fn save(&mut self, workspace: &Path) {
-        self.note = match self
+    fn save(&mut self, workspace: &Path, clear_note: bool) {
+        let result = self
             .generated
             .as_ref()
             .expect("generated report")
             .zip_bytes()
-            .and_then(|bytes| save_zip(workspace, &bytes))
-        {
+            .and_then(|bytes| save_zip(workspace, &bytes));
+        match result {
             Ok(path) => {
                 self.saved = Some(path);
-                String::new()
+                if clear_note {
+                    self.note.clear();
+                }
             }
-            Err(error) => format!("{} {error}", t("Could not save ZIP")),
-        };
+            Err(error) => self.note = format!("{} {error}", t("Could not save ZIP")),
+        }
     }
 
     fn email(&mut self, workspace: &Path, open: impl FnOnce(&str) -> Option<bool>) {
         if self.saved.is_none() {
-            self.save(workspace);
+            self.save(workspace, true);
         }
         let Some(path) = &self.saved else {
             return;
@@ -528,18 +573,26 @@ impl Panel {
         if self.target.is_none() {
             return vec![Cancel];
         }
-        let mut controls = vec![Preview, Redact];
+        let mut controls = vec![
+            Preview,
+            Redact,
+            OmitTimeline,
+            OmitErrorCodes,
+            OmitCorrelationIds,
+        ];
         if matches!(&self.target, Some(Target::Session(_))) {
             controls.push(Conversation);
         }
         controls.extend([
-            Header("Choose what to share. Nothing leaves this computer automatically."),
+            Header("Email purpose · affects the email text only, not the saved ZIP"),
             Scope(MailScope::ReportOnly),
             Scope(MailScope::InternalRegression),
             GenerateSave,
-            GenerateEmail,
-            Cancel,
         ]);
+        if self.plan.is_some() {
+            controls.push(GenerateEmail);
+        }
+        controls.push(Cancel);
         controls
     }
 
@@ -567,12 +620,21 @@ impl Panel {
                     Preview => t("Preview unavailable"),
                     Redact if self.redact => t("[x] Sensitive values are redacted"),
                     Redact => t("[ ] Sensitive values are not redacted"),
+                    OmitTimeline if self.omit_timeline => t("[x] Omit recent activity"),
+                    OmitTimeline => t("[ ] Omit recent activity"),
+                    OmitErrorCodes if self.omit_error_codes => t("[x] Omit error codes"),
+                    OmitErrorCodes => t("[ ] Omit error codes"),
+                    OmitCorrelationIds if self.omit_correlation_ids => {
+                        t("[x] Omit correlation IDs")
+                    }
+                    OmitCorrelationIds => t("[ ] Omit correlation IDs"),
+                    Conversation if self.include_conversation && self.redact => {
+                        t("[x] Include chat context (redacted)")
+                    }
                     Conversation if self.include_conversation => {
-                        t("[x] Include chat context (also redacted)")
+                        t("[x] Include chat context (not redacted)")
                     }
-                    Conversation => {
-                        t("[ ] Include chat context (without it the team may be unable to debug)")
-                    }
+                    Conversation => t("[ ] Include chat context"),
                     Scope(MailScope::ReportOnly) => match self.scope {
                         MailScope::ReportOnly => t("(o) Investigation only"),
                         MailScope::InternalRegression => t("( ) Investigation only"),
@@ -584,8 +646,10 @@ impl Panel {
                         }
                     },
                     Header(label) => t(label),
-                    GenerateSave => t("Generate report and save it locally"),
-                    GenerateEmail => t("Generate report and email it to the Dim team"),
+                    GenerateSave if self.plan.is_some() => t("Generate report and save it locally"),
+                    GenerateSave if self.draft.is_some() => t("Refresh report plan"),
+                    GenerateSave => t("Prepare report again"),
+                    GenerateEmail => t("Generate report, save it, and open an email draft"),
                     Cancel if self.target.is_none() => t("Close"),
                     Cancel => t("Cancel"),
                 })
@@ -727,21 +791,21 @@ impl Panel {
         } else {
             let mut body = match &self.target {
                 Some(Target::Session(_)) if !self.include_conversation => {
+                    let includes = t(
+                        "Includes app version, system info, and session diagnostics; recent activity is included when available.",
+                    );
+                    let consequence = t(
+                        "No chat text is included; without it the team may be unable to debug the bug.",
+                    );
                     if self.expired && self.busy.is_none() {
                         format!(
-                            "{}\n{}\n",
+                            "{}\n{}\n{}\n",
                             t("The report preview expired. Prepare it again."),
-                            t(
-                                "Includes app version, system info, and error details. No chat text."
-                            )
+                            includes,
+                            consequence
                         )
                     } else {
-                        format!(
-                            "{}\n",
-                            t(
-                                "Includes app version, system info, and error details. No chat text."
-                            )
-                        )
+                        format!("{includes}\n{consequence}\n")
                     }
                 }
                 Some(Target::Session(_)) => {
@@ -753,7 +817,7 @@ impl Panel {
                             "Includes recent chat messages. Obvious secrets are removed; review before sharing.",
                         ),
                         Some(_) => t(
-                            "Includes your recent chat messages without removing secrets. Review before sharing.",
+                            "Includes recent chat messages. Common credentials are still removed; other sensitive text stays. Review before sharing.",
                         ),
                         None if self.expired && self.busy.is_none() => {
                             t("The report preview expired. Prepare it again.")
@@ -769,7 +833,7 @@ impl Panel {
                 }
                 Some(Target::Error(_)) => {
                     let text = t(
-                        "Includes app version, system info, provider errors, and recent activity. No chat text.",
+                        "Includes app version, system info, and provider error details. No chat text.",
                     );
                     if self.expired && self.busy.is_none() {
                         format!(

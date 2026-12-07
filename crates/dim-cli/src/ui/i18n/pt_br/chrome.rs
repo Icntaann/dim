@@ -890,26 +890,32 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline omitted" => "Evidências · Linha do tempo omitida",
         "Evidence · Timeline read failed" => "Evidências · Falha ao ler a linha do tempo",
         "Evidence · Timeline unavailable" => "Evidências · Linha do tempo indisponível",
-        "Choose what to share. Nothing leaves this computer automatically." => {
-            "Escolha o que compartilhar. Nada sai deste computador automaticamente."
+        "Email purpose · affects the email text only, not the saved ZIP" => {
+            "Finalidade do e-mail · afeta apenas o texto do e-mail, não o ZIP salvo"
         }
         "[x] Sensitive values are redacted" => "[x] Os valores sensíveis estão ocultos",
         "[ ] Sensitive values are not redacted" => "[ ] Os valores sensíveis não estão ocultos",
-        "[x] Include chat context (also redacted)" => {
-            "[x] Incluir contexto do chat (também é ocultado)"
-        }
-        "[ ] Include chat context (without it the team may be unable to debug)" => {
-            "[ ] Incluir contexto do chat (sem ele o bug pode ficar sem diagnóstico)"
-        }
+        "[x] Include chat context (redacted)" => "[x] Incluir contexto do chat (ocultado)",
+        "[x] Include chat context (not redacted)" => "[x] Incluir contexto do chat (não ocultado)",
+        "[ ] Include chat context" => "[ ] Incluir contexto do chat",
+        "[x] Omit recent activity" => "[x] Omitir atividade recente",
+        "[ ] Omit recent activity" => "[ ] Omitir atividade recente",
+        "[x] Omit error codes" => "[x] Omitir códigos de erro",
+        "[ ] Omit error codes" => "[ ] Omitir códigos de erro",
+        "[x] Omit correlation IDs" => "[x] Omitir IDs de correlação",
+        "[ ] Omit correlation IDs" => "[ ] Omitir IDs de correlação",
         "Generate report and save it locally" => "Gerar o relatório e salvá-lo localmente",
-        "Generate report and email it to the Dim team" => {
-            "Gerar o relatório e enviá-lo por e-mail à equipe Dim"
+        "Generate report, save it, and open an email draft" => {
+            "Gerar o relatório, salvá-lo e abrir um rascunho de e-mail"
         }
-        "Includes app version, system info, and error details. No chat text." => {
-            "Inclui a versão do app, informações do sistema e detalhes do erro. Sem texto de chat."
+        "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
+            "Inclui versão do app, sistema, diagnósticos da sessão e atividade recente quando disponível."
         }
-        "Includes app version, system info, provider errors, and recent activity. No chat text." => {
-            "Inclui versão do app, sistema, erros do provedor e atividade recente. Sem texto de chat."
+        "Includes app version, system info, and provider error details. No chat text." => {
+            "Inclui versão do app, sistema e detalhes de erro do provedor. Sem texto de chat."
+        }
+        "No chat text is included; without it the team may be unable to debug the bug." => {
+            "Nenhum texto de chat é incluído; sem ele a equipe pode não conseguir diagnosticar o erro."
         }
         "Built on your computer. Nothing is sent until you choose to share it." => {
             "Gerado no seu computador. Nada é enviado até você escolher compartilhar."
@@ -917,8 +923,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
             "Inclui mensagens recentes do chat. Segredos evidentes são ocultados; revise antes de compartilhar."
         }
-        "Includes your recent chat messages without removing secrets. Review before sharing." => {
-            "Inclui mensagens recentes do chat sem ocultar segredos. Revise antes de compartilhar."
+        "Includes recent chat messages. Common credentials are still removed; other sensitive text stays. Review before sharing." => {
+            "Inclui mensagens recentes do chat. Credenciais comuns ainda são removidas; o restante do texto sensível permanece. Revise antes de compartilhar."
         }
         "Review the preview before sharing: chat messages may contain sensitive information." => {
             "Revise a prévia antes de compartilhar: o chat pode conter informações sensíveis."

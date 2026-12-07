@@ -900,26 +900,36 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline omitted" => "Belege · Zeitleiste ausgelassen",
         "Evidence · Timeline read failed" => "Belege · Zeitleiste nicht lesbar",
         "Evidence · Timeline unavailable" => "Belege · Zeitleiste nicht verfügbar",
-        "Choose what to share. Nothing leaves this computer automatically." => {
-            "Wählen Sie, was geteilt wird. Nichts verlässt diesen Rechner automatisch."
+        "[x] Sensitive values are redacted" => "[x] Sensible Werte sind geschwärzt",
+        "[ ] Sensitive values are not redacted" => "[ ] Sensible Werte sind nicht geschwärzt",
+        "Email purpose · affects the email text only, not the saved ZIP" => {
+            "E-Mail-Zweck · betrifft nur den E-Mail-Text, nicht die gespeicherte ZIP"
         }
         "[x] Sensitive values are redacted" => "[x] Sensible Werte sind geschwärzt",
         "[ ] Sensitive values are not redacted" => "[ ] Sensible Werte sind nicht geschwärzt",
-        "[x] Include chat context (also redacted)" => {
-            "[x] Chat-Kontext einschließen (wird ebenfalls geschwärzt)"
+        "[x] Include chat context (redacted)" => "[x] Chat-Kontext einschließen (geschwärzt)",
+        "[x] Include chat context (not redacted)" => {
+            "[x] Chat-Kontext einschließen (nicht geschwärzt)"
         }
-        "[ ] Include chat context (without it the team may be unable to debug)" => {
-            "[ ] Chat-Kontext einschließen (ohne ihn ist eine Analyse womöglich nicht möglich)"
-        }
+        "[ ] Include chat context" => "[ ] Chat-Kontext einschließen",
+        "[x] Omit recent activity" => "[x] Letzte Aktivität weglassen",
+        "[ ] Omit recent activity" => "[ ] Letzte Aktivität weglassen",
+        "[x] Omit error codes" => "[x] Fehlercodes weglassen",
+        "[ ] Omit error codes" => "[ ] Fehlercodes weglassen",
+        "[x] Omit correlation IDs" => "[x] Korrelations-IDs weglassen",
+        "[ ] Omit correlation IDs" => "[ ] Korrelations-IDs weglassen",
         "Generate report and save it locally" => "Bericht erstellen und lokal speichern",
-        "Generate report and email it to the Dim team" => {
-            "Bericht erstellen und an das Dim-Team mailen"
+        "Generate report, save it, and open an email draft" => {
+            "Bericht erstellen, speichern und einen E-Mail-Entwurf öffnen"
         }
-        "Includes app version, system info, and error details. No chat text." => {
-            "Enthält App-Version, Systeminfos und Fehlerdetails. Kein Chattext."
+        "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
+            "Enthält App-Version, Systeminfos und Sitzungsdiagnosen; letzte Aktivität, wenn verfügbar."
         }
-        "Includes app version, system info, provider errors, and recent activity. No chat text." => {
-            "Enthält App-Version, Systeminfos, Anbieterfehler und letzte Aktivität. Kein Chattext."
+        "Includes app version, system info, and provider error details. No chat text." => {
+            "Enthält App-Version, Systeminfos und Anbieter-Fehlerdetails. Kein Chattext."
+        }
+        "No chat text is included; without it the team may be unable to debug the bug." => {
+            "Kein Chattext enthalten; ohne ihn kann das Team den Fehler womöglich nicht analysieren."
         }
         "Built on your computer. Nothing is sent until you choose to share it." => {
             "Auf Ihrem Rechner erstellt. Nichts wird gesendet, bis Sie es teilen."
@@ -927,8 +937,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
             "Enthält letzte Chatnachrichten. Offensichtliche Geheimnisse werden entfernt; vor dem Teilen prüfen."
         }
-        "Includes your recent chat messages without removing secrets. Review before sharing." => {
-            "Enthält letzte Chatnachrichten ohne Geheimnisse zu entfernen. Vor dem Teilen prüfen."
+        "Includes recent chat messages. Common credentials are still removed; other sensitive text stays. Review before sharing." => {
+            "Enthält letzte Chatnachrichten. Gängige Zugangsdaten werden weiterhin entfernt; anderer sensibler Text bleibt. Vor dem Teilen prüfen."
         }
         "Review the preview before sharing: chat messages may contain sensitive information." => {
             "Prüfen Sie die Vorschau vor dem Teilen: Chat kann Sensibles enthalten."

@@ -856,26 +856,32 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline omitted" => "証拠 · タイムラインを省略",
         "Evidence · Timeline read failed" => "証拠 · タイムラインを読み取れません",
         "Evidence · Timeline unavailable" => "証拠 · タイムラインは利用できません",
-        "Choose what to share. Nothing leaves this computer automatically." => {
-            "共有する内容を選択してください。共有するまで、何も送信されません。"
+        "Email purpose · affects the email text only, not the saved ZIP" => {
+            "メールの用途 · 保存された ZIP ではなくメール文にのみ反映されます"
         }
         "[x] Sensitive values are redacted" => "[x] 機密値は秘匿済みです",
         "[ ] Sensitive values are not redacted" => "[ ] 機密値は秘匿されていません",
-        "[x] Include chat context (also redacted)" => {
-            "[x] チャットの文脈を含める（同じく秘匿されます）"
-        }
-        "[ ] Include chat context (without it the team may be unable to debug)" => {
-            "[ ] チャットの文脈を含める（含めないと原因を特定できない可能性があります）"
-        }
+        "[x] Include chat context (redacted)" => "[x] チャットの文脈を含める（秘匿済み）",
+        "[x] Include chat context (not redacted)" => "[x] チャットの文脈を含める（未秘匿）",
+        "[ ] Include chat context" => "[ ] チャットの文脈を含める",
+        "[x] Omit recent activity" => "[x] 最近のアクティビティを省く",
+        "[ ] Omit recent activity" => "[ ] 最近のアクティビティを省く",
+        "[x] Omit error codes" => "[x] エラーコードを省く",
+        "[ ] Omit error codes" => "[ ] エラーコードを省く",
+        "[x] Omit correlation IDs" => "[x] 相関 ID を省く",
+        "[ ] Omit correlation IDs" => "[ ] 相関 ID を省く",
         "Generate report and save it locally" => "レポートを生成してローカルに保存",
-        "Generate report and email it to the Dim team" => {
-            "レポートを生成して Dim チームにメールで送信"
+        "Generate report, save it, and open an email draft" => {
+            "レポートを生成して保存し、メール下書きを開く"
         }
-        "Includes app version, system info, and error details. No chat text." => {
-            "アプリのバージョン、システム情報、エラー詳細を含みます。チャット文は含みません。"
+        "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
+            "アプリのバージョン、システム情報、セッション診断を含みます。最近のアクティビティは取得できた場合に含まれます。"
         }
-        "Includes app version, system info, provider errors, and recent activity. No chat text." => {
-            "アプリのバージョン、システム情報、プロバイダーのエラー、最近のアクティビティを含みます。チャット文は含みません。"
+        "Includes app version, system info, and provider error details. No chat text." => {
+            "アプリのバージョン、システム情報、プロバイダーのエラー詳細を含みます。チャット文は含みません。"
+        }
+        "No chat text is included; without it the team may be unable to debug the bug." => {
+            "チャット文は含みません。含めない場合、チームが原因を特定できない可能性があります。"
         }
         "Built on your computer. Nothing is sent until you choose to share it." => {
             "このコンピューター上で生成されます。共有を選ぶまで、何も送信されません。"
@@ -883,8 +889,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
             "最近のチャットメッセージを含みます。明らかな機密情報は秘匿されます。共有前に確認してください。"
         }
-        "Includes your recent chat messages without removing secrets. Review before sharing." => {
-            "最近のチャットメッセージを機密情報を秘匿せずに含みます。共有前に確認してください。"
+        "Includes recent chat messages. Common credentials are still removed; other sensitive text stays. Review before sharing." => {
+            "最近のチャットメッセージを含みます。一般的な資格情報は引き続き除去されますが、その他の機密情報は残ります。共有前に確認してください。"
         }
         "Review the preview before sharing: chat messages may contain sensitive information." => {
             "共有前にプレビューを確認してください。チャット文に機密情報が含まれる可能性があります。"

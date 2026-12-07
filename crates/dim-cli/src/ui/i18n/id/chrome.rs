@@ -874,24 +874,34 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline omitted" => "Bukti · Linimasa dihilangkan",
         "Evidence · Timeline read failed" => "Bukti · Gagal membaca linimasa",
         "Evidence · Timeline unavailable" => "Bukti · Linimasa tidak tersedia",
-        "Choose what to share. Nothing leaves this computer automatically." => {
-            "Pilih yang ingin dibagikan. Tidak ada yang otomatis keluar dari komputer ini."
+        "Email purpose · affects the email text only, not the saved ZIP" => {
+            "Tujuan email · hanya memengaruhi teks email, bukan ZIP yang disimpan"
         }
         "[x] Sensitive values are redacted" => "[x] Nilai sensitif telah disamarkan",
         "[ ] Sensitive values are not redacted" => "[ ] Nilai sensitif tidak disamarkan",
-        "[x] Include chat context (also redacted)" => {
-            "[x] Sertakan konteks obrolan (juga disamarkan)"
+        "[x] Include chat context (redacted)" => "[x] Sertakan konteks obrolan (disamarkan)",
+        "[x] Include chat context (not redacted)" => {
+            "[x] Sertakan konteks obrolan (tidak disamarkan)"
         }
-        "[ ] Include chat context (without it the team may be unable to debug)" => {
-            "[ ] Sertakan konteks obrolan (tanpanya bug mungkin sulit dianalisis)"
-        }
+        "[ ] Include chat context" => "[ ] Sertakan konteks obrolan",
+        "[x] Omit recent activity" => "[x] Tanpa aktivitas terbaru",
+        "[ ] Omit recent activity" => "[ ] Tanpa aktivitas terbaru",
+        "[x] Omit error codes" => "[x] Tanpa kode galat",
+        "[ ] Omit error codes" => "[ ] Tanpa kode galat",
+        "[x] Omit correlation IDs" => "[x] Tanpa ID korelasi",
+        "[ ] Omit correlation IDs" => "[ ] Tanpa ID korelasi",
         "Generate report and save it locally" => "Buat laporan dan simpan secara lokal",
-        "Generate report and email it to the Dim team" => "Buat laporan dan kirim email ke tim Dim",
-        "Includes app version, system info, and error details. No chat text." => {
-            "Berisi versi aplikasi, info sistem, dan detail error. Tanpa teks obrolan."
+        "Generate report, save it, and open an email draft" => {
+            "Buat laporan, simpan, dan buka draf email"
         }
-        "Includes app version, system info, provider errors, and recent activity. No chat text." => {
-            "Berisi versi aplikasi, info sistem, error penyedia, dan aktivitas terbaru. Tanpa obrolan."
+        "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
+            "Berisi versi aplikasi, info sistem, diagnostik sesi, dan aktivitas terbaru jika tersedia."
+        }
+        "Includes app version, system info, and provider error details. No chat text." => {
+            "Berisi versi aplikasi, info sistem, dan detail galat penyedia. Tanpa teks obrolan."
+        }
+        "No chat text is included; without it the team may be unable to debug the bug." => {
+            "Tidak ada teks obrolan; tanpanya tim mungkin tidak bisa menganalisis galatnya."
         }
         "Built on your computer. Nothing is sent until you choose to share it." => {
             "Dibuat di komputer Anda. Tidak ada yang dikirim sampai Anda membagikannya."
@@ -899,8 +909,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
             "Berisi pesan obrolan terbaru. Rahasia yang jelas disamarkan; periksa sebelum membagikan."
         }
-        "Includes your recent chat messages without removing secrets. Review before sharing." => {
-            "Berisi pesan obrolan terbaru tanpa menyamarkan rahasia. Periksa sebelum membagikan."
+        "Includes recent chat messages. Common credentials are still removed; other sensitive text stays. Review before sharing." => {
+            "Berisi pesan obrolan terbaru. Kredensial umum tetap dihapus; teks sensitif lainnya tetap ada. Periksa sebelum membagikan."
         }
         "Review the preview before sharing: chat messages may contain sensitive information." => {
             "Periksa pratinjau sebelum membagikan: obrolan mungkin berisi informasi sensitif."
