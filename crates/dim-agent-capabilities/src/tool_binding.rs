@@ -500,16 +500,12 @@ impl ToolBinding {
     /// The cache is replaced, never merged: the chain is the only source, so a
     /// restart cannot let a source that reconnected first take an identity the
     /// branch's history already named. Called at branch opening, after an
-    /// adoption commits, and before each request binds its declarations, so a
-    /// request never reads a cache an earlier observation left behind. Reads
+    /// adoption commits. Reads
     /// the `name`, MCP metadata and `tool_sources` of `settings`: the same
     /// event carries the source keys the declarations came from, so an old
     /// declaration minted a former spelling resolves to the holder and the
     /// readable name it answers to now.
-    pub(crate) async fn restore_origins(
-        &self,
-        timeline: &Timeline,
-    ) -> dim_agent_runtime::Result<()> {
+    async fn restore_origins(&self, timeline: &Timeline) -> dim_agent_runtime::Result<()> {
         let mut after = None;
         let mut origins = Vec::new();
         let mut recorded: HashSet<(String, String)> = HashSet::new();
