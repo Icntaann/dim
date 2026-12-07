@@ -1251,6 +1251,7 @@ async fn rebuild(owner: &ToolExecutor, timeline: &Timeline) -> dim_agent_runtime
         } else {
             BTreeMap::new()
         };
+        let mut tags = Vec::with_capacity(batch.calls.len());
         let results = batch
             .calls
             .into_iter()
@@ -1268,15 +1269,17 @@ async fn rebuild(owner: &ToolExecutor, timeline: &Timeline) -> dim_agent_runtime
                 if !effects.is_empty() {
                     result.effects = Some(effects);
                 }
+                tags.push(SettlementDisposition::Reload.tag(&call_id));
                 ToolCallResult { call_id, result }
             })
             .collect();
-        let event = EventDraft::from(EventKind::ToolResult(ToolResultData {
+        let mut event = EventDraft::from(EventKind::ToolResult(ToolResultData {
             turn_id: batch.turn_id,
             request_id: batch.request_id,
             call_event_id: Some(batch.call_event_id),
             results,
         }));
+        event.tags = Some(tags);
         let event = match batch.parent_call_id {
             Some(parent_call_id) => event.with_parent_call_id(parent_call_id),
             None => event,
