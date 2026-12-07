@@ -176,6 +176,8 @@ credential it can copy.
   declaration text keep their owners. `EnvironmentSettings` owns the snapshot and delivers the two
   switches only.
 - No backend changes. Windows keeps failing as `isolation_unavailable` under Sandbox.
+- The sandbox's own temporary directory is decided separately
+  ([029](029-sandbox-temporary-directory.md)); this decision grants no writable path.
 
 ## Non-goals
 
