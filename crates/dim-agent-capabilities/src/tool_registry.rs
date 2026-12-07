@@ -382,6 +382,30 @@ pub struct ToolRegistry {
     sources: Mutex<Sources>,
     state: watch::Sender<ToolSourcesState>,
 }
+
+#[cfg(test)]
+impl ToolRegistry {
+    /// An empty registry, so a unit test of a consumer of its identity views
+    /// runs without a Session. Test builds only.
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            host: Vec::new(),
+            configured: None,
+            excluded: HashSet::new(),
+            tools: Arc::default(),
+            providers: Arc::default(),
+            offered: Mutex::default(),
+            missing: Mutex::default(),
+            mode: Mutex::new(ToolMode::Normal),
+            mode_update: tokio::sync::Mutex::new(()),
+            session_id: "test".into(),
+            config: Arc::new(SessionConfig::default()),
+            refreshing: Mutex::default(),
+            sources: Mutex::default(),
+            state: watch::Sender::new(ToolSourcesState::default()),
+        }
+    }
+}
 impl ToolRegistry {
     /// Registers `tool` under its name on behalf of the part that owns
     /// `ctx`, until that part unloads. It is offered from the next read when

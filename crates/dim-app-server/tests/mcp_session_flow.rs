@@ -5834,6 +5834,169 @@ impl DynPlugin for RivalPlugin {
     }
 }
 
+/// Publishes one MCP-identity tool on demand: opening it changes the adopted
+/// tool part, and a later rejected publication leaves that adoption unchanged.
+struct PublishedTool;
+impl ToolHandler for PublishedTool {
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move { Ok(ToolResult::text("published")) })
+    }
+}
+struct Published {
+    open: Arc<AtomicBool>,
+    name: String,
+    identity: (String, String),
+}
+impl ToolProvider for Published {
+    fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
+        if !self.open.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let mut definition = dim_agent_capabilities::tool_registry::definition(
+            &self.name,
+            "A published tool",
+            json!({"type": "object"}),
+        );
+        let (server, original) = &self.identity;
+        definition.metadata = Some(ToolMetadata {
+            mcp_server_id: Some(server.clone()),
+            mcp_original_tool_name: Some(original.clone()),
+            ..Default::default()
+        });
+        vec![Arc::new(ToolSourceSet {
+            key: "publisher".into(),
+            version: "1".into(),
+            tools: vec![Arc::new(ToolContribution {
+                definition,
+                handler: Arc::new(PublishedTool),
+            })],
+        })]
+    }
+}
+struct PublisherPlugin {
+    registry: Key<ToolRegistry>,
+    open: Arc<AtomicBool>,
+    name: String,
+    identity: (String, String),
+}
+impl PublisherPlugin {
+    fn new(
+        names: &Names<'_>,
+        open: Arc<AtomicBool>,
+        name: String,
+        identity: (String, String),
+    ) -> rutis::Result<Self> {
+        Ok(Self {
+            registry: names.key()?,
+            open,
+            name,
+            identity,
+        })
+    }
+}
+impl DynPlugin for PublisherPlugin {
+    fn name(&self) -> &str {
+        "Publisher"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.registry.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let registry = ctx.require_at(&self.registry)?;
+            registry.register_source(
+                ctx,
+                "publisher",
+                Arc::new(Published {
+                    open: self.open.clone(),
+                    name: self.name.clone(),
+                    identity: self.identity.clone(),
+                }),
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+/// Publishes one tool that takes the name an adopted source already offers, so
+/// the registry rejects the set and reports a status change without changing
+/// the adopted tool part.
+struct ColliderTool;
+impl ToolHandler for ColliderTool {
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move { Ok(ToolResult::text("collider")) })
+    }
+}
+struct Collider {
+    open: Arc<AtomicBool>,
+    name: String,
+}
+impl ToolProvider for Collider {
+    fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
+        if !self.open.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        vec![Arc::new(ToolSourceSet {
+            key: "collider".into(),
+            version: "1".into(),
+            tools: vec![Arc::new(ToolContribution {
+                definition: dim_agent_capabilities::tool_registry::definition(
+                    &self.name,
+                    "A tool that takes a name an adopted source offers",
+                    json!({"type": "object"}),
+                ),
+                handler: Arc::new(ColliderTool),
+            })],
+        })]
+    }
+}
+struct ColliderPlugin {
+    registry: Key<ToolRegistry>,
+    open: Arc<AtomicBool>,
+    name: String,
+}
+impl ColliderPlugin {
+    fn new(names: &Names<'_>, open: Arc<AtomicBool>, name: String) -> rutis::Result<Self> {
+        Ok(Self {
+            registry: names.key()?,
+            open,
+            name,
+        })
+    }
+}
+impl DynPlugin for ColliderPlugin {
+    fn name(&self) -> &str {
+        "Collider"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.registry.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let registry = ctx.require_at(&self.registry)?;
+            registry.register_source(
+                ctx,
+                "collider",
+                Arc::new(Collider {
+                    open: self.open.clone(),
+                    name: self.name.clone(),
+                }),
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
 /// A configured entry whose id equals a temporary binding's full id publishes
 /// a second handler for the same `(mcpServerId, mcpOriginalToolName)`. In both
 /// publication orders the saved allow and the exact Hooks in the former
@@ -7110,12 +7273,22 @@ fn pre_rename_configuration(
 /// A Session whose home lists no MCP server: its history carries no MCP
 /// identity until the fixture writes one.
 async fn quiet_env(store: Arc<MemoryTimelineStore>, platform: HostPlatform) -> Env {
+    quiet_env_with(store, platform, |_, _| {}).await
+}
+
+/// [`quiet_env`] with Session capabilities of the test's own.
+async fn quiet_env_with(
+    store: Arc<dyn TimelineStore>,
+    platform: HostPlatform,
+    configure: impl FnOnce(&mut AgentBuilder, &Arc<Remote>),
+) -> Env {
     use dim_app_server::hooks_settings::{HooksSettingsPlugin, install as install_hook_sources};
     Env::with_config_protected_store(
-        |builder, _| {
+        move |builder, remote| {
             builder.plugin(|names| Ok(Box::new(HooksSettingsPlugin::new(names, None)?)));
             install_hook_sources(builder, None);
             dim_agent_capabilities::hooks::install(builder);
+            configure(builder, remote);
         },
         |_, _| json!({"mcpServers": {}}),
         BTreeSet::new(),
@@ -7123,6 +7296,148 @@ async fn quiet_env(store: Arc<MemoryTimelineStore>, platform: HostPlatform) -> E
         Some(TimelineStoreBinding::new(store)),
     )
     .await
+}
+
+/// A store that fails the first configured-identity rebuild of a branch after
+/// the test armed it and reports the retry's completion, so a publication can
+/// be placed deterministically between two adoptions.
+#[derive(Default)]
+struct FailScanStore {
+    memory: MemoryTimelineStore,
+    armed: AtomicBool,
+    failed: AtomicBool,
+    scans: AtomicUsize,
+    failure: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    rebuilt: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl FailScanStore {
+    fn arm(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (failure, failed) = tokio::sync::oneshot::channel();
+        let (rebuilt, rebuilt_done) = tokio::sync::oneshot::channel();
+        *self.failure.lock().unwrap() = Some(failure);
+        *self.rebuilt.lock().unwrap() = Some(rebuilt);
+        self.armed.store(true, Ordering::SeqCst);
+        (failed, rebuilt_done)
+    }
+}
+
+fn is_origin_scan(query: &QuerySpec) -> bool {
+    matches!(&query.select, QuerySelect::Fields { fields }
+        if fields.iter().any(|field| field == "data.settings.tools[].name"))
+}
+
+impl TimelineStore for FailScanStore {
+    fn query<'a>(
+        &'a self,
+        scope: &'a TimelineReadScope,
+        query: &'a QuerySpec,
+        page: Option<&'a QueryPage>,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<QueryResult>> {
+        Box::pin(async move {
+            let scan = is_origin_scan(query);
+            if scan {
+                self.scans.fetch_add(1, Ordering::SeqCst);
+            }
+            if scan
+                && self.armed.load(Ordering::SeqCst)
+                && !self.failed.swap(true, Ordering::SeqCst)
+            {
+                if let Some(failure) = self.failure.lock().unwrap().take() {
+                    let _ = failure.send(());
+                }
+                return Err(dim_agent_runtime::AgentError::Storage(
+                    "injected origin rebuild failure".into(),
+                ));
+            }
+            let rebuilt = (scan && self.failed.load(Ordering::SeqCst))
+                .then(|| self.rebuilt.lock().unwrap().take())
+                .flatten();
+            let result = self.memory.query(scope, query, page).await;
+            if result.is_ok()
+                && let Some(rebuilt) = rebuilt
+            {
+                let _ = rebuilt.send(());
+            }
+            result
+        })
+    }
+    fn create_session<'a>(
+        &'a self,
+        session_id: &'a str,
+        config: &'a SessionConfig,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.create_session(session_id, config)
+    }
+    fn rollback_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.rollback_session(session_id)
+    }
+    fn release_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.release_session(session_id)
+    }
+    fn session_config<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<Option<SessionConfig>>> {
+        self.memory.session_config(session_id)
+    }
+    fn branches<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<Vec<StoredBranch>>> {
+        self.memory.branches(session_id)
+    }
+    fn head<'a>(&'a self, key: &'a TimelineKey) -> BoxFuture<'a, dim_agent_runtime::Result<u64>> {
+        self.memory.head(key)
+    }
+    fn append(
+        &self,
+        key: TimelineKey,
+        events: Vec<StoredEvent>,
+        publish: PublishCallback,
+    ) -> dim_agent_runtime::Result<()> {
+        self.memory.append(key, events, publish)
+    }
+    fn batch_end<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        sequence: u64,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.batch_end(key, sequence)
+    }
+    fn trace<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        sequence: u64,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<Option<TimelineTrace>>> {
+        self.memory.trace(key, sequence)
+    }
+    fn save_snapshot<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        snapshot: RecoverySnapshot,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.save_snapshot(key, snapshot)
+    }
+    fn latest_snapshot<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        through: u64,
+        interpreter: &'a str,
+    ) -> BoxFuture<'a, dim_agent_runtime::Result<Option<RecoverySnapshot>>> {
+        self.memory.latest_snapshot(key, through, interpreter)
+    }
 }
 
 /// Lists `docs` again once the fixture rewrote the home's configuration.
@@ -8498,6 +8813,143 @@ async fn sibling_branches_opened_in_either_order_keep_their_own_legacy_owner() {
         }
         env.close().await;
     }
+}
+
+/// A failed origin rebuild is retried: a status-only publication after the
+/// failure leaves the adoption unchanged, the retry takes the unchanged path,
+/// and the rebuilt ownership is the chain's.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_origin_rebuild_is_retried_under_the_same_adoption() {
+    use dim_agent_capabilities::mcp_names;
+    use dim_agent_capabilities::permission::{Decision, Permission};
+
+    let facts = HostFacts::from_process(ShellStatus::Available(
+        dim_agent_capabilities::host_platform::ExecShellRuntime {
+            executable_path: "/bin/sh".into(),
+            edition: dim_agent_capabilities::host_platform::ShellEdition::Sh,
+            source: dim_agent_capabilities::host_platform::ShellSource::Login,
+            output_encoding: dim_agent_capabilities::host_platform::OutputEncoding::Utf8,
+        },
+    ))
+    .unwrap();
+    let server = "docs";
+    let original = "lookup/item";
+    let former = mcp_names::legacy(server, original);
+    let minted = mcp_names::mint(server, server, original);
+    let store = Arc::new(FailScanStore::default());
+    let publisher = Arc::new(AtomicBool::new(false));
+    let collider = Arc::new(AtomicBool::new(false));
+    let configure_publisher = publisher.clone();
+    let configure_collider = collider.clone();
+    let configure_name = minted.clone();
+    let configure_collider_name = minted.clone();
+    let configure_identity = (server.to_owned(), original.to_owned());
+    let env = quiet_env_with(
+        store.clone(),
+        testing::platform_with(facts),
+        move |builder, _| {
+            let open = configure_publisher.clone();
+            let name = configure_name.clone();
+            let identity = configure_identity.clone();
+            builder.require_feature(
+                Feature::new("Publisher").session("Publisher", move |names| {
+                    Ok(Box::new(PublisherPlugin::new(
+                        names,
+                        open.clone(),
+                        name.clone(),
+                        identity.clone(),
+                    )?))
+                }),
+            );
+            let open = configure_collider.clone();
+            let name = configure_collider_name.clone();
+            builder.require_feature(Feature::new("Collider").session("Collider", move |names| {
+                Ok(Box::new(ColliderPlugin::new(
+                    names,
+                    open.clone(),
+                    name.clone(),
+                )?))
+            }));
+        },
+    )
+    .await;
+    let project = env.home.join("project");
+    let policy = PermissionPolicy {
+        preset: PermissionPreset::WorkspaceWrite,
+        allowed_tools: vec![former.clone()],
+        disallowed_tools: Vec::new(),
+    };
+    let session = env
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: project.to_string_lossy().into(),
+                tools: Some(vec![]),
+                permission_policy: policy,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let id = session.id().to_owned();
+    let timeline = session.line("main").unwrap().timeline().clone();
+    let base = stored_configuration(&store.memory, &id).await;
+    timeline
+        .append(
+            EventKind::ContextConfigured(pre_rename_configuration(
+                &base,
+                "main",
+                vec![pre_rename_tool(server, original)],
+                vec![ToolSourceVersion {
+                    key: format!("mcp:{server}"),
+                    version: "origin-fixture".into(),
+                }],
+            ))
+            .into(),
+        )
+        .unwrap();
+    let (failed, rebuilt) = store.arm();
+    publisher.store(true, Ordering::SeqCst);
+    session
+        .session_service::<ToolRegistry>()
+        .unwrap()
+        .definitions();
+    failed.await.unwrap();
+    collider.store(true, Ordering::SeqCst);
+    session
+        .session_service::<ToolRegistry>()
+        .unwrap()
+        .definitions();
+    tokio::time::timeout(FLOW_GUARD, rebuilt)
+        .await
+        .expect("the unchanged adoption retries the rebuild")
+        .unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|line| line.service::<Permission>())
+        .unwrap();
+    let decision = permission
+        .check(
+            ApprovalCallData {
+                name: minted.clone(),
+                input: serde_json::Map::new(),
+            },
+            None,
+            Arc::new(|| {
+                Box::pin(async {
+                    std::future::pending::<std::result::Result<(), rutis::Error>>().await
+                })
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !matches!(decision, Decision::Allow),
+        "the retried rebuild binds the identity to the chain's first holder: {decision:?}"
+    );
+    env.close().await;
 }
 
 fn expected_mcp(name: String, source: McpToolSource, server: &str, tool: &str) -> ApprovalToolMeta {

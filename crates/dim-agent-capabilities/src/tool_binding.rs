@@ -514,6 +514,10 @@ impl ToolBinding {
     /// declaration minted a former spelling resolves to the holder and the
     /// readable name it answers to now.
     async fn restore_origins(&self, timeline: &Timeline) -> dim_agent_runtime::Result<()> {
+        // One published cutoff for the whole scan: a publication between two
+        // pages must not move the cursor's binding, and a failed scan can be
+        // retried from the same prefix.
+        let through = timeline.sequence();
         let mut after = None;
         let mut origins = Vec::new();
         let mut recorded: HashSet<(String, String)> = HashSet::new();
@@ -522,7 +526,7 @@ impl ToolBinding {
                 .query(TimelineQuery {
                     scope: TimelineQueryScope::Chain,
                     from: None,
-                    through: Some(timeline.sequence()),
+                    through: Some(through),
                     include_publishing: false,
                     query: QuerySpec {
                         filter: Some(QueryFilter::In {
@@ -723,15 +727,23 @@ impl ToolBinding {
                 {
                     let mut state = self.state.lock().unwrap();
                     state.pins.push((sequence, sets));
-                    state.adopted = Some(adoption);
                     state.declares_tools = true;
+                    // The rebuild decides the records this adoption's
+                    // configuration just changed; until it succeeds the
+                    // branch has not adopted the set, so a retry runs the
+                    // rebuild instead of taking the early return.
+                    state.adopted = None;
                 }
                 self.restore_origins(timeline).await?;
+                self.state.lock().unwrap().adopted = Some(adoption);
             }
             ToolAdoptOutcome::Unchanged => {
-                let mut state = self.state.lock().unwrap();
-                state.pins.push((0, sets));
-                state.adopted = Some(adoption);
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.pins.push((0, sets));
+                }
+                self.restore_origins(timeline).await?;
+                self.state.lock().unwrap().adopted = Some(adoption);
             }
             ToolAdoptOutcome::Superseded => {}
         }
@@ -951,5 +963,263 @@ impl DynPlugin for ToolBindingPlugin {
             ctx.provide_at(self.binding.clone(), binding)?;
             Ok(Effect::Done)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dim_agent_runtime::Result as TimelineResult;
+    use dim_agent_runtime::{
+        MemoryTimelineStore, PublishCallback, QueryResult, SessionConfig, StoredBranch,
+        StoredEvent, TimelineKey, TimelineReadScope, TimelineStore, TimelineTrace,
+    };
+    use dim_agent_types::{
+        ContextConfiguredData, ModelConfiguration, RecoverySnapshot, ToolMetadata,
+        ToolSourceVersion,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A `context/configured` record: `tools` and `sources` name one holder of
+    /// each MCP identity the record declares.
+    fn configured(
+        revision: u64,
+        tools: Option<Vec<ToolDefinition>>,
+        tool_sources: Vec<ToolSourceVersion>,
+    ) -> EventDraft {
+        EventKind::ContextConfigured(ContextConfiguredData {
+            timeline: ROOT_BRANCH_ID.into(),
+            revision: format!("revision-{revision}"),
+            previous: None,
+            prompt: None,
+            settings: Box::new(ModelConfiguration {
+                provider_id: "test".into(),
+                model_id: "test".into(),
+                capability_snapshot: None,
+                tools,
+                tool_sources,
+                config: None,
+                metadata: None,
+            }),
+            system: None,
+            system_source: None,
+        })
+        .into()
+    }
+
+    fn declared(name: &str, server: &str, original: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.into(),
+            description: original.into(),
+            input_schema: serde_json::from_value(serde_json::json!({"type":"object"})).unwrap(),
+            source: ToolSource::Dynamic,
+            risk: None,
+            file_changes: None,
+            metadata: Some(ToolMetadata {
+                mcp_server_id: Some(server.into()),
+                mcp_original_tool_name: Some(original.into()),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// One store two pages of one scan read through: the first
+    /// configured-identity page waits until the test published on the same
+    /// Timeline, then answers the page the caller asked for.
+    #[derive(Default)]
+    struct PagedStore {
+        memory: MemoryTimelineStore,
+        armed: AtomicBool,
+        fired: AtomicBool,
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    impl PagedStore {
+        fn arm(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (entered, entered_rx) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            *self.entered.lock().unwrap() = Some(entered);
+            *self.release.lock().unwrap() = Some(release_rx);
+            self.armed.store(true, Ordering::SeqCst);
+            (entered_rx, release)
+        }
+    }
+
+    impl TimelineStore for PagedStore {
+        fn query<'a>(
+            &'a self,
+            scope: &'a TimelineReadScope,
+            query: &'a QuerySpec,
+            page: Option<&'a QueryPage>,
+        ) -> BoxFuture<'a, TimelineResult<QueryResult>> {
+            let first_configured_page = self.armed.load(Ordering::SeqCst)
+                && matches!(&query.select, QuerySelect::Fields { fields }
+                    if fields.iter().any(|field| field == "data.settings.tools[].name"))
+                && !self.fired.swap(true, Ordering::SeqCst);
+            if !first_configured_page {
+                return self.memory.query(scope, query, page);
+            }
+            let entered = self.entered.lock().unwrap().take();
+            let release = self.release.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(entered) = entered {
+                    let _ = entered.send(());
+                }
+                if let Some(release) = release {
+                    let _ = release.await;
+                }
+                self.memory.query(scope, query, page).await
+            })
+        }
+        fn create_session<'a>(
+            &'a self,
+            session_id: &'a str,
+            config: &'a SessionConfig,
+        ) -> BoxFuture<'a, TimelineResult<()>> {
+            self.memory.create_session(session_id, config)
+        }
+        fn rollback_session<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, TimelineResult<()>> {
+            self.memory.rollback_session(session_id)
+        }
+        fn release_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, TimelineResult<()>> {
+            self.memory.release_session(session_id)
+        }
+        fn session_config<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, TimelineResult<Option<SessionConfig>>> {
+            self.memory.session_config(session_id)
+        }
+        fn branches<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, TimelineResult<Vec<StoredBranch>>> {
+            self.memory.branches(session_id)
+        }
+        fn head<'a>(&'a self, key: &'a TimelineKey) -> BoxFuture<'a, TimelineResult<u64>> {
+            self.memory.head(key)
+        }
+        fn append(
+            &self,
+            key: TimelineKey,
+            events: Vec<StoredEvent>,
+            publish: PublishCallback,
+        ) -> TimelineResult<()> {
+            self.memory.append(key, events, publish)
+        }
+        fn batch_end<'a>(
+            &'a self,
+            key: &'a TimelineKey,
+            sequence: u64,
+        ) -> BoxFuture<'a, TimelineResult<()>> {
+            self.memory.batch_end(key, sequence)
+        }
+        fn trace<'a>(
+            &'a self,
+            key: &'a TimelineKey,
+            sequence: u64,
+        ) -> BoxFuture<'a, TimelineResult<Option<TimelineTrace>>> {
+            self.memory.trace(key, sequence)
+        }
+        fn save_snapshot<'a>(
+            &'a self,
+            key: &'a TimelineKey,
+            snapshot: RecoverySnapshot,
+        ) -> BoxFuture<'a, TimelineResult<()>> {
+            self.memory.save_snapshot(key, snapshot)
+        }
+        fn latest_snapshot<'a>(
+            &'a self,
+            key: &'a TimelineKey,
+            through: u64,
+            interpreter: &'a str,
+        ) -> BoxFuture<'a, TimelineResult<Option<RecoverySnapshot>>> {
+            self.memory.latest_snapshot(key, through, interpreter)
+        }
+    }
+
+    /// One scan reads one fixed prefix of the branch: a publication between
+    /// its pages changes the branch's sequence, but the next page keeps the
+    /// cutoff the scan started with and the rebuilt ownership stays the
+    /// prefix's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scan_reads_the_prefix_it_started_on_across_pages() {
+        let store = Arc::new(PagedStore::default());
+        store
+            .create_session("saved", &SessionConfig::default())
+            .await
+            .unwrap();
+        let timeline = Timeline::new(
+            rutis::Ctx::root().unwrap(),
+            TimelineKey {
+                session_id: "saved".into(),
+                branch_id: ROOT_BRANCH_ID.into(),
+            },
+            vec![],
+            store.clone(),
+        );
+        let minted = crate::mcp_names::mint("docs", "docs", "lookup/item");
+        let mut records = vec![configured(
+            0,
+            Some(vec![declared(&minted, "docs", "lookup/item")]),
+            vec![ToolSourceVersion {
+                key: "mcp:docs".into(),
+                version: "1".into(),
+            }],
+        )];
+        for revision in 1..=129 {
+            records.push(configured(revision, None, vec![]));
+        }
+        timeline
+            .append_batch_registered(records, |_| Ok(()))
+            .unwrap();
+        let binding = Arc::new(ToolBinding {
+            registry: Arc::new(ToolRegistry::empty_for_test()),
+            origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
+            state: Mutex::default(),
+            changed: tokio::sync::Notify::new(),
+        });
+        let (entered, release) = store.arm();
+        let scan = tokio::spawn({
+            let binding = binding.clone();
+            let timeline = timeline.clone();
+            async move { binding.restore_origins(&timeline).await }
+        });
+        entered.await.unwrap();
+        timeline
+            .append(configured(
+                130,
+                Some(vec![declared("rival_tool", "rival", "lookup/item")]),
+                vec![ToolSourceVersion {
+                    key: "mcp:rival".into(),
+                    version: "1".into(),
+                }],
+            ))
+            .unwrap();
+        release.send(()).unwrap();
+        scan.await
+            .unwrap()
+            .expect("the rebuild reads the prefix its scan started on");
+        assert_eq!(
+            binding.origins.get("docs", "lookup/item"),
+            Some(crate::mcp_names::LegacyOrigin::Bound {
+                source_key: Some("mcp:docs".into()),
+                tool_name: minted,
+            })
+        );
+        assert_eq!(
+            binding.origins.get("rival", "lookup/item"),
+            None,
+            "a declaration after the fixed prefix is not part of the rebuild"
+        );
     }
 }
