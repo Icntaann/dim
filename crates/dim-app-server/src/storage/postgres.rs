@@ -304,7 +304,7 @@ impl PostgresStorage {
             if matches!(version, Some(1 | 2)) {
                 request::upgrade(tx).await?;
             }
-            if matches!(version, Some(1 | 2 | 3)) {
+            if matches!(version, Some(1..=3)) {
                 tx.batch_execute(ADD_BRANCH_TITLE).await.map_err(db_error)?;
                 backfill_branch_titles(tx).await?;
                 tx.execute(
