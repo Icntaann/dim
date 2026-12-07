@@ -25,6 +25,9 @@ pub mod permission_rules;
 mod pipe_client;
 pub mod plugin_files;
 pub mod plugin_manager;
+#[cfg(test)]
+#[path = "../tests/fixtures/postgres_request.rs"]
+mod postgres_request_fixture;
 pub mod prompt_settings;
 pub mod prompt_suggestion_settings;
 pub mod protocol;
@@ -1059,10 +1062,10 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     if let (Some(path), Some(files_root)) = (&config.database_path, session_files_root) {
         let postgres = match &config.session_postgres_url_file {
-            Some(file) => Some(storage::PostgresStorage::open_url_file(file).await?),
+            Some(file) => Some(storage::PostgresStorage::prepare_url_file(file).await?),
             None => None,
         };
-        let postgres_id = postgres.as_ref().map(|pg| pg.store_id().to_owned());
+        let session_postgres = postgres.clone();
         let path = path.clone();
         let assembly_progress = assembly_progress.clone();
         let output_root = config.output_root.clone();
@@ -1075,8 +1078,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                         .with_output_root(output_root.clone()),
                     None => storage::SqliteStoragePlugin::new(path.clone()),
                 };
-                let plugin = match &postgres_id {
-                    Some(id) => plugin.with_session_postgres_store(id.clone()),
+                let plugin = match &session_postgres {
+                    Some(pg) => plugin.with_session_postgres_store(pg.clone()),
                     None => plugin,
                 };
                 Ok(Box::new(match &assembly_progress {
