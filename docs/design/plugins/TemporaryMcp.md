@@ -63,16 +63,15 @@ derived from the same identity
 A legal configured entry id can be the same string as a temporary binding's full
 id (`temporary:<uuid>:<name>`), so both entry points can publish one
 `(server id, original tool name)` under different names. A saved allow and an
-exact Hook in the shared old spelling act only on the handler the branch
-first observed with that identity: each branch keeps its own record, written
-once from its first observation and restored at opening from the branch's own
-persisted configurations, where the event's `tool_sources` resolve a
-declaration written before the readable minting to its holder and the readable
-name it mints now. While the configured entry was observed first and remains
-the unique holder,
-detaching the binding restores its rules; when the binding was observed first,
+exact Hook in the shared old spelling act only on the handler named by the first
+persisted configuration in the branch's own chain that declares that identity:
+each branch derives its own record from that configuration, where the event's
+`tool_sources` resolve a declaration written before the readable minting to its
+holder and the readable name it mints now. While the configured entry is named
+there and remains the unique holder,
+detaching the binding restores its rules; when the binding is named there,
 the configured entry that remains is not the recorded holder and the rules
-stay inactive. Two handlers present at that first observation leave the
+stay inactive. Two declarations present in that first configuration leave the
 identity undetermined. Opening or restoring a sibling branch in either order
 cannot change another branch's record. An explicit deny keeps matching the
 literal spelling
