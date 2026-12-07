@@ -121,12 +121,18 @@ impl PartialEq for Scalar {
 }
 impl Eq for Scalar {}
 
-fn text_terms(terms: &[String]) -> Vec<String> {
+/// Normalizes and filters candidate search terms shared by the in-memory
+/// evaluator and storage candidate filters: lowercase ASCII terms of 3..=200
+/// bytes consisting of alphanumeric characters or `-`, `_`, `:`, `=`.
+pub fn text_candidate_terms(terms: &[String]) -> Vec<String> {
     terms
         .iter()
         .map(|term| term.to_lowercase())
         .filter(|term| {
-            (3..=200).contains(&term.len()) && term.bytes().all(|byte| byte.is_ascii_alphabetic())
+            (3..=200).contains(&term.len())
+                && term.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'=')
+                })
         })
         .collect()
 }
@@ -157,7 +163,7 @@ impl<'a> Evaluation<'a> {
                 partition_by,
                 terms,
             } if field == "data.delta" && partition_by == &["kind", "data.request_id"] => {
-                let terms = text_terms(terms);
+                let terms = text_candidate_terms(terms);
                 if terms.is_empty() {
                     return Ok(());
                 }
@@ -188,14 +194,10 @@ impl<'a> Evaluation<'a> {
                     for (hit, term) in hits.iter_mut().zip(&terms) {
                         *hit |= folded.contains(term);
                     }
-                    *tail = text
-                        .chars()
-                        .rev()
-                        .take(199)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect();
+                    *tail = match text.char_indices().rev().nth(198) {
+                        Some((start, _)) => text[start..].to_owned(),
+                        None => text,
+                    };
                 }
                 self.text_groups.push((
                     filter,
@@ -350,7 +352,10 @@ impl<'a> Evaluation<'a> {
                 terms,
             } => {
                 if field == "data" && partition_by.is_empty() {
-                    let terms = text_terms(terms);
+                    let terms = text_candidate_terms(terms);
+                    if terms.is_empty() {
+                        return Ok(true);
+                    }
                     let text = match record.field(field)? {
                         QueryValue::Value {
                             value: Value::String(text),
@@ -635,11 +640,26 @@ pub fn evaluate_timeline_query<'a>(
     query: &'a QuerySpec,
     page: Option<&QueryPage>,
 ) -> Result<QueryResult> {
+    evaluate_timeline_query_with_filter(stored, scope, query, query.filter.as_ref(), page)
+}
+
+/// Evaluates `query` over `stored` and `scope.segments[*].tail`, checking
+/// `residual_filter` on each row while keeping cursor bindings tied to `query`.
+/// Storage backends use this when an exact SQL predicate already enforced part
+/// or all of `query.filter` over every visible row (`tail` empty).
+pub fn evaluate_timeline_query_with_filter<'a>(
+    stored: &'a [&'a [crate::StoredEvent]],
+    scope: &'a TimelineReadScope,
+    query: &'a QuerySpec,
+    residual_filter: Option<&'a QueryFilter>,
+    page: Option<&QueryPage>,
+) -> Result<QueryResult> {
     if stored.len() != scope.segments.len() {
         return Err(AgentError::Storage(
             "incomplete Timeline query scope".into(),
         ));
     }
+    scope.validate_tails()?;
     let binding = scope.query_binding(query)?;
     if page
         .and_then(|p| p.after.as_ref())
@@ -654,7 +674,7 @@ pub fn evaluate_timeline_query<'a>(
         related: Vec::new(),
         text_groups: Vec::new(),
     };
-    if let Some(filter) = &query.filter {
+    if let Some(filter) = residual_filter {
         evaluation.prepare(filter)?;
     }
     let grouped = !query.group_by.is_empty() || query.pick.is_some();
@@ -755,7 +775,7 @@ pub fn evaluate_timeline_query<'a>(
         Box::new(evaluation.source.records(position_after))
     };
     for record in records {
-        if let Some(filter) = &query.filter
+        if let Some(filter) = residual_filter
             && !evaluation.matches(filter, record, record, None, None)?
         {
             continue;

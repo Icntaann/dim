@@ -586,6 +586,7 @@ async fn the_local_execution_assembly_passes_the_assembly_check() {
                 source: BranchSource::Host {
                     operation_id: "check".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -1851,6 +1852,7 @@ async fn closing_a_branch_cancels_only_its_tasks_without_a_wake() {
                 source: BranchSource::Host {
                     operation_id: "fork".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -3587,14 +3589,10 @@ async fn a_failed_recovery_wake_faults_the_session_and_is_posted_once_on_retry()
                 branch_id: "main".into(),
             };
             let head = harness.store.head(&key).await.unwrap();
-            let persisted: Vec<_> = harness
-                .store
-                .read(&key, 1..=head)
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|r| r.event)
-                .collect();
+            let persisted =
+                dim_agent_runtime::testing::store_events(harness.store.as_ref(), &key, 1..=head)
+                    .await
+                    .unwrap();
             assert!(
                 notifications(&persisted).is_empty(),
                 "failed wake was not committed"

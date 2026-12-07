@@ -6,7 +6,6 @@ use rutis::{Ctx, Event};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
-use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Shared native and data binding for one Timeline backend.
@@ -177,29 +176,6 @@ impl TimelineStore for TimelineStoreBinding {
     ) -> BoxFuture<'a, crate::Result<u64>> {
         self.0.backend.batch_end_at(key, sequence)
     }
-    fn read<'a>(
-        &'a self,
-        key: &'a TimelineKey,
-        range: RangeInclusive<u64>,
-    ) -> BoxFuture<'a, crate::Result<Vec<StoredEvent>>> {
-        self.0.backend.read(key, range)
-    }
-    fn read_page<'a>(
-        &'a self,
-        key: &'a TimelineKey,
-        after: u64,
-        limit: usize,
-        through: u64,
-    ) -> BoxFuture<'a, crate::Result<Vec<StoredEvent>>> {
-        self.0.backend.read_page(key, after, limit, through)
-    }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, crate::Result<Vec<Vec<StoredEvent>>>> {
-        self.0.backend.read_segments(session_id, segments)
-    }
     fn trace<'a>(
         &'a self,
         key: &'a TimelineKey,
@@ -254,28 +230,6 @@ pub struct TimelineAppend {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CloseCommits {
     subscription_id: String,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Page {
-    session_id: String,
-    branch_id: String,
-    after: u64,
-    limit: usize,
-    through: u64,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Segments {
-    session_id: String,
-    segments: Vec<Segment>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Segment {
-    branch_id: String,
-    from: u64,
-    through: u64,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -574,41 +528,6 @@ impl TimelineStoreFace {
 
     pub async fn head(&self, request: TimelineKey) -> std::result::Result<u64, StoreFault> {
         self.binding.head(&request).await.map_err(StoreFault::from)
-    }
-
-    pub async fn read_page(
-        &self,
-        request: Page,
-    ) -> std::result::Result<Vec<StoredEvent>, StoreFault> {
-        self.binding
-            .read_page(
-                &TimelineKey {
-                    session_id: request.session_id,
-                    branch_id: request.branch_id,
-                },
-                request.after,
-                request.limit,
-                request.through,
-            )
-            .await
-            .map_err(StoreFault::from)
-    }
-
-    pub async fn read_segments(
-        &self,
-        request: Segments,
-    ) -> std::result::Result<Vec<Vec<StoredEvent>>, StoreFault> {
-        self.binding
-            .read_segments(
-                &request.session_id,
-                request
-                    .segments
-                    .into_iter()
-                    .map(|segment| (segment.branch_id, segment.from..=segment.through))
-                    .collect(),
-            )
-            .await
-            .map_err(StoreFault::from)
     }
 
     pub async fn query(

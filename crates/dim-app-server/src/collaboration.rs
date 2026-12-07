@@ -4072,7 +4072,7 @@ impl DynPlugin for CollaborationTimelinePlugin {
                     Arc::new(move |event| {
                         let consumer = consumer.clone();
                         let consumed = consumed.clone();
-                        Box::pin(async move { consumer.consume(&consumed, Arc::new(event)).await })
+                        Box::pin(async move { consumer.consume(&consumed, event).await })
                     }),
                 )
                 .await?;

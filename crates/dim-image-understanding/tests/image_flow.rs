@@ -1341,6 +1341,7 @@ async fn image_visibility_is_inherited_but_reuse_and_references_do_not_cross_cut
         source: BranchSource::Host {
             operation_id: "fixture".into(),
         },
+        title: None,
     };
     let inherited = session
         .branch("main".into(), session.sequence("main").unwrap(), options())

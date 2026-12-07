@@ -3228,6 +3228,17 @@ async fn a_piped_stdout_keeps_reading_past_the_capture_budget() {
     let output = read_pipe(&platform, &task_id).await;
     assert_eq!(output.len(), 65 * 1024 * 1024 + 3);
     assert!(output.ends_with(b"END"));
+    let terminal = platform
+        .wait(
+            WaitRequest {
+                task_id: task_id.clone(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(terminal.status, WaitStatus::Exited);
     platform.settle(TaskRequest { task_id }).await.unwrap();
     std::fs::remove_dir_all(base).unwrap();
 }
@@ -3682,6 +3693,17 @@ async fn a_slow_reader_frees_space_and_the_pipe_resumes() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let output = read_pipe(&platform, &task_id).await;
     assert_eq!(output.len(), 2 * 1024 * 1024);
+    let terminal = platform
+        .wait(
+            WaitRequest {
+                task_id: task_id.clone(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(terminal.status, WaitStatus::Exited);
     platform.settle(TaskRequest { task_id }).await.unwrap();
     std::fs::remove_dir_all(base).unwrap();
 }
@@ -4109,4 +4131,88 @@ async fn a_removed_path_skips_the_shell_prelude() {
         platform.settle(TaskRequest { task_id }).await.unwrap();
     }
     std::fs::remove_dir_all(base).unwrap();
+}
+
+/// A started process reads the product home the daemon serves as
+/// `DIMCODE_HOME`, so `dimcode` from an `exec` command reaches this daemon
+/// rather than another home ([#2242]).
+///
+/// [#2242]: https://github.com/arcships/dim/issues/2242
+#[tokio::test]
+async fn a_started_process_reads_the_product_home_as_dimcode_home() {
+    let home = std::env::temp_dir().join(unique("dim-product-home"));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let root = rutis::Ctx::root_with(tokio::runtime::Handle::current());
+    let storage = root
+        .plugin(dim_agent_capabilities::file_storage::FileStoragePlugin::new(vec![home.clone()]));
+    (&storage).await.unwrap();
+    let catalog = dim_agent_capabilities::catalog();
+    let build = Default::default();
+    let names = dim_agent_runtime::Names::copy(&catalog, &build);
+    let _execution = root
+        .provide(ExecutionSettingsHost::fixed(Default::default()))
+        .unwrap();
+    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let platform = root.plugin(
+        HostPlatformPlugin::new(
+            &names,
+            HostPlatformConfig {
+                execution: names.key().unwrap(),
+                toolchain: names.key().unwrap(),
+                exec_shell_file: Some((0, "exec-shell.json".into())),
+                home: None,
+            },
+        )
+        .unwrap()
+        .with_product_home(Some(home.clone())),
+    );
+    (&platform).await.unwrap();
+    let platform = root.get::<HostPlatform>().unwrap();
+    platform
+        .spawn(
+            SpawnRequest {
+                task_id: "product-home".into(),
+                command: "printf '%s' \"$DIMCODE_HOME\"".into(),
+                cwd: path_string(&home),
+                workspace: path_string(&home),
+                roots: Vec::new(),
+                output_dir: path_string(&home),
+                timeout_ms: Some(10_000),
+                confine: SpawnConfine::Settings,
+                program: None,
+                args: Vec::new(),
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let reply = platform
+        .wait(
+            WaitRequest {
+                task_id: "product-home".into(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.text.as_deref().unwrap_or_default(),
+        home.to_string_lossy(),
+        "the child reads the product home"
+    );
+    platform
+        .settle(TaskRequest {
+            task_id: "product-home".into(),
+        })
+        .await
+        .unwrap();
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
 }

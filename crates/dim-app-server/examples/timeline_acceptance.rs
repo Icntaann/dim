@@ -7,6 +7,8 @@ mod allocation {
 }
 #[path = "timeline_acceptance/durable_vfs.rs"]
 mod durable_vfs;
+#[path = "timeline_acceptance/replay.rs"]
+mod replay;
 #[global_allocator]
 static ALLOCATOR: allocation::MeasuredAllocator = allocation::MeasuredAllocator;
 
@@ -530,7 +532,14 @@ async fn paged_reads() -> std::result::Result<(), Error> {
     let reading = tokio::spawn(async move {
         let start = Instant::now();
         for _ in 0..20 {
-            drop(reader.read(&key("history"), 1..=4096).await?);
+            drop(
+                dim_agent_runtime::testing::store_events(
+                    reader.as_ref(),
+                    &key("history"),
+                    1..=4096,
+                )
+                .await?,
+            );
             reader.branches("history").await?;
         }
         Ok::<_, AgentError>(start.elapsed().as_secs_f64() * 1000.)
@@ -643,7 +652,15 @@ async fn read_load(
                 let start = Instant::now();
                 let head = store.head(&source).await?;
                 let after = head.saturating_sub(63).max(1);
-                drop(store.read_page(&source, after, 64, head).await?);
+                let end = store.batch_end_at(&source, head).await?;
+                drop(
+                    dim_agent_runtime::testing::store_events(
+                        store.as_ref(),
+                        &source,
+                        after + 1..=end,
+                    )
+                    .await?,
+                );
                 reads.lock().unwrap().push((
                     start,
                     Instant::now(),
@@ -937,13 +954,6 @@ impl TimelineStore for BarrierStore {
     fn batch_end<'a>(&'a self, k: &'a TimelineKey, sequence: u64) -> BoxFuture<'a, Result<()>> {
         self.inner.batch_end(k, sequence)
     }
-    fn read_segments<'a>(
-        &'a self,
-        id: &'a str,
-        s: Vec<(String, std::ops::RangeInclusive<u64>)>,
-    ) -> BoxFuture<'a, Result<Vec<Vec<StoredEvent>>>> {
-        self.inner.read_segments(id, s)
-    }
     fn trace<'a>(
         &'a self,
         k: &'a TimelineKey,
@@ -1146,7 +1156,8 @@ async fn continue_after_recovery(path: &Path, label: &str) -> std::result::Resul
     let sequence = store.head(&key("interrupted")).await?;
     store.branches("interrupted").await?;
     let recovered = if sequence > 0 {
-        store.read(&key("interrupted"), 1..=sequence).await?
+        dim_agent_runtime::testing::store_records(store.as_ref(), &key("interrupted"), 1..=sequence)
+            .await?
     } else {
         vec![]
     };
@@ -1241,6 +1252,14 @@ async fn main() -> std::result::Result<(), Error> {
             }
             read_load(streams, per_second, events).await
         }
+        Some("replay") if args.next().is_none() => replay::run().await,
+        Some("identity-reads") if args.next().is_none() => replay::identity_reads().await,
+        Some("verify-replay") => {
+            let usage = "usage: verify-replay DATABASE";
+            let path = args.next().ok_or(usage)?;
+            if args.next().is_some() { return Err(usage.into()); }
+            replay::verify_sample(path.into()).await
+        }
         Some("reads") => reads().await,
         Some("paged-reads") => paged_reads().await,
         Some("crash-child") => {
@@ -1261,6 +1280,6 @@ async fn main() -> std::result::Result<(), Error> {
             .await
         }
         Some("powerloss") => power_parent().await,
-        _ => Err("expected memory [steps], rounds [branches [per-second [chains [event]]]], read-load [streams [per-second [events]]], reads, paged-reads, crashes, or powerloss".into()),
+        _ => Err("expected memory [steps], rounds [branches [per-second [chains [event]]]], read-load [streams [per-second [events]]], replay, verify-replay DATABASE, identity-reads, reads, paged-reads, crashes, or powerloss".into()),
     }
 }

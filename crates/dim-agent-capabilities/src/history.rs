@@ -645,6 +645,75 @@ impl HistoryRenderer {
         through: u64,
         batch: u64,
     ) -> dim_agent_runtime::Result<StreamedContext> {
+        self.rendered_stream_fold(timeline, through, batch)
+            .await
+            .map(StreamedFold::into_context)
+    }
+
+    /// Extends a previous streamed projection from the same timeline to
+    /// `through` by reading only `(previous.through + 1)..=through`. Falls
+    /// back to a full streamed fold when branch identity, ancestry, sequence
+    /// monotonicity, compaction, or page replay invalidates continuation.
+    pub async fn rendered_stream_incremental(
+        &self,
+        timeline: &Timeline,
+        through: u64,
+        batch: u64,
+        previous: Option<StreamedFold>,
+    ) -> dim_agent_runtime::Result<StreamedFold> {
+        if batch == 0 {
+            return Err(AgentError::InvalidInput(
+                "a stream needs a positive batch size".into(),
+            ));
+        }
+        let segments = timeline.segments(through)?;
+        let Some(mut fold) = previous.filter(|fold| {
+            fold.branch == timeline.branch_id()
+                && fold.through <= through
+                && fold.ancestors == timeline.ancestors()
+        }) else {
+            return self.rendered_stream_fold(timeline, through, batch).await;
+        };
+        if fold.through == through {
+            return Ok(fold);
+        }
+        let branches: Vec<String> = segments.into_iter().map(|(branch, _)| branch).collect();
+        let mut read = FoldRead::from_sequence(timeline, fold.through + 1, through);
+        loop {
+            let Some(page) = read.next(batch).await? else {
+                break;
+            };
+            if page
+                .events
+                .iter()
+                .any(|event| matches!(&event.kind, EventKind::ContextCompaction(_)))
+            {
+                return self.rendered_stream_fold(timeline, through, batch).await;
+            }
+            let Ok((entries, next_state)) =
+                project_page(&page.events, &page.positions, Some(&fold.state))
+            else {
+                return self.rendered_stream_fold(timeline, through, batch).await;
+            };
+            fold.context.history.extend(entries);
+            fold.state = next_state;
+            if (page.events.len() as u64) < batch {
+                break;
+            }
+        }
+        fold.through = through;
+        fold.context.configuration = fold.state.configuration.clone();
+        fold.context.prompt = fold.state.prompts.revision.clone();
+        fold.context.branches = branches;
+        Ok(fold)
+    }
+
+    async fn rendered_stream_fold(
+        &self,
+        timeline: &Timeline,
+        through: u64,
+        batch: u64,
+    ) -> dim_agent_runtime::Result<StreamedFold> {
         if batch == 0 {
             return Err(AgentError::InvalidInput(
                 "a stream needs a positive batch size".into(),
@@ -749,24 +818,49 @@ impl HistoryRenderer {
             }
         }
         let state = state.unwrap_or_default();
-        Ok(StreamedContext {
-            history,
-            configuration: state.configuration,
-            prompt: PromptSnapshot::from_checkpoint(&state.prompts).revision,
-            ancestry: timeline
-                .ancestors()
-                .into_iter()
-                .map(|(branch, _)| branch)
-                .collect(),
-            compaction,
-            branches: segments.iter().map(|(branch, _)| branch.clone()).collect(),
-            compaction_cut,
+        let ancestors = timeline.ancestors();
+        let ancestry = ancestors.iter().map(|(branch, _)| branch.clone()).collect();
+        Ok(StreamedFold {
+            branch: timeline.branch_id(),
+            ancestors,
+            through,
+            context: StreamedContext {
+                history,
+                configuration: state.configuration.clone(),
+                prompt: state.prompts.revision.clone(),
+                ancestry,
+                compaction,
+                branches: segments.iter().map(|(branch, _)| branch.clone()).collect(),
+                compaction_cut,
+            },
+            state,
         })
     }
 }
 
-/// The projection of a streamed branch. The events are not retained.
+/// A streamed branch projection together with the fold state needed to extend
+/// it incrementally to a later sequence on the same branch.
 #[derive(Debug, Clone)]
+pub struct StreamedFold {
+    branch: String,
+    ancestors: Vec<(String, u64)>,
+    through: u64,
+    state: ProjectionCheckpointState,
+    context: StreamedContext,
+}
+
+impl StreamedFold {
+    pub fn context(&self) -> &StreamedContext {
+        &self.context
+    }
+
+    pub fn into_context(self) -> StreamedContext {
+        self.context
+    }
+}
+
+/// The projection of a streamed branch. The events are not retained.
+#[derive(Debug, Clone, PartialEq)]
 pub struct StreamedContext {
     pub history: Vec<HistoryEntry>,
     pub configuration: Option<ContextConfiguredData>,

@@ -424,7 +424,7 @@ SessionTitle and FileAccess use the process repository operations in the [resour
 
 | Family | Operations |
 | --- | --- |
-| Timeline (`timelineStore`) | `createSession`, `sessionConfig`, `releaseSession`, `rollbackSession`, `append` (sync), `head`, `branches`, `readPage`, `readSegments`, `query`, `trace`, `batchEnd`, `batchEndAt`, `saveSnapshot`, `latestSnapshot` |
+| Timeline (`timelineStore`) | `createSession`, `sessionConfig`, `releaseSession`, `rollbackSession`, `append` (sync), `head`, `branches`, `query`, `trace`, `batchEnd`, `batchEndAt`, `saveSnapshot`, `latestSnapshot` |
 | Timeline completion (`timelineStore`) | `commits`, `closeCommits`; notifications `{subscriptionId, batchId, branchId, through, failure}` |
 | Session rows (`store`) | The repository operations listed in §5.2 |
 | Worktree association (`store`) | `associateWorktree`; [service faces](service-faces.md) §4.8 |
@@ -460,8 +460,8 @@ notification {subscriptionId, batchId, branchId, through, failure: StoreFault | 
 - `closeCommits {subscriptionId}` ends a listener; the caller's unload ends it too.
 - A remote consumer must not call `append`: the store is provided where the Session state is, and
   a synchronous call across a link would block the caller inside its lock. Reading history
-  (`readPage`, `query`, `trace`, and the completion notifications) is the part a remote consumer
-  may use.
+  (`query`, `trace`, `batchEnd`, `batchEndAt`, and the completion notifications) is the part a
+  remote consumer may use.
 
 #### Binding shapes and lifecycle
 
@@ -470,13 +470,9 @@ methods (`npm/branch-services.d.ts` `TimelineStoreFace`). The Timeline methods t
 object and return the operation's value directly (no hand-written wrapper object). Keys are
 `{sessionId, branchId}`; `head` returns `sequence`, `branches {sessionId}` returns
 `[{info, sequence}]`.
-`readPage {sessionId,branchId,after,limit,through}` returns `StoredEvent[]`. `limit` is a target
-event count: the final complete atomic batch may exceed it. `readSegments {sessionId,segments:
-[{branchId,from,through}]}` returns `StoredEvent[][]` in request order, using the existing shared
-read scope. Each stored record is `{event,trace,batchEnd}` using the canonical event and trace
-data. The Rust `TimelineStore::read(key, range)` convenience corresponds to one interval of
-`readSegments`, returning that segment directly. The native binding preserves backend overrides;
-it does not introduce a separate wire operation or replace an override with fallback probes.
+Each stored record written through `append` is `{event,trace,batchEnd}` using the canonical event
+and trace data. The native binding preserves backend overrides; it does not introduce a separate
+wire operation or replace an override with fallback probes.
 `batchEnd {sessionId,branchId,sequence}` validates the boundary and returns nothing (`void`);
 `batchEndAt` returns `sequence` for the containing batch's end through the backend's existing
 operation, without repeated remote probes. `trace` takes the same position and returns

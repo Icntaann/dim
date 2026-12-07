@@ -371,7 +371,11 @@ impl<'a> Compiler<'a> {
             candidate_field_order: None,
             candidate_index: if query.filter.as_ref().is_some_and(|filter| {
                 kind_values(filter).is_some_and(|kinds| kinds == [Value::String("input/message".into())])
-                    && equality_values(filter, "data.submission_id").is_some_and(|values| values.len() == 1 && values[0].is_string())
+                    && equality_values(filter, "data.submission_id").is_some_and(|values| {
+                        !values.is_empty()
+                            && values.len() <= PHYSICAL_MEMBERS
+                            && values.iter().all(Value::is_string)
+                    })
             }) { "timeline_input_submissions" }
             else if query.filter.as_ref().is_some_and(|filter| {
                 kind_values(filter).is_some_and(|kinds| kinds == [Value::String("context/scope".into())])
@@ -1222,6 +1226,25 @@ impl<'a> Compiler<'a> {
                         )
                     });
                 }
+                if path == "data.submission_id" {
+                    if values.len() > PHYSICAL_MEMBERS
+                        || values.iter().any(|value| !value.is_string())
+                    {
+                        return None;
+                    }
+                    let bound = values
+                        .iter()
+                        .filter_map(|value| value.as_str().map(|value| self.bind(value.to_owned())))
+                        .collect::<Vec<_>>();
+                    return Some(if bound.is_empty() {
+                        "0".into()
+                    } else {
+                        format!(
+                            "(json_type(e.body,'$.record.event.data.submission_id') IS 'text' AND json_extract(e.body,'$.record.event.data.submission_id') IN ({}))",
+                            bound.join(",")
+                        )
+                    });
+                }
                 if matches!(path.as_str(), "data.request_id" | "data.input_id")
                     && values.iter().any(|value| !value.is_string())
                 {
@@ -1250,9 +1273,11 @@ impl<'a> Compiler<'a> {
                 if values.len() > PHYSICAL_MEMBERS {
                     return None;
                 }
+                let single = boolean && values.len() == 1;
                 let values = values
                     .iter()
                     .filter_map(|value| match (boolean, value) {
+                        (true, Value::Bool(value)) if single => Some(i64::from(*value).to_string()),
                         (true, Value::Bool(value)) => Some(self.bind(i64::from(*value))),
                         (false, Value::String(value)) => Some(self.bind(value.clone())),
                         (false, Value::Number(value))
@@ -1271,7 +1296,11 @@ impl<'a> Compiler<'a> {
                 Some(if values.is_empty() {
                     "0".into()
                 } else {
-                    let comparison = format!("{column} IN ({})", values.join(","));
+                    let comparison = if single {
+                        format!("{column}={}", values[0])
+                    } else {
+                        format!("{column} IN ({})", values.join(","))
+                    };
                     if path.starts_with("data.") || path == "parent_call_id" {
                         let numeric = matches!(
                             path.as_str(),
@@ -1557,6 +1586,16 @@ impl<'a> Compiler<'a> {
                         "CASE WHEN json_type({row}.wire,'$.record.changes')='object' THEN 'true' ELSE {value} END"
                     );
                 }
+                if presence && field == "data.response_output" {
+                    return format!(
+                        "CASE WHEN json_type({row}.wire,'$.record.response_output')='text' THEN 'true' ELSE {value} END"
+                    );
+                }
+                if presence && field == "data.request.capabilitySnapshot" {
+                    return format!(
+                        "CASE WHEN json_type({row}.wire,'$.record.refs.capability_snapshot')='text' THEN 'true' ELSE {value} END"
+                    );
+                }
                 if presence && matches!(field, "data.request.tools" | "data.request.system") {
                     let reference = if field.ends_with("tools") {
                         "tools"
@@ -1648,10 +1687,22 @@ fn required_filter<'a>(filter: &'a QueryFilter, fields: &mut BTreeMap<&'a str, R
 }
 
 fn references(field: &str) -> bool {
+    request_content_field(field)
+        || [
+            "data.changes",
+            "data.response_output",
+            "data.request.capabilitySnapshot",
+        ]
+        .iter()
+        .any(|prefix| {
+            field.strip_prefix(prefix).is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with('.') || rest.starts_with('[')
+            })
+        })
+}
+
+pub(super) fn request_content_field(field: &str) -> bool {
     matches!(field, "data" | "data.request")
-        || field
-            .strip_prefix("data.changes")
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
         || ["messages", "tools", "system"].iter().any(|name| {
             field
                 .strip_prefix(&format!("data.request.{name}"))
@@ -1666,10 +1717,12 @@ fn inline_presence(field: &str) -> bool {
         field,
         "data"
             | "data.changes"
+            | "data.response_output"
             | "data.request"
             | "data.request.messages"
             | "data.request.tools"
             | "data.request.system"
+            | "data.request.capabilitySnapshot"
     )
 }
 
@@ -2306,7 +2359,7 @@ fn sources<'a>(
                 .join(" OR ")
         };
         let sql = format!("{inline} SELECT b.ord,b.seq,json_remove(json_extract(b.wire,'$.record'),'$.trace') FROM base b JOIN inline i USING(ord,seq)
-          WHERE (b.kind IN ('context/prepare','model/call') OR json_type(b.wire,'$.record.changes')='object') AND ({candidates})");
+          WHERE (b.kind IN ('context/prepare','model/call') OR json_type(b.wire,'$.record.changes')='object' OR json_type(b.wire,'$.record.response_output')='text') AND ({candidates})");
         let mut statement = connection.prepare(&sql).map_err(error)?;
         let mut rows = statement
             .query(params_from_iter(&compiler.parameters))
@@ -2987,6 +3040,7 @@ pub(super) fn execute(
     #[cfg(feature = "testing")] statistics: &Statistics,
 ) -> Result<QueryResult> {
     cancelled(cancel)?;
+    scope.validate_tails()?;
     for segment in &scope.segments {
         let stored: i64 = connection
             .query_row(

@@ -25,6 +25,9 @@ pub mod permission_rules;
 mod pipe_client;
 pub mod plugin_files;
 pub mod plugin_manager;
+#[cfg(test)]
+#[path = "../tests/fixtures/postgres_request.rs"]
+mod postgres_request_fixture;
 pub mod prompt_settings;
 pub mod prompt_suggestion_settings;
 pub mod protocol;
@@ -553,7 +556,14 @@ impl Drop for RunningServer {
 /// Process plugins whose reload keeps Session state consistent: reloaded
 /// Session capabilities follow the capability reload protocol; `ServerControl`
 /// is owned by `RunningServer`.
-pub const RESTARTABLE: [&str; 5] = ["Rpc", "Connection", "Transport", "Agents", "Mcp"];
+pub const RESTARTABLE: [&str; 6] = [
+    "Rpc",
+    "Connection",
+    "Transport",
+    "Agents",
+    "Mcp",
+    "Modality",
+];
 
 /// The process loader and its rows.
 struct Processes {
@@ -1052,10 +1062,10 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     if let (Some(path), Some(files_root)) = (&config.database_path, session_files_root) {
         let postgres = match &config.session_postgres_url_file {
-            Some(file) => Some(storage::PostgresStorage::open_url_file(file).await?),
+            Some(file) => Some(storage::PostgresStorage::prepare_url_file(file).await?),
             None => None,
         };
-        let postgres_id = postgres.as_ref().map(|pg| pg.store_id().to_owned());
+        let session_postgres = postgres.clone();
         let path = path.clone();
         let assembly_progress = assembly_progress.clone();
         let output_root = config.output_root.clone();
@@ -1068,8 +1078,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                         .with_output_root(output_root.clone()),
                     None => storage::SqliteStoragePlugin::new(path.clone()),
                 };
-                let plugin = match &postgres_id {
-                    Some(id) => plugin.with_session_postgres_store(id.clone()),
+                let plugin = match &session_postgres {
+                    Some(pg) => plugin.with_session_postgres_store(pg.clone()),
                     None => plugin,
                 };
                 Ok(Box::new(match &assembly_progress {
@@ -1136,7 +1146,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             };
             let owner = managed_provider::ManagedProvidersPlugin::new(account);
             let owner = match product_root {
-                Some(root) => owner.with_chatgpt(names.key()?, root),
+                Some(root) => owner.with_native_accounts(names.key()?, root),
                 None => owner,
             };
             Ok(Box::new(owner))
@@ -1233,6 +1243,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     if let Some(home_root) = execution_root {
         let platform_home = config.platform_home.clone();
+        let product_home = config.product_home.clone();
         mcp::install(&mut builder);
         builder.require_part(dim_agent_capabilities::execution_settings::prompt::BRANCH_PART);
         if native_home.is_some() {
@@ -1304,7 +1315,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                             exec_shell_file: Some((home_root, "exec-shell.json".into())),
                             home: platform_home.clone(),
                         },
-                    )?,
+                    )?
+                    .with_product_home(product_home.clone()),
                 ))
             },
         )?);

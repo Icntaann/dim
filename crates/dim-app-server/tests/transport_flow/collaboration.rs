@@ -14,7 +14,6 @@ use dim_agent_types::{
 use futures_util::FutureExt;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 
 /// The `dim-agent-report` and `dim-agent-message` entries
@@ -71,7 +70,16 @@ impl dim_agent_runtime::TimelineStore for CountingTimelineStore {
         page: Option<&'a dim_agent_runtime::QueryPage>,
     ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<dim_agent_runtime::QueryResult>>
     {
-        self.memory.query(scope, query, page)
+        Box::pin(async move {
+            let result = self.memory.query(scope, query, page).await?;
+            let count = match &result.result {
+                dim_agent_runtime::QueryOutput::Events { events } => events.len(),
+                dim_agent_runtime::QueryOutput::Rows { rows } => rows.len(),
+                _ => 0,
+            };
+            self.largest_read.fetch_max(count, Ordering::SeqCst);
+            Ok(result)
+        })
     }
 
     fn create_session<'a>(
@@ -131,20 +139,6 @@ impl dim_agent_runtime::TimelineStore for CountingTimelineStore {
         publish: dim_agent_runtime::PublishCallback,
     ) -> dim_agent_runtime::Result<()> {
         self.memory.append(key, events, publish)
-    }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> dim_agent_runtime::BoxFuture<
-        'a,
-        dim_agent_runtime::Result<Vec<Vec<dim_agent_runtime::StoredEvent>>>,
-    > {
-        for (_, range) in &segments {
-            let width = range.end().saturating_sub(*range.start()).saturating_add(1) as usize;
-            self.largest_read.fetch_max(width, Ordering::SeqCst);
-        }
-        self.memory.read_segments(session_id, segments)
     }
     fn trace<'a>(
         &'a self,
@@ -433,16 +427,6 @@ impl dim_agent_runtime::TimelineStore for InputHoldStore {
         }
         self.memory.append(key, events, publish)
     }
-    fn read_segments<'a>(
-        &'a self,
-        session_id: &'a str,
-        segments: Vec<(String, RangeInclusive<u64>)>,
-    ) -> dim_agent_runtime::BoxFuture<
-        'a,
-        dim_agent_runtime::Result<Vec<Vec<dim_agent_runtime::StoredEvent>>>,
-    > {
-        self.memory.read_segments(session_id, segments)
-    }
     fn trace<'a>(
         &'a self,
         key: &'a dim_agent_runtime::TimelineKey,
@@ -521,10 +505,13 @@ async fn launch_held_team(
         .tools
         .get_or_insert_default()
         .push("hold".into());
-    config.unix_path = Some(std::path::PathBuf::from("/tmp").join(format!(
-        "dim-server-test-{}/server.sock",
-        uuid::Uuid::new_v4()
-    )));
+    use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-server-test-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a socket directory under /tmp");
+    config.unix_path = Some(socket_dir.path().join("server.sock"));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     defaults::install(&mut builder);
@@ -532,6 +519,10 @@ async fn launch_held_team(
     dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(GateTools(gate.clone())));
     dim_app_server::collaboration::install(&mut builder);
     let server = serve(builder, config).await.unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
     let agent = server.agent().unwrap();
     let mut client = Client::new_version(&server, false, 4).await;
     let lead = leader(
@@ -746,7 +737,8 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
         let child = lead_session.branch("main".into(), cut, dim_agent_runtime::BranchOptions {
             prompt: "Startup inheritance child".into(),
             source: dim_agent_types::BranchSource::Host { operation_id: "startup-inheritance".into() },
-        }).await.unwrap();
+                    title: None,
+}).await.unwrap();
         assert_ok(&client.rpc("session.model.update", json!({"sessionId":lead,"branchId":"main","providerId":PROVIDER,"modelId":"beta"})).await);
         let selection = lead_session.line(&child).map(|owner| owner.get::<PromptSnapshot>()).unwrap().unwrap();
         let child_selection = selection.configuration.unwrap();
@@ -993,7 +985,8 @@ async fn large_report_readback_survives_member_close_and_is_branch_local() {
                     source: BranchSource::Host {
                         operation_id: "read-other-branch".into(),
                     },
-                },
+                                    title: None,
+},
             )
             .await
             .unwrap();
@@ -6307,11 +6300,14 @@ async fn undispatched_results_name_calls_from_their_starts() {
             PrepareContextHost,
         },
     };
+    use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-server-test-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a socket directory under /tmp");
     let config = ServerConfig {
-        unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-            "dim-server-test-{}/server.sock",
-            uuid::Uuid::new_v4()
-        ))),
+        unix_path: Some(socket_dir.path().join("server.sock")),
         ..Default::default()
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -6336,6 +6332,10 @@ async fn undispatched_results_name_calls_from_their_starts() {
     );
     dim_app_server::collaboration::install(&mut builder);
     let server = serve(builder, config).await.unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
     let agent = server.agent().unwrap();
     let mut client = Client::new_version(&server, false, 4).await;
     let lead = leader(
@@ -7005,10 +7005,13 @@ async fn launch_gated_tools(
     mut config: ServerConfig,
     extra: impl FnOnce(&mut AgentBuilder),
 ) -> (RunningServer, Agent) {
-    config.unix_path = Some(std::path::PathBuf::from("/tmp").join(format!(
-        "dim-server-test-{}/server.sock",
-        uuid::Uuid::new_v4()
-    )));
+    use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-server-test-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a socket directory under /tmp");
+    config.unix_path = Some(socket_dir.path().join("server.sock"));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
         dim_agent_runtime::MemoryTimelineStore::default(),
@@ -7025,6 +7028,10 @@ async fn launch_gated_tools(
     dim_app_server::collaboration::install(&mut builder);
     extra(&mut builder);
     let server = serve(builder, config).await.unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
     let agent = server.agent().unwrap();
     (server, agent)
 }
@@ -8929,7 +8936,7 @@ async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_
         assert_ok(&client.rpc("session.attach", json!({"sessionId":lead})).await);
         let unknown = client.rpc("session.collaboration.approval.get", json!({"sessionId":lead,"branchId":"missing","requestId":"missing"})).await;
         assert_eq!(unknown["result"]["state"], "ended");
-        let ended_branch = leader.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "Ended approval branch".into(), source: dim_agent_types::BranchSource::Host { operation_id: "ended-approval-branch".into() } }).await.unwrap();
+        let ended_branch = leader.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "Ended approval branch".into(), source: dim_agent_types::BranchSource::Host { operation_id: "ended-approval-branch".into() }, title: None }).await.unwrap();
         leader.idle(&ended_branch).await.unwrap();
         leader.end_branch(&ended_branch, dim_agent_types::BranchSource::Host { operation_id: "end-approval-branch".into() }).await.unwrap();
         let ended = client.rpc("session.collaboration.approval.get", json!({"sessionId":lead,"branchId":ended_branch,"requestId":"missing"})).await;
@@ -8992,7 +8999,7 @@ async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_
         }
         let (agent_id, member_id) = reused.unwrap();
         let cut = events(&leader).await.last().unwrap().sequence;
-        let child = leader.branch("main".into(), cut, dim_agent_runtime::BranchOptions { prompt: "Review on a separate line".into(), source: dim_agent_types::BranchSource::Host { operation_id: "approval-child".into() } }).await.unwrap();
+        let child = leader.branch("main".into(), cut, dim_agent_runtime::BranchOptions { prompt: "Review on a separate line".into(), source: dim_agent_types::BranchSource::Host { operation_id: "approval-child".into() }, title: None }).await.unwrap();
         leader.idle(&child).await.unwrap();
         leader.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(0, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
         assert_ok(&client.rpc("session.submit", json!({"sessionId":lead,"branchId":child,"text":tool(json!({"action":"request","agentId":agent_id,"sessionId":member_id,"prompt":"tool:danger {\"command\":\"child action\"}"})),"mode":"queue"})).await);
@@ -9234,9 +9241,35 @@ async fn new_members_sample_requesting_branch_policy_and_reused_members_keep_the
         let policy = json!({"preset":"workspace-write","allowedTools":["agent","echo","wait"],"disallowedTools":["forbidden"]});
         lead_session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(0, serde_json::from_value(policy.clone()).unwrap()).await.unwrap();
         let cut = events(&lead_session).await.last().unwrap().sequence;
-        let branch = lead_session.branch("main".into(), cut, dim_agent_runtime::BranchOptions { prompt: "Permission inheritance child".into(), source: dim_agent_types::BranchSource::Host { operation_id: "permission-inheritance".into() } }).await.unwrap();
-        let state = lead_session.line("main").map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>()).unwrap().unwrap();
-        lead_session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(state.version, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
+        let branch = lead_session
+            .branch(
+                "main".into(),
+                cut,
+                dim_agent_runtime::BranchOptions {
+                    prompt: "Permission inheritance child".into(),
+                    source: dim_agent_types::BranchSource::Host {
+                        operation_id: "permission-inheritance".into(),
+                    },
+                    title: None,
+                },
+            )
+            .await
+            .unwrap();
+        let state = lead_session
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>())
+            .unwrap()
+            .unwrap();
+        lead_session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>())
+            .unwrap()
+            .update(
+                state.version,
+                serde_json::from_value(json!({"preset":"full-access"})).unwrap(),
+            )
+            .await
+            .unwrap();
         let agent_id = client.rpc("agent.list", json!({})).await["result"][0]["agentId"].as_str().unwrap().to_owned();
         lead_session.submit(tool(json!({"action":"request","agentId":agent_id,"prompt":"hello"})), dim_agent_types::InputMode::Queue, &branch).await.unwrap();
         lead_session.idle(&branch).await.unwrap();
@@ -9288,7 +9321,7 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
         let leader = agent.get_session(lead).unwrap();
         let worker_agent = client.rpc("agent.list", json!({})).await["result"][0]["agentId"].as_str().unwrap().to_owned();
         assert_ok(&client.rpc("session.attach", json!({"sessionId":lead})).await);
-        let control = leader.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "Control cancellation from another branch".into(), source: dim_agent_types::BranchSource::Host { operation_id: "approval-control".into() } }).await.unwrap();
+        let control = leader.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "Control cancellation from another branch".into(), source: dim_agent_types::BranchSource::Host { operation_id: "approval-control".into() }, title: None }).await.unwrap();
         leader.idle(&control).await.unwrap();
         leader.line(&control).and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(0, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
         for (index, action) in ["leader_stop", "cancel", "close", "leader_readonly", "member_readonly"].into_iter().enumerate() {
@@ -9322,14 +9355,14 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
                         let current = client.rpc("session.collaboration.approval.get", json!({"sessionId":lead,"branchId":"main","requestId":request_id})).await;
                         assert_eq!(current["result"]["state"], "pending", "foreign identity cannot retire another member's approval");
                     }
-                    let branch = member.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "tool:danger {\"command\":\"child must not execute\"}".into(), source: dim_agent_types::BranchSource::Host { operation_id: "member-child-approval".into() } }).await.unwrap();
+                    let branch = member.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "tool:danger {\"command\":\"child must not execute\"}".into(), source: dim_agent_types::BranchSource::Host { operation_id: "member-child-approval".into() }, title: None }).await.unwrap();
                     poll("member child awaits approval", async || {
                         let approval = member
 .line(&branch)
                             .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
                             .ok()?;
                         let mut pending = false;
-                        approval.replay(|_| pending = true);
+                        approval.replay(|_, _| pending = true);
                         pending.then_some(())
                     }).await;
                     child = Some(branch);
@@ -9394,7 +9427,7 @@ async fn a_stopped_turn_keeps_a_delivered_members_later_approval_reachable() {
             events(&leader).await.iter().any(|event| matches!(&event.kind, EventKind::ToolCall(data) if data.calls.iter().any(|call| call.name == "wait"))).then_some(())
         }).await;
         assert_ok(&client.rpc("session.stop", json!({"sessionId":lead,"branchId":"main"})).await);
-        let child = member_session.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "tool:danger {\"command\":\"later\"}".into(), source: dim_agent_types::BranchSource::Host { operation_id: "stopped-leader-child".into() } }).await.unwrap();
+        let child = member_session.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "tool:danger {\"command\":\"later\"}".into(), source: dim_agent_types::BranchSource::Host { operation_id: "stopped-leader-child".into() }, title: None }).await.unwrap();
         let request = client.notice("approval.request").await;
         let request_id = request["params"]["requestId"].as_str().unwrap();
         let detail = client.rpc("session.collaboration.approval.get", json!({"sessionId":lead,"branchId":"main","requestId":request_id})).await;
@@ -9793,10 +9826,13 @@ async fn launch_branch_team() -> (
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let mut config = ServerConfig::default();
     config.session_defaults.tools = Some(vec!["branch".into(), "hold".into(), "echo".into()]);
-    config.unix_path = Some(std::path::PathBuf::from("/tmp").join(format!(
-        "dim-server-test-{}/server.sock",
-        uuid::Uuid::new_v4()
-    )));
+    use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-server-test-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a socket directory under /tmp");
+    config.unix_path = Some(socket_dir.path().join("server.sock"));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
         dim_agent_runtime::MemoryTimelineStore::default(),
@@ -9806,6 +9842,10 @@ async fn launch_branch_team() -> (
     dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(GateTools(gate.clone())));
     dim_app_server::collaboration::install(&mut builder);
     let server = serve(builder, config).await.unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
     let agent = server.agent().unwrap();
     let mut client = Client::new_version(&server, false, 4).await;
     let lead = leader(
@@ -10356,4 +10396,81 @@ async fn recovery_without_the_delivered_input_stops_nothing() {
     server.shutdown();
     server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(directory);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_approval_request_names_its_tool_and_risk() {
+    let (server, _agent) = identity_approval_team().await;
+    let mut client = Client::new_version_offering(
+        &server,
+        false,
+        4,
+        &["session.mcp.identity", "session.approval.tool"],
+    )
+    .await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":std::env::temp_dir(),"tools":["agent","echo","wait","danger","member_approval_allow","member_approval_reject"],"permissionPolicy":{"preset":"workspace-write","allowedTools":["agent"]}}),
+        )
+        .await;
+    assert_ok(&created);
+    let lead = created["result"]["sessionId"].as_str().unwrap();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":lead}))
+            .await,
+    );
+    say(
+        &mut client,
+        lead,
+        tool(json!({
+            "action":"request",
+            "profile":{"name":"identity-worker","description":"fixture","systemPrompt":"work","tools":["danger"]},
+            "prompt":"tool:danger {\"command\":\"cargo test\"}"
+        })),
+        "queue",
+    )
+    .await;
+    let request = client.notice("approval.request").await;
+    assert_eq!(request["params"]["call"]["name"], "member_approval_allow");
+    assert_eq!(
+        request["params"]["tool"],
+        json!({"name":"member_approval_allow","risk":"unclassified"}),
+        "{request}"
+    );
+    let request_id = request["params"]["requestId"].as_str().unwrap();
+    let detail = client
+        .rpc(
+            "session.collaboration.approval.get",
+            json!({"sessionId":lead,"branchId":"main","requestId":request_id}),
+        )
+        .await;
+    assert_ok(&detail);
+    assert_eq!(detail["result"]["state"], "pending", "{detail}");
+    let member = detail["result"]["descriptor"]["member"]["sessionId"]
+        .as_str()
+        .unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.stop",
+                json!({"sessionId":member,"branchId":"main"}),
+            )
+            .await,
+    );
+    poll("member approval ended", async || {
+        let ended = client
+            .rpc(
+                "session.collaboration.approval.get",
+                json!({"sessionId":lead,"branchId":"main","requestId":request_id}),
+            )
+            .await;
+        (ended["result"]["state"] == "ended").then_some(())
+    })
+    .await;
+    let socket = server.unix_path.clone().unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
 }

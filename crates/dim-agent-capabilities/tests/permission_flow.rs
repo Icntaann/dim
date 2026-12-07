@@ -777,7 +777,7 @@ async fn file_read_facts_decide_each_path_by_preset() {
                     .unwrap();
                 loop {
                     let mut pending = false;
-                    approval.replay(|_| pending = true);
+                    approval.replay(|_, _| pending = true);
                     if pending {
                         break;
                     }
@@ -789,7 +789,7 @@ async fn file_read_facts_decide_each_path_by_preset() {
                     .unwrap();
                 session.idle("main").await.unwrap();
                 assert_eq!(text(&last_result(&session, "main").await), "read ran");
-                approval.replay(|request| panic!("stale read approval: {request:?}"));
+                approval.replay(|request, _| panic!("stale read approval: {request:?}"));
             }
             session.close().await.unwrap();
         }
@@ -1231,7 +1231,8 @@ async fn updates_are_versioned_per_branch_take_effect_when_dispatched_and_surviv
                     source: BranchSource::Host {
                         operation_id: "permission-child".into(),
                     },
-                },
+                                    title: None,
+},
             )
             .await
             .unwrap();
@@ -1290,6 +1291,7 @@ async fn full_access_releases_all_waiting_calls_without_user_responses() {
                     source: BranchSource::Host {
                         operation_id: "waiting-child".into(),
                     },
+                    title: None,
                 },
             )
             .await
@@ -1384,7 +1386,7 @@ async fn full_access_releases_all_waiting_calls_without_user_responses() {
                 "each waiting request must end exactly once"
             );
         }
-        approval.replay(|request| panic!("stale approval: {request:?}"));
+        approval.replay(|request, _| panic!("stale approval: {request:?}"));
         child_approval
             .respond(&child_request, ApprovalDecision::Deny)
             .await
@@ -1510,7 +1512,7 @@ impl rutis::host::DynPlugin for RespondOnStop {
                 vec!["stop/interrupt".to_owned()],
                 Arc::new(move |_| {
                     let mut pending = Vec::new();
-                    approval.replay(|request| pending.push(request.approval_id.clone()));
+                    approval.replay(|request, _| pending.push(request.approval_id.clone()));
                     for id in pending {
                         let _ = approval
                             .respond(&id, ApprovalDecision::Allow)
@@ -1558,7 +1560,7 @@ async fn a_response_that_finds_its_batch_stopped_ends_as_an_interrupt() {
             .unwrap();
         loop {
             let mut pending = false;
-            approval.replay(|_| pending = true);
+            approval.replay(|_, _| pending = true);
             if pending {
                 break;
             }
@@ -2183,6 +2185,8 @@ fn exec_call(command: &str) -> AdmitCall {
             name: "exec".into(),
             input,
         },
+        mcp_origin: None,
+        mcp_owner: None,
     }
 }
 
@@ -2371,7 +2375,7 @@ async fn a_policy_change_during_advice_does_not_leave_a_stale_question() {
         .expect("the policy change before request registration was lost")
         .unwrap()
         .unwrap();
-    approval.replay(|request| panic!("stale approval: {request:?}"));
+    approval.replay(|request, _| panic!("stale approval: {request:?}"));
     assert_eq!(*asked.lock().unwrap(), ["hooks"]);
     session.close().await.unwrap();
     agent.close().await.unwrap();
