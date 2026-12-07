@@ -23449,37 +23449,124 @@ mod tests {
         path
     }
 
-    /// What a run's export says about its own compaction and input estimate:
-    /// the fact the request markers cannot tell apart from a lost prompt.
-    fn compaction_evidence(out: &Path, arm: &str) -> String {
+    #[derive(Default)]
+    struct LineCompaction {
+        starts: Vec<(Option<u64>, dim_agent_types::ContextCompactionStartData)>,
+        results: Vec<dim_agent_types::ContextCompactionData>,
+        budgets: Vec<dim_agent_types::ContextBudgetData>,
+    }
+
+    /// Reads per-line compaction starts, outcomes and budget estimates from a
+    /// run's timeline export.
+    fn read_compaction_evidence(out: &Path, arm: &str) -> BTreeMap<String, LineCompaction> {
         let path = out
             .join("outputs")
             .join(arm)
             .join("case")
             .join("run-0.timeline.jsonl");
-        let (mut statuses, mut estimates) = (Vec::new(), Vec::new());
-        if let Ok(export) = std::fs::read_to_string(&path) {
-            for line in export.lines() {
-                let Ok(value) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                let event = &value["event"];
-                match (event["type"].as_str(), event["name"].as_str()) {
-                    (Some("context"), Some("compaction")) => statuses.push(format!(
-                        "{} {}",
-                        event["data"]["status"].as_str().unwrap_or("-"),
-                        event["data"]["strategy"].as_str().unwrap_or("-")
-                    )),
-                    (Some("context"), Some("budget")) => estimates.push(
-                        event["data"]["estimatedInputTokens"]
-                            .as_f64()
-                            .unwrap_or_default(),
-                    ),
-                    _ => {}
+        let mut lines: BTreeMap<String, LineCompaction> = BTreeMap::new();
+        let Ok(export) = std::fs::read_to_string(&path) else {
+            return lines;
+        };
+        for raw in export.lines() {
+            let Ok(value) = serde_json::from_str::<Value>(raw) else {
+                continue;
+            };
+            let branch = value["branch_id"].as_str().unwrap_or("-").to_owned();
+            let event = &value["event"];
+            match (event["type"].as_str(), event["name"].as_str()) {
+                (Some("context"), Some("compaction-start")) => {
+                    let start: dim_agent_types::ContextCompactionStartData =
+                        serde_json::from_value(event["data"].clone()).unwrap();
+                    lines
+                        .entry(branch)
+                        .or_default()
+                        .starts
+                        .push((event["sequence"].as_u64(), start));
                 }
+                (Some("context"), Some("compaction")) => {
+                    let result: dim_agent_types::ContextCompactionData =
+                        serde_json::from_value(event["data"].clone()).unwrap();
+                    lines.entry(branch).or_default().results.push(result);
+                }
+                (Some("context"), Some("budget")) => {
+                    let budget: dim_agent_types::ContextBudgetData =
+                        serde_json::from_value(event["data"].clone()).unwrap();
+                    lines.entry(branch).or_default().budgets.push(budget);
+                }
+                _ => {}
             }
         }
-        format!("compactions={statuses:?} estimates={estimates:?}")
+        lines
+    }
+
+    /// Formats per-line compaction start/result pairings and budget triples for
+    /// failure output without printing prompt or event bodies.
+    fn format_compaction_evidence(lines: &BTreeMap<String, LineCompaction>) -> String {
+        if lines.is_empty() {
+            return " lines=[]".into();
+        }
+        let mut out = String::new();
+        for (branch, line) in lines {
+            let starts: Vec<String> = line
+                .starts
+                .iter()
+                .map(|(sequence, start)| {
+                    let seq = sequence.map_or_else(|| "-".into(), |value| value.to_string());
+                    let trigger = match start.trigger {
+                        dim_agent_types::CompactionTrigger::Threshold => "threshold",
+                        dim_agent_types::CompactionTrigger::ProviderOutputBudgetExhausted => {
+                            "provider_output_budget_exhausted"
+                        }
+                        dim_agent_types::CompactionTrigger::Manual => "manual",
+                    };
+                    format!(
+                        "{{seq={seq} trigger={trigger} through={} strategy={}}}",
+                        start.through, start.strategy
+                    )
+                })
+                .collect();
+            let results: Vec<String> = line
+                .results
+                .iter()
+                .map(|result| {
+                    let start = result
+                        .start
+                        .map_or_else(|| "-".into(), |value| value.to_string());
+                    match &result.outcome {
+                        dim_agent_types::ContextCompactionResult::Completed {
+                            strategy, ..
+                        } => format!("{{status=completed start={start} strategy={strategy}}}"),
+                        dim_agent_types::ContextCompactionResult::Skipped { reason, .. } => {
+                            format!("{{status=skipped start={start} reason={reason}}}")
+                        }
+                        dim_agent_types::ContextCompactionResult::Failed { error, .. } => {
+                            format!("{{status=failed start={start} error={error}}}")
+                        }
+                        dim_agent_types::ContextCompactionResult::Cancelled { reason } => {
+                            format!("{{status=cancelled start={start} reason={reason}}}")
+                        }
+                    }
+                })
+                .collect();
+            let budgets: Vec<String> = line
+                .budgets
+                .iter()
+                .map(|budget| {
+                    format!(
+                        "{{estimatedInputTokens={} contextWindow={} outputTokens={}}}",
+                        budget.estimated_input_tokens, budget.context_window, budget.output_tokens
+                    )
+                })
+                .collect();
+            out.push_str(&format!(
+                "\n  line={branch} starts=[{}] results=[{}] budgets=[{}]",
+                starts.join(", "),
+                results.join(", "),
+                budgets.join(", ")
+            ));
+        }
+        out
     }
 
     /// Both arms run the shipped assembly on the same scenario, and the
@@ -23488,35 +23575,22 @@ mod tests {
     /// outgrow the run model's window.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn only_the_candidate_arm_carries_the_candidate_text() {
-        // The scenario makes the first turn's request cross the compaction
-        // threshold, and its cut replaces this run's whole history, so each
-        // arm's summarizer sees the message and the request after the change
-        // carries the compacted list. The sizes follow the compaction rule
-        // (`crates/dim-agent-capabilities/src/context_model.rs` and
-        // `context_policy.rs`) and the fixed request the assembly builds here,
-        // so a longer system prompt or tool catalog moves them with it.
-        //
-        // With B the input budget, the window less the output allowance, the
-        // trigger fires at B less its reserve: 10% of B, at least 16,000
-        // tokens and at most 20% of it, so at 0.8B while that cap binds
-        // (B under 80,000). A cut fits while its resident parts stay under
-        // 0.5B: the request's frame and baseline, the digest at 0.05B, the
-        // running turn's pinned input at 0.1B, and the replacement, a tenth
-        // of B at most, capped at half the output allowance.
-        //
-        // B at four times the fixed request leaves 0.35B = 1.4 fixed for the
-        // fixed request and its replacement, and a message of 2.5 fixed makes
-        // the first request 3.5 fixed: over the 3.2 fixed threshold, under
-        // the 4 fixed budget, and its cut's resident parts under half of it.
+        // The first turn stays below the 0.8B threshold trigger (`context_model.rs`),
+        // then `afterIdle` drives manual compaction (`settle_after_idle`) before
+        // submitting the second request. With B = 4 * fixed, a manual cut's
+        // resident parts fit under 0.5B; with a 2 * fixed message (8 * fixed bytes),
+        // the first request sits below 3 * fixed < 0.8B while exceeding the
+        // 0.25B retained tail so manual compaction summarizes it in one chunk
+        // under B (#2308).
         let fixed = fixed_request().await;
         let window = (4. * fixed).ceil() as u64 + OUTPUT_TOKENS;
-        let message = compaction_message((10. * fixed) as usize);
+        let message = compaction_message((8. * fixed) as usize);
         let fixture = Fixture::with_window(
             "candidate",
             summaries_and_judgements,
             json!({
                 "message": message,
-                "steers": [{"afterSeconds": 1.0, "text": "second"}],
+                "afterIdle": {"request": "second"},
                 "budget": {"turns": 6, "seconds": 120, "window": window},
                 "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
             }),
@@ -23540,37 +23614,23 @@ mod tests {
             ("timeline-tree/branch-description", BRANCH),
         ]);
         let report = fixture.evaluate(&options).await.unwrap();
-        assert!(
-            report.contains("candidate is inconclusive: no comparison is a regression"),
-            "{report}"
-        );
         let records = fixture.records(&options.out);
-        assert_eq!(records.len(), 2, "one run per arm");
-        for record in &records {
-            assert_eq!(record["stop"], "idle", "{record}");
-            // A steer taken inside the first turn joins it and starts no turn
-            // of its own; one taken after the turn ends starts the second
-            // turn. The scenario format's trigger is a tool call and this run
-            // makes none, so the steer stays on the wall clock and either
-            // shape may come out.
-            let turns = record["turns"].as_u64().unwrap_or_default();
-            assert!((1..=2).contains(&turns), "{record}");
-            assert_eq!(record["judgeOutcome"], "judged", "{record}");
-        }
         let current = fixture.arm("current");
         let candidate = fixture.arm("candidate");
-        // A current arm without a summarizer request means compaction did not
-        // run, not that the product prompt went missing; the failure states
-        // which requests each arm recorded.
+        let current_evidence = read_compaction_evidence(&options.out, "current");
+        let candidate_evidence = read_compaction_evidence(&options.out, "candidate");
         let mut diagnosis = String::new();
         for record in &records {
             diagnosis.push_str(&format!("\nrecord {record}"));
         }
-        for (arm, requests) in [("current", &current), ("candidate", &candidate)] {
+        for (arm, requests, evidence) in [
+            ("current", &current, &current_evidence),
+            ("candidate", &candidate, &candidate_evidence),
+        ] {
             diagnosis.push_str(&format!(
-                "\n{arm}: {} requests {}",
+                "\n{arm}: {} requests{}",
                 requests.len(),
-                compaction_evidence(&options.out, arm)
+                format_compaction_evidence(evidence)
             ));
             for request in requests.iter() {
                 diagnosis.push_str(&format!(
@@ -23582,55 +23642,143 @@ mod tests {
             }
         }
         assert!(
+            report.contains("candidate is inconclusive: no comparison is a regression"),
+            "{report}{diagnosis}"
+        );
+        assert_eq!(records.len(), 2, "one run per arm:{diagnosis}");
+        for record in &records {
+            assert_eq!(record["stop"], "idle", "{record}{diagnosis}");
+            assert_eq!(record["turns"], 2, "{record}{diagnosis}");
+            assert_eq!(record["judgeOutcome"], "judged", "{record}{diagnosis}");
+        }
+        for (arm, evidence) in [
+            ("current", &current_evidence),
+            ("candidate", &candidate_evidence),
+        ] {
+            let starts: Vec<_> = evidence
+                .iter()
+                .flat_map(|(branch, line)| {
+                    line.starts
+                        .iter()
+                        .map(move |(seq, start)| (branch.as_str(), *seq, start))
+                })
+                .collect();
+            let results: Vec<_> = evidence
+                .iter()
+                .flat_map(|(branch, line)| {
+                    line.results
+                        .iter()
+                        .map(move |result| (branch.as_str(), result))
+                })
+                .collect();
+            assert_eq!(
+                starts.len(),
+                1,
+                "{arm}: expected one compaction start:{diagnosis}"
+            );
+            assert_eq!(
+                results.len(),
+                1,
+                "{arm}: expected one compaction result:{diagnosis}"
+            );
+            let (start_branch, start_seq, start) = starts[0];
+            let (result_branch, result) = results[0];
+            assert_eq!(
+                start_branch, "main",
+                "{arm}: compaction starts on main:{diagnosis}"
+            );
+            assert_eq!(
+                result_branch, "main",
+                "{arm}: compaction completes on main:{diagnosis}"
+            );
+            assert_eq!(
+                start.trigger,
+                dim_agent_types::CompactionTrigger::Manual,
+                "{arm}: compaction uses the manual trigger:{diagnosis}"
+            );
+            assert_eq!(
+                start.strategy, "summary",
+                "{arm}: compaction starts with the summary strategy:{diagnosis}"
+            );
+            match &result.outcome {
+                dim_agent_types::ContextCompactionResult::Completed {
+                    strategy,
+                    diagnostics,
+                    ..
+                } => {
+                    assert_eq!(
+                        strategy, "summary",
+                        "{arm}: compaction completes with the summary strategy:{diagnosis}"
+                    );
+                    assert_eq!(
+                        diagnostics.trigger,
+                        dim_agent_types::CompactionTrigger::Manual,
+                        "{arm}: compaction diagnostics record the manual trigger:{diagnosis}"
+                    );
+                    assert_eq!(
+                        diagnostics.model_call_count, 1,
+                        "{arm}: compaction makes one summarizer call:{diagnosis}"
+                    );
+                }
+                _ => panic!("{arm}: compaction did not complete:{diagnosis}"),
+            }
+            assert!(
+                start_seq.is_some() && result.start == start_seq,
+                "{arm}: compaction result pairs with its start:{diagnosis}"
+            );
+        }
+        assert_eq!(
             current
                 .iter()
-                .any(|request| request.contains("You summarize a coding session")),
-            "the current arm's summarizer request carries the product prompt: {diagnosis}"
+                .filter(|request| request.contains("You summarize a coding session"))
+                .count(),
+            1,
+            "the current arm sends one summarizer request carrying the product prompt:{diagnosis}"
         );
         assert!(
             current
                 .iter()
                 .all(|request| !request.contains("CANDIDATE SUMMARY PROMPT")),
-            "the current arm never carries the candidate text"
+            "the current arm never carries the candidate text:{diagnosis}"
         );
-        assert!(
+        assert_eq!(
             candidate
                 .iter()
-                .any(|request| request.contains("CANDIDATE SUMMARY PROMPT")),
-            "the candidate arm's summarizer request carries the candidate text: {diagnosis}"
+                .filter(|request| request.contains("CANDIDATE SUMMARY PROMPT"))
+                .count(),
+            1,
+            "the candidate arm sends one summarizer request carrying the candidate text:{diagnosis}"
         );
         assert!(
             candidate
                 .iter()
                 .all(|request| !request.contains("You summarize a coding session")),
-            "the candidate arm never carries the product prompt"
+            "the candidate arm never carries the product prompt:{diagnosis}"
         );
         assert!(
             candidate.iter().any(|request| request.contains(BRANCH)),
-            "the second pair's text reaches the candidate arm"
+            "the second pair's text reaches the candidate arm:{diagnosis}"
         );
         assert!(
             current.iter().all(|request| !request.contains(BRANCH)),
-            "the current arm never carries the second pair's text"
+            "the current arm never carries the second pair's text:{diagnosis}"
         );
         // The compaction changes this run's history: the request right after
         // the change carries the whole message list, not the messages added
         // since.
         for arm in ["current", "candidate"] {
             let directory = options.out.join("outputs").join(arm).join("case");
-            assert_view_rebuilds(&directory);
+            assert_view_rebuilds(&directory, &diagnosis);
             let export = std::fs::read_to_string(directory.join("run-0.timeline.jsonl")).unwrap();
-            assert_eq!(
-                submitted_mode(&export, "second"),
-                Some(json!("steer")),
-                "{arm}: the timed steer's input/message carries mode steer"
-            );
             let view = std::fs::read_to_string(directory.join("run-0.judge-view.jsonl")).unwrap();
-            let changed = after_history_change(&export);
+            let changed = after_history_change(&export).unwrap_or_else(|| {
+                panic!("{arm}: the run's export holds a request after a history change:{diagnosis}")
+            });
             let rendered: Value = serde_json::from_str(view.lines().nth(changed).unwrap()).unwrap();
             assert!(
                 rendered["event"]["data"]["request"]["messages"].is_array(),
-                "{arm}: the request after the history change carries the whole list: {rendered}"
+                "{arm}: the request after the history change carries the whole list: \
+                 {rendered}{diagnosis}"
             );
         }
     }
@@ -23804,7 +23952,7 @@ mod tests {
             );
             // Every line survives in order and every request is rebuilt from
             // the view into the one the export carried.
-            let requests = assert_view_rebuilds(&directory);
+            let requests = assert_view_rebuilds(&directory, arm);
             assert!(
                 requests.len() > 1,
                 "{arm}: the run made more than one request"
@@ -23897,22 +24045,22 @@ mod tests {
     /// Asserts that a run's `judge-view.jsonl` is its export line for line,
     /// with every request rebuilt from the view alone into the one the export
     /// carried, and answers the view's rendered requests in order.
-    fn assert_view_rebuilds(directory: &Path) -> Vec<Value> {
+    fn assert_view_rebuilds(directory: &Path, context: &str) -> Vec<Value> {
         let export = std::fs::read_to_string(directory.join("run-0.timeline.jsonl")).unwrap();
         let view = std::fs::read_to_string(directory.join("run-0.judge-view.jsonl")).unwrap();
         assert_eq!(
             view.lines().count(),
             export.lines().count(),
-            "the view keeps every line of the export"
+            "the view keeps every line of the export:{context}"
         );
         let rebuilt = rebuilt_requests(&view);
-        assert!(!rebuilt.is_empty(), "the export carries requests");
+        assert!(!rebuilt.is_empty(), "the export carries requests:{context}");
         for (index, request) in &rebuilt {
             let original: Value =
                 serde_json::from_str(export.lines().nth(*index).unwrap()).unwrap();
             assert_eq!(
                 *request, original["event"]["data"]["request"],
-                "the request at line {index} is rebuilt from the view"
+                "the request at line {index} is rebuilt from the view:{context}"
             );
         }
         view.lines()
@@ -24046,7 +24194,7 @@ mod tests {
     /// The line of a run's export holding the first request whose messages do
     /// not extend its line's previous request's: the request a history change
     /// produced.
-    fn after_history_change(export: &str) -> usize {
+    fn after_history_change(export: &str) -> Option<usize> {
         let mut previous: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         for (index, raw) in export.lines().enumerate() {
             let Ok(line) = serde_json::from_str::<Value>(raw) else {
@@ -24060,12 +24208,12 @@ mod tests {
                 let extends =
                     messages.len() >= earlier.len() && messages[..earlier.len()] == earlier[..];
                 if !extends {
-                    return index;
+                    return Some(index);
                 }
             }
             previous.insert(branch, messages.clone());
         }
-        panic!("the run's export holds a request after a history change");
+        None
     }
 
     /// A run whose view does not fit the judge's budget is unjudged before
@@ -30535,7 +30683,7 @@ mod tests {
                     "{arm}: every prepare keeps its messages: {line}"
                 );
             }
-            assert_view_rebuilds(&directory);
+            assert_view_rebuilds(&directory, arm);
             let export = std::fs::read_to_string(directory.join("run-0.timeline.jsonl")).unwrap();
             assert_fixed_parts_rebuild(&export, &view);
         }
