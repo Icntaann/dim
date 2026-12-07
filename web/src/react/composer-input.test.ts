@@ -22,7 +22,7 @@ afterEach(() => {
 
 function sessionOf(id: string, methods: string[] = []): SessionView {
   const line: BranchView = { status: "ready", rows: [], queued: [], running: false, stopping: false, retry: undefined,
-    error: "", model: undefined, lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: "" }
+    error: "", model: undefined, lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: undefined }
   return { ...line, sessionId: id, defaultBranchId: "main", lines: [], branches: {}, retry: undefined,
     sessionRunning: false, methods, approvals: [], questions: [], delegationRevision: 0,
     permission: undefined, permissionVersion: undefined, toolMode: undefined, goal: undefined }

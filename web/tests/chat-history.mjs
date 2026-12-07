@@ -1045,9 +1045,10 @@ test("a failed optional probe leaves the transcript and explicit earlier retry a
   assert.equal(chat.views.session.status, "ready")
   assert.deepEqual(chat.views.session.rows.map(row => row.text), ["newest"])
   assert.equal(chat.views.session.earlier, true)
-  assert.equal(chat.views.session.historyError, "")
+  assert.equal(chat.views.session.historyError, undefined)
   assert.equal(await chat.loadEarlier("session", "main"), false)
-  assert.equal(chat.views.session.historyError, "Earlier display event is too large")
+  assert.equal(chat.views.session.historyError?.message, "Earlier display event is too large")
+  assert.equal(chat.views.session.historyError?.code, "history_too_large")
   readable = true
   assert.equal(await chat.loadEarlier("session", "main"), true)
   assert.deepEqual(chat.views.session.rows.map(row => row.text), ["oldest", "newest"])

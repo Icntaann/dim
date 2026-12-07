@@ -255,7 +255,7 @@ pub(super) async fn upgrade(tx: &Transaction<'_>) -> Result<()> {
             }
         }
     }
-    tx.batch_execute("CLOSE request_upgrade; UPDATE dim_store_format SET version=3 WHERE singleton")
+    tx.batch_execute("CLOSE request_upgrade")
         .await
         .map_err(db_error)
 }

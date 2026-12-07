@@ -294,7 +294,7 @@ function readySession(sessionId: string): SessionView {
     stopping: false, retry: undefined, sessionRunning: false, approvals: [], questions: [], methods: [], delegationRevision: 0,
     permission: { preset: "read-only", allowedTools: [], disallowedTools: [] }, permissionVersion: 1,
     toolMode: undefined, goal: undefined, queued: [], model: undefined, lines: [], branches: {}, lastTurnEnd: 3,
-    earlier: false, loadingEarlier: false, historyError: "",
+    earlier: false, loadingEarlier: false, historyError: undefined,
   }
 }
 

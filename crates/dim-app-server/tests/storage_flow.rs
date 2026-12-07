@@ -11541,6 +11541,22 @@ async fn a_v57_store_upgrades_in_place_once() {
 }
 
 #[tokio::test]
+async fn a_v59_store_upgrades_in_place_once() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    db.close().await.unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    connection.execute_batch(
+        "DROP TABLE agent_store_format;
+         CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 59));
+         INSERT INTO agent_store_format VALUES (59)",
+    ).unwrap();
+    upgrades_in_place_once(&database, connection, 59).await;
+}
+
+/// The replay record is an event-body field: a fork copies it verbatim and the
+/// v1 export envelope carries it unchanged.
+#[tokio::test]
 async fn a_response_record_survives_fork_and_export() {
     use dim_agent_types::ProviderResponseOutput;
     use serde_json::Value;

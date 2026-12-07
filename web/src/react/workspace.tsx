@@ -794,7 +794,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
 
   return <><Timeline ref={timeline} sessionId={session.sessionId} active={active} rows={branch?.rows ?? []} queued={branch?.queued ?? []} earlier={branch?.earlier ?? false}
     working={ready && branch?.running && !branch.stopping && !pending}
-    loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError ?? ""} connected={connected} readOnly={sessionReadOnly || readOnly} retry={branch?.retry}
+    loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError?.message ?? ""} connected={connected} readOnly={sessionReadOnly || readOnly} retry={branch?.retry}
     actions={{
       taskReference, openLine,
       quote: canCompose ? (text, origin) => composer.current?.quote(text, origin) : undefined,

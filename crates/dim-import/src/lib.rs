@@ -242,7 +242,10 @@ pub fn facts_at(session: &ImportedSession, now: u64) -> Result<Vec<Fact>, Import
                 let id = push(
                     &mut events,
                     EventKind::InputMessage(InputMessageData {
-                        user: Some(UserInput { content }),
+                        user: Some(UserInput {
+                            content,
+                            ..UserInput::default()
+                        }),
                         mode: Some(InputMode::Append),
                         ..Default::default()
                     }),

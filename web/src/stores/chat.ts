@@ -902,7 +902,7 @@ export const useChatStore = defineStore("chat", () => {
         branch.before = loaded.window.before
         branch.through = through
         branch.loadingEarlier = false
-        branch.historyError = ""
+        branch.historyError = undefined
         const facts: WindowFacts = { turnEnded: loaded.projection.lastTurnEnd !== undefined, active: loaded.projection.activeRequestId(), seen: seenRequests(loaded.events) }
         const started = startedRequests(branch, channel, branchId, through)
         if (branch.progress !== undefined && staleProgress(branch.progress, facts, started)) branch.progress = undefined

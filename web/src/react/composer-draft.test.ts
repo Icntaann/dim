@@ -25,7 +25,7 @@ test("leaving and reopening a conversation keeps its complete draft until its ow
   const scrollIntoView = HTMLElement.prototype.scrollIntoView
   HTMLElement.prototype.scrollIntoView = vi.fn()
   const line: BranchView = { status: "ready", rows: [], queued: [], running: false, stopping: false, retry: undefined,
-    error: "", model: undefined, lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: "" }
+    error: "", model: undefined, lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: undefined }
   const session: SessionView = { ...line, sessionId: "first", defaultBranchId: "main", lines: [], branches: { side: line },
     retry: undefined, sessionRunning: false, methods: ["attachment.put", "session.files.search", "session.input.withdraw"], approvals: [], questions: [],
     delegationRevision: 0, permission: undefined, permissionVersion: undefined, toolMode: undefined, goal: undefined }
@@ -132,7 +132,7 @@ test("an operation failure stays in the toast stack until dismissed without chan
   vi.stubGlobal("React", React)
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
   const line: BranchView = { status: "ready", rows: [], queued: [], running: false, stopping: false, retry: undefined,
-    error: "", model: undefined, lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: "" }
+    error: "", model: undefined, lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: undefined }
   const session: SessionView = { ...line, sessionId: "failing", defaultBranchId: "main", lines: [], branches: {},
     retry: undefined, sessionRunning: false, methods: ["session.input.withdraw"], approvals: [], questions: [],
     delegationRevision: 0, permission: undefined, permissionVersion: undefined, toolMode: undefined, goal: undefined }

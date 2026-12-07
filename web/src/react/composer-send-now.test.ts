@@ -19,7 +19,7 @@ afterEach(() => {
 
 function view(overrides: Partial<BranchView> = {}): BranchView {
   return { status: "ready", rows: [], queued: [], running: true, stopping: false, retry: undefined,
-    error: "", model: undefined, lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: "", ...overrides }
+    error: "", model: undefined, lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: undefined, ...overrides }
 }
 
 function sessionOf(line: BranchView, methods: string[] = [], sessionId = "session"): SessionView {

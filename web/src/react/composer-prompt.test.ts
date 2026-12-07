@@ -18,7 +18,7 @@ const question: PendingQuestion = { requestId: "req", callId: "call", branchId: 
 
 function sessionOf(id: string, overrides: Partial<SessionView> = {}): SessionView {
   const line: BranchView = { status: "ready", rows: [], queued: [], running: true, stopping: false, retry: undefined,
-    error: "", model: undefined, lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: "" }
+    error: "", model: undefined, lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: undefined }
   return { ...line, sessionId: id, defaultBranchId: "main", lines: [], branches: {}, retry: undefined,
     sessionRunning: true, methods: [], approvals: [], questions: [], delegationRevision: 0,
     permission: undefined, permissionVersion: undefined, toolMode: undefined, goal: undefined, ...overrides }
