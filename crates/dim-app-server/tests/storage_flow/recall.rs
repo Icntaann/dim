@@ -544,6 +544,7 @@ async fn recall_prefers_a_short_safe_word_over_a_longer_unsafe_unicode_word() {
     })
     .await
     .expect("short safe word wins over a longer unsafe word");
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recall_prefers_a_short_safe_word_over_a_longer_case_bearing_word() {
@@ -623,5 +624,4 @@ async fn recall_prefers_a_short_safe_word_over_a_longer_case_bearing_word() {
     })
     .await
     .expect("short safe word wins over a longer case-bearing word");
-}
 }
