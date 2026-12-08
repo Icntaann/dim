@@ -273,6 +273,11 @@ impl Plugin for CollaborationDirectoryPlugin {
     }
 }
 
+/// A parked report write: the leader Session it names and the release that
+/// lets the write run. Feature `testing` only.
+#[cfg(feature = "testing")]
+pub(crate) type HeldAdoptWrite = (String, tokio::sync::oneshot::Sender<()>);
+
 /// Member management over stable records. Calls no Session capability and
 /// writes no Timeline; observes Sessions only via `closed()` and Agents'
 /// [`SessionRestored`] and [`UnloadedSessionDeleted`].
@@ -294,8 +299,7 @@ pub struct Collaboration {
     approval_forward_hold:
         Mutex<Option<tokio::sync::oneshot::Sender<approvals::HeldApprovalForward>>>,
     #[cfg(feature = "testing")]
-    adopt_write_hold:
-        Mutex<Option<tokio::sync::oneshot::Sender<(String, tokio::sync::oneshot::Sender<()>)>>>,
+    adopt_write_hold: Mutex<Option<tokio::sync::oneshot::Sender<HeldAdoptWrite>>>,
     stop: CancellationToken,
 }
 struct Peer {
@@ -336,9 +340,7 @@ impl Collaboration {
     /// it writes the report input. The receiver names the leader Session and
     /// supplies the sender that releases the write. Feature `testing` only.
     #[cfg(feature = "testing")]
-    pub fn hold_next_adopt_write(
-        &self,
-    ) -> tokio::sync::oneshot::Receiver<(String, tokio::sync::oneshot::Sender<()>)> {
+    pub fn hold_next_adopt_write(&self) -> tokio::sync::oneshot::Receiver<HeldAdoptWrite> {
         let (hold, reached) = tokio::sync::oneshot::channel();
         *self.adopt_write_hold.lock().unwrap() = Some(hold);
         reached
