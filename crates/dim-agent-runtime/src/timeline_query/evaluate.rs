@@ -138,8 +138,6 @@ pub fn text_candidate_terms(terms: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Whether `character` is a letter without case: its lowercase and uppercase
-/// forms are the same characters, so no backend needs case folding for it.
 fn caseless_letter(character: char) -> bool {
     character.is_alphabetic() && character.to_lowercase().eq(character.to_uppercase())
 }

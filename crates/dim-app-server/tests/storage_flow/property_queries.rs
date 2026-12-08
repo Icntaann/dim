@@ -4311,8 +4311,6 @@ async fn text_candidate_terms_match_across_stores_for_alphanumeric_punctuation_a
     db.close().await.unwrap();
 }
 
-/// The candidate terms both stores use for one query, with their statistics:
-/// a shared helper for the Unicode safe-word tests below.
 async fn unicode_candidate_counts(
     store: &SqliteTimelineStore,
     memory: &MemoryTimelineStore,

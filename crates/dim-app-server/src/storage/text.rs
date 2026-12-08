@@ -1070,11 +1070,6 @@ pub(super) fn populate_candidates(
     Ok(true)
 }
 
-/// The FTS5 trigram query for the candidate terms: the shared
-/// [`text_candidate_terms`] rule decides which terms may narrow candidates,
-/// and only terms of at least 3 characters can form trigrams. Terms are sliced
-/// by Unicode codepoint, the same unit the FTS5 trigram tokenizer indexes, so a
-/// smaller term never produces an empty gram or a byte-split panic.
 pub(super) fn trigrams(terms: &[String]) -> Option<Vec<String>> {
     let grams = text_candidate_terms(terms)
         .into_iter()

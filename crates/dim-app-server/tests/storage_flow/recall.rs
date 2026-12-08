@@ -318,7 +318,6 @@ async fn recall_selects_a_caseless_unicode_candidate_and_uses_the_index() {
     .expect("SQLite Recall flow");
 }
 
-/// Mock tools plus `collect`, whose result carries 100 brief context messages.
 struct Collect;
 impl ToolDriver for Collect {
     fn definitions(&self) -> Vec<ToolDefinition> {
