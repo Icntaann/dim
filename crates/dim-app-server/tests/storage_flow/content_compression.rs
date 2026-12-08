@@ -12,9 +12,6 @@ use dim_agent_runtime::{
 use serde_json::{Value, json};
 use std::num::NonZeroU64;
 
-#[path = "../fixtures/content_encoding.rs"]
-mod content_encoding;
-
 fn tool(name: &str, description: String) -> ToolDefinition {
     serde_json::from_value(json!({
         "name": name,

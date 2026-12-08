@@ -5,9 +5,6 @@ use super::content_compression::{call, prepare, request};
 use super::*;
 use dim_agent_runtime::testing::store_records;
 
-#[path = "../fixtures/content_encoding.rs"]
-mod content_encoding;
-
 #[tokio::test]
 async fn daemon_migrate_upgrades_a_v62_store_in_place() {
     let database = Database::new();
