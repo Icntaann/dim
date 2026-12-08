@@ -1119,9 +1119,14 @@ impl Reader {
     pub(super) fn before_v62(budget: usize) -> Self {
         Self::with_request_bodies(budget, RequestBodies::Rebuild, false)
     }
+    /// A request-rebuilding reader that knows whether the store carries
+    /// v62's body encoding column.
+    pub(super) fn with_encoding(budget: usize, encoded: bool) -> Self {
+        Self::with_request_bodies(budget, RequestBodies::Rebuild, encoded)
+    }
     /// A reader that does not rebuild the requests it returns.
-    pub(super) fn without_request_bodies(budget: usize) -> Self {
-        Self::with_request_bodies(budget, RequestBodies::Unused, true)
+    pub(super) fn without_request_bodies(budget: usize, encoded: bool) -> Self {
+        Self::with_request_bodies(budget, RequestBodies::Unused, encoded)
     }
     fn with_request_bodies(budget: usize, request_bodies: RequestBodies, encoded: bool) -> Self {
         Self {

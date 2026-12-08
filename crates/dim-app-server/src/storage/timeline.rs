@@ -539,9 +539,10 @@ impl SqliteTimelineStore {
     }
     /// A reader for one read call.
     fn reader(&self, request_bodies: RequestBodies) -> Reader {
+        let encoded = self.db.format >= 62;
         match request_bodies {
-            RequestBodies::Rebuild => Reader::new(self.content_budget),
-            RequestBodies::Unused => Reader::without_request_bodies(self.content_budget),
+            RequestBodies::Rebuild => Reader::with_encoding(self.content_budget, encoded),
+            RequestBodies::Unused => Reader::without_request_bodies(self.content_budget, encoded),
         }
     }
     /// One page of complete batches with rebuilt requests, retaining each stored

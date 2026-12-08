@@ -1431,6 +1431,9 @@ pub struct SqliteStorage {
     /// command-output layout differs. The Session-id admission compares a
     /// stored id's resolved output directory against this root (#2204).
     pub(super) output_root: PathBuf,
+    /// The store format this open reads: [`FORMAT`] after a writable open,
+    /// and the stored format a read-only open found.
+    pub(super) format: u32,
     upgraded_from: Option<u32>,
     /// What the v50 image conversion measured about its own work, kept for a
     /// flow test that bounds it; feature `testing` only.
@@ -2123,6 +2126,7 @@ DROP INDEX IF EXISTS timeline_policy_turns;",
             }),
             path,
             launch_flights: Arc::new(Mutex::new(HashMap::new())),
+            format: FORMAT,
             upgraded_from,
             #[cfg(feature = "testing")]
             converted,
@@ -2179,6 +2183,7 @@ DROP INDEX IF EXISTS timeline_policy_turns;",
                     .unwrap_or_else(|| PathBuf::from(super::COMMAND_OUTPUT_DIRECTORY)),
                 path,
                 launch_flights: Arc::new(Mutex::new(HashMap::new())),
+                format,
                 upgraded_from: None,
                 #[cfg(feature = "testing")]
                 converted: None,
