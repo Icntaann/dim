@@ -2,11 +2,23 @@
 
 This index is navigation. Delivery status lives in issues, not here.
 
-- [Timeline 关联部件逐项分析](design/examples/timeline-capability-analysis.md)（中文）：22 个候选部件、55 个事件的状态、恢复、交接与模型边界
-- [Timeline 承诺的有限模型检查](design/examples/capability-models/README.md)（中文）：逐项承诺、TLA+ 模型、恢复反例与可复现的 TLC 运行记录
-- [Timeline 跨模块交接验证](design/examples/timeline-handoff-verification.md)（中文）：SQLite 恢复、输入交接、插件换代与查询成本的流程证据及边界
-- [审批交接分析](design/examples/approval-handoff-analysis.md)（中文）：Permission、Approval 与 ToolExecutor 的准入边界和有限模型
-- [已知 Capability 与 Timeline 事件表](architecture/rust-agent/capability-event-inventory.md)（中文）：候选部件与事件导航，含作用域、职责、事件 key 和已知读写路径
+## Rules and decisions
+
+- [Architecture rules](rules/architecture.md)
+- [Build and verification rules](rules/build-and-verification.md)
+- [Release rules](rules/release.md)
+- [Issue maintenance rules](rules/issue-maintenance.md)
+- [Architecture and product decisions index & ledger](decisions/README.md)
+- [Documentation and governance decisions (028)](decisions/documentation-and-governance.md)
+- [Harness foundation, extension events, and recovery](decisions/harness-and-events.md)
+- [Plugin model, ownership, and cross-scope routing](decisions/plugin-model-and-routing.md)
+- [Permission, sandbox, file access, and grants](decisions/permission-sandbox-and-access.md)
+- [Observability](decisions/observability.md)
+- [Context usage accounting](decisions/context-usage.md)
+- [Formal TLA+ models](../models/)
+
+## Remaining design and evaluation notes (pending #2674)
+
 - [CLI feature list](feature-list.md)
 - [在两台电脑之间切换 Dim Alpha](design/research/native-terminal-targets.md)（中文，#2269）
 - [远程共享：连接方式、身份与凭据](design/remote-sharing.md)（中文，提案）：连接方式由 rutis 链路插件拥有、两层职责与连接安全、首次连接与凭据、迁移与分期
@@ -36,30 +48,9 @@ This index is navigation. Delivery status lives in issues, not here.
 - [Plugin management: requirements](design/plugin-management.md)（中文；one plugin concept, install, reload, replacement; requirements, not design）
 - [插件发现、分发与作者入口](design/plugin-distribution.md)（中文）：GitHub topic、内置官方目录、仓库子目录安装、runtime 选择与文档/skill 分工
 - [Skills installation](design/plugins/Skills.md): preview of a local or Git source without a manifest, selective installation into the user root, update and confirmed removal of loose Skills (#740)
-- [Document templates](templates/README.md)
-- [ADR 002 — Plugin scope](adr/002-plugin-scope.md)（[中文](zh/adr/002-plugin-scope.md)）
-- [ADR 003 — Approval scope](adr/003-approval-scope.md)（[中文](zh/adr/003-approval-scope.md)）
-- [ADR 004 — Session-owned MCP and business configuration](adr/004-loader-plugin-management.md)
-- [ADR 005 — Observe runs through the Timeline and process logs](adr/005-observability.md)
-- [ADR 006 — The plugin contract is concepts and conventions, not types](adr/006-plugin-contract.md)（[中文](zh/adr/006-plugin-contract.md)）
-- [ADR 007 — PluginManager keeps plugin configuration; rutis and content owners keep state](adr/007-plugin-configuration.md)
-- [ADR 008 — Documentation ownership and immutable ADRs](adr/008-documentation-ownership.md)
-- [ADR 009 — Permission decides; HostPlatform enforces](adr/009-permission-decides.md)
-- [ADR 010 — The sandbox is opt-in](adr/010-sandbox-opt-in.md)
-- [ADR 011 — Execution settings](adr/011-execution-settings.md)
-- [ADR 012 — Session grants](adr/012-session-grants.md)
-- [ADR 013 — Command output ownership](adr/013-command-output-ownership.md)
-- [ADR 014 — File access facts](adr/014-file-access-facts.md)
-- [ADR 015 — Sessions, branches and their content are plugins, not loader instances](adr/015-scopes-are-plugins.md)
 - [Plugin contract](design/plugin-contract.md): Dim's architecture as it applies to plugins: instance tree, placement, Dim's services and bus events, facts and their consumption, Capability（[中文](zh/design/plugin-contract.md)）
 - [How Dim uses rutis](design/rutis-usage.md): parts as loader rows, services by name, the catalog, crossing languages, the rutis lifecycle and bus, and the Rust/TypeScript bindings（[中文](zh/design/rutis-usage.md)）
 - [Sessions and branches are plugins, not loader instances](design/thin-instances.md): Session and branch scopes as plain plugins that mark their group on rutis 0.19.3, so creation reads no loader table (#594)
-- [Architecture and ownership](architecture/README.md)
-- [Architecture decisions](adr/README.md)
-- [ADR 022 — Timeline 属性查询与正文重建](adr/022-event-property-queries.md)（中文）：目标 API 与模块结构、属性查询、业务状态恢复和正文释放
-- [ADR 023 — 上下文用量由独立分支部件维护](adr/023-context-usage.md)（中文）：ContextUsage 的职责、增量统计、服务商校准及后续设计边界
-- [ADR 025 — The plugin runtime baseline is rutis 0.23](adr/025-rutis-0-23.md): the protocol-5 upgrade, shared version pin and chunked transport
-- [ADR 026 — Verification tiers, test coverage and CI governance](adr/026-verification-tiers-and-ci-governance.md)（[中文](zh/adr/026-verification-tiers-and-ci-governance.md)）：three operational test states, verification tiers (L0–L4), form-only doc checks and CI governance (#1938)
 - [Resume：按业务对象设计计算与读取](design/resume-read-design.md)（中文，草案）：usage、输入队列、Prompt、显示详情、SQL 执行和恢复校验的分项设计与成本验收
 - [当前状态字段索引](design/appserver/timeline-state-read-indexes.md)（中文，草案）：现有API缺口、完整索引键、源位置前驱和SQL扫描验收
 - [状态保存与恢复读取](design/owner-state-indexed-reads.md)（中文，草案）：按业务对象决定持久化；当前队列点查、Prompt有效引用、Usage数字和真实流程读写数量
@@ -73,9 +64,7 @@ This index is navigation. Delivery status lives in issues, not here.
 - [输入、轮次及活动输出的当前状态读取](design/input-state-read.md)：输入队列、轮次身份和输出字符水位
 - [Goal 属性查询与状态恢复](design/plugins/Goal-property-queries.md)（中文）：统一状态记录下的查询对象、状态来源、剩余遍历和删除重算提案
 - [Goal 状态结果读取](design/plugins/Goal-state-read.md)（中文，草案）：完整目标业务状态；运行只在内存，重载暂停，不恢复旧执行
-- [Rust agent design documents](architecture/README.md#design-documents)
 - [Owner-independent Timeline instances](design/collaboration-timeline.md) (#335)
-- [Timeline 合同、实现与模型对应](design/examples/timeline-contract-coverage.md)：公共约定的证据入口与有限模型边界
 - [Timeline branches](design/timeline-branches.md): what branches are for, branch versus member and fork, messages between lines, identity across compaction, ending a line (#427)（[中文](zh/design/timeline-branches.md)）
 - [Context replay memory plan](design/context-replay-memory.md)（中文）：每步重建的拷贝链、按边界重放与共享消息
 - [Context read switches and the cut](design/context-read-and-compaction.md)（中文）：两个冗余开关列、状态重放与消息收集的边界、一次性迁移
@@ -84,11 +73,6 @@ This index is navigation. Delivery status lives in issues, not here.
 - [Model-facing prompts](design/model-prompts.md): the channels that carry model text, protocol versus policy, who may change what, the input guide, one prompt language, and how a prompt change is judged (#429)（[中文](zh/design/model-prompts.md)）
 - [Agent environment awareness](design/agent-environment.md): clients and settings as model state; client view deferred; the snapshot delivery pattern, noise budget and boundaries (#1018–#1022)
 - [Timeline-first TUI](design/timeline-ui.md): the TUI's Timeline as the primary surface, opening lines and forks from a point of it, line markers and cuts（[中文](zh/design/timeline-ui.md)）
-- [Local-execution plugin contracts](architecture/rust-agent/plugins/README.md)
-- [Build environment](architecture/build.md)
-- [Terminal end-to-end suite](architecture/tui-e2e.md): the local tmux suite, its scenarios, the raw-output evidence for escapes, and the inventory of PTY cases still in CI
-- [Local development and managed provider boundary](architecture/development.md)
-- [内存快速增长与不释放：分析方案](architecture/memory-investigation.md)（中文）：同版本隔离复现、进程内存与存活分配分析
 - [Clients](design/clients.md): which clients exist, what they share, capability coverage per client, gaps and open decisions（[中文](zh/design/clients.md)）
 - [客户端 UI 扩展](design/client-ui-extensions.md)：框架无关的面板挂载、公开服务、内容生命周期与展示资源（#1136）
 - [Native CLI contract](../crates/dim-cli/README.md)
@@ -153,7 +137,5 @@ This index is navigation. Delivery status lives in issues, not here.
 - [Timeline export](design/appserver/timeline-export.md) (ADR 005 D3, #275)（[中文](zh/design/appserver/timeline-export.md)）
 - [Badcase 评测流水线](eval/usercases-pipeline.md)（中文，#1701）：用户提交、dogfood 与公开 issue 三个来源的证据包与授权、分诊去向、区分度证明、按根案例读结果、闭环与撤回
 - [证据包打包](eval/evidence-pack.md)（中文，#1701）：Timeline 进证据包之前在本机的分级披露、标识替换与输出校验
-- [Release packaging and self-hosted workflows](release/README.md)
-- [Container image release](release/docker-image.md) (Draft): the proposed ghcr.io image for the Linux executable, its volumes, clients, build from original release archives and security boundary
 - [Tool origin read](design/tool-origin-read.md) — point lookup for tool arguments outside a transcript window.
 - [Aimux](../crates/dim-agent-aimux/README.md), the model protocol implementations from crates.io that the Agent calls

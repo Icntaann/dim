@@ -5,7 +5,7 @@ description: Prepares, publishes and verifies Dim nightly CLI releases for the c
 
 # Publish a Dim nightly
 
-Read the [nightly release contract](../../../docs/release/README.md#nightly-curl-channel). Before creating a tag, check the target `origin/main` tree for `.github/workflows/nightly.yml` and `scripts/install-nightly.sh`. If either is absent, report [#2131](https://github.com/arcships/dim/issues/2131) as a prerequisite rather than using the alpha workflow.
+Read the [nightly release rules](../../../docs/rules/release.md#2-nightly-channel-curl). Before creating a tag, check the target `origin/main` tree for `.github/workflows/nightly.yml` and `scripts/install-nightly.sh`. If either is absent, report [#2131](https://github.com/arcships/dim/issues/2131) as a prerequisite rather than using the alpha workflow.
 
 Fetch `origin/main` and read remote tags with `git ls-remote --tags --refs origin 'refs/tags/v*-nightly.*'`. Use the `X.Y.Z` core from that commit's workspace version unless the user specifies another. Within that core, compare exact nightly suffixes numerically, including tags whose assets have expired. Start at `.1` or increment the largest `N`. A preparation request reports the proposed tag and source SHA without triggering a run.
 

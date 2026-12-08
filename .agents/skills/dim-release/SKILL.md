@@ -7,7 +7,7 @@ description: Prepare Dim release versions and release PRs, or build and publish 
 
 Use this skill for committed release metadata and the GitHub CI route. CI currently accepts only `X.Y.Z-alpha.N`; it does not publish the Rust CLI to the stable or beta channels. A release is prepared by a release PR and dispatched from `main` afterwards, where the dispatch refuses a version the merged tree does not carry. Use [dim-alpha-release](../../../skills/dim-alpha-release/SKILL.md) only when selecting the local Mac alternative.
 
-Read [version preparation](../../../docs/release/README.md#version-preparation) before editing metadata and [alpha npm publication](../../../docs/release/README.md#alpha-npm-publication) before operating CI. Read runner prerequisites only when a build is requested.
+Read [release rules](../../../docs/rules/release.md#1-alpha-channel-npm-and-github-prerelease) before editing metadata or operating CI. Read runner prerequisites only when a build is requested.
 
 ## Requested stage
 

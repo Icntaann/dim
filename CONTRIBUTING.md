@@ -2,11 +2,10 @@
 
 ## Set up and build
 
-Follow the [build environment guide](docs/architecture/build.md) for the pinned
-Rust toolchain and platform prerequisites. From the repository root, build the
+Follow the [build and verification rules](docs/rules/build-and-verification.md) for the pinned
+Rust toolchain, platform prerequisites, and isolated `DIMCODE_HOME` / `--home` usage. From the repository root, build the
 native CLI with `cargo build --locked -p dimcode`. For an API-key setup and a
-local run, see [Daily development](README.md#daily-development) and the
-[development guide](docs/architecture/development.md). Run Dim with an isolated
+local run, see [Daily development](README.md#daily-development). Run Dim with an isolated
 `DIMCODE_HOME` or `--home` so your development sessions and credentials stay
 separate from your everyday setup.
 
