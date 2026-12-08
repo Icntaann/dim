@@ -42,8 +42,6 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-/// Bounds a flow step that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 const SETTLE: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
@@ -317,16 +315,12 @@ async fn login(service: &OpenAICodexOAuthService, account: &str) {
         AttemptStatus::Completed
     );
 }
-/// Waits for the fixture to answer the device flow's token request.
 async fn token_response(f: &Fixture) {
     tokio::time::timeout(SETTLE, f.device_success.notified())
         .await
         .expect("the device token response did not arrive");
 }
 
-/// Waits for a device attempt to leave `Pending`. The tests do not test the
-/// completion deadline; a whole-suite run can make the exchange slower than a
-/// short guard.
 async fn wait_for_login(grok: &GrokOAuthService, attempt_id: uuid::Uuid) {
     tokio::time::timeout(Duration::from_secs(30), async {
         while grok.attempt_status(attempt_id).await.unwrap() == AttemptStatus::Pending {
@@ -347,8 +341,6 @@ fn write(home: &Path, value: &Value) {
     .unwrap();
 }
 
-/// Login and refresh preserve the existing TS contract; a token response that omits `expires_in`
-/// defaults to 3600 seconds.
 #[tokio::test]
 async fn codex_login_refresh_logout_and_restart_preserve_account_boundaries() {
     let (f, server, home) = fixture().await;
@@ -1742,13 +1734,8 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
     fs::remove_dir_all(home).unwrap();
 }
 
-/// A 1x1 WebP: a format neither the native xAI routes nor the managed Grok
-/// subscription takes.
 const WEBP: &str = "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==";
 
-/// The managed Grok subscription is an xAI destination served over the
-/// compatible protocol: its connection names the `xai` vendor package, and a
-/// standalone call refuses a WebP before sending anything.
 #[tokio::test]
 async fn the_managed_grok_route_takes_only_the_native_xai_image_formats() {
     let (f, server, home) = fixture().await;

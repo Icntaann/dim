@@ -15,7 +15,6 @@ fn input(text: &str) -> EventDraft {
     EventKind::InputMessage(InputMessageData::text(text, None)).into()
 }
 
-/// Counts every query from the store, in call order.
 #[derive(Default)]
 struct Reads {
     memory: MemoryTimelineStore,
@@ -142,9 +141,6 @@ async fn store_pages_read_only_the_requested_complete_batches() {
     );
 }
 
-/// Decodes a checkpoint whose resume is the sequence held in the snapshot
-/// state, on `main`, with an event id the store does not hold: the read keeps
-/// the recorded position.
 fn checkpoint_resume(
     snapshot: &RecoverySnapshot,
     _anchor: &AgentEvent,
@@ -158,8 +154,6 @@ fn checkpoint_resume(
         state: ProjectionCheckpointState::default(),
     })
 }
-/// Decodes a checkpoint whose resume names the event id held in the snapshot
-/// state, before a colon, and a position that need not be that event's.
 fn checkpoint_resume_by_id(
     snapshot: &RecoverySnapshot,
     _anchor: &AgentEvent,
@@ -540,8 +534,6 @@ async fn unknown_storage_keys_cannot_create_sessions_or_branches() {
     assert_eq!(store.head(&main).await.unwrap(), 1);
 }
 
-/// Finalizers of a closing scope still commit their terminal events; the
-/// unloading `before` hooks no longer run, so the original is committed.
 #[tokio::test]
 async fn closing_scope_commits_the_original_event_without_before() {
     let store = Arc::new(MemoryTimelineStore::default());
@@ -632,8 +624,6 @@ async fn before_keys_accept_a_domain_wildcard() {
     assert_eq!(other.tags, None);
 }
 
-/// A checkpoint selection reads the anchor as one event and never a range
-/// that spans it to the cut, so the tail is not decoded twice.
 #[tokio::test]
 async fn a_checkpoint_selection_decodes_one_anchor_event() {
     let store = Arc::new(Reads::default());
@@ -691,8 +681,6 @@ async fn a_checkpoint_selection_decodes_one_anchor_event() {
     );
 }
 
-/// A live branch serves the anchor from its hot window: the anchor check makes
-/// no store read, and the checkpoint is used.
 #[tokio::test]
 async fn a_checkpoint_anchored_in_the_hot_window_is_used() {
     let store = Arc::new(Reads::default());
@@ -754,8 +742,6 @@ async fn a_checkpoint_anchored_in_the_hot_window_is_used() {
     );
 }
 
-/// An anchor row inside an atomic batch keeps its checkpoint: the anchor is
-/// one event, so it is read at its sequence like any other.
 #[tokio::test]
 async fn a_checkpoint_anchored_inside_an_atomic_batch_is_still_used() {
     let store = Arc::new(Reads::default());
@@ -806,9 +792,6 @@ async fn a_checkpoint_anchored_inside_an_atomic_batch_is_still_used() {
     );
 }
 
-/// A child branch whose first event is inside a multi-event batch anchors a
-/// checkpoint at it: the restore reads that event alone, never the branch's
-/// prefix to its head.
 #[tokio::test]
 async fn a_first_event_anchor_inside_an_atomic_batch_is_read_alone() {
     let store = Arc::new(Reads::default());
@@ -891,9 +874,6 @@ async fn a_first_event_anchor_inside_an_atomic_batch_is_read_alone() {
     );
 }
 
-/// The resume event the checkpoint names by id is the position the read
-/// begins at; the position stored beside it is only used when the store holds
-/// no such id.
 #[tokio::test]
 async fn a_checkpoint_resumes_at_the_event_its_id_names() {
     let store = Arc::new(Reads::default());
@@ -1012,7 +992,6 @@ async fn checkpoint_at_unpublished_through_bounds_resume_lookup_to_published_hea
     callback(Ok(()));
 }
 
-/// A resume id no stored event carries leaves the recorded position in use.
 #[tokio::test]
 async fn a_resume_id_the_store_does_not_hold_keeps_the_recorded_position() {
     let store = Arc::new(Reads::default());
@@ -1077,9 +1056,6 @@ fn branch_create(branch: &str, at: u64) -> EventDraft {
     .into()
 }
 
-/// `main` with facts `main-1`..`main-<main_head>`, the `child` branch create
-/// at `cut`, and `child` cut there with facts `child-1`..`child-<n>`. The
-/// create is a fact of `main` at sequence `cut`, so an ancestor reads it.
 async fn chain_created_at(main_head: u64, cut: u64, child_facts: u64) -> (Timeline, Timeline) {
     let store = Arc::new(MemoryTimelineStore::default());
     store
@@ -1125,8 +1101,6 @@ async fn chain_with_a_tall_ancestor(main_head: u64, child_facts: u64) -> (Timeli
     chain_created_at(main_head, main_head, child_facts).await
 }
 
-/// `main` with two single facts, one atomic batch of three and two more
-/// singles: `main-1`..`main-7` at sequences 1..7.
 async fn batched_timeline() -> Timeline {
     let store = Arc::new(MemoryTimelineStore::default());
     store
@@ -1161,8 +1135,6 @@ async fn batched_timeline() -> Timeline {
     timeline
 }
 
-/// A store that accepts the first batch and answers it as failed without
-/// writing, as a writer whose commit fails after admission would.
 #[derive(Default)]
 struct FailedAppend {
     memory: MemoryTimelineStore,

@@ -1,10 +1,3 @@
-//! BackgroundExec: this branch's detached `exec` commands, see
-//! `docs/architecture/rust-agent/plugins/WorkspaceTools.md#backgroundexec` and the detached
-//! work contract of `event-driven-flows.md` §3. The capability owns the task
-//! table, writes `exec/started` / `exec/ended`, and wakes the branch at the
-//! dispatch of every `exec/ended` that is not `cancelled`. Each running task
-//! holds its Session (`sessionScope.keep`) until its `exec/ended` is
-//! appended, so an idle unload never ends it (idle unload §5, R2).
 use super::exec::{background_result, recovered_result};
 use crate::{
     context_block,
@@ -33,9 +26,7 @@ pub struct StartRequest {
     pub turn_id: String,
     pub request_id: String,
     pub call_id: String,
-    /// Proposed id; a `before` hook may rewrite it, the final one is returned.
     pub task_id: String,
-    /// The owner's task id; `task_id` is the branch-visible id a hook may rewrite.
     pub host_task_id: String,
     pub description: String,
     pub title: Option<String>,
@@ -44,75 +35,50 @@ pub struct StartRequest {
 
 #[derive(Debug)]
 pub enum StartError {
-    /// The branch or Session is closing, or this instance is unloading.
     Closing,
-    /// `exec/started` was not written.
     Timeline(AgentError),
 }
 
 #[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TaskError {
-    /// Required task facts could not be read.
     #[error("{0}")]
     Read(#[serde(skip)] AgentError),
-    /// No matching task or live output on this branch.
     #[error("no such task is known on this branch")]
     Unknown,
-    /// This instance was unloaded.
     #[error("BackgroundExec is closed")]
     Closed,
-    /// The stop is pending: the owner has not confirmed the task's release, so
-    /// the task is still running; a later stop reads its result.
     #[error("the task is still running; the stop is pending")]
     Running,
 }
 
 use crate::host_platform::{OutputPage, OutputPageError};
 
-/// Why waiting for a task's end answered nothing.
 #[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WaitError {
-    /// Required task facts could not be read.
     #[error("{0}")]
     Read(#[serde(skip)] AgentError),
-    /// No matching task on this branch.
     #[error("no such task is known on this branch")]
     Unknown,
-    /// This instance was unloaded, or the task's record was released.
     #[error("BackgroundExec is closed")]
     Closed,
-    /// The wait's own timeout elapsed first.
     #[error("the task did not end before the timeout")]
     Timeout,
 }
 
-/// Default page and largest page the paged read serves; a caller's `limit`
-/// clamps to the latter.
 pub const OUTPUT_PAGE_BYTES: u64 = 1024 * 1024;
 pub const OUTPUT_PAGE_BYTES_MAX: u64 = 4 * 1024 * 1024;
 
-/// How long `stop` waits for a terminal before it answers the pending stop: the
-/// owner confirms the release first, and a terminal that cannot be confirmed
-/// stays pending instead of blocking the caller.
 const STOP_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct Task {
     description: String,
     cancel: CancellationToken,
-    /// The owner's task id while this process owns the task; absent for a
-    /// task rebuilt from the Timeline after an unload.
     host_task_id: Option<String>,
-    /// The task's registered output file (`exec/started.output_path`): what
-    /// the paged read answers from, in every state of the task.
     output_path: String,
-    /// The terminal preview, stored once the owner ends so a read during the
-    /// `exec/ended` commit serves the final bytes.
     final_preview: Option<String>,
-    /// The dispatched `exec/ended`, once its wake decision is done.
     ended: watch::Sender<Option<ExecEndedData>>,
-    /// Set when the owner answered the stop as unconfirmed; the terminal follows.
     pending_stop: watch::Sender<bool>,
 }
 impl Task {
@@ -243,7 +209,6 @@ fn never_cancelled() -> crate::host::CancelledFn {
 
 #[derive(Default)]
 struct State {
-    /// Rejects new starts.
     closing: bool,
     closed: bool,
     tasks: HashMap<String, Task>,
@@ -253,23 +218,15 @@ pub struct BackgroundExec {
     platform: Arc<crate::host_platform::HostPlatform>,
     timeline: Arc<Timeline>,
     from: Option<TimelinePosition>,
-    /// Gives each task its Session hold, which this part's row owns.
     scope: Arc<dim_agent_runtime::SessionScope>,
     ctx: Ctx,
-    /// Parent of every task's cancellation; cancelled on unload and branch close.
     lifecycle: CancellationToken,
-    /// Supervising tasks, each holding one process until `exec/ended`.
     tasks: TaskTracker,
     state: Mutex<State>,
 }
 
 #[rutis::service]
 impl BackgroundExec {
-    /// Records the task with `exec/started` and supervises `process`; on
-    /// failure the process is terminated and reaped before returning.
-    ///
-    /// Starting needs the live process, so it is the exec tool's own
-    /// operation; the `backgroundExec` face serves the task id afterwards.
     #[service(skip)]
     pub async fn start(self: &Arc<Self>, request: StartRequest) -> Result<String, StartError> {
         #[cfg(feature = "testing")]
@@ -418,8 +375,6 @@ impl BackgroundExec {
         Ok(task_id)
     }
 
-    /// Reads the live capture without reconstructing a resource from history:
-    /// what `backgroundExec.output` answers.
     pub async fn output(&self, task_id: String) -> Result<String, TaskError> {
         let (host_task_id, _) = {
             let state = self.state.lock().unwrap();
@@ -471,9 +426,6 @@ impl BackgroundExec {
         }
     }
 
-    /// Reads one page of the task's registered output file, by byte offset:
-    /// what `backgroundExec.outputPage` answers. `limit` rejects 0 and clamps
-    /// to [`OUTPUT_PAGE_BYTES_MAX`]; a dropped call drops the read.
     pub async fn output_page(
         &self,
         task_id: String,
@@ -487,10 +439,6 @@ impl BackgroundExec {
         self.page(&task_id, cursor, limit).await
     }
 
-    /// The paged read behind [`Self::output_page`]. A live owner serves it
-    /// from the task record; a recovered task reads the registered file. The
-    /// file is append-only, so a cursor the method handed out always names a
-    /// byte that never changes.
     async fn page(
         &self,
         task_id: &str,
@@ -554,9 +502,6 @@ impl BackgroundExec {
             .await
     }
 
-    /// Waits until the task ends, or `timeout_ms` elapses: what
-    /// `backgroundExec.wait` answers. An ended task answers its record at
-    /// once; a dropped call releases the wait.
     pub async fn wait(&self, task_id: String, timeout_ms: u64) -> Result<ExecEndedData, WaitError> {
         let current = {
             let state = self.state.lock().unwrap();
@@ -613,13 +558,6 @@ impl BackgroundExec {
             .map(|task| task.pending_stop.clone())
     }
 
-    /// Stops a task and answers the owner's terminal: a native command or a
-    /// background job ends `cancelled` and does not wake, while a shell command
-    /// is interrupted and ends with the interrupted line's own status, so it
-    /// wakes. Returns once its `exec/ended` is dispatched; a task that already
-    /// ended keeps its result and its wake. When the owner has not confirmed the
-    /// release, answers `running`: the task keeps its record and hold, and its
-    /// terminal follows.
     pub async fn stop(&self, task_id: String) -> Result<ExecEndedData, TaskError> {
         let current = {
             let mut state = self.state.lock().unwrap();
@@ -696,10 +634,6 @@ impl BackgroundExec {
         Box::pin(async { Ok(()) })
     }
 
-    /// The wake of one dispatched `exec/ended`, decided by its status and
-    /// position: every status but `cancelled` (a stop, branch close or
-    /// unload) wakes, including the `failed` terminal a later generation
-    /// wrote, unless the end comes after the branch-close interrupt.
     async fn ended(&self, event_id: &str, data: ExecEndedData) -> dim_agent_runtime::Result<()> {
         let (name, done) = {
             let state = self.state.lock().unwrap();
@@ -728,8 +662,6 @@ impl BackgroundExec {
         Ok(())
     }
 
-    /// One attempt from the dispatch handler; a failure is reposted by the
-    /// next generation. A closing branch takes no more input.
     async fn wake(
         &self,
         event_id: &str,
@@ -912,8 +844,6 @@ impl BackgroundExec {
         Ok((through, unposted))
     }
 
-    /// Posts the wakes the previous generation lost, at load: like every
-    /// input this capability produces, they are valid by construction.
     fn repost(&self, unposted: Vec<(String, ExecEndedData, String)>) {
         for (event_id, data, name) in unposted {
             if let Err(error) = self.timeline.append(wake_input(&event_id, &data, name)) {
@@ -922,9 +852,6 @@ impl BackgroundExec {
         }
     }
 
-    /// Unload (a reload, or the close of its branch or Session; an idle
-    /// unload waits for the tasks): running tasks end cancelled after their
-    /// trees are released.
     async fn unload(&self) {
         self.state.lock().unwrap().closing = true;
         self.lifecycle.cancel();
@@ -943,8 +870,6 @@ fn in_field(path: &str, values: &[&str]) -> QueryFilter {
     }
 }
 
-/// Selects completed or failed tasks whose generation was open when they ended
-/// and whose wake input is absent within the caller's Timeline query scope.
 pub fn unposted_filter() -> QueryFilter {
     let mut conditions = vec![in_field("kind", &["exec/ended"])];
     conditions.extend(vec![
@@ -1028,7 +953,6 @@ pub fn unposted_filter() -> QueryFilter {
     QueryFilter::And { conditions }
 }
 
-/// Tags of a wake input: the task it reports and the `exec/ended` it carries.
 pub const WAKE_TASK_TAG: &str = "exec-wake-task:";
 pub const WAKE_RESULT_TAG: &str = "exec-wake-result:";
 
@@ -1040,7 +964,6 @@ pub(crate) fn tagged<'a>(event: &'a AgentEvent, prefix: &str) -> Option<&'a str>
         .find_map(|tag| tag.strip_prefix(prefix))
 }
 
-/// A Steer input whose notification carries the result preview.
 pub(crate) fn wake_input(event_id: &str, data: &ExecEndedData, name: String) -> EventDraft {
     let preview: Vec<&str> = match &data.result.content {
         ToolContent::Text(text) => vec![text.as_str()],
@@ -1072,14 +995,10 @@ pub(crate) fn wake_input(event_id: &str, data: &ExecEndedData, name: String) -> 
     draft
 }
 
-/// A stop, branch close or unload ends a task `cancelled`; every other end
-/// is a result the model should see.
 pub(crate) fn wakes(data: &ExecEndedData) -> bool {
     data.status != ExecStatus::Cancelled
 }
 
-/// `<dim-notification>`: work the model started has finished, failed or
-/// been cancelled.
 const EXEC_ENTRY: &str = r#"<dim-notification source="exec" task="exec-7f2">: something you started has finished, failed or been cancelled, such as a background command. It is information, not a new request. The output preview belongs to that command. Use the read tool with its output path to read the full result. If the work it belongs to is no longer wanted, note the result and do not restart that work."#;
 
 pub struct BackgroundExecPlugin {
@@ -1202,9 +1121,6 @@ impl DynPlugin for BackgroundExecPlugin {
                     Arc::new(move |event| consumer.consume(event)),
                 )
                 .await?;
-            // The same face in the instance this copy runs in: the exposer
-            // serves a service type there as its name, which a `lineCall`
-            // reaches.
             ctx.provide_at(
                 rutis::host::Key::<BackgroundExec>::of()
                     .instance(rutis::host::CtxHost::instance(ctx)),
@@ -1216,8 +1132,6 @@ impl DynPlugin for BackgroundExecPlugin {
     }
 }
 
-/// Holds a task's start open for race flow tests. Feature `testing` only;
-/// production builds have no hook.
 #[cfg(feature = "testing")]
 pub mod testing {
     use std::{
@@ -1226,7 +1140,6 @@ pub mod testing {
     };
     use tokio::sync::oneshot;
 
-    /// Counts active completion watches for an existing task.
     pub fn completion_watches(background: &super::BackgroundExec, task_id: &str) -> usize {
         background.state.lock().unwrap().tasks[task_id]
             .ended
@@ -1236,15 +1149,11 @@ pub mod testing {
     type Hold = (PathBuf, oneshot::Sender<()>, oneshot::Receiver<()>);
     static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
 
-    /// Holds the next start whose output file is in `dir` until this is
-    /// dropped: before the unload counts it, checks the branch or takes its
-    /// Session hold.
     pub struct HeldStart {
         arrived: oneshot::Receiver<()>,
         _release: oneshot::Sender<()>,
     }
     impl HeldStart {
-        /// Resolves once the held start has arrived.
         pub async fn arrived(&mut self) {
             let _ = (&mut self.arrived).await;
         }

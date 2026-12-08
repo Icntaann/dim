@@ -1,6 +1,3 @@
-//! Business-owned documents with source-local persistence and CAS: Rust
-//! `BusinessDocument` sources and JSON Schema sources, each registered by
-//! the plugin that owns it (settings-service design).
 mod declared;
 mod native;
 
@@ -35,25 +32,17 @@ pub enum SettingsError {
     Storage(FileError),
     #[error("invalid settings: {0}")]
     Invalid(&'static str),
-    /// No source of this name and kind is registered now.
     #[error("unknown settings source")]
     UnknownSource,
     #[error("invalid settings scope: {0}")]
     InvalidScope(&'static str),
-    /// A written document breaks its declared schema. The message names the
-    /// instance path, never the value.
     #[error("invalid settings document: {0}")]
     Document(String),
-    /// A document-shape refusal: the owner's static reason, which a client
-    /// may see ([`SettingsError::reason`]), and the source position when
-    /// the document was read from bytes. The Display keeps the text the
-    /// same refusal had as [`SettingsError::Document`].
     #[error("invalid settings document: {reason}{position}", position = render_position(*position))]
     DocumentShape {
         reason: &'static str,
         position: Option<(usize, usize)>,
     },
-    /// An owner write changes the user-only field at this JSON Pointer.
     #[error("settings field {0} is changed only by the user")]
     UserOnlyField(String),
     #[error("settings changed; read the current version before updating")]
@@ -66,11 +55,8 @@ pub enum SettingsError {
     Persistence,
     #[error("settings worker failed: {0}")]
     Worker(#[from] tokio::task::JoinError),
-    /// A source cannot be registered: its declaration is invalid, or its
-    /// name or file is registered already.
     #[error("settings source {namespace}: {reason}")]
     Registration { namespace: String, reason: String },
-    /// A source id names another row's registration.
     #[error("invalid settings source id")]
     InvalidSource,
 }
@@ -84,8 +70,6 @@ impl From<FileError> for SettingsError {
         }
     }
 }
-/// The ` at line L column C` suffix of a document-shape refusal, empty
-/// when the document was already a parsed value.
 fn render_position(position: Option<(usize, usize)>) -> String {
     match position {
         Some((line, column)) => format!(" at line {line} column {column}"),
@@ -93,15 +77,9 @@ fn render_position(position: Option<(usize, usize)>) -> String {
     }
 }
 impl SettingsError {
-    /// A document-shape refusal: `reason` is the owner's static message,
-    /// and `position` is where the document broke when it was read from
-    /// bytes.
     pub const fn shape(reason: &'static str, position: Option<(usize, usize)>) -> Self {
         Self::DocumentShape { reason, position }
     }
-    /// The static, credential-safe reason of a refusal (PluginManager A.2):
-    /// `Invalid`'s message or a document-shape reason. `None` for every
-    /// other error, `Document` included, whose text is arbitrary.
     pub fn reason(&self) -> Option<&'static str> {
         match self {
             Self::Invalid(reason) => Some(*reason),
@@ -112,7 +90,6 @@ impl SettingsError {
 }
 pub type Result<T> = std::result::Result<T, SettingsError>;
 impl SettingsError {
-    /// The wire code of a failure (§6), for callers that forward it.
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::UnknownSource => "unknown_source",
@@ -132,13 +109,10 @@ impl SettingsError {
     }
 }
 
-/// Declared in the capabilities crate, so listeners in any crate share the type.
 pub use dim_agent_capabilities::settings::{SettingsChanged, SettingsScope, settings_changes};
 
-/// A project directory newly authorized for project sources.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectAuthorized {
-    /// The channel it is sent under ([`project_authorizations`]).
     #[serde(skip)]
     pub name: String,
     pub root: usize,
@@ -151,7 +125,6 @@ impl Event for ProjectAuthorized {
         &self.name
     }
 }
-/// The rutis channel of project authorizations.
 pub fn project_authorizations() -> String {
     "settings/projects".to_owned()
 }
@@ -160,8 +133,6 @@ pub trait BusinessDocument: Default + Serialize + DeserializeOwned + Send + Sync
     const NAMESPACE: &'static str;
     const USER_FILE: &'static str;
     const PROJECT_FILE: Option<&'static str> = None;
-    /// Decodes a document that exists. A source whose entries decode one by
-    /// one overrides this; the default refuses the whole document.
     fn decode(bytes: &[u8]) -> Result<Self> {
         serde_json::from_slice(bytes)
             .map_err(|_| SettingsError::Invalid("invalid settings document"))
@@ -174,12 +145,9 @@ pub struct SettingsSnapshot<D> {
     pub document: D,
 }
 
-/// How one source's documents cross the persistence boundary, so Rust and
-/// declared sources share the file and native paths, keyed by source name.
 trait Format: Send + Sync + 'static {
     type Document: Serialize + Send + 'static;
     fn source(&self) -> &str;
-    /// Decodes and checks a persisted document; `None` is a missing file.
     fn decode(&self, bytes: Option<&[u8]>) -> Result<Self::Document>;
 }
 struct Typed<D>(PhantomData<fn() -> D>);
@@ -201,8 +169,6 @@ fn typed<D: BusinessDocument>() -> Arc<Typed<D>> {
     Arc::new(Typed(PhantomData))
 }
 
-/// A registered source: the fiber that registered it, its files and how its
-/// documents are checked.
 struct Source {
     owner: String,
     user_file: String,
@@ -214,9 +180,6 @@ enum Kind {
     Declared(Arc<Declared>),
 }
 
-/// The storage engine behind `settings` ([#2091](https://github.com/arcships/dim/issues/2091)):
-/// registered documents, their files or their `user/<source>` rows, revisions
-/// and the cwd → project-root table. `Settings` is the only way in.
 pub(crate) struct SettingsEngine {
     files: Arc<FileStorage>,
     roots: Arc<FileStorageRoots>,
@@ -227,17 +190,11 @@ pub(crate) struct SettingsEngine {
     stopping: CancellationToken,
     gate: Mutex<()>,
     updates: TaskTracker,
-    /// Settings' own plugin context, which emits change events.
     events: Ctx,
-    /// The registered sources by name, each withdrawn when the plugin that
-    /// registered it unloads; the documents stay where they are.
     sources: Arc<Registrations<Source>>,
-    /// Holds a registration's file check and insertion together.
     registering: Mutex<()>,
 }
 impl SettingsEngine {
-    /// Registers the Rust source `D` for as long as the plugin that owns
-    /// `ctx` is loaded. A source name or file registered already fails.
     pub(crate) fn register<D: BusinessDocument>(&self, ctx: &Ctx) -> Result<SourceId> {
         let failed = |error: SettingsError| SettingsError::Registration {
             namespace: D::NAMESPACE.to_owned(),
@@ -259,11 +216,6 @@ impl SettingsEngine {
             },
         )
     }
-    /// [`SettingsEngine::register`] with the owner's rule beyond
-    /// the schema: an in-process Rust owner whose document has a typed
-    /// reader registers the reader's own decode, so an accepted write or
-    /// import is always one the reader decodes (#2235 PR 1b). The check runs
-    /// after the schema on every write and read.
     pub(crate) fn register_declared_checked(
         &self,
         ctx: &Ctx,
@@ -289,7 +241,6 @@ impl SettingsEngine {
             },
         )
     }
-    /// Two sources sharing a name or a file would share a persisted document.
     fn insert(&self, ctx: &Ctx, name: &str, source: Source) -> Result<SourceId> {
         let _guard = self.registering.lock().unwrap();
         let taken = self.sources.get(name).is_some()
@@ -366,21 +317,12 @@ impl SettingsEngine {
             .map(|(path, index)| (*index, path.to_string_lossy().into_owned()))
             .collect()
     }
-    /// Releases the directory descriptor held for `cwd`'s authorized root. The
-    /// authorization, its index and every path it produced stay: the next
-    /// operation on that root opens the directory the path names then. A `cwd`
-    /// this Service did not authorize is unchanged. The App Server releases
-    /// only once no loaded Session uses the project; releasing earlier would
-    /// still be correct, because a descriptor is reopened from its path, and
-    /// would only cost that open.
     pub(crate) fn release_project(&self, cwd: &Path) {
         let root = self.projects.lock().unwrap().get(cwd).copied();
         if let Some(root) = root {
             dim_agent_capabilities::file_storage::release_root(&self.files, root);
         }
     }
-    /// Announces a committed write on the source's channel. Callers hold the
-    /// commit order (the gate or the native connection), so events follow it.
     fn publish(&self, source: &str, scope: SettingsScope, revision: &str) {
         self.emit(SettingsChanged {
             name: settings_changes(source),
@@ -389,8 +331,6 @@ impl SettingsEngine {
             revision: revision.to_owned(),
         });
     }
-    /// The change is already committed; a refused announcement cannot undo it,
-    /// so it is recorded rather than returned to the writer.
     fn emit<E: Event>(&self, event: E) {
         let name = event.name().to_owned();
         if let Err(error) = self.events.emit(event) {
@@ -442,8 +382,6 @@ impl SettingsEngine {
         let path = self.path::<D>(scope)?;
         self.read_source(typed::<D>(), path, scope, cancel).await
     }
-    /// A client's whole-document write of a typed source at the revision it
-    /// read; a stale revision is `conflict`.
     pub(crate) async fn replace_typed_user<D: BusinessDocument>(
         self: &Arc<Self>,
         scope: SettingsScope,
@@ -465,10 +403,6 @@ impl SettingsEngine {
         )
         .await
     }
-    /// Applies `change` to the stored document and writes the result: the
-    /// callback runs outside the commit order, and is run again when the
-    /// stored document moved meanwhile, so an owner states a change and never
-    /// a revision.
     pub(crate) async fn change<D: BusinessDocument>(
         self: &Arc<Self>,
         scope: SettingsScope,
@@ -530,8 +464,6 @@ impl SettingsEngine {
         };
         snapshot(&*format, bytes.as_deref())
     }
-    /// CAS on the revision. `check` sees the current and the new document
-    /// under the file lease or at the expected native revision.
     #[expect(
         clippy::too_many_arguments,
         reason = "one parameter per part of the compare-and-set write"
@@ -679,12 +611,6 @@ impl SettingsEngine {
     }
 }
 
-/// The Rust spelling of a `BusinessDocument` source's `register`
-/// (the contract appendix's `register_typed`): the document type is the
-/// encoding, so the declaration carries no JSON Schema.
-///
-/// A source name or file registered already, or an invalid namespace or file,
-/// fails the calling row's `apply`.
 pub fn register_typed<D: BusinessDocument>(
     settings: &Settings,
     ctx: &Ctx,
@@ -695,8 +621,6 @@ pub fn register_typed<D: BusinessDocument>(
         .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.to_string().into())))
 }
 
-/// [`Settings::register`] with the owner's rule beyond the schema, which runs
-/// after the schema on every write and read.
 pub fn register_declared_checked(
     settings: &Settings,
     ctx: &Ctx,
@@ -709,7 +633,6 @@ pub fn register_declared_checked(
         .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.to_string().into())))
 }
 
-/// The owner's read of its own typed document, without a revision.
 pub async fn read_typed<D: BusinessDocument>(
     settings: &Settings,
     scope: SettingsScope,
@@ -718,7 +641,6 @@ pub async fn read_typed<D: BusinessDocument>(
     settings.0.read::<D>(scope, cancel).await
 }
 
-/// A client's whole-document write of a typed source at the revision it read.
 pub async fn replace_typed<D: BusinessDocument>(
     settings: &Arc<Settings>,
     scope: SettingsScope,
@@ -732,9 +654,6 @@ pub async fn replace_typed<D: BusinessDocument>(
         .await
 }
 
-/// The owner's one change of its typed document: `change` is the current
-/// document in, the next document out, and Settings serializes, validates and
-/// retries the write.
 pub async fn change_typed<D: BusinessDocument>(
     settings: &Arc<Settings>,
     scope: SettingsScope,
@@ -744,7 +663,6 @@ pub async fn change_typed<D: BusinessDocument>(
     settings.0.change::<D>(scope, change, cancel).await
 }
 
-/// Releases the directory descriptor held for `cwd`'s authorized root.
 pub(crate) fn release_project(settings: &Settings, cwd: &Path) {
     settings.0.release_project(cwd);
 }
@@ -789,7 +707,6 @@ pub struct SettingsPlugin {
     project_roots: Vec<usize>,
     projects: Arc<Mutex<BTreeMap<PathBuf, usize>>>,
     files: Key<FileStorage>,
-    /// SqliteStorage only for the native profile.
     database: Option<Key<SqliteStorage>>,
 }
 impl SettingsPlugin {

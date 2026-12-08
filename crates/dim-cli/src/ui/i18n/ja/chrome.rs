@@ -136,7 +136,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "そのメッセージはすでにキューから外れています。"
         }
         "Exported {format}: {path}" => "{format} をエクスポートしました: {path}",
-        // tui.rs
         "Enter output / interrupt member · x stop command · Esc close" => {
             "Enter 出力/メンバー中断 · x コマンド停止 · Esc 閉じる"
         }
@@ -473,7 +472,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Feedback or ideas? Join us on Discord:" => "フィードバックやアイデアは Discord へ：",
         "To resume this session:" => "セッションの再開：",
 
-        // commands.rs: descriptions
         "start a new session" => "新規セッションを開始",
         "show or set the reasoning effort" => "推論強度を表示・設定",
         "show or set the priority service tier (on|off)" => {
@@ -504,7 +502,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "open settings" => "設定を開く",
         "exit" => "終了",
 
-        // composer/palette.rs
         "Default for new sessions in {folder}: {model}" => {
             "新規セッションの {folder} での既定モデル：{model}"
         }
@@ -523,14 +520,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No matches" => "一致なし",
         " (unavailable)" => "（利用不可）",
 
-        // composer/mod.rs
         "[Text: {preview} ({count} chars)]" => "[テキスト：{preview}（{count} 文字）]",
         "[... {count} lines]" => "[... {count} 行]",
         "pasted text" => "貼り付けテキスト",
 
-        // list_panel.rs
-
-        // settings_panel.rs
         "on" => "オン",
         "off" => "オフ",
         "Interface" => "UI",
@@ -554,18 +547,15 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "↑↓ 移動 · Enter 選択 · ←→/Space 変更 · Esc 閉じる"
         }
 
-        // language_panel.rs
         "↑↓ preview · Enter save · Esc restore" => "↑↓ プレビュー · Enter 保存 · Esc 復元",
         "System default ({locale})" => "システム既定（{locale}）",
 
-        // theme_panel.rs
         "↑↓ preview · Enter apply · Esc cancel" => {
             "↑↓ プレビュー · Enter 適用 · Esc キャンセル"
         }
         "System" => "システム",
         "Could not save the theme: {error}" => "テーマを保存できません：{error}",
 
-        // sessions_panel.rs
         "Sessions" => "セッション",
         "Recent sessions unavailable: {error}" => "最近のセッションを取得できません: {error}",
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
@@ -591,7 +581,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count}h ago" => "{count}時間前",
         "{count}d ago" => "{count}日前",
 
-        // models_panel.rs
         "Select a model" => "モデルを選択",
         "Loading models..." => "モデルを読込中…",
         "No models available. Connect a provider first." => {
@@ -692,7 +681,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Subagent model policy: {error}" => "サブエージェントモデル方針：{error}",
         "drawing diagram… {count} lines" => "図を描画中… {count} 行",
-        // notify.rs
         "Task complete" => "タスク完了",
         "Background task finished: {label}" => "バックグラウンドタスク完了：{label}",
         "Background task failed: {label}" => "バックグラウンドタスク失敗：{label}",
@@ -709,7 +697,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Suggestions are paused in this session because offers went unused. Turn them off and on in /settings to resume." => {
             "このセッションでは提案が使われなかったため、プロンプト候補を一時停止しました。再開するには /settings でオフにしてからオンにします。"
         }
-        // keys.rs
         "show the key bindings" => "キーバインドを表示",
         "check for a newer version" => "新しいバージョンを確認",
         "Application keys" => "アプリキー",

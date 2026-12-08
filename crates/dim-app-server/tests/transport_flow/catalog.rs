@@ -248,9 +248,6 @@ async fn catalog_is_not_advertised_without_native_storage() {
     server.join().await.unwrap();
 }
 
-/// #1421: a launch declares the class of work it runs, so its Session lists
-/// under `withAutomationSessions` alone — not under the default page, and not
-/// under `withInternal`, which stays the members' and stages' class.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catalog_lists_an_automation_session_only_under_its_filter() {
     use super::sessions;
@@ -374,16 +371,11 @@ async fn catalog_lists_an_automation_session_only_under_its_filter() {
     served.server.join().await.unwrap();
 }
 
-/// #1421: the automation filter is part of the cursor's filter set, so a
-/// cursor taken under one value is refused under the other and continues
-/// under its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn automation_filter_cursor_belongs_to_one_filter_set() {
     use super::sessions;
     let store = Store::new();
     let mut served = sessions::serve_sessions(Some(store.database())).await;
-    // The `sessions` consumer mounts with a Session of this test's own; it is
-    // not a launch, so it stays out of the automation pages below.
     assert_ok(&served.client.rpc("session.create", create(json!([]))).await);
     for _ in 0..3 {
         served
@@ -449,8 +441,6 @@ async fn automation_filter_cursor_belongs_to_one_filter_set() {
     served.server.join().await.unwrap();
 }
 
-/// #1421: the automation filter is one more condition of the same query, so a
-/// page behind hidden rows still fills from the activity index.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_automation_filter_stops_in_index_order() {
     let store = Store::new();
@@ -502,16 +492,11 @@ async fn the_automation_filter_stops_in_index_order() {
     }
 }
 
-/// #1421: a `sessions.launch` without `origin` stays `internal`, so a Workflow
-/// stage keeps its default hiding. This is the executable form of the decision
-/// that only Scheduler opts in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flow_stage_keeps_its_default_hiding_without_a_declared_origin() {
     use super::sessions;
     let store = Store::new();
     let mut served = sessions::serve_sessions(Some(store.database())).await;
-    // The `sessions` consumer mounts with the first Session; this one is not
-    // a launch, so it stays out of the assertions below.
     assert_ok(&served.client.rpc("session.create", create(json!([]))).await);
     let stage = served
         .sessions
@@ -554,8 +539,6 @@ async fn a_flow_stage_keeps_its_default_hiding_without_a_declared_origin() {
     served.server.join().await.unwrap();
 }
 
-/// #557: a Session's creation origin is reported by every read, the catalog
-/// lists conversations by default, and both classes are opt-in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_reports_creation_origins_and_filters_the_hidden_classes() {
     let store = Store::new();
@@ -743,8 +726,6 @@ async fn catalog_reports_creation_origins_and_filters_the_hidden_classes() {
     server.join().await.unwrap();
 }
 
-/// #557: both class filters are conditions of the catalog query, so a page
-/// behind 2000 hidden Sessions still fills with the rows the client shows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_filters_creation_origin_before_the_page_boundary() {
     let store = Store::new();
@@ -848,8 +829,6 @@ async fn catalog_filters_creation_origin_before_the_page_boundary() {
     server.join().await.unwrap();
 }
 
-/// #920: `cwd` accepts a set of workspaces, and one page lists all of them in
-/// activity order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_lists_and_pages_a_set_of_workspaces() {
     let store = seeded_workspace_store(&[("/workspace/a", 1000), ("/workspace/b", 2000)]).await;
@@ -904,9 +883,6 @@ async fn catalog_lists_and_pages_a_set_of_workspaces() {
     server.join().await.unwrap();
 }
 
-/// A cursor continues under the set it was taken under and no other: the set
-/// compares in canonical order, so a reordered set and a one-element list are
-/// the same filter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_cursor_belongs_to_one_set_of_workspaces() {
     let store = seeded_workspace_store(&[("/workspace/a", 1000), ("/workspace/b", 2000)]).await;
@@ -953,7 +929,6 @@ async fn catalog_cursor_belongs_to_one_set_of_workspaces() {
     server.join().await.unwrap();
 }
 
-/// A `cwd` the catalog cannot read as a set is refused as invalid parameters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_refuses_a_cwd_that_is_not_a_set_of_workspaces() {
     let store = seeded_workspace_store(&[("/workspace/a", 1000)]).await;
@@ -970,8 +945,6 @@ async fn catalog_refuses_a_cwd_that_is_not_a_set_of_workspaces() {
     server.join().await.unwrap();
 }
 
-/// A daemon without a native store has no catalog, so it lists no set of
-/// workspaces either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_workspaces_is_not_advertised_without_native_storage() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -988,8 +961,6 @@ async fn catalog_workspaces_is_not_advertised_without_native_storage() {
     server.join().await.unwrap();
 }
 
-/// A store holding three Sessions in each of `workspaces`, in the activity
-/// order `workspaces` gives: the later workspace's Sessions come first.
 async fn seeded_workspace_store(workspaces: &[(&str, i64)]) -> Store {
     let rows = workspaces
         .iter()
@@ -1009,8 +980,6 @@ async fn seeded_workspace_store(workspaces: &[(&str, i64)]) -> Store {
     seeded_store(&rows).await
 }
 
-/// A store holding one Session per `(id, workspace, activity)` row, in the
-/// activity order the rows give: the later time lists first.
 async fn seeded_store(rows: &[(String, String, i64)]) -> Store {
     let store = Store::new();
     let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
@@ -1051,7 +1020,6 @@ async fn seeded_store(rows: &[(String, String, i64)]) -> Store {
     store
 }
 
-/// The `updatedAt` row of `id` in one listing method's reply.
 async fn listed_updated_at(client: &mut Client, id: &str, method: &str) -> i64 {
     let reply = client.rpc(method, json!({})).await;
     let rows = match &reply["result"] {
@@ -1068,10 +1036,6 @@ async fn listed_updated_at(client: &mut Client, id: &str, method: &str) -> i64 {
         .unwrap() as i64
 }
 
-/// #1099: a Session's activity time follows its own activity. A Session
-/// created and never written to sits at its creation time; a user message
-/// moves the row while its turn still runs, and the completed turn moves it
-/// again; and both listings report the same value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_activity_time_follows_user_activity_not_housekeeping() {
     use super::deletion::{eventually, turn};
@@ -1082,7 +1046,6 @@ async fn catalog_activity_time_follows_user_activity_not_housekeeping() {
     assert_ok(&created);
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
 
-    // The stored projection and the newest activity event on `main`.
     let row = || -> i64 {
         store
             .connection()
@@ -1108,8 +1071,6 @@ async fn catalog_activity_time_follows_user_activity_not_housekeeping() {
             .unwrap()
     };
 
-    // A Session created and never written to sits at its creation time, in
-    // both listings.
     let creation_time = row();
     assert_eq!(
         listed_updated_at(&mut client, &id, "session.summaries").await,
@@ -1120,10 +1081,6 @@ async fn catalog_activity_time_follows_user_activity_not_housekeeping() {
         creation_time
     );
 
-    // A user message moves the row to its own time while the turn runs; the
-    // value is the same in the projection and both listings. The turn's
-    // `tool:wait` holds it 400 ms, so the row is read between the message's
-    // commit and the turn's end.
     assert_ok(
         &client
             .rpc(
@@ -1153,7 +1110,6 @@ async fn catalog_activity_time_follows_user_activity_not_housekeeping() {
             .await,
     );
 
-    // The completed turn moves it again.
     let end_time = activity();
     assert!(end_time > message_time);
     assert_eq!(row(), end_time);
@@ -1166,7 +1122,6 @@ async fn catalog_activity_time_follows_user_activity_not_housekeeping() {
         end_time
     );
 
-    // Another full turn moves it the same way.
     turn(&mut client, &id, "second turn").await;
     let second = activity();
     assert!(second > end_time);
@@ -1278,10 +1233,6 @@ async fn catalog_can_list_acp_history_independently_of_closed_and_preview_state(
     server.join().await.unwrap();
 }
 
-/// #1171: a Session this daemon closed stays out of the catalog until the
-/// read asks for it; `includeClosed` lists it marked `closed`, an unknown
-/// parameter is still refused, and a restart forgets the close, so the
-/// default read lists the Session again with no closed mark.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_lists_a_closed_session_only_when_asked() {
     use super::deletion;
@@ -1352,8 +1303,6 @@ async fn catalog_lists_a_closed_session_only_when_asked() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // The closed flag is process-local: a daemon that restarts on the same
-    // store lists the Session again, with no closed mark.
     let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let page = client.rpc("session.catalog", json!({})).await;
@@ -1370,9 +1319,6 @@ async fn catalog_lists_a_closed_session_only_when_asked() {
     server.join().await.unwrap();
 }
 
-/// #1171: `includeClosed` is part of the cursor's filter set, so a cursor
-/// taken under one filter is refused by the other and continues under its
-/// own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_cursor_belongs_to_one_include_closed_filter() {
     use super::deletion;
@@ -1423,10 +1369,6 @@ async fn catalog_cursor_belongs_to_one_include_closed_filter() {
     server.join().await.unwrap();
 }
 
-/// #2246: `sessionIds` is one more condition of the catalog query, so a
-/// client that knows the rows it needs reads them in one bounded read — in
-/// the catalog's own order, with the ids it hides or the store does not hold
-/// absent — instead of walking pages and indexing them itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_lists_named_session_ids_in_catalog_order() {
     let rows = (0..60)
@@ -1519,8 +1461,6 @@ async fn catalog_lists_named_session_ids_in_catalog_order() {
     server.join().await.unwrap();
 }
 
-/// #2246: a named id this daemon closed stays out of a default read, and
-/// `includeClosed` lists it beside the open ids.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_lists_a_named_closed_session_only_when_asked() {
     use super::deletion;
@@ -1573,8 +1513,6 @@ async fn catalog_lists_a_named_closed_session_only_when_asked() {
     server.join().await.unwrap();
 }
 
-/// #2246: the id set is bounded at the page limit's maximum and refused, not
-/// clamped, above it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_refuses_an_unbounded_or_malformed_session_id_set() {
     let store = seeded_store(&[("s-00".to_owned(), "/workspace/a".to_owned(), 1000)]).await;
@@ -1648,9 +1586,6 @@ async fn catalog_refuses_an_unbounded_or_malformed_session_id_set() {
     server.join().await.unwrap();
 }
 
-/// #2246: the id set is part of the cursor's filter set and compares as a
-/// set, so a reordered or repeated list continues its page and another set
-/// does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_cursor_belongs_to_one_set_of_session_ids() {
     let rows = (0..3)
@@ -1704,11 +1639,6 @@ async fn catalog_cursor_belongs_to_one_set_of_session_ids() {
     server.join().await.unwrap();
 }
 
-/// #2246: a read that names Session ids seeks the set by the catalog's
-/// primary key and sorts only those rows, so its cost follows the set and the
-/// page rather than the catalog's size. The activity index the unfiltered read
-/// needs is what would scan the whole store for a named set, and the control
-/// below shows that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_session_id_filter_seeks_the_named_set_instead_of_scanning_the_catalog() {
     let store = seeded_store(&[
@@ -1913,16 +1843,11 @@ async fn postgres_catalog_and_revisioned_titles_survive_restart() {
     server.join().await.unwrap();
 }
 
-/// A PostgreSQL catalog read cancelled with `session.catalog.cancel` answers
-/// `cancelled` only after its SQL left the server; one whose connection
-/// closed stops its SQL too, and so does a cancelled `worktreeOrigins` read
-/// (session catalog §3.6, #2606). A held table lock keeps each read waiting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
 async fn postgres_cancelled_reads_stop_their_sql_before_answering() {
     use dim_app_server::storage::SessionStore;
     use tokio_util::sync::CancellationToken;
-    /// Backends other than `locker`'s waiting on a lock in a query on `table`.
     async fn waiting(locker: &tokio_postgres::Client, table: &str) -> usize {
         locker
             .query(
@@ -1972,7 +1897,6 @@ async fn postgres_cancelled_reads_stop_their_sql_before_answering() {
         .await
         .unwrap();
 
-    // An explicit cancel answers after the SQL stopped.
     let read = client.send("session.catalog", json!({})).await;
     until_waiting(&locker, "session_catalog").await;
     assert_ok(
@@ -1993,7 +1917,6 @@ async fn postgres_cancelled_reads_stop_their_sql_before_answering() {
         "the cancelled read's SQL ended before the answer"
     );
 
-    // A closed connection stops its read's SQL.
     let mut leaving = Client::new_version(&server, false, 3).await;
     leaving.send("session.catalog", json!({})).await;
     until_waiting(&locker, "session_catalog").await;
@@ -2008,7 +1931,6 @@ async fn postgres_cancelled_reads_stop_their_sql_before_answering() {
     }
     assert!(stopped, "the closed connection's read stopped its SQL");
 
-    // A cancelled worktreeOrigins read answers after its SQL stopped.
     let sessions = server.service::<SessionStore>().unwrap();
     let token = CancellationToken::new();
     let origins = tokio::spawn({
@@ -2042,7 +1964,6 @@ async fn postgres_cancelled_reads_stop_their_sql_before_answering() {
         "the cancelled origins read's SQL ended before the answer"
     );
 
-    // Reads and writes on the same server proceed once the lock is gone.
     locker.batch_execute("ROLLBACK").await.unwrap();
     assert_ok(&client.rpc("session.catalog", json!({})).await);
     assert_ok(&client.rpc("session.create", params).await);

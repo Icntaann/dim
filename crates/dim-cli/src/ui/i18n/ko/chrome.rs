@@ -132,7 +132,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "That message has already left the queue." => "해당 메시지는 이미 대기열에서 나갔습니다.",
         "Exported {format}: {path}" => "{format} 내보내기 완료: {path}",
-        // tui.rs
         "Enter output / interrupt member · x stop command · Esc close" => {
             "Enter 출력/멤버 중단 · x 명령 중지 · Esc 닫기"
         }
@@ -455,7 +454,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "To resume this session:" => "세션 재개:",
 
-        // commands.rs: descriptions
         "start a new session" => "새 세션 시작",
         "show or set the reasoning effort" => "추론 강도 보기/설정",
         "show or set the priority service tier (on|off)" => "우선 서비스 등급 보기/설정 (on|off)",
@@ -484,7 +482,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "open settings" => "설정 열기",
         "exit" => "종료",
 
-        // composer/palette.rs
         "Default for new sessions in {folder}: {model}" => "새 세션의 {folder} 기본 모델: {model}",
         "Default for new sessions: {model}" => "새 세션 기본 모델: {model}",
         "Enter select · Esc clear/close" => "Enter 선택 · Esc 지우기/닫기",
@@ -501,14 +498,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No matches" => "결과 없음",
         " (unavailable)" => " (사용 불가)",
 
-        // composer/mod.rs
         "[Text: {preview} ({count} chars)]" => "[텍스트: {preview} ({count}자)]",
         "[... {count} lines]" => "[… {count}줄]",
         "pasted text" => "붙여넣은 텍스트",
 
-        // list_panel.rs
-
-        // settings_panel.rs
         "on" => "켜짐",
         "off" => "꺼짐",
         "Interface" => "인터페이스",
@@ -532,16 +525,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "↑↓ 이동 · Enter 선택 · ←→/Space 변경 · Esc 닫기"
         }
 
-        // language_panel.rs
         "↑↓ preview · Enter save · Esc restore" => "↑↓ 미리보기 · Enter 저장 · Esc 복원",
         "System default ({locale})" => "시스템 기본값 ({locale})",
 
-        // theme_panel.rs
         "↑↓ preview · Enter apply · Esc cancel" => "↑↓ 미리보기 · Enter 적용 · Esc 취소",
         "System" => "시스템",
         "Could not save the theme: {error}" => "테마를 저장할 수 없음: {error}",
 
-        // sessions_panel.rs
         "Sessions" => "세션",
         "Recent sessions unavailable: {error}" => "최근 세션을 불러올 수 없습니다: {error}",
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
@@ -567,7 +557,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count}h ago" => "{count}시간 전",
         "{count}d ago" => "{count}일 전",
 
-        // models_panel.rs
         "Select a model" => "모델 선택",
         "Loading models..." => "모델 불러오는 중…",
         "No models available. Connect a provider first." => {
@@ -668,7 +657,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Subagent model policy: {error}" => "서브에이전트 모델 정책: {error}",
         "drawing diagram… {count} lines" => "다이어그램 그리는 중… {count}줄",
-        // notify.rs
         "Task complete" => "작업 완료",
         "Background task finished: {label}" => "백그라운드 작업 완료: {label}",
         "Background task failed: {label}" => "백그라운드 작업 실패: {label}",
@@ -685,7 +673,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Suggestions are paused in this session because offers went unused. Turn them off and on in /settings to resume." => {
             "이 세션에서는 제안이 사용되지 않아 프롬프트 제안이 일시 중지되었습니다. /settings에서 끄고 다시 켜면 재개됩니다."
         }
-        // keys.rs
         "show the key bindings" => "단축키 보기",
         "check for a newer version" => "새 버전 확인",
         "Application keys" => "앱 단축키",

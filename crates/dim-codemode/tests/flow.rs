@@ -1,7 +1,3 @@
-//! The `codemode` tool through the real Agent runtime: the model calls it,
-//! the program calls pinned tools through the branch `ToolExecutor` gate, and
-//! child `step/tool-call`/`step/tool-result` facts carry the child call and
-//! its effects before the outer result settles.
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, MockTools},
     approval::Approval,
@@ -368,9 +364,6 @@ async fn a_child_ask_user_waits_and_returns_the_answer() {
     })
     .await
     .expect("the child ask_user batch is committed");
-    // The published batch is the history evidence, not readiness: the Questions
-    // waiter registers after the fact, so the answer is retried while the call
-    // is not pending yet, under a bounded deadline.
     let answer = json!({
         "sessionId": session.id(),
         "branchId": "main",

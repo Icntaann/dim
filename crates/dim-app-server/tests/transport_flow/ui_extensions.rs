@@ -520,8 +520,6 @@ fn decode(reply: &Value) -> Vec<u8> {
         .unwrap()
 }
 
-/// Waits until the Session's method table lists `method`, then returns the
-/// listing it matched.
 async fn wait_listed(client: &mut Client, session: &str, method: &str) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -973,9 +971,6 @@ async fn a_withdrawal_racing_a_page_read_never_returns_part_of_a_page() {
         )
         .await
         .unwrap();
-    // Send the page request without waiting, then withdraw. The withdrawal
-    // waits for the page's read token, so the reply is either the whole page
-    // or `resource_gone`, never part of one.
     let request = local
         .send(
             "session.ui.resources.read",
@@ -1112,9 +1107,6 @@ async fn a_daemon_restart_ends_old_generations_and_session_resources() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A Session created by an older protocol version serves its resources too:
-/// the entry used to refuse any Session not recorded at the daemon's own
-/// version (#1459).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_older_sessions_resource_is_served_to_the_web_entry() {
     let home = super::plugin_manager::home();
@@ -1131,7 +1123,6 @@ async fn an_older_sessions_resource_is_served_to_the_web_entry() {
     let created = v3.rpc("session.create", json!({"cwd":home})).await;
     assert_ok(&created);
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    // The web entry is a v4 connection; the Session is recorded at 3.
     let opened = v3.rpc("web.open", json!({"port":0})).await;
     assert!(opened.get("error").is_none(), "{opened}");
     let opened = opened["result"].clone();

@@ -1,7 +1,3 @@
-//! Session part: `session.tool_mode.get` and `session.tool_mode.update`
-//! (agent tool modes §5). The live value belongs to ToolRegistry; the durable
-//! copy is the Session's config record. An update writes the record, then
-//! replaces the live value.
 use crate::storage::SessionStore;
 use dim_agent_capabilities::{
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
@@ -17,11 +13,9 @@ use std::sync::Arc;
 pub(crate) const NAMESPACE: &str = "session.tool_mode";
 const FAILED: &str = "tool_mode_failed";
 
-/// The Session's two tool-mode methods; one per Session instance.
 pub(crate) struct SessionToolModePlugin {
     tools: Key<ToolRegistry>,
     methods: Key<SessionMethods>,
-    /// Native storage, when the assembly has it: the record carries the value.
     store: Option<Key<SessionStore>>,
 }
 impl SessionToolModePlugin {
@@ -91,10 +85,6 @@ fn value(tools: &ToolRegistry) -> Value {
     .expect("the tool mode reply is valid JSON")
 }
 
-/// `session.tool_mode.update`: writes the record, then replaces the live
-/// value. A failure or a cancellation before the write leaves both unchanged;
-/// once the record is written the new value stays stored, and the live value
-/// follows it.
 async fn change(
     tools: &ToolRegistry,
     store: Option<&SessionStore>,

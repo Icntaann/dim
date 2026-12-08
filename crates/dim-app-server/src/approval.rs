@@ -1,5 +1,3 @@
-//! RPC layer of branch approvals; the capability is
-//! `dim_agent_capabilities::approval`.
 use crate::protocol::ApprovalDecision;
 use crate::session_tree::lines;
 use dim_agent_capabilities::approval::{Approval, ApprovalRespondError, ApprovalToolIdentity};
@@ -7,7 +5,6 @@ use dim_agent_capabilities::methods::RpcError;
 use dim_agent_runtime::{AgentError, Session};
 use dim_agent_types::ApprovalRequestData;
 
-/// `approval.respond` on the approval capability of `branch_id`.
 pub(crate) async fn respond(
     session: &Session,
     branch_id: &str,
@@ -33,8 +30,6 @@ pub(crate) async fn respond(
         })
 }
 
-/// Replays the pending requests of every branch under each branch's
-/// Approval lock; see `Approval::replay` for the ordering it guarantees.
 pub(crate) fn replay(
     session: &Session,
     mut notify: impl FnMut(&str, &ApprovalRequestData, Option<&ApprovalToolIdentity>),

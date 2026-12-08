@@ -8,8 +8,6 @@ pub const INITIAL_ENTRIES_LIMIT: usize = 128;
 pub const EARLIER_ENTRIES: u32 = 32;
 pub const EARLIER_ENTRIES_LIMIT: usize = 256;
 
-/// Display-window mode negotiated from `hello.features`
-/// (session-display-entry-range §2.5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DisplayMode {
     #[default]
@@ -41,8 +39,6 @@ impl DisplayMode {
         matches!(self, Self::Transcript | Self::Entries)
     }
 
-    /// Builds parameters for a single backward page read when the caller picks
-    /// its own cursor and optional event cap.
     pub fn page_params(
         self,
         session: &str,
@@ -210,8 +206,6 @@ impl ThoughtBoundary {
     }
 }
 
-/// One bounded transcript load. The consumer takes and releases its raw pages
-/// after projecting them; this object is not a history cache.
 pub struct Window {
     pub before: Option<u64>,
     pub through: Option<u64>,
@@ -236,6 +230,21 @@ impl Default for Window {
     }
 }
 
+const INITIAL_PAGE_EVENTS: usize = 64;
+const EARLIER_PAGE_EVENTS: usize = 256;
+const INITIAL_TRANSCRIPT_PAGE_EVENTS: usize = 32;
+const MAX_PAGES_PER_LOAD: usize = 4;
+const LOAD_ROW_IDENTITY_LIMIT: usize = 100;
+const TAKE_ROW_IDENTITY_BUDGET: usize = 300;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RowIdentityKind {
+    Input,
+    Text,
+    Tool,
+    Compaction,
+}
+
 impl Window {
     pub fn earlier(before: u64, through: u64) -> Self {
         Self {
@@ -250,8 +259,6 @@ impl Window {
         self.params_with_display(session, branch, DisplayMode::Legacy)
     }
 
-    /// Builds `session.history` / `session.history.display` parameters for the
-    /// negotiated display mode.
     pub fn params_with_display(&self, session: &str, branch: &str, mode: DisplayMode) -> Value {
         let limit = match mode {
             DisplayMode::Entries => {
@@ -263,26 +270,24 @@ impl Window {
             }
             DisplayMode::Transcript => {
                 if self.initial && self.pages.is_empty() {
-                    32
+                    INITIAL_TRANSCRIPT_PAGE_EVENTS
                 } else if self.initial {
-                    64
+                    INITIAL_PAGE_EVENTS
                 } else {
-                    256
+                    EARLIER_PAGE_EVENTS
                 }
             }
             DisplayMode::Tail | DisplayMode::Legacy => {
                 if self.initial {
-                    64
+                    INITIAL_PAGE_EVENTS
                 } else {
-                    256
+                    EARLIER_PAGE_EVENTS
                 }
             }
         };
         mode.page_params(session, branch, self.before, self.through, limit)
     }
 
-    /// Consumes a wire page; true means this load has reached its budget or
-    /// the start of the branch, regardless of the latest-turn `done` flag.
     pub fn push(&mut self, page: HistoryWindow) -> crate::Result<bool> {
         let before = page.next(self.before, self.through)?;
         let events = page
@@ -300,15 +305,11 @@ impl Window {
             });
         }
         Ok(self.before.is_none()
-            || self.pages.len() >= 4
-            || rows.len() >= 100
+            || self.pages.len() >= MAX_PAGES_PER_LOAD
+            || rows.len() >= LOAD_ROW_IDENTITY_LIMIT
             || (self.initial && !rows.is_empty()))
     }
 
-    /// Releases whole wire pages in forward order under a 300-identity budget.
-    /// The newest page and, when found, the newest page with transcript rows
-    /// remain whole even above that budget. This does not read more pages.
-    /// The cursor remains at a server-provided position for earlier reads.
     pub fn take(&mut self) -> Vec<Event> {
         self.initial = false;
         let mut rows = HashSet::new();
@@ -320,7 +321,7 @@ impl Window {
                     rows.insert(row);
                 });
             }
-            if previous_rows > 0 && rows.len() > 300 {
+            if previous_rows > 0 && rows.len() > TAKE_ROW_IDENTITY_BUDGET {
                 break;
             }
             keep += 1;
@@ -341,11 +342,6 @@ impl Window {
             .collect()
     }
 
-    /// Events for a separately projected page. Apply and consume facts whose
-    /// input was written before the page travel back with the cursor until
-    /// the page containing that input can draw it. A settled thought travels
-    /// with its close time until its first delta is known. `at_start` is the
-    /// indexed transcript's explicit end of history. No extra page is read.
     pub fn take_transcript(&mut self, at_start: bool) -> Vec<Event> {
         let events = self.take();
         let mut events = self
@@ -368,28 +364,33 @@ impl Window {
         events
     }
 
-    /// Whether the last [`Window::take`] dropped the oldest page under the
-    /// retention budget: the events it returned then start above the oldest
-    /// page read, and `before` asks for the omitted history again.
     pub fn dropped_pages(&self) -> bool {
         self.dropped
     }
 }
 
-fn rows_of<'a>(event: &'a Event, mut row: impl FnMut((u8, &'a str, &'a str))) {
+fn rows_of<'a>(event: &'a Event, mut row: impl FnMut((RowIdentityKind, &'a str, &'a str))) {
     match &event.content {
-        EventContent::Input(data) if data.user.is_some() => row((0, &event.id, "")),
-        EventContent::Text(data) if !data.delta.is_empty() => row((1, &data.request_id, "")),
-        EventContent::ToolUse(data) => row((2, &data.request_id, &data.call.id)),
-        EventContent::ToolCompleted(data) => row((2, &data.request_id, &data.call_id)),
+        EventContent::Input(data) if data.user.is_some() => {
+            row((RowIdentityKind::Input, &event.id, ""))
+        }
+        EventContent::Text(data) if !data.delta.is_empty() => {
+            row((RowIdentityKind::Text, &data.request_id, ""))
+        }
+        EventContent::ToolUse(data) => {
+            row((RowIdentityKind::Tool, &data.request_id, &data.call.id))
+        }
+        EventContent::ToolCompleted(data) => {
+            row((RowIdentityKind::Tool, &data.request_id, &data.call_id))
+        }
         EventContent::ToolResult(data) => {
             for result in &data.results {
-                row((2, &data.request_id, &result.call_id));
+                row((RowIdentityKind::Tool, &data.request_id, &result.call_id));
             }
         }
         EventContent::CompactionStart(_)
         | EventContent::Compaction(_)
-        | EventContent::CompactionSummary(_) => row((3, &event.id, "")),
+        | EventContent::CompactionSummary(_) => row((RowIdentityKind::Compaction, &event.id, "")),
         _ => {}
     }
 }

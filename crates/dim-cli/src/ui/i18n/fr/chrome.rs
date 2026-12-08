@@ -138,7 +138,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "That message has already left the queue." => "Ce message a déjà quitté la file d’attente.",
         "Exported {format}: {path}" => "Exporté en {format} : {path}",
-        // tui.rs
         "Enter output / interrupt member · x stop command · Esc close" => {
             "Enter sortie / interrompre membre · x arrêter commande · Esc fermer"
         }
@@ -501,7 +500,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "To resume this session:" => "Pour reprendre la session:",
 
-        // commands.rs: descriptions
         "start a new session" => "démarrer une session",
         "show or set the reasoning effort" => "voir ou régler l'effort de raisonnement",
         "show or set the priority service tier (on|off)" => {
@@ -534,7 +532,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "open settings" => "ouvrir les paramètres",
         "exit" => "quitter",
 
-        // composer/palette.rs
         "Default for new sessions in {folder}: {model}" => {
             "Modèle par défaut des nouvelles sessions dans {folder} : {model}"
         }
@@ -553,14 +550,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No matches" => "Aucun résultat",
         " (unavailable)" => " (indisponible)",
 
-        // composer/mod.rs
         "[Text: {preview} ({count} chars)]" => "[Texte: {preview} ({count} car.)]",
         "[... {count} lines]" => "[… {count} lignes]",
         "pasted text" => "texte collé",
 
-        // list_panel.rs
-
-        // settings_panel.rs
         "on" => "activé",
         "off" => "désactivé",
         "Interface" => "Interface",
@@ -584,20 +577,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "↑↓ déplacer · Enter choisir · ←→/Space changer · Esc fermer"
         }
 
-        // language_panel.rs
         "↑↓ preview · Enter save · Esc restore" => {
             "↑↓ aperçu · Enter enregistrer · Esc restaurer"
         }
         "System default ({locale})" => "Système ({locale})",
 
-        // theme_panel.rs
         "↑↓ preview · Enter apply · Esc cancel" => {
             "↑↓ aperçu · Enter appliquer · Esc annuler"
         }
         "System" => "Système",
         "Could not save the theme: {error}" => "Thème non enregistré: {error}",
 
-        // sessions_panel.rs
         "Sessions" => "Sessions",
         "Recent sessions unavailable: {error}" => "Sessions récentes indisponibles : {error}",
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
@@ -623,7 +613,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count}h ago" => "il y a {count} h",
         "{count}d ago" => "il y a {count} j",
 
-        // models_panel.rs
         "Select a model" => "Choisir un modèle",
         "Loading models..." => "Chargement…",
         "No models available. Connect a provider first." => {
@@ -724,7 +713,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Subagent model policy: {error}" => "Politique des sous-agents: {error}",
         "drawing diagram… {count} lines" => "dessin du diagramme… {count} lignes",
-        // notify.rs
         "Task complete" => "Tâche terminée",
         "Background task finished: {label}" => "Tâche d'arrière-plan terminée : {label}",
         "Background task failed: {label}" => "Tâche d'arrière-plan échouée : {label}",
@@ -741,7 +729,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Suggestions are paused in this session because offers went unused. Turn them off and on in /settings to resume." => {
             "Les suggestions sont en pause dans cette session parce que des propositions sont restées inutilisées. Désactivez puis réactivez dans /settings pour reprendre."
         }
-        // keys.rs
         "show the key bindings" => "afficher les raccourcis",
         "check for a newer version" => "rechercher une version plus récente",
         "Application keys" => "Raccourcis de l'app",

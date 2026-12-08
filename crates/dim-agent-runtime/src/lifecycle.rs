@@ -11,7 +11,6 @@ use std::{
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-/// Memoizes one owned close task. Cancelling a waiter never cancels cleanup.
 #[derive(Default)]
 pub(crate) struct CloseOnce<T = ()> {
     started: AtomicBool,
@@ -56,19 +55,14 @@ impl<T: Clone + Send + Sync + 'static> CloseOnce<T> {
         })
     }
 }
-/// Reason recorded for work a capability reload left unfinished.
 pub const CAPABILITY_RELOADING: &str = "capability reloading";
 
-/// A data-face cancellation callback: resolves when the caller cancels its
-/// call.
 pub type CancelledFn = Arc<
     dyn Fn() -> rutis::host::BoxFuture<'static, std::result::Result<(), rutis::Error>>
         + Send
         + Sync,
 >;
 
-/// Adapts a Rust [`CancellationToken`] into the [`CancelledFn`] a data face
-/// accepts.
 pub fn cancelled_on(token: &CancellationToken) -> CancelledFn {
     let token = token.clone();
     Arc::new(move || {
@@ -80,9 +74,6 @@ pub fn cancelled_on(token: &CancellationToken) -> CancelledFn {
     })
 }
 
-/// Runs `call`, which observes `cancel`, until it returns or the caller's
-/// `cancelled` function completes: then `cancel` ends the call and the call's
-/// own result is the answer.
 pub async fn call_until_cancelled<'a, T, E, F>(
     cancelled: CancelledFn,
     cancel: CancellationToken,
@@ -102,10 +93,6 @@ where
     }
 }
 
-/// Runs a read with a fresh [`CancellationToken`]. A pre-cancelled caller
-/// returns `on_cancel()` without invoking `read`; cancelling or dropping the
-/// call cancels the token and returns `on_cancel()` without waiting for a
-/// non-cooperative owner.
 pub async fn read_until_cancelled<'a, T, E, F>(
     cancelled: CancelledFn,
     on_cancel: impl FnOnce() -> E,
@@ -139,9 +126,6 @@ where
 
 #[derive(Clone, Default)]
 pub struct FaultReporter(Arc<Faults>);
-/// The fault this reporter holds. `report` takes `current` and then the
-/// channel's lock to publish the same value; no path takes them in the other
-/// order while holding a read of the channel.
 #[derive(Default)]
 struct Faults {
     current: Mutex<Option<AgentError>>,
@@ -166,11 +150,6 @@ impl FaultReporter {
     pub fn failure(&self) -> Option<AgentError> {
         self.0.current.lock().unwrap().clone()
     }
-    /// Holds what this reporter records, so a report either completed before
-    /// this returns or waits for the guard to drop. A publication decision
-    /// reads the fault and publishes under the guard: a report ordered before
-    /// the decision is a startup failure, one ordered after it is a fault of
-    /// the published Session (#1955).
     pub(crate) fn hold(&self) -> HeldFaults<'_> {
         HeldFaults(self.0.current.lock().unwrap())
     }
@@ -197,9 +176,6 @@ mod tests {
     use super::*;
     use std::{sync::mpsc, thread, time::Duration};
 
-    /// A report that has not landed when the decision starts waits for it: the
-    /// decision reads no fault and publishes, and the report is ordered after
-    /// it, as a fault of the published Session (#1955).
     #[test]
     fn a_report_waits_for_the_decision_that_reads_the_faults() {
         let faults = FaultReporter::default();
@@ -223,8 +199,6 @@ mod tests {
         assert!(matches!(faults.failure(), Some(AgentError::Fault { .. })));
     }
 
-    /// A report ordered before the decision is what the decision reads, with
-    /// the reporter's precedence kept.
     #[test]
     fn the_decision_reads_a_report_that_completed_first() {
         let faults = FaultReporter::default();

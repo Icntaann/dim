@@ -1,7 +1,3 @@
-//! Session part: `session.language.get` and `session.language.update`
-//! (methods contract A.1). The value lives in the Session's config record and
-//! in PromptSources' live cell; this part reads both and changes both, then
-//! has Prompt adopt the `dim/language` source.
 use crate::storage::SessionStore;
 use dim_agent_capabilities::{
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
@@ -21,12 +17,10 @@ pub(crate) const NAMESPACE: &str = "session.language";
 const UNAVAILABLE: &str = "language_unavailable";
 const FAILED: &str = "language_failed";
 
-/// The Session's two reply-language methods; one per Session instance.
 pub(crate) struct SessionLanguagePlugin {
     tree: Key<TimelineTree>,
     scope: Key<SessionScope>,
     methods: Key<SessionMethods>,
-    /// Native storage, when the assembly has it: the record carries the value.
     store: Option<Key<SessionStore>>,
 }
 impl SessionLanguagePlugin {
@@ -84,16 +78,12 @@ impl DynPlugin for SessionLanguagePlugin {
     }
 }
 
-/// `session.language.get`: the value the Session holds now, `null` when the
-/// operator selected none.
 async fn read(scope: &SessionScope) -> Result<Value, RpcError> {
     let language = cell(scope)?.language();
     let _guard = language.gate().await;
     Ok(language_value(language.get().language))
 }
 
-/// `session.language.update`: writes the record, replaces the live cell and
-/// has Prompt adopt the source, all under the Session's language gate.
 async fn change(
     tree: &TimelineTree,
     scope: &SessionScope,
@@ -135,10 +125,6 @@ async fn change(
     };
     let language_cell = cell(scope)?.language();
     let _guard = language_cell.gate().await;
-    // A failure before this write leaves the value unchanged; once the record
-    // is written and the cell replaced, a later failure or a cancellation
-    // keeps the new value stored and leaves its delivery to each branch's
-    // periodic check.
     if let Some(store) = store {
         store
             .set_session_language(&session_id, language)
@@ -153,11 +139,6 @@ async fn change(
         }
         _ = cancel.cancelled() => return Err(RpcError::interrupted()),
     };
-    // Every loaded branch adopts the value before this reply, so a request on
-    // a side branch right after the update carries it; an idle branch only
-    // gains a state entry and no turn. A cancellation abandons the remaining
-    // branches to the periodic check, as on main. Unloaded branches read the
-    // value when they load, and the periodic check remains the fallback.
     for info in tree.directory().lines {
         if info.info.id == ROOT_BRANCH_ID {
             continue;
@@ -180,9 +161,6 @@ async fn change(
     Ok(answer)
 }
 
-/// The branch service that carries the Session's cell. An assembly without
-/// PromptSources has none, which is an explicit unavailable result and never a
-/// default language.
 fn cell(scope: &SessionScope) -> Result<Arc<PromptSourcesBranch>, RpcError> {
     match dim_agent_runtime::line_owner::<PromptSourcesBranch>(scope, ROOT_BRANCH_ID) {
         Ok(service) => Ok(service),
@@ -195,8 +173,6 @@ fn cell(scope: &SessionScope) -> Result<Arc<PromptSourcesBranch>, RpcError> {
     }
 }
 
-/// Has `line`'s Prompt adopt the Session's language source, through the
-/// line's own face.
 async fn adopt_language(
     scope: &SessionScope,
     line: &str,

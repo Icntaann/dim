@@ -42,7 +42,6 @@ impl DynPlugin for ScheduleMethods {
     }
 }
 
-/// One HTTP/1.1 exchange on a fresh connection: status, head, body.
 pub(super) async fn http(address: &str, request: String) -> (u16, String, String) {
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -100,7 +99,6 @@ pub(super) async fn web_client(address: &str, cookie: &str) -> Client {
     client
 }
 
-/// A frontend directory as `scripts/stage-web.mjs` lays it out.
 pub(super) fn frontend_fixture() -> std::path::PathBuf {
     let assets = std::env::temp_dir().join(format!("dim-web-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(assets.join("assets")).unwrap();

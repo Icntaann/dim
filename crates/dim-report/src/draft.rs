@@ -99,7 +99,6 @@ pub(super) fn register(
 
 struct Reports {
     session: Option<Session>,
-    /// This part's row, passed to `sessionScope.keep` for open drafts.
     ctx: Ctx,
     drafts: Mutex<HashMap<String, Draft>>,
     stop: CancellationToken,

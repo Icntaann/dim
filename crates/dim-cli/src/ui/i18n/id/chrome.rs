@@ -130,7 +130,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "That message has already left the queue." => "Pesan itu sudah keluar dari antrean.",
         "Exported {format}: {path}" => "{format} diekspor: {path}",
-        // tui.rs
         "Enter output / interrupt member · x stop command · Esc close" => {
             "Enter output / interupsi anggota · x stop perintah · Esc tutup"
         }
@@ -485,7 +484,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "To resume this session:" => "Lanjutkan sesi ini:",
 
-        // commands.rs: descriptions
         "start a new session" => "mulai sesi baru",
         "show or set the reasoning effort" => "lihat/atur tingkat penalaran",
         "show or set the priority service tier (on|off)" => {
@@ -518,7 +516,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "open settings" => "buka pengaturan",
         "exit" => "keluar",
 
-        // composer/palette.rs
         "Default for new sessions in {folder}: {model}" => {
             "Model default untuk sesi baru di {folder}: {model}"
         }
@@ -537,14 +534,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No matches" => "Tak ada hasil",
         " (unavailable)" => " (tak tersedia)",
 
-        // composer/mod.rs
         "[Text: {preview} ({count} chars)]" => "[Teks: {preview} ({count} karakter)]",
         "[... {count} lines]" => "[… {count} baris]",
         "pasted text" => "teks tempelan",
 
-        // list_panel.rs
-
-        // settings_panel.rs
         "on" => "aktif",
         "off" => "nonaktif",
         "Interface" => "Antarmuka",
@@ -568,20 +561,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "↑↓ pindah · Enter pilih · ←→/Space ubah · Esc tutup"
         }
 
-        // language_panel.rs
         "↑↓ preview · Enter save · Esc restore" => {
             "↑↓ pratinjau · Enter simpan · Esc pulihkan"
         }
         "System default ({locale})" => "Bawaan sistem ({locale})",
 
-        // theme_panel.rs
         "↑↓ preview · Enter apply · Esc cancel" => {
             "↑↓ pratinjau · Enter terapkan · Esc batal"
         }
         "System" => "Sistem",
         "Could not save the theme: {error}" => "Tidak bisa menyimpan tema: {error}",
 
-        // sessions_panel.rs
         "Sessions" => "Sesi",
         "Recent sessions unavailable: {error}" => "Sesi terbaru tidak tersedia: {error}",
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
@@ -607,7 +597,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count}h ago" => "{count}j lalu",
         "{count}d ago" => "{count}hr lalu",
 
-        // models_panel.rs
         "Select a model" => "Pilih model",
         "Loading models..." => "Memuat model…",
         "No models available. Connect a provider first." => {
@@ -708,7 +697,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Subagent model policy: {error}" => "Kebijakan model subagen: {error}",
         "drawing diagram… {count} lines" => "menggambar diagram… {count} baris",
-        // notify.rs
         "Task complete" => "Tugas selesai",
         "Background task finished: {label}" => "Tugas latar selesai: {label}",
         "Background task failed: {label}" => "Tugas latar gagal: {label}",
@@ -725,7 +713,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Suggestions are paused in this session because offers went unused. Turn them off and on in /settings to resume." => {
             "Saran dijeda di sesi ini karena ada tawaran yang tidak dipakai. Matikan lalu nyalakan lagi di /settings untuk melanjutkan."
         }
-        // keys.rs
         "show the key bindings" => "lihat pintasan tombol",
         "check for a newer version" => "periksa versi yang lebih baru",
         "Application keys" => "Tombol aplikasi",

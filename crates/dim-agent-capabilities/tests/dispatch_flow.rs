@@ -71,8 +71,6 @@ impl DynPlugin for PanicFlowProbe {
     }
 }
 
-/// Both listeners must be registered in one `apply`; independent plugins have
-/// no initialization order without an injects dependency.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handler_panic_is_attributed_and_freezes_the_dispatch_cursor() {
     let delivered = Arc::new(AtomicUsize::new(0));
@@ -195,7 +193,6 @@ async fn domain_wildcard_subscribes_to_every_key_in_that_domain() {
     soon(agent.close()).await.unwrap();
 }
 
-/// Reads Loop's published state while handling each event after Loop did.
 struct PhaseProbe {
     seen: Arc<std::sync::Mutex<Vec<(String, LoopPhase)>>>,
     dispatcher: Key<Dispatcher>,

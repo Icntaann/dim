@@ -43,18 +43,13 @@ fn validate_entry(target: &PromptSourceTarget, entry: &PromptEntry) -> Result<()
     Ok(())
 }
 
-/// What a branch adopts when it opens: the Session's prompt sources, and the
-/// model a new Session adopts. Read when the branch opens, so it holds the
-/// sources registered then.
 pub struct InitialPromptConfiguration(Box<dyn Fn() -> Option<ConfigureUpdate> + Send + Sync>);
 #[rutis::service]
 impl InitialPromptConfiguration {
-    /// The same configuration for every branch; `None` adopts nothing.
     #[service(skip)]
     pub fn fixed(update: Option<ConfigureUpdate>) -> Self {
         Self(Box::new(move || update.clone()))
     }
-    /// The configuration `read` returns when a branch opens.
     #[service(skip)]
     pub fn read(read: impl Fn() -> Option<ConfigureUpdate> + Send + Sync + 'static) -> Self {
         Self(Box::new(read))
@@ -64,40 +59,28 @@ impl InitialPromptConfiguration {
     }
 }
 
-/// Rules and state enter the model context as inputs written with the change.
 fn context_rules(before: &PromptSnapshot, changes: &[PromptChange]) -> Vec<InputBlock> {
     context_changes(before, changes, false)
 }
 
-/// Migrates legacy prompt adoptions to effective references on an exclusively held Timeline.
-/// Existing references and branches without adopted prompts write nothing.
 pub async fn migrate_prompt_references(timeline: Arc<Timeline>) -> Result<bool> {
     recovery::migrate(&timeline).await
 }
 
-/// Result of [`Prompt::adopt_tools`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolAdoptOutcome {
-    /// Committed as `context/configured` at this sequence.
     Adopted { sequence: u64 },
-    /// The adopted configuration already declares this tool set.
     Unchanged,
-    /// Cancelled before it was published.
     Superseded,
 }
 
-/// Work of the serial adoption queue.
 enum Adoption {
     Event(Arc<AgentEvent>),
-    /// `branch/start` or `branch/resume`: deliver the sources' current
-    /// content before the branch takes input.
     Open {
         event: Arc<AgentEvent>,
         snapshot: Box<PromptSnapshot>,
         reply: oneshot::Sender<Result<()>>,
     },
-    /// The entries in force changed: adopt the guide if its composition over
-    /// them moved.
     Guide,
     Tools {
         tools: ToolSetAdoption,
@@ -125,7 +108,6 @@ struct PromptState {
 
 pub struct Prompt {
     host: Arc<PromptHost>,
-    /// Sources the Session delivers, and the model a new Session adopts.
     initial: Arc<InitialPromptConfiguration>,
     publisher: Arc<ConfigurationPublisher>,
     timeline: Arc<Timeline>,
@@ -135,15 +117,12 @@ pub struct Prompt {
     branch_phase: Arc<BranchLifecycle>,
     opening: Arc<BranchOpening>,
     opened: tokio::sync::watch::Sender<Option<Result<()>>>,
-    /// The Session's guide entries: the composition the listener adopts.
     guide: Arc<GuideEntries>,
     tasks: TaskTracker,
     state: Mutex<PromptState>,
     snapshot: Arc<StateCell<PromptSnapshot>>,
     projection: Mutex<recovery::Projection>,
     adoption: tokio::sync::mpsc::UnboundedSender<Adoption>,
-    /// This line's own Prompt, for the operations that adopt through it: a
-    /// caller that reaches the line by id calls the same instance.
     this: std::sync::OnceLock<std::sync::Weak<Self>>,
 }
 
@@ -387,10 +366,6 @@ impl Prompt {
         Ok(())
     }
 
-    /// Adopts a tool set as the tool part of this branch's configuration, in
-    /// the same serial queue as configure and prompt adoptions. Returns once
-    /// `context/configured` is committed, without waiting for its dispatch:
-    /// ToolBinding adopts while its branch applies, before dispatch starts.
     async fn adopt_tools_inner(
         &self,
         tools: ToolSetAdoption,
@@ -441,11 +416,6 @@ impl Prompt {
         }
     }
 
-    /// The registrations watch and the composition it starts from, both
-    /// taken before the branch's `Open` adoption composes the System. A
-    /// registration made while that adoption runs therefore moves the
-    /// composition the listener compares against, rather than entering a
-    /// baseline taken afterwards and marked as already seen.
     fn guide_watch(&self) -> (watch::Receiver<u64>, String) {
         (
             self.guide.changes(),
@@ -453,16 +423,6 @@ impl Prompt {
         )
     }
 
-    /// Listens for guide registrations over the watch and composition the
-    /// `Open` handler took before its adoption composed, and starts before
-    /// that adoption runs: a change during the adoption moves the
-    /// composition the listener compares against and is queued behind the
-    /// open's own arm, instead of finding a baseline taken afterwards. A
-    /// change that composes the same guide for this branch, such as another
-    /// branch's entry, costs one composition and no read of the branch's
-    /// context. The listener ends when the branch starts closing: an entry
-    /// that withdraws only because the branch is shutting down must not
-    /// move its System.
     fn listen_guide(self: &Arc<Self>, mut changes: watch::Receiver<u64>, mut composed: String) {
         let branch_id = self.branch_phase.identity().branch_id;
         let branch_phase = self.branch_phase.clone();
@@ -667,8 +627,6 @@ impl Prompt {
         Ok(sequence)
     }
 
-    /// Adopts frozen source values and an optional model through the existing
-    /// configure command. Each entry has its target's source and scope.
     async fn configure_loaded_inner(
         self: Arc<Self>,
         model: Option<ModelSelection>,
@@ -891,8 +849,6 @@ impl DynPlugin for PromptPlugin {
                                     }
                                 }
                             }
-                            // The consumption query a gate needs cannot run with
-                            // the projection locked, so it is answered first.
                             let delivered = match &event.kind {
                                 EventKind::PromptChanged(data) => {
                                     recovery::delivered(
@@ -1070,9 +1026,6 @@ impl DynPlugin for PromptPlugin {
             });
 
             ctx.provide_at(self.state.clone(), state)?;
-            // The same face in the instance this copy runs in: the exposer
-            // serves a service type there as its name, which a `lineCall`
-            // reaches.
             ctx.provide_at(
                 rutis::host::Key::<Prompt>::of().instance(rutis::host::CtxHost::instance(ctx)),
                 service.clone(),
@@ -1083,8 +1036,6 @@ impl DynPlugin for PromptPlugin {
         })
     }
 }
-/// One adoption a caller asks a line's Prompt for: the model it adopts and the
-/// sources it delivers, by target.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PromptAdoption {
@@ -1094,7 +1045,6 @@ pub struct PromptAdoption {
     pub sources: Vec<PromptSourceAdoption>,
 }
 
-/// One source an adoption delivers, and the entry it delivers or retires.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PromptSourceAdoption {
@@ -1105,8 +1055,6 @@ pub struct PromptSourceAdoption {
 
 #[rutis::service]
 impl Prompt {
-    /// Adopts `adoption` on this line: the same operation the `configure`
-    /// control performs, as data, for a caller that reaches the line by id.
     pub async fn adopt_sources(
         &self,
         adoption: PromptAdoption,
@@ -1126,20 +1074,6 @@ impl Prompt {
 }
 
 impl Prompt {
-    /// The configuration this line adopted, with the cutoff it is read at.
-    /// The read waits for the Dispatcher to reach the committed sequence
-    /// first, so a `context/configured` that committed just before the call is
-    /// included rather than missed. The cutoff it reports is the cutoff of the
-    /// state it answers from: it moves past the captured sequence when the
-    /// owner has already applied a later source fact, so reading at the
-    /// returned cutoff always answers the returned configuration. The read
-    /// never writes: a line that is not active when it advances answers
-    /// cancellation there, at the same phase check that would choose recovery,
-    /// and the caller answers the line from the tree at its published cutoff
-    /// instead of letting this read replay sources or wait for a write the
-    /// close may hold back.
-    /// The configuration this line runs with as its own Prompt fold holds
-    /// it: the one a profile read reports, without a history read.
     fn snapshot_inner(&self) -> crate::prompt_state::PromptSnapshot {
         self.snapshot.get()
     }
@@ -1184,11 +1118,6 @@ impl Prompt {
         }
     }
 
-    /// Delivers what the Session's sources hold now, compared with what this
-    /// branch already has. A new Session also adopts its model; a line whose
-    /// chain holds no adopted configuration adopts the initial model and
-    /// System when the initial configuration carries a model, which covers a
-    /// line cut before its parent adopted and a line stored before this rule.
     async fn open(&self, event: &AgentEvent, mut current: PromptSnapshot) -> Result<()> {
         let Some(initial) = self.initial.get() else {
             return Ok(());
@@ -1404,8 +1333,6 @@ fn scope_text(scope: &PromptScope) -> String {
     }
 }
 
-/// [`Prompt`]'s tool-set adoption, for the part that adopts tools while its
-/// branch applies.
 pub(crate) fn adopt_tools<'a>(
     prompt: &'a Prompt,
     tools: ToolSetAdoption,
@@ -1414,7 +1341,6 @@ pub(crate) fn adopt_tools<'a>(
     Box::pin(prompt.adopt_tools_inner(tools, cancel))
 }
 
-/// [`Prompt`]'s configured adoption, by value: the binding other parts call.
 pub async fn configure_loaded(
     prompt: std::sync::Arc<Prompt>,
     model: Option<ModelSelection>,
@@ -1423,17 +1349,14 @@ pub async fn configure_loaded(
     prompt.configure_loaded_inner(model, sources).await
 }
 
-/// The line's first context, once its Prompt finished opening.
 pub async fn initial_completion(prompt: &Prompt) -> Result<()> {
     prompt.initial_completion_inner().await
 }
 
-/// The configuration the line runs with, as its own Prompt fold holds it.
 pub fn snapshot(prompt: &Prompt) -> crate::prompt_state::PromptSnapshot {
     prompt.snapshot_inner()
 }
 
-/// The configuration the line adopted and the cutoff it is read at.
 pub async fn adopted_configuration(prompt: &Prompt) -> Result<(Option<ModelConfiguration>, u64)> {
     prompt.adopted_configuration_inner().await
 }

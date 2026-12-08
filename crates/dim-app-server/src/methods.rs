@@ -1,8 +1,3 @@
-//! The management method table and Rpc's lookups through the method tables
-//! (methods contract A.1, §3.2). A part registers a namespace with the table
-//! of its scope until it unloads; Rpc reads the table on each call and
-//! depends on no provider, so a provider that is reloading, Pending or Failed
-//! affects only its own namespace. Accepted calls belong to their provider.
 use dim_agent_capabilities::methods::{
     Accepted, CallSite, Check, ForeignMethods, MethodDecl, MethodProvider, MethodTable, Owner,
     ReservedMethods, RpcError, SessionMethods, valid_name, within,
@@ -25,8 +20,6 @@ pub struct SelectionScope {
     pub cwd: Option<String>,
 }
 
-/// The process's management methods: the namespaces process plugins
-/// register, which Rpc serves to protected local connections.
 pub struct ManagementMethods(pub Arc<MethodTable>);
 impl Deref for ManagementMethods {
     type Target = MethodTable;
@@ -36,9 +29,6 @@ impl Deref for ManagementMethods {
 }
 
 impl ManagementMethods {
-    /// Management methods are about the host, never a Session. The `session`
-    /// root belongs to built-ins and Session-scoped methods, so contributed
-    /// methods cannot impersonate Session traffic.
     pub(crate) fn check_namespace(namespace: &str) -> Result<(), Error> {
         if !valid_name(namespace)
             || ["hello", "daemon", "agent", "approval", "session"]
@@ -81,8 +71,6 @@ impl ManagementMethods {
     }
 }
 
-/// Process part: the management method table, at its native key and, for
-/// other languages, at its dispatcher key.
 pub struct ManagementMethodsPlugin {
     table: Key<ManagementMethods>,
 }
@@ -92,7 +80,6 @@ impl ManagementMethodsPlugin {
             table: names.key()?,
         })
     }
-    /// This part keyed from `catalog`, to mount it directly.
     pub fn typed(catalog: &dim_agent_runtime::names::ServiceCatalog) -> Result<Self, Error> {
         let build = Default::default();
         let plugin = Self::new(&dim_agent_runtime::Names::copy(catalog, &build))?;
@@ -115,9 +102,6 @@ impl Plugin for ManagementMethodsPlugin {
     }
 }
 
-/// The names a Session namespace may not take: the protocol's roots and
-/// built-ins (methods contract A.1). A Session namespace may lie under
-/// `session`, but never equals, contains or lies inside an exact built-in.
 pub(crate) fn reserved_for_sessions() -> ReservedMethods {
     ReservedMethods::new(Arc::new(|namespace, declarations| {
         let overlaps = |other: &str| within(namespace, other) || within(other, namespace);
@@ -140,8 +124,6 @@ pub(crate) fn reserved_for_sessions() -> ReservedMethods {
     }))
 }
 
-/// Unlike `service_reloading`, a retry fails the same way until the owner is
-/// fixed or restarted.
 fn unavailable() -> RpcError {
     RpcError::app(
         -32000,
@@ -150,11 +132,6 @@ fn unavailable() -> RpcError {
     )
 }
 
-/// What a call answers when its namespace has no active provider, from the
-/// status of the loader row that provides it (methods contract §3.2): `Ok`
-/// when the row is Active, so the caller reads the provider again. Each
-/// known state is named, and a new `FiberState` does not compile until it is
-/// placed.
 fn not_active(status: EntryStatus) -> Result<(), RpcError> {
     match status {
         EntryStatus::Disabled => Err(RpcError::unknown_method()),
@@ -171,11 +148,6 @@ fn not_active(status: EntryStatus) -> Result<(), RpcError> {
     }
 }
 
-/// The provider that serves management method `method`, read on each call.
-/// A namespace that was registered and is withdrawn now answers from the
-/// status of the row that registered it: `service_reloading` while it
-/// starts or reloads, `service_unavailable` once it cannot run. A name no
-/// namespace ever held, or a disabled or absent row, is `unknown_method`.
 pub(crate) fn management_provider(
     table: &ManagementMethods,
     loader: &Loader,
@@ -197,8 +169,6 @@ pub(crate) fn management_provider(
     }
 }
 
-/// Admits a management call through its provider (§3.2). `site` is the
-/// calling connection, when a client connection made the call.
 pub(crate) fn dispatch(
     table: &ManagementMethods,
     loader: &Loader,
@@ -212,11 +182,6 @@ pub(crate) fn dispatch(
     provider.accept(method, params, site, entry_stopping, progress)
 }
 
-/// The provider that serves Session method `method` in `session`. A
-/// namespace withdrawn in this Session answers from the row that registered
-/// it: its copy in this Session, if it is a row of the `session` group, or a
-/// part between generations, which is `service_reloading`. A name no
-/// namespace of this Session ever held is `unknown_method`.
 pub(crate) fn session_provider(
     loader: &Loader,
     session: &Session,
@@ -249,9 +214,6 @@ pub(crate) fn session_provider(
     }
 }
 
-/// The methods `session.methods` lists: those of the namespaces registered
-/// in this Session now, except names a management namespace holds, which
-/// routing sends to management even when their params name a Session.
 pub(crate) fn session_listed(
     management: &ManagementMethods,
     session: &Session,

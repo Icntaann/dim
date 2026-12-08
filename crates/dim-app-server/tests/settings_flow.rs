@@ -23,7 +23,6 @@ use serde_json::{Value as Json, json};
 use std::{fs, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-/// Settings keyed from the App Server's catalog, mounted on a test root.
 fn settings_part(home_root: usize, project_roots: Vec<usize>) -> SettingsPlugin {
     let catalog = dim_app_server::catalog();
     let build = Build::default();
@@ -77,7 +76,6 @@ fn hold_file(
     (task, entered_rx)
 }
 
-/// [`settings_part`] for the native profile.
 fn native_settings_part(home_root: usize, project_roots: Vec<usize>) -> SettingsPlugin {
     let catalog = dim_app_server::catalog();
     let build = Build::default();
@@ -85,8 +83,6 @@ fn native_settings_part(home_root: usize, project_roots: Vec<usize>) -> Settings
 }
 
 type Register = Arc<dyn Fn(&Settings, &Ctx) -> rutis::Result<()> + Send + Sync>;
-/// A plugin that owns sources: it registers them with Settings in its
-/// `apply`, so they are withdrawn when it unloads.
 struct Owner {
     name: &'static str,
     settings: Key<Settings>,
@@ -155,7 +151,6 @@ impl DynPlugin for ProcessSettings {
     }
 }
 
-/// Records every event of one rutis channel, in delivery order.
 fn listen<E: rutis::Event<Value = ()> + Clone>(
     root: &Ctx,
     name: &str,
@@ -171,7 +166,6 @@ fn listen<E: rutis::Event<Value = ()> + Clone>(
         .unwrap();
     log.subscribe()
 }
-/// Waits until the channel has delivered an event matching `seen`.
 async fn saw<E: Clone>(
     changes: &mut tokio::sync::watch::Receiver<Vec<E>>,
     seen: impl Fn(&E) -> bool,
@@ -1088,8 +1082,6 @@ async fn sources_appear_while_registered_and_names_are_exclusive() {
     fs::remove_dir_all(home).unwrap();
 }
 
-/// The source the acceptance flows declare (settings-service §11): user and
-/// project files, a schema with a `default`, one user-only member.
 fn declaration(source: &str) -> SourceDeclaration {
     SourceDeclaration {
         source: source.into(),
@@ -1114,8 +1106,6 @@ fn declaration(source: &str) -> SourceDeclaration {
     }
 }
 
-/// The process parts of the client path (`settings.*`), as assembly mounts
-/// them: the method table and `SettingsMethods` beside Settings.
 fn client_sources(home: &std::path::Path, root: &Ctx) -> Vec<FiberView> {
     let catalog = dim_app_server::catalog();
     let build = Build::default();
@@ -1127,7 +1117,6 @@ fn client_sources(home: &std::path::Path, root: &Ctx) -> Vec<FiberView> {
     ]
 }
 
-/// One `settings.*` management call, as the Rpc layer makes it.
 async fn client_call(
     root: &Ctx,
     method: &str,
@@ -1658,10 +1647,6 @@ async fn model_log_switch_starts_the_recorder() {
     fs::remove_dir_all(home).unwrap();
 }
 
-/// The `provider` source holds the model request User-Agent override. The
-/// source is declared and listed, a written document publishes on the Aimux
-/// part serving the same root, clearing it falls back, and the schema refuses
-/// a value a request cannot carry.
 #[tokio::test]
 async fn provider_identity_override_comes_from_the_settings_source() {
     let home = home();
@@ -1803,8 +1788,6 @@ async fn provider_identity_override_comes_from_the_settings_source() {
     fs::remove_dir_all(home).unwrap();
 }
 
-/// §4.3: with nothing registered, `settings.sources` replies an empty
-/// listing, not an error.
 #[tokio::test]
 async fn client_settings_sources_lists_nothing_when_empty() {
     let home = home();
@@ -1827,8 +1810,6 @@ async fn client_settings_sources_lists_nothing_when_empty() {
     fs::remove_dir_all(home).unwrap();
 }
 
-/// §4.3: a declared source is listed with its schema verbatim (the `default`
-/// members included), its scopes and its registered user-only pointers.
 #[tokio::test]
 async fn client_settings_sources_lists_a_registered_source_verbatim() {
     let home = home();
@@ -1864,8 +1845,6 @@ async fn client_settings_sources_lists_a_registered_source_verbatim() {
     fs::remove_dir_all(home).unwrap();
 }
 
-/// §4.3: a second declared source shaped like `web` carries its own
-/// `writeOnly` hint, read from its schema.
 #[tokio::test]
 async fn client_settings_sources_carries_the_write_only_hint() {
     let home = home();
@@ -1920,10 +1899,6 @@ async fn client_settings_sources_carries_the_write_only_hint() {
     fs::remove_dir_all(home).unwrap();
 }
 
-/// §4.1: a root-level `writeOnly` counts for the `settings.sources` hint but
-/// hides nothing. The listing says `writeOnly: true` while the redaction the
-/// agent's `plugin config` path applies (§1.2) over the same schema removes
-/// no member and reports an empty `writeOnlySet`.
 #[tokio::test]
 async fn client_settings_sources_root_write_only_hints_without_hiding() {
     let home = home();
@@ -1988,9 +1963,6 @@ async fn client_settings_sources_root_write_only_hints_without_hiding() {
     fs::remove_dir_all(home).unwrap();
 }
 
-/// §4.3: a Rust source is never listed, and a declared source leaves the
-/// listing the moment its owner unloads, when `settings.read` answers
-/// `settings_unknown_source` again.
 #[tokio::test]
 async fn client_settings_sources_follows_registration_lifetime() {
     let home = home();
@@ -2044,8 +2016,6 @@ async fn client_settings_sources_follows_registration_lifetime() {
     fs::remove_dir_all(home).unwrap();
 }
 
-/// §4.3 wire hygiene: no item carries a file name, an owner or a document,
-/// and `settings.sources` rejects unknown members.
 #[tokio::test]
 async fn client_settings_sources_wire_hygiene() {
     let home = home();
@@ -2079,7 +2049,6 @@ async fn client_settings_sources_wire_hygiene() {
     fs::remove_dir_all(home).unwrap();
 }
 
-/// §4.3: the listing is in source-name order whatever the registration order.
 #[tokio::test]
 async fn client_settings_sources_lists_in_name_order() {
     let home = home();
@@ -2402,10 +2371,6 @@ async fn client_settings_read_reports_settings_failed_on_damaged_file() {
     }
 }
 
-/// Both file-backed and native SQLite profiles report damaged stored documents
-/// (whose `decode` fails with `DocumentShape` or `Document`) as storage errors
-/// on `replace_typed`, while still refusing invalid caller-submitted documents
-/// with their validation error.
 #[tokio::test]
 async fn typed_replace_reports_storage_error_on_damaged_document_in_file_and_native_profiles() {
     #[derive(Clone, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

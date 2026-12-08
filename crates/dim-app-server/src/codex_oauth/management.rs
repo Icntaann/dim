@@ -1,4 +1,3 @@
-//! Codex OAuth account wire boundary.
 use super::OpenAICodexOAuthService;
 use crate::{
     managed_provider::management::{

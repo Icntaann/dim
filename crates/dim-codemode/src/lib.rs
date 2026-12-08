@@ -17,8 +17,6 @@ use dim_agent_runtime::{AgentBuilder, names::register};
 
 pub const CODEMODE_TOOL: &str = "codemode";
 
-/// Adds the process row and its parts as optional parts. A host that wants
-/// the `codemode` tool to gate Session publication uses [`install_required`].
 pub fn install(builder: &mut AgentBuilder) {
     register::<CodeModeRuns>(builder.catalog_mut(), None);
     builder.plugin(|names| Ok(Box::new(process::CodeModeProcessPlugin::new(names)?)));

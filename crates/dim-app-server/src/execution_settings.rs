@@ -1,8 +1,3 @@
-//! Execution settings source and the `executionSettings` data face provider.
-//!
-//! The source is a declared Settings document (`execution.json`, user scope)
-//! with the two switches. The App Server owns the source; HostPlatform reads
-//! `executionSettings` at process preparation.
 use crate::methods::ManagementMethods;
 use crate::protocol::Empty;
 use crate::settings::{
@@ -74,8 +69,6 @@ impl DynPlugin for ExecutionSettingsPlugin {
     }
 }
 
-/// The owner of the `execution` source: reads the document through `Settings`
-/// so both Rust consumers and foreign plugins see the exact same `executionSettings` face.
 struct ExecutionSettingsOwner {
     settings: Arc<Settings>,
     source: SourceId,
@@ -110,8 +103,6 @@ struct BackendView {
     reason: Option<&'static str>,
 }
 
-/// The read-only management surface HostPlatform's backend availability needs.
-/// The switches themselves stay `settings.read`/`settings.update`.
 pub struct ExecutionBackendPlugin {
     platform: Key<HostPlatform>,
     methods: Key<ManagementMethods>,

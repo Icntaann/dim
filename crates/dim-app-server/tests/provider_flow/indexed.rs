@@ -692,8 +692,6 @@ fn codex_fixture() -> dim_app_server::codex_oauth::OpenAICodexOAuthConfig {
     }
 }
 
-/// A signed-in native account, as the OAuth owner stores it: the state names
-/// the digest of the token record it accepted.
 fn signed_in_codex(home: &Path) {
     use sha2::Digest;
     let config = codex_fixture();
@@ -746,10 +744,6 @@ async fn signed_in_provider_root(home: &Path) -> (Ctx, Arc<ProviderService>) {
     (root, provider)
 }
 
-/// A v51 store migrated with its bundle fingerprint intact keeps a builtin's
-/// default entries pinned and has no source base. Toggling one model writes the
-/// header alone: admitting a base on this early-return record would append the
-/// same entries twice and leave every later read invalid.
 #[tokio::test]
 async fn pinned_builtin_enablement_keeps_its_admitted_history_readable() {
     use dim_app_server::provider::ManagementModelPage;
@@ -880,10 +874,6 @@ async fn pinned_builtin_enablement_keeps_its_admitted_history_readable() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A fresh install's bundled native account has no `providers` row yet, and
-/// enabling one of its models is its first configuration. The header must be
-/// written before the base the record admits, whose `provider_id` references
-/// that row.
 #[tokio::test]
 async fn fresh_builtin_enablement_writes_the_row_before_admitting_a_base() {
     let home = temp_home("fresh-builtin-enabled");
@@ -986,7 +976,6 @@ async fn fresh_builtin_enablement_writes_the_row_before_admitting_a_base() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// One row of the SQL write probe: which Provider-owned table changed, and how.
 fn install_write_probe(db: &rusqlite::Connection) {
     let mut sql =
         String::from("CREATE TABLE write_probe (table_name TEXT NOT NULL, op TEXT NOT NULL);");
@@ -1051,9 +1040,6 @@ async fn rpc_result(
         .unwrap()
 }
 
-/// A known-target summary write reads only the target and writes only the
-/// rows that target owns: one descriptor decode at most, one name row, and no
-/// rebuild of the other 4095 rows.
 #[tokio::test]
 async fn summary_model_writes_read_and_rewrite_only_the_target_at_4096_models() {
     let home = temp_home("provider-scoped-writes");
@@ -1174,7 +1160,6 @@ async fn summary_model_writes_read_and_rewrite_only_the_target_at_4096_models() 
         "Shared Two"
     );
 
-    // An alias changes the effective name without a descriptor row.
     reset_probe(&db);
     let written = rpc!(
         methods,
@@ -1217,7 +1202,6 @@ async fn summary_model_writes_read_and_rewrite_only_the_target_at_4096_models() 
         (1, 1)
     );
 
-    // A display-name override, then its reset.
     reset_probe(&db);
     let written = rpc!(
         methods,
@@ -1260,7 +1244,6 @@ async fn summary_model_writes_read_and_rewrite_only_the_target_at_4096_models() 
         (1, 1)
     );
 
-    // A preference write moves no descriptor and no name row.
     reset_probe(&db);
     let written = rpc!(
         methods,
@@ -1286,7 +1269,6 @@ async fn summary_model_writes_read_and_rewrite_only_the_target_at_4096_models() 
         (0, 0)
     );
 
-    // Creation checks the ID by index and inserts one user row and one name row.
     reset_probe(&db);
     let written = rpc!(
         methods,
@@ -1310,7 +1292,6 @@ async fn summary_model_writes_read_and_rewrite_only_the_target_at_4096_models() 
         (0, 1)
     );
 
-    // Deletion clears the target's owned references in the same transaction.
     reset_probe(&db);
     let written = rpc!(
         methods,
@@ -1350,7 +1331,6 @@ async fn summary_model_writes_read_and_rewrite_only_the_target_at_4096_models() 
         0
     );
 
-    // A stale version and an invalid edit leave the record and version alone.
     let before: Value = serde_json::from_str(&provider_body(&db, id).unwrap()).unwrap();
     let conflict = rpc_result(
         &methods,
@@ -1382,8 +1362,6 @@ async fn summary_model_writes_read_and_rewrite_only_the_target_at_4096_models() 
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Two summary writes on one expected version commit once; the loser sees the
-/// same conflict a full write would.
 #[tokio::test]
 async fn concurrent_summary_writes_commit_one_expected_version() {
     let home = temp_home("provider-concurrent-summary");
@@ -1458,9 +1436,6 @@ async fn concurrent_summary_writes_commit_one_expected_version() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A fresh builtin's first model write admits its base without duplicating the
-/// bundled rows, and a migrated pinned builtin keeps its history; both stay
-/// readable across a restart and agree across exact, page and full reads.
 #[tokio::test]
 async fn fresh_and_pinned_builtins_survive_target_scoped_edits() {
     let cancel = CancellationToken::new();
@@ -1640,8 +1615,6 @@ async fn fresh_and_pinned_builtins_survive_target_scoped_edits() {
     }
 }
 
-/// The official DeepSeek Responses route is the only combination that
-/// declares provider-side web search; every neighbor keeps its old catalog.
 #[tokio::test]
 async fn the_official_deepseek_route_alone_declares_provider_web_search() {
     let home = temp_home("provider-web-search");
@@ -1781,10 +1754,6 @@ async fn replay_sent(root: &Ctx, request: Arc<ModelRequest>) -> bool {
     replay_send_route(&resolved.connection, &request.model_id)
 }
 
-/// The replay record's context budget and its sending decision read the same
-/// connection: a startup direct connection at the official base URL counts the
-/// record it hands back, while another base URL, a Host override, or a
-/// credential header named host counts and sends neither.
 #[tokio::test]
 async fn replay_record_budget_and_sending_judge_the_same_connection() {
     async fn startup_selection(
@@ -1902,10 +1871,6 @@ async fn replay_record_budget_and_sending_judge_the_same_connection() {
     drop(root);
 }
 
-/// A static Provider record edited after adoption to a different route fact
-/// must be selected again: resolving the adopted snapshot refuses with the
-/// existing route-change error, while unrelated edits and a fresh selection
-/// keep counting and sending agreeing.
 #[tokio::test]
 async fn an_edited_static_route_is_refused_until_the_model_is_selected_again() {
     use dim_agent_capabilities::host::HostErrorKind;
@@ -1928,8 +1893,6 @@ async fn an_edited_static_route_is_refused_until_the_model_is_selected_again() {
             .info
             .version
             .unwrap();
-        // A user model survives an endpoint edit's listing and a disabled edit,
-        // so the Session keeps the model the edited route must serve.
         let mut entry = model("deepseek-flash", 100);
         entry.capabilities.context_window = Some(4_000);
         provider
@@ -2058,9 +2021,6 @@ async fn an_edited_static_route_is_refused_until_the_model_is_selected_again() {
             (before_route, before_route),
             "{id}: an unrelated edit keeps resolving"
         );
-        // An enabled endpoint edit lists models from the new endpoint; disable
-        // the record in the same patch so the test never reaches the network,
-        // then enable the edited record the Session would run against.
         edit(
             &provider,
             id,
@@ -2085,8 +2045,6 @@ async fn an_edited_static_route_is_refused_until_the_model_is_selected_again() {
     drop(root);
 }
 
-/// An adoption records the route fact it was admitted on, so a later edit is
-/// compared with the fact the Session actually adopted.
 #[tokio::test]
 async fn an_adopted_selection_records_its_route_fact() {
     let home = temp_home("route-fact-recorded");
@@ -2136,8 +2094,6 @@ async fn an_adopted_selection_records_its_route_fact() {
     drop(root);
 }
 
-/// A preference update is not a new adoption: it must refuse a record whose
-/// route fact changed after the selection was adopted, exactly as a turn does.
 #[tokio::test]
 async fn a_preference_update_refuses_a_route_fact_edited_after_adoption() {
     use dim_agent_capabilities::host::HostErrorKind;
@@ -2238,9 +2194,6 @@ async fn a_preference_update_refuses_a_route_fact_edited_after_adoption() {
     drop(root);
 }
 
-/// The serialized selection origin/main wrote for the official route: its
-/// snapshot has no `providerWebSearch` and its metadata names only the
-/// protocol. Generated from origin/main's own serializer, not hand-written.
 pub(super) const OLD_OFFICIAL_SELECTION: &str = r#"{
   "providerId": "00000000-0000-4000-8000-000000003001",
   "modelId": "deepseek-flash",
@@ -2275,9 +2228,6 @@ pub(super) const OLD_OFFICIAL_SELECTION: &str = r#"{
   "metadata": {"providerProtocol": "openai-responses"}
 }"#;
 
-/// A Session saved before the route fact existed resolves an ordinary turn on
-/// an unchanged official route without asking for a new selection; a fresh
-/// selection records the fact, and a later route edit is refused again.
 #[tokio::test]
 async fn an_upgraded_selection_resolves_on_an_unchanged_route() {
     use dim_agent_capabilities::host::HostErrorKind;
@@ -2431,10 +2381,6 @@ impl ModelDriver for DriftTurnModel {
     }
 }
 
-/// The product's in-process model stack over a Provider owner of the test's
-/// own: the real `ProviderPlugin`, the compaction decorator around
-/// `RouteContextModel`, and the summary strategy. The route cell is bound to
-/// the owner's live read, as the process row binds it.
 async fn drift_turn_host(
     home: &Path,
     calls: TurnCalls,
@@ -2530,9 +2476,6 @@ fn compaction_starts(events: &[Arc<dim_agent_types::AgentEvent>]) -> usize {
         .count()
 }
 
-/// A static record edited after adoption is refused before counting,
-/// compaction or a model call; selecting again counts the record and hands it
-/// back on the official connection.
 #[tokio::test]
 async fn a_drifted_static_route_stops_before_budgeting_and_replays_after_reselecting() {
     async fn create_static(

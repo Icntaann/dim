@@ -1,6 +1,3 @@
-//! ToolBinding with a dynamic tool source (`tool-contributions.md` §7.7):
-//! adoption, request snapshots, version pinning and release.
-
 use crate::local_support;
 
 use dim_agent_capabilities::{
@@ -29,7 +26,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Calls and handler drops, by source version.
 #[derive(Default)]
 struct Log {
     calls: Mutex<Vec<String>>,
@@ -140,7 +136,6 @@ struct SourcePlugin {
     tools: Key<ToolRegistry>,
     source: Arc<TestSource>,
 }
-/// Registers `source` as the Session tool source `name` of every Session.
 fn add_source(builder: &mut AgentBuilder, source: Arc<TestSource>, name: &'static str) {
     names::register::<TestSource>(builder.catalog_mut(), Some(SESSION_GROUP));
     builder.require_feature(
@@ -206,7 +201,6 @@ async fn env(source: Arc<TestSource>, store: Option<Arc<MemoryTimelineStore>>) -
     env_named(source, store, "mcp").await
 }
 
-/// `env` with the test source registered under `name`.
 async fn env_named(
     source: Arc<TestSource>,
     store: Option<Arc<MemoryTimelineStore>>,
@@ -259,7 +253,6 @@ impl Env {
             .await
             .unwrap()
     }
-    /// Runs one turn on `branch` whose model makes `calls`, then replies.
     async fn turn(&self, session: &Session, branch: &str, calls: &[&'static str]) {
         for name in calls {
             self.model.push(Step::Tool(name, serde_json::json!({})));
@@ -273,7 +266,6 @@ impl Env {
     }
 }
 
-/// Waits until `branch` adopted exactly these source versions.
 async fn adopted(session: &Session, branch: &str, sources: &[(&str, &str)]) {
     let expected: Vec<ToolSourceVersion> = sources
         .iter()
@@ -346,8 +338,6 @@ impl Plugin for EnableContributor {
         Ok(())
     }
 }
-/// A minimal host for `builder` whose loader runs [`EnableContributor`] as
-/// a row the test adds ([`enable`]) and removes ([`disable`]).
 async fn contributing(builder: &AgentBuilder) -> MinimalHost {
     let catalog = builder.catalog().clone();
     MinimalHost::start_with(builder, move |_, modules| {
@@ -357,7 +347,6 @@ async fn contributing(builder: &AgentBuilder) -> MinimalHost {
     .await
     .unwrap()
 }
-/// Adds the [`EnableContributor`] row and waits until it is Active.
 async fn enable(host: &MinimalHost) {
     let row = serde_json::json!({ "id": "EnableContributor", "name": "EnableContributor" });
     host.set_rows(vec![row]).await.unwrap();
@@ -370,14 +359,12 @@ async fn enable(host: &MinimalHost) {
         .expect("the EnableContributor row is placed");
     plugin_state(&enabled, rutis::host::FiberState::Active).await;
 }
-/// Removes the [`EnableContributor`] row.
 async fn disable(host: &MinimalHost) {
     host.set_rows(vec![]).await.unwrap();
 }
 struct OptionalContributor {
     generations: Arc<AtomicUsize>,
     hold: Arc<Gate>,
-    /// Every generation's handler, to observe its release.
     provided: Arc<Mutex<Vec<std::sync::Weak<OptionalHandler>>>>,
     enabled: Key<ContributorEnabled>,
     tools: Key<ToolRegistry>,
@@ -444,8 +431,6 @@ impl DynPlugin for OptionalContributor {
         })
     }
 }
-/// Adds the `optional` tool, whose contributor runs while the process
-/// provides `ContributorEnabled`.
 fn add_optional(
     builder: &mut AgentBuilder,
     generations: Arc<AtomicUsize>,
@@ -826,9 +811,6 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
     assert_eq!(registry.state, rutis::host::FiberState::Active);
     assert_eq!(registry.generation, registry_generation);
 
-    // The provider's next generation is offered without a Session reload
-    // (#241); this configuration has no tool part, so the next request
-    // declares it with no adoption fact.
     let reloaded = session.sequence("main").unwrap();
     enable(&agent).await;
     plugin_state(&provider, rutis::host::FiberState::Active).await;
@@ -1161,8 +1143,6 @@ async fn a_name_freed_in_the_same_refresh_admits_the_rejected_set() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_without_a_mount_list_declares_every_registered_tool() {
-    // BranchTool registers `branch`. A Session without a mount list declares
-    // it with the host tools; one whose list does not name it does not (#364).
     for (tools, expected) in [
         (None, vec!["gate", "branch", "lookup"]),
         (Some(vec!["gate".to_owned()]), vec!["gate", "lookup"]),
@@ -1456,8 +1436,6 @@ async fn registered_sources_keep_their_names_apart_from_contributed_tools() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn contributed_tools_follow_their_provider_until_the_session_closes() {
-    /// Holds the branch's unload, so every Session capability stays loaded
-    /// while the Session is already closing.
     struct CloseGate(Arc<Gate>);
     impl Plugin for CloseGate {
         type Deps = ();
@@ -1510,7 +1488,6 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
                 .id,
         )
         .unwrap();
-    /// The version of `optional` the registry offers now.
     fn offered(state: &ToolSourcesState) -> Option<String> {
         state
             .0
@@ -1548,8 +1525,6 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
     tokio::time::timeout(FLOW_GUARD, gate.entered.notified())
         .await
         .unwrap();
-    // The loader unloads the row at once, and its reconcile returns once the
-    // held close has ended.
     let ((), ()) = tokio::join!(disable(&agent), async {
         plugin_state(&provider, rutis::host::FiberState::Pending).await;
         gate.release.notify_one();
@@ -1567,7 +1542,6 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
     agent.close().await.unwrap();
 }
 
-/// The version of `key` in the newest tool part `branch` adopted.
 async fn adopted_version(session: &Session, branch: &str, key: &str) -> Option<String> {
     chain_events(session, branch, ..)
         .await
@@ -1587,7 +1561,6 @@ async fn adopted_version(session: &Session, branch: &str, key: &str) -> Option<S
         .flatten()
 }
 
-/// Hands out the Session's registry, to resolve versions as `bind` does.
 struct RegistryProbe {
     slot: Arc<Mutex<Option<Arc<ToolRegistry>>>>,
     registry: Key<ToolRegistry>,
