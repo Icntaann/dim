@@ -326,7 +326,7 @@ impl ToolDriver for NoTools {
 
 pub fn tool_host(builder: &mut AgentBuilder, driver: Arc<dyn ToolDriver>) {
     crate::register_names(builder);
-    builder.session_value(Arc::new(ToolHost(driver)));
+    builder.session_value(Arc::new(ToolHost::new(driver)));
 }
 
 pub fn mock_model_hosts(builder: &mut AgentBuilder) {

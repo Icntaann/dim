@@ -1074,7 +1074,13 @@ pub trait ToolDriver: Send + Sync + 'static {
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolResult>;
 }
-pub struct ToolHost(pub Arc<dyn ToolDriver>);
+pub struct ToolHost(Arc<dyn ToolDriver>);
+
+impl ToolHost {
+    pub fn new(driver: Arc<dyn ToolDriver>) -> Self {
+        Self(driver)
+    }
+}
 
 #[rutis::service]
 impl ToolHost {
@@ -1092,6 +1098,29 @@ impl ToolHost {
             self.0.execute(call, caller, cancel),
         )
         .await
+    }
+
+    pub fn declarations(&self) -> Vec<dim_agent_types::ToolDefinition> {
+        self.0.definitions()
+    }
+
+    pub async fn resolve_write(
+        &self,
+        call: ToolCall,
+        cancelled: CancelledFn,
+    ) -> Result<ToolCall, HostError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(
+            cancelled,
+            cancel.clone(),
+            self.0.resolve_write(call, cancel),
+        )
+        .await
+    }
+
+    pub fn ordering(&self, call: ToolCall) -> crate::tool_registry::ToolConcurrency {
+        self.0.concurrency(&call)
     }
 }
 

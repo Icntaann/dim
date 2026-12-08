@@ -2,7 +2,7 @@ use crate::task_store;
 use dim_agent_capabilities::{
     prompt_guide::GuideEntries,
     timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
-    wait::{Wait, WaitBranchPlugin, WaitResult},
+    wait::{Wait, WaitBranchPlugin, WaitCallRequest, WaitResult},
     workspace_tools::background::WAKE_TASK_TAG,
 };
 use dim_agent_runtime::{testing::MinimalHost, *};
@@ -215,11 +215,10 @@ async fn compare(
         .line("main")
         .and_then(|owner| owner.service::<Wait>())
         .unwrap()
-        .wait(
-            task_id.map(str::to_owned),
-            0,
-            Arc::new(|| Box::pin(std::future::pending())),
-        )
+        .wait(WaitCallRequest {
+            task_id: task_id.map(str::to_owned),
+            timeout_ms: 0,
+        })
         .await
         .unwrap();
     let (reason, named) = match &result {

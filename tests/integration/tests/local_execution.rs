@@ -2576,11 +2576,12 @@ async fn wait_ends_on_the_matching_completion_not_on_the_input_that_started_the_
 async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
-    let mut waiter = session
-        .line("main")
-        .and_then(|owner| owner.service::<wait::Wait>())
-        .unwrap()
-        .subscription();
+    let mut waiter = wait::subscribe(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<wait::Wait>())
+            .unwrap(),
+    );
     harness
         .run(&session, &[("wait", json!({"timeoutMs": 20000}))])
         .await;
@@ -2599,11 +2600,12 @@ async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
     assert_eq!(wait_texts(&events)[0], "wait ended: steer");
     session.idle("main").await.unwrap();
 
-    let mut waiter = session
-        .line("main")
-        .and_then(|owner| owner.service::<wait::Wait>())
-        .unwrap()
-        .subscription();
+    let mut waiter = wait::subscribe(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<wait::Wait>())
+            .unwrap(),
+    );
     harness
         .run(
             &session,
@@ -2799,7 +2801,7 @@ async fn wait_reload_settles_the_tool_call_without_a_user_stop() {
         .line("main")
         .and_then(|owner| owner.service::<wait::Wait>())
         .unwrap();
-    let mut waiter = old.subscription();
+    let mut waiter = wait::subscribe(&old);
     harness
         .run(&session, &[("wait", json!({"timeoutMs": 60000}))])
         .await;
@@ -2811,8 +2813,11 @@ async fn wait_reload_settles_the_tool_call_without_a_user_stop() {
         .await
         .unwrap_or_else(|_| panic!("the wait tool never registered before the reload"));
     assert_eq!(
-        old.wait(None, 0, Arc::new(|| Box::pin(std::future::pending())))
-            .await,
+        old.wait(wait::WaitCallRequest {
+            task_id: None,
+            timeout_ms: 0,
+        })
+        .await,
         Err(wait::WaitCallError::AlreadyWaiting),
         "the real model call must be waiting before reload"
     );
@@ -2855,8 +2860,11 @@ async fn wait_reload_settles_the_tool_call_without_a_user_stop() {
         "no caller stop supplies the cancellation"
     );
     assert_eq!(
-        old.wait(None, 0, Arc::new(|| Box::pin(std::future::pending())))
-            .await,
+        old.wait(wait::WaitCallRequest {
+            task_id: None,
+            timeout_ms: 0,
+        })
+        .await,
         Err(wait::WaitCallError::Reloading)
     );
     session.idle("main").await.unwrap();
@@ -2881,7 +2889,10 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
         .line("main")
         .and_then(|owner| owner.service::<wait::Wait>())
         .unwrap();
-    let mut call = Box::pin(old.wait(None, 60000, Arc::new(|| Box::pin(std::future::pending()))));
+    let mut call = Box::pin(old.wait(wait::WaitCallRequest {
+        task_id: None,
+        timeout_ms: 60000,
+    }));
     assert!(futures_util::poll!(call.as_mut()).is_pending());
     let id = session
         .branch_diagnostics("main")
@@ -2899,8 +2910,11 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
     assert_eq!(result, Err(wait::WaitCallError::Reloading));
     reload.unwrap();
     assert_eq!(
-        old.wait(None, 0, Arc::new(|| Box::pin(std::future::pending())))
-            .await,
+        old.wait(wait::WaitCallRequest {
+            task_id: None,
+            timeout_ms: 0,
+        })
+        .await,
         Err(wait::WaitCallError::Reloading)
     );
 
@@ -2908,8 +2922,10 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
         .line("main")
         .and_then(|owner| owner.service::<wait::Wait>())
         .unwrap();
-    let mut dropped =
-        Box::pin(current.wait(None, 60000, Arc::new(|| Box::pin(std::future::pending()))));
+    let mut dropped = Box::pin(current.wait(wait::WaitCallRequest {
+        task_id: None,
+        timeout_ms: 60000,
+    }));
     assert!(futures_util::poll!(dropped.as_mut()).is_pending());
     drop(dropped);
 
@@ -2917,29 +2933,19 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
     let face = ctx
         .get_at::<dyn HostDispatch>(&host_key("wait").instance(instance))
         .unwrap();
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let arguments = || {
-        let entered = entered.clone();
-        vec![
-            json!(null).into(),
-            json!(60000).into(),
-            BridgeValue::callback(move |_| {
-                entered.notify_one();
-                Ok(BridgeValue::future(std::future::pending()))
-            }),
-        ]
-    };
+    let mut waiter = wait::subscribe(&current);
+    let arguments = || vec![json!({"timeoutMs": 60000}).into()];
     let mut call = Box::pin(settle(
         face.invoke("wait", BridgeValue::List(arguments())).unwrap(),
     ));
     tokio::time::timeout(FLOW_GUARD, async {
         tokio::select! {
             result = &mut call => panic!("wait ended before replacement: {result:?}"),
-            _ = entered.notified() => {},
+            _ = waiter.subscribed() => {},
         }
     })
     .await
-    .expect("the face wait has entered its cancellation-aware call");
+    .expect("the face wait has claimed the single-wait slot");
     let duplicate = settle(face.invoke("wait", BridgeValue::List(arguments())).unwrap())
         .await
         .expect_err("the face preserves the occupied-slot error");
@@ -2972,10 +2978,280 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
         .unwrap();
     assert!(matches!(
         current
-            .wait(None, 0, Arc::new(|| Box::pin(std::future::pending())))
+            .wait(wait::WaitCallRequest {
+                task_id: None,
+                timeout_ms: 0,
+            })
             .await,
         Ok(wait::WaitResult::Timeout { .. })
     ));
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bridge_call_interruption_releases_wait_slot_while_caller_row_stays_alive() {
+    use rutis_bridge::session::{Connection, Dispatch, Endpoint, Reply, host_key_in};
+    use rutis_bridge::{LocalId, PeerId, Session as BridgeSession};
+    use std::collections::HashMap;
+
+    struct RemoteRuntime {
+        targets: Mutex<HashMap<String, String>>,
+    }
+    impl Dispatch for RemoteRuntime {
+        fn invoke(&self, _: &Connection, _: &str, method: &str, args: BridgeValue) -> Reply {
+            match method {
+                "mount" => Ok(BridgeValue::Data(json!({
+                    "services": {},
+                    "features": ["rows.v2", "hosts", "leaf"],
+                    "plugins": null,
+                }))),
+                "rows.schema" => Ok(BridgeValue::Data(json!({
+                    "inject": ["wait", "sessionScope"],
+                    "optional": [],
+                    "provides": {},
+                }))),
+                "hosts.provide" => {
+                    let list = args.json()?;
+                    let name = list[0].as_str().unwrap_or_default();
+                    if let Some(label) = list.get(2).and_then(|value| value.as_str()) {
+                        self.targets
+                            .lock()
+                            .unwrap()
+                            .insert(name.to_owned(), format!("host:{name}\0{label}"));
+                    }
+                    Ok(BridgeValue::Undefined)
+                }
+                _ => Ok(BridgeValue::Undefined),
+            }
+        }
+    }
+
+    let harness = Harness::new(platform(&[]).await, Hook::None).await;
+    let session = harness.session().await;
+    let wait = session
+        .line("main")
+        .and_then(|owner| owner.service::<wait::Wait>())
+        .unwrap();
+    let branch_ctx = harness.seen.ctx("main");
+    let branch_instance =
+        group_instance(&session.branch_diagnostics("main").unwrap(), "BranchScope");
+    let session_instance = group_instance(&session.diagnostics().unwrap(), "SessionScope");
+
+    let row = branch_ctx.clone();
+    if row.get::<LocalId>().is_none() {
+        row.provide(LocalId(PeerId::new("dim-host").unwrap()))
+            .unwrap();
+    }
+    let wait_dispatch = branch_ctx
+        .get_at::<dyn HostDispatch>(&host_key_in("wait", branch_instance))
+        .expect("wait exports a generated HostDispatch");
+    if row.get_at(&host_key("wait")).is_none() {
+        row.provide_at::<dyn HostDispatch>(host_key("wait"), wait_dispatch)
+            .unwrap();
+    }
+    let scope_dispatch = branch_ctx
+        .get_at::<dyn HostDispatch>(&host_key_in("sessionScope", session_instance))
+        .expect("sessionScope exports a generated HostDispatch");
+    if row.get_at(&host_key("sessionScope")).is_none() {
+        row.provide_at::<dyn HostDispatch>(host_key("sessionScope"), scope_dispatch)
+            .unwrap();
+    }
+
+    let (host_channel, remote_channel) = rutis_bridge::memory::pair();
+    let remote_runtime = Arc::new(RemoteRuntime {
+        targets: Mutex::new(HashMap::new()),
+    });
+    let mut remote_endpoint = Endpoint::rust(PeerId::new("remote-wait-runtime").unwrap());
+    remote_endpoint.capabilities.push("runtime".into());
+    let remote_conn =
+        Connection::open(remote_channel, remote_runtime.clone(), remote_endpoint).unwrap();
+
+    let (greeted, remote_ready) = tokio::join!(
+        BridgeSession::handshake(&row, host_channel),
+        remote_conn.ready()
+    );
+    remote_ready.unwrap();
+    let greeted = greeted.unwrap();
+    let bridge_handle = greeted.handle();
+    let bridge_fiber = row.plugin(greeted);
+    (&bridge_fiber).await.unwrap();
+
+    let remote_row = bridge_handle.run("waiter", json!({})).unwrap();
+    remote_row.loaded().await.unwrap();
+    let wait_target = remote_runtime
+        .targets
+        .lock()
+        .unwrap()
+        .get("wait")
+        .cloned()
+        .expect("bridge leased wait for the remote row");
+    let scope_target = remote_runtime
+        .targets
+        .lock()
+        .unwrap()
+        .get("sessionScope")
+        .cloned()
+        .expect("bridge leased sessionScope for the remote row");
+
+    let mut subscribed = wait::subscribe(&wait);
+    let long_ref = remote_conn
+        .invoke_async(
+            &wait_target,
+            "wait",
+            BridgeValue::List(vec![json!({"timeoutMs": 60000}).into()]),
+        )
+        .await
+        .unwrap();
+    let awaiting = tokio::spawn(settle(long_ref));
+    tokio::time::timeout(FLOW_GUARD, subscribed.subscribed())
+        .await
+        .expect("direct bridge wait claims the slot");
+    let duplicate = settle(
+        remote_conn
+            .invoke_async(
+                &wait_target,
+                "wait",
+                BridgeValue::List(vec![json!({"timeoutMs": 1}).into()]),
+            )
+            .await
+            .unwrap(),
+    )
+    .await
+    .expect_err("second direct wait fails while first holds the slot");
+    assert_eq!(duplicate.code(), Some("AlreadyWaiting"), "{duplicate:?}");
+
+    awaiting.abort();
+    let _ = awaiting.await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = settle(
+            remote_conn
+                .invoke_async(
+                    &wait_target,
+                    "wait",
+                    BridgeValue::List(vec![json!({"timeoutMs": 1}).into()]),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        match reply {
+            Ok(value) => {
+                let value = decode_value::<Value>(value).unwrap();
+                assert_eq!(value["reason"], "timeout", "{value}");
+                break;
+            }
+            Err(error)
+                if error.code() == Some("AlreadyWaiting")
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => {
+                panic!("direct bridge interruption must release the wait slot: {error:?}")
+            }
+        }
+    }
+
+    let mut subscribed = wait::subscribe(&wait);
+    let routed_long = remote_conn
+        .invoke_async(
+            &scope_target,
+            "lineCall",
+            BridgeValue::List(vec![
+                json!({
+                    "lineId": "main",
+                    "service": "wait",
+                    "method": "wait",
+                    "args": [{"timeoutMs": 60000}],
+                })
+                .into(),
+            ]),
+        )
+        .await
+        .unwrap();
+    let routed_awaiting = tokio::spawn(settle(routed_long));
+    tokio::time::timeout(FLOW_GUARD, subscribed.subscribed())
+        .await
+        .expect("routed bridge wait claims the slot");
+    let routed_duplicate = settle(
+        remote_conn
+            .invoke_async(
+                &scope_target,
+                "lineCall",
+                BridgeValue::List(vec![
+                    json!({
+                        "lineId": "main",
+                        "service": "wait",
+                        "method": "wait",
+                        "args": [{"timeoutMs": 1}],
+                    })
+                    .into(),
+                ]),
+            )
+            .await
+            .unwrap(),
+    )
+    .await
+    .expect_err("second routed wait fails while first holds the slot");
+    assert_eq!(
+        routed_duplicate.code(),
+        Some("owner"),
+        "{routed_duplicate:?}"
+    );
+    let data = routed_duplicate
+        .data()
+        .expect("routed Owner failure carries structured data");
+    assert_eq!(data["owner"]["code"], "AlreadyWaiting", "{data}");
+
+    routed_awaiting.abort();
+    let _ = routed_awaiting.await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = settle(
+            remote_conn
+                .invoke_async(
+                    &scope_target,
+                    "lineCall",
+                    BridgeValue::List(vec![
+                        json!({
+                            "lineId": "main",
+                            "service": "wait",
+                            "method": "wait",
+                            "args": [{"timeoutMs": 1}],
+                        })
+                        .into(),
+                    ]),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        match reply {
+            Ok(value) => {
+                let value = decode_value::<Value>(value).unwrap();
+                assert_eq!(value["reason"], "timeout", "{value}");
+                break;
+            }
+            Err(error)
+                if error
+                    .data()
+                    .is_some_and(|data| data["owner"]["code"] == "AlreadyWaiting")
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => {
+                panic!("routed bridge interruption must release the wait slot: {error:?}")
+            }
+        }
+    }
+
+    drop(remote_row);
+    drop(remote_conn);
     session.close().await.unwrap();
     harness.shutdown().await;
 }

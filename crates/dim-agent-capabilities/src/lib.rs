@@ -93,6 +93,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<host::CompactionStrategyHost>(catalog, session);
     catalog.register_shared_instance("promptHost", SESSION_GROUP);
     register::<host::ToolHost>(catalog, session);
+    catalog.register_shared_instance("toolHost", SESSION_GROUP);
     register::<permission::PermissionRules>(catalog, session);
     catalog.register_shared_instance(name_of::<permission::PermissionRules>(), SESSION_GROUP);
     register::<execution_settings::ExecutionSettings>(catalog, None);

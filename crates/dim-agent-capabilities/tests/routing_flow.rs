@@ -561,15 +561,28 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
     }
     assert_eq!(
         scope
-            .line_call(LineCall::new("main", "wait", "wait", vec![]))
+            .line_call(LineCall::new("main", "permission", "check", vec![]))
             .await
             .unwrap_err(),
         RouteError::MethodNotRoutable {
-            service: "wait".into(),
-            method: "wait".into()
+            service: "permission".into(),
+            method: "check".into()
         },
         "an operation that needs a caller-side cancellation is not routed"
     );
+    for method in ["execute", "resolveWrite"] {
+        assert_eq!(
+            scope
+                .call(SessionCall::new("toolHost", method, vec![]))
+                .await
+                .unwrap_err(),
+            RouteError::MethodNotRoutable {
+                service: "toolHost".into(),
+                method: method.into()
+            },
+            "toolHost.{method} carries a cancellation callback and is not routed"
+        );
+    }
     assert_eq!(
         scope
             .call(SessionCall::new("sessionScope", "lineCall", vec![]))
