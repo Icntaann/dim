@@ -4,6 +4,7 @@ use crate::ui::theme::ansi::{Paint, fg, paint};
 
 pub const SELECTED_MARKER: &str = "› ";
 pub const IDLE_MARKER: &str = "  ";
+pub const CONTENT_PREFIX: &str = "│ ";
 
 pub fn follow_window(start: usize, selected: usize, page: usize, len: usize) -> usize {
     let page = page.max(1);
@@ -184,8 +185,8 @@ pub fn bordered(
     for line in content.iter().take(body_rows.unwrap_or(usize::MAX)) {
         let used = visible_width(line);
         out.push(format!(
-            "{} {line}{} {}",
-            edge("│"),
+            "{}{line}{} {}",
+            edge(CONTENT_PREFIX),
             " ".repeat(content_width.saturating_sub(used)),
             edge("│")
         ));

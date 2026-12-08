@@ -1541,7 +1541,7 @@ const scenarios = [
       mouse(0, beta, true);
       click({col: 1, row: alpha.row});
       const alphaLine = terminal.capture({join: false}).split('\n')[alpha.row - 1];
-      const alphaBorder = alphaLine.lastIndexOf('│');
+      const alphaBorder = alphaLine.indexOf('│', alpha.col - 1);
       assert(alphaLine[alphaBorder - 1] === ' ', 'the session row has interior padding');
       click({col: alphaBorder, row: alpha.row});
       click({col: alpha.col, row: cellOf('╭─ Sessions').row + 1});
@@ -2889,11 +2889,24 @@ const scenarios = [
       click({col: a.col, row: a.row - 1});
       click({col: 1, row: a.row});
       const taskLine = full.capture({join: false}).split('\n')[b.row - 1];
-      const taskBorder = taskLine.lastIndexOf('│');
+      const taskLeft = taskLine.lastIndexOf('│', b.col - 2);
+      const taskBorder = taskLine.indexOf('│', b.col - 1);
       assert(taskLine[taskBorder - 1] === ' ', 'the task row has interior padding');
       click({col: taskBorder, row: b.row});
+      const taskBody = taskLine.slice(taskLeft + 1, taskBorder);
+      const firstContent = taskLeft + 1 + taskBody.length - taskBody.trimStart().length;
+      const contentEnd = taskLine.slice(0, taskBorder).trimEnd().length;
+      assert(taskLine[firstContent - 1] === ' ' && taskLine[contentEnd] === ' ', 'content has adjacent blank cells');
+      click({col: firstContent, row: b.row});
+      click({col: contentEnd + 1, row: b.row});
       await sleep(150);
       assert(full.capture().includes('╭─ Background tasks'), 'drag, mismatched release, border, blank rows and same-row padding do not open details');
+      for (const col of [firstContent + 1, contentEnd]) {
+        click({col, row: b.row});
+        await full.waitFor('╭─ Ticker B');
+        full.key('Escape');
+        await full.waitFor('╭─ Background tasks');
+      }
       click(b);
       await full.waitFor('╭─ Ticker B');
       await full.waitFor(/tick-b-\d+/);

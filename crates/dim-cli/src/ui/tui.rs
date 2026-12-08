@@ -13621,94 +13621,110 @@ mod tests {
 
         for size in [(42, 20), (100, 32)] {
             for replacement in [false, true] {
-                let (mut app, _home) = status_app("local", "fixture-model", None);
-                app.fullscreen = true;
-                let snapshot = |id: &str| {
-                    let mut pointed =
-                        finished(background_task(id, "定位 Pointed"), TaskOutcome::Completed);
-                    pointed.finished.as_mut().unwrap().text = "POINTED-OUTPUT".into();
-                    Update::Snapshot(Box::new(ViewSnapshot {
-                        session_id: "s1".into(),
-                        tasks: vec![background_task("first", "First command"), pointed],
-                        ..ViewSnapshot::default()
-                    }))
-                };
-                app.apply(snapshot("pointed"));
-                app.run_command("tasks", "");
-                let mut screen = FullScreen::new(size, true);
-                let mut emu =
-                    crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
-                emu.feed(&screen.render(&app.frame(size), size, &app.palette, &app));
-                let rows = emu.rows_text();
-                let (row, text) = rows
-                    .iter()
-                    .enumerate()
-                    .find(|(_, row)| row.contains("Pointed"))
-                    .unwrap();
-                let column = display_width(&text[..text.find("Pointed").unwrap()]);
-                let event = |kind| MouseEvent {
-                    column: column as u16,
-                    row: row as u16,
-                    kind,
-                };
-                let border = text.rfind('│').unwrap();
-                let padding = display_width(text[..border].trim_end());
-                let right = display_width(&text[..border]);
-                assert!(padding < right, "the pointed row has right-side padding");
-                for blank in [padding, right - 1] {
-                    let blank_event = |kind| MouseEvent {
-                        column: blank as u16,
-                        ..event(kind)
+                for target in ["first", "last", "wide tail"] {
+                    let (mut app, _home) = status_app("local", "fixture-model", None);
+                    app.fullscreen = true;
+                    let snapshot = |id: &str| {
+                        let mut pointed =
+                            finished(background_task(id, "定位 Pointed"), TaskOutcome::Completed);
+                        pointed.finished.as_mut().unwrap().text = "POINTED-OUTPUT".into();
+                        Update::Snapshot(Box::new(ViewSnapshot {
+                            session_id: "s1".into(),
+                            tasks: vec![background_task("first", "First command"), pointed],
+                            ..ViewSnapshot::default()
+                        }))
                     };
-                    screen.mouse(blank_event(MouseKind::Press), &app);
-                    assert_eq!(
-                        screen.mouse(blank_event(MouseKind::Release), &app),
-                        MouseOutcome::Ignored,
-                        "padding on the same selectable row must not open it"
-                    );
+                    app.apply(snapshot("pointed"));
+                    app.run_command("tasks", "");
+                    let mut screen = FullScreen::new(size, true);
+                    let mut emu =
+                        crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+                    emu.feed(&screen.render(&app.frame(size), size, &app.palette, &app));
+                    let rows: Vec<_> = emu
+                        .rows_text()
+                        .iter()
+                        .map(|row| row.replace('\0', ""))
+                        .collect();
+                    let (row, text) = rows
+                        .iter()
+                        .enumerate()
+                        .find(|(_, row)| row.contains("Pointed"))
+                        .unwrap();
+                    let border = text.rfind('│').unwrap();
+                    let left = text.find('│').unwrap() + '│'.len_utf8();
+                    let body = &text[left..border];
+                    let first = display_width(&text[..border]) - display_width(body.trim_start());
+                    let padding = display_width(text[..border].trim_end());
+                    let column = match target {
+                        "first" => first,
+                        "last" => padding - 1,
+                        _ => display_width(&text[..text.find("定位").unwrap()]) + 1,
+                    };
+                    let event = |kind| MouseEvent {
+                        column: column as u16,
+                        row: row as u16,
+                        kind,
+                    };
+                    let right = display_width(&text[..border]);
+                    assert!(padding < right, "the pointed row has right-side padding");
+                    for blank in [first - 1, padding, right - 1] {
+                        let blank_event = |kind| MouseEvent {
+                            column: blank as u16,
+                            ..event(kind)
+                        };
+                        screen.mouse(blank_event(MouseKind::Press), &app);
+                        assert_eq!(
+                            screen.mouse(blank_event(MouseKind::Release), &app),
+                            MouseOutcome::Ignored,
+                            "padding on the same selectable row must not open it"
+                        );
+                        screen.mouse(event(MouseKind::Press), &app);
+                        assert_eq!(
+                            screen.mouse(blank_event(MouseKind::Release), &app),
+                            MouseOutcome::Ignored,
+                            "releasing over padding must cancel a content press"
+                        );
+                        screen.mouse(blank_event(MouseKind::Press), &app);
+                        assert_eq!(
+                            screen.mouse(event(MouseKind::Release), &app),
+                            MouseOutcome::Ignored,
+                            "pressing padding must not arm a content release"
+                        );
+                    }
                     screen.mouse(event(MouseKind::Press), &app);
-                    assert_eq!(
-                        screen.mouse(blank_event(MouseKind::Release), &app),
-                        MouseOutcome::Ignored,
-                        "releasing over padding must cancel a content press"
-                    );
-                    screen.mouse(blank_event(MouseKind::Press), &app);
-                    assert_eq!(
-                        screen.mouse(event(MouseKind::Release), &app),
-                        MouseOutcome::Ignored,
-                        "pressing padding must not arm a content release"
-                    );
+                    app.apply(snapshot(if replacement {
+                        "replacement"
+                    } else {
+                        "pointed"
+                    }));
+                    emu.feed(&screen.render(&app.frame(size), size, &app.palette, &app));
+                    let released = screen.mouse(event(MouseKind::Release), &app);
+                    if replacement {
+                        assert_eq!(
+                            released,
+                            MouseOutcome::Ignored,
+                            "same label, different task"
+                        );
+                        assert!(emu.rows_text().join("\n").contains("Background tasks"));
+                        screen.mouse(event(MouseKind::Press), &app);
+                    }
+                    let picked = if replacement {
+                        screen.mouse(event(MouseKind::Release), &app)
+                    } else {
+                        released
+                    };
+                    let MouseOutcome::OverlayPick { row, id } = picked else {
+                        panic!(
+                            "{target} at {column} in {size:?}, replacement={replacement}: \
+                             a valid press/release must open the pointed row: {picked:?}; {text:?}"
+                        );
+                    };
+                    app.pick_overlay(row, &id);
+                    let frame = app.frame(size);
+                    let text = frame.overlay.unwrap().rows.join("\n");
+                    assert!(text.contains("POINTED-OUTPUT"), "{text}");
+                    assert!(!text.contains("Background tasks"), "{text}");
                 }
-                screen.mouse(event(MouseKind::Press), &app);
-                app.apply(snapshot(if replacement {
-                    "replacement"
-                } else {
-                    "pointed"
-                }));
-                emu.feed(&screen.render(&app.frame(size), size, &app.palette, &app));
-                let released = screen.mouse(event(MouseKind::Release), &app);
-                if replacement {
-                    assert_eq!(
-                        released,
-                        MouseOutcome::Ignored,
-                        "same label, different task"
-                    );
-                    assert!(emu.rows_text().join("\n").contains("Background tasks"));
-                    screen.mouse(event(MouseKind::Press), &app);
-                }
-                let picked = if replacement {
-                    screen.mouse(event(MouseKind::Release), &app)
-                } else {
-                    released
-                };
-                let MouseOutcome::OverlayPick { row, id } = picked else {
-                    panic!("a valid press/release must open the pointed row: {picked:?}");
-                };
-                app.pick_overlay(row, &id);
-                let frame = app.frame(size);
-                let text = frame.overlay.unwrap().rows.join("\n");
-                assert!(text.contains("POINTED-OUTPUT"), "{text}");
-                assert!(!text.contains("Background tasks"), "{text}");
             }
         }
     }

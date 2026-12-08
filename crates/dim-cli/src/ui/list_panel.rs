@@ -3,7 +3,7 @@ use std::cell::Cell;
 use crate::ui::i18n::t;
 use crate::ui::line_input::LineInput;
 use crate::ui::render::panel::{
-    bordered, follow_window, key_hints, strip_escapes, visible_width, wrap_words,
+    CONTENT_PREFIX, bordered, follow_window, key_hints, strip_escapes, visible_width, wrap_words,
 };
 use crate::ui::rows::{Columns, Kind, Row, RowEdit, panel_row, panel_row_caret, title_plain};
 use crate::ui::terminal::{KeyCode, KeyEvent, Modifiers};
@@ -575,8 +575,10 @@ impl ListPanel {
                     }
                     if editing.is_none() {
                         let plain = strip_escapes(&drawn);
-                        let first = display_width(&plain) - display_width(plain.trim_start()) + 1;
-                        let end = display_width(plain.trim_end()) + 1;
+                        let origin = display_width(CONTENT_PREFIX);
+                        let first =
+                            origin + display_width(&plain) - display_width(plain.trim_start());
+                        let end = origin + display_width(plain.trim_end());
                         self.mouse_rows.borrow_mut().push((
                             content.len() + 1,
                             first..end,
