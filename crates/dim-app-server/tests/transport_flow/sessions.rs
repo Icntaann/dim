@@ -3734,12 +3734,18 @@ async fn decide(session: &Session, tool: &str) -> Decision {
         .and_then(|line| line.service::<Permission>())
         .unwrap()
         .decide(
-            &dim_agent_types::ApprovalCallData {
-                name: tool.into(),
-                input: Default::default(),
+            dim_agent_capabilities::permission::DecisionRequest {
+                call: dim_agent_types::ApprovalCallData {
+                    name: tool.into(),
+                    input: Default::default(),
+                },
+                risk: None,
             },
-            None,
-            &CancellationToken::new(),
+            std::sync::Arc::new(|| {
+                Box::pin(async {
+                    std::future::pending::<std::result::Result<(), rutis::Error>>().await
+                })
+            }),
         )
         .await
         .unwrap()

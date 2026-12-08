@@ -669,3 +669,192 @@ async fn node_session_loader_creates_and_removes_only_its_own_instance() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_branch_typescript_permission_advise_admit_decision_and_approval_admit() {
+    use dim_agent_capabilities::{
+        approval::{AdmitRequest, Approval, DecideRequest},
+        permission::{AdmitDecisionRequest, Decision, DecisionError, DecisionRequest, Permission},
+    };
+    let home = std::env::temp_dir().join(format!(
+        "dm-perm-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let plugin_dir = std::env::temp_dir().join(format!(
+        "dm-perm-plugin-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let sdk = std::env::var("DIM_TEST_RUTIS_SDK").expect("DIM_TEST_RUTIS_SDK");
+    let plugin_path = plugin_dir.join("permission-advisor.ts");
+    std::fs::write(
+        &plugin_path,
+        format!(
+            r#"import {{ definePlugin }} from {sdk:?}
+const part = definePlugin({{
+  name: 'PermissionAdvisorFixture',
+  provides: {{}},
+  inject: ['permission', 'approval'],
+  async apply(ctx: any) {{
+    const permission = ctx.use('permission')
+    await permission.advise('ts-advisor', async (req: any) => ({{
+      advice: 'ask',
+      reason: `ts-advisor:${{req.call.name}}`,
+    }}))
+  }},
+}})
+export default definePlugin({{
+  name: 'PermissionAdvisorFixture',
+  inject: ['partRegistry'],
+  async apply(ctx: any) {{
+    await ctx.use('partRegistry').registerDefinition('branch', 'PermissionAdvisorFixture', part)
+  }},
+}})
+"#
+        ),
+    )
+    .unwrap();
+    let mut part = branch_part();
+    part.rows = vec![json!({
+        "id": "permission-advisor",
+        "name": plugin_path,
+        "provides": {},
+        "config": {},
+    })];
+    let config = ServerConfig {
+        unix_path: Some(home.join("server.sock")),
+        database_path: Some(home.join("sessions.sqlite")),
+        session_typescript: Some(part),
+        ..Default::default()
+    };
+    let (server, agent) = launch_stored(config).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    loaded(&server, "PermissionAdvisorFixture", 1).await;
+
+    let session = agent.get_session(&id).unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
+    permission
+        .update(
+            0,
+            dim_agent_types::PermissionPolicy {
+                preset: dim_agent_types::PermissionPreset::FullAccess,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let never = || -> dim_agent_capabilities::host::CancelledFn {
+        std::sync::Arc::new(|| Box::pin(std::future::pending()))
+    };
+    let call = dim_agent_types::ApprovalCallData {
+        name: "echo".into(),
+        input: Default::default(),
+    };
+    let source = dim_agent_types::BranchSource::Host {
+        operation_id: "ts-bridge".into(),
+    };
+    assert_eq!(
+        permission
+            .decide(
+                DecisionRequest {
+                    call: call.clone(),
+                    risk: None,
+                },
+                never(),
+            )
+            .await
+            .unwrap(),
+        Decision::Allow
+    );
+    let reply = permission
+        .admit_decision(
+            AdmitDecisionRequest {
+                call: call.clone(),
+                risk: None,
+                source: source.clone(),
+            },
+            never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.decision,
+        Decision::Ask {
+            reason: "ts-advisor:echo".into(),
+        }
+    );
+    assert!(reply.advisor_approval);
+
+    let admitted = tokio::spawn({
+        let approval = approval.clone();
+        let call = call.clone();
+        let source = source.clone();
+        async move {
+            approval
+                .admit(AdmitRequest::new(call, source, None), never())
+                .await
+        }
+    });
+    let pending = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pending = approval.pending();
+            if let Some(item) = pending.into_iter().next() {
+                return item;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("TS advisor asked for approval");
+    assert_eq!(pending.reason, "ts-advisor:echo");
+    approval
+        .decide(DecideRequest::new(
+            pending.approval_id,
+            dim_agent_types::ApprovalDecision::Allow,
+        ))
+        .await
+        .unwrap();
+    admitted.await.unwrap().unwrap();
+
+    session.close().await.unwrap();
+    assert_eq!(
+        permission
+            .decide(
+                DecisionRequest {
+                    call: call.clone(),
+                    risk: None,
+                },
+                never(),
+            )
+            .await,
+        Err(DecisionError::Closed)
+    );
+    assert_eq!(
+        permission
+            .admit_decision(
+                AdmitDecisionRequest {
+                    call,
+                    risk: None,
+                    source,
+                },
+                never(),
+            )
+            .await,
+        Err(DecisionError::Closed)
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&plugin_dir);
+}

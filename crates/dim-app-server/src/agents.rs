@@ -47,6 +47,7 @@ mod fork;
 pub(crate) const SESSION_NAMESPACE: &str = "session.agent";
 
 mod sessions;
+pub(crate) use sessions::CallRequest;
 pub use sessions::{
     LaunchModelRequest, LaunchOrigin, LaunchRequest, SessionPermissions, SessionRef, SessionsError,
 };

@@ -36,11 +36,28 @@ export type PendingRequestSummary = {
 
 export type ApprovalDecision = "allow" | "deny"
 
+export type DecideRequest = {
+  approvalId: string
+  decision: ApprovalDecision
+}
+
+export type DecideError = "unknown" | "cancelled" | "closed"
+
+export type AdmitRequest = {
+  call: ApprovalCallData
+  source: BranchSource
+  risk?: string | null
+}
+
+export type AdmitError = { denied: { reason: string } } | { cancelled: { reason: string } } | "closed"
+
 export interface Approval {
   pending(): Promise<ApprovalRequestData[]>
   pendingSummary(): Promise<PendingRequestSummary>
-  /** @throws {ApprovalRespondErrorThrown} */
-  decide(requestId: string, decision: ApprovalDecision): Promise<void>
+  /** @throws {DecideErrorThrown} */
+  decide(request: DecideRequest): Promise<void>
+  /** @throws {AdmitErrorThrown} */
+  admit(request: AdmitRequest, cancelled: () => void | Promise<void>): Promise<void>
 }
 
 export type BaselineSource = "provider_baseline" | "full_estimate"
@@ -750,14 +767,53 @@ export interface PermissionRules {
   rules(cancelled: () => void | Promise<void>): Promise<PermissionRulesReply>
 }
 
+export type DecisionRequest = {
+  call: ApprovalCallData
+  risk?: string | null
+}
+
 export type Decision =
   | { decision: "allow" }
   | { decision: "ask"; reason: string }
   | { decision: "deny"; reason: string }
 
+export type DecisionError = { cancelled: { reason: string } } | "closed"
+
+export type AdmitDecisionRequest = {
+  call: ApprovalCallData
+  risk?: string | null
+  source: BranchSource
+}
+
+export type DecisionReply = {
+  decision: Decision
+  advisorApproval: boolean
+}
+
+export type AdviceRequest = {
+  source: BranchSource
+  call: ApprovalCallData
+  risk?: string | null
+  decision: Decision
+}
+
+export type AdviceReply =
+  | { advice: "none" }
+  | { advice: "allow" }
+  | { advice: "ask"; reason: string }
+  | { advice: "deny"; reason: string }
+
+export type PermissionUpdateError = { conflict: { current: number | bigint } } | "closed" | { failed: string }
+
 export interface Permission {
-  /** @throws {HostErrorThrown} */
-  check(call: ApprovalCallData, risk: string | null, cancelled: () => void | Promise<void>): Promise<Decision>
+  /** @throws {DecisionErrorThrown} */
+  decide(request: DecisionRequest, cancelled: () => void | Promise<void>): Promise<Decision>
+  /** @throws {DecisionErrorThrown} */
+  admitDecision(request: AdmitDecisionRequest, cancelled: () => void | Promise<void>): Promise<DecisionReply>
+  /** @throws {ErrorThrown} */
+  advise(name: string, advise: (arg0: AdviceRequest) => AdviceReply | Promise<AdviceReply>): Promise<void>
+  /** @throws {PermissionUpdateErrorThrown} */
+  update(expected: number | bigint, policy: import('./plugin.js').PermissionPolicy): Promise<number | bigint>
 }
 
 export type PromptScope =
@@ -1459,6 +1515,19 @@ export interface Wait {
   wait(request: WaitCallRequest): Promise<WaitResult>
 }
 
+export type AdoptRequest = {
+  turnId: string
+  requestId: string
+  callId: string
+  taskId: string
+  hostTaskId: string
+  description: string
+  title?: string | null
+  outputPath: string
+}
+
+export type AdoptError = "closing" | { timeline: { reason: string } }
+
 export type TaskError = { read: [] } | "unknown" | "closed" | "running"
 
 export type OutputPage = {
@@ -1482,6 +1551,8 @@ export type ExecEndedData = {
 export type WaitError = { read: [] } | "unknown" | "closed" | "timeout"
 
 export interface BackgroundExec {
+  /** @throws {AdoptErrorThrown} */
+  adopt(request: AdoptRequest): Promise<string>
   /** @throws {TaskErrorThrown} */
   output(taskId: string): Promise<string>
   /** @throws {OutputPageErrorThrown} */
@@ -2555,14 +2626,23 @@ export interface UiResources {
 /** What a method returning `Err(AccountError)` throws. */
 export type AccountErrorThrown = RustError<"AccountError", "unavailable" | "search_failed" | "invalid_request" | "cancelled" | "reloading" | "failed", AccountError>
 
+/** What a method returning `Err(AdmitError)` throws. */
+export type AdmitErrorThrown = RustError<"AdmitError", "denied" | "cancelled" | "closed", AdmitError>
+
+/** What a method returning `Err(AdoptError)` throws. */
+export type AdoptErrorThrown = RustError<"AdoptError", "closing" | "timeline", AdoptError>
+
 /** What a method returning `Err(AgentError)` throws. */
 export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "InUse" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
 
-/** What a method returning `Err(ApprovalRespondError)` throws. */
-export type ApprovalRespondErrorThrown = RustError<"ApprovalRespondError", "Unknown" | "Cancelled" | "Closed", undefined>
-
 /** What a method returning `Err(ContextUsageError)` throws. */
 export type ContextUsageErrorThrown = RustError<"ContextUsageError", string, ContextUsageError>
+
+/** What a method returning `Err(DecideError)` throws. */
+export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled" | "closed", DecideError>
+
+/** What a method returning `Err(DecisionError)` throws. */
+export type DecisionErrorThrown = RustError<"DecisionError", "cancelled" | "closed", DecisionError>
 
 /** What a method returning `Err(Error)` throws. */
 export type ErrorThrown = RustError<"Error", string, undefined>
@@ -2602,6 +2682,9 @@ export type OutputPageErrorThrown = RustError<"OutputPageError", "read" | "unkno
 
 /** What a method returning `Err(PermissionRulesError)` throws. */
 export type PermissionRulesErrorThrown = RustError<"PermissionRulesError", "failed" | "cancelled", PermissionRulesError>
+
+/** What a method returning `Err(PermissionUpdateError)` throws. */
+export type PermissionUpdateErrorThrown = RustError<"PermissionUpdateError", "conflict" | "closed" | "failed", PermissionUpdateError>
 
 /** What a method returning `Err(PluginFileError)` throws. */
 export type PluginFileErrorThrown = RustError<"PluginFileError", "closed" | "cancelled" | "invalid_path" | "invalid_data" | "rejected" | "unsynced" | "io", PluginFileError>
@@ -2715,13 +2798,13 @@ export interface Services {
 /** The data faces a line reaches. */
 export type LineFaces = {
   agentLoop: AgentLoop
-  approval: Approval
+  approval: Omit<Approval, 'admit'>
   backgroundExec: BackgroundExec
   branchLine: BranchLine
   contextPreparation: ContextPreparation
   dispatcher: Omit<Dispatcher, 'consume' | 'listen'>
   inputQueue: InputQueue
-  permission: Omit<Permission, 'check'>
+  permission: Omit<Permission, 'admitDecision' | 'advise' | 'decide'>
   prompt: Prompt
   shellSession: ShellSession
   timeline: Timeline
