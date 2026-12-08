@@ -382,12 +382,38 @@ pub struct ToolRegistry {
     sources: Mutex<Sources>,
     state: watch::Sender<ToolSourcesState>,
 }
+
+#[cfg(test)]
+impl ToolRegistry {
+    /// An empty registry, so a unit test of a consumer of its identity views
+    /// runs without a Session. Test builds only.
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            host: Vec::new(),
+            configured: None,
+            excluded: HashSet::new(),
+            tools: Arc::default(),
+            providers: Arc::default(),
+            offered: Mutex::default(),
+            missing: Mutex::default(),
+            mode: Mutex::new(ToolMode::Normal),
+            mode_update: tokio::sync::Mutex::new(()),
+            session_id: "test".into(),
+            config: Arc::new(SessionConfig::default()),
+            refreshing: Mutex::default(),
+            sources: Mutex::default(),
+            state: watch::Sender::new(ToolSourcesState::default()),
+        }
+    }
+}
 impl ToolRegistry {
     /// Registers `tool` under its name on behalf of the part that owns
     /// `ctx`, until that part unloads. It is offered from the next read when
     /// the Session has no mount list or its list names it (#364); Permission
     /// still admits each call. The name must follow the tool name grammar,
-    /// and neither a host tool nor another registration may have it.
+    /// and neither a host tool nor another registration may have it. A
+    /// declaration may not declare the MCP identity fields: the host's MCP
+    /// session writes those on the tools it contributes.
     pub fn register(&self, ctx: &Ctx, tool: ToolContribution) -> Result<(), Error> {
         let name = tool.definition.name.clone();
         if !valid_tool_name(&name) {
@@ -395,6 +421,21 @@ impl ToolRegistry {
         }
         if self.is_host(&name) {
             return Err(invalid(format!("tool {name} is a host tool")));
+        }
+        if let Some(metadata) = tool.definition.metadata.as_ref() {
+            let mut declared = Vec::new();
+            if metadata.mcp_server_id.is_some() {
+                declared.push("mcpServerId");
+            }
+            if metadata.mcp_original_tool_name.is_some() {
+                declared.push("mcpOriginalToolName");
+            }
+            if !declared.is_empty() {
+                return Err(invalid(format!(
+                    "tool {name} declares {}; MCP identity is supplied by the host's MCP session",
+                    declared.join(" and ")
+                )));
+            }
         }
         self.tools.register(ctx, name, Arc::new(tool)).map(|_| ())
     }
@@ -500,6 +541,44 @@ impl ToolRegistry {
         let sources = self.sources.lock().unwrap();
         let set = sources.current.get(&format!("{CONTRIBUTED}:{name}"))?;
         set.tools.first().cloned()
+    }
+    /// The declaration named `name` and every `(source key, tool name)` that
+    /// currently holds its MCP identity, after taking in what is registered
+    /// now: the ownership a branch decides by. A tool without an MCP identity
+    /// yields no owners and no alias.
+    pub(crate) fn owners_of(&self, name: &str) -> Option<(ToolDefinition, Vec<(String, String)>)> {
+        self.refresh();
+        let sources = self.sources.lock().unwrap();
+        let declared = self.declared(&sources);
+        let definition = declared.iter().find(|tool| tool.name == name)?.clone();
+        let owners = crate::mcp_names::identity(&definition)
+            .map(|(server, original)| {
+                sources
+                    .current
+                    .values()
+                    .flat_map(|set| {
+                        set.tools
+                            .iter()
+                            .filter(|tool| {
+                                crate::mcp_names::identity(&tool.definition)
+                                    == Some((server, original))
+                            })
+                            .map(|tool| (set.key.clone(), tool.definition.name.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some((definition, owners))
+    }
+    /// The source set currently offering `name`, when one does.
+    pub(crate) fn source_of(&self, name: &str) -> Option<String> {
+        self.sources
+            .lock()
+            .unwrap()
+            .current
+            .values()
+            .find(|set| set.tools.iter().any(|tool| tool.definition.name == name))
+            .map(|set| set.key.clone())
     }
     /// The current sets, by key.
     pub fn sources(&self) -> Vec<Arc<ToolSourceSet>> {
@@ -871,6 +950,33 @@ fn owns(name: &str, key: &str) -> bool {
             .is_some_and(|rest| rest.starts_with(':'))
 }
 
+/// Whether `key` names `server` as a configured entry or as a temporary
+/// binding: `mcp:<server>`, or `temporary_mcp_<uuid simple>:<server>` when
+/// `server` is that binding's full id. The key must name the source outright;
+/// nothing is inferred from the server id's prefix alone.
+pub(crate) fn source_key_matches(key: &str, server: &str) -> bool {
+    key == format!("mcp:{server}")
+        || temporary_source_key(server).is_some_and(|expected| key == expected)
+}
+
+/// The source key a temporary binding whose server id is `server` publishes.
+fn temporary_source_key(server: &str) -> Option<String> {
+    let (uuid, _) = server.strip_prefix("temporary:")?.split_once(':')?;
+    let id = uuid::Uuid::parse_str(uuid).ok()?;
+    Some(format!("temporary_mcp_{}:{}", id.simple(), server))
+}
+
+/// The readable name the declaration of `server` on the source `key` carries
+/// now, exactly as the registering source mints it: a configured entry mints
+/// its own id, a temporary binding its server name.
+pub(crate) fn minted_for_source(key: &str, server: &str, original: &str) -> Option<String> {
+    if key == format!("mcp:{server}") {
+        return Some(crate::mcp_names::mint(server, server, original));
+    }
+    let (_, display) = server.strip_prefix("temporary:")?.split_once(':')?;
+    Some(crate::mcp_names::mint(display, server, original))
+}
+
 pub fn valid_tool_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
@@ -1207,6 +1313,7 @@ impl DynPlugin for ToolRegistryPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rutis::host::ErrorKind;
 
     struct Noop;
 
@@ -1379,6 +1486,102 @@ mod tests {
             input: JsonObject::new(),
         };
         assert_eq!(Noop.concurrency(&call), ToolConcurrency::Exclusive);
+    }
+
+    fn contribution(name: &str, metadata: Option<ToolMetadata>) -> ToolContribution {
+        let mut definition = definition(name, "test", json!({"type": "object"}));
+        definition.metadata = metadata;
+        ToolContribution {
+            definition,
+            handler: Arc::new(Noop),
+        }
+    }
+
+    fn invalid_input(error: Error) -> String {
+        let kind = error.into_kind();
+        let ErrorKind::PluginFailed(source) = kind else {
+            panic!("a refused registration is not an InvalidInput: {kind:?}");
+        };
+        match *source
+            .downcast::<AgentError>()
+            .expect("the registry's own error")
+        {
+            AgentError::InvalidInput(message) => message,
+            other => panic!("a refused registration is not an InvalidInput: {other}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_registration_that_declares_mcp_identity_is_refused() {
+        let root = Ctx::root().unwrap();
+        let registry = registry(None, vec![]);
+        for (name, declared, metadata) in [
+            (
+                "forged_server",
+                &["mcpServerId"][..],
+                ToolMetadata {
+                    mcp_server_id: Some("docs".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "forged_original",
+                &["mcpOriginalToolName"][..],
+                ToolMetadata {
+                    mcp_original_tool_name: Some("lookup/item".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "forged_both",
+                &["mcpServerId", "mcpOriginalToolName"][..],
+                ToolMetadata {
+                    mcp_server_id: Some("docs".into()),
+                    mcp_original_tool_name: Some("lookup/item".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "forged_empty",
+                &["mcpServerId", "mcpOriginalToolName"][..],
+                ToolMetadata {
+                    mcp_server_id: Some(String::new()),
+                    mcp_original_tool_name: Some(String::new()),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let message = invalid_input(
+                registry
+                    .register(&root, contribution(name, Some(metadata)))
+                    .unwrap_err(),
+            );
+            for field in declared {
+                assert!(
+                    message.contains(field),
+                    "the refusal names {field}: {message}"
+                );
+            }
+            let declarations = registry.definitions();
+            assert!(
+                declarations.iter().all(|tool| tool.name != name),
+                "{name} is registered: {declarations:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_registration_without_mcp_identity_is_registered() {
+        let root = Ctx::root().unwrap();
+        let registry = registry(None, vec![]);
+        registry
+            .register(&root, contribution("plain", None))
+            .unwrap();
+        let declarations = registry.definitions();
+        assert!(
+            declarations.iter().any(|tool| tool.name == "plain"),
+            "{declarations:?}"
+        );
     }
 
     #[test]

@@ -19,7 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// The native store format this daemon creates and opens.
-pub const FORMAT: u32 = 60;
+pub const FORMAT: u32 = 61;
 /// The oldest schema the startup transaction upgrades: the first step of
 /// `UPGRADES`, which is ordered oldest first.
 const MIN_FORMAT: u32 = UPGRADES[0].0;
@@ -52,6 +52,18 @@ const LEGACY_INDEXES: &[(&str, &str, u32, u32)] = &[
         "CREATE INDEX timeline_events_state ON timeline_events(session_id, branch_id, sequence) WHERE context_state = 1",
         31,
         31,
+    ),
+    (
+        "timeline_events_positions",
+        "CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction')",
+        31,
+        60,
+    ),
+    (
+        "timeline_tool_use_starts",
+        "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start'",
+        13,
+        60,
     ),
 ];
 const PROVIDER_V51: &[(&str, &str)] = &[
@@ -95,7 +107,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 60))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61))",
     ),
     (
         "settings_documents",
@@ -242,14 +254,6 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
         "CREATE INDEX timeline_events_context ON timeline_events(session_id, branch_id, sequence) WHERE context_render = 1 OR context_state = 1",
     ),
     (
-        "timeline_events_positions",
-        "CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction')",
-    ),
-    (
-        "timeline_tool_use_starts",
-        "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start'",
-    ),
-    (
         "session_files",
         "CREATE TABLE session_files (file_id TEXT NOT NULL PRIMARY KEY, node TEXT, writer TEXT)",
     ),
@@ -371,9 +375,10 @@ const SESSION_WORKTREES_BEFORE_V55: &str = "CREATE TABLE session_worktrees (sess
 /// recorded, so the column is nullable and `NULL` means no recorded source.
 const V55_COLUMNS: &str = "ALTER TABLE session_worktrees ADD COLUMN source_cwd TEXT";
 /// The one-way upgrade steps, oldest first: the format a step starts from
-/// and the `SCHEMA` entries it adds, which are created in `SCHEMA` order,
-/// tables before their indexes. An upgrade also replaces the marker table.
-const UPGRADES: [(u32, &[&str]); 46] = [
+/// and the schema entries it adds, from `SCHEMA` or, when the step predates a
+/// retirement, from `LEGACY_INDEXES`. They are created in that order, tables
+/// before their indexes. An upgrade also replaces the marker table.
+const UPGRADES: [(u32, &[&str]); 47] = [
     (
         13,
         &[
@@ -563,6 +568,13 @@ const UPGRADES: [(u32, &[&str]); 46] = [
     // and `Node.response_output`), which a v59 daemon rejects as unknown fields;
     // the marker only, with zero rewrite of existing rows.
     (59, &[]),
+    // #2400 A4: the four read indexes no query names are retired in one step.
+    // `timeline_events_positions` and `timeline_tool_use_starts` used to be
+    // part of the schema and move to `LEGACY_INDEXES`; the derived
+    // `timeline_history_anchors` and `timeline_policy_turns` leave
+    // `DERIVED_INDEXES`, and the step drops the definitions an older store
+    // still holds, so no store at this format carries them.
+    (60, &[]),
 ];
 
 fn format_table(version: u32) -> String {
@@ -571,7 +583,7 @@ fn format_table(version: u32) -> String {
     )
 }
 /// The exact schema of a format this daemon opens or upgrades: `SCHEMA`
-/// without later additions, with its marker and the index removed after v24.
+/// without later additions, the legacy indexes that format had, and its marker.
 fn schema_of(version: u32) -> Vec<(&'static str, String)> {
     SCHEMA
         .iter()
@@ -677,27 +689,17 @@ fn same_schema(actual: &[(String, String)], mut expected: Vec<(&str, String)>) -
                 name == expected_name && *sql == expected_sql
             })
 }
-/// The read indexes the daemon creates at open: the latest-turn window's
-/// ([session-history-window §5.1](../../../../docs/design/appserver/session-history-window.md#51-the-derived-index)),
-/// the policy window's turn starts, the event query's by kind, which carries
-/// the event id so a kind read needs no table body for it (ADR 019 D4), the
-/// case-insensitive Session id lookup the creation collision checks run, and
-/// the stored ids outside the newly admitted alphabet, which the
+/// The read indexes the daemon creates at open: the event query's by kind,
+/// which carries the event id so a kind read needs no table body for it (ADR 019
+/// D4), the case-insensitive Session id lookup the creation collision checks
+/// run, and the stored ids outside the newly admitted alphabet, which the
 /// output-directory conflict lookup reads (#2204). They carry no data and no
 /// decode rule, so they are not part of the format: `schema` and the format
 /// gate ignore them, and every open recreates them.
 const DERIVED_INDEXES: &[(&str, &str)] = &[
     (
-        "timeline_history_anchors",
-        "CREATE INDEX IF NOT EXISTS timeline_history_anchors ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'input/message')",
-    ),
-    (
         "timeline_events_by_kind",
         "CREATE INDEX IF NOT EXISTS timeline_events_by_kind ON timeline_events(session_id, branch_id, kind, sequence, event_id)",
-    ),
-    (
-        "timeline_policy_turns",
-        "CREATE INDEX IF NOT EXISTS timeline_policy_turns ON timeline_events(session_id, branch_id, kind, sequence, event_id) WHERE kind = 'turn/start'",
     ),
     (
         "agent_sessions_session_id_nocase",
@@ -708,12 +710,17 @@ const DERIVED_INDEXES: &[(&str, &str)] = &[
         "CREATE INDEX IF NOT EXISTS agent_sessions_session_id_non_ascii_word ON agent_sessions(session_id) WHERE session_id GLOB '*[^0-9A-Za-z_-]*'",
     ),
 ];
+/// Derived indexes an earlier daemon created at every open and this one no
+/// longer creates. `schema` still ignores a store's residual definition, and
+/// the format step that retires them drops it.
+const RETIRED_DERIVED_INDEXES: &[&str] = &["timeline_history_anchors", "timeline_policy_turns"];
 /// The schema objects of `connection`'s database that belong to the format,
 /// sorted by name.
 fn schema(connection: &Connection) -> Result<Vec<(String, String)>> {
     let derived = DERIVED_INDEXES
         .iter()
         .map(|(name, _)| *name)
+        .chain(RETIRED_DERIVED_INDEXES.iter().copied())
         .collect::<Vec<_>>();
     let placeholders = vec!["?"; derived.len()].join(",");
     let mut query = connection
@@ -1846,6 +1853,8 @@ impl SqliteStorage {
                         .chain(super::members::SCHEMA)
                         .chain(super::arrays::SCHEMA)
                         .chain(super::identities::SCHEMA)
+                        .copied()
+                        .chain(LEGACY_INDEXES.iter().map(|&(name, sql, _, _)| (name, sql)))
                         .filter(|(name, _)| added.contains(name))
                         .filter(|(name, _)| {
                             !(*from == 51 && *name == "provider_models_by_position")
@@ -1945,6 +1954,16 @@ impl SqliteStorage {
                     if *from == 24 {
                         connection
                             .execute_batch("DROP INDEX timeline_events_by_end")
+                            .map_err(storage)?;
+                    }
+                    if *from == 60 {
+                        connection
+                            .execute_batch(
+                                "DROP INDEX timeline_events_positions;
+DROP INDEX timeline_tool_use_starts;
+DROP INDEX IF EXISTS timeline_history_anchors;
+DROP INDEX IF EXISTS timeline_policy_turns;",
+                            )
                             .map_err(storage)?;
                     }
                     if *from == 25 {

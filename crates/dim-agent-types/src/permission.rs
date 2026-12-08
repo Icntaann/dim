@@ -70,7 +70,12 @@ pub struct PermissionPolicy {
 impl PermissionPolicy {
     /// The launch cap (sessions service §6.1): the lower preset, the union of
     /// the disallowed tools, and only the allowed tools both sides allow
-    /// unconditionally. It is never wider than either side.
+    /// unconditionally. It is never wider than either side. `cap` matches
+    /// tool names exactly; it does not verify which tool a saved spelling
+    /// names, and no spelling is rewritten before or inside it: a rule
+    /// written before a naming scheme changed meets its tool at admission,
+    /// where the registration's own identity derives the former spelling
+    /// that still matches.
     pub fn cap(&self, bound: &PermissionPolicy) -> PermissionPolicy {
         fn allows(policy: &PermissionPolicy, tool: &String) -> bool {
             policy.preset == PermissionPreset::FullAccess || policy.allowed_tools.contains(tool)

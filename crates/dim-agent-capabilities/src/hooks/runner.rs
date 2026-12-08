@@ -20,6 +20,7 @@ use crate::{
     },
     input_queue::{CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
     permission::{AdmissionDecision, AdviseTool, Permission, ToolAdviceReply, ToolAdviceRequest},
+    tool_binding::ToolBinding,
     tool_registry::ToolRegistry,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -30,14 +31,15 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ApprovalDecision, ApprovalRequestData, BranchSource, ContentBlock, EventKind,
-    InputBlock, InputMessageData, InputMode, JsonObject, PermissionPreset, ROOT_BRANCH_ID,
-    TimelinePosition, ToolCall, ToolResultData, TurnOutcome, UserInput,
+    InputBlock, InputMessageData, InputMode, JsonObject, PermissionPreset, PromptReference,
+    ROOT_BRANCH_ID, TimelinePosition, ToolCall, ToolDefinition, ToolResultData, TurnOutcome,
+    UserInput,
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     num::NonZeroU64,
     path::Path,
@@ -221,7 +223,7 @@ impl HooksRuntime {
                 warnings: Vec::new(),
             });
         };
-        let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, None);
+        let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, &[]);
         if matching.is_empty() {
             return Ok(SubmitCheckReply::Proceed {
                 blocks: Vec::new(),
@@ -1062,8 +1064,17 @@ impl DynPlugin for HooksSessionPlugin {
 }
 
 enum Job {
-    ToolResults { trigger: u64, data: ToolResultData },
-    Stop { trigger: u64, start: Option<u64> },
+    ToolResults {
+        trigger: u64,
+        data: ToolResultData,
+        /// Every declaration the call's request pinned, visible and
+        /// delegated, read where the result entered the part.
+        bound: Vec<ToolDefinition>,
+    },
+    Stop {
+        trigger: u64,
+        start: Option<u64>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1081,25 +1092,75 @@ struct View {
     started: bool,
 }
 
-/// The migration alias a pasted Claude or Codex matcher selects (G.2).
+/// The migration aliases a pasted Claude or Codex matcher selects (G.2):
+/// for an MCP tool the `mcp__<server>__<tool>` spelling and the former
+/// opaque internal name — both spellings of rules written before the
+/// readable minting still select the same tool.
 fn alias(
     name: &str,
     risk: Option<&str>,
     server: Option<&str>,
     original: Option<&str>,
-) -> Option<String> {
+) -> Vec<String> {
     if let (Some(server), Some(original)) = (server, original) {
-        return Some(format!("mcp__{server}__{original}"));
+        return vec![
+            format!("mcp__{server}__{original}"),
+            crate::mcp_names::legacy(server, original),
+        ];
     }
     match (name, risk) {
-        (_, Some("execute_process")) => Some("Bash".into()),
-        ("read", _) => Some("Read".into()),
-        ("write", _) => Some("Write".into()),
-        ("edit", _) => Some("Edit".into()),
-        ("glob", _) => Some("Glob".into()),
-        ("grep", _) => Some("Grep".into()),
-        _ => None,
+        (_, Some("execute_process")) => vec!["Bash".into()],
+        ("read", _) => vec!["Read".into()],
+        ("write", _) => vec!["Write".into()],
+        ("edit", _) => vec!["Edit".into()],
+        ("glob", _) => vec!["Glob".into()],
+        ("grep", _) => vec!["Grep".into()],
+        _ => Vec::new(),
     }
+}
+
+/// The aliases every declaration in `tools` selects. Declarations are
+/// de-duplicated by tool name; an MCP identity carried by more than one name
+/// yields no alias for any of them, and an identity whose one remaining name
+/// `selected` does not name as the recorded original holder yields none
+/// either, so a saved matcher in either former spelling cannot select another
+/// handler of the same identity.
+fn tool_aliases<'a>(
+    tools: impl IntoIterator<Item = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>)>,
+    selected: impl Fn(&str, &str, &str) -> bool,
+) -> HashMap<String, Vec<String>> {
+    let mut declarations = Vec::new();
+    let mut seen = HashSet::new();
+    for tool in tools {
+        if seen.insert(tool.0) {
+            declarations.push(tool);
+        }
+    }
+    let mut owners: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
+    for (name, _, server, original) in &declarations {
+        if let (Some(server), Some(original)) = (server, original) {
+            owners.entry((server, original)).or_default().insert(name);
+        }
+    }
+    declarations
+        .into_iter()
+        .filter_map(|(name, risk, server, original)| {
+            if let (Some(server), Some(original)) = (server, original)
+                && owners
+                    .get(&(server, original))
+                    .is_some_and(|owners| owners.len() > 1)
+            {
+                return None;
+            }
+            if let (Some(server), Some(original)) = (server, original)
+                && !selected(name, server, original)
+            {
+                return None;
+            }
+            let values = alias(name, risk, server, original);
+            (!values.is_empty()).then(|| (name.to_owned(), values))
+        })
+        .collect()
 }
 
 /// The branch's live approval runs, by approval id. `fold` registers a run
@@ -1138,6 +1199,7 @@ struct Branch {
     runtime: Arc<HooksRuntime>,
     timeline: Arc<Timeline>,
     approval: Arc<Approval>,
+    binding: Arc<ToolBinding>,
     registry: Arc<ToolRegistry>,
     dispatcher: Arc<Dispatcher>,
     lifecycle: Arc<BranchLifecycle>,
@@ -1155,7 +1217,7 @@ impl Branch {
     async fn aliases(
         &self,
         through: u64,
-    ) -> dim_agent_runtime::Result<Option<HashMap<String, String>>> {
+    ) -> dim_agent_runtime::Result<Option<HashMap<String, Vec<String>>>> {
         let reply = self
             .timeline
             .query(TimelineQuery {
@@ -1218,7 +1280,7 @@ impl Branch {
             } => Some(value),
             _ => unreachable!("optional tool alias string"),
         };
-        let mut aliases = HashMap::new();
+        let mut tools = Vec::new();
         for (((name, risk), server), original) in
             names.into_iter().zip(risks).zip(servers).zip(originals)
         {
@@ -1228,26 +1290,211 @@ impl Branch {
             else {
                 unreachable!("tool name")
             };
-            if let Some(value) = alias(
-                &name,
-                text(risk).as_deref(),
-                text(server).as_deref(),
-                text(original).as_deref(),
-            ) {
-                aliases.insert(name, value);
-            }
+            tools.push((name, text(risk), text(server), text(original)));
         }
-        Ok(Some(aliases))
+        Ok(Some(tool_aliases(
+            tools.iter().map(|(name, risk, server, original)| {
+                (
+                    name.as_str(),
+                    risk.as_deref(),
+                    server.as_deref(),
+                    original.as_deref(),
+                )
+            }),
+            |name, server, original| self.binding.origin_selects(server, original, name),
+        )))
     }
 
-    fn alias(&self, aliases: &Option<HashMap<String, String>>, name: &str) -> Option<String> {
+    /// The aliases of the declarations bound to `request_id`: the request
+    /// persisted the tools it declared and the configuration revision it was
+    /// prepared from with its `model/call`, so a tool-list refresh while the
+    /// call is in flight keeps every saved matcher on the declaration it
+    /// bound. `bound` adds every declaration the request pinned, visible and
+    /// delegated: its `model/call` records only the tools the model was
+    /// offered, while a child call may name any delegated one and a `before`
+    /// hook may have narrowed the visible list. `None` when no such record
+    /// reaches `through`.
+    async fn bound_aliases(
+        &self,
+        request_id: &str,
+        through: u64,
+        bound: &[ToolDefinition],
+    ) -> dim_agent_runtime::Result<Option<HashMap<String, Vec<String>>>> {
+        let reply = self
+            .timeline
+            .query(TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: None,
+                through: Some(through),
+                include_publishing: true,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::And {
+                        conditions: vec![
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "kind".into(),
+                                },
+                                values: vec!["model/call".into()],
+                            },
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "data.request_id".into(),
+                                },
+                                values: vec![request_id.into()],
+                            },
+                        ],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: ["data.request.tools", "data.configuration"]
+                            .map(String::from)
+                            .to_vec(),
+                    },
+                    group_by: vec![],
+                    pick: Some(QueryPick::Last),
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::MIN,
+                    after: None,
+                }),
+            })
+            .await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("bound request declarations")
+        };
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let [tools, configuration] = <[_; 2]>::try_from(row.values).expect("two request fields");
+        let tools: Option<Vec<ToolDefinition>> = match tools {
+            QueryValue::Missing => None,
+            QueryValue::Value { value } => {
+                serde_json::from_value(value).expect("request tools follow their event contract")
+            }
+            QueryValue::Elements { .. } => unreachable!("request tools are one array"),
+        };
+        let configuration: Option<PromptReference> = match configuration {
+            QueryValue::Missing => None,
+            QueryValue::Value { value } => serde_json::from_value(value)
+                .expect("the configuration reference follows its event contract"),
+            QueryValue::Elements { .. } => unreachable!("one configuration reference"),
+        };
+        let declared = match configuration {
+            Some(configuration) => self.configured_tools(&configuration, through).await?,
+            None => None,
+        };
+        fn fields(tool: &ToolDefinition) -> (&str, Option<&str>, Option<&str>, Option<&str>) {
+            (
+                tool.name.as_str(),
+                tool.risk.as_deref(),
+                tool.metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.mcp_server_id.as_deref()),
+                tool.metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.mcp_original_tool_name.as_deref()),
+            )
+        }
+        Ok(Some(tool_aliases(
+            tools
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(fields)
+                .chain(bound.iter().map(fields))
+                .chain(declared.as_deref().unwrap_or_default().iter().map(fields)),
+            |name, server, original| match self.binding.legacy_alias(request_id, name) {
+                crate::mcp_names::LegacyAlias::Unique(_) => true,
+                crate::mcp_names::LegacyAlias::Ambiguous(_) => false,
+                crate::mcp_names::LegacyAlias::None => {
+                    self.binding.origin_selects(server, original, name)
+                }
+            },
+        )))
+    }
+
+    /// The tool declarations of the `context/configured` a request names: the
+    /// revision is unique, and the chain reaches a configuration a child
+    /// branch inherited.
+    async fn configured_tools(
+        &self,
+        configuration: &PromptReference,
+        through: u64,
+    ) -> dim_agent_runtime::Result<Option<Vec<ToolDefinition>>> {
+        let reply = self
+            .timeline
+            .query(TimelineQuery {
+                scope: TimelineQueryScope::Chain,
+                from: None,
+                through: Some(through),
+                include_publishing: false,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::And {
+                        conditions: vec![
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "kind".into(),
+                                },
+                                values: vec!["context/configured".into()],
+                            },
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "data.revision".into(),
+                                },
+                                values: vec![configuration.revision.clone().into()],
+                            },
+                        ],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: vec!["data.settings.tools".into()],
+                    },
+                    group_by: vec![],
+                    pick: Some(QueryPick::Last),
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::MIN,
+                    after: None,
+                }),
+            })
+            .await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("configured tool declarations")
+        };
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let Some(QueryValue::Value { value }) = row.values.into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_value(value).expect("configured tools follow their event contract"))
+    }
+
+    /// The aliases the declarations of one call select: the declaration its
+    /// own request bound, or, when the event's source is not a tool call or
+    /// its request recorded none, the configuration in force at `trigger`.
+    async fn tool_aliases(
+        &self,
+        request_id: Option<&str>,
+        trigger: u64,
+        bound: &[ToolDefinition],
+    ) -> dim_agent_runtime::Result<Option<HashMap<String, Vec<String>>>> {
+        if let Some(request_id) = request_id
+            && let Some(aliases) = self.bound_aliases(request_id, trigger, bound).await?
+        {
+            return Ok(Some(aliases));
+        }
+        self.aliases(trigger).await
+    }
+
+    fn alias(&self, aliases: &Option<HashMap<String, Vec<String>>>, name: &str) -> Vec<String> {
         if let Some(aliases) = aliases {
-            return aliases.get(name).cloned();
+            return aliases.get(name).cloned().unwrap_or_default();
         }
         self.registry
             .fixed(name)
             .or_else(|| self.registry.contributed(name))
-            .and_then(|tool| {
+            .map(|tool| {
                 alias(
                     &tool.definition.name,
                     tool.definition.risk.as_deref(),
@@ -1261,6 +1508,7 @@ impl Branch {
                         .and_then(|m| m.mcp_original_tool_name.as_deref()),
                 )
             })
+            .unwrap_or_default()
     }
 
     async fn session_started(&self, through: u64) -> dim_agent_runtime::Result<bool> {
@@ -1640,6 +1888,21 @@ impl Branch {
     }
 
     fn fold(self: &Arc<Self>, event: &AgentEvent) {
+        // Every declaration the call's request pinned, visible and
+        // delegated: a Code Mode child result or approval arrives while its
+        // outer call still holds the request's binding, so the snapshot is
+        // read where the event enters the part rather than from the later
+        // drain.
+        let bound = match &event.kind {
+            EventKind::ToolResult(data) => self.binding.bound_definitions(&data.request_id).ok(),
+            EventKind::ApprovalRequest(data) => match &data.source {
+                BranchSource::Tool { request_id, .. } => {
+                    self.binding.bound_definitions(request_id).ok()
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let mut view = self.view.lock().unwrap();
         view.last = event.sequence;
         let job = match &event.kind {
@@ -1666,6 +1929,7 @@ impl Branch {
             EventKind::ToolResult(data) => Some(Job::ToolResults {
                 trigger: event.sequence,
                 data: data.clone(),
+                bound: bound.unwrap_or_default(),
             }),
             EventKind::ApprovalRespond(data) => {
                 self.pending.cancel(&data.approval_id);
@@ -1680,13 +1944,14 @@ impl Branch {
                 let owner = self.clone();
                 let data = data.clone();
                 let trigger = event.sequence;
+                let bound = bound.unwrap_or_default();
                 self.tasks.spawn(async move {
                     let id = data.approval_id.clone();
                     if !owner.lifecycle.activated().await {
                         owner.pending.finish(&id);
                         return;
                     }
-                    let result = owner.approval(data, trigger, cancel).await;
+                    let result = owner.approval(data, trigger, cancel, bound).await;
                     owner.pending.finish(&id);
                     if let Err(error) = result
                         && !owner.cancel.is_cancelled()
@@ -1715,7 +1980,11 @@ impl Branch {
                 },
             };
             let result = match job {
-                Job::ToolResults { trigger, data } => self.post_tools(trigger, data).await,
+                Job::ToolResults {
+                    trigger,
+                    data,
+                    bound,
+                } => self.post_tools(trigger, data, &bound).await,
                 Job::Stop { trigger, start } => self.stop(trigger, start).await,
             };
             if let Err(error) = result
@@ -1741,7 +2010,7 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return Ok(());
         };
-        let matching = handlers(&snapshot, HookEvent::SessionStart, None, None);
+        let matching = handlers(&snapshot, HookEvent::SessionStart, None, &[]);
         if matching.is_empty() || self.session_started(trigger).await? {
             return Ok(());
         }
@@ -1778,18 +2047,79 @@ impl Branch {
         Ok(())
     }
 
+    /// The private envelope tags of the `step/tool-result` event at `trigger`:
+    /// the executor's own record of how each call settled, which the call's
+    /// business result never carries.
+    async fn tool_result_tags(
+        &self,
+        trigger: u64,
+    ) -> dim_agent_runtime::Result<Option<Vec<String>>> {
+        let reply = self
+            .timeline
+            .query(TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: Some(TimelinePosition {
+                    branch_id: self.branch_id.clone(),
+                    sequence: trigger,
+                }),
+                through: Some(trigger),
+                include_publishing: true,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::In {
+                        value: QueryOperand::Field {
+                            path: "kind".into(),
+                        },
+                        values: vec!["step/tool-result".into()],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: vec!["tags".into()],
+                    },
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::MIN,
+                    after: None,
+                }),
+            })
+            .await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("tool-result envelope tags")
+        };
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        match row.values.into_iter().next() {
+            Some(QueryValue::Missing) | None => Ok(None),
+            Some(QueryValue::Value {
+                value: Value::Array(tags),
+            }) => Ok(Some(
+                tags.into_iter()
+                    .filter_map(|tag| tag.as_str().map(str::to_owned))
+                    .collect(),
+            )),
+            _ => unreachable!("tool-result envelope tags"),
+        }
+    }
+
     async fn post_tools(
         self: &Arc<Self>,
         trigger: u64,
         data: ToolResultData,
+        bound: &[ToolDefinition],
     ) -> dim_agent_runtime::Result<()> {
         let Some(call_event_id) = data.call_event_id else {
             return Ok(());
         };
+        let tags = self.tool_result_tags(trigger).await?;
         let results: Vec<_> = data
             .results
             .into_iter()
-            .filter(|item| !crate::tool_executor::is_reload_settled(&item.result))
+            .filter(|item| {
+                crate::tool_executor::SettlementDisposition::of(tags.as_deref(), &item.call_id)
+                    .is_none()
+            })
             .collect();
         if results.is_empty() {
             return Ok(());
@@ -1797,8 +2127,8 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return Ok(());
         };
-        let success = !handlers(&snapshot, HookEvent::PostToolUse, None, None).is_empty();
-        let failure = !handlers(&snapshot, HookEvent::PostToolUseFailure, None, None).is_empty();
+        let success = !handlers(&snapshot, HookEvent::PostToolUse, None, &[]).is_empty();
+        let failure = !handlers(&snapshot, HookEvent::PostToolUseFailure, None, &[]).is_empty();
         if !results.iter().any(|item| {
             if item.result.is_error == Some(true) {
                 failure
@@ -1859,7 +2189,9 @@ impl Branch {
             .into_iter()
             .map(|call| (call.id, (call.name, call.input)))
             .collect();
-        let aliases = self.aliases(trigger).await?;
+        let aliases = self
+            .tool_aliases(Some(&data.request_id), trigger, bound)
+            .await?;
         let mut blocks = Vec::new();
         for item in results {
             let Some((name, input)) = calls.remove(&item.call_id) else {
@@ -1871,7 +2203,7 @@ impl Branch {
                 HookEvent::PostToolUse
             };
             let alias = self.alias(&aliases, &name);
-            let matching = handlers(&snapshot, event, Some(&name), alias.as_deref());
+            let matching = handlers(&snapshot, event, Some(&name), &alias);
             if matching.is_empty() {
                 continue;
             }
@@ -1923,7 +2255,7 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return Ok(());
         };
-        let matching = handlers(&snapshot, HookEvent::Stop, None, None);
+        let matching = handlers(&snapshot, HookEvent::Stop, None, &[]);
         if matching.is_empty() {
             return Ok(());
         }
@@ -1971,6 +2303,7 @@ impl Branch {
         data: ApprovalRequestData,
         trigger: u64,
         cancel: CancellationToken,
+        bound: Vec<ToolDefinition>,
     ) -> dim_agent_runtime::Result<()> {
         if cancel.is_cancelled() {
             return Ok(());
@@ -1979,17 +2312,21 @@ impl Branch {
             return Ok(());
         };
         if cancel.is_cancelled()
-            || (handlers(&snapshot, HookEvent::PermissionRequest, None, None).is_empty()
-                && handlers(&snapshot, HookEvent::Notification, None, None).is_empty())
+            || (handlers(&snapshot, HookEvent::PermissionRequest, None, &[]).is_empty()
+                && handlers(&snapshot, HookEvent::Notification, None, &[]).is_empty())
         {
             return Ok(());
         }
-        let aliases = self.aliases(trigger).await?;
+        let request_id = match &data.source {
+            BranchSource::Tool { request_id, .. } => Some(request_id.as_str()),
+            _ => None,
+        };
+        let aliases = self.tool_aliases(request_id, trigger, &bound).await?;
         let alias = self.alias(&aliases, &data.call.name);
         let runs = approval_point(
             &self.runtime,
             &self.branch_id,
-            alias.as_deref(),
+            &alias,
             &data,
             &cancel,
             &snapshot,
@@ -2030,11 +2367,18 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return Ok(ToolAdviceReply::None);
         };
-        if handlers(&snapshot, HookEvent::PreToolUse, None, None).is_empty() {
+        if handlers(&snapshot, HookEvent::PreToolUse, None, &[]).is_empty() {
             return Ok(ToolAdviceReply::None);
         }
+        let request_id = match &request.source {
+            BranchSource::Tool { request_id, .. } => Some(request_id.as_str()),
+            _ => None,
+        };
+        let bound = request_id
+            .and_then(|request_id| self.binding.bound_definitions(request_id).ok())
+            .unwrap_or_default();
         let aliases = self
-            .aliases(trigger)
+            .tool_aliases(request_id, trigger, &bound)
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
         let alias = self.alias(&aliases, &request.call.name);
@@ -2042,7 +2386,7 @@ impl Branch {
             &snapshot,
             HookEvent::PreToolUse,
             Some(&request.call.name),
-            alias.as_deref(),
+            &alias,
         );
         if matching.is_empty() {
             return Ok(ToolAdviceReply::None);
@@ -2173,7 +2517,7 @@ impl Branch {
 async fn approval_point(
     runtime: &Arc<HooksRuntime>,
     branch_id: &str,
-    alias: Option<&str>,
+    aliases: &[String],
     data: &ApprovalRequestData,
     cancel: &CancellationToken,
     snapshot: &HookSourcesSnapshot,
@@ -2202,7 +2546,7 @@ async fn approval_point(
         fields.push(("turn_id".to_owned(), Value::String(turn_id.clone())));
     }
 
-    let noticed = handlers(snapshot, HookEvent::Notification, Some(&name), alias);
+    let noticed = handlers(snapshot, HookEvent::Notification, Some(&name), aliases);
     if !noticed.is_empty() {
         let mut payload = runtime.payload(HookEvent::Notification, branch_id);
         for (key, value) in &fields {
@@ -2220,7 +2564,7 @@ async fn approval_point(
         });
     }
 
-    let asking = handlers(snapshot, HookEvent::PermissionRequest, Some(&name), alias);
+    let asking = handlers(snapshot, HookEvent::PermissionRequest, Some(&name), aliases);
     if asking.is_empty() {
         return None;
     }
@@ -2248,6 +2592,7 @@ pub struct HooksBranchPlugin {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     approval: Key<Approval>,
+    binding: Key<ToolBinding>,
     permission: Key<Permission>,
     lifecycle: Key<BranchLifecycle>,
     registry: Key<ToolRegistry>,
@@ -2259,6 +2604,7 @@ impl HooksBranchPlugin {
             timeline: names.key()?,
             dispatcher: names.key()?,
             approval: names.key()?,
+            binding: names.key()?,
             permission: names.key()?,
             lifecycle: names.key()?,
             registry: names.key()?,
@@ -2275,6 +2621,7 @@ impl DynPlugin for HooksBranchPlugin {
             self.timeline.erase(),
             self.dispatcher.erase(),
             self.approval.erase(),
+            self.binding.erase(),
             self.permission.erase(),
             self.lifecycle.erase(),
             self.registry.erase(),
@@ -2286,6 +2633,7 @@ impl DynPlugin for HooksBranchPlugin {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let approval = ctx.require_at(&self.approval)?;
+            let binding = ctx.require_at(&self.binding)?;
             let permission = ctx.require_at(&self.permission)?;
             let _lifecycle = ctx.require_at(&self.lifecycle)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
@@ -2296,6 +2644,7 @@ impl DynPlugin for HooksBranchPlugin {
                 runtime,
                 timeline,
                 approval,
+                binding,
                 registry,
                 dispatcher: dispatcher.clone(),
                 lifecycle: lifecycle.clone(),
@@ -2432,7 +2781,7 @@ mod tests {
             )
             .await;
             let snapshot = runtime.snapshot().await.expect("the sources");
-            let matching = handlers(&snapshot, event, None, None);
+            let matching = handlers(&snapshot, event, None, &[]);
             assert_eq!(matching.len(), 1, "{} matched no handler", event.name());
             let run = HookRun {
                 result: runtime
@@ -2476,7 +2825,7 @@ mod tests {
         )
         .await;
         let snapshot = runtime.snapshot().await.expect("the sources");
-        let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, None);
+        let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, &[]);
         assert_eq!(matching.len(), 1, "the prompt handler did not match");
         let handler = &matching[0];
         // The entry's own token stays live, as it does when only Hooks
@@ -2729,6 +3078,77 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Hooks G.2: a PreToolUse matcher written against either alias — the
+    /// Claude spelling or the former opaque internal name — still selects an
+    /// MCP tool by its aliases, beside its current name.
+    #[test]
+    fn a_pretooluse_matcher_selects_by_current_name_or_either_alias() {
+        // Generated the way Branch::aliases() composes them for one MCP tool.
+        let legacy = crate::mcp_names::legacy("docs", "lookup/item");
+        let aliases = alias("unused", None, Some("docs"), Some("lookup/item"));
+        let document = |matcher: &str| {
+            serde_json::from_value::<HooksDocument>(serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": matcher,
+                        "hooks": [{"type": "command", "command": "true"}],
+                    }],
+                },
+            }))
+            .unwrap()
+        };
+        let snapshot = |matcher: &str| HookSourcesSnapshot {
+            sources: vec![HookSourceSnapshot {
+                id: HookSourceId::User,
+                path: None,
+                enabled: true,
+                state: HookSourceState::Ok,
+                document: Some(document(matcher)),
+            }],
+        };
+        let name = crate::mcp_names::mint("docs", "docs", "lookup/item");
+        assert!(
+            !handlers(
+                &snapshot(&name),
+                HookEvent::PreToolUse,
+                Some(&name),
+                &aliases
+            )
+            .is_empty(),
+            "the current name matches"
+        );
+        assert!(
+            !handlers(
+                &snapshot("mcp__docs__lookup/item"),
+                HookEvent::PreToolUse,
+                Some(&name),
+                &aliases
+            )
+            .is_empty(),
+            "the Claude spelling matches"
+        );
+        assert!(
+            !handlers(
+                &snapshot(&legacy),
+                HookEvent::PreToolUse,
+                Some(&name),
+                &aliases
+            )
+            .is_empty(),
+            "the former internal name matches"
+        );
+        assert!(
+            handlers(
+                &snapshot("unrelated"),
+                HookEvent::PreToolUse,
+                Some(&name),
+                &aliases
+            )
+            .is_empty(),
+            "an unrelated matcher selects nothing"
+        );
+    }
+
     fn permission_document(marker: &Path) -> HooksDocument {
         serde_json::from_value(serde_json::json!({
             "hooks": {
@@ -2886,7 +3306,7 @@ mod tests {
             approval_point(
                 &runtime,
                 "main",
-                None,
+                &[],
                 &approval_request(),
                 &cancel,
                 &runtime.snapshot().await.unwrap()
@@ -2925,7 +3345,7 @@ mod tests {
             let data = approval_request();
             tokio::spawn(async move {
                 let snapshot = runtime.snapshot().await.unwrap();
-                approval_point(&runtime, "main", None, &data, &cancel, &snapshot).await
+                approval_point(&runtime, "main", &[], &data, &cancel, &snapshot).await
             })
         };
         entered_rx.await.unwrap();

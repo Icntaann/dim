@@ -207,7 +207,7 @@ sequenceDiagram
 
 ### 3.5 装载与触发时读取
 
-Hooks 在当前已提交位置登记 Dispatcher 交接，不查询历史。不重建旧命令、审批处理、工具参数、待消费输入身份或续行进度。命令仅在分支 activated 后启动。旧触发事件不启动命令；带 `settlement: capability_reloading` 的工具结果属于恢复结算，不触发 PostToolUseFailure。同批其它真实结果仍按原规则处理。
+Hooks 在当前已提交位置登记 Dispatcher 交接，不查询历史。不重建旧命令、审批处理、工具参数、待消费输入身份或续行进度。命令仅在分支 activated 后启动。旧触发事件不启动命令；每条调用的处置由执行器决定：能力重载结算属于恢复结算，unoffered 结算是本次最终声明之外调用的纠错拒绝（Code Mode 子调用以该请求委托的范围为准）；两者都不启动 `PostToolUseFailure`，且豁免按单条调用，已声明工具被 Permission 或 `PreToolUse` Hook 拒绝的仍按原规则进入失败点。执行器把每条调用的处置按 call id 写进 `step/tool-result` 信封的私有 tags；Hooks 只读触发事件的 tag，不从调用的业务结果推断处置。同批其它真实结果仍按原规则处理。
 
 | 判断 | 读取与边界 |
 | --- | --- |
@@ -647,7 +647,7 @@ Dim 不读取 Claude 或 Codex 的文件，也没有导入命令。迁移时复�
 
 ### G.2 工具名
 
-匹配器同时对 Dim 工具名和别名测试，所以粘贴过来的匹配器仍选中相同的工具；stdin 上的 `tool_name` 始终是 Dim 名。别名是工具声明的属性，`HooksBranch` 在每个工具事件上用同一种方式解析它：分支已采用工具部分时，别名来自该部分的声明；只有分支未采用任何工具部分时，才读取注册表。
+匹配器同时对 Dim 工具名和别名测试，所以粘贴过来的匹配器仍选中相同的工具；stdin 上的 `tool_name` 始终是 Dim 名。别名是工具声明的属性，`HooksBranch` 在每个工具事件上用同一种方式解析它：一次调用的别名来自它自己的请求所绑定的声明。请求把声明的工具记在 `model/call` 里，并记下准备时用的 `context/configured` 修订，所以调用进行中（请求绑定声明之后、结果结算之前）刷新工具列表不会改变哪条已保存的匹配器选中它——`PreToolUse`、`PermissionRequest`、`PostToolUse` 与 `PostToolUseFailure` 都是如此。Code Mode 子调用沿用外层请求，调用的是该请求委托而非提供给模型的工具，所以该请求绑定的委托声明也并入别名；它们在子调用的结果或审批进入 `HooksBranch` 时同步读取，不从之后异步的结果 drain 读取。来源不是工具调用的事件，以及请求没有记下声明的调用，按触发位置的现有配置读取别名；只有分支未采用任何工具部分时，才读取注册表。写在旧铸名格式里的匹配器指名身份而非字面工具：它只经该调用声明派生的别名命中，只是字面占用该拼写的注册不会被为 MCP 工具写的匹配器选中。同一 `(mcpServerId, mcpOriginalToolName)` 被多个声明共同持有时，两条别名只作用于本分支链上第一条声明该身份且已持久化的配置里记下的那个持有者：归属按分支各一份，只从该配置派生，所以兄弟分支以任一顺序打开或恢复都不会改写它的判定。本分支链上没有该身份的配置时，按该请求绑定的唯一声明判；第二个声明即歧义。当前声明里该身份唯一、且就是记下的持有者时，两条别名都产出；还绑定着第二个处理者、剩下的一方不是记下的持有者、或第一条配置里就同时有两个，都不为其中任一方产出别名。改名前写下的配置在同一事件的 `tool_sources` 里带着来源键，所以它的旧不透明声明能认出原持有者和它现在的可读名。显式 deny 是权限规则，仍保留字面拼写。
 
 | Dim 工具 | 匹配器接受的别名 |
 | --- | --- |
@@ -657,7 +657,7 @@ Dim 不读取 Claude 或 Codex 的文件，也没有导入命令。迁移时复�
 | `edit` | `Edit` |
 | `glob` | `Glob` |
 | `grep` | `Grep` |
-| MCP 工具（Dim 把它们命名为 `mcp_<label>_<digest>`） | `mcp__<server id>__<original tool name>`，取自声明的 `metadata.mcpServerId` 与 `metadata.mcpOriginalToolName`，`HooksBranch` 从分支已采用的 `context/configured` 读取；MCP 工具总是经已采用的工具部分声明（[工具贡献 §7](../../../architecture/rust-agent/tool-contributions.md#7-动态工具来源)） |
+| MCP 工具（Dim 把它们命名为 `mcp_<server>_<tool>_h<12 位小写十六进制>`） | `mcp__<server id>__<original tool name>` 与旧铸名格式 `mcp_<label>_<digest>`——改名前保存的匹配器继续选中同一工具，二者取自声明的 `metadata.mcpServerId` 与 `metadata.mcpOriginalToolName`，`HooksBranch` 从该调用自己的请求所绑定的声明读取——请求在 `model/call` 里记下的工具、它指名的 `context/configured` 修订，以及它的绑定为 Code Mode 子调用钉住的委托声明；MCP 工具总是经已采用的工具部分声明（[工具贡献 §7](../../../architecture/rust-agent/tool-contributions.md#7-动态工具来源)） |
 
 Codex 的 `apply_patch` 没有别名：它的输入是补丁，而 Dim 的 `write` 与 `edit` 接受文件参数，所以针对它的脚本必须改写。
 

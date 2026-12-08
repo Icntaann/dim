@@ -564,6 +564,13 @@ async fn timeline_export_reads_a_live_product_home_and_its_copies() {
             } else {
                 ""
             };
+            // A4 retires the tool-use-start index and the position index every
+            // format from v13 and v31 carried, so a copy below A4 restores them.
+            let legacy = if version >= 31 {
+                "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start'; CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');"
+            } else {
+                "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';"
+            };
             // Every format before v33 lacks the worktree tables.
             let worktrees = if version < 33 {
                 "DROP TABLE session_worktrees; DROP TABLE worktree_directories;"
@@ -612,7 +619,7 @@ async fn timeline_export_reads_a_live_product_home_and_its_copies() {
             let identities = if version < 40 {
                 "DROP TABLE timeline_output_ids; DROP INDEX timeline_events_turns; DROP INDEX timeline_events_scopes; DROP INDEX timeline_events_source_positions;"
             } else { "" };
-            changed(&database, &older, &format!("{catalog} {grants} {output} {dropped} {end_index} {worktrees} {worktree_time} {worktree_source} {submission} {members} {text}
+            changed(&database, &older, &format!("{catalog} {grants} {output} {dropped} {end_index} {legacy} {worktrees} {worktree_time} {worktree_source} {submission} {members} {text}
                 {identities}
                 DROP TABLE provider_name_keys; DROP TABLE provider_names; DROP TABLE provider_model_state;
                 DROP TABLE provider_bases; DROP TABLE provider_sources;

@@ -1833,7 +1833,9 @@ async fn a_format_57_ended_line_is_named_by_its_prompt_after_upgrade() {
     let connection = store.connection();
     connection
         .execute_batch(
-            "DROP TABLE agent_store_format;
+            "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
+             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
+             DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57));
              INSERT INTO agent_store_format VALUES (57);",
         )
@@ -1915,7 +1917,9 @@ async fn a_format_57_directory_keeps_names_for_open_ended_and_copied_lines() {
     let connection = store.connection();
     connection
         .execute_batch(
-            "DROP TABLE agent_store_format;
+            "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
+             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
+             DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57));
              INSERT INTO agent_store_format VALUES (57);",
         )
@@ -2008,7 +2012,9 @@ async fn a_cold_restore_drops_legacy_rows_without_reading_their_creations() {
     let connection = store.connection();
     connection
         .execute_batch(
-            "DROP TABLE agent_store_format;
+            "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
+             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
+             DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57));
              INSERT INTO agent_store_format VALUES (57);",
         )
