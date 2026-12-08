@@ -642,7 +642,7 @@ const UPGRADES: [(u32, &[&str]); 47] = [
 /// caller's admission transaction: schema additions only, no row rewrite.
 /// The marker is replaced before the caller commits.
 pub(super) fn upgrade_model1(connection: &Connection, from: u32) -> Result<()> {
-    debug_assert!(from >= MODEL2_FORMAT && from < FORMAT);
+    debug_assert!((MODEL2_FORMAT..FORMAT).contains(&from));
     let actual = schema(connection)?;
     if actual
         .iter()
