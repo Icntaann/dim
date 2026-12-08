@@ -757,6 +757,7 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
             )
             .unwrap();
     }
+    super::content_encoding::without_content_encoding(&connection);
     connection
         .execute_batch(
             // The store was written at the current format; a v49 copy predates

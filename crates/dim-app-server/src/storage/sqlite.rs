@@ -19,7 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// The native store format this daemon creates and opens.
-pub const FORMAT: u32 = 61;
+pub const FORMAT: u32 = 62;
 /// The oldest schema the startup transaction upgrades: the first step of
 /// `UPGRADES`, which is ordered oldest first.
 const MIN_FORMAT: u32 = UPGRADES[0].0;
@@ -107,7 +107,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 62))",
     ),
     (
         "settings_documents",
@@ -199,7 +199,7 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     ),
     (
         "timeline_content",
-        "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))",
+        "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, refs TEXT, encoding INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))",
     ),
     (
         "timeline_events",
@@ -374,11 +374,19 @@ const SESSION_WORKTREES_BEFORE_V55: &str = "CREATE TABLE session_worktrees (sess
 /// Only creation writes it; an upgrade cannot recover it for the rows it never
 /// recorded, so the column is nullable and `NULL` means no recorded source.
 const V55_COLUMNS: &str = "ALTER TABLE session_worktrees ADD COLUMN source_cwd TEXT";
+/// The text of `timeline_content` before v62 stores each row's links beside
+/// its body and tags the body's encoding.
+const TIMELINE_CONTENT_BEFORE_V62: &str = "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))";
+/// v62 adds the two columns a compressed content row needs. Old rows keep
+/// `refs` NULL and `encoding` 0 forever: the step rewrites no row, and every
+/// reader falls back to the plain body for them.
+const V62_COLUMNS: &str = "ALTER TABLE timeline_content ADD COLUMN refs TEXT;
+ALTER TABLE timeline_content ADD COLUMN encoding INTEGER NOT NULL DEFAULT 0;";
 /// The one-way upgrade steps, oldest first: the format a step starts from
 /// and the schema entries it adds, from `SCHEMA` or, when the step predates a
 /// retirement, from `LEGACY_INDEXES`. They are created in that order, tables
 /// before their indexes. An upgrade also replaces the marker table.
-const UPGRADES: [(u32, &[&str]); 47] = [
+const UPGRADES: [(u32, &[&str]); 48] = [
     (
         13,
         &[
@@ -575,6 +583,10 @@ const UPGRADES: [(u32, &[&str]); 47] = [
     // `DERIVED_INDEXES`, and the step drops the definitions an older store
     // still holds, so no store at this format carries them.
     (60, &[]),
+    // #2404: a content row's links and body encoding, so a large body can be
+    // stored compressed while reclaim still follows node parents without
+    // decoding it. The column-only step; no existing row is rewritten.
+    (61, &[]),
 ];
 
 fn format_table(version: u32) -> String {
@@ -616,6 +628,7 @@ fn schema_of(version: u32) -> Vec<(&'static str, String)> {
                     WORKTREE_DIRECTORIES_BEFORE_V45.to_owned()
                 }
                 "session_worktrees" if version < 55 => SESSION_WORKTREES_BEFORE_V55.to_owned(),
+                "timeline_content" if version < 62 => TIMELINE_CONTENT_BEFORE_V62.to_owned(),
                 "session_owners" if version < 41 => SESSION_OWNERS_BEFORE_V38.to_owned(),
                 "agents" if version < 27 => AGENTS_BEFORE_V27.to_owned(),
                 "timeline_events" if version < 31 => TIMELINE_EVENTS_BEFORE_V31.to_owned(),
@@ -1787,6 +1800,16 @@ impl SqliteStorage {
                 // an interrupted `drop_session` or `copy_fork_rows` is a state
                 // the store documents, not damage.
                 violations_before = violations(&connection).map_err(storage)?;
+                // #2404's two columns must exist before any step reads or
+                // writes a content row: the v50 image conversion decodes them.
+                // Adding them first leaves every later step on the current row
+                // shape, and rows an older store already holds keep the
+                // defaults (`refs` NULL, `encoding` 0).
+                if actual.iter().any(|(name, sql)| {
+                    name == "timeline_content" && sql == TIMELINE_CONTENT_BEFORE_V62
+                }) {
+                    connection.execute_batch(V62_COLUMNS).map_err(storage)?;
+                }
                 for (from, added) in UPGRADES.iter().filter(|(from, _)| *from >= upgrade_from) {
                     if *from == 49 {
                         let stage = progress.as_deref();
@@ -1869,7 +1892,7 @@ impl SqliteStorage {
                         super::catalog::backfill(&connection)?;
                     }
                     if *from == 35 {
-                        super::text::backfill(&connection)?;
+                        super::text::backfill(&connection, false)?;
                     }
                     if *from == 40
                         && actual.iter().any(|(name, sql)| {

@@ -7,6 +7,9 @@ mod state_indexes;
 #[path = "storage_flow/context_index.rs"]
 mod context_index;
 
+#[path = "fixtures/content_encoding.rs"]
+mod content_encoding;
+
 #[path = "storage_flow/array_reads.rs"]
 mod array_reads;
 #[path = "storage_flow/member_queries.rs"]
@@ -365,6 +368,9 @@ fn write_documented_context_switches(connection: &Connection) {
         .unwrap();
 }
 
+/// The `timeline_content` text v62 writes: the two columns a compressed body
+/// needs, with the old rows' defaults.
+const TIMELINE_CONTENT_V62: &str = "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, refs TEXT, encoding INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))";
 /// The v13 schema exactly as v13 daemons wrote it, frozen here so that tests
 /// can build disposable v13 stores after the daemon moved on.
 const V13_SCHEMA: &[&str] = &[
@@ -544,6 +550,7 @@ fn drop_v55(connection: &Connection) {
 /// the workspace index v56 added; fixtures that take a live store back to an
 /// earlier format call this.
 fn drop_v51(connection: &Connection) {
+    content_encoding::without_content_encoding(connection);
     connection
         .execute_batch(
             "CREATE INDEX IF NOT EXISTS timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
@@ -662,6 +669,13 @@ fn schema_of(version: u32) -> Vec<String> {
             version < STORE_FORMAT || !sql.starts_with("CREATE INDEX timeline_tool_use_starts ")
         })
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
+        .map(|sql| {
+            if version >= 62 && sql.starts_with("CREATE TABLE timeline_content ") {
+                TIMELINE_CONTENT_V62.to_owned()
+            } else {
+                sql
+            }
+        })
         .map(|sql| {
             if version >= 38 {
                 match sql.as_str() {
@@ -821,6 +835,9 @@ fn rows(connection: &Connection, table: &str) -> Vec<String> {
         "agents" => "agent_id, profile, is_default",
         "agent_sessions" => "session_id, config, created_at_ms",
         "timeline_events" => "session_id, branch_id, sequence, last_sequence, kind, body, event_id",
+        // v62 adds the stored links and body encoding; these upgrade tests
+        // compare the four columns a row carried before that step.
+        "timeline_content" => "session_id, hash, kind, body",
         // v45 adds the nullable last-used time; the identity rows are the
         // facts these upgrade tests compare.
         "worktree_directories" => "repository, root",
@@ -887,7 +904,7 @@ fn as_v16_rows(connection: &Connection, session: &str) {
             let hash = format!("{:x}", Sha256::digest(format!("message\0{body}")));
             connection
                 .execute(
-                    "INSERT OR IGNORE INTO timeline_content VALUES (?1, ?2, 'message', ?3)",
+                    "INSERT OR IGNORE INTO timeline_content (session_id, hash, kind, body) VALUES (?1, ?2, 'message', ?3)",
                     [session, &hash, &body],
                 )
                 .unwrap();
@@ -4662,7 +4679,7 @@ async fn selected_reads_reject_corrupt_records_and_preserve_them() {
     );
     connection
         .execute(
-            "INSERT INTO timeline_content VALUES ('lists', ?1, 'node', ?2)",
+            "INSERT INTO timeline_content (session_id, hash, kind, body) VALUES ('lists', ?1, 'node', ?2)",
             [&unparseable_hash, unparseable],
         )
         .unwrap();
@@ -9745,6 +9762,7 @@ async fn the_format_step_retires_the_four_dead_indexes_and_keeps_the_rest() {
         "the latest-turn read still answers from an index over its prefix: {plan:?}"
     );
     // The definitions and the marker a v60 daemon left behind.
+    content_encoding::without_content_encoding(&connection);
     connection
         .execute_batch(
             "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
@@ -11110,6 +11128,7 @@ async fn a_format_58_store_written_before_the_title_step_upgrades_in_place() {
     // The store a v58 daemon wrote: marker 58 with its CHECK, and a directory
     // row without the name the title step adds.
     let connection = Connection::open(&database.0).unwrap();
+    content_encoding::without_content_encoding(&connection);
     connection
         .execute_batch(
             "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
@@ -11442,6 +11461,7 @@ async fn a_v57_store_upgrades_in_place_once() {
         db.close().await.unwrap();
     }
     let connection = Connection::open(&database.0).unwrap();
+    content_encoding::without_content_encoding(&connection);
     connection
         .execute_batch(
             "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start'; \

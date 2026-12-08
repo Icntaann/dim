@@ -59,7 +59,7 @@ Session 创建时由 SessionScope 以 Session 名字 `timelineStore` 同时提�
 | 数据 | 编码 |
 | --- | --- |
 | 事件 | 一行一事件：分支、sequence、事件 ID、kind、正文、before 轨迹、原子批次终点 |
-| 请求内容 | `context/prepare`、`model/call` 的 `request.messages` 存为 Session 内容表中按内容寻址的列表节点，每个节点是一条消息和前一条消息节点的地址，相邻请求共用相同前缀的节点；`tools`、`system`、`capability_snapshot`（v60）按内容哈希存入，每种内容一份；超过 1024 字节的 `ProviderResponseOutput`（`step/model-content` 的 `data.response_output` 与 `Message.response_output`，v60）共享 `'response-output'` 内容行去重；事件正文只保存顶层引用与列表长度 |
+| 请求内容 | `context/prepare`、`model/call` 的 `request.messages` 存为 Session 内容表中按内容寻址的列表节点，每个节点是一条消息和前一条消息节点的地址，相邻请求共用相同前缀的节点；`tools`、`system`、`capability_snapshot`（v60）按内容哈希存入，每种内容一份；超过 1024 字节的 `ProviderResponseOutput`（`step/model-content` 的 `data.response_output` 与 `Message.response_output`，v60）共享 `'response-output'` 内容行去重；v62 起正文超过 1024 字节且压缩结果更短时以 zstd-3 存储（`encoding = 1`），地址仍按未压缩正文计算；事件正文只保存顶层引用与列表长度 |
 | 模型输出 | 同一分支同一请求连续的 `step/thinking` 或 `step/text` 合并为一个输出行：行内按顺序保存各事件的 ID、sequence、`create_at`、`tags`、`delta`，共享 `turn_id`、`request_id`。追加条件与 1 秒/4 KB 阈值以[物理编码](../../design/appserver/native-storage-format.md#持久化-json-类型)为准；合并不改变逻辑事件与批次 |
 | 读取 | 还原为原事件；一次读取（`query`、内部 `read_stored_page` 与导出 `read_range`）的各页共用一个解码内容缓存，相同内容只解码一次，共享引用。缓存按内容正文计不超过 64 MiB，将超出时先清空，调用结束即释放。恢复只读取目录；导出在实际事件遍历中读取并复核所需请求正文 |
 

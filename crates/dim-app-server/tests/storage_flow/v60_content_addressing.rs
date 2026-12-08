@@ -658,17 +658,25 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
     // or `array-element` rows must be refused by both `read` and `vacuum_store`.
     for kind in ["capability-snapshot", "response-output", "array-element"] {
         let connection = Connection::open(&database.0).unwrap();
-        let (hash, saved_body): (String, String) = connection
+        let (hash, saved_body, saved_refs, saved_encoding): (
+            String,
+            rusqlite::types::Value,
+            Option<String>,
+            i64,
+        ) = connection
             .query_row(
-                "SELECT hash, body FROM timeline_content WHERE session_id='fork' AND kind=?1 LIMIT 1",
+                "SELECT hash, body, refs, encoding FROM timeline_content WHERE session_id='fork' AND kind=?1 LIMIT 1",
                 [kind],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
         connection
             .execute(
-                "UPDATE timeline_content SET body='{\"corrupted\":true}' WHERE session_id='fork' AND hash=?1",
-                [&hash],
+                "UPDATE timeline_content SET body=?1, encoding=0 WHERE session_id='fork' AND hash=?2",
+                params![
+                    rusqlite::types::Value::Text(r#"{"corrupted":true}"#.into()),
+                    &hash
+                ],
             )
             .unwrap();
         drop(connection);
@@ -719,8 +727,8 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         let connection = Connection::open(&database.0).unwrap();
         connection
             .execute(
-                "INSERT INTO timeline_content(session_id,hash,kind,body) VALUES ('fork',?1,?2,?3)",
-                params![hash, kind, saved_body],
+                "INSERT INTO timeline_content(session_id,hash,kind,body,refs,encoding) VALUES ('fork',?1,?2,?3,?4,?5)",
+                params![hash, kind, saved_body, saved_refs, saved_encoding],
             )
             .unwrap();
         drop(connection);
@@ -765,7 +773,7 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
             )
             .unwrap();
         let snapshot_rows = |conn: &Connection| -> Vec<String> {
-            conn.prepare("SELECT hash || '|' || kind || '|' || body FROM timeline_content WHERE session_id='fork' ORDER BY hash")
+            conn.prepare("SELECT quote(hash) || '|' || quote(kind) || '|' || quote(body) || '|' || quote(refs) || '|' || quote(encoding) FROM timeline_content WHERE session_id='fork' ORDER BY hash")
                 .unwrap()
                 .query_map([], |row| row.get(0))
                 .unwrap()
@@ -1195,6 +1203,7 @@ async fn a_format_59_store_with_inline_capability_snapshot_and_response_output_u
     // in `event.data.request`, inline `response_output` in `step/model-content`,
     // and inline `Message.response_output` inside `Node.message`, with marker 59.
     let connection = Connection::open(&database.0).unwrap();
+    content_encoding::without_content_encoding(&connection);
     connection
         .execute_batch(
             "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';

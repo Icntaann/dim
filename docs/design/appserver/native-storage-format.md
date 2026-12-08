@@ -1,5 +1,16 @@
 # Rust 会话存储格式
 
+## #2404 v62：大内容行压缩（`refs`、`encoding`）
+
+v62 是格式决定 `(61, &[])`：启动准入事务只执行 `ALTER TABLE timeline_content ADD COLUMN refs TEXT;` 与 `ALTER TABLE timeline_content ADD COLUMN encoding INTEGER NOT NULL DEFAULT 0;`，并重写 `agent_store_format` 那一行。不建表、不重建 FTS、不改写任何已有行：v62 之前的行永久保持 `refs IS NULL`、`encoding = 0`，按原文读取。
+
+- **写入**：`timeline_content.body` 超过 1024 字节（与 `RESPONSE_OUTPUT_THRESHOLD` 相同）时用 zstd level 3 压缩，只有压缩结果更短才存 `encoding = 1` 的 BLOB，否则存 `encoding = 0` 的 TEXT。阈值是固定常量，不读环境变量。`hash` 仍按未压缩 UTF-8 计算 `SHA-256(kind || NUL || body)`，内容地址、事件引用与去重语义不变。
+- **链接列**：`refs` 保存 `node` 行的 `{"parent": ..., "response_output": ...}`，其它种类写 `{}`；`reclaim` 的递归闭包与 fork 的节点遍历用它跟随父链与 `response_output`，旧行（`refs IS NULL`）回退读 `body`，所以可达性判断不需要解压。只有请求还原、点读、导出、FTS 重建与 `--import-postgres` 才解压正文；解压后仍校验 kind 与摘要。未知 `encoding`、截断或篡改的 zstd 帧、解压超过 16 MiB、摘要或 kind 不符都报 `AgentError::Storage`，`vacuum_store` 在删除任何行之前拒绝。
+- **升级顺序**：两列在任何升级步骤之前加入（v50 的图像转换会解码内容行），之后各步骤看到的表形状已是 v62；旧库已有行只取默认值，不改写。
+- **兼容**：导出信封仍为 v1，头部写 `store_format: 62`；`--import-postgres` 只读支持 v57–v62，PostgreSQL 物理格式不变，降级是单向的。v61 及更早的 daemon 在准入时拒绝 v62 标记、写 `.startup` 诊断并保留原库。
+
+**验证。** `storage_flow` 核对六种顶层 kind 的超阈值行以压缩 BLOB 存储且读回与 `MemoryTimelineStore` 一致、1024/1025 字节边界、压缩不更短时保留 TEXT、v61 库原地升级零改写与新旧混合父链在分页/`through`/fork/vacuum 后不断链、损坏行被点读/导出/vacuum 拒绝且不删行；`transport_flow`、`session_files_flow`、`migration_flow` 与 `postgres_import` 的旧格式夹具核对 v13–v61 副本仍被识别与导入；导出、备份恢复与 PostgreSQL 导入往返一致。
+
 ## #2400 v61：退役四条无读者的读取索引
 
 v61 是格式决定 `(60, &[])`：不建表、不改列、不搬数据，在启动准入事务里删掉四条二级索引并重写 `agent_store_format` 那一行。四条都没有读者：全仓 SQL 与 `QuerySpec` 编译出的语句没有一条按名引用它们，也没有一条 `INDEXED BY` 指向它们；它们服务的读取条件由保留的索引覆盖。
@@ -533,7 +544,9 @@ fork 与 Session 删除各用一条复制连接，按 256 个逻辑序号（内�
 | `timeline_content.session_id` | `TEXT` | 否 | — | 联合主键第 1 列；外键到 `agent_sessions(session_id)` |
 | `timeline_content.hash` | `TEXT` | 否 | — | 联合主键第 2 列；同 Session 内内容地址 |
 | `timeline_content.kind` | `TEXT` | 否 | — | `node`、`tools` 或 `system`，以及 v16 写入的 `message`；v1 无 SQL 枚举 `CHECK`，读取时校验 |
-| `timeline_content.body` | `TEXT` | 否 | — | 对应类型的完整 JSON 正文；写入后不可原地修改 |
+| `timeline_content.body` | `TEXT` | 否 | — | 对应类型的完整 JSON 正文；`encoding = 1` 时存 zstd 帧的 BLOB；写入后不可原地修改 |
+| `timeline_content.refs` | `TEXT` | 是 | `NULL` | v62 起 `node` 行保存 `{"parent", "response_output"}` 链接 JSON，其它种类 `{}`；v62 之前的行永久为 `NULL`，读取回退 `body` |
+| `timeline_content.encoding` | `INTEGER` | 否 | `0` | v62 起 0 为正文 TEXT，1 为 zstd-3 压缩的 BLOB；地址按未压缩正文计算 |
 | `timeline_events.session_id` | `TEXT` | 否 | — | 联合主键第 1 列；与 `branch_id` 一起外键到 `timeline_branches` |
 | `timeline_events.branch_id` | `TEXT` | 否 | — | 联合主键第 2 列 |
 | `timeline_events.sequence` | `INTEGER` | 否 | — | 联合主键第 3 列，`CHECK(sequence > 0)`；物理行首事件的本分支序号 |

@@ -228,15 +228,21 @@ pub(super) fn closure(
         .prepare(
             "WITH RECURSIVE nodes(hash) AS ( \
                SELECT value FROM json_each(?2) \
-               UNION SELECT json_extract(c.body, '$.parent') FROM nodes \
+               UNION SELECT json_extract( \
+                 CASE WHEN c.refs IS NOT NULL THEN c.refs WHEN c.encoding = 0 THEN c.body END, \
+                 '$.parent') FROM nodes \
                  CROSS JOIN timeline_content c ON c.session_id = ?1 AND c.hash = nodes.hash \
-                 WHERE c.kind = 'node' AND json_valid(c.body) \
-                   AND json_type(c.body, '$.parent') = 'text') \
+                 WHERE c.kind = 'node' \
+                   AND json_valid(CASE WHEN c.refs IS NOT NULL THEN c.refs WHEN c.encoding = 0 THEN c.body END) \
+                   AND json_type(CASE WHEN c.refs IS NOT NULL THEN c.refs WHEN c.encoding = 0 THEN c.body END, '$.parent') = 'text') \
              SELECT hash, 'node' FROM nodes \
-             UNION SELECT json_extract(c.body, '$.response_output'), 'response-output' FROM nodes \
+             UNION SELECT json_extract( \
+                 CASE WHEN c.refs IS NOT NULL THEN c.refs WHEN c.encoding = 0 THEN c.body END, \
+                 '$.response_output'), 'response-output' FROM nodes \
                CROSS JOIN timeline_content c ON c.session_id = ?1 AND c.hash = nodes.hash \
-               WHERE c.kind = 'node' AND json_valid(c.body) \
-                 AND json_type(c.body, '$.response_output') = 'text'",
+               WHERE c.kind = 'node' \
+                 AND json_valid(CASE WHEN c.refs IS NOT NULL THEN c.refs WHEN c.encoding = 0 THEN c.body END) \
+                 AND json_type(CASE WHEN c.refs IS NOT NULL THEN c.refs WHEN c.encoding = 0 THEN c.body END, '$.response_output') = 'text'",
         )
         .map_err(error)?;
     let mut rows = statement
@@ -265,7 +271,7 @@ fn assert_held(
     let hashes: Vec<&str> = reachable.keys().map(String::as_str).collect();
     let mut statement = connection
         .prepare_cached(
-            "SELECT j.value, c.kind, c.body \
+            "SELECT j.value, c.kind, c.body, c.encoding \
              FROM json_each(?2) j \
              LEFT JOIN timeline_content c ON c.session_id = ?1 AND c.hash = j.value",
         )
@@ -276,12 +282,17 @@ fn assert_held(
         while let Some(row) = rows.next().map_err(error)? {
             let address: String = row.get(0).map_err(error)?;
             let kind: Option<String> = row.get(1).map_err(error)?;
-            let body: Option<String> = row.get(2).map_err(error)?;
-            let (Some(kind), Some(body)) = (kind, body) else {
+            let stored: Option<Vec<u8>> = match row.get_ref(2).map_err(error)? {
+                rusqlite::types::ValueRef::Null => None,
+                _ => Some(codec::content_body(row, 2).map_err(error)?),
+            };
+            let (Some(kind), Some(stored)) = (kind, stored) else {
                 return Err(error(format!(
                     "Session {session} names content {address}, which the store does not hold"
                 )));
             };
+            let encoding: i64 = row.get(3).map_err(error)?;
+            let body = codec::decode_content(&stored, encoding)?;
             let expected = reachable[&address];
             if kind != expected {
                 return Err(error(format!(

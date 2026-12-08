@@ -1,4 +1,7 @@
-use super::{codec::hash, sqlite::error};
+use super::{
+    codec::{self, hash},
+    sqlite::error,
+};
 use dim_agent_runtime::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -91,7 +94,6 @@ pub(super) fn encode(
             return Err(error("existing array has an invalid header"));
         }
     } else {
-        let mut content = connection.prepare_cached("INSERT OR IGNORE INTO timeline_content(session_id,hash,kind,body) VALUES(?1,?2,'array-element',?3)").map_err(error)?;
         let mut locator = connection.prepare_cached("INSERT OR IGNORE INTO timeline_array_elements(session_id,array_id,element_index,content_ref,array_length) VALUES(?1,?2,?3,?4,?5)").map_err(error)?;
         for (index, value) in values.iter().enumerate() {
             let index = u64::try_from(index).map_err(error)?;
@@ -102,9 +104,7 @@ pub(super) fn encode(
             };
             let body = serde_json::to_string(&element).map_err(error)?;
             let content_ref = hash("array-element", &body);
-            content
-                .execute(params![session, content_ref, body])
-                .map_err(error)?;
+            codec::insert_content(connection, session, &content_ref, "array-element", &body)?;
             locator
                 .execute(params![
                     session,

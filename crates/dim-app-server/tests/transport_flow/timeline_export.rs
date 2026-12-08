@@ -42,11 +42,22 @@ fn without_array_references(database: &Path) {
                 return;
             };
             let values = connection
-                .prepare("SELECT c.body FROM timeline_array_elements a JOIN timeline_content c ON c.session_id=a.session_id AND c.hash=a.content_ref WHERE a.session_id=?1 AND a.array_id=?2 ORDER BY a.element_index")
+                .prepare("SELECT c.body, c.encoding FROM timeline_array_elements a JOIN timeline_content c ON c.session_id=a.session_id AND c.hash=a.content_ref WHERE a.session_id=?1 AND a.array_id=?2 ORDER BY a.element_index")
                 .unwrap()
-                .query_map(rusqlite::params![session,array["id"].as_str().unwrap()], |row| row.get::<_,String>(0))
+                .query_map(rusqlite::params![session,array["id"].as_str().unwrap()], |row| {
+                    let body = match row.get_ref(0)? {
+                        rusqlite::types::ValueRef::Text(text) => text.to_vec(),
+                        rusqlite::types::ValueRef::Blob(blob) => blob.to_vec(),
+                        other => return Err(rusqlite::Error::InvalidColumnType(0, "body".into(), other.data_type())),
+                    };
+                    Ok((body, row.get::<_, i64>(1)?))
+                })
                 .unwrap()
-                .map(|body| serde_json::from_str::<Value>(&body.unwrap()).unwrap()["value"].clone())
+                .map(|row| {
+                    let (body, encoding) = row.unwrap();
+                    let body = content_encoding::decode(&body, encoding);
+                    serde_json::from_slice::<Value>(&body).unwrap()["value"].clone()
+                })
                 .collect::<Vec<_>>();
             assert_eq!(values.len() as u64, array["length"].as_u64().unwrap());
             wire["event"]["data"]["changes"] = json!(values);
@@ -632,6 +643,10 @@ async fn timeline_export_reads_a_live_product_home_and_its_copies() {
                 CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {version}));
                 INSERT INTO agent_store_format VALUES ({version});"));
             if version < 39 { without_array_references(&older); }
+            {
+                let connection = rusqlite::Connection::open(&older).unwrap();
+                content_encoding::without_content_encoding(&connection);
+            }
             if version < 31 {
                 without_switch_columns(&older);
             } else if version == 31 {

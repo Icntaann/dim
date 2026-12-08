@@ -1831,6 +1831,7 @@ async fn a_format_57_ended_line_is_named_by_its_prompt_after_upgrade() {
     server.join().await.unwrap();
 
     let connection = store.connection();
+    content_encoding::without_content_encoding(&connection);
     connection
         .execute_batch(
             "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
@@ -1915,6 +1916,7 @@ async fn a_format_57_directory_keeps_names_for_open_ended_and_copied_lines() {
     server.join().await.unwrap();
 
     let connection = store.connection();
+    content_encoding::without_content_encoding(&connection);
     connection
         .execute_batch(
             "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
@@ -2010,6 +2012,7 @@ async fn a_cold_restore_drops_legacy_rows_without_reading_their_creations() {
     // two creations below lose their opening, and both bodies are unreadable
     // before the first restart that settles them.
     let connection = store.connection();
+    content_encoding::without_content_encoding(&connection);
     connection
         .execute_batch(
             "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';

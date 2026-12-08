@@ -3330,14 +3330,9 @@ fn transaction<'a>(
                 error(failure)
             })?;
         let written = sessions.try_for_each(|(batches, prepared, default)| {
-            let mut insert = tx
-                .prepare_cached("INSERT OR IGNORE INTO timeline_content VALUES (?1, ?2, ?3, ?4)")
-                .map_err(error)?;
             let session = &batches[0].key.session_id;
             for row in &prepared.content {
-                insert
-                    .execute(params![session, row.hash, row.kind, row.body])
-                    .map_err(error)?;
+                codec::insert_content(&tx, session, &row.hash, row.kind, &row.body)?;
             }
             let mut outputs = BTreeMap::new();
             let mut tails = super::text::TextTails::default();
@@ -4360,8 +4355,8 @@ fn copy_fork_rows(
         let hashes = serde_json::to_string(hashes).map_err(error)?;
         chunk(connection, |tx| {
             tx.execute(
-                "INSERT INTO timeline_content (session_id, hash, kind, body) \
-                 SELECT ?2, hash, kind, body FROM timeline_content \
+                "INSERT INTO timeline_content (session_id, hash, kind, body, refs, encoding) \
+                 SELECT ?2, hash, kind, body, refs, encoding FROM timeline_content \
                  WHERE session_id=?1 AND hash IN (SELECT value FROM json_each(?3))",
                 params![source, fork, hashes],
             )
@@ -4392,6 +4387,7 @@ fn copy_fork_rows(
                     read_sequence(row, 0).map_err(error)?,
                     &row.get::<_, String>(2).map_err(error)?,
                     at,
+                    true,
                 )?;
                 let kind: String = row.get(1).map_err(error)?;
                 if output_row(&kind) {

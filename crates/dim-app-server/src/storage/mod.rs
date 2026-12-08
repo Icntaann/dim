@@ -55,7 +55,7 @@ pub use timeline::testing as timeline_testing;
 /// against it. Feature `testing` only.
 #[cfg(feature = "testing")]
 pub fn rebuild_text_index(connection: &rusqlite::Connection) -> dim_agent_runtime::Result<()> {
-    text::backfill(connection)
+    text::backfill(connection, true)
 }
 pub(crate) use timeline::RemovalError;
 pub use timeline::{

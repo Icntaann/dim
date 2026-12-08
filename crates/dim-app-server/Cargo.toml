@@ -55,6 +55,7 @@ tokio-postgres-rustls = "0.13"
 foldhash = "0.2"
 getrandom = "0.3"
 flate2 = "1.1"
+zstd = { version = "0.13", default-features = false }
 tar = { version = "0.4", default-features = false }
 # The Windows Node archives are zip files (runtime manager).
 zip = { version = "9.1", default-features = false, features = ["deflate"] }

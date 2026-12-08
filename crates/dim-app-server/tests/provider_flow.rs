@@ -11146,6 +11146,7 @@ async fn a_v25_seed_upgrades_to_the_fresh_bundle_record() {
                 rusqlite::params!["openai", v25.to_string()],
             )
             .unwrap();
+        super::content_encoding::without_content_encoding(&native);
         native
             .execute_batch(
                 "PRAGMA foreign_keys=OFF;

@@ -974,6 +974,8 @@ async fn offline_import_reopens_with_unchanged_native_consumers_and_preserves_co
         .unwrap()
         .execute_batch(
             "PRAGMA foreign_keys=OFF;
+             ALTER TABLE timeline_content DROP COLUMN encoding;
+             ALTER TABLE timeline_content DROP COLUMN refs;
              DROP INDEX session_catalog_by_workspace;
              DROP TABLE provider_name_keys;
              DROP TABLE provider_names;
