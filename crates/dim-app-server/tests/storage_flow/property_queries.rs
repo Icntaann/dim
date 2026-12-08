@@ -6,6 +6,105 @@ use dim_agent_runtime::{
 use serde_json::{Value, json};
 use std::num::NonZeroU64;
 
+/// Frozen v60 JSON decouples this query check from the current writer.
+#[tokio::test]
+async fn frozen_query_rows_keep_branch_order_and_the_legacy_output_default() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    let parent = vec![
+        record(
+            1,
+            EventKind::Extension(
+                ExtensionEvent::new("property", "value", json!({"label":"parent"})).unwrap(),
+            ),
+        ),
+        record(
+            2,
+            EventKind::BranchCreate(BranchCreateData {
+                at: BranchCreateAt::Sequence { sequence: 1 },
+                source: BranchSource::Host {
+                    operation_id: "make-child".into(),
+                },
+                branch: "child".into(),
+                prompt: "child".into(),
+                title: None,
+            }),
+        ),
+    ];
+    let child = vec![
+        text_with_id(1, "left", "child-1"),
+        text_with_id(2, "right", "child-2"),
+    ];
+    for (branch, records) in [("main", parent), ("child", child)] {
+        append(&store, key("properties", branch), records.clone())
+            .await
+            .unwrap();
+        memory
+            .append(
+                key("properties", branch),
+                records,
+                Box::new(|reply| reply.unwrap()),
+            )
+            .unwrap();
+    }
+    let physical = Connection::open(&database.0).unwrap();
+    for (branch, body) in [
+        (
+            "main",
+            r#"{"encoding":"event","record":{"event":{"id":"event-1","sequence":1,"create_at":1001,"tags":["stored"],"type":"property","name":"value","data":{"label":"parent"}},"trace":null,"refs":null,"batch_end":1}}"#,
+        ),
+        (
+            "child",
+            r#"{"turn_id":"turn","request_id":"request","started_at":1001,"records":[
+          {"event":{"id":"child-1","sequence":1,"create_at":1001,"tags":["stored"],"type":"step","name":"text","data":{"delta":"left"}},"refs":null,"batch_end":1},
+          {"event":{"id":"child-2","sequence":2,"create_at":1002,"tags":["stored"],"type":"step","name":"text","data":{"delta":"right"}},"refs":null,"batch_end":2}],"encoding":"output"}"#,
+        ),
+    ] {
+        assert_eq!(physical.execute("UPDATE timeline_events SET body=?1 WHERE session_id='properties' AND branch_id=?2 AND sequence=1", params![body, branch]).unwrap(), 1);
+    }
+    let mut chain = scope(2);
+    chain.key.branch_id = "child".into();
+    chain.segments[0].through = 1;
+    chain.segments.push(TimelineReadSegment {
+        branch_id: "child".into(),
+        from: 1,
+        through: 2,
+        stored_through: 2,
+        tail: vec![],
+    });
+    let mut query = fields(&["position", "data"]);
+    query.order_by = vec![QueryOrder {
+        key: QueryOrderKey::Position,
+        direction: TimelineQueryDirection::Descending,
+    }];
+    parity(&store, &memory, &chain, &query).await;
+    query.select = QuerySelect::Events;
+    parity(&store, &memory, &chain, &query).await;
+
+    // The old exact-position query accepted an output envelope without its tag.
+    assert_eq!(physical.execute("UPDATE timeline_events SET body=json_remove(body,'$.encoding') WHERE session_id='properties' AND branch_id='child' AND sequence=1", []).unwrap(), 1);
+    chain.segments.remove(0);
+    query.order_by.clear();
+    query.filter = Some(QueryFilter::In {
+        value: QueryOperand::Field {
+            path: "position.sequence".into(),
+        },
+        values: vec![json!(1), json!(2)],
+    });
+    parity(&store, &memory, &chain, &query).await;
+    drop(physical);
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn position_projection_returns_inline_and_packed_coordinates_without_a_second_body_query() {
     let database = Database::new();
@@ -97,6 +196,138 @@ async fn position_projection_returns_inline_and_packed_coordinates_without_a_sec
             .iter()
             .all(|statement| statement.stage != "selection")
     );
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn packed_output_query_reads_each_physical_row_once_and_restores_its_fields() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    let mut records = Vec::new();
+    for sequence in 1..=60u64 {
+        let mut item = text(
+            sequence,
+            &format!("chunk-{sequence:02}-{} ", "a".repeat(80)),
+        );
+        Arc::make_mut(&mut item.event).create_at = 1_000;
+        if sequence == 7 {
+            item.trace = Some(TimelineTrace {
+                event_id: item.event.id.clone(),
+                original: EventDraft::new(EventKind::Text(DeltaData {
+                    turn_id: "turn".into(),
+                    request_id: "request".into(),
+                    delta: "before".into(),
+                })),
+                steps: vec![TraceStep {
+                    handler: "transform".into(),
+                    result: Some(EventDraft::new(item.event.kind.clone())),
+                }],
+            });
+        }
+        records.push(item);
+    }
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|result| result.unwrap()),
+        )
+        .unwrap();
+    let positions = (1..=60).map(|sequence| json!(sequence)).collect::<Vec<_>>();
+    let selected_events_rows = |store: &SqliteTimelineStore| {
+        let statistics = store.take_query_statistics();
+        let rows = statistics
+            .iter()
+            .filter(|statement| statement.stage == "selected_events")
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1, "one event read per query: {statistics:?}");
+        rows[0].rows
+    };
+    let physical = Connection::open(&database.0).unwrap();
+    let covering = |sequence: u64| {
+        physical
+            .query_row(
+                "SELECT count(*) FROM timeline_events WHERE session_id='properties' \
+                 AND branch_id='main' AND sequence<=?1 AND last_sequence>=1",
+                params![sequence as i64],
+                |row| row.get::<_, i64>(0).map(|count| count as usize),
+            )
+            .unwrap()
+    };
+
+    let mut events_query = fields(&[]);
+    events_query.select = QuerySelect::Events;
+    events_query.filter = Some(QueryFilter::In {
+        value: QueryOperand::Field {
+            path: "position.sequence".into(),
+        },
+        values: positions.clone(),
+    });
+    store.record_query_statistics();
+    let actual = store
+        .query(&scope(60), &events_query, Some(&page(20)))
+        .await
+        .unwrap();
+    let expected = memory
+        .query(&scope(60), &events_query, Some(&page(20)))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&actual).unwrap(),
+        serde_json::to_value(&expected).unwrap()
+    );
+    assert_eq!(
+        selected_events_rows(&store),
+        covering(20),
+        "one row fetch covers each packed row in the page"
+    );
+
+    let mut data_query = fields(&["position.sequence", "data"]);
+    data_query.filter = Some(QueryFilter::In {
+        value: QueryOperand::Field {
+            path: "position.sequence".into(),
+        },
+        values: positions,
+    });
+    data_query.order_by = vec![QueryOrder {
+        key: QueryOrderKey::Position,
+        direction: TimelineQueryDirection::Descending,
+    }];
+    store.record_query_statistics();
+    let actual = store
+        .query(&scope(60), &data_query, Some(&page(60)))
+        .await
+        .unwrap();
+    let expected = memory
+        .query(&scope(60), &data_query, Some(&page(60)))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&actual).unwrap(),
+        serde_json::to_value(&expected).unwrap()
+    );
+    assert_eq!(
+        selected_events_rows(&store),
+        covering(60),
+        "one row fetch covers every selected packed position"
+    );
+    assert!(
+        covering(60) < 60,
+        "the fixture must pack several records per row"
+    );
+    drop(physical);
     store.close().await.unwrap();
     db.close().await.unwrap();
 }
@@ -565,10 +796,9 @@ async fn mixed_kind_identity_queries_seek_the_association_index() {
                         );
                         let stats = store.take_query_statistics();
                         assert!(
-                            stats
-                                .iter()
-                                .flat_map(|stat| &stat.plan)
-                                .any(|line| line.contains(index) && line.contains("<expr>=?")),
+                            stats.iter().flat_map(|stat| &stat.plan).any(|line| line
+                                .contains(index)
+                                && (line.contains("request_id=?") || line.contains("input_id=?"))),
                             "identity constraints must select the association, not just kind: {stats:?}"
                         );
                         measured.push(
@@ -722,6 +952,16 @@ async fn v37_text_upgrade_removes_opaque_documents_without_losing_query_candidat
             ),
             text(3, "streamword"),
             text(4, "suffix"),
+            record(
+                5,
+                EventKind::ModelOutputEnd(ModelOutputEndData {
+                    turn_id: "turn".into(),
+                    request_id: "request".into(),
+                    outcome: ModelOutputOutcome::Completed {
+                        finish_reason: FinishReason::EndTurn,
+                    },
+                }),
+            ),
         ],
     )
     .await
@@ -752,63 +992,31 @@ async fn v37_text_upgrade_removes_opaque_documents_without_losing_query_candidat
         .unwrap();
     assert_eq!(schema(&connection), schema_of(37));
     let facts = rows(&connection, "timeline_events");
-    let tails = rows(&connection, "timeline_text_tails");
-    let documents = rows(&connection, "timeline_text");
-    let docsize_schema: String = connection
-        .query_row(
-            "SELECT sql FROM sqlite_schema WHERE name='timeline_text_fts_docsize'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let docsizes = connection
-        .prepare("SELECT id,sz FROM timeline_text_fts_docsize")
-        .unwrap()
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    connection
-        .execute_batch("DROP TABLE timeline_text_fts_docsize")
-        .unwrap();
     drop(connection);
 
-    let error = match SqliteStorage::open(database.0.clone()) {
-        Ok(_) => panic!("the text cleanup must fail when its required FTS table is missing"),
-        Err(error) => error,
-    };
-    assert!(
-        error.to_string().contains("timeline_text_fts_docsize"),
-        "{error}"
-    );
-    let connection = Connection::open(&database.0).unwrap();
-    assert_eq!(marker(&connection), [37]);
-    assert_eq!(rows(&connection, "timeline_events"), facts);
-    assert_eq!(rows(&connection, "timeline_text"), documents);
-    connection.execute_batch(&docsize_schema).unwrap();
-    for (id, bytes) in docsizes {
-        connection
-            .execute(
-                "INSERT INTO timeline_text_fts_docsize(id,sz) VALUES(?1,?2)",
-                params![id, bytes],
-            )
-            .unwrap();
-    }
-    drop(connection);
-
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 37);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(37));
     let store = SqliteTimelineStore::new(db.clone());
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
     assert_eq!(rows(&connection, "timeline_events"), facts);
-    assert_eq!(rows(&connection, "timeline_text_tails"), tails);
     assert_eq!(
         connection
             .query_row(
-                "SELECT count(*) FROM timeline_text WHERE sequence=2",
+                "SELECT indexed_through FROM timeline_text_watermarks WHERE session_id='properties' AND branch_id='main'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM timeline_text WHERE first_sequence=2",
                 [],
                 |row| row.get::<_, i64>(0)
             )
@@ -818,22 +1026,12 @@ async fn v37_text_upgrade_removes_opaque_documents_without_losing_query_candidat
     assert_eq!(
         connection
             .query_row(
-                "SELECT count(*) FROM timeline_text_fts WHERE rowid=?1",
-                [opaque],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        connection
-            .query_row(
-                "SELECT count(*) FROM timeline_text WHERE property='data.delta'",
+                "SELECT count(*) FROM timeline_text WHERE property=1",
                 [],
                 |row| row.get::<_, i64>(0)
             )
             .unwrap(),
-        2
+        1
     );
     drop(connection);
     for (kinds, term, expected) in [
@@ -864,7 +1062,7 @@ async fn v37_text_upgrade_removes_opaque_documents_without_losing_query_candidat
             ],
         });
         let dim_agent_runtime::QueryOutput::Rows { rows } = store
-            .query(&scope(4), &query, Some(&page(8)))
+            .query(&scope(5), &query, Some(&page(8)))
             .await
             .unwrap()
             .result
@@ -887,7 +1085,6 @@ async fn v37_text_upgrade_removes_opaque_documents_without_losing_query_candidat
     drop(store);
     drop(db);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), None);
     db.close().await.unwrap();
 }
 
@@ -1653,8 +1850,8 @@ async fn submission_identity_queries_use_the_index_for_hits_and_misses() {
                     .flat_map(|s| &s.plan)
                     .any(|line| line.contains("SEARCH")
                         && line.contains("timeline_input_submissions")
-                        && line.contains("<expr>")),
-                "submission identity must constrain the expression index: {stats:?}"
+                        && line.contains("submission_id")),
+                "submission identity must constrain the hot-column index: {stats:?}"
             );
             assert!(
                 stats.iter().all(|s| s.full_scan_steps == 0),
@@ -1720,8 +1917,11 @@ async fn a_v34_submission_index_upgrade_preserves_duplicate_identities_and_reope
     assert_eq!(schema(&connection), schema_of(34));
     let original = rows(&connection, "timeline_events");
     drop(connection);
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 34);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(34));
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
@@ -1750,7 +1950,6 @@ async fn a_v34_submission_index_upgrade_preserves_duplicate_identities_and_reope
     store.close().await.unwrap();
     db.close().await.unwrap();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), None);
     db.close().await.unwrap();
 }
 
@@ -1777,6 +1976,7 @@ fn a_malformed_v34_input_rolls_back_the_submission_index_upgrade() {
     drop(connection);
     let bytes = std::fs::read(&database.0).unwrap();
     assert!(SqliteStorage::open(database.0.clone()).is_err());
+    assert!(dim_app_server::storage::migrate_store(database.0.clone()).is_err());
     assert_eq!(
         std::fs::read(&database.0).unwrap(),
         bytes,
@@ -1815,6 +2015,16 @@ async fn text_candidates_survive_output_merging_reopen_fork_and_session_deletion
     records.push(text(1001, "the UNIQUE"));
     records.push(text(1002, "NEEDLE is here"));
     records.push(text(1003, "uniqueneedle again\0afterzero 中文 İ"));
+    records.push(record(
+        1004,
+        EventKind::ModelOutputEnd(ModelOutputEndData {
+            turn_id: "turn".into(),
+            request_id: "request".into(),
+            outcome: ModelOutputOutcome::Completed {
+                finish_reason: FinishReason::EndTurn,
+            },
+        }),
+    ));
     append(&store, key("properties", "main"), records)
         .await
         .unwrap();
@@ -1838,7 +2048,7 @@ async fn text_candidates_survive_output_merging_reopen_fork_and_session_deletion
     };
     store.record_query_statistics();
     let reply = store
-        .query(&scope(1003), &query, Some(&page(16)))
+        .query(&scope(1004), &query, Some(&page(16)))
         .await
         .unwrap();
     let statistics = store.take_query_statistics();
@@ -1869,7 +2079,7 @@ async fn text_candidates_survive_output_merging_reopen_fork_and_session_deletion
     fragments.group_by.clear();
     fragments.pick = None;
     let dim_agent_runtime::QueryOutput::Rows { rows } = store
-        .query(&scope(1003), &fragments, Some(&page(16)))
+        .query(&scope(1004), &fragments, Some(&page(16)))
         .await
         .unwrap()
         .result
@@ -1883,7 +2093,7 @@ async fn text_candidates_survive_output_merging_reopen_fork_and_session_deletion
     );
     fragments.select = QuerySelect::Count;
     let dim_agent_runtime::QueryOutput::Count { count } = store
-        .query(&scope(1003), &fragments, None)
+        .query(&scope(1004), &fragments, None)
         .await
         .unwrap()
         .result
@@ -1903,20 +2113,20 @@ async fn text_candidates_survive_output_merging_reopen_fork_and_session_deletion
         ],
     });
     let dim_agent_runtime::QueryOutput::Rows { rows } = store
-        .query(&scope(1003), &single, Some(&page(16)))
+        .query(&scope(1004), &single, Some(&page(16)))
         .await
         .unwrap()
         .result
     else {
-        panic!("one matching logical fragment");
+        panic!("closed-output data candidates");
     };
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 3);
     for (select, expected) in [
-        (QuerySelect::Count, json!({"kind":"count","count":1})),
+        (QuerySelect::Count, json!({"kind":"count","count":3})),
         (QuerySelect::Exists, json!({"kind":"exists","exists":true})),
     ] {
         single.select = select;
-        let reply = store.query(&scope(1003), &single, None).await.unwrap();
+        let reply = store.query(&scope(1004), &single, None).await.unwrap();
         assert_eq!(serde_json::to_value(reply.result).unwrap(), expected);
     }
     for term in ["中文", "İ", "again\0afterzero", "un", "afterzero"] {
@@ -1929,7 +2139,7 @@ async fn text_candidates_survive_output_merging_reopen_fork_and_session_deletion
         };
         *terms = vec![term.into()];
         let dim_agent_runtime::QueryOutput::Rows { rows } = store
-            .query(&scope(1003), &fallback, Some(&page(16)))
+            .query(&scope(1004), &fallback, Some(&page(16)))
             .await
             .unwrap()
             .result
@@ -1951,7 +2161,7 @@ async fn text_candidates_survive_output_merging_reopen_fork_and_session_deletion
     };
     *terms = vec!["absentwordxyz".into()];
     let dim_agent_runtime::QueryOutput::Rows { rows } = store
-        .query(&scope(1003), &missing, Some(&page(16)))
+        .query(&scope(1004), &missing, Some(&page(16)))
         .await
         .unwrap()
         .result
@@ -1968,10 +2178,10 @@ async fn text_candidates_survive_output_merging_reopen_fork_and_session_deletion
         .unwrap()
         .unwrap();
     store
-        .fork_session("properties", "copy", 1003, &config)
+        .fork_session("properties", "copy", 1004, &config)
         .await
         .unwrap();
-    let mut copied = scope(1004);
+    let mut copied = scope(1005);
     copied.key.session_id = "copy".into();
     let dim_agent_runtime::QueryOutput::Rows { rows } = store
         .query(&copied, &query, Some(&page(16)))
@@ -2006,15 +2216,17 @@ async fn text_candidates_survive_output_merging_reopen_fork_and_session_deletion
     without_automation_origin(&connection);
     connection.execute_batch("DROP TABLE timeline_array_elements; DROP TABLE timeline_member_roots; DROP TABLE timeline_member_origins; DROP TABLE timeline_member_terminals; DROP TABLE timeline_member_nodes; DROP INDEX timeline_events_requests; DROP INDEX timeline_events_inputs; DROP INDEX timeline_events_users; DROP TRIGGER timeline_text_delete; DROP TABLE timeline_text; DROP TABLE timeline_text_fts; DROP TABLE timeline_text_tails; DROP TABLE session_owners; CREATE TABLE session_owners(session_id TEXT PRIMARY KEY REFERENCES agent_sessions(session_id), agent_id TEXT NOT NULL REFERENCES agents(agent_id), protocol_version INTEGER NOT NULL CHECK(protocol_version IN (1, 2, 3))); CREATE INDEX session_owners_by_agent ON session_owners(agent_id, protocol_version, session_id); DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 35)); INSERT INTO agent_store_format VALUES(35);").unwrap();
     drop(connection);
-    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(
-        db.upgraded_from(),
-        Some(35),
-        "the index is backfilled in the format upgrade"
+        migrated.from, 35,
+        "the index is backfilled in the format migration"
     );
+    assert_eq!(migrated.to, STORE_FORMAT);
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
     let dim_agent_runtime::QueryOutput::Rows { rows } = store
-        .query(&scope(1003), &query, Some(&page(16)))
+        .query(&scope(1004), &query, Some(&page(16)))
         .await
         .unwrap()
         .result
@@ -2043,6 +2255,7 @@ fn a_malformed_v35_row_rolls_back_text_index_creation_and_backfill() {
     let original = rows(&connection, "timeline_events");
     drop(connection);
     assert!(SqliteStorage::open(database.0.clone()).is_err());
+    assert!(dim_app_server::storage::migrate_store(database.0.clone()).is_err());
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(schema(&connection), schema_of(35));
     assert_eq!(marker(&connection), [35]);
@@ -2595,7 +2808,7 @@ async fn input_anti_joins_seek_the_full_identity_index_as_history_grows() {
             stats
                 .iter()
                 .flat_map(|statement| &statement.plan)
-                .any(|line| line.contains("timeline_events_inputs") && line.contains("<expr>=?")),
+                .any(|line| line.contains("timeline_events_inputs") && line.contains("input_id=?")),
             "a prefix-only index lookup still scans every terminal: {stats:?}"
         );
         costs.push(
@@ -2792,7 +3005,7 @@ async fn mixed_recall_relations_page_inputs_outputs_and_tools_without_rebuilding
             .unwrap();
         let mut records = Vec::new();
         for n in 0..size {
-            let at = 1 + n * 7;
+            let at = 1 + n * 8;
             let request = format!("request-{n}");
             let turn = format!("turn-{n}");
             records.extend([
@@ -2844,6 +3057,16 @@ async fn mixed_recall_relations_page_inputs_outputs_and_tools_without_rebuilding
                 ),
                 record(
                     at + 6,
+                    EventKind::ModelOutputEnd(ModelOutputEndData {
+                        turn_id: turn.clone(),
+                        request_id: request.clone(),
+                        outcome: ModelOutputOutcome::Completed {
+                            finish_reason: FinishReason::ToolUse,
+                        },
+                    }),
+                ),
+                record(
+                    at + 7,
                     EventKind::ToolResult(ToolResultData {
                         turn_id: turn,
                         request_id: request,
@@ -2937,7 +3160,7 @@ async fn mixed_recall_relations_page_inputs_outputs_and_tools_without_rebuilding
             loop {
                 store.record_query_statistics();
                 let result = store
-                    .query(&scope(size * 7), &query, Some(&p))
+                    .query(&scope(size * 8), &query, Some(&p))
                     .await
                     .unwrap();
                 let stats = store.take_query_statistics();
@@ -3945,13 +4168,52 @@ async fn coalesced_same_round_output_deltas_preserve_splits_identities_tails_and
         assert_eq!(event.sequence, (idx + 1) as u64);
     }
 
+    append(
+        &store,
+        key("coalesce", "main"),
+        vec![record(
+            61,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn-1".into(),
+                request_id: "req-1".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        )],
+    )
+    .await
+    .unwrap();
+    let mut tail_query = fields(&["position.sequence"]);
+    tail_query.filter = Some(QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("step/text")),
+            QueryFilter::TextCandidate {
+                field: "data.delta".into(),
+                partition_by: vec!["kind".into(), "data.request_id".into()],
+                terms: vec!["结尾marker".into()],
+            },
+        ],
+    });
+    let mut closed_scope = scope(61);
+    closed_scope.key = key("coalesce", "main");
+    let dim_agent_runtime::QueryOutput::Rows { rows } = store
+        .query(&closed_scope, &tail_query, Some(&page(100)))
+        .await
+        .unwrap()
+        .result
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(rows.len(), 60);
+
     store.close().await.unwrap();
     db.close().await.unwrap();
 
     let connection = Connection::open(&database.0).unwrap();
     let physical_rows: i64 = connection
         .query_row(
-            "SELECT count(*) FROM timeline_events WHERE session_id='coalesce'",
+            "SELECT count(*) FROM timeline_events WHERE session_id='coalesce' AND kind='step/text'",
             [],
             |row| row.get(0),
         )
@@ -3968,15 +4230,22 @@ async fn coalesced_same_round_output_deltas_preserve_splits_identities_tails_and
         )
         .unwrap();
     assert_eq!(output_ids, 60);
-    let tail: String = connection
+    let watermark: i64 = connection
         .query_row(
-            "SELECT tail FROM timeline_text_tails WHERE session_id='coalesce' AND branch_id='main' AND request_id='req-1'",
+            "SELECT indexed_through FROM timeline_text_watermarks WHERE session_id='coalesce' AND branch_id='main'",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(tail.chars().count(), 199);
-    assert!(tail.ends_with("结尾marker"));
+    assert_eq!(watermark, 61);
+    let text_docs: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM timeline_text WHERE session_id='coalesce' AND branch_id='main'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(text_docs, 3);
 }
 
 #[tokio::test]

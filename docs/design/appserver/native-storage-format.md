@@ -1,15 +1,28 @@
 # Rust 会话存储格式
 
-## #2404 v62：大内容行压缩（`refs`、`encoding`）
+## #2403 #2402 v62：热列索引、二进制 UUID/哈希紧凑编码、水位驱动 FTS 与离线写新库迁移
 
-v62 是格式决定 `(61, &[])`：启动准入事务只执行 `ALTER TABLE timeline_content ADD COLUMN refs TEXT;` 与 `ALTER TABLE timeline_content ADD COLUMN encoding INTEGER NOT NULL DEFAULT 0;`，并重写 `agent_store_format` 那一行。不建表、不重建 FTS、不改写任何已有行：v62 之前的行永久保持 `refs IS NULL`、`encoding = 0`，按原文读取。
+v62 是包 ⑥ 模型 2 的**离线写新库迁移**格式（对应 [SQLite Timeline 存储格式演进设计（包 ⑥）](sqlite-timeline-format-evolution.md) §§4.1–4.5、6.1–6.3、8.2）：不再在 daemon 启动事务里原地升级 `v13..=v61` 库，而是在启动准入时拒开旧库并指引用户通过 `dimcode daemon migrate [--database PATH]`（底层 `dim-app-server --migrate --database PATH`）离线写新库迁移。
 
-- **写入**：`timeline_content.body` 超过 1024 字节（与 `RESPONSE_OUTPUT_THRESHOLD` 相同）时用 zstd level 3 压缩，只有压缩结果更短才存 `encoding = 1` 的 BLOB，否则存 `encoding = 0` 的 TEXT。阈值是固定常量，不读环境变量。`hash` 仍按未压缩 UTF-8 计算 `SHA-256(kind || NUL || body)`，内容地址、事件引用与去重语义不变。
-- **链接列**：`refs` 保存 `node` 行的 `{"parent": ..., "response_output": ...}`，其它种类写 `{}`；`reclaim` 的递归闭包与 fork 的节点遍历用它跟随父链与 `response_output`，旧行（`refs IS NULL`）回退读 `body`，所以可达性判断不需要解压。只有请求还原、点读、导出、FTS 重建与 `--import-postgres` 才解压正文；解压后仍校验 kind 与摘要。未知 `encoding`、截断或篡改的 zstd 帧、解压超过 16 MiB、摘要或 kind 不符都报 `AgentError::Storage`，`vacuum_store` 在删除任何行之前拒绝。
-- **升级顺序**：两列在任何升级步骤之前加入（v50 的图像转换会解码内容行），之后各步骤看到的表形状已是 v62；旧库已有行只取默认值，不改写。
-- **兼容**：导出信封仍为 v1，头部写 `store_format: 62`；`--import-postgres` 只读支持 v57–v62，PostgreSQL 物理格式不变，降级是单向的。v61 及更早的 daemon 在准入时拒绝 v62 标记、写 `.startup` 诊断并保留原库。
+- **热列与旧 JSON 表达式索引替换（§4.1）**：
+  - `timeline_events` 显式持有 `batch_end INTEGER NOT NULL CHECK (batch_end >= last_sequence)` 以及 13 个热列：`request_id BLOB`、`turn_id BLOB`、`input_id BLOB`、`submission_id BLOB`、`scope_kind TEXT`、`scope_timeline TEXT`、`scope_id TEXT`、`scope_status TEXT`、`epoch TEXT`、`source_branch INTEGER`、`source_sequence INTEGER`、`branch_interrupt INTEGER NOT NULL DEFAULT 0 CHECK (branch_interrupt IN (0, 1))`、`has_user INTEGER NOT NULL DEFAULT 0 CHECK (has_user IN (0, 1))`。
+  - 以 8 个带局部谓词的强类型列索引替换 v61 剩余的 8 个 JSON 表达式索引（`timeline_events_branch_interrupts`、`timeline_events_requests`、`timeline_events_inputs`、`timeline_events_users`、`timeline_input_submissions`、`timeline_events_turns`、`timeline_events_scopes`、`timeline_events_source_positions`）；此前已由 v61（`#2400` A4）退役的 4 条无读者索引（`timeline_tool_use_starts`、`timeline_events_positions`、`timeline_history_anchors`、`timeline_policy_turns`）继续保持退役，v62 `sqlite_master` 不再包含任何 `json_extract(` / `json_type(` 表达式索引。
+- **二进制事件 ID 与关联列紧凑编码（§4.2）**：
+  - `timeline_events`、`timeline_output_ids`、`timeline_snapshots` 改用 `(uuid_id INTEGER NOT NULL CHECK (uuid_id IN (0, 1)), event_id BLOB)` 编码事件 ID：规范小写 36 字符 UUID（v4/v7）以 `uuid_id = 1` 存 16 字节 `BLOB`（`CHECK (uuid_id = 0 OR length(event_id) = 16)`）；非规范 UUID 拼写（如大写或花括号）与历史非 UUID ID 以 `uuid_id = 0` 原样存 UTF-8 字节，读取与导出逐字符无损往返。`timeline_events_by_id` 索引列为 `(session_id, uuid_id, event_id) WHERE event_id IS NOT NULL`；`timeline_output_ids` 主键为 `(session_id, uuid_id, event_id)`；`latest_snapshot` 按 `(session_id, branch_id, sequence, uuid_id, event_id)` 列头命中。
+  - `request_id`、`turn_id`、`input_id`、`submission_id` 采用 1 字节标签紧凑 `BLOB` 编码：`0x01 || 16B UUID`（规范 UUID）或 `0x00 || raw UTF-8`（其余字符串），兼顾紧凑索引与无损比较。`session_id`、`branch_id`、`kind` 继续保持 `TEXT`（不引入整数代理键）。
+- **二进制 SHA-256 内容哈希（§4.3）**：
+  - `timeline_content.hash` 与 `timeline_array_elements.{array_id, content_ref}` 改为 `BLOB NOT NULL CHECK (length(...) = 32)`，存储 32 字节原始 SHA-256 摘要；wire JSON（`refs.*`、`WireEvent.response_output`、`WireEvent.changes.id` 等）仍维持 64 字符小写十六进制。
+- **水位驱动 FTS 重构（#2402，§6.1–6.3）**：
+  - 保留成员索引（`timeline_member_*`）；**移除 `timeline_text_tails`**，新增 `timeline_text_watermarks (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, indexed_through INTEGER NOT NULL CHECK (indexed_through >= 0), PRIMARY KEY (session_id, branch_id))`（不加到 `timeline_branches` 的外键，确保两阶段删除中断态不触发 `PRAGMA foreign_key_check` 违规）。
+  - 精简 `timeline_text` 为 `(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, branch_id TEXT NOT NULL, first_sequence INTEGER NOT NULL, last_sequence INTEGER NOT NULL, property INTEGER NOT NULL CHECK (property IN (0, 1)), partition_key BLOB NOT NULL)`，配合索引 `timeline_text_partition(session_id, branch_id, property, partition_key, first_sequence)`：`property = 0` 表示事件 `data`，`property = 1` 表示按闭合输出单元合并建 doc 的 `data.delta`；`partition_key` 复用标签编码（无 `request_id` 的单事件分区以 `0x02 || sequence.to_be_bytes()` 编码）。
+  - 流式输出（`step/text`、`step/thinking`）提交轮不再写 FTS；非输出提交触发按分支水位 `W_closed` 补建（单次默认有界 `<= 256` 逻辑序号，单个超过 256 片段的闭合输出仍可完整闭合，批内新增非输出行立即入索引）；`fork` 只播种 `indexed_through = 0` 不重建 FTS。
+  - 查询侧对 `sequence > W_eff`（`W_eff = COALESCE(indexed_through, 0)`）及内存 `tail` 无条件放行，并在按 `request_id` 分区的顶层与相关 `EXISTS`（`inline_text`）路径中补齐同一 `request_id` 位于 `<= W_eff` 的其余成员，维持 `TextCandidate` 超集合同且对复用 `request_id` 的跨输出查询无假阴性。
+- **准入拒绝、离线迁移与兼容（§8.2）**：
+  - `SqliteStorage::open` 打开 `v13..=v61` 库时**不修改原库**，返回迁移错误并写 `<database>.startup`（`Store format: v<from>`，指引执行 `dimcode daemon migrate [--database PATH]`）；更高版本或损坏结构仍按既有规则拒开。
+  - `dimcode daemon migrate [--database PATH]` 持维护锁在同目录临时文件 `<database>.migrate-staging` 上构建 v62 库（必要时先对源库副本跑 v13–v61 遗留步骤），全量校验表/索引/行数/内容可达性与 `PRAGMA integrity_check` 后，备份原库至 `<database>.v<from>.bak`（含 `-wal` 若存在）并持久化 `<database>.migrate-commit` 切换日志，先清理旧 `-wal`/`-shm` 再原子安装新库并校验；切入前失败自动清理暂存文件并保证原库逐字节完好，切入期间任意中断点（含旧 WAL 残留或 Windows 双 rename 间隔）下启动准入拒开并指引重试 `dimcode daemon migrate` 完成幂等恢复；对已是 v62 的库幂等返回。
+  - 旧 daemon（v61 及更早）拒开 v62；降级单向。只读导出信封仍为 v1（头部 `store_format: 62`），支持 v13–v62；`--import-postgres` 只读支持 v57–v62，PostgreSQL 物理格式继续独立演进。
 
-**验证。** `storage_flow` 核对六种顶层 kind 的超阈值行以压缩 BLOB 存储且读回与 `MemoryTimelineStore` 一致、1024/1025 字节边界、压缩不更短时保留 TEXT、v61 库原地升级零改写与新旧混合父链在分页/`through`/fork/vacuum 后不断链、损坏行被点读/导出/vacuum 拒绝且不删行；`transport_flow`、`session_files_flow`、`migration_flow` 与 `postgres_import` 的旧格式夹具核对 v13–v61 副本仍被识别与导入；导出、备份恢复与 PostgreSQL 导入往返一致。
+**验证。** `storage_flow::v62_format_evolution` 与 `cli_tui_flow::daemon_migrate_migrates_an_offline_store` 核对无损往返、8 个热列索引命中与旧表达式索引移除、水位边界/分区完备性/有界补建/两阶段删除、离线迁移故障注入回滚、真实检查点命中与备份恢复闭环；`transport_flow::timeline_export` 与 `postgres_import` 同步验收 v62。
 
 ## #2400 v61：退役四条无读者的读取索引
 
@@ -492,9 +505,9 @@ Cannot open native store <path>.
 
 fork 与 Session 删除各用一条复制连接，按 256 个逻辑序号（内容按 1024 个哈希）分块提交，每块之间让写入轮取得写锁。复制连接与写连接一样在 macOS 上设置 `fullfsync`。fork 的中间块以 `synchronous=NORMAL` 提交，最后插入 `agent_sessions` 的事务以 `FULL` 提交：它的 fsync（macOS 上为 F_FULLFSYNC）覆盖此前写入 WAL 的全部帧，中断只留下不可达的行，不会出现可见但不完整的 Session。删除先在一个 `FULL` 事务中移除使 Session 可见的行（文件与输出归属、授权、标题、目录、owner、session 与分支），再以 `NORMAL` 分块删除事件、快照和内容；中断只留下不可达的行，重试同一 id 即可清除。两者都不改变持久化格式。
 
-删除 Session 只释放库内页，数据库文件本身不缩小。维护入口是 `dimcode daemon vacuum [--database PATH]`：守护进程未运行时它取同一把维护锁，校验当前格式的精确结构，删除没有任何存储引用到达的 `node`/`message` 内容行，再执行 `VACUUM`，打印操作前后数据库与 WAL 的字节数之和，以及删除的行数与这些行正文的字节数。这两组数字不互相推断：删除只把行的页还给库内空闲列表，只有 `VACUUM` 重写整个库才把页还给文件系统。
+删除 Session 只释放库内页，数据库文件本身不缩小。离线维护入口包括 `dimcode daemon vacuum [--database PATH]` 与 `dimcode daemon migrate [--database PATH]`：守护进程未运行时它们取同一把维护锁。`migrate` 负责将 `v13..=v61` 遗留库离线写新库迁移到当前格式（校验通过后保留 `<database>.v<from>.bak` 备份再原子替换，已在当前格式时幂等返回）。`vacuum` 校验当前格式的精确结构，删除没有任何存储引用到达的候选内容行（v60 起涵盖 `'node'`、`'message'`、`'tools'`、`'system'`、`'capability-snapshot'`、`'response-output'`，不含 `'array-element'`），再执行 `VACUUM`，打印操作前后数据库与 WAL 的字节数之和，以及删除的行数与这些行正文的字节数。这两组数字不互相推断：删除只把行的页还给库内空闲列表，只有 `VACUUM` 重写整个库才把页还给文件系统。
 
-可达性按 Session 计算，边只有两种：事件行的 `record`、`trace.original`、`trace.steps[].result` 与输出行的 `refs`（`list`、`messages`、`tools`、`system`）指向的内容地址，以及 `node` 行正文的 `parent` 指向前一条消息的节点。恢复快照不持有内容地址，不参与可达性；`array-element` 行由定位行引用，不在删除范围；其余 kind 留给引入它们的所有者。
+可达性按 Session 由统一入口计算，边包括：事件行的 `record`、`trace.original`、`trace.steps[].result` 与输出行的 `refs`（`list`、`messages`、`tools`、`system`、`capability_snapshot`）、顶层 `response_output` 引用、数组定位器 `changes`（`timeline_array_elements` 指向的 `'array-element'` 行），以及 `'node'` 行正文的 `parent` 与 `response_output` 递归闭包。恢复快照不持有内容地址，不参与可达性；`'array-element'` 行由定位行引用，不在离线删除范围；其余 kind 留给引入它们的所有者。
 
 命令先读完整个库、再删除：任一 Session 的行指向库中不存在的内容时，整次运行在删除任何一行之前失败，不删除任何东西，因此损坏的库不会缩成一个看起来健康的小库。删除按 Session 各自一个事务提交，运行在两次提交之间中断时，已完成的 Session 保持已修复，其余一律保持原样，下一次运行接着完成。没有引用的行不会再被引用，重复执行只在第一次有删除。守护进程持锁时该命令拒绝执行，也不升级或创建库；`VACUUM` 需要约等于库大小的临时空间。若随后 `VACUUM` 失败，已提交的删除仍然保留：结果行（大小前后、删除的行数与正文字节数）只在整次成功时打印，失败原因从错误输出给出；删除只涉及没有引用可达的行，没有守护进程写入时它们不会重新变得可达，排除失败原因后重跑同一命令是安全的，重跑不会多删，只重新预检并再次 `VACUUM`。
 
@@ -544,9 +557,7 @@ fork 与 Session 删除各用一条复制连接，按 256 个逻辑序号（内�
 | `timeline_content.session_id` | `TEXT` | 否 | — | 联合主键第 1 列；外键到 `agent_sessions(session_id)` |
 | `timeline_content.hash` | `TEXT` | 否 | — | 联合主键第 2 列；同 Session 内内容地址 |
 | `timeline_content.kind` | `TEXT` | 否 | — | `node`、`tools` 或 `system`，以及 v16 写入的 `message`；v1 无 SQL 枚举 `CHECK`，读取时校验 |
-| `timeline_content.body` | `TEXT` | 否 | — | 对应类型的完整 JSON 正文；`encoding = 1` 时存 zstd 帧的 BLOB；写入后不可原地修改 |
-| `timeline_content.refs` | `TEXT` | 是 | `NULL` | v62 起 `node` 行保存 `{"parent", "response_output"}` 链接 JSON，其它种类 `{}`；v62 之前的行永久为 `NULL`，读取回退 `body` |
-| `timeline_content.encoding` | `INTEGER` | 否 | `0` | v62 起 0 为正文 TEXT，1 为 zstd-3 压缩的 BLOB；地址按未压缩正文计算 |
+| `timeline_content.body` | `TEXT` | 否 | — | 对应类型的完整 JSON 正文；写入后不可原地修改 |
 | `timeline_events.session_id` | `TEXT` | 否 | — | 联合主键第 1 列；与 `branch_id` 一起外键到 `timeline_branches` |
 | `timeline_events.branch_id` | `TEXT` | 否 | — | 联合主键第 2 列 |
 | `timeline_events.sequence` | `INTEGER` | 否 | — | 联合主键第 3 列，`CHECK(sequence > 0)`；物理行首事件的本分支序号 |
@@ -1179,7 +1190,7 @@ from **v42** to **v43** for InputQueue's
 | v1 唯一 `agents_default_unique` | `(is_default) WHERE is_default = 1` | 至多一个默认 Agent；不保证其存在 |
 | v27 `agents_by_owner` | `(owner_session_id)` | 删除 owner 时定位它拥有的 Agent；启动时找出无成员或失去 owner 的私有 Agent |
 | v27 `agent_sessions_by_leader` | `(leader_session_id)` | 装载时重建 Team 关系 |
-| 派生（不占格式号）`timeline_events_by_kind` | `(session_id, branch_id, kind, sequence, event_id)` | 按 kind 的事件查询与它的事件 id（[ADR 019](../../adr/019-event-query.md) D4）；v61 退役 `timeline_history_anchors` 与 `timeline_policy_turns` 后，最新回合边界与回合提示输入的读取按同一前缀走这条索引 |
+| 派生（不占格式号）`timeline_events_by_kind` | `(session_id, branch_id, kind, sequence, uuid_id, event_id)` | 按 kind 的事件查询与它的事件 id（[ADR 019](../../adr/019-event-query.md) D4）；v61 退役 `timeline_history_anchors` 与 `timeline_policy_turns` 后，最新回合边界与回合提示输入的读取按同一前缀走这条索引 |
 | v12 主键 `timeline_snapshots` | `(session_id, branch_id, interpreter, sequence)` | 兼容 interpreter，`sequence<=through ORDER BY sequence DESC LIMIT 1`；连接事件锚点 |
 | v15 主键 `session_files` | `(file_id)` | put 的两次事务与放弃、清扫按文件定点更新和删除 |
 | v15 主键 `session_file_owners` | `(session_id, file_id)` | put 写入 owner；fork 复制、删除和创建回滚按 Session 读取和删除 |
@@ -1199,17 +1210,21 @@ from **v42** to **v43** for InputQueue's
 
 以下索引已与表结构一起创建，供目录过滤、事件分页和跨页 ToolCall 读取使用。事件 ID 索引非唯一，恢复时逐事件查重并核对索引值。
 
-| 索引 | 精确列序/条件 | 查询 |
+| 索引 | 精确列序/条件（v62） | 查询 |
 | --- | --- | --- |
 | `session_owners_by_agent` | `(agent_id, protocol_version, session_id)` | 按 Agent 和协议过滤目录 |
-| `timeline_events_by_id` | `(session_id, event_id) WHERE event_id IS NOT NULL`，非唯一 | 按事件 ID 查找跨页 ToolCall |
-| `timeline_input_submissions` | `(session_id, branch_id, json_extract(body, '$.record.event.data.submission_id'), sequence) WHERE kind = 'input/message'`，非唯一 | 按提交标识定位输入；属于 v35 精确 schema，不属于启动时补建的派生索引 |
-| `timeline_events_requests` | `(session_id, branch_id, kind, coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')), sequence)`；WHERE 为该 coalesce 表达式 IS NOT NULL | 请求标识等值定位，兼容 inline 与 output 行 |
-| `timeline_events_inputs` | `(session_id, branch_id, kind, json_extract(body,'$.record.event.data.input_id'), sequence)`；WHERE 为该 json_extract 表达式 IS NOT NULL | 输入采纳、删除、应用和撤回关联 |
-| `timeline_events_users` | `(session_id, branch_id, kind, json_type(body,'$.record.event.data.user'), sequence)`；WHERE 为该 json_type 表达式 IS NOT NULL | 用户输入存在性筛选与计数 |
-| `timeline_events_context` | `(session_id, branch_id, sequence) WHERE context_render = 1 OR context_state = 1` | 只取渲染器或 checkpoint 折叠消费的行（v32；v31 的两个部分索引各取其一） |
+| `timeline_events_by_id` | `(session_id, uuid_id, event_id) WHERE event_id IS NOT NULL`，非唯一 | 按事件 ID（16 字节规范 UUID 或原始 UTF-8 BLOB）查找事件与跨页 ToolCall |
+| `timeline_events_branch_interrupts` | `(session_id, branch_id, sequence) WHERE branch_interrupt = 1` | 分支中断定位（替换 v61 的 `stop/interrupt` JSON 表达式索引） |
+| `timeline_input_submissions` | `(session_id, branch_id, submission_id, sequence) WHERE kind = 'input/message' AND submission_id IS NOT NULL`，非唯一 | 按提交标识定位输入（1 字节标签紧凑 BLOB） |
+| `timeline_events_requests` | `(session_id, branch_id, kind, request_id, sequence) WHERE request_id IS NOT NULL` | 请求标识等值定位，兼容 inline 与 output 行（1 字节标签紧凑 BLOB） |
+| `timeline_events_inputs` | `(session_id, branch_id, kind, input_id, sequence) WHERE input_id IS NOT NULL` | 输入采纳、删除、应用和撤回关联（1 字节标签紧凑 BLOB） |
+| `timeline_events_users` | `(session_id, branch_id, kind, sequence) WHERE has_user = 1` | 用户输入存在性筛选与计数（含显式 JSON `null`） |
+| `timeline_events_turns` | `(session_id, branch_id, kind, turn_id, sequence) WHERE turn_id IS NOT NULL` | 指定回合边界定位（1 字节标签紧凑 BLOB） |
+| `timeline_events_scopes` | `(session_id, branch_id, kind, scope_kind, scope_timeline, scope_id, scope_status, sequence) WHERE kind = 'context/scope'` | 指定完整 `context/scope` 边界定位 |
+| `timeline_events_source_positions` | `(session_id, branch_id, kind, epoch, source_branch, source_sequence, sequence) WHERE kind = 'context-usage/recovered'` | Usage 累计值按源位置倒序查找前驱 |
+| `timeline_events_context` | `(session_id, branch_id, sequence) WHERE context_render = 1 OR context_state = 1` | 只取渲染器或 checkpoint 折叠消费的行（v32） |
 
-v31 起的策略定位索引 `timeline_events_positions` 与跨页 ToolCall 的 `timeline_tool_use_starts` 都没有读者，由 v61 的格式步退役（[#2400 v61](#2400-v61退役四条无读者的读取索引)），索引表中不再列出。
+v31 起的策略定位索引 `timeline_events_positions` 与跨页 ToolCall 的 `timeline_tool_use_starts` 都没有读者，已由 v61 的格式步退役（[#2400 v61](#2400-v61退役四条无读者的读取索引)），索引表中不再列出；v13–v61 遗留库的旧 JSON 表达式索引定义仍保留在格式识别表中，供只读导出与离线迁移校验。
 
 正向页的 `after` 与 `through` 须为批次边界。事件查询的起点是事件序号，落在合并行内部时从覆盖它的物理行开始读、再按序号过滤，且页按事件数截断、不与原子批次对齐（[插件契约 §5.4](../plugin-contract.md#54-the-event-query)），见 [读取边界](../context-read-and-compaction.md#4-读取边界)。区间查询先按主键定位起点之前或等于起点的最后一条物理行，以其 `sequence` 为下界、区间终点为上界，按 `sequence` 读取；没有前驱行时以下界起点读取，并以 `last_sequence >= 起点` 排除不相交的前驱行。合并行覆盖页起点时完整解码，再按内部 sequence 过滤；反向页须纳入 `sequence < before <= last_sequence` 的跨界行，并停在原子批次边界。正向读取按 256 个逻辑序号分段，每段结束释放读连接；恢复不扫描历史；请求列表的遍历每加载至多 256 个节点也释放一次，下一次持有从中断处继续。单条物理行完整解码，允许超过通常页大小。流程测试用 `EXPLAIN QUERY PLAN` 核对正向读取主键的上下界；`timeline_acceptance paged-reads` 测量长历史读/恢复与并发提交延迟；`restore_cost` 在一次性库上经 mock 模型轮次增长 Session，按历史规模测量恢复耗时，并拆分目录校验、事件读取与 `branch/resume` 写入，同时报告每条事件的存储字节数（`cargo run --release --locked -p dim-app-server --example restore_cost -- [plain|tools|product] [1001,3001,10001] [7]`；`product` 使用产品上下文窗口与摘要压缩）；`single-append` 与 `single-partial` 测量单个请求的冷读与重开后第一次写入（`-- [single-append|single-partial] [2000,20000] [7] [chain|last]`）。`timeline_acceptance crashes` 与 `powerloss` 的中断批次含一个请求，恢复后校验行可读、序号连续、每个列表的节点俱在，并核对重启后写入与未中断写入的行逐字节一致。反向历史接口仍为独立协议草案。
 

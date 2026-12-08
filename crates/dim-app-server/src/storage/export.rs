@@ -78,11 +78,7 @@ async fn write(
             db.path.display()
         )));
     }
-    let mut reader = if format >= 62 {
-        Reader::new(CONTENT_BUDGET)
-    } else {
-        Reader::before_v62(CONTENT_BUDGET)
-    };
+    let mut reader = Reader::with_binary_hashes(CONTENT_BUDGET, format >= super::sqlite::FORMAT);
     let branches = db.branches(session.to_owned()).await?;
     line(
         out,

@@ -324,6 +324,35 @@ pub fn run_with(
         );
         return Ok(());
     }
+    if argv.first().map(String::as_str) == Some("--migrate") {
+        let [flag, database] = &argv[1..] else {
+            return Err("Use --migrate --database PATH".into());
+        };
+        if flag != "--database" {
+            return Err("Use --migrate --database PATH".into());
+        }
+        let path = PathBuf::from(database);
+        let migrated = crate::storage::migrate_store(path.clone())?;
+        if let Some(backup) = &migrated.backup {
+            println!(
+                "Migrated {} from format v{} to v{}: {} -> {} bytes\nBackup saved at {}",
+                path.display(),
+                migrated.from,
+                migrated.to,
+                migrated.before_bytes,
+                migrated.after_bytes,
+                backup.display()
+            );
+        } else {
+            println!(
+                "Database {} is already at format v{} ({} bytes)",
+                path.display(),
+                migrated.to,
+                migrated.after_bytes
+            );
+        }
+        return Ok(());
+    }
     if argv.first().map(String::as_str) == Some("--migrate-prompt-references") {
         let mut session = None;
         let mut branch = None;
@@ -473,6 +502,7 @@ pub fn run_with(
                      dim-app-server --import-postgres --database PATH\n\
                      dim-app-server --export-timeline SESSION_ID --database PATH\n\
                      dim-app-server --vacuum --database PATH\n\
+                     dim-app-server --migrate --database PATH\n\
                      dim-app-server --migrate-prompt-references --database PATH --session ID --branch NAME"
                 );
                 return Ok(());

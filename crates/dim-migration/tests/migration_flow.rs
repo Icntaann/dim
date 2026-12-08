@@ -974,8 +974,6 @@ async fn offline_import_reopens_with_unchanged_native_consumers_and_preserves_co
         .unwrap()
         .execute_batch(
             "PRAGMA foreign_keys=OFF;
-             ALTER TABLE timeline_content DROP COLUMN encoding;
-             ALTER TABLE timeline_content DROP COLUMN refs;
              DROP INDEX session_catalog_by_workspace;
              DROP TABLE provider_name_keys;
              DROP TABLE provider_names;
@@ -996,6 +994,10 @@ async fn offline_import_reopens_with_unchanged_native_consumers_and_preserves_co
              CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0));
              INSERT INTO agent_sessions(session_id, config, created_at_ms) SELECT session_id, config, created_at_ms FROM sessions_rows;
              DROP TABLE sessions_rows;
+             DROP TABLE timeline_content;
+             CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id));
+             DROP TABLE timeline_snapshots;
+             CREATE TABLE timeline_snapshots (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), interpreter TEXT NOT NULL, event_id TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (session_id, branch_id, interpreter, sequence), FOREIGN KEY (session_id, branch_id, sequence) REFERENCES timeline_events(session_id, branch_id, sequence));
              CREATE TEMP TABLE events_rows AS SELECT session_id, branch_id, sequence, last_sequence, kind, body, event_id FROM timeline_events;
              DROP TABLE timeline_events;
              CREATE TABLE timeline_events (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= sequence), kind TEXT NOT NULL, body TEXT NOT NULL, event_id TEXT, PRIMARY KEY (session_id, branch_id, sequence), FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id));
@@ -1017,7 +1019,7 @@ async fn offline_import_reopens_with_unchanged_native_consumers_and_preserves_co
              DROP TRIGGER timeline_text_delete;
              DROP TABLE timeline_text;
              DROP TABLE timeline_text_fts;
-             DROP TABLE timeline_text_tails;
+             DROP TABLE timeline_text_watermarks;
              DROP TABLE timeline_array_elements;
                  DROP TABLE timeline_output_ids;
              DROP TABLE timeline_member_roots;

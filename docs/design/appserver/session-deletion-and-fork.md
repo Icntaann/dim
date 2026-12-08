@@ -148,7 +148,10 @@ are Rust methods over the native store, not services: only Agents calls them.
 4. **Rows.** One `IMMEDIATE` transaction removes what makes S visible: `session_file_owners` (S5a releases its files),
    `session_output_owners`, `session_grants`, `session_worktrees`, S5b's title metadata (§14), `session_catalog`
    ([#556's catalog projection](native-storage-format.md#556-v23-格式决定)), `session_owners`,
-   `timeline_branches` and `agent_sessions`. `timeline_snapshots`, `timeline_events` and `timeline_content` then go
+   `timeline_branches` and `agent_sessions`. `timeline_snapshots`, `timeline_events`, `timeline_text_watermarks`
+   (which carries no foreign key to `timeline_branches`, so an interrupted delete never leaves a foreign-key violation),
+   `timeline_text` (whose delete trigger clears `timeline_text_fts`), `timeline_member_*`, `timeline_output_ids`,
+   `timeline_array_elements` and `timeline_content` then go
    in bounded transactions on a copy connection, each removing at most 256 rows, so other Sessions' commits and
    publications run between them (#599). The copy connection has foreign keys off, which lets the first transaction
    drop the rows the remaining deletes refer to. The operation runs after the writer has drained every append already
@@ -389,6 +392,7 @@ its default branch is `main` for the same reason: no copied fact names another.
 | `timeline_events` | `main`'s rows through `at` (the cut rule means no row spans it), with kinds, bodies, sequences, batch ends, event ids and before traces as stored, then one new `session/forked` row at `at + 1` (none for a fork at `0`). No row of a child branch |
 | `timeline_content` | The rows the copied events reach through the unified content reachability entrypoint shared with reclamation: direct request references (`list`/`messages`, `tools`, `system`, `capability_snapshot`), top-level `response_output` references, array element locators, all before trace drafts, and the recursive closure over `'node'` `parent` chains and `'node'` `response_output` links (format v60). The `session/forked` row references no content |
 | `timeline_snapshots` | The rows anchored on copied `main` events. They are derived from the same facts, so F's first load uses them instead of replaying from the start |
+| `timeline_text_watermarks` / `timeline_text` | One watermark row per copied branch seeded at `indexed_through = 0`, and zero `timeline_text` / `timeline_text_fts` rows (format v62): fork does not rebuild FTS; queries pass the unindexed prefix through `COALESCE(indexed_through, 0)` and later non-output writes catch up in bounded increments |
 | `session_file_owners` | One row for F per file S owns ([Session files §4](session-files.md#4-sharing-on-fork)) |
 | `session_output_owners` | One row for F per output path S owns, including a row registered by a command still running at the fork (ADR 013 D4). No file is copied; F reads the current content and keeps it after S is deleted |
 | `session_grants` | None: a fork is a new Session and does not inherit grants ([ADR 012](../../adr/012-session-grants.md) D1) |

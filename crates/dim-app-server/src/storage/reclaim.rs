@@ -33,6 +33,7 @@
 //! the rows whose addresses that rewrite replaced.
 use super::{
     arrays, codec,
+    compact::{blob32_to_hex, decode_hex32},
     sqlite::error,
     timeline::{Row, sql_sequence},
 };
@@ -133,6 +134,17 @@ pub(super) fn array_element_refs_chunk(
     start: u64,
     end: u64,
 ) -> Result<Vec<String>> {
+    array_element_refs_chunk_with_format(connection, session, array_id, start, end, true)
+}
+
+fn array_element_refs_chunk_with_format(
+    connection: &Connection,
+    session: &str,
+    array_id: &str,
+    start: u64,
+    end: u64,
+    binary_hashes: bool,
+) -> Result<Vec<String>> {
     let mut statement = connection
         .prepare_cached(
             "SELECT content_ref FROM timeline_array_elements \
@@ -140,14 +152,31 @@ pub(super) fn array_element_refs_chunk(
              ORDER BY element_index",
         )
         .map_err(error)?;
-    let hashes = statement
-        .query_map(
-            params![session, array_id, sql_sequence(start)?, sql_sequence(end)?],
-            |row| row.get::<_, String>(0),
-        )
-        .map_err(error)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(error)?;
+    let hashes = if binary_hashes {
+        let array_blob = decode_hex32(array_id)?;
+        statement
+            .query_map(
+                params![
+                    session,
+                    &array_blob[..],
+                    sql_sequence(start)?,
+                    sql_sequence(end)?
+                ],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .map_err(error)?
+            .map(|row| blob32_to_hex(&row.map_err(error)?))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        statement
+            .query_map(
+                params![session, array_id, sql_sequence(start)?, sql_sequence(end)?],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(error)?
+    };
     if u64::try_from(hashes.len()).map_err(error)? != end - start {
         return Err(error(format!("incomplete array {array_id}")));
     }
@@ -157,7 +186,11 @@ pub(super) fn array_element_refs_chunk(
 /// The content addresses `session`'s rows reach (paired with each address's
 /// expected `timeline_content.kind`), directly, through array locators, or
 /// through a node's `parent` and `response_output`.
-fn reachable(connection: &Connection, session: &str) -> Result<BTreeMap<String, &'static str>> {
+fn reachable_with_format(
+    connection: &Connection,
+    session: &str,
+    binary_hashes: bool,
+) -> Result<BTreeMap<String, &'static str>> {
     let mut roots = BTreeMap::new();
     let mut array_refs = BTreeMap::new();
     let mut after = 0i64;
@@ -194,17 +227,24 @@ fn reachable(connection: &Connection, session: &str) -> Result<BTreeMap<String, 
             id: id.clone(),
             length: *length,
         };
-        arrays::check(connection, session, &array)?;
+        arrays::check(connection, session, &array, binary_hashes)?;
         let mut index = 0;
         while index < *length {
             let end = index.saturating_add(PAGE as u64).min(*length);
-            for hash in array_element_refs_chunk(connection, session, id, index, end)? {
+            for hash in array_element_refs_chunk_with_format(
+                connection,
+                session,
+                id,
+                index,
+                end,
+                binary_hashes,
+            )? {
                 insert_expected(&mut roots, hash, "array-element")?;
             }
             index = end;
         }
     }
-    closure(connection, session, &roots)
+    closure_with_format(connection, session, &roots, binary_hashes)
 }
 
 /// The roots, every node `parent` reached from `"node"` roots, and every
@@ -215,6 +255,15 @@ pub(super) fn closure(
     session: &str,
     roots: &BTreeMap<String, &'static str>,
 ) -> Result<BTreeMap<String, &'static str>> {
+    closure_with_format(connection, session, roots, true)
+}
+
+fn closure_with_format(
+    connection: &Connection,
+    session: &str,
+    roots: &BTreeMap<String, &'static str>,
+    binary_hashes: bool,
+) -> Result<BTreeMap<String, &'static str>> {
     let mut reached = roots.clone();
     let node_roots: Vec<&str> = roots
         .iter()
@@ -224,26 +273,25 @@ pub(super) fn closure(
         return Ok(reached);
     }
     let node_roots = serde_json::to_string(&node_roots).map_err(error)?;
+    let join_hash = if binary_hashes {
+        "c.hash = unhex(nodes.hash)"
+    } else {
+        "c.hash = nodes.hash"
+    };
     let mut statement = connection
-        .prepare(
+        .prepare(&format!(
             "WITH RECURSIVE nodes(hash) AS ( \
                SELECT value FROM json_each(?2) \
-               UNION SELECT json_extract( \
-                 CASE WHEN c.refs IS NOT NULL THEN c.refs WHEN c.encoding = 0 THEN c.body END, \
-                 '$.parent') FROM nodes \
-                 CROSS JOIN timeline_content c ON c.session_id = ?1 AND c.hash = nodes.hash \
-                 WHERE c.kind = 'node' \
-                   AND json_valid(CASE WHEN c.refs IS NOT NULL THEN c.refs WHEN c.encoding = 0 THEN c.body END) \
-                   AND json_type(CASE WHEN c.refs IS NOT NULL THEN c.refs WHEN c.encoding = 0 THEN c.body END, '$.parent') = 'text') \
+               UNION SELECT json_extract(c.body, '$.parent') FROM nodes \
+                 CROSS JOIN timeline_content c ON c.session_id = ?1 AND {join_hash} \
+                 WHERE c.kind = 'node' AND json_valid(c.body) \
+                   AND json_type(c.body, '$.parent') = 'text') \
              SELECT hash, 'node' FROM nodes \
-             UNION SELECT json_extract( \
-                 CASE WHEN c.refs IS NOT NULL THEN c.refs WHEN c.encoding = 0 THEN c.body END, \
-                 '$.response_output'), 'response-output' FROM nodes \
-               CROSS JOIN timeline_content c ON c.session_id = ?1 AND c.hash = nodes.hash \
-               WHERE c.kind = 'node' \
-                 AND json_valid(CASE WHEN c.refs IS NOT NULL THEN c.refs WHEN c.encoding = 0 THEN c.body END) \
-                 AND json_type(CASE WHEN c.refs IS NOT NULL THEN c.refs WHEN c.encoding = 0 THEN c.body END, '$.response_output') = 'text'",
-        )
+             UNION SELECT json_extract(c.body, '$.response_output'), 'response-output' FROM nodes \
+               CROSS JOIN timeline_content c ON c.session_id = ?1 AND {join_hash} \
+               WHERE c.kind = 'node' AND json_valid(c.body) \
+                 AND json_type(c.body, '$.response_output') = 'text'"
+        ))
         .map_err(error)?;
     let mut rows = statement
         .query(params![session, node_roots])
@@ -268,12 +316,19 @@ fn assert_held(
     session: &str,
     reachable: &BTreeMap<String, &'static str>,
 ) -> Result<()> {
+    for address in reachable.keys() {
+        if decode_hex32(address).is_err() {
+            return Err(error(format!(
+                "Session {session} names content {address}, which the store does not hold"
+            )));
+        }
+    }
     let hashes: Vec<&str> = reachable.keys().map(String::as_str).collect();
     let mut statement = connection
         .prepare_cached(
-            "SELECT j.value, c.kind, c.body, c.encoding \
+            "SELECT j.value, c.kind, c.body \
              FROM json_each(?2) j \
-             LEFT JOIN timeline_content c ON c.session_id = ?1 AND c.hash = j.value",
+             LEFT JOIN timeline_content c ON c.session_id = ?1 AND c.hash = unhex(j.value)",
         )
         .map_err(error)?;
     for chunk in hashes.chunks(PAGE) {
@@ -282,17 +337,12 @@ fn assert_held(
         while let Some(row) = rows.next().map_err(error)? {
             let address: String = row.get(0).map_err(error)?;
             let kind: Option<String> = row.get(1).map_err(error)?;
-            let stored: Option<Vec<u8>> = match row.get_ref(2).map_err(error)? {
-                rusqlite::types::ValueRef::Null => None,
-                _ => Some(codec::content_body(row, 2).map_err(error)?),
-            };
-            let (Some(kind), Some(stored)) = (kind, stored) else {
+            let body: Option<String> = row.get(2).map_err(error)?;
+            let (Some(kind), Some(body)) = (kind, body) else {
                 return Err(error(format!(
                     "Session {session} names content {address}, which the store does not hold"
                 )));
             };
-            let encoding: i64 = row.get(3).map_err(error)?;
-            let body = codec::decode_content(&stored, encoding)?;
             let expected = reachable[&address];
             if kind != expected {
                 return Err(error(format!(
@@ -317,19 +367,30 @@ fn assert_held(
 /// The content rows of `session` that nothing reaches, with the bytes of each.
 /// Empty when the Session has nothing to remove, which is what makes a repeated
 /// repair write nothing.
-fn unreached(
+fn unreached_with_format(
     connection: &Connection,
     session: &str,
     reachable: &BTreeMap<String, &'static str>,
+    binary_hashes: bool,
 ) -> Result<Vec<(String, u64)>> {
     let names = serde_json::to_string(&reachable.keys().collect::<Vec<_>>()).map_err(error)?;
-    connection
-        .prepare(&format!(
+    let sql = if binary_hashes {
+        format!(
+            "SELECT lower(hex(hash)), length(CAST(body AS BLOB)) \
+             FROM timeline_content \
+             WHERE session_id = ?1 AND kind IN ({CANDIDATE_KINDS}) \
+               AND hash NOT IN (SELECT unhex(value) FROM json_each(?2) WHERE unhex(value) IS NOT NULL)"
+        )
+    } else {
+        format!(
             "SELECT hash, length(CAST(body AS BLOB)) \
              FROM timeline_content \
              WHERE session_id = ?1 AND kind IN ({CANDIDATE_KINDS}) \
                AND hash NOT IN (SELECT value FROM json_each(?2))"
-        ))
+        )
+    };
+    connection
+        .prepare(&sql)
         .map_err(error)?
         .query_map(params![session, names], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
@@ -342,53 +403,55 @@ fn unreached(
         .collect()
 }
 
-/// The content rows of `session` the image conversion may remove: those its
-/// rewrite orphaned.
-///
-/// `seeds` are the addresses the rewritten rows named before the rewrite. The
-/// conversion reaches the rest of what it replaced only through `parent`, which
-/// is why the seeds are closed over first: a replaced list's earlier nodes are
-/// named by nothing but the node after them. A row the rewritten facts still
-/// reach after the rewrite is kept whatever the seeds say, so a Session that
-/// rewrote one request pointing into a list another request shares loses
-/// nothing.
-///
-/// The conversion calls this inside the transaction of its own rewrites, so it
-/// opens none, and it removes nothing an addressed row did not lead to. A
-/// Session whose rows cannot be decoded fails the upgrade, as the conversion's
-/// own pass over those rows already does.
-pub(super) fn replaced(
+/// Legacy v49→v50 staging helper using TEXT hex hashes on the staging DB.
+pub(super) fn replaced_legacy(
     connection: &Connection,
     session: &str,
     seeds: &BTreeMap<String, &'static str>,
 ) -> Result<Vec<(String, u64)>> {
-    let replaced = closure(connection, session, seeds)?;
-    let live = reachable(connection, session)?;
-    let candidates = unreached(connection, session, &live)?;
+    let replaced = closure_with_format(connection, session, seeds, false)?;
+    let live = reachable_with_format(connection, session, false)?;
+    let candidates = unreached_with_format(connection, session, &live, false)?;
     Ok(candidates
         .into_iter()
         .filter(|(hash, _)| replaced.contains_key(hash) && !live.contains_key(hash))
         .collect())
 }
 
-/// Removes exactly `rows` from `session` on the caller's transaction: the
-/// deleted count must be the planned one, so the outcome the caller reports is
-/// the one the store kept.
-pub(super) fn remove(
+/// Removes exactly `rows` from `session` on the caller's transaction.
+pub(super) fn remove_legacy(
     connection: &Connection,
     session: &str,
     rows: &[(String, u64)],
+) -> Result<Reclaimed> {
+    remove_with_format(connection, session, rows, false)
+}
+
+fn remove_with_format(
+    connection: &Connection,
+    session: &str,
+    rows: &[(String, u64)],
+    binary_hashes: bool,
 ) -> Result<Reclaimed> {
     if rows.is_empty() {
         return Ok(Reclaimed::default());
     }
     let hashes = serde_json::to_string(&rows.iter().map(|(hash, _)| hash).collect::<Vec<_>>())
         .map_err(error)?;
-    let deleted = connection
-        .prepare_cached(&format!(
+    let sql = if binary_hashes {
+        format!(
+            "DELETE FROM timeline_content WHERE session_id = ?1 \
+             AND kind IN ({CANDIDATE_KINDS}) \
+             AND hash IN (SELECT unhex(value) FROM json_each(?2) WHERE unhex(value) IS NOT NULL)"
+        )
+    } else {
+        format!(
             "DELETE FROM timeline_content WHERE session_id = ?1 \
              AND kind IN ({CANDIDATE_KINDS}) AND hash IN (SELECT value FROM json_each(?2))"
-        ))
+        )
+    };
+    let deleted = connection
+        .prepare_cached(&sql)
         .map_err(error)?
         .execute(params![session, hashes])
         .map_err(error)?;
@@ -404,12 +467,6 @@ pub(super) fn remove(
     })
 }
 
-/// Removes the planned rows of `session` in one transaction of its own: either
-/// every selected row goes or none does, so an interruption leaves them all for
-/// the next run and the store never loses a live address. This repairs the
-/// store and is not a format step: it neither reads nor writes the format
-/// marker, so a repaired store stays readable by every daemon that reads its
-/// format.
 fn obsolete(
     connection: &mut Connection,
     session: &str,
@@ -418,31 +475,29 @@ fn obsolete(
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(error)?;
-    let removed = remove(&tx, session, rows)?;
+    let removed = remove_with_format(&tx, session, rows, true)?;
     tx.commit().map_err(error)?;
     Ok(removed)
 }
 
+/// Verifies content reachability, expected kinds, hashes, and array locators
+/// across every Session in a v62 database without deleting anything.
+pub(super) fn verify_all_sessions(connection: &Connection) -> Result<()> {
+    for session in sessions(connection)? {
+        let reachable = reachable_with_format(connection, &session, true)?;
+        assert_held(connection, &session, &reachable)?;
+    }
+    Ok(())
+}
+
 /// Removes every content row of the store that nothing reaches, as
 /// `dimcode daemon vacuum` does before `VACUUM`.
-///
-/// Reading the whole store first is what makes a damaged store refuse as a
-/// whole: `assert_held` runs for every Session before the first delete, so a
-/// store that names content it does not hold is reported and left untouched
-/// instead of being partly shrunk. Deleting afterwards keeps each Session's
-/// rows in one transaction, so a run that stops between two of them leaves
-/// whole Sessions repaired, every other Session as it was, and the next run
-/// finishing the work.
-///
-/// The plan is read outside those transactions, which is sound because the
-/// caller holds the database lease: no daemon writes while this runs, and
-/// `remove` fails rather than reporting a row the store no longer had.
 pub(super) fn obsolete_content(connection: &mut Connection) -> Result<Reclaimed> {
     let mut plan = Vec::new();
     for session in sessions(connection)? {
-        let reachable = reachable(connection, &session)?;
+        let reachable = reachable_with_format(connection, &session, true)?;
         assert_held(connection, &session, &reachable)?;
-        let rows = unreached(connection, &session, &reachable)?;
+        let rows = unreached_with_format(connection, &session, &reachable, true)?;
         if !rows.is_empty() {
             plan.push((session, rows));
         }

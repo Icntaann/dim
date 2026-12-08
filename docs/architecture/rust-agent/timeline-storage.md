@@ -58,8 +58,8 @@ Session 创建时由 SessionScope 以 Session 名字 `timelineStore` 同时提�
 
 | 数据 | 编码 |
 | --- | --- |
-| 事件 | 一行一事件：分支、sequence、事件 ID、kind、正文、before 轨迹、原子批次终点 |
-| 请求内容 | `context/prepare`、`model/call` 的 `request.messages` 存为 Session 内容表中按内容寻址的列表节点，每个节点是一条消息和前一条消息节点的地址，相邻请求共用相同前缀的节点；`tools`、`system`、`capability_snapshot`（v60）按内容哈希存入，每种内容一份；超过 1024 字节的 `ProviderResponseOutput`（`step/model-content` 的 `data.response_output` 与 `Message.response_output`，v60）共享 `'response-output'` 内容行去重；v62 起正文超过 1024 字节且压缩结果更短时以 zstd-3 存储（`encoding = 1`），地址仍按未压缩正文计算；事件正文只保存顶层引用与列表长度 |
+| 事件 | 一行一事件：分支、sequence、原子批次终点 `batch_end`、二进制事件 ID `(uuid_id, event_id BLOB)`、kind、热列（`request_id`/`turn_id`/`input_id`/`submission_id` 1 字节标签紧凑 BLOB、scope、源位置、中断与用户标记，v62）、正文、before 轨迹 |
+| 请求内容 | `context/prepare`、`model/call` 的 `request.messages` 存为 Session 内容表中按 32 字节二进制 SHA-256（v62）内容寻址的列表节点，每个节点是一条消息和前一条消息节点的地址，相邻请求共用相同前缀的节点；`tools`、`system`、`capability_snapshot`（v60）按内容哈希存入，每种内容一份；超过 1024 字节的 `ProviderResponseOutput`（`step/model-content` 的 `data.response_output` 与 `Message.response_output`，v60）共享 `'response-output'` 内容行去重；事件正文只保存顶层十六进制引用与列表长度 |
 | 模型输出 | 同一分支同一请求连续的 `step/thinking` 或 `step/text` 合并为一个输出行：行内按顺序保存各事件的 ID、sequence、`create_at`、`tags`、`delta`，共享 `turn_id`、`request_id`。追加条件与 1 秒/4 KB 阈值以[物理编码](../../design/appserver/native-storage-format.md#持久化-json-类型)为准；合并不改变逻辑事件与批次 |
 | 读取 | 还原为原事件；一次读取（`query`、内部 `read_stored_page` 与导出 `read_range`）的各页共用一个解码内容缓存，相同内容只解码一次，共享引用。缓存按内容正文计不超过 64 MiB，将超出时先清空，调用结束即释放。恢复只读取目录；导出在实际事件遍历中读取并复核所需请求正文 |
 
@@ -107,9 +107,9 @@ Session 创建时由 SessionScope 以 Session 名字 `timelineStore` 同时提�
 
 `through` 不得超过调用方允许的可见位置。属性查询的结果页可以落在原子批次内部，需要批次边界的地方由 `batch_end` 判断。Timeline 在锁内固定分支链、上界和内存尾部引用，随后在锁外执行存储查询。已落盘区间和尾部不重叠；尾部在读取期间落盘也不会重复参与计算。`Branch` 与 `Session` 转发属性查询，只允许已发布范围。内部消费者显式选择尚未发布的提交，后续页仍固定同一个上界。
 
-SQLite 的属性查询先按物理索引缩小候选，再展开合并行上的逻辑位置，最后执行关联、分组和分页。事件 ID 直接取索引列；只参与前缀判断的正文在物化前计算为布尔值，不把正文带入中间表。输入、请求关联使用 v36 的等值索引；逻辑关联仍按完整固定范围校验。
+SQLite 的属性查询先按 v62 强类型热列索引与二进制身份索引缩小候选，再展开合并行上的逻辑位置，最后执行关联、分组和分页。事件 ID 直接取 `(uuid_id, event_id)` 索引列；只参与前缀判断的正文在物化前计算为布尔值，不把正文带入中间表。输入、请求、回合、作用域与源位置关联均使用热列局部索引，不再使用 JSON 表达式索引；逻辑关联仍按完整固定范围校验。
 
-v36 的文本候选索引由写事务维护：`timeline_text` 记录属性与事件位置，contentless `timeline_text_fts` 仅保存 trigram 倒排项，`timeline_text_tails` 保存每个文本流最多 199 个字符的重叠。迁移和 fork 从物理行重建派生索引；删除元数据时触发器同步删除 postings。查询由 FTS 命中驱动物理位置选择，正文验证属于消费者。未索引属性、短词和非 ASCII 词保留候选；这些查询仍可能扫描元数据。格式与维护规则见[存储格式 v36](../../design/appserver/native-storage-format.md#v36-property-text-candidates)。
+v62 的文本候选索引由水位表 `timeline_text_watermarks` 驱动（替代 v36 的 `timeline_text_tails`）：`timeline_text` 以紧凑列 `(first_sequence, last_sequence, property INTEGER, partition_key BLOB)` 记录单事件 `data`（`property = 0`）与按闭合输出单元合并的 `data.delta`（`property = 1`），contentless `timeline_text_fts` 仅保存 trigram 倒排项。纯流式输出提交不写 FTS；非输出提交按分支在闭合边界 `W_closed` 前做有界补建（单次默认 `<= 256` 逻辑序号）；`fork` 仅播种水位 `0` 而不重建 FTS。查询对 `sequence > COALESCE(indexed_through, 0)` 与内存 `tail` 无条件放行，并在按 `request_id` 分区路径（含顶层与相关 `EXISTS`）补齐同一 `request_id` 位于已索引区间的其余成员，保持超集合同且无假阴性；删除元数据时触发器同步清理 postings。未索引属性、短词和非 ASCII 词保留候选。格式与维护规则见[存储格式 v62](../../design/appserver/native-storage-format.md#2403-2402-v62热列索引二进制-uuid哈希紧凑编码水位驱动-fts-与离线写新库迁移)。
 
 ### 有界读取与恢复扫描
 
@@ -149,7 +149,7 @@ fork 与 Session 删除在复制连接上分块提交（事件与快照每 256 �
 | `state` | 投影在 `resume` 之前的状态：`retain_from` 锚点、prompt 条目与 revision、已投递的上下文基线、已提交但未采用的输入、最新 `context/configured`、未闭合的输出与工具 |
 
 - 写入：ContextPolicy 在 completed 事实被采用后构建快照，`Timeline::save_snapshot` 等锚点发布后才写缓存；构建或保存失败只记录告警，不回滚事实、不重做模型工作。
-- 读取：SQLite 的 `latest_snapshot` 直接按 `timeline_events` 列头 `(session_id, branch_id, sequence, event_id)` 校验锚点，不解析 `e.body` JSON；`Timeline::checkpoint` 按解释器选候选，校验锚点 ID、sequence、completed 种类、游标，并按 `resume.event_id` 定位后校验 resume 位于固定祖先链和 source through 之内（按 ID 查不到时用记录的位置）；锚点事件是单个事件，按该 sequence 读一条事件查询（本分支热窗口中已有的取同一条），不从锚点读到截点，锚点位于原子批次内部时也一样；解码失败、摘要不符、越界或孤立快照一律忽略并回退完整事实重放。默认解释器有两个读取入口：`HistoryRenderer::rendered_context` 返回上下文与其渲染，校验检查点的那次渲染就是调用方使用的渲染，没有检查点时也在这里渲染一次；`HistoryRenderer::context` 只返回上下文，有检查点时渲染一次用于校验并丢弃结果，没有检查点时不渲染。两者的检查点渲染失败——或按 id 找不到 resume 事件、折叠为空——都回退完整重放（`rendered_context` 渲染该重放，`context` 不渲染）；读取必需事实的错误不被吞掉。事件查看使用 `context`；预算校验只查询最新 usage、它对应的模型调用及必要边界，匹配 provider 基线时才读取那一次旧请求。
+- 读取：SQLite 的 `latest_snapshot` 直接按 `timeline_events` 与 `timeline_snapshots` 列头 `(session_id, branch_id, sequence, uuid_id, event_id)` 校验锚点，不解析 `e.body` JSON；`Timeline::checkpoint` 按解释器选候选，校验锚点 ID、sequence、completed 种类、游标，并按 `resume.event_id` 定位后校验 resume 位于固定祖先链和 source through 之内（按 ID 查不到时用记录的位置）；锚点事件是单个事件，按该 sequence 读一条事件查询（本分支热窗口中已有的取同一条），不从锚点读到截点，锚点位于原子批次内部时也一样；解码失败、摘要不符、越界或孤立快照一律忽略并回退完整事实重放。默认解释器有两个读取入口：`HistoryRenderer::rendered_context` 返回上下文与其渲染，校验检查点的那次渲染就是调用方使用的渲染，没有检查点时也在这里渲染一次；`HistoryRenderer::context` 只返回上下文，有检查点时渲染一次用于校验并丢弃结果，没有检查点时不渲染。两者的检查点渲染失败——或按 id 找不到 resume 事件、折叠为空——都回退完整重放（`rendered_context` 渲染该重放，`context` 不渲染）；读取必需事实的错误不被吞掉。事件查看使用 `context`；预算校验只查询最新 usage、它对应的模型调用及必要边界，匹配 provider 基线时才读取那一次旧请求。
 - 投影从 `state` 开始重放 `resume` 起的事件，并丢弃游标及其之前的条目。编码与摘要规则见[存储格式](../../design/appserver/native-storage-format.md#可丢弃恢复快照)。
 
 ### 使用方

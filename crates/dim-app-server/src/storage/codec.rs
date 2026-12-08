@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, io::Read, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 /// Serialized UTF-8 JSON byte threshold above which SQLite externalizes a
 /// `ProviderResponseOutput` into `timeline_content` (`kind = 'response-output'`).
@@ -17,15 +17,28 @@ pub(super) const RESPONSE_OUTPUT_THRESHOLD: usize = 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WireEvent {
+pub(super) struct WireEvent<T = WireTrace> {
     pub event: Value,
     refs: Option<Refs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<arrays::Reference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_output: Option<String>,
-    trace: Option<WireTrace>,
+    trace: Option<T>,
     pub batch_end: u64,
+}
+impl WireEvent<serde::de::IgnoredAny> {
+    /// The record with the fields a query read consumes and no before trace.
+    pub(super) fn into_wire(self) -> WireEvent {
+        WireEvent {
+            event: self.event,
+            refs: self.refs,
+            changes: self.changes,
+            response_output: self.response_output,
+            trace: None,
+            batch_end: self.batch_end,
+        }
+    }
 }
 /// The content a request record references: one reference per message
 /// (format v16, still read) or its message list (v17, written).
@@ -76,7 +89,7 @@ struct WireDraft {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WireTrace {
+pub(super) struct WireTrace {
     event_id: String,
     original: WireDraft,
     steps: Vec<WireStep>,
@@ -220,6 +233,7 @@ fn encode_response_output(
     connection: &Connection,
     session: &str,
     event: &mut Value,
+    binary_hashes: bool,
 ) -> Result<Option<String>> {
     if !is_model_content(event) {
         return Ok(None);
@@ -235,7 +249,21 @@ fn encode_response_output(
         return Ok(None);
     }
     let reference = hash("response-output", &body);
-    insert_content(connection, session, &reference, "response-output", &body)?;
+    let mut statement = connection
+        .prepare_cached(
+            "INSERT OR IGNORE INTO timeline_content(session_id,hash,kind,body) VALUES(?1,?2,'response-output',?3)",
+        )
+        .map_err(error)?;
+    if binary_hashes {
+        let hash_bytes = super::compact::decode_hex32(&reference)?;
+        statement
+            .execute(params![session, &hash_bytes[..], body])
+            .map_err(error)?;
+    } else {
+        statement
+            .execute(params![session, reference, body])
+            .map_err(error)?;
+    }
     event["data"]
         .as_object_mut()
         .expect("response_output belongs to data")
@@ -243,6 +271,17 @@ fn encode_response_output(
     Ok(Some(reference))
 }
 impl WireEvent {
+    pub(super) fn plain(event: Value, batch_end: u64) -> Self {
+        Self {
+            event,
+            refs: None,
+            changes: None,
+            response_output: None,
+            trace: None,
+            batch_end,
+        }
+    }
+
     fn drafts_mut(&mut self) -> impl Iterator<Item = &mut WireDraft> {
         self.trace.iter_mut().flat_map(|trace| {
             std::iter::once(&mut trace.original).chain(
@@ -259,14 +298,29 @@ impl WireEvent {
         connection: &Connection,
         session: &str,
     ) -> Result<bool> {
+        self.externalize_arrays_with_format(connection, session, true)
+    }
+
+    pub(super) fn externalize_arrays_with_format(
+        &mut self,
+        connection: &Connection,
+        session: &str,
+        binary_hashes: bool,
+    ) -> Result<bool> {
         let mut changed = false;
         if self.changes.is_none() {
-            self.changes = arrays::encode(connection, session, &mut self.event)?;
+            self.changes =
+                arrays::encode_with_format(connection, session, &mut self.event, binary_hashes)?;
             changed |= self.changes.is_some();
         }
         for draft in self.drafts_mut() {
             if draft.changes.is_none() {
-                draft.changes = arrays::encode(connection, session, &mut draft.event)?;
+                draft.changes = arrays::encode_with_format(
+                    connection,
+                    session,
+                    &mut draft.event,
+                    binary_hashes,
+                )?;
                 changed |= draft.changes.is_some();
             }
         }
@@ -278,15 +332,25 @@ impl WireEvent {
         connection: &Connection,
         session: &str,
     ) -> Result<bool> {
+        self.externalize_response_output_with_format(connection, session, true)
+    }
+
+    pub(super) fn externalize_response_output_with_format(
+        &mut self,
+        connection: &Connection,
+        session: &str,
+        binary_hashes: bool,
+    ) -> Result<bool> {
         let mut changed = false;
         if self.response_output.is_none() {
-            self.response_output = encode_response_output(connection, session, &mut self.event)?;
+            self.response_output =
+                encode_response_output(connection, session, &mut self.event, binary_hashes)?;
             changed |= self.response_output.is_some();
         }
         for draft in self.drafts_mut() {
             if draft.response_output.is_none() {
                 draft.response_output =
-                    encode_response_output(connection, session, &mut draft.event)?;
+                    encode_response_output(connection, session, &mut draft.event, binary_hashes)?;
                 changed |= draft.response_output.is_some();
             }
         }
@@ -354,149 +418,6 @@ pub(super) fn hash(kind: &str, body: &str) -> String {
             .chain_update(body)
             .finalize()
     )
-}
-/// The encoding tag of a zstd-compressed content body; `0` is UTF-8 text.
-pub(super) const CONTENT_ENCODING_ZSTD: i64 = 1;
-/// Bodies above this many bytes are compressed, the same size at which a
-/// response output already leaves the event row.
-pub(super) const CONTENT_COMPRESSION_THRESHOLD: usize = RESPONSE_OUTPUT_THRESHOLD;
-/// The largest a stored content body may decode to. A frame that decodes past
-/// this is damage, not content.
-pub(super) const CONTENT_DECODED_LIMIT: usize = 16 << 20;
-
-/// A content body as it is bound: plain UTF-8 text, or a zstd frame.
-pub(super) enum StoredBody<'a> {
-    Text(&'a str),
-    Zstd(Vec<u8>),
-}
-/// A content row prepared for storage: its body, the links reclaim follows
-/// without decoding that body, and the body encoding.
-pub(super) struct StoredContent<'a> {
-    pub body: StoredBody<'a>,
-    pub refs: Option<String>,
-    pub encoding: i64,
-}
-
-fn stored_body<'a>(plain: &'a str, compressed: Option<Vec<u8>>) -> StoredBody<'a> {
-    match compressed {
-        Some(compressed) if compressed.len() < plain.len() => StoredBody::Zstd(compressed),
-        _ => StoredBody::Text(plain),
-    }
-}
-
-/// Prepares `kind`'s body for a store at the current format: a body above the
-/// threshold is compressed, and a node row also records its `parent` and
-/// `response_output` links so reclaim never decodes it.
-pub(super) fn store_content<'a>(kind: &str, body: &'a str) -> Result<StoredContent<'a>> {
-    let refs = Some(if kind == "node" {
-        let value: Value = serde_json::from_str(body).map_err(error)?;
-        serde_json::json!({
-            "parent": value.get("parent"),
-            "response_output": value.get("response_output"),
-        })
-        .to_string()
-    } else {
-        "{}".into()
-    });
-    let compressed = if body.len() > CONTENT_COMPRESSION_THRESHOLD {
-        Some(zstd::stream::encode_all(std::io::Cursor::new(body.as_bytes()), 3).map_err(error)?)
-    } else {
-        None
-    };
-    let body = stored_body(body, compressed);
-    Ok(StoredContent {
-        encoding: match body {
-            StoredBody::Text(_) => 0,
-            StoredBody::Zstd(_) => CONTENT_ENCODING_ZSTD,
-        },
-        body,
-        refs,
-    })
-}
-
-/// Writes one content row at the current format.
-pub(super) fn insert_content(
-    connection: &Connection,
-    session: &str,
-    reference: &str,
-    kind: &str,
-    body: &str,
-) -> Result<()> {
-    let stored = store_content(kind, body)?;
-    match &stored.body {
-        StoredBody::Text(text) => {
-            connection
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO timeline_content(session_id,hash,kind,body,refs,encoding) VALUES(?1,?2,?3,?4,?5,?6)",
-                )
-                .map_err(error)?
-                .execute(params![
-                    session,
-                    reference,
-                    kind,
-                    text,
-                    stored.refs,
-                    stored.encoding
-                ])
-                .map_err(error)?;
-        }
-        StoredBody::Zstd(bytes) => {
-            connection
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO timeline_content(session_id,hash,kind,body,refs,encoding) VALUES(?1,?2,?3,?4,?5,?6)",
-                )
-                .map_err(error)?
-                .execute(params![
-                    session,
-                    reference,
-                    kind,
-                    bytes,
-                    stored.refs,
-                    stored.encoding
-                ])
-                .map_err(error)?;
-        }
-    }
-    Ok(())
-}
-
-/// The UTF-8 body of a stored content row, decompressing it when it carries a
-/// zstd frame. A frame larger than [`CONTENT_DECODED_LIMIT`], one that is not
-/// a frame, and an unknown encoding are all damage.
-pub(super) fn decode_content(body: &[u8], encoding: i64) -> Result<String> {
-    match encoding {
-        0 => String::from_utf8(body.to_vec()).map_err(error),
-        CONTENT_ENCODING_ZSTD => {
-            let mut decoder = zstd::stream::read::Decoder::new(body).map_err(error)?;
-            let mut decoded = Vec::new();
-            decoder
-                .by_ref()
-                .take((CONTENT_DECODED_LIMIT + 1) as u64)
-                .read_to_end(&mut decoded)
-                .map_err(error)?;
-            if decoded.len() > CONTENT_DECODED_LIMIT {
-                return Err(error(format!(
-                    "content body decodes past {CONTENT_DECODED_LIMIT} bytes"
-                )));
-            }
-            String::from_utf8(decoded).map_err(error)
-        }
-        other => Err(error(format!("unknown content encoding {other}"))),
-    }
-}
-
-/// One stored body read from its column, text or bytes.
-pub(super) fn content_body(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<u8>> {
-    use rusqlite::types::ValueRef;
-    match row.get_ref(index)? {
-        ValueRef::Text(text) => Ok(text.to_vec()),
-        ValueRef::Blob(blob) => Ok(blob.to_vec()),
-        other => Err(rusqlite::Error::InvalidColumnType(
-            index,
-            "body".into(),
-            other.data_type(),
-        )),
-    }
 }
 pub(super) fn request(kind: &EventKind) -> Option<&Arc<ModelRequest>> {
     match kind {
@@ -936,18 +857,15 @@ struct ContentCache {
     entries: foldhash::HashMap<String, Content>,
     bytes: usize,
     budget: usize,
-    /// Whether the store carries v62's body encoding column. A store opened
-    /// read-only at an earlier format, and an upgrade before its v62 step,
-    /// hold the four-column shape.
-    encoded: bool,
+    binary_hashes: bool,
 }
 impl ContentCache {
-    fn new(budget: usize, encoded: bool) -> Self {
+    fn new(budget: usize, binary_hashes: bool) -> Self {
         Self {
             entries: Default::default(),
             bytes: 0,
             budget,
-            encoded,
+            binary_hashes,
         }
     }
     fn get(&self, reference: &str) -> Option<Content> {
@@ -966,33 +884,34 @@ impl ContentCache {
         session: &str,
         reference: &str,
     ) -> Result<Content> {
-        let (kind, stored, encoding): (String, Vec<u8>, i64) = if self.encoded {
-            connection
-                .prepare_cached(
-                    "SELECT kind, body, encoding FROM timeline_content WHERE session_id = ?1 AND hash = ?2",
-                )
-                .map_err(error)?
-                .query_row(params![session, reference], |row| {
-                    Ok((row.get(0)?, content_body(row, 1)?, row.get(2)?))
-                })
-                .optional()
-                .map_err(error)?
-                .ok_or_else(|| error(format!("missing request content {reference}")))?
+        let row: Option<(String, String)> = if self.binary_hashes {
+            match super::compact::decode_hex32(reference) {
+                Ok(hash_bytes) => connection
+                    .prepare_cached(
+                        "SELECT kind, body FROM timeline_content WHERE session_id = ?1 AND hash = ?2",
+                    )
+                    .map_err(error)?
+                    .query_row(params![session, &hash_bytes[..]], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .optional()
+                    .map_err(error)?,
+                Err(_) => None,
+            }
         } else {
-            let (kind, stored): (String, Vec<u8>) = connection
+            connection
                 .prepare_cached(
                     "SELECT kind, body FROM timeline_content WHERE session_id = ?1 AND hash = ?2",
                 )
                 .map_err(error)?
                 .query_row(params![session, reference], |row| {
-                    Ok((row.get(0)?, content_body(row, 1)?))
+                    Ok((row.get(0)?, row.get(1)?))
                 })
                 .optional()
                 .map_err(error)?
-                .ok_or_else(|| error(format!("missing request content {reference}")))?;
-            (kind, stored, 0)
         };
-        let body = decode_content(&stored, encoding)?;
+        let (kind, body) =
+            row.ok_or_else(|| error(format!("missing request content {reference}")))?;
         if hash(&kind, &body) != reference {
             return Err(error(format!("request content hash mismatch {reference}")));
         }
@@ -1113,25 +1032,18 @@ impl Default for Reader {
 }
 impl Reader {
     pub(super) fn new(budget: usize) -> Self {
-        Self::with_request_bodies(budget, RequestBodies::Rebuild, true)
+        Self::with_options(budget, RequestBodies::Rebuild, true)
     }
-    /// A reader of a store that predates v62's body encoding column.
-    pub(super) fn before_v62(budget: usize) -> Self {
-        Self::with_request_bodies(budget, RequestBodies::Rebuild, false)
+    pub(super) fn with_binary_hashes(budget: usize, binary_hashes: bool) -> Self {
+        Self::with_options(budget, RequestBodies::Rebuild, binary_hashes)
     }
-    /// A request-rebuilding reader that knows whether the store carries
-    /// v62's body encoding column.
-    pub(super) fn with_encoding(budget: usize, encoded: bool) -> Self {
-        Self::with_request_bodies(budget, RequestBodies::Rebuild, encoded)
+    pub(super) fn without_request_bodies_with_format(budget: usize, binary_hashes: bool) -> Self {
+        Self::with_options(budget, RequestBodies::Unused, binary_hashes)
     }
-    /// A reader that does not rebuild the requests it returns.
-    pub(super) fn without_request_bodies(budget: usize, encoded: bool) -> Self {
-        Self::with_request_bodies(budget, RequestBodies::Unused, encoded)
-    }
-    fn with_request_bodies(budget: usize, request_bodies: RequestBodies, encoded: bool) -> Self {
+    fn with_options(budget: usize, request_bodies: RequestBodies, binary_hashes: bool) -> Self {
         Self {
             request_bodies,
-            cache: ContentCache::new(budget, encoded),
+            cache: ContentCache::new(budget, binary_hashes),
             kept: vec![],
             kept_nodes: vec![],
             walk: None,
@@ -1202,8 +1114,9 @@ impl Reader {
         array: &arrays::Reference,
         index: u64,
     ) -> Result<Option<Value>> {
-        let reference = arrays::content_ref(connection, session, array, index)?
-            .ok_or_else(|| error("array element is outside its source"))?;
+        let reference =
+            arrays::content_ref(connection, session, array, index, self.cache.binary_hashes)?
+                .ok_or_else(|| error("array element is outside its source"))?;
         let Some(content) = self.content(connection, session, &reference)? else {
             return Ok(None);
         };
@@ -1222,7 +1135,7 @@ impl Reader {
         session: &str,
         array: &arrays::Reference,
     ) -> Result<Option<Value>> {
-        arrays::check(connection, session, array)?;
+        arrays::check(connection, session, array, self.cache.binary_hashes)?;
         let mut walk = self.array_walk.take().unwrap_or_else(|| ArrayWalk {
             id: array.id.clone(),
             values: Vec::new(),
@@ -1408,7 +1321,7 @@ impl Reader {
                 return Err(error("array reference also has inline changes"));
             }
             if let Some(rest) = path.strip_prefix("data.changes") {
-                arrays::check(connection, session, array)?;
+                arrays::check(connection, session, array, self.cache.binary_hashes)?;
                 if rest.is_empty() || rest.starts_with("[]") {
                     let Some(value) = self.array(connection, session, array)? else {
                         return Ok(None);
@@ -1890,34 +1803,4 @@ fn settle(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_frame_that_does_not_shrink_the_body_stays_text() {
-        let plain = "x".repeat(2048);
-        assert!(matches!(
-            stored_body(&plain, Some(vec![0; plain.len()])),
-            StoredBody::Text(_)
-        ));
-        assert!(matches!(
-            stored_body(&plain, Some(vec![0; plain.len() - 1])),
-            StoredBody::Zstd(_)
-        ));
-    }
-
-    #[test]
-    fn a_frame_decoding_past_the_limit_is_refused() {
-        let plain = vec![b'a'; CONTENT_DECODED_LIMIT + 1];
-        let frame = zstd::stream::encode_all(std::io::Cursor::new(plain), 3).unwrap();
-        assert!(
-            decode_content(&frame, CONTENT_ENCODING_ZSTD)
-                .unwrap_err()
-                .to_string()
-                .contains("decodes past")
-        );
-    }
 }

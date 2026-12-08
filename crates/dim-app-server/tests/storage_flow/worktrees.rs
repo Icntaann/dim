@@ -334,8 +334,11 @@ async fn a_v32_store_upgrades_without_inventing_worktree_usage() {
         .map(|table| rows(&connection, table))
         .collect();
     drop(connection);
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 32);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(32));
     let sessions = SessionStore::new(db.clone(), rutis::Ctx::root().unwrap(), 0);
     assert!(sessions.worktree_directories().await.unwrap().is_empty());
     let store = SqliteTimelineStore::new(db.clone());
@@ -354,7 +357,6 @@ async fn a_v32_store_upgrades_without_inventing_worktree_usage() {
     assert!(rows(&connection, "session_worktrees").is_empty());
     drop(connection);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), None);
     db.close().await.unwrap();
     let incompatible = Database::new();
     let connection = Connection::open(&incompatible.0).unwrap();
@@ -375,6 +377,7 @@ async fn a_v32_store_upgrades_without_inventing_worktree_usage() {
     let before = std::fs::read(&incompatible.0).unwrap();
     assert!(SqliteStorage::open_read_only(incompatible.0.clone()).is_err());
     assert!(SqliteStorage::open(incompatible.0.clone()).is_err());
+    assert!(dim_app_server::storage::migrate_store(incompatible.0.clone()).is_err());
     assert_eq!(std::fs::read(&incompatible.0).unwrap(), before);
 }
 
@@ -458,8 +461,11 @@ async fn a_v54_store_upgrades_without_inventing_a_worktree_origin() {
         )
         .unwrap();
     drop(connection);
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 54);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(54));
     let sessions = SessionStore::new(db.clone(), rutis::Ctx::root().unwrap(), 0);
     assert_eq!(
         sessions

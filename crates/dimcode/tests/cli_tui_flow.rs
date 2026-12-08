@@ -8274,8 +8274,8 @@ fn daemon_vacuum_reclaims_an_offline_store() {
     for sequence in 1..=2000 {
         connection
             .execute(
-                "INSERT INTO timeline_events (session_id, branch_id, sequence, last_sequence, kind, body) \
-                 VALUES ('s', 'main', ?1, ?1, 'turn/start', ?2)",
+                "INSERT INTO timeline_events (session_id, branch_id, sequence, last_sequence, batch_end, kind, body, uuid_id) \
+                 VALUES ('s', 'main', ?1, ?1, ?1, 'turn/start', ?2, 0)",
                 rusqlite::params![sequence, json!({"padding":"x".repeat(4000)}).to_string()],
             )
             .unwrap();
@@ -8283,8 +8283,11 @@ fn daemon_vacuum_reclaims_an_offline_store() {
     // A node content row nothing references: the maintenance entry removes it.
     connection
         .execute(
-            "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES ('s', ?1, 'node', ?2)",
-            rusqlite::params!["unreferenced", json!({"parent":null,"message":{"role":"user","content":"gone"}}).to_string()],
+            "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES ('s', unhex(?1), 'node', ?2)",
+            rusqlite::params![
+                "0000000000000000000000000000000000000000000000000000000000000001",
+                json!({"parent":null,"message":{"role":"user","content":"gone"}}).to_string()
+            ],
         )
         .unwrap();
     connection
@@ -8317,6 +8320,104 @@ fn daemon_vacuum_reclaims_an_offline_store() {
         after < before,
         "vacuum reclaims free pages: {after} >= {before}"
     );
+}
+
+/// `dimcode daemon migrate` refuses a held store, migrates an offline pre-v62
+/// store through the sibling App Server with a backup, and is idempotent once
+/// the store reaches the current format (#2403).
+#[test]
+fn daemon_migrate_migrates_an_offline_store() {
+    use dim_app_server::storage::{STORE_FORMAT, SqliteStorage};
+    let home = Home::new();
+    let database = home.0.join("rust/dimcode.sqlite");
+    let held = SqliteStorage::open(database.clone()).unwrap();
+    let busy = home.command().args(["daemon", "migrate"]).output().unwrap();
+    assert!(
+        !busy.status.success(),
+        "migrate must refuse a store held by an active daemon"
+    );
+    drop(held);
+
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             DROP INDEX IF EXISTS timeline_history_anchors;
+             DROP INDEX IF EXISTS timeline_events_by_kind;
+             DROP INDEX IF EXISTS timeline_policy_turns;
+             DROP TRIGGER IF EXISTS timeline_text_delete;
+             DROP TABLE IF EXISTS timeline_text;
+             DROP TABLE IF EXISTS timeline_text_fts;
+             DROP TABLE IF EXISTS timeline_text_watermarks;
+             DROP TABLE IF EXISTS timeline_output_ids;
+             DROP TABLE IF EXISTS timeline_array_elements;
+             DROP TABLE IF EXISTS timeline_content;
+             DROP TABLE IF EXISTS timeline_snapshots;
+             DROP TABLE IF EXISTS timeline_events;
+             CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id));
+             CREATE TABLE timeline_events (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= sequence), kind TEXT NOT NULL, body TEXT NOT NULL, event_id TEXT, context_render INTEGER NOT NULL DEFAULT 0, context_state INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, branch_id, sequence), FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id));
+             CREATE TABLE timeline_snapshots (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), interpreter TEXT NOT NULL, event_id TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (session_id, branch_id, interpreter, sequence), FOREIGN KEY (session_id, branch_id, sequence) REFERENCES timeline_events(session_id, branch_id, sequence));
+             CREATE INDEX timeline_events_by_id ON timeline_events(session_id, event_id) WHERE event_id IS NOT NULL;
+             CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch';
+             CREATE INDEX timeline_events_requests ON timeline_events(session_id, branch_id, kind, coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')), sequence) WHERE coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')) IS NOT NULL;
+             CREATE INDEX timeline_events_inputs ON timeline_events(session_id, branch_id, kind, json_extract(body,'$.record.event.data.input_id'), sequence) WHERE json_extract(body,'$.record.event.data.input_id') IS NOT NULL;
+             CREATE INDEX timeline_events_users ON timeline_events(session_id, branch_id, kind, json_type(body,'$.record.event.data.user'), sequence) WHERE json_type(body,'$.record.event.data.user') IS NOT NULL;
+             CREATE INDEX timeline_input_submissions ON timeline_events(session_id, branch_id, json_extract(body, '$.record.event.data.submission_id'), sequence) WHERE kind = 'input/message';
+             CREATE INDEX timeline_events_turns ON timeline_events(session_id,branch_id,kind,coalesce(json_extract(body,'$.record.event.data.turn_id'),json_extract(body,'$.turn_id')),sequence) WHERE coalesce(json_extract(body,'$.record.event.data.turn_id'),json_extract(body,'$.turn_id')) IS NOT NULL;
+             CREATE INDEX timeline_events_scopes ON timeline_events(session_id,branch_id,kind,json_extract(body,'$.record.event.data.scope.kind'),json_extract(body,'$.record.event.data.scope.timeline'),json_extract(body,'$.record.event.data.scope.id'),json_extract(body,'$.record.event.data.status'),sequence) WHERE kind='context/scope';
+             CREATE INDEX timeline_events_source_positions ON timeline_events(session_id,branch_id,kind,json_extract(body,'$.record.event.data.epoch'),json_extract(body,'$.record.event.data.current.at.branch'),json_extract(body,'$.record.event.data.current.at.sequence'),sequence) WHERE kind='context-usage/recovered';
+             CREATE INDEX timeline_events_context ON timeline_events(session_id, branch_id, sequence) WHERE context_render = 1 OR context_state = 1;
+             CREATE TABLE timeline_array_elements (session_id TEXT NOT NULL, array_id TEXT NOT NULL, element_index INTEGER NOT NULL CHECK(element_index >= 0), content_ref TEXT NOT NULL, array_length INTEGER, PRIMARY KEY(session_id, array_id, element_index), CHECK((element_index = 0 AND array_length IS NOT NULL AND array_length > 0) OR (element_index > 0 AND array_length IS NULL)));
+             CREATE TABLE timeline_output_ids (session_id TEXT NOT NULL,event_id TEXT NOT NULL,branch_id TEXT NOT NULL,physical_sequence INTEGER NOT NULL CHECK(physical_sequence > 0),logical_sequence INTEGER NOT NULL CHECK(logical_sequence >= physical_sequence),PRIMARY KEY(session_id,event_id));
+             CREATE INDEX timeline_output_ids_by_position ON timeline_output_ids(session_id,branch_id,physical_sequence,logical_sequence,event_id);
+             CREATE TABLE timeline_text (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL, physical_sequence INTEGER NOT NULL, property TEXT NOT NULL, partition_key TEXT NOT NULL, UNIQUE(session_id, branch_id, sequence, property));
+             CREATE INDEX timeline_text_partition ON timeline_text(session_id, branch_id, property, partition_key, sequence);
+             CREATE VIRTUAL TABLE timeline_text_fts USING fts5(text, content='', contentless_delete=1, detail=none, tokenize='trigram case_sensitive 1');
+             CREATE TRIGGER timeline_text_delete AFTER DELETE ON timeline_text BEGIN DELETE FROM timeline_text_fts WHERE rowid=old.id; END;
+             CREATE TABLE timeline_text_tails (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, request_id TEXT NOT NULL, tail TEXT NOT NULL, PRIMARY KEY(session_id, branch_id, request_id));
+             DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61));
+             INSERT INTO agent_store_format VALUES (61);
+             INSERT INTO agent_sessions(session_id, config, created_at_ms) VALUES ('s', '{}', 0);
+             INSERT INTO timeline_branches VALUES ('s', 'main', '{}', 1);
+             INSERT INTO timeline_events(session_id, branch_id, sequence, last_sequence, kind, body, event_id)
+             VALUES ('s', 'main', 1, 1, 'input/message', '{\"encoding\":\"event\",\"record\":{\"event\":{\"id\":\"01961234-5678-7abc-8def-0123456789ab\",\"sequence\":1,\"create_at\":1,\"kind\":\"input/message\",\"data\":{\"user\":{\"content\":[{\"type\":\"text\",\"text\":\"hello v61\"}]}}},\"batch_end\":1}}', '01961234-5678-7abc-8def-0123456789ab');
+             PRAGMA foreign_keys=ON;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    drop(connection);
+
+    let output = home.command().args(["daemon", "migrate"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains(&format!("from format v61 to v{STORE_FORMAT}")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Backup saved at "), "{stdout}");
+    assert!(
+        home.0.join("rust/dimcode.sqlite.v61.bak").is_file(),
+        "backup file must be saved beside the database"
+    );
+
+    let second = home.command().args(["daemon", "migrate"]).output().unwrap();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_stdout = String::from_utf8(second.stdout).unwrap();
+    assert!(
+        second_stdout.contains(&format!("is already at format v{STORE_FORMAT}")),
+        "{second_stdout}"
+    );
+
+    drop(SqliteStorage::open(database.clone()).unwrap());
 }
 
 /// A reply that opens with `<thinking>` draws its tag as a folded thought

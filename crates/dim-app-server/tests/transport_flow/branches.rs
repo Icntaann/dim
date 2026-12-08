@@ -1831,16 +1831,6 @@ async fn a_format_57_ended_line_is_named_by_its_prompt_after_upgrade() {
     server.join().await.unwrap();
 
     let connection = store.connection();
-    content_encoding::without_content_encoding(&connection);
-    connection
-        .execute_batch(
-            "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
-             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
-             DROP TABLE agent_store_format;
-             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57));
-             INSERT INTO agent_store_format VALUES (57);",
-        )
-        .unwrap();
     assert_eq!(
         connection
             .execute(
@@ -1916,16 +1906,6 @@ async fn a_format_57_directory_keeps_names_for_open_ended_and_copied_lines() {
     server.join().await.unwrap();
 
     let connection = store.connection();
-    content_encoding::without_content_encoding(&connection);
-    connection
-        .execute_batch(
-            "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
-             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
-             DROP TABLE agent_store_format;
-             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57));
-             INSERT INTO agent_store_format VALUES (57);",
-        )
-        .unwrap();
     connection
         .execute(
             "UPDATE timeline_branches SET info=json_remove(info,'$.title')",
@@ -2012,16 +1992,6 @@ async fn a_cold_restore_drops_legacy_rows_without_reading_their_creations() {
     // two creations below lose their opening, and both bodies are unreadable
     // before the first restart that settles them.
     let connection = store.connection();
-    content_encoding::without_content_encoding(&connection);
-    connection
-        .execute_batch(
-            "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
-             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
-             DROP TABLE agent_store_format;
-             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57));
-             INSERT INTO agent_store_format VALUES (57);",
-        )
-        .unwrap();
     connection
         .execute(
             "UPDATE timeline_branches SET info=json_remove(info,'$.title') WHERE session_id=?1",
