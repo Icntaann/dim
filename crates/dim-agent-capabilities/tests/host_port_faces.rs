@@ -1,9 +1,8 @@
-//! The process host ports whose owner is a Settings source or a model
-//! catalogue: the switches, the installed runtimes and the two model ports.
-//! Each face is served under its own name for any language, the documented
-//! request object is `{}`, and the Rust binding calls the same operations.
-//! These tests pin that the binding and the wire answer the same, and that a
-//! failure keeps the code its caller acts on
+//! The process and Session read faces whose owner is a Settings source,
+//! toolchain list or model catalogue. Request-object ports take `{}` while
+//! generated read faces (`executionSettings`, `promptSettings`,
+//! `permissionRules`) take a cancellation callback. These tests pin binding and
+//! wire parity, error codes, and caller cancellation
 //! ([service faces §4.10](../../../docs/design/service-faces.md#410-宿主读取端口与-provider-选择)).
 use dim_agent_capabilities::execution_settings::ExecutionSettingsError;
 use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin};
@@ -301,9 +300,6 @@ async fn a_host_failure_keeps_the_code_its_caller_acts_on() {
     );
 }
 
-/// A switch read that runs on its own worker, as an owner's catalog read does:
-/// the worker holds the call's token, so it observes a cancellation that drops
-/// the call's future.
 #[test]
 fn the_port_errors_cross_as_code_and_message() {
     let cancelled = serde_json::to_value(ModelPortError::Cancelled {
@@ -375,6 +371,53 @@ async fn command_rule_reads_carry_the_callers_cancellation_to_the_owner() {
     assert!(matches!(
         binding.rules(cancelled_on(&cancelled)).await,
         Err(PermissionRulesError::Cancelled { .. })
+    ));
+}
+
+#[tokio::test]
+async fn execution_settings_reads_carry_the_callers_cancellation_to_the_owner() {
+    use dim_agent_capabilities::execution_settings::{
+        ExecutionSettings, ExecutionSettingsRead, Switches,
+    };
+    struct SwitchesRead(tokio::sync::mpsc::UnboundedSender<CancellationToken>);
+    impl ExecutionSettingsRead for SwitchesRead {
+        fn read(
+            &self,
+            cancel: CancellationToken,
+        ) -> dim_agent_capabilities::host::HostFuture<'_, Switches> {
+            if cancel.is_cancelled() {
+                return Box::pin(async {
+                    Err(HostError::Cancelled("execution settings cancelled".into()))
+                });
+            }
+            self.0.send(cancel.clone()).unwrap();
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Err(HostError::Cancelled("execution settings cancelled".into()))
+            })
+        }
+    }
+    let (started, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    let binding = Arc::new(ExecutionSettings::new(Arc::new(SwitchesRead(started))));
+    let caller = CancellationToken::new();
+    let owner = binding.clone();
+    let cancel = caller.clone();
+    let task = tokio::spawn(async move { owner.read(cancelled_on(&cancel)).await });
+    let owner_cancel = tokio::time::timeout(std::time::Duration::from_secs(5), reads.recv())
+        .await
+        .expect("the execution settings owner receives the read")
+        .unwrap();
+    assert!(!owner_cancel.is_cancelled());
+    caller.cancel();
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(ExecutionSettingsError::Cancelled { .. })
+    ));
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        binding.read(cancelled_on(&cancelled)).await,
+        Err(ExecutionSettingsError::Cancelled { .. })
     ));
 }
 

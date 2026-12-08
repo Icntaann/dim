@@ -367,7 +367,7 @@ providerService.resolve({explicit?: ModelId, cwd?, reasoningEffort?: string}) ->
   -> error {code: cancelled | owner_closed | invalid_request | model_unavailable | failed, message}
 ```
 
-- 每个 operation 只收一个请求对象；没有输入的写 `{}`（`provider-management.md` §3.6 的形状），多一个参数或未知字段都是 `invalid_request`。
+- 参数形状按服务区分：`executionSettings.read(cancelled)` 与 `promptSuggestionSettings.read(cancelled)` 是无请求对象的 `#[rutis::service]` 异步读取，唯一参数是取消回调 `cancelled`（不传 `{}`）；其余仍沿用请求对象签名的 operation 只收一个请求对象，没有输入的写 `{}`（`provider-management.md` §3.6 的形状），多一个参数或未知字段都是 `invalid_request`。
 - 取消是协议动作：调用方丢弃等待，或被取消的绑定调用不再进入 owner；owner 自己的生命周期仍然约束它启动的 worker。
 - 回复就是 owner 的类型：`Switches`、`PromptSuggestionConfig`、`ModelCapabilitySnapshot`、`ModalityModelSnapshot`、`ModelSelection` 都是 serde camelCase 数据。`InstalledToolchain` 的 `PathBuf` 换成 UTF-8 字符串（`{bin, root}`）：某个 runtime 的目录不是 UTF-8 时只跳过那一项，其余照常给子进程用；`cwd` 的请求方向同理，`ModelSelectionRequest::at` 是 Rust 调用方换字段的唯一一处。
 - 提供方仍是原来的部件（App Server 的 `ExecutionSettings`、`ToolchainSource`、`PromptSuggestionSettings`、`Provider`，以及 aimux 的 `ConfiguredModels`）：`provide` 一次给出类型键上的绑定和 `host_key(name)` 上的 face；没有适配层，也没有第二份业务逻辑。

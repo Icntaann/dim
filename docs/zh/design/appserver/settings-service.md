@@ -189,18 +189,18 @@ Settings 在内存中保存已登记的来源（声明已编译），各自保�
 
 进程作用域，无实例 key，由 Settings 提供。
 
-| 方法 | 模式 | 请求 | 回复 |
+| 方法（wire / Rust） | 模式 | 请求 | 回复 |
 | --- | --- | --- | --- |
 | `register` | sync | 一份声明（§3.1） | `{instance, source}`：所有者用于读取和修改该来源的 id |
 | `read` | async | `{source: id, scope: Scope}`、`cancelled` | 应用默认值后的文档 |
 | `change` | async | `{source: id, scope: Scope}`、变更回调、`cancelled` | 变更后的文档 |
-| `read_user` | async | `{source, scope: Scope}`、`cancelled` | `Snapshot`：文档及其 revision |
-| `replace_user` | async | `{source, scope: Scope, expectedRevision, document}`、`cancelled` | `Snapshot`（保存后的文档） |
-| `agent_read` | async | `{source, scope: Scope}`、`cancelled` | `{document, writeOnly}`：隐藏 `writeOnly` 成员后的文档 |
-| `agent_set` | async | `{source, scope: Scope, pointer, value}`、`cancelled` | `{document, writeOnly}`，同 `agent_read` |
-| `declared_sources` | sync | `{instance?}`（加载器实例 ID 的十进制字符串） | 该实例登记的声明列表（含 id）；省略 `instance` 时返回全部 |
-| `authorize_project` | async | `{cwd}`、`cancelled` | 本进程世代的项目根编号；相同 `cwd` 返回相同编号 |
-| `authorized_projects` | sync | 无 | `[{root, cwd}]`：当前已授权的项目根 |
+| `readUser` / `read_user` | async | `{source, scope: Scope}`、`cancelled` | `Snapshot`：文档及其 revision |
+| `replaceUser` / `replace_user` | async | `{source, scope: Scope, expectedRevision, document}`、`cancelled` | `Snapshot`（保存后的文档） |
+| `agentRead` / `agent_read` | async | `{source, scope: Scope}`、`cancelled` | `{document, writeOnly}`：隐藏 `writeOnly` 成员后的文档 |
+| `agentSet` / `agent_set` | async | `{source, scope: Scope, pointer, value}`、`cancelled` | `{document, writeOnly}`，同 `agentRead` |
+| `declaredSources` / `declared_sources` | sync | `{instance?}`（加载器实例 ID 的十进制字符串） | 该实例登记的声明列表（含 id）；省略 `instance` 时返回全部 |
+| `authorizeProject` / `authorize_project` | async | `{cwd}`、`cancelled` | 本进程世代的项目根编号；相同 `cwd` 返回相同编号 |
+| `authorizedProjects` / `authorized_projects` | sync | 无 | `[{root, cwd}]`：当前已授权的项目根 |
 
 - `register` 是调用行的登记，在该行卸载时撤回。它在该行自己的 `apply` 中调用；被拒绝（§3.1）时
   使该 `apply` 失败。返回值是 `read` 和 `change` 所用的 id；不属于登记行的 id 返回 `invalid`。
@@ -229,7 +229,7 @@ Settings 在内存中保存已登记的来源（声明已编译），各自保�
 | `settings.read` | `{source, scope}` | `{revision, document}` | 参数无效（作用域错误）、`settings_unknown_source`、`settings_failed` |
 | `settings.update` | `{source, scope, expectedRevision, document}` | `{revision, document}` | 参数无效（作用域错误、违反 schema）、`settings_unknown_source`、`settings_conflict`、`settings_unsynced`、`settings_failed` |
 | `settings.sources` | `{}` | `{dialect, sources: [...]}`（`Sources`，§4.1） | 参数无效 |
-| `settings.projects` | `{}` | `{projects: [{root, cwd}]}`：当前已授权的项目根，与服务 `projects` 的回答相同（§4.2） | 参数无效 |
+| `settings.projects` | `{}` | `{projects: [{root, cwd}]}`：当前已授权的项目根，包装 `settings.authorizedProjects()` / `Settings::authorized_projects()` 返回的列表（§4.2） | 参数无效 |
 
 - 只服务已登记的声明来源。Rust 来源（例如 `mcp`）返回 `settings_unknown_source`，仍由其所有者的方法
   修改。
@@ -247,8 +247,9 @@ Settings 在内存中保存已登记的来源（声明已编译），各自保�
   方法，不属于 schema 驱动的表面；`settings.sources` 只列声明的来源，因此从不列出它。
 - `settings.sources` 从不提供给已配对设备（§4.3 开头），也不在 Web 入口的允许清单里，因此
   Web 入口回答 `unknown_method`（§11 第 7–8 条）：发现与命名空间的其余部分一样只限本地。
-- `settings.projects` 是客户端在传 `{project: root}` 之前需要的读取：它回答与服务 `projects`
-  （§4.2）相同的 `{projects: [{root, cwd}]}`，按 cwd 顺序；同样不提供给已配对设备，也不在 Web
+- `settings.projects` 是客户端在传 `{project: root}` 之前需要的读取：它接收 `{}`，并将所有者服务
+  `settings.authorizedProjects()` / `Settings::authorized_projects()`（§4.2）直接返回的
+  `[{root, cwd}]` 列表包装为 `{projects: [{root, cwd}]}`，按 cwd 顺序；同样不提供给已配对设备，也不在 Web
   入口的允许清单里（`unknown_method`）。**`root` 是进程内的编号**（§4.1）：它只在守护进程本次
   运行期间有效，不是持久身份；客户端在重连到重启后的守护进程时重新读 `settings.projects`，
   从不保存 root。进程运行期间列表只增不减——同一 cwd 再次授权不新增条目、也不发事件（§4.4）
@@ -282,10 +283,11 @@ Settings 在内存中保存已登记的来源（声明已编译），各自保�
 ### 4.5 Rust 绑定
 
 `Settings` 是 `dim-app-server::settings` 中唯一的 `#[rutis::service(name = "settings")]` 数据面。
-Rust 调用方与跨语言插件直接调用相同的操作：`register`、`read`、`change`、`read_user`、
-`replace_user`、`agent_read`、`agent_set`、`declared_sources`、`authorize_project` 和
-`authorized_projects`。登记绑定调用行生命周期，`change` 保留 user-only 字段。内部的
-`SettingsEngine` 负责来源登记、校验和持久化。
+Rust 调用方直接调用其 `snake_case` 方法（`register`、`read`、`change`、`read_user`、`replace_user`、
+`agent_read`、`agent_set`、`declared_sources`、`authorize_project` 和 `authorized_projects`），跨语言
+插件按对应的 `camelCase` wire 名称调用同一组操作（`readUser`、`replaceUser`、`agentRead`、`agentSet`、
+`declaredSources`、`authorizeProject`、`authorizedProjects`）。登记绑定调用行生命周期，`change` 保留
+user-only 字段。内部的 `SettingsEngine` 负责来源登记、校验和持久化。
 
 原生 `BusinessDocument` 所有者使用泛型辅助函数（`register_typed`、`read_typed`、`replace_typed`、
 `change_typed`）以及超出 JSON Schema 规则时的 `register_declared_checked`。此绑定不使声明式

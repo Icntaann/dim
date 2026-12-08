@@ -208,18 +208,18 @@ plugin unloads. Nothing else is new. Nothing enters the Timeline.
 
 Process scope, no instance key, provided by Settings.
 
-| Method | Mode | Request | Reply |
+| Method (wire / Rust) | Mode | Request | Reply |
 | --- | --- | --- | --- |
 | `register` | sync | a declaration (§3.1) | `{instance, source}`: the id its owner reads and changes the source by |
 | `read` | async | `{source: id, scope: Scope}`, `cancelled` | the stored document, with defaults |
 | `change` | async | `{source: id, scope: Scope}`, change callback, `cancelled` | the stored document after the change |
-| `read_user` | async | `{source, scope: Scope}`, `cancelled` | `Snapshot`: the document and its revision |
-| `replace_user` | async | `{source, scope: Scope, expectedRevision, document}`, `cancelled` | `Snapshot` (the stored document) |
-| `agent_read` | async | `{source, scope: Scope}`, `cancelled` | `{document, writeOnly}`: the document with `writeOnly` members hidden |
-| `agent_set` | async | `{source, scope: Scope, pointer, value}`, `cancelled` | `{document, writeOnly}`, as `agent_read` answers |
-| `declared_sources` | sync | `{instance?}` (the live loader instance ID in decimal) | The JSON Schema declarations registered by that instance, each with its id, or every declaration when `instance` is absent |
-| `authorize_project` | async | `{cwd}`, `cancelled` | the root number of this process generation; the same `cwd` answers the same number |
-| `authorized_projects` | sync | none | `[{root, cwd}]`: the authorized project roots now |
+| `readUser` / `read_user` | async | `{source, scope: Scope}`, `cancelled` | `Snapshot`: the document and its revision |
+| `replaceUser` / `replace_user` | async | `{source, scope: Scope, expectedRevision, document}`, `cancelled` | `Snapshot` (the stored document) |
+| `agentRead` / `agent_read` | async | `{source, scope: Scope}`, `cancelled` | `{document, writeOnly}`: the document with `writeOnly` members hidden |
+| `agentSet` / `agent_set` | async | `{source, scope: Scope, pointer, value}`, `cancelled` | `{document, writeOnly}`, as `agentRead` answers |
+| `declaredSources` / `declared_sources` | sync | `{instance?}` (the live loader instance ID in decimal) | The JSON Schema declarations registered by that instance, each with its id, or every declaration when `instance` is absent |
+| `authorizeProject` / `authorize_project` | async | `{cwd}`, `cancelled` | the root number of this process generation; the same `cwd` answers the same number |
+| `authorizedProjects` / `authorized_projects` | sync | none | `[{root, cwd}]`: the authorized project roots now |
 
 - `register` is a registration of the calling row, withdrawn when that row unloads. It is called
   from the row's own `apply`; a refusal (§3.1) fails that `apply` as every owner's `register`
@@ -255,7 +255,7 @@ with `managementMethods` (§4.5). They are never served to paired devices (overv
 | `settings.read` | `{source, scope}` | `{revision, document}` | invalid params (bad scope), `settings_unknown_source`, `settings_failed` |
 | `settings.update` | `{source, scope, expectedRevision, document}` | `{revision, document}` | invalid params (bad scope, schema violation), `settings_unknown_source`, `settings_conflict`, `settings_unsynced`, `settings_failed` |
 | `settings.sources` | `{}` | `{dialect, sources: [...]}` (`Sources`, §4.1) | invalid params |
-| `settings.projects` | `{}` | `{projects: [{root, cwd}]}`: the authorized project roots now, as the service's `projects` answers them (§4.2) | invalid params |
+| `settings.projects` | `{}` | `{projects: [{root, cwd}]}`: the authorized project roots now, wrapping the list returned by `settings.authorizedProjects()` / `Settings::authorized_projects()` (§4.2) | invalid params |
 
 - Only registered declared sources are served. A Rust source (for example `mcp`) is
   `settings_unknown_source`.
@@ -279,10 +279,11 @@ with `managementMethods` (§4.5). They are never served to paired devices (overv
 - `settings.sources` is never served to paired devices (§4.3 opening) and is absent from the
   Web entry's allowlist, so the Web entry answers `unknown_method` (§11 items 7–8): discovery
   is local-only like the rest of the namespace.
-- `settings.projects` is the read a client needs before it can pass `{project: root}`: it
-  answers the same `{projects: [{root, cwd}]}` as the owner-facing `projects` service (§4.2),
-  in cwd order, and the same Web-entry and paired-device rule applies (absent from the
-  allowlist, so `unknown_method`). **`root` is a process-local number** (§4.1): it holds for the
+- `settings.projects` is the read a client needs before it can pass `{project: root}`: it takes
+  `{}` and wraps the `[{root, cwd}]` list from `settings.authorizedProjects()` /
+  `Settings::authorized_projects()` (§4.2) into `{projects: [{root, cwd}]}`, in cwd order, and the
+  same Web-entry and paired-device rule applies (absent from the allowlist, so `unknown_method`).
+  **`root` is a process-local number** (§4.1): it holds for the
   life of the daemon process, is not a durable identity, and a client re-reads
   `settings.projects` after it reconnects to a restarted daemon rather than storing a root. The
   list only grows while the process runs — authorizing the same cwd again adds no item and
@@ -323,9 +324,11 @@ Permission does).
 ### 4.5 Rust binding
 
 `Settings` is the single `#[rutis::service(name = "settings")]` data face in `dim-app-server::settings`.
-Rust callers and foreign plugins call the same operations directly: `register`, `read`, `change`,
-`read_user`, `replace_user`, `agent_read`, `agent_set`, `declared_sources`, `authorize_project` and
-`authorized_projects`. Registration retains the caller's lifetime; `change` is an owner write that
+Rust callers invoke its `snake_case` methods directly (`register`, `read`, `change`, `read_user`,
+`replace_user`, `agent_read`, `agent_set`, `declared_sources`, `authorize_project` and
+`authorized_projects`), and foreign plugins invoke the same operations under their `camelCase` wire
+names (`readUser`, `replaceUser`, `agentRead`, `agentSet`, `declaredSources`, `authorizeProject`,
+`authorizedProjects`). Registration retains the caller's lifetime; `change` is an owner write that
 preserves user-only fields. The private `SettingsEngine` holds the source registry, validation and
 persistence.
 
