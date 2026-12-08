@@ -9,11 +9,7 @@ use dim_agent_types::*;
 use dim_app_server::storage::{SessionStore, SqliteStorage, SqliteTimelineStore};
 use rusqlite::Connection;
 use rutis::host::CtxHost;
-use std::{
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 struct Database(PathBuf);
 impl Database {
@@ -393,9 +389,7 @@ async fn a_plain_fork_skips_the_snapshot_copy_and_a_delete_leaves_no_timeline_ro
         assert!(fixture.sessions.delete_session(session).await.unwrap());
         for table in TIMELINE_TABLES {
             let remaining: i64 = connection
-                .prepare(&format!(
-                    "SELECT count(*) FROM {table} WHERE session_id=?1"
-                ))
+                .prepare(&format!("SELECT count(*) FROM {table} WHERE session_id=?1"))
                 .unwrap()
                 .query_row([session], |row| row.get(0))
                 .unwrap();
