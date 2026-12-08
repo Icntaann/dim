@@ -79,7 +79,7 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
     let home = PathBuf::from("/tmp").join(format!("dim-aux-{}", uuid::Uuid::new_v4()));
     let mut parts = fixture();
     parts.rows = vec![json!({
-        "id":"auxiliary", "name":parts.anchor.parent().unwrap().join("fixtures/auxiliary-model.ts"),
+        "id":"provider-service", "name":parts.anchor.parent().unwrap().join("fixtures/provider-service.ts"),
         "provides":{},
         "config":{},
     })];
@@ -113,12 +113,19 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
     let sid = created["result"]["sessionId"].as_str().unwrap();
     let session = agent.get_session(sid).unwrap();
     let before = chain_events(&session, "main", ..).await.unwrap();
-    let request = json!({"model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title"}, "request":{
-        "system":"Write a title", "messages":[{"role":"user","content":"hello"}], "maxOutputTokens":32
-    }});
+    let request = json!({
+        "mode":"once",
+        "request":{
+            "providerId":"018ec73f-0000-7000-8000-000000000009",
+            "modelId":"title",
+            "system":"Write a title",
+            "messages":[{"role":"user","content":"hello"}],
+            "config":{"maxTokens":32}
+        }
+    });
     let reply = client
         .rpc(
-            "session.auxiliary.complete",
+            "session.provider.invoke",
             json!({"sessionId":sid,"request":request}),
         )
         .await;
@@ -135,29 +142,29 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
 
     for (request, code) in [
         (
-            json!({"model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title"},"request":{"messages":[]}}),
+            json!({"mode":"once","request":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title","messages":[]}}),
             "invalid_request",
         ),
         (
-            json!({"model":{"providerId":"missing","modelId":"title"},"request":{"messages":[{"role":"user","content":"hello"}]}}),
+            json!({"mode":"once","request":{"providerId":"missing","modelId":"title","messages":[{"role":"user","content":"hello"}]}}),
             "model_unavailable",
         ),
         (
-            json!({"model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title"},"request":{"messages":[{"role":"user","content":"hello"}],"maxOutputTokens":0}}),
+            json!({"mode":"once","request":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title","messages":[{"role":"user","content":"hello"}],"config":{"maxTokens":0}}}),
             "invalid_request",
         ),
         (
-            json!({"model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title"},"request":{"messages":[{"role":"user","content":"hello"}]},"unexpected":true}),
-            "invalid_request",
+            json!({"mode":"once","request":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title","messages":[{"role":"user","content":"hello"}]},"unexpected":true}),
+            "bad-argument",
         ),
         (
-            json!({"model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title","extra":1},"request":{"messages":[{"role":"user","content":"hello"}]}}),
-            "invalid_request",
+            json!({"mode":"once","request":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title","extra":1,"messages":[{"role":"user","content":"hello"}]}}),
+            "bad-argument",
         ),
     ] {
         let reply = client
             .rpc(
-                "session.auxiliary.complete",
+                "session.provider.invoke",
                 json!({"sessionId":sid,"request":request}),
             )
             .await;
@@ -178,10 +185,14 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
     }), "auxiliary calls append no business facts: {after:?}");
     let pending = client
         .send(
-            "session.auxiliary.complete",
+            "session.provider.invoke",
             json!({"sessionId":sid,"cancellable":true,"request":{
-                "model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"hang"},
-                "request":{"messages":[{"role":"user","content":"wait"}]}
+                "mode":"once",
+                "request":{
+                    "providerId":"018ec73f-0000-7000-8000-000000000009",
+                    "modelId":"hang",
+                    "messages":[{"role":"user","content":"wait"}]
+                }
             }}),
         )
         .await;
@@ -224,7 +235,7 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
     assert_ok(&created);
     let missing = client
         .rpc(
-            "session.auxiliary.complete",
+            "session.provider.invoke",
             json!({"sessionId":created["result"]["sessionId"],"request":request}),
         )
         .await;
