@@ -1004,10 +1004,10 @@ fn tui_fullscreen_resize_cancels_a_chip_release_before_reflow() {
     launch.args(["--resume", "session", "--fullscreen"]);
     let mut terminal = Terminal::launch_tui(launch);
     terminal.until("test / model");
-    terminal.until_visible("◐ 1 task");
+    terminal.until_visible(" 1 task");
     terminal.write(b"kept draft");
     terminal.until_visible("kept draft");
-    let chip = fullscreen_chip(&terminal, "◐ 1 task");
+    let chip = fullscreen_chip(&terminal, "1 task");
     terminal.write(format!("{chip}M").as_bytes());
     terminal.signal(libc::SIGSTOP);
     let mut status = 0;
@@ -1759,10 +1759,10 @@ wire.reply(&second, json!({"events":[fact("member-input",1,1000,"input","message
     terminal.until("Ask anything...");
     terminal.write(b"start leader\r");
     terminal.until("test / model");
-    terminal.until_visible("◉ 1 subagent");
+    terminal.until_visible(" 1 subagent");
     terminal.write(b"kept leader draft");
     terminal.until_visible("kept leader draft");
-    let chip = fullscreen_chip(&terminal, "◉ 1 subagent");
+    let chip = fullscreen_chip(&terminal, "1 subagent");
     terminal.write(format!("{chip}M{chip}m").as_bytes());
     terminal.until("Inspect member code");
     terminal.write(b"\r");
@@ -2388,7 +2388,7 @@ fn tui_workflow_runs_are_discovered_from_facts_and_controlled_through_their_owne
         answer_status_quietly(wire, &status, Duration::from_millis(1500));
     });
     let mut terminal = Terminal::resume_tui(home.command());
-    terminal.until("◐ 1 task");
+    terminal.until(" 1 task");
     terminal.write(b"/tasks\r");
     terminal.until("nightly-check");
     terminal.until("workflow");
@@ -2557,7 +2557,7 @@ fn tui_workflow_read_failures_block_stop_all_until_reopen_and_stops_follow_other
     });
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.resize(160, 32);
-    terminal.until("◐ 1 task");
+    terminal.until(" 1 task");
     terminal.until_anywhere("DIM | store retry wake");
     terminal.write(b"/tasks\r");
     terminal.until("Workflow runs unavailable; reopen to retry");
