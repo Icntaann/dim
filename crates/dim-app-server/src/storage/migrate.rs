@@ -653,6 +653,11 @@ fn migrate_store_inner(
         upgraded.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
         upgrade_model1(&upgraded, from)?;
         upgraded.execute_batch("COMMIT").map_err(error)?;
+        if known_format(&schema(&upgraded)?, Some(i64::from(FORMAT))) != Some(FORMAT) {
+            return Err(error(
+                "in-place migrated native store has an unexpected schema",
+            ));
+        }
         let _ = upgraded.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
         upgraded.close().map_err(|(_, failure)| error(failure))?;
         return Ok(MigratedStore {
