@@ -777,6 +777,15 @@ impl Shared {
         if current.state.is_terminal() {
             return;
         }
+        // The generation's token is cancelled before any of its services are
+        // withdrawn, so a call that loses a service while the generation
+        // unloads fails here after that cancellation. That failure is the
+        // unload talking, not the task: A.6 gives the unload write the
+        // terminal fact for every provider task without a handle, and a task
+        // that never reached its executor is `interrupted`, not `failed`.
+        if self.ctx.cancellation_token().is_cancelled() {
+            return;
+        }
         let error = TaskError {
             code: code.into(),
             message: message.into(),
