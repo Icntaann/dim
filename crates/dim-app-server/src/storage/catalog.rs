@@ -2,20 +2,21 @@ use super::{
     SessionStore, metadata,
     postgres::catalog::Visibility,
     sqlite::error,
-    timeline::{Row, SessionBackend, read_sequence, stored_origin},
+    timeline::{Row, SessionBackend, read_sequence, stored_origin, validate_directory},
 };
 use crate::protocol::{
-    Catalog, CatalogResult, SessionInfo, SessionSummary, WorkspaceSummaries,
+    BranchSummary, Catalog, CatalogResult, SessionInfo, SessionSummary, WorkspaceSummaries,
     WorkspaceSummariesResult, WorkspaceSummary,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::host::{CancelledFn, call_until_cancelled};
-use dim_agent_runtime::{AgentError, Result};
+use dim_agent_runtime::{AgentError, BranchRecord, Result, StoredBranch};
 use dim_agent_types::{
     ContentBlock, EventKind, InputMessageData, ModelId, ROOT_BRANCH_ID, markup::runtime_context,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use tokio_util::sync::CancellationToken;
 
 const DECODABLE: &str = "json_valid(s.config) \
@@ -341,12 +342,19 @@ impl SessionStore {
                     };
                     let page = timeline
                         .db
-                        .catalog(request, agent, visibility, cursor, cancel)
+                        .catalog(request, agent, visibility, cursor, cancel.clone())
                         .await?;
-                    return page.finish(limit, &digest);
+                    let mut result = page.finish(limit, &digest)?;
+                    if !result.sessions.is_empty() {
+                        timeline
+                            .db
+                            .attach_branch_summaries(&mut result.sessions, cancel)
+                            .await?;
+                    }
+                    return Ok(result);
                 }
             };
-            let page = timeline.db.run_read_cancellable(cancel, move |connection| {
+            timeline.db.run_read_cancellable(cancel, move |connection| {
             let acp_history = request.with_acp_sessions && request.with_acp_history;
             let preview_order = request.with_preview && !acp_history;
             let forced_index = match (request.session_ids.is_some(), preview_order) {
@@ -435,6 +443,7 @@ impl SessionStore {
                         updated_at: read_sequence(row, 9).map_err(error)?,
                         closed: false,
                         source_cwd: None,
+                        branches: None,
                     })
                 })();
                 match parsed {
@@ -444,9 +453,12 @@ impl SessionStore {
                     }
                 }
             }
-            Ok(CatalogWindow { sessions, fetched, last })
-        }).await?;
-            page.finish(limit, &digest)
+            let mut result = CatalogWindow { sessions, fetched, last }.finish(limit, &digest)?;
+            if !result.sessions.is_empty() {
+                attach_sqlite_branch_summaries(connection, &mut result.sessions)?;
+            }
+            Ok(result)
+        }).await
         })
         .await
     }
@@ -566,6 +578,362 @@ impl SessionStore {
             next_cursor,
         })
     }
+}
+
+pub(super) struct ValidatedBranches {
+    pub branches: Vec<StoredBranch>,
+    pub ended: HashSet<String>,
+}
+
+#[derive(Default)]
+pub(super) struct RootBranchFacts {
+    pub default_branch: Option<String>,
+    pub default_corrupt: bool,
+    pub forked_at: Option<u64>,
+    pub failed_children: Option<HashSet<String>>,
+}
+
+pub(super) fn partition_branch_directories<'a>(
+    session_ids: impl IntoIterator<Item = &'a str>,
+    mut grouped: HashMap<String, (BTreeMap<String, StoredBranch>, HashSet<String>)>,
+    corrupt: &HashSet<String>,
+) -> (
+    HashMap<String, BranchSummary>,
+    HashMap<String, ValidatedBranches>,
+) {
+    let mut resolved = HashMap::new();
+    let mut multi = HashMap::new();
+    for session_id in session_ids {
+        if corrupt.contains(session_id) {
+            continue;
+        }
+        let Some((branches, ended)) = grouped.remove(session_id) else {
+            continue;
+        };
+        match validate_directory(branches) {
+            Ok(ordered) if ordered.len() == 1 => {
+                resolved.insert(
+                    session_id.to_owned(),
+                    BranchSummary {
+                        default_branch_id: ROOT_BRANCH_ID.to_owned(),
+                        branch_count: 1,
+                        open_branch_count: 1,
+                        has_branches: false,
+                    },
+                );
+            }
+            Ok(ordered) => {
+                multi.insert(
+                    session_id.to_owned(),
+                    ValidatedBranches {
+                        branches: ordered,
+                        ended,
+                    },
+                );
+            }
+            Err(reason) => {
+                tracing::warn!(session_id, error = %reason, "Branch summary unavailable for catalog row");
+            }
+        }
+    }
+    (resolved, multi)
+}
+
+pub(super) fn summarize_branches(
+    validated: &ValidatedBranches,
+    root: &RootBranchFacts,
+) -> Option<BranchSummary> {
+    if root.default_corrupt {
+        return None;
+    }
+    let by_id: HashMap<&str, &StoredBranch> = validated
+        .branches
+        .iter()
+        .map(|branch| (branch.info.id.as_str(), branch))
+        .collect();
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for branch in &validated.branches {
+        if let Some(parent) = branch.info.parent.as_deref() {
+            children
+                .entry(parent)
+                .or_default()
+                .push(branch.info.id.as_str());
+        }
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Status {
+        Open,
+        Ended,
+        Excluded,
+    }
+    let mut statuses: HashMap<&str, Status> = HashMap::with_capacity(validated.branches.len());
+    statuses.insert(ROOT_BRANCH_ID, Status::Open);
+    let mut queue = VecDeque::from([ROOT_BRANCH_ID]);
+    let mut branch_count = 1u64;
+    let mut open_branch_count = 1u64;
+    while let Some(parent_id) = queue.pop_front() {
+        let parent_status = statuses[parent_id];
+        let Some(kids) = children.get(parent_id) else {
+            continue;
+        };
+        for &child_id in kids {
+            let branch = by_id[child_id];
+            let status = match parent_status {
+                Status::Excluded => Status::Excluded,
+                Status::Open | Status::Ended => {
+                    if branch.sequence == 0 {
+                        let copied_from_fork = parent_id == ROOT_BRANCH_ID
+                            && branch
+                                .info
+                                .create_anchor
+                                .zip(root.forked_at)
+                                .is_some_and(|(anchor, forked)| anchor < forked);
+                        if copied_from_fork {
+                            let failed = root.failed_children.as_ref()?;
+                            if failed.contains(child_id) {
+                                Status::Excluded
+                            } else {
+                                Status::Ended
+                            }
+                        } else {
+                            Status::Excluded
+                        }
+                    } else if parent_status == Status::Ended || validated.ended.contains(child_id) {
+                        Status::Ended
+                    } else {
+                        Status::Open
+                    }
+                }
+            };
+            match status {
+                Status::Open => {
+                    branch_count += 1;
+                    open_branch_count += 1;
+                }
+                Status::Ended => {
+                    branch_count += 1;
+                }
+                Status::Excluded => {}
+            }
+            statuses.insert(child_id, status);
+            queue.push_back(child_id);
+        }
+    }
+    let default_branch_id = root
+        .default_branch
+        .as_deref()
+        .filter(|id| statuses.get(*id) == Some(&Status::Open))
+        .unwrap_or(ROOT_BRANCH_ID)
+        .to_owned();
+    Some(BranchSummary {
+        default_branch_id,
+        branch_count,
+        open_branch_count,
+        has_branches: branch_count > 1,
+    })
+}
+
+pub(super) fn needs_failed_children_check(
+    validated: &ValidatedBranches,
+    forked_at: Option<u64>,
+) -> bool {
+    let Some(forked_at) = forked_at else {
+        return false;
+    };
+    validated.branches.iter().any(|branch| {
+        branch.sequence == 0
+            && branch.info.parent.as_deref() == Some(ROOT_BRANCH_ID)
+            && branch
+                .info
+                .create_anchor
+                .is_some_and(|anchor| anchor < forked_at)
+    })
+}
+
+fn attach_sqlite_branch_summaries(
+    connection: &Connection,
+    sessions: &mut [SessionSummary],
+) -> Result<()> {
+    let session_ids: Vec<&str> = sessions
+        .iter()
+        .map(|summary| summary.session.session_id.as_str())
+        .collect();
+    let encoded_ids = serde_json::to_string(&session_ids).map_err(error)?;
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT b.session_id, b.branch_id, b.info, b.sequence, \
+             CASE WHEN b.branch_id = 'main' THEN 0 ELSE EXISTS(\
+                 SELECT 1 FROM timeline_events e INDEXED BY timeline_events_by_kind \
+                 WHERE e.session_id = b.session_id AND e.branch_id = b.branch_id \
+                 AND e.kind = 'branch/end'\
+             ) END \
+             FROM timeline_branches b \
+             WHERE b.session_id IN (SELECT value FROM json_each(?1))",
+        )
+        .map_err(error)?;
+    let mut rows = statement.query([&encoded_ids]).map_err(error)?;
+    let mut grouped: HashMap<String, (BTreeMap<String, StoredBranch>, HashSet<String>)> =
+        HashMap::with_capacity(session_ids.len());
+    let mut corrupt = HashSet::new();
+    while let Some(row) = rows.next().map_err(error)? {
+        let session_id: String = row.get(0).map_err(error)?;
+        if corrupt.contains(&session_id) {
+            continue;
+        }
+        let branch_id: String = row.get(1).map_err(error)?;
+        let info_text: String = row.get(2).map_err(error)?;
+        let sequence = match read_sequence(row, 3) {
+            Ok(sequence) => sequence,
+            Err(reason) => {
+                tracing::warn!(session_id = %session_id, error = %reason, "Branch summary unavailable for catalog row");
+                corrupt.insert(session_id);
+                continue;
+            }
+        };
+        let has_end = row.get::<_, i64>(4).map_err(error)? != 0;
+        let info = match serde_json::from_str::<BranchRecord>(&info_text) {
+            Ok(info) if info.id == branch_id => info,
+            Ok(_) => {
+                tracing::warn!(session_id = %session_id, "Branch summary unavailable for catalog row: branch directory identity mismatch");
+                corrupt.insert(session_id);
+                continue;
+            }
+            Err(reason) => {
+                tracing::warn!(session_id = %session_id, error = %reason, "Branch summary unavailable for catalog row");
+                corrupt.insert(session_id);
+                continue;
+            }
+        };
+        let entry = grouped.entry(session_id).or_default();
+        if has_end {
+            entry.1.insert(branch_id.clone());
+        }
+        entry.0.insert(branch_id, StoredBranch { info, sequence });
+    }
+    drop(rows);
+    drop(statement);
+
+    let (mut resolved, multi) =
+        partition_branch_directories(session_ids.iter().copied(), grouped, &corrupt);
+
+    if !multi.is_empty() {
+        let multi_ids: Vec<&str> = multi.keys().map(String::as_str).collect();
+        let encoded_multi_ids = serde_json::to_string(&multi_ids).map_err(error)?;
+        let mut default_facts: HashMap<String, (u64, Option<String>, bool)> = HashMap::new();
+        let mut forked_at_by_session: HashMap<String, u64> = HashMap::new();
+        let mut root_stmt = connection
+            .prepare_cached(
+                "WITH target_ids(session_id) AS (SELECT value FROM json_each(?1)), \
+                 latest AS (\
+                     SELECT e.session_id, e.kind, MAX(e.sequence) AS sequence \
+                     FROM target_ids t \
+                     JOIN timeline_events e INDEXED BY timeline_events_by_kind \
+                       ON e.session_id = t.session_id AND e.branch_id = 'main' \
+                      AND e.kind IN ('branch/default', 'session/forked') \
+                     GROUP BY e.session_id, e.kind\
+                 ) \
+                 SELECT l.session_id, l.kind, l.sequence, \
+                        CASE WHEN l.kind = 'branch/default' \
+                                  AND json_valid(e.body) \
+                                  AND json_type(e.body, '$.record.event.data.branch') = 'text' \
+                             THEN json_extract(e.body, '$.record.event.data.branch') END, \
+                        CASE WHEN l.kind = 'branch/default' \
+                                  AND (NOT json_valid(e.body) \
+                                       OR json_type(e.body, '$.record.event.data.branch') != 'text') \
+                             THEN 1 ELSE 0 END \
+                 FROM latest l \
+                 JOIN timeline_events e \
+                   ON e.session_id = l.session_id AND e.branch_id = 'main' AND e.sequence = l.sequence",
+            )
+            .map_err(error)?;
+        let mut rows = root_stmt.query([&encoded_multi_ids]).map_err(error)?;
+        while let Some(row) = rows.next().map_err(error)? {
+            let session_id: String = row.get(0).map_err(error)?;
+            let kind: String = row.get(1).map_err(error)?;
+            let sequence = read_sequence(row, 2).map_err(error)?;
+            if kind == "branch/default" {
+                let target: Option<String> = row.get(3).map_err(error)?;
+                let is_corrupt = row.get::<_, i64>(4).map_err(error)? != 0;
+                default_facts.insert(session_id, (sequence, target, is_corrupt));
+            } else if kind == "session/forked" {
+                forked_at_by_session.insert(session_id, sequence);
+            }
+        }
+        drop(rows);
+        drop(root_stmt);
+
+        let mut facts_by_session: HashMap<String, RootBranchFacts> =
+            HashMap::with_capacity(multi.len());
+        let mut check_failed_ids: Vec<&str> = Vec::new();
+        for (session_id, validated) in &multi {
+            let forked_at = forked_at_by_session.remove(session_id);
+            let mut facts = RootBranchFacts {
+                forked_at,
+                ..RootBranchFacts::default()
+            };
+            if let Some((default_seq, target, is_corrupt)) = default_facts.remove(session_id)
+                && forked_at.is_none_or(|fork_seq| default_seq > fork_seq)
+            {
+                if is_corrupt {
+                    facts.default_corrupt = true;
+                } else {
+                    facts.default_branch = target;
+                }
+            }
+            if !facts.default_corrupt && needs_failed_children_check(validated, facts.forked_at) {
+                facts.failed_children = Some(HashSet::new());
+                check_failed_ids.push(session_id.as_str());
+            }
+            facts_by_session.insert(session_id.clone(), facts);
+        }
+
+        if !check_failed_ids.is_empty() {
+            let encoded_failed_ids = serde_json::to_string(&check_failed_ids).map_err(error)?;
+            let mut failed_stmt = connection
+                .prepare_cached(
+                    "SELECT session_id, \
+                            CASE WHEN json_valid(body) AND json_type(body, '$.record.event.data.branch') = 'text' \
+                                 THEN json_extract(body, '$.record.event.data.branch') END, \
+                            CASE WHEN NOT json_valid(body) OR json_type(body, '$.record.event.data.branch') != 'text' \
+                                 THEN 1 ELSE 0 END \
+                     FROM timeline_events INDEXED BY timeline_events_by_kind \
+                     WHERE session_id IN (SELECT value FROM json_each(?1)) \
+                       AND branch_id = 'main' AND kind = 'branch/create-failed'",
+                )
+                .map_err(error)?;
+            let mut rows = failed_stmt.query([&encoded_failed_ids]).map_err(error)?;
+            while let Some(row) = rows.next().map_err(error)? {
+                let session_id: String = row.get(0).map_err(error)?;
+                let target: Option<String> = row.get(1).map_err(error)?;
+                let is_corrupt = row.get::<_, i64>(2).map_err(error)? != 0;
+                if let Some(facts) = facts_by_session.get_mut(&session_id) {
+                    if is_corrupt {
+                        facts.failed_children = None;
+                    } else if let (Some(failed), Some(branch)) =
+                        (facts.failed_children.as_mut(), target)
+                    {
+                        failed.insert(branch);
+                    }
+                }
+            }
+        }
+
+        for (session_id, validated) in &multi {
+            let facts = facts_by_session
+                .get(session_id)
+                .expect("multi session facts");
+            if let Some(summary) = summarize_branches(validated, facts) {
+                resolved.insert(session_id.clone(), summary);
+            } else {
+                tracing::warn!(session_id = %session_id, "Branch summary unavailable for catalog row");
+            }
+        }
+    }
+
+    for summary in sessions {
+        summary.branches = resolved.remove(&summary.session.session_id);
+    }
+    Ok(())
 }
 
 pub(super) struct CatalogWindow {
@@ -997,6 +1365,175 @@ mod tests {
             .collect();
         assert_eq!(page, vec![sessions[0].0.as_str()], "{second}");
         assert!(second["result"]["nextCursor"].is_null(), "{second}");
+
+        server.shutdown();
+        server.join().await.unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn catalog_pages_across_malformed_config_unavailable_branch_and_childless() {
+        let directory =
+            std::env::temp_dir().join(format!("dim-catalog-branch-page-{}", uuid::Uuid::new_v4()));
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        dim_agent_capabilities::defaults::mock_hosts(&mut builder);
+        dim_agent_capabilities::defaults::install(&mut builder);
+        let server = serve(
+            builder,
+            ServerConfig {
+                database_path: Some(directory.join("store.sqlite")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let address = server.websocket_address.unwrap();
+        let mut wire = connect(address).await;
+        let mut sessions = Vec::new();
+        for (id, time) in [(2u64, 100u64), (3, 200), (4, 300), (5, 400)] {
+            send(
+                &mut wire,
+                id,
+                "session.create",
+                json!({"cwd":std::env::temp_dir()}),
+            )
+            .await;
+            let session = response(&mut wire, id).await["result"]["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            sessions.push((session, time));
+        }
+        drop(wire);
+        server.shutdown();
+        server.join().await.unwrap();
+
+        let malformed_config = sessions[3].0.clone();
+        let unavailable_branch = sessions[2].0.clone();
+        let childless = sessions[1].0.clone();
+        let next_page = sessions[0].0.clone();
+        {
+            let connection = Connection::open(directory.join("store.sqlite")).unwrap();
+            for (session, time) in &sessions {
+                connection
+                    .execute(
+                        "UPDATE session_catalog SET updated_at_ms=?2 WHERE session_id=?1",
+                        params![session, *time as i64],
+                    )
+                    .unwrap();
+            }
+            connection
+                .execute(
+                    "UPDATE agent_sessions SET config='not json' WHERE session_id=?1",
+                    [&malformed_config],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "UPDATE timeline_branches SET info='not json' WHERE session_id=?1 AND branch_id='main'",
+                    [&unavailable_branch],
+                )
+                .unwrap();
+        }
+
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        dim_agent_capabilities::defaults::mock_hosts(&mut builder);
+        dim_agent_capabilities::defaults::install(&mut builder);
+        let server = serve(
+            builder,
+            ServerConfig {
+                database_path: Some(directory.join("store.sqlite")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let address = server.websocket_address.unwrap();
+        let mut wire = connect(address).await;
+
+        send(&mut wire, 10, "session.catalog", json!({"limit":2})).await;
+        let first = response(&mut wire, 10).await;
+        let first_rows = first["result"]["sessions"].as_array().unwrap();
+        let first_ids: Vec<&str> = first_rows
+            .iter()
+            .map(|summary| summary["sessionId"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            first_ids,
+            vec![unavailable_branch.as_str(), childless.as_str()],
+            "{first}"
+        );
+        assert!(
+            first_rows[0].get("branches").is_none(),
+            "listable row with unreadable branch metadata omits branches: {first}"
+        );
+        assert_eq!(
+            first_rows[1]["branches"],
+            json!({
+                "defaultBranchId": "main",
+                "branchCount": 1,
+                "openBranchCount": 1,
+                "hasBranches": false
+            }),
+            "{first}"
+        );
+
+        let cursor = first["result"]["nextCursor"]
+            .as_str()
+            .expect("a full page returns a cursor");
+        send(
+            &mut wire,
+            11,
+            "session.catalog",
+            json!({"limit":2,"cursor":cursor}),
+        )
+        .await;
+        let second = response(&mut wire, 11).await;
+        let second_rows = second["result"]["sessions"].as_array().unwrap();
+        let second_ids: Vec<&str> = second_rows
+            .iter()
+            .map(|summary| summary["sessionId"].as_str().unwrap())
+            .collect();
+        assert_eq!(second_ids, vec![next_page.as_str()], "{second}");
+        assert_eq!(
+            second_rows[0]["branches"],
+            json!({
+                "defaultBranchId": "main",
+                "branchCount": 1,
+                "openBranchCount": 1,
+                "hasBranches": false
+            }),
+            "{second}"
+        );
+        assert!(second["result"]["nextCursor"].is_null(), "{second}");
+
+        send(&mut wire, 12, "session.summaries", json!({})).await;
+        let summaries = response(&mut wire, 12).await;
+        let summary_rows = summaries["result"].as_array().unwrap();
+        let summary_ids: Vec<&str> = summary_rows
+            .iter()
+            .map(|summary| summary["sessionId"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            summary_ids,
+            vec![
+                unavailable_branch.as_str(),
+                childless.as_str(),
+                next_page.as_str(),
+            ],
+            "{summaries}"
+        );
+        assert!(summary_rows[0].get("branches").is_none(), "{summaries}");
+        assert_eq!(
+            summary_rows[1]["branches"],
+            json!({
+                "defaultBranchId": "main",
+                "branchCount": 1,
+                "openBranchCount": 1,
+                "hasBranches": false
+            }),
+            "{summaries}"
+        );
 
         server.shutdown();
         server.join().await.unwrap();

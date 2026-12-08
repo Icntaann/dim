@@ -776,6 +776,12 @@ export type StoreSessionSummary = StoreSessionInfo
     closed: boolean;
     /** The canonical source workspace of the managed worktree the Session was created in. */
     sourceCwd?: string;
+    branches?: {
+      defaultBranchId: string;
+      branchCount: number | bigint;
+      openBranchCount: number | bigint;
+      hasBranches: boolean;
+    };
   };
 
 /** Session Timeline storage binding; resource-faces §5. Generated from TimelineStoreFace's
