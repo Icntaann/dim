@@ -26,21 +26,56 @@ enum Action {
     TakeB,
 }
 
-struct IdleLoop(tokio::sync::watch::Sender<LoopSnapshot>);
-impl LoopState for IdleLoop {
-    fn state(&self) -> LoopSnapshot {
+pub(crate) struct IdleLoopFace {
+    unloading: tokio_util::sync::CancellationToken,
+}
+
+#[rutis::service(name = "agentLoop")]
+impl IdleLoopFace {
+    pub fn state(&self) -> LoopSnapshot {
         LoopSnapshot::default()
     }
-    fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-        self.0.subscribe()
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "rutis::service parses the raw callback type syntax"
+    )]
+    pub async fn observe(
+        &self,
+        listener: Arc<
+            dyn Fn(LoopSnapshot) -> BoxFuture<'static, std::result::Result<(), rutis::Error>>
+                + Send
+                + Sync,
+        >,
+        cancelled: Arc<
+            dyn Fn() -> BoxFuture<'static, std::result::Result<(), rutis::Error>> + Send + Sync,
+        >,
+    ) {
+        let cancel = cancelled();
+        tokio::pin!(cancel);
+        tokio::select! {
+            biased;
+            _ = self.unloading.cancelled() => return,
+            _ = &mut cancel => return,
+            result = listener(LoopSnapshot::default()) => {
+                if result.is_err() {
+                    return;
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = self.unloading.cancelled() => {}
+            _ = &mut cancel => {}
+        }
     }
 }
 
 type ProbedBranch = Arc<Mutex<Option<(Arc<Timeline>, Ctx)>>>;
 
 struct Probe {
-    idle: Key<dyn LoopState>,
     timeline: Key<Timeline>,
+    branch: rutis::host::InstanceId,
     seen: ProbedBranch,
 }
 
@@ -54,10 +89,10 @@ impl DynPlugin for Probe {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             ctx.provide_at(
-                self.idle.clone(),
-                Arc::new(IdleLoop(
-                    tokio::sync::watch::channel(LoopSnapshot::default()).0,
-                )) as Arc<dyn LoopState>,
+                Key::<IdleLoopFace>::of().instance(self.branch),
+                Arc::new(IdleLoopFace {
+                    unloading: ctx.cancellation_token(),
+                }),
             )?;
             *self.seen.lock().unwrap() = Some((ctx.require_at(&self.timeline)?, ctx.clone()));
             Ok(Effect::Done)
@@ -272,8 +307,8 @@ async fn wait_timeline_traces_match_the_notification_contract() {
             "test.wait-protocol",
             move |names| {
                 Ok(Box::new(Probe {
-                    idle: names.key()?,
                     timeline: names.key()?,
+                    branch: names.instance(BRANCH_GROUP)?,
                     seen: capture.clone(),
                 }))
             },

@@ -1,5 +1,6 @@
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
+    agent_loop::AgentLoop,
     defaults,
     history::{
         HistoryEntry, HistoryRenderer, project_context_history, project_history, summary_message,
@@ -1710,9 +1711,9 @@ async fn restoring_each_preparation_handoff_settles_without_replaying_work() {
         assert_eq!(
             session
                 .line("main")
-                .map(|owner| owner.get::<LoopSnapshot>())
+                .and_then(|owner| owner.service::<AgentLoop>())
                 .unwrap()
-                .unwrap()
+                .state()
                 .turn_id,
             None
         );

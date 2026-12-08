@@ -1,5 +1,6 @@
+use dim_agent_capabilities::model_provider::ModelProgress;
 use dim_agent_capabilities::session_broadcast::SessionNotice;
-use dim_agent_runtime::{BranchDirectoryEntry, BranchDirectoryState, ModelProgress, TimelineInfo};
+use dim_agent_runtime::{BranchDirectoryEntry, BranchDirectoryState, TimelineInfo};
 use dim_agent_types::{AgentEvent, ApprovalDecision, BranchSource, EventKind, ModelFailureKind};
 use serde::Serialize;
 use std::sync::Arc;
@@ -1065,7 +1066,7 @@ mod tests {
             "session".into(),
             "main".into(),
             ModelProgress {
-                tools: vec![dim_agent_runtime::ToolProgress {
+                tools: vec![dim_agent_capabilities::model_provider::ToolProgress {
                     call_id: "call".into(),
                     name: "mcp_github_abc".into(),
                     arguments: "{".into(),

@@ -1,7 +1,7 @@
 use super::context_reads::CountContextReads;
 use super::*;
 use dim_agent_capabilities::{
-    agent_loop::{AgentLoop, compact},
+    agent_loop::AgentLoop,
     context_model::{ProductContextModel, window_facts_for_route},
     context_preparation::ContextPreparation,
     defaults,
@@ -464,14 +464,13 @@ async fn a_non_replaying_model_switch_reads_no_history() {
 }
 
 async fn compact_and_wait(session: &Session) -> ContextCompactionData {
-    let command = compact(
-        &session
-            .line("main")
-            .unwrap()
-            .service::<AgentLoop>()
-            .unwrap(),
-    )
-    .expect("the manual compaction command");
+    let command = session
+        .line("main")
+        .unwrap()
+        .service::<AgentLoop>()
+        .unwrap()
+        .compact()
+        .expect("the manual compaction command");
     let mut published = session
         .publication("main")
         .expect("main is a published line")

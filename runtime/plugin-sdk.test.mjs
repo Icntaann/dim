@@ -479,6 +479,43 @@ void branch.wait.wait(null, 1000, cancelled);
 void branch.sessionScope.call({ service: 'toolHost', method: 'resolveWrite', args: [{ id: 'c1', name: 'write', input: {} }] });
 // @ts-expect-error toolHost.execute carries a cancellation callback and is not routable.
 void branch.sessionScope.call({ service: 'toolHost', method: 'execute', args: [{ id: 'c1', name: 'read', input: {} }, { turnId: 't', requestId: 'r', branchId: 'main' }] });
+const loopState: import('dimcode/plugin').LoopSnapshot = await branch.agentLoop.state();
+const loopPhase: 'idle' | 'running' | 'stopping' = loopState.phase;
+const compactSeq: number | bigint = await branch.agentLoop.compact();
+const stoppedSeq: number | bigint | null = await branch.agentLoop.stopTurn('turn-1', 'stop');
+const loopObserved: Promise<void> = branch.agentLoop.observe(snapshot => { void snapshot.turnId; }, cancelled);
+const routedLoopState: import('dimcode/plugin').LoopSnapshot = await branch.sessionScope.lineCall({
+  lineId: 'main', service: 'agentLoop', method: 'state', args: [],
+});
+const routedCompact: number | bigint = await branch.sessionScope.lineCall({
+  lineId: 'main', service: 'agentLoop', method: 'compact', args: [],
+});
+const routedStopTurn: number | bigint | null = await branch.sessionScope.lineCall({
+  lineId: 'main', service: 'agentLoop', method: 'stopTurn', args: ['turn-1', 'stop'],
+});
+void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'agentLoop', method: 'stopTurn', args: ['turn-1', 'stop'] });
+declare const loopErr: import('dimcode/plugin').LoopOperationErrorThrown;
+const loopErrCode: 'closed' | 'reloading' | 'commit' = loopErr.code;
+const modelProgress: import('dimcode/plugin').ModelProgress = await branch.modelProvider.progress();
+const progressObserved: Promise<void> = branch.modelProvider.observe(progress => { void progress.textOffset; }, cancelled);
+const routedProgress: import('dimcode/plugin').ModelProgress = await branch.sessionScope.lineCall({
+  lineId: 'main', service: 'modelProvider', method: 'progress', args: [],
+});
+void [loopPhase, compactSeq, stoppedSeq, loopObserved, routedLoopState, routedCompact, routedStopTurn, loopErrCode, modelProgress, progressObserved, routedProgress];
+// @ts-expect-error compactCommand was renamed to compact.
+void branch.agentLoop.compactCommand();
+// @ts-expect-error agentLoop.observe requires a cancellation callback.
+void branch.agentLoop.observe(() => {});
+// @ts-expect-error modelProvider.observe requires a cancellation callback.
+void branch.modelProvider.observe(() => {});
+// @ts-expect-error agentLoop.observe carries callbacks and is not routable.
+void branch.sessionScope.lineCall({ lineId: 'main', service: 'agentLoop', method: 'observe', args: [() => {}, cancelled] });
+// @ts-expect-error modelProvider.observe carries callbacks and is not routable.
+void branch.sessionScope.lineCall({ lineId: 'main', service: 'modelProvider', method: 'observe', args: [() => {}, cancelled] });
+// @ts-expect-error agentLoop.observe is not routable through sessions.call.
+void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'agentLoop', method: 'observe', args: [() => {}, cancelled] });
+// @ts-expect-error modelProvider.observe is not routable through sessions.call.
+void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'modelProvider', method: 'observe', args: [() => {}, cancelled] });
 declare const failed: AgentErrorThrown;
 const code: string = failed.code;
 void own; void parentCut; void active; void closing; void identity; void code;

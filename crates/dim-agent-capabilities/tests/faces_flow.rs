@@ -1,9 +1,11 @@
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
+    agent_loop::{AgentLoop, LoopOperationError},
     approval::{AdmitRequest, Approval},
     defaults,
     host::*,
     input_queue::{InputQueue, InputUpdateRequest, PendingRequest},
+    model_provider::{ModelProgress, ModelProvider},
     permission::{
         AdmitDecisionRequest, AdviceReply, Decision, DecisionReply, DecisionRequest, Permission,
     },
@@ -1027,4 +1029,561 @@ async fn tool_host_executes_as_the_typed_port_does() {
     }
 
     host.close().await.unwrap();
+}
+
+struct GatedStreamModel {
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl ModelDriver for GatedStreamModel {
+    fn invoke(
+        &self,
+        _request: Arc<ModelRequest>,
+        _connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let release = self.release.clone();
+        Box::pin(async move {
+            let stream = futures_util::stream::unfold(
+                (0u8, cancel, release),
+                |(step, cancel, release)| async move {
+                    match step {
+                        0 => Some((
+                            Ok(ModelChunk::MessageStart {
+                                message_id: "msg-gated".into(),
+                            }),
+                            (1, cancel, release),
+                        )),
+                        1 => Some((Ok(ModelChunk::Text("hello".into())), (2, cancel, release))),
+                        2 => {
+                            tokio::select! {
+                                () = cancel.cancelled() => return None,
+                                () = release.notified() => {}
+                            }
+                            Some((Ok(ModelChunk::TextEnd), (3, cancel, release)))
+                        }
+                        3 => Some((
+                            Ok(ModelChunk::Content(vec![MessagePart::Text {
+                                provider_metadata: None,
+                                text: "hello".into(),
+                                start_time: None,
+                                end_time: None,
+                            }])),
+                            (4, cancel, release),
+                        )),
+                        4 => Some((
+                            Ok(ModelChunk::MessageStop {
+                                message_id: "msg-gated".into(),
+                                reason: ModelStopReason::EndTurn,
+                            }),
+                            (5, cancel, release),
+                        )),
+                        _ => None,
+                    }
+                },
+            );
+            Ok(Box::pin(stream) as ModelStream)
+        })
+    }
+}
+
+struct HoldUnload {
+    agent_loop: rutis::host::Key<AgentLoop>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl DynPlugin for HoldUnload {
+    fn name(&self) -> &str {
+        "HoldUnload"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.agent_loop.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let _ = ctx.require_at(&self.agent_loop)?;
+            let armed = self.armed.clone();
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            ctx.effect(move || async move {
+                if armed.load(std::sync::atomic::Ordering::SeqCst) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(())
+            })?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_loop_and_model_provider_faces_match_typed_methods_observe_and_report_wire_errors() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let branch_ctx = Arc::new(Mutex::new(None));
+    let close_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let close_entered = Arc::new(tokio::sync::Notify::new());
+    let close_release = Arc::new(tokio::sync::Notify::new());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .process_value(Arc::new(ModelHost(Arc::new(GatedStreamModel {
+            release: release.clone(),
+        }))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
+        .session_value(Arc::new(
+            dim_agent_capabilities::history::HistoryRenderer::default(),
+        ))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(None)))
+        .session_value(Arc::new(CompactionStrategyHost(None)))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    let branches = branch_ctx.clone();
+    builder.require_feature(
+        Feature::new("FaceProbe").branch("FaceProbeBranch", move |_| {
+            Ok(Box::new(HandsItsContext {
+                name: "FaceProbeBranch",
+                slot: branches.clone(),
+            }))
+        }),
+    );
+    let armed = close_armed.clone();
+    let entered = close_entered.clone();
+    let release_close = close_release.clone();
+    builder.require_feature(
+        Feature::new("HoldUnload").branch("HoldUnload", move |names| {
+            Ok(Box::new(HoldUnload {
+                agent_loop: names.key()?,
+                armed: armed.clone(),
+                entered: entered.clone(),
+                release: release_close.clone(),
+            }))
+        }),
+    );
+    defaults::install(&mut builder);
+    let host = MinimalHost::start(&builder).await.unwrap();
+    let session = host
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let branch_instance =
+        group_instance(&session.branch_diagnostics("main").unwrap(), "BranchScope");
+    let branch_ctx = branch_ctx.lock().unwrap().take().expect("the branch probe");
+
+    let typed_loop = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .expect("agentLoop service");
+    let typed_provider = session
+        .line("main")
+        .and_then(|owner| owner.service::<ModelProvider>())
+        .expect("modelProvider service");
+
+    let wire_state = call(&branch_ctx, branch_instance, "agentLoop", "state", vec![]).await;
+    assert_eq!(
+        wire_state,
+        serde_json::to_value(typed_loop.state()).unwrap()
+    );
+    assert_eq!(wire_state, json!({"phase": "idle"}));
+
+    let wire_progress = call(
+        &branch_ctx,
+        branch_instance,
+        "modelProvider",
+        "progress",
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        wire_progress,
+        serde_json::to_value(typed_provider.progress()).unwrap()
+    );
+    assert_eq!(wire_progress["text"], json!(""));
+
+    let idle_stop = call(
+        &branch_ctx,
+        branch_instance,
+        "agentLoop",
+        "stopTurn",
+        vec![json!("turn-none").into(), json!("idle check").into()],
+    )
+    .await;
+    assert_eq!(idle_stop, json!(null));
+    assert_eq!(
+        typed_loop
+            .stop_turn("turn-none".into(), "idle check".into())
+            .unwrap(),
+        None
+    );
+
+    let (loop_tx, mut loop_rx) = tokio::sync::mpsc::unbounded_channel::<LoopSnapshot>();
+    let loop_stop = CancellationToken::new();
+    let typed_loop_observe = {
+        let typed_loop = typed_loop.clone();
+        let loop_stop = loop_stop.clone();
+        tokio::spawn(async move {
+            let read = typed_loop.clone();
+            typed_loop
+                .observe(
+                    Arc::new(move |snapshot| {
+                        let _ = read.state();
+                        let _ = loop_tx.send(snapshot);
+                        Box::pin(async { Ok(()) })
+                    }),
+                    cancelled_fn(&loop_stop),
+                )
+                .await;
+        })
+    };
+
+    let (wire_loop_tx, mut wire_loop_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let wire_loop_stop = CancellationToken::new();
+    let wire_loop_observe = {
+        let dispatch = branch_ctx
+            .get_at::<dyn HostDispatch>(&host_key("agentLoop").instance(branch_instance))
+            .expect("agentLoop HostDispatch");
+        let stop = wire_loop_stop.clone();
+        tokio::spawn(async move {
+            let listener = BridgeValue::callback(move |args| {
+                let BridgeValue::List(mut items) = args else {
+                    panic!("expected callback args list");
+                };
+                let value = decode_value(items.remove(0)).unwrap();
+                let _ = wire_loop_tx.send(value);
+                Ok(BridgeValue::future(async { Ok(json!(null).into()) }))
+            });
+            let cancelled = BridgeValue::callback(move |_| {
+                let stop = stop.clone();
+                Ok(BridgeValue::future(async move {
+                    stop.cancelled().await;
+                    Ok(json!(null).into())
+                }))
+            });
+            let reply = dispatch
+                .invoke("observe", BridgeValue::List(vec![listener, cancelled]))
+                .unwrap();
+            settle(reply).await.unwrap();
+        })
+    };
+
+    let (prov_tx, mut prov_rx) = tokio::sync::mpsc::unbounded_channel::<ModelProgress>();
+    let prov_stop = CancellationToken::new();
+    let typed_prov_observe = {
+        let typed_provider = typed_provider.clone();
+        let prov_stop = prov_stop.clone();
+        tokio::spawn(async move {
+            let read = typed_provider.clone();
+            typed_provider
+                .observe(
+                    Arc::new(move |progress| {
+                        let _ = read.progress();
+                        let _ = prov_tx.send(progress);
+                        Box::pin(async { Ok(()) })
+                    }),
+                    cancelled_fn(&prov_stop),
+                )
+                .await;
+        })
+    };
+
+    let (wire_prov_tx, mut wire_prov_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let wire_prov_stop = CancellationToken::new();
+    let wire_prov_observe = {
+        let dispatch = branch_ctx
+            .get_at::<dyn HostDispatch>(&host_key("modelProvider").instance(branch_instance))
+            .expect("modelProvider HostDispatch");
+        let stop = wire_prov_stop.clone();
+        tokio::spawn(async move {
+            let listener = BridgeValue::callback(move |args| {
+                let BridgeValue::List(mut items) = args else {
+                    panic!("expected callback args list");
+                };
+                let value = decode_value(items.remove(0)).unwrap();
+                let _ = wire_prov_tx.send(value);
+                Ok(BridgeValue::future(async { Ok(json!(null).into()) }))
+            });
+            let cancelled = BridgeValue::callback(move |_| {
+                let stop = stop.clone();
+                Ok(BridgeValue::future(async move {
+                    stop.cancelled().await;
+                    Ok(json!(null).into())
+                }))
+            });
+            let reply = dispatch
+                .invoke("observe", BridgeValue::List(vec![listener, cancelled]))
+                .unwrap();
+            settle(reply).await.unwrap();
+        })
+    };
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), loop_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .phase,
+        LoopPhase::Idle
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), wire_loop_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        json!({"phase": "idle"})
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), prov_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .text,
+        ""
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), wire_prov_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()["text"],
+        json!("")
+    );
+
+    session
+        .submit("hi".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+
+    let running = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = loop_rx.recv().await.unwrap();
+            if snapshot.phase == LoopPhase::Running && snapshot.turn_id.is_some() {
+                return snapshot;
+            }
+        }
+    })
+    .await
+    .expect("typed agentLoop.observe saw Running");
+    let turn_id = running.turn_id.clone().expect("running turn_id");
+
+    let wire_running = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let value = wire_loop_rx.recv().await.unwrap();
+            if value["phase"] == json!("running") && value["turnId"] == json!(turn_id) {
+                return value;
+            }
+        }
+    })
+    .await
+    .expect("wire agentLoop.observe saw Running");
+    assert_eq!(
+        wire_running,
+        call(&branch_ctx, branch_instance, "agentLoop", "state", vec![]).await
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if prov_rx.recv().await.unwrap().text == "hello" {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("typed modelProvider.observe saw streamed text");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if wire_prov_rx.recv().await.unwrap()["text"] == json!("hello") {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("wire modelProvider.observe saw streamed text");
+    assert_eq!(
+        call(
+            &branch_ctx,
+            branch_instance,
+            "modelProvider",
+            "progress",
+            vec![],
+        )
+        .await["text"],
+        json!("hello")
+    );
+
+    let stopped = call(
+        &branch_ctx,
+        branch_instance,
+        "agentLoop",
+        "stopTurn",
+        vec![json!(&turn_id).into(), json!("wire stop").into()],
+    )
+    .await;
+    assert!(
+        stopped.as_u64().is_some_and(|seq| seq > 0),
+        "agentLoop.stopTurn returns committed sequence: {stopped}"
+    );
+    session.idle("main").await.unwrap();
+    assert_eq!(typed_loop.state().phase, LoopPhase::Idle);
+    assert_eq!(typed_provider.progress().text, "");
+
+    let compact_seq = call(&branch_ctx, branch_instance, "agentLoop", "compact", vec![])
+        .await
+        .as_u64()
+        .expect("agentLoop.compact returns command sequence");
+    assert!(compact_seq > 0);
+    session.idle("main").await.unwrap();
+
+    wire_loop_stop.cancel();
+    wire_prov_stop.cancel();
+    tokio::time::timeout(Duration::from_secs(2), wire_loop_observe)
+        .await
+        .expect("cancelled wire agentLoop.observe ends")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), wire_prov_observe)
+        .await
+        .expect("cancelled wire modelProvider.observe ends")
+        .unwrap();
+
+    let old_loop_dispatch = branch_ctx
+        .get_at::<dyn HostDispatch>(&host_key("agentLoop").instance(branch_instance))
+        .expect("pre-reload agentLoop HostDispatch");
+    host.loader().restart("Loop").await.unwrap();
+    host.loader().restart("ModelProvider").await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), typed_loop_observe)
+        .await
+        .expect("reloaded agentLoop.observe ends")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), typed_prov_observe)
+        .await
+        .expect("reloaded modelProvider.observe ends")
+        .unwrap();
+
+    let reload_typed_compact = typed_loop
+        .compact()
+        .expect_err("pre-reload typed AgentLoop::compact fails");
+    assert!(matches!(
+        reload_typed_compact,
+        LoopOperationError::Reloading { .. }
+    ));
+    assert_eq!(
+        serde_json::to_value(&reload_typed_compact).unwrap()["code"],
+        json!("reloading")
+    );
+    let reload_typed_stop = typed_loop
+        .stop_turn("t1".into(), "why".into())
+        .expect_err("pre-reload typed AgentLoop::stop_turn fails");
+    assert!(matches!(
+        reload_typed_stop,
+        LoopOperationError::Reloading { .. }
+    ));
+    assert_eq!(
+        serde_json::to_value(&LoopOperationError::Commit {
+            message: "disk".into(),
+        })
+        .unwrap()["code"],
+        json!("commit")
+    );
+
+    let unavailable_compact = old_loop_dispatch
+        .invoke("compact", BridgeValue::List(vec![]))
+        .expect_err("unloaded HostDispatch rejects invoke with unavailable");
+    assert_eq!(
+        unavailable_compact.code(),
+        Some(rutis_bridge::session::code::UNAVAILABLE)
+    );
+
+    session.idle("main").await.unwrap();
+    let current_loop_dispatch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(dispatch) = branch_ctx
+                .get_at::<dyn HostDispatch>(&host_key("agentLoop").instance(branch_instance))
+            {
+                return dispatch;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reloaded agentLoop HostDispatch");
+    let current_loop = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .expect("reloaded agentLoop service");
+    let current_provider = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(provider) = session
+                .line("main")
+                .and_then(|owner| owner.service::<ModelProvider>())
+            {
+                return provider;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reloaded modelProvider service");
+    let close_loop_observe = {
+        let current_loop = current_loop.clone();
+        tokio::spawn(async move {
+            current_loop
+                .observe(Arc::new(|_| Box::pin(async { Ok(()) })), never_cancelled())
+                .await;
+        })
+    };
+    let close_prov_observe = tokio::spawn(async move {
+        current_provider
+            .observe(Arc::new(|_| Box::pin(async { Ok(()) })), never_cancelled())
+            .await;
+    });
+
+    close_armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let closing = tokio::spawn(async move { host.close().await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(2), close_entered.notified())
+        .await
+        .expect("branch entered closing before Loop unloaded");
+
+    let closed_compact = current_loop_dispatch
+        .invoke("compact", BridgeValue::List(vec![]))
+        .expect_err("closing agentLoop.compact returns wire closed error");
+    assert_eq!(closed_compact.code(), Some("closed"));
+
+    let closed_stop = current_loop_dispatch
+        .invoke(
+            "stopTurn",
+            BridgeValue::List(vec![json!("t1").into(), json!("why").into()]),
+        )
+        .expect_err("closing agentLoop.stopTurn returns wire closed error");
+    assert_eq!(closed_stop.code(), Some("closed"));
+
+    close_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), closing)
+        .await
+        .expect("host.close completes")
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), close_loop_observe)
+        .await
+        .expect("agentLoop.observe ends on close")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), close_prov_observe)
+        .await
+        .expect("modelProvider.observe ends on close")
+        .unwrap();
+
+    let closed_typed = current_loop
+        .compact()
+        .expect_err("closed typed AgentLoop::compact fails");
+    assert!(matches!(closed_typed, LoopOperationError::Closed { .. }));
+    let unavailable_after_close = current_loop_dispatch
+        .invoke("compact", BridgeValue::List(vec![]))
+        .expect_err("unloaded HostDispatch after close returns unavailable");
+    assert_eq!(
+        unavailable_after_close.code(),
+        Some(rutis_bridge::session::code::UNAVAILABLE)
+    );
 }

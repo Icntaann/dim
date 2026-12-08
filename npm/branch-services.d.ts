@@ -7,9 +7,25 @@ export interface RustError<Name extends string = string, Code extends string = s
   readonly data: Data
 }
 
+export type LoopOperationError =
+  | { code: "closed"; message: string }
+  | { code: "reloading"; message: string }
+  | { code: "commit"; message: string }
+
+export type LoopPhase = "idle" | "running" | "stopping"
+
+export type LoopSnapshot = {
+  phase: LoopPhase
+  turnId?: string | null
+}
+
 export interface AgentLoop {
-  /** @throws {AgentErrorThrown} */
-  compactCommand(): Promise<number | bigint>
+  /** @throws {LoopOperationErrorThrown} */
+  compact(): Promise<number | bigint>
+  /** @throws {LoopOperationErrorThrown} */
+  stopTurn(turnId: string, reason: string): Promise<number | bigint | null>
+  state(): Promise<LoopSnapshot>
+  observe(listener: (arg0: LoopSnapshot) => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<void>
 }
 
 export type BranchSource =
@@ -759,6 +775,53 @@ export type ReservedMethodsError = { code: "reserved"; message: string }
 export interface ReservedMethods {
   /** @throws {ReservedMethodsErrorThrown} */
   check(request: ReservedMethodsRequest): Promise<void>
+}
+
+export type ToolProgress = {
+  callId: string
+  name: string
+  arguments: string
+}
+
+export type ModelFailureKind =
+  | "network"
+  | "rate_limited"
+  | "server_error"
+  | "malformed_response"
+  | "auth_rejected"
+  | "quota_exhausted"
+  | "not_found"
+  | "context_too_long"
+  | "content_filtered"
+  | "invalid_request"
+  | "output_limit"
+  | "unknown"
+
+export type RetryProgress = {
+  attempt: number
+  maxAttempts: number
+  retryAtMs: number | bigint
+  kind: ModelFailureKind
+  reason?: string | null
+}
+
+export type ModelProgress = {
+  turnId?: string | null
+  requestId?: string | null
+  textPartId?: string | null
+  thinkingPartId?: string | null
+  thinkingStartedAt?: number | bigint | null
+  text: string
+  textOffset: number | bigint
+  thinking: string
+  thinkingOffset: number | bigint
+  tools: ToolProgress[]
+  retry?: RetryProgress | null
+}
+
+export interface ModelProvider {
+  progress(): Promise<ModelProgress>
+  observe(listener: (arg0: ModelProgress) => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<void>
 }
 
 export type CommandMatch = "exact" | "prefix"
@@ -2790,6 +2853,9 @@ export type HostPlatformErrorThrown = RustError<"HostPlatformError", "invalid" |
 /** What a method returning `Err(ListenAddressesError)` throws. */
 export type ListenAddressesErrorThrown = RustError<"ListenAddressesError", "invalid_path", ListenAddressesError>
 
+/** What a method returning `Err(LoopOperationError)` throws. */
+export type LoopOperationErrorThrown = RustError<"LoopOperationError", "closed" | "reloading" | "commit", LoopOperationError>
+
 /** What a method returning `Err(McpAppError)` throws. */
 export type McpAppErrorThrown = RustError<"McpAppError", "Absent" | "Unsupported" | "NotCallable" | "UnknownServer" | "Unavailable" | "Refused" | "Unknown", undefined>
 
@@ -2887,6 +2953,7 @@ export interface Services {
   inputQueue: InputQueue
   submitChecksFace: SubmitChecksFace
   reservedMethods: ReservedMethods
+  modelProvider: ModelProvider
   permissionRules: PermissionRules
   permission: Permission
   initialPromptConfiguration: InitialPromptConfiguration
@@ -2931,13 +2998,14 @@ export interface Services {
 
 /** The data faces a line reaches. */
 export type LineFaces = {
-  agentLoop: AgentLoop
+  agentLoop: Omit<AgentLoop, 'observe'>
   approval: Omit<Approval, 'admit'>
   backgroundExec: BackgroundExec
   branchLine: BranchLine
   contextPreparation: ContextPreparation
   dispatcher: Omit<Dispatcher, 'consume' | 'listen'>
   inputQueue: InputQueue
+  modelProvider: Omit<ModelProvider, 'observe'>
   permission: Omit<Permission, 'admitDecision' | 'advise' | 'decide'>
   prompt: Prompt
   shellSession: ShellSession

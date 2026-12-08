@@ -44,12 +44,14 @@ impl Rig {
         )));
         defaults::mock_hosts(&mut builder);
         defaults::install(&mut builder);
-        builder.internal_name("loopState", "hot-path");
+        builder.internal_name("contextUsage", "hot-path");
         for (name, group) in [
+            ("agentLoop", "branch"),
             ("approval", "branch"),
             ("branchLine", "branch"),
             ("dispatcher", "branch"),
             ("inputQueue", "branch"),
+            ("modelProvider", "branch"),
             ("permission", "branch"),
             ("timeline", "branch"),
             ("timelineContext", "branch"),
@@ -673,11 +675,47 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
     );
     assert_eq!(
         scope
-            .line_call(LineCall::new("main", "loopState", "state", vec![]))
+            .line_call(LineCall::new("main", "agentLoop", "observe", vec![]))
+            .await
+            .unwrap_err(),
+        RouteError::MethodNotRoutable {
+            service: "agentLoop".into(),
+            method: "observe".into()
+        },
+        "agentLoop.observe carries callbacks and is direct-only"
+    );
+    assert_eq!(
+        scope
+            .line_call(LineCall::new("main", "modelProvider", "observe", vec![]))
+            .await
+            .unwrap_err(),
+        RouteError::MethodNotRoutable {
+            service: "modelProvider".into(),
+            method: "observe".into()
+        },
+        "modelProvider.observe carries callbacks and is direct-only"
+    );
+    assert_eq!(
+        scope
+            .line_call(LineCall::new("main", "agentLoop", "state", vec![]))
+            .await
+            .unwrap(),
+        Some(serde_json::json!({"phase": "idle"})),
+        "agentLoop.state answers the branch loop snapshot as data"
+    );
+    let progress = scope
+        .line_call(LineCall::new("main", "modelProvider", "progress", vec![]))
+        .await
+        .unwrap()
+        .expect("modelProvider.progress returns data");
+    assert_eq!(progress["text"], serde_json::json!(""));
+    assert_eq!(
+        scope
+            .line_call(LineCall::new("main", "contextUsage", "read", vec![]))
             .await
             .unwrap_err(),
         RouteError::NotDataFace {
-            service: "loopState".into()
+            service: "contextUsage".into()
         },
         "an internal face is not a data face"
     );

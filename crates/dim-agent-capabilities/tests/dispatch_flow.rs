@@ -196,20 +196,20 @@ async fn domain_wildcard_subscribes_to_every_key_in_that_domain() {
 struct PhaseProbe {
     seen: Arc<std::sync::Mutex<Vec<(String, LoopPhase)>>>,
     dispatcher: Key<Dispatcher>,
-    state: Key<StateCell<LoopSnapshot>>,
+    agent_loop: Key<dim_agent_capabilities::agent_loop::AgentLoop>,
 }
 impl DynPlugin for PhaseProbe {
     fn name(&self) -> &str {
         "test.phase-probe"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.dispatcher.erase(), self.state.erase()]
+        vec![self.dispatcher.erase(), self.agent_loop.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         let seen = self.seen.clone();
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
-            let state = ctx.require_at(&self.state)?;
+            let agent_loop = ctx.require_at(&self.agent_loop)?;
             dispatcher.listen(
                 ctx,
                 "test.phase-probe".to_owned(),
@@ -217,7 +217,7 @@ impl DynPlugin for PhaseProbe {
                 Arc::new(move |event| {
                     seen.lock()
                         .unwrap()
-                        .push((event.kind.key().to_owned(), state.get().phase));
+                        .push((event.kind.key().to_owned(), agent_loop.state().phase));
                     Box::pin(async { Ok(()) })
                 }),
             )?;
@@ -239,7 +239,7 @@ async fn loop_publishes_running_only_once_turn_start_is_dispatched() {
             Ok(Box::new(PhaseProbe {
                 seen: recorded.clone(),
                 dispatcher: names.key()?,
-                state: names.state_cell()?,
+                agent_loop: names.key()?,
             }))
         },
     ));

@@ -324,7 +324,8 @@ impl Collaboration {
         .await?
         {
             InputFate::Consumed(Some(turn)) => {
-                stop_member_turn(session, line, &turn, &record.reason)?;
+                stop_member_turn(self.sessions.as_ref(), session, line, &turn, &record.reason)
+                    .await?;
                 return Ok(StopEnd::Done);
             }
             InputFate::Consumed(None) | InputFate::Deleted => return Ok(StopEnd::Done),
@@ -359,7 +360,8 @@ impl Collaboration {
             .await?
             {
                 InputFate::Consumed(Some(turn)) => {
-                    stop_member_turn(session, line, &turn, &record.reason)?;
+                    stop_member_turn(self.sessions.as_ref(), session, line, &turn, &record.reason)
+                        .await?;
                     return Ok(StopEnd::Done);
                 }
                 InputFate::Consumed(None) | InputFate::Deleted => return Ok(StopEnd::Done),
@@ -2557,7 +2559,14 @@ impl CollaborationSession {
         .await?
         {
             InputFate::Consumed(Some(turn)) => {
-                stop_member_turn(session, &line, &turn, reason)?;
+                stop_member_turn(
+                    self.collaboration.sessions.as_ref(),
+                    session,
+                    &line,
+                    &turn,
+                    reason,
+                )
+                .await?;
                 return Ok(());
             }
             InputFate::Consumed(None) | InputFate::Deleted => return Ok(()),
@@ -2952,6 +2961,12 @@ async fn line_call(
         "no_session" | "session_closing" => AgentError::Closed(session.id().into()),
         "no_line" => AgentError::UnknownBranch(line.to_owned()),
         "session_reloading" => AgentError::Reloading(session.id().into()),
+        "routed" if error["retryable"].as_bool().unwrap_or(false) => {
+            AgentError::Reloading(error["message"].as_str().unwrap_or(session.id()).to_owned())
+        }
+        "routed" if matches!(error["owner_code"].as_str(), Some("closed" | "Closed")) => {
+            AgentError::Closed(error["message"].as_str().unwrap_or(session.id()).to_owned())
+        }
         _ => AgentError::fault(
             "collaboration.lineCall",
             error["message"]
@@ -2983,16 +2998,22 @@ fn close_request(open: &mut BTreeMap<String, BTreeSet<String>>, request: &str) {
     });
 }
 
-fn stop_member_turn(
+async fn stop_member_turn(
+    sessions: &dyn HostDispatch,
     session: &Session,
     branch: &str,
     turn: &str,
     reason: &str,
 ) -> dim_agent_runtime::Result<()> {
-    let agent = session
-        .line(branch)
-        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())?;
-    dim_agent_capabilities::agent_loop::stop_turn(&agent, turn, reason.into())?;
+    let _: Option<u64> = line_read(
+        sessions,
+        session,
+        branch,
+        "agentLoop",
+        "stopTurn",
+        vec![serde_json::json!(turn), serde_json::json!(reason)],
+    )
+    .await?;
     Ok(())
 }
 

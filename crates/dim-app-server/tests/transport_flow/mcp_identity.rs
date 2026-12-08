@@ -41,21 +41,21 @@ type ProgressCells = Arc<
     std::sync::Mutex<
         std::collections::HashMap<
             String,
-            Arc<dim_agent_runtime::StateCell<dim_agent_runtime::ModelProgress>>,
+            Arc<dim_agent_capabilities::model_provider::ModelProvider>,
         >,
     >,
 >;
 
 struct CaptureProgress {
     cells: ProgressCells,
-    cell: rutis::host::Key<dim_agent_runtime::StateCell<dim_agent_runtime::ModelProgress>>,
+    provider: rutis::host::Key<dim_agent_capabilities::model_provider::ModelProvider>,
     identity: rutis::host::Key<dim_agent_runtime::SessionScope>,
 }
 impl CaptureProgress {
     fn new(names: &dim_agent_runtime::Names<'_>, cells: ProgressCells) -> rutis::Result<Self> {
         Ok(Self {
             cells,
-            cell: names.state_cell()?,
+            provider: names.key()?,
             identity: names.key()?,
         })
     }
@@ -65,19 +65,19 @@ impl rutis::host::DynPlugin for CaptureProgress {
         "mcp-identity-progress"
     }
     fn injects(&self) -> Vec<rutis::host::TypeKey> {
-        vec![self.cell.erase(), self.identity.erase()]
+        vec![self.provider.erase(), self.identity.erase()]
     }
     fn apply<'a>(
         &'a self,
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
-            let cell = ctx.require_at(&self.cell)?;
+            let provider = ctx.require_at(&self.provider)?;
             let identity = ctx.require_at(&self.identity)?;
             self.cells
                 .lock()
                 .unwrap()
-                .insert(identity.session_id(), cell);
+                .insert(identity.session_id(), provider);
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -296,13 +296,13 @@ impl Fixture {
             progress,
         }
     }
-    fn progress_cell(&self) -> Arc<dim_agent_runtime::StateCell<dim_agent_runtime::ModelProgress>> {
+    fn progress_cell(&self) -> Arc<dim_agent_capabilities::model_provider::ModelProvider> {
         self.progress
             .lock()
             .unwrap()
             .get(self.session.id())
             .cloned()
-            .expect("the branch progress cell")
+            .expect("the branch progress provider")
     }
     fn append_configured_without_tools(&self) {
         let timeline = self
@@ -607,15 +607,15 @@ async fn non_mcp_and_incomplete_metadata_carry_no_identity() {
 async fn live_progress_tools_name_the_identity() {
     let mut fixture = Fixture::new(3, true).await;
     let cell = fixture.progress_cell();
-    let mut progress = dim_agent_runtime::ModelProgress {
-        tools: vec![dim_agent_runtime::ToolProgress {
+    let mut progress = dim_agent_capabilities::model_provider::ModelProgress {
+        tools: vec![dim_agent_capabilities::model_provider::ToolProgress {
             call_id: "call".into(),
             name: MCP_NAME.into(),
             arguments: "{".into(),
         }],
         ..Default::default()
     };
-    cell.set(progress.clone());
+    dim_agent_capabilities::model_provider::set_progress_for_test(&cell, progress.clone());
     let notice = loop {
         let notice = fixture.client.notice("session.model.progress").await;
         if !notice["params"]["tools"].as_array().unwrap().is_empty() {
@@ -625,7 +625,7 @@ async fn live_progress_tools_name_the_identity() {
     assert_eq!(notice["params"]["tools"][0]["mcp"], expected(), "{notice}");
 
     progress.tools[0].name = "plain".into();
-    cell.set(progress);
+    dim_agent_capabilities::model_provider::set_progress_for_test(&cell, progress);
     let notice = loop {
         let notice = fixture.client.notice("session.model.progress").await;
         if !notice["params"]["tools"].as_array().unwrap().is_empty() {
@@ -773,14 +773,17 @@ async fn an_unopted_connection_keeps_the_strict_v3_shape() {
             "unopted configured: {configured}"
         );
         let cell = fixture.progress_cell();
-        cell.set(dim_agent_runtime::ModelProgress {
-            tools: vec![dim_agent_runtime::ToolProgress {
-                call_id: "call".into(),
-                name: MCP_NAME.into(),
-                arguments: "{".into(),
-            }],
-            ..Default::default()
-        });
+        dim_agent_capabilities::model_provider::set_progress_for_test(
+            &cell,
+            dim_agent_capabilities::model_provider::ModelProgress {
+                tools: vec![dim_agent_capabilities::model_provider::ToolProgress {
+                    call_id: "call".into(),
+                    name: MCP_NAME.into(),
+                    arguments: "{".into(),
+                }],
+                ..Default::default()
+            },
+        );
         let progress = loop {
             let notice = fixture.client.notice("session.model.progress").await;
             if !notice["params"]["tools"].as_array().unwrap().is_empty() {

@@ -9283,13 +9283,12 @@ async fn a_manual_compaction_replays_a_lines_identity() {
         )
         .await
         .unwrap();
-    let command = dim_agent_capabilities::agent_loop::compact(
-        &session
-            .line(&line)
-            .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
-            .unwrap(),
-    )
-    .unwrap();
+    let command = session
+        .line(&line)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     patient(async {
         loop {
             let events = chain_events(&session, &line, ..).await.unwrap();

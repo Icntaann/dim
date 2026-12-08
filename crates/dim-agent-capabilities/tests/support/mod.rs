@@ -172,3 +172,136 @@ impl Broadcast {
         }
     }
 }
+
+pub struct ProgressWatch {
+    rx: tokio::sync::watch::Receiver<dim_agent_capabilities::model_provider::ModelProgress>,
+    _stop: tokio_util::sync::DropGuard,
+}
+
+impl std::ops::Deref for ProgressWatch {
+    type Target =
+        tokio::sync::watch::Receiver<dim_agent_capabilities::model_provider::ModelProgress>;
+    fn deref(&self) -> &Self::Target {
+        &self.rx
+    }
+}
+
+impl std::ops::DerefMut for ProgressWatch {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.rx
+    }
+}
+
+pub async fn observe_progress(session: &Session, branch: &str) -> ProgressWatch {
+    let provider = session
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::model_provider::ModelProvider>())
+        .unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(provider.progress());
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let ready = Arc::new(std::sync::Mutex::new(Some(ready_tx)));
+    let stop = tokio_util::sync::CancellationToken::new();
+    let observe_stop = stop.clone();
+    tokio::spawn(async move {
+        let listener = Arc::new(
+            move |next: dim_agent_capabilities::model_provider::ModelProgress| {
+                tx.send_if_modified(|current| {
+                    if *current != next {
+                        *current = next;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if let Some(signal) = ready.lock().unwrap().take() {
+                    let _ = signal.send(());
+                }
+                Box::pin(async { Ok(()) })
+                    as rutis::host::BoxFuture<'static, Result<(), rutis::Error>>
+            },
+        );
+        provider
+            .observe(listener, dim_agent_runtime::cancelled_on(&observe_stop))
+            .await;
+    });
+    let _ = ready_rx.await;
+    ProgressWatch {
+        rx,
+        _stop: stop.drop_guard(),
+    }
+}
+
+pub fn model_progress(
+    session: &Session,
+    branch: &str,
+) -> dim_agent_capabilities::model_provider::ModelProgress {
+    session
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::model_provider::ModelProvider>())
+        .unwrap()
+        .progress()
+}
+
+pub(crate) struct IdleLoopFace {
+    unloading: tokio_util::sync::CancellationToken,
+}
+
+#[rutis::service(name = "agentLoop")]
+impl IdleLoopFace {
+    pub fn state(&self) -> dim_agent_runtime::LoopSnapshot {
+        dim_agent_runtime::LoopSnapshot::default()
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "rutis::service parses the raw callback type syntax"
+    )]
+    pub async fn observe(
+        &self,
+        listener: Arc<
+            dyn Fn(
+                    dim_agent_runtime::LoopSnapshot,
+                )
+                    -> rutis::host::BoxFuture<'static, std::result::Result<(), rutis::Error>>
+                + Send
+                + Sync,
+        >,
+        cancelled: Arc<
+            dyn Fn() -> rutis::host::BoxFuture<'static, std::result::Result<(), rutis::Error>>
+                + Send
+                + Sync,
+        >,
+    ) {
+        let cancel = cancelled();
+        tokio::pin!(cancel);
+        tokio::select! {
+            biased;
+            _ = self.unloading.cancelled() => return,
+            _ = &mut cancel => return,
+            result = listener(dim_agent_runtime::LoopSnapshot::default()) => {
+                if result.is_err() {
+                    return;
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = self.unloading.cancelled() => {}
+            _ = &mut cancel => {}
+        }
+    }
+}
+
+pub fn provide_idle_loop_face(
+    ctx: &rutis::Ctx,
+    branch: rutis::host::InstanceId,
+) -> rutis::Result<()> {
+    use rutis::host::{CtxHost, Key};
+    ctx.provide_at(
+        Key::<IdleLoopFace>::of().instance(branch),
+        Arc::new(IdleLoopFace {
+            unloading: ctx.cancellation_token(),
+        }),
+    )?;
+    Ok(())
+}

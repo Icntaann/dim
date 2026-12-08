@@ -7,8 +7,7 @@ use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::*;
 use dim_agent_types::*;
-use rutis::host::CtxHost;
-use rutis::{Ctx, Plugin};
+use rutis::Ctx;
 use std::{
     sync::{
         Arc,
@@ -178,35 +177,31 @@ async fn one_tool_panic_does_not_abandon_other_native_cleanup_or_reorder_actual_
     let _ = agent.close().await;
 }
 
-struct EmptyLoop(tokio::sync::watch::Sender<LoopSnapshot>);
-impl LoopState for EmptyLoop {
-    fn state(&self) -> LoopSnapshot {
-        LoopSnapshot::default()
-    }
-    fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-        self.0.subscribe()
-    }
+struct ExtensionControls {
+    live: Arc<AtomicUsize>,
+    branch: rutis::host::InstanceId,
 }
-struct ExtensionControls(Arc<AtomicUsize>, rutis::host::Key<dyn LoopState>);
-impl Plugin for ExtensionControls {
-    type Deps = ();
+impl rutis::host::DynPlugin for ExtensionControls {
     fn name(&self) -> &str {
         "review.extension-controls"
     }
-    async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        let live = self.0.clone();
-        ctx.effect(|| async move {
-            live.fetch_sub(1, Ordering::SeqCst);
-            Ok(())
-        })?;
-        ctx.provide_at(
-            self.1.clone(),
-            Arc::new(EmptyLoop(
-                tokio::sync::watch::channel(LoopSnapshot::default()).0,
-            )) as Arc<dyn LoopState>,
-        )?;
-        Ok(())
+    fn injects(&self) -> Vec<rutis::host::TypeKey> {
+        Vec::new()
+    }
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+    ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+        Box::pin(async move {
+            self.live.fetch_add(1, Ordering::SeqCst);
+            let live = self.live.clone();
+            ctx.effect(|| async move {
+                live.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            })?;
+            crate::support::provide_idle_loop_face(ctx, self.branch)?;
+            Ok(rutis::host::Effect::Done)
+        })
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -235,12 +230,15 @@ async fn a_branch_failing_after_its_root_is_built_rolls_it_back_before_releasing
                 dim_agent_capabilities::prompt_guide::PromptGuidePlugin::new(names)?,
             ))
         }))
-        .require_feature(
-            Feature::new("review.extension-controls")
-                .branch("review.extension-controls", move |names| {
-                    Ok(Box::new(ExtensionControls(resources.clone(), names.key()?)))
-                }),
-        );
+        .require_feature(Feature::new("review.extension-controls").branch(
+            "review.extension-controls",
+            move |names| {
+                Ok(Box::new(ExtensionControls {
+                    live: resources.clone(),
+                    branch: names.instance(BRANCH_GROUP)?,
+                }))
+            },
+        ));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await

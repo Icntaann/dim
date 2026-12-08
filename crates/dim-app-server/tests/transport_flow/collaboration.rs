@@ -10054,3 +10054,73 @@ async fn a_report_that_arrives_as_the_leader_closes_is_not_a_dispatch_failure() 
     assert!(joined.is_ok(), "the shutdown joins: {joined:?}");
     std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_cancel_on_a_closing_member_branch_reports_member_closed() {
+    let (server, agent, mut client, lead, lead_session, holder, gate) = launch_branch_team().await;
+    say(
+        &mut client,
+        &lead,
+        tool(json!({"action": "request", "agentId": holder, "prompt": "tool:hold {}"})),
+        "queue",
+    )
+    .await;
+    let member = next_member(&lead_session, 0).await;
+    let member_session = agent.get_session(&member).unwrap();
+    poll("the member's hold started", async || {
+        events(&member_session)
+            .await
+            .iter()
+            .any(|event| {
+                matches!(&event.kind, EventKind::ToolCall(data) if data.calls[0].name == "hold")
+            })
+            .then_some(())
+    })
+    .await;
+
+    dim_agent_runtime::core::close_timeline(member_session.line_of("main").unwrap().timeline())
+        .await
+        .unwrap();
+    assert!(
+        !member_session.is_closing(),
+        "the member Session is still open so cancel routes to agentLoop.stopTurn"
+    );
+    let snapshot = member_session
+        .line("main")
+        .unwrap()
+        .service::<dim_agent_capabilities::agent_loop::AgentLoop>()
+        .unwrap()
+        .state();
+    let turn_id = snapshot
+        .turn_id
+        .expect("the member turn is still active on main");
+    assert!(
+        matches!(
+            member_session
+                .line("main")
+                .unwrap()
+                .service::<dim_agent_capabilities::agent_loop::AgentLoop>()
+                .unwrap()
+                .stop_turn(turn_id, "probe".into()),
+            Err(dim_agent_capabilities::agent_loop::LoopOperationError::Closed { .. })
+        ),
+        "agentLoop.stopTurn reports LoopOperationError::Closed on the closing timeline"
+    );
+
+    let cancelled = client
+        .rpc(
+            "session.collaboration.cancel",
+            json!({"sessionId": lead, "branchId": "main", "memberSessionId": member}),
+        )
+        .await;
+    assert_eq!(
+        cancelled["error"]["data"]["appError"], "member_closed",
+        "routed LoopOperationError::Closed (owner_code: closed) maps to member_closed: {cancelled}"
+    );
+
+    gate.add_permits(1);
+    let socket = server.unix_path.clone().unwrap();
+    server.shutdown();
+    let _ = server.join().await;
+    std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
+}

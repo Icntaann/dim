@@ -106,13 +106,12 @@ fn diagnostics() -> StrategyDiagnostics {
 }
 
 pub async fn compact_now(session: &Session) -> (u64, Vec<Arc<AgentEvent>>) {
-    let command = dim_agent_capabilities::agent_loop::compact(
-        &session
-            .line("main")
-            .and_then(|owner| owner.service::<AgentLoop>())
-            .unwrap(),
-    )
-    .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     let events = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = branch_events(session, "main", ..).await.unwrap();

@@ -1329,7 +1329,6 @@ impl TimelineFactory {
                 }
                 let ctx = &branch.scope.ctx;
                 let scope = branch.scope.scope;
-                required::<dyn LoopState>(ctx, scope.key::<dyn LoopState>())?;
                 let context = BranchRuntime::start(
                     id.clone(),
                     ctx.clone(),
