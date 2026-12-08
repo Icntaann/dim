@@ -98,7 +98,7 @@ Keep these judgments aligned with the product definitions, architectural rules, 
 
 ## Manage GitHub Issues and PRs
 
-The stable labels, priority map, milestone, comment, closing and triage workflow are in [issue maintenance rules](docs/issue-maintenance.md).
+The stable labels, priority map, milestone, comment, closing and triage workflow are in [issue maintenance rules](docs/rules/issue-maintenance.md).
 
 Treat Issues and PRs as the repository's product work surfaces. Everyone may propose a product change or bug fix by opening an Issue or PR and may add descriptions, designs, screenshots, tests, and other evidence. Contributors provide the problem and the evidence; the product architect analyzes the proposal and recommends what should happen next.
 

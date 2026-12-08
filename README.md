@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/design/assets/dimagent-banner.png" alt="DimAgent logo above a green wave of light" width="760">
+<img src="assets/dimagent-banner.png" alt="DimAgent logo above a green wave of light" width="760">
 
 # Dim
 
@@ -27,11 +27,15 @@ npm install -g dimcode-alpha@alpha
 dima
 ```
 
-For the independent nightly build on macOS or GNU/Linux, use the [curl installer](docs/release/README.md#nightly-curl-channel) and run `dim-nightly` (or `dimn` if the shortcut is available). Rerun the installer to upgrade without changing your npm alpha installation.
+For the independent nightly build on macOS or GNU/Linux, run the curl installer (see [nightly release rules](docs/rules/release.md#2-nightly-channel-curl)) and launch `dim-nightly` (or `dimn` if the shortcut is available). Rerun the same command to upgrade without changing your npm alpha installation:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/arcships/dim/main/scripts/install-nightly.sh | sh
+```
 
 Add a provider with `/connect` (or `/provider`), sign in to DimAgent with `/login`, or select a configured model with `/models`. Type `ls` in the chat and press Enter. In this session Dim asks to run `ls -la` in `runtime/plugins`. Choosing **Allow once** lets it list the three plugin directories.
 
-<img src="docs/design/assets/cli-ls.gif" alt="A user sends ls in Dim chat, approves one directory listing, and gets goal, plugin-authoring and workflow." width="760">
+<img src="assets/cli-ls.gif" alt="A user sends ls in Dim chat, approves one directory listing, and gets goal, plugin-authoring and workflow." width="760">
 
 For a read-only investigation, start `dima --permission read-only` in the [retry example workspace](xtask/scenario-eval/timeline-branches/sibling-relay/workspace) and ask:
 
@@ -39,18 +43,18 @@ For a read-only investigation, start `dima --permission read-only` in the [retry
 
 Use `/lines` to follow either investigation. To inspect the events that connect them, see [Timeline export](docs/design/appserver/timeline-export.md).
 
-**Safety.** Read-only mode allows workspace reads and refuses agent file writes and shell commands. Process isolation is configured separately. Plugins, hooks and MCP servers can execute code when enabled. Project-supplied entries start disabled until you enable them locally. [Permission controls](docs/design/cli-commands.md#permission-controls) · [Plugin and command trust](docs/adr/003-approval-scope.md)
+**Safety.** Read-only mode allows workspace reads and refuses agent file writes and shell commands. Process isolation is configured separately. Plugins, hooks and MCP servers can execute code when enabled. Project-supplied entries start disabled until you enable them locally. [Permission controls](docs/design/cli-commands.md#permission-controls) · [Plugin and command trust](docs/decisions/permission-sandbox-and-access.md)
 
 ## How Dim adapts
 
 - **Grow across languages.** A Python plugin can provide a service that a TypeScript or Rust part calls by name. The service contract stays the same when its implementation changes. [How Dim uses rutis](docs/design/rutis-usage.md) · [TypeScript authoring guide](docs/typescript-plugin-authoring.md)
-- **Let events drive behavior.** Each branch commits facts to its Timeline in sequence. Subscribed parts act on those facts and record the outcome, so a later part can pick up where the first left off. On restart, a part can recover its state without repeating a past action. [Timeline](docs/architecture/rust-agent/time-bus.md) · [Event flows](docs/architecture/rust-agent/event-driven-flows.md)
-- **Discover what the environment means.** A plugin can introduce an action, describe when to use it, and register a guide entry for the signals it sends. Each branch adopts its own tool declarations. An input guide explains the eight channels of model-facing text, including how to distinguish an operator’s instruction from a reading or a tool result. A plugin can also record an event for another part to consume without putting it in the model’s context. [Tool declarations](docs/architecture/rust-agent/plugins/ToolRegistry.md) · [Model-facing text](docs/design/model-prompts.md) · [Event contract](docs/design/plugin-contract.md#51-timeline-facts)
+- **Let events drive behavior.** Each branch commits facts to its Timeline in sequence. Subscribed parts act on those facts and record the outcome, so a later part can pick up where the first left off. On restart, a part can recover its state without repeating a past action. [Architecture rules](docs/rules/architecture.md) · [Harness and events](docs/decisions/harness-and-events.md)
+- **Discover what the environment means.** A plugin can introduce an action, describe when to use it, and register a guide entry for the signals it sends. Each branch adopts its own tool declarations. An input guide explains the eight channels of model-facing text, including how to distinguish an operator’s instruction from a reading or a tool result. A plugin can also record an event for another part to consume without putting it in the model’s context. [Model-facing text](docs/design/model-prompts.md) · [Event contract](docs/design/plugin-contract.md#51-timeline-facts)
 - **Follow two leads as one agent.** A child branch inherits the parent’s history through a specific event. From there each line builds and compacts its own model context. Parent and child share a workspace and can exchange findings while they work. [Branch design](docs/design/timeline-branches.md)
 
 ## Clients, tools and model protocols
 
-The Rust harness can be embedded as a library. The App Server hosts it with persistence and workspace tools, and exposes sessions to clients. The terminal CLI is one such client. [Architecture](docs/architecture/README.md) · [Harness foundation](docs/adr/001-harness-foundation.md)
+The Rust harness can be embedded as a library. The App Server hosts it with persistence and workspace tools, and exposes sessions to clients. The terminal CLI is one such client. [Architecture rules](docs/rules/architecture.md) · [Harness decisions](docs/decisions/harness-and-events.md)
 
 | Entry point | What it connects |
 | --- | --- |
@@ -89,13 +93,13 @@ The alpha keeps its state in `~/.dimcode-alpha` and can coexist with the earlier
 
 To contribute a change, see [Contributing to Dim](CONTRIBUTING.md).
 
-Install Rust through rustup. Cargo selects the version pinned in `rust-toolchain.toml`. The native API-key build needs no Node or pnpm. Run the following from the repository root. [Build prerequisites](docs/architecture/build.md)
+Install Rust through rustup. Cargo selects the version pinned in `rust-toolchain.toml`. The native API-key build needs no Node or pnpm. Run the following from the repository root. [Build and verification rules](docs/rules/build-and-verification.md)
 
 ```sh
 ./dev --model-config "$PWD/.dev/model.json"
 ```
 
-To use the same configuration on later runs, copy `.env.example` to the ignored `.env.dev` and set `DIMCODE_MODEL_CONFIG` to the absolute JSON path. Leave `DIMCODE_PROVIDER` and `DIMCODE_MODEL` unset to use its default, or set both to select a catalog entry. The launcher rebuilds the native executable, restarts the development daemon and retains sessions under `~/.dimcode-dev`. Use `DIMCODE_HOME` or `--home` for another isolated home and `--cwd` for another workspace. [Development contract](docs/architecture/development.md)
+To use the same configuration on later runs, copy `.env.example` to the ignored `.env.dev` and set `DIMCODE_MODEL_CONFIG` to the absolute JSON path. Leave `DIMCODE_PROVIDER` and `DIMCODE_MODEL` unset to use its default, or set both to select a catalog entry. The launcher rebuilds the native executable, restarts the development daemon and retains sessions under `~/.dimcode-dev`. Use `DIMCODE_HOME` or `--home` for another isolated home and `--cwd` for another workspace. [Build and verification rules](docs/rules/build-and-verification.md)
 
 ```sh
 ./dev --prompt "Explain this project"  # run one turn, then detach
@@ -136,7 +140,7 @@ cargo run --locked -p xtask -- check
 node --test scripts/*.test.mjs
 ```
 
-Public source verification uses local HTTP fixtures for model flows. For standalone binaries, `node scripts/build-all.mjs` builds the release targets or accepts a single target such as `--target darwin-arm64`. The resulting `dist/dimcode-<platform>` executable includes the App Server. Web assets can be installed separately or compiled in with the `embedded-web` Cargo feature. Cross-compiling the script’s Linux and Windows targets requires Zig, `cargo-zigbuild` and the corresponding Rust target. Self-hosted and GitHub-hosted runners build the draft GitHub Releases. [Build environment](docs/architecture/build.md) · [Release packaging and cross-compilation](docs/release/README.md) · [Release procedure](.agents/skills/dim-release/SKILL.md) · [Documentation index](docs/INDEX.md)
+Public source verification uses local HTTP fixtures for model flows. For standalone binaries, `node scripts/build-all.mjs` builds the release targets or accepts a single target such as `--target darwin-arm64`. The resulting `dist/dimcode-<platform>` executable includes the App Server. Web assets can be installed separately or compiled in with the `embedded-web` Cargo feature. Cross-compiling the script’s Linux and Windows targets requires Zig, `cargo-zigbuild` and the corresponding Rust target. Self-hosted and GitHub-hosted runners build the draft GitHub Releases. [Build and verification rules](docs/rules/build-and-verification.md) · [Release rules](docs/rules/release.md) · [Release procedure](.agents/skills/dim-release/SKILL.md) · [Documentation index](docs/INDEX.md)
 
 ## Third-party components and licenses
 

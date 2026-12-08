@@ -9,7 +9,7 @@
 
 ## Design rule checklist
 
-Answer each item; write "n/a" with a reason where it does not apply. Rules: [design rules §4](../docs/architecture/rust-agent/principles.md), [ADR 002](../docs/adr/002-plugin-scope.md).
+Answer each item; write "n/a" with a reason where it does not apply. Rules: [architecture rules](../docs/rules/architecture.md), [plugin model decisions](../docs/decisions/plugin-model-and-routing.md).
 
 - [ ] Scope: each new part is placed by the owner of its state and lifecycle (process / Session / branch); no wiring module.
 - [ ] Commands and results: changes to another module's state are command events; the owner writes the result; a command with no effect writes no event and the caller's reply says so.
@@ -27,7 +27,7 @@ Answer each item; write "n/a" with a reason where it does not apply. Rules: [des
 
 ## Documentation
 
-- [ ] No accepted ADR is modified or deleted; a changed decision is a new ADR, and a link or typo fix uses `adr-erratum` ([ADR 008](../docs/adr/008-documentation-ownership.md)).
+- [ ] Any change to an accepted decision is recorded with owner confirmation in [docs/decisions/README.md](../docs/decisions/README.md) ([Decision 028](../docs/decisions/documentation-and-governance.md)).
 - [ ] No other module's design is changed; a cross-module requirement is stated for its owner.
 - [ ] Delivery status is not added to an ADR, index or roadmap; binding details are in a binding appendix.
 

@@ -26,9 +26,10 @@ const runSelector=(cwd,event,before='')=>{
 };
 
 test('documentation and non-code repository metadata need no build group',()=>{
-  assert.deepEqual(classify(['docs/adr/006-plugin-contract.md','docs/zh/INDEX.md']),only());
+  assert.deepEqual(classify(['docs/rules/architecture.md','docs/decisions/README.md']),only());
   assert.deepEqual(classify(['README.md','AGENTS.md']),only());
   assert.deepEqual(classify(['benchmarks/baselines/result.json']),only());
+  assert.deepEqual(classify(['models/tool-model/ToolSegments.tla','assets/dimagent-banner.png']),only());
   assert.deepEqual(classify([
     '.agents/skills/dim-release/SKILL.md',
     'skills/dim-alpha-release/SKILL.md',
