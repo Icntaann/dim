@@ -122,7 +122,20 @@ for the tag and legacy queued-input contract.
 Mount registers the Dispatcher handover at the committed cutoff without a history
 read. It queues no historical command and rebuilds no runtime view. Tool arguments
 are located by call_event_id at actual post-tool points, and aliases come from the
-configuration at the triggering position. Recovery-settled results start no script.
+declaration the call's request bound: its persisted `model/call` carries the request's
+tools and names the `context/configured` revision it was prepared from, so a tool-list
+refresh while the call is in flight keeps the saved matcher of the declaration it bound.
+A Code Mode child call keeps the same request and names a tool the request delegated
+rather than offered, so the delegated declarations `B:ToolBinding` pinned for the
+request join the aliases, read where the result or approval enters the part.
+An event whose source is not a tool call reads the configuration at the triggering
+position. Recovery-settled results start no script, and one the executor settled
+as `unoffered` is a corrective refusal outside the request's declaration
+(a Code Mode child outside its delegated set), so it starts no failure script
+either; other results in the same batch keep their ordinary points. The
+executor carries each call's disposition in the `step/tool-result` envelope's
+private tags, one per settled call, and the part reads the tag of the triggering
+event rather than the call's business result.
 Output validation reads only inputs consumed after that output's trigger, followed
 by input-identity queries; no operator-input ID collection is retained.
 
@@ -139,6 +152,7 @@ compacted context baseline.
 | --- | --- |
 | `B:Approval` | Answer a `PermissionRequest` decision for the pending admission. |
 | `B:Permission` | Register the `hooks` advisor the admission decision asks (`PreToolUse`). |
+| `B:ToolBinding` | The delegated declarations the call's request pinned, for a Code Mode child call's aliases. |
 | `S:HooksRuntime` | Read sources, build payloads and run the point's handlers. |
 | `B:BranchLifecycle` | This branch's phase, and its identity as one value (`identity()` carries `session_id` and `branch_id`). |
 | `B:Dispatcher` | Follow the events that open each hook point. |

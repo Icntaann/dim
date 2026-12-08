@@ -838,7 +838,7 @@ async fn failed_native_outputs_do_not_execute_tools_or_invent_usage() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let server = TestServer::start().await;
         let agent = model_agent(server.models(), None).await;
-        for prompt in ["unauthorized", "truncated", "length"] {
+        for prompt in ["truncated", "length"] {
             let session = agent.create_session(session_config(), Default::default()).await.unwrap();
             session.submit(prompt.into(), InputMode::Queue, "main").await.unwrap();
             session.idle("main").await.unwrap();
@@ -848,6 +848,59 @@ async fn failed_native_outputs_do_not_execute_tools_or_invent_usage() {
             assert!(!events.iter().any(|e| matches!(&e.kind, EventKind::ToolCall(_) | EventKind::ModelUsage(_)) || matches!(&e.kind, EventKind::ToolResult(data) if data.call_event_id.is_some())), "{prompt}: {events:?}");
             session.close().await.unwrap();
         }
+        // A call to a tool the request never offered is not a failed output:
+        // it is refused without execution, answered with an error result and
+        // the same turn recovers (#2407).
+        let session = agent.create_session(session_config(), Default::default()).await.unwrap();
+        session.submit("unauthorized".into(), InputMode::Queue, "main").await.unwrap();
+        session.idle("main").await.unwrap();
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let call_event = events
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::ToolCall(data) => Some((event, data)),
+                _ => None,
+            })
+            .expect("the refused call is committed");
+        let call = call_event
+            .1
+            .calls
+            .iter()
+            .find(|call| call.name == "forbidden")
+            .expect("the call the output asked for");
+        let (error, result_batch) = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::ToolResult(data) => Some(data),
+                _ => None,
+            })
+            .flat_map(|data| data.results.iter().map(move |entry| (entry, data)))
+            .find_map(|(entry, data)| {
+                let refused = entry.call_id == call.id && entry.result.is_error == Some(true);
+                refused.then_some((&entry.result, data))
+            })
+            .expect("the refused call settles as its own error result");
+        assert_eq!(result_batch.call_event_id.as_deref(), Some(call_event.0.id.as_str()), "{events:?}");
+        let text = match &error.content {
+            ToolContent::Text(text) => text.clone(),
+            other => panic!("the refusal result is text: {other:?}"),
+        };
+        assert!(text.starts_with("Unknown tool: forbidden"), "{text:?}");
+        // Refusals settle before dispatch, so no failed-output usage rule
+        // applies here either: the outputs of this turn carry no usage frames.
+        assert!(!events.iter().any(|e| matches!(&e.kind, EventKind::ModelUsage(_))), "{events:?}");
+        assert!(matches!(
+            events.iter().rfind(|event| matches!(event.kind, EventKind::TurnEnd(_))).unwrap().kind,
+            EventKind::TurnEnd(TurnEndData { outcome: TurnOutcome::Completed { .. }, .. })
+        ), "{events:?}");
+        let requests = server.endpoint.requests.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|request| request["messages"].as_array().is_some_and(|messages| messages.iter().any(|message| {
+                message["role"] == "tool" && message["tool_call_id"] == call.id && message["content"].as_str() == Some(text.as_str())
+            }))),
+            "the error result goes back to the model inside the same turn"
+        );
+        session.close().await.unwrap();
         agent.close().await.unwrap(); server.close().await;
     }).await.unwrap();
 }
@@ -1045,6 +1098,28 @@ async fn the_network_block_reaches_the_connection_a_request_resolves() {
     server.close().await;
 }
 
+/// MockTools plus an execution count, for assertions that a refused call
+/// never reached the handler.
+struct CountingTools {
+    inner: MockTools,
+    executions: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl ToolDriver for CountingTools {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        self.inner.definitions()
+    }
+    fn execute(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        self.executions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.execute(call, context, cancel)
+    }
+}
+
 struct OverrideRequest {
     remove_tools: bool,
     timeline: rutis::host::Key<Timeline>,
@@ -1113,7 +1188,9 @@ async fn before_committed_request_controls_model_settings_and_tool_admission() {
         });
         let models = Arc::new(AimuxModels::from_config(config).unwrap());
         for remove_tools in [false, true] {
-            let mut builder = builder(models.clone(), Arc::new(MockTools));
+            let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let tools = CountingTools { inner: MockTools, executions: executions.clone() };
+            let mut builder = builder(models.clone(), Arc::new(tools));
             builder.require_feature(Feature::new("test.final-model-request").branch("test.final-model-request", move |names| Ok(Box::new(OverrideRequest { remove_tools, timeline: names.key()? }))));
             let agent = model_agent(models.clone(), Some(builder)).await;
             let session = agent.create_session(session_config(), Default::default()).await.unwrap();
@@ -1121,16 +1198,64 @@ async fn before_committed_request_controls_model_settings_and_tool_admission() {
             session.idle("main").await.unwrap();
             let events = chain_events(&session, "main", ..).await.unwrap();
             if remove_tools {
-                assert!(!events.iter().any(|event| matches!(
-                    event.kind,
-                    EventKind::ToolCall(_) | EventKind::ToolResult(_)
-                )));
-                assert!(events.iter().any(|event| matches!(&event.kind, EventKind::ModelOutputEnd(end) if matches!(end.outcome, ModelOutputOutcome::Failed { .. }))));
+                // The committed declaration is empty, so the echo call is
+                // not executable: it settles as its own error result without
+                // reaching the handler, and the turn recovers (#2407).
+                let call_event = events
+                    .iter()
+                    .find_map(|event| match &event.kind {
+                        EventKind::ToolCall(data) => Some((event, data)),
+                        _ => None,
+                    })
+                    .expect("the refused echo call is committed");
+                let call = call_event
+                    .1
+                    .calls
+                    .iter()
+                    .find(|call| call.name == "echo")
+                    .expect("the call the output asked for");
+                let (error, result_batch) = events
+                    .iter()
+                    .filter_map(|event| match &event.kind {
+                        EventKind::ToolResult(data) => Some(data),
+                        _ => None,
+                    })
+                    .flat_map(|data| data.results.iter().map(move |entry| (entry, data)))
+                    .find_map(|(entry, data)| {
+                        let refused =
+                            entry.call_id == call.id && entry.result.is_error == Some(true);
+                        refused.then_some((&entry.result, data))
+                    })
+                    .expect("the refused echo call settles as its own error result");
+                assert_eq!(result_batch.call_event_id.as_deref(), Some(call_event.0.id.as_str()), "{events:?}");
+                let error_text = match &error.content {
+                    ToolContent::Text(text) => text.clone(),
+                    other => panic!("the refusal result is text: {other:?}"),
+                };
+                assert!(error_text.starts_with("Unknown tool: echo"), "{error_text:?}");
+                assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 0, "the refused call never reaches the handler");
+                let end = events
+                    .iter()
+                    .rfind(|event| matches!(event.kind, EventKind::TurnEnd(_)))
+                    .unwrap();
+                assert!(matches!(
+                    end.kind,
+                    EventKind::TurnEnd(TurnEndData { outcome: TurnOutcome::Completed { .. }, .. })
+                ), "{events:?}");
+                let requests = selected.endpoint.requests.lock().unwrap().clone();
+                assert!(
+                    requests.iter().any(|request| request["messages"].as_array().is_some_and(|messages| messages.iter().any(|message| {
+                        message["role"] == "tool" && message["tool_call_id"] == call.id && message["content"].as_str() == Some(error_text.as_str())
+                    }))),
+                    "the error result goes back to the model inside the same turn"
+                );
             } else {
                 assert!(events.iter().any(|event| matches!(&event.kind, EventKind::Text(text) if text.delta == "tool completed")));
             }
             let requests = std::mem::take(&mut *selected.endpoint.requests.lock().unwrap());
-            assert_eq!(requests.len(), if remove_tools { 1 } else { 2 });
+            // The refused call is answered with a tool result and the model
+            // is asked again in both cases (#2407).
+            assert_eq!(requests.len(), 2);
             for request in requests {
                 assert_eq!(request["model"], "selected-model");
                 assert_eq!(request["messages"][0]["content"], "final system");

@@ -50,7 +50,33 @@ model tool calls.
 
 Bindings add namespaced tool sources; they never replace user/project MCP
 entries or another client's binding. Server/tool identities include the binding
-id to avoid collisions. Tool definitions, calls, result conversion, cancellation
+id to avoid collisions: the published name is
+`mcp_<server>_<tool>_h<12 lowercase hex>`, the hash over the full server id and
+the original tool name, so a temporary binding uses the server's display name in
+its readable parts, never the binding uuid, and two bindings of one server never
+collide. Long names truncate, keeping at least 24 characters of the original
+tool name readable; an original within that share stays whole. Permission rules and hook matchers written against the
+former opaque minting still govern the same tool, whose old spelling is purely
+derived from the same identity
+([tool contributions §7](../../architecture/rust-agent/tool-contributions.md#7-动态工具来源),
+[session boundary A.5](../contracts/session-boundary.md#a5-tool-contribution)).
+A legal configured entry id can be the same string as a temporary binding's full
+id (`temporary:<uuid>:<name>`), so both entry points can publish one
+`(server id, original tool name)` under different names. A saved allow and an
+exact Hook in the shared old spelling act only on the handler named by the first
+persisted configuration in the branch's own chain that declares that identity:
+each branch derives its own record from that configuration, where the event's
+`tool_sources` resolve a declaration written before the readable minting to its
+holder and the readable name it mints now. A branch whose chain names no holder decides from the single
+declaration its request bound. While the configured entry is named
+there and remains the unique holder,
+detaching the binding restores its rules; when the binding is named there,
+the configured entry that remains is not the recorded holder and the rules
+stay inactive. Two declarations present in that first configuration leave the
+identity undetermined. Opening or restoring a sibling branch in either order
+cannot change another branch's record. An explicit deny keeps matching the
+literal spelling
+in every case. Tool definitions, calls, result conversion, cancellation
 and list-change observation reuse existing MCP implementation. Schemas follow
 the shared [tool declaration contract](../contracts/session-boundary.md#a5-tool-contribution),
 including composition nodes without a `type`. Static headers

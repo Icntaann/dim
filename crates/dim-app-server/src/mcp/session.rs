@@ -3,7 +3,6 @@ use super::{
     McpConnection, McpError, McpServerEntry, McpService, McpSource,
     server::{APP_MEDIA_TYPE, McpServerError, McpServerState, McpTool, ToolScope, ViewFailure},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::{
     host::{HostError, HostFuture, ToolExecutionContext},
     tool_registry::{
@@ -21,7 +20,6 @@ use dim_agent_types::{
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -262,7 +260,11 @@ impl McpSession {
                 names.retain(|_, tool| tool.server != id);
                 for tool in &set.tools {
                     if let Some(origin) = published_tool(&tool.definition) {
-                        names.insert(tool.definition.name.clone(), origin);
+                        names.insert(tool.definition.name.clone(), origin.clone());
+                        names.insert(
+                            dim_agent_capabilities::mcp_names::legacy(&origin.server, &origin.name),
+                            origin,
+                        );
                     }
                 }
                 entries.insert(id.to_owned(), Published { set, connection });
@@ -1042,16 +1044,7 @@ pub(super) fn contribution(
     session_id: String,
     provenance: McpToolProvenance,
 ) -> Arc<ToolContribution> {
-    let mut hash = Sha256::new();
-    hash.update((id.len() as u64).to_be_bytes());
-    hash.update(id.as_bytes());
-    hash.update(tool.name.as_bytes());
-    let label: String = format!("{id}_{}", tool.name)
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
-        .take(15)
-        .collect();
-    let name = format!("mcp_{label}_{}", URL_SAFE_NO_PAD.encode(hash.finalize()));
+    let name = dim_agent_capabilities::mcp_names::mint(&provenance.origin.server, id, &tool.name);
     Arc::new(ToolContribution {
         definition: ToolDefinition {
             name,

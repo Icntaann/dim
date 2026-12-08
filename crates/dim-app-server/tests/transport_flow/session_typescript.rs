@@ -2365,6 +2365,47 @@ async fn node_session_typescript_takes_the_ordering_class_as_a_registration_opti
     server.join().await.unwrap();
 }
 
+/// A row registers tools through `toolRegistry`, so a plugin declaration may
+/// not assert the MCP identity the host's MCP session writes; the same row's
+/// tool without those fields is still registered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_session_typescript_refuses_a_tool_that_declares_mcp_identity() {
+    let mut parts = fixture();
+    parts.rows[0]["config"] = json!({"mcpMetadata":true});
+    let (server, _requests, _, mut recorded) = start_recording(ServerConfig {
+        session_typescript: Some(parts),
+        ..Default::default()
+    })
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let session = new_session(&mut client, json!(["ts_echo", "ts_forged", "echo"])).await;
+    when_served(
+        &mut client,
+        "session.typescript.status",
+        json!({"sessionId": session}),
+    )
+    .await;
+    submit(&mut client, &session, r#"tool:echo {"text":"offered"}"#).await;
+    let offered = recorded.recv().await.unwrap();
+    let names: Vec<&str> = offered.iter().map(|tool| tool.name.as_str()).collect();
+    assert!(names.contains(&"ts_echo"), "{offered:?}");
+    assert!(!names.contains(&"ts_forged"), "{offered:?}");
+    let status = client
+        .rpc("session.typescript.status", json!({"sessionId": session}))
+        .await;
+    assert!(
+        status["result"]["refused"].as_str().is_some_and(|refused| {
+            refused.contains("ts_forged")
+                && refused.contains("mcpServerId")
+                && refused.contains("mcpOriginalToolName")
+        }),
+        "{status}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 /// #207: Session creation does not wait for TypeScript parts, so a published
 /// Session can hold a Failed part. A part that failed before registering its
 /// namespace never held it, so the namespace answers the non-retryable

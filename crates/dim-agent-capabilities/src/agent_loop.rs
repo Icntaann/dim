@@ -84,10 +84,29 @@ struct Turn {
     /// the step deferred still spends one retry budget with the request that
     /// failed.
     deferred: Option<FailureChain>,
+    /// Calls this turn made to names its requests never offered, counted
+    /// where each batch commits; past `MAX_UNOFFERED_CALLS_PER_TURN` the turn
+    /// fails instead of burning more requests on a name the model cannot
+    /// correct.
+    unoffered_calls: u32,
     /// The turn's provider web-search switch, adopted from the inputs it
     /// consumed and kept for every request until `turn/end`.
     web_search: bool,
 }
+/// Calls to names the request's committed declaration never offered that one
+/// turn may recover from; the next such batch fails the turn instead.
+const MAX_UNOFFERED_CALLS_PER_TURN: u32 = 3;
+
+/// The terminal a reload writes for a request it cut off, in either shape
+/// (`capability reloading`); live terminals never carry this reason.
+fn reload_settlement(outcome: &ModelOutputOutcome) -> bool {
+    match outcome {
+        ModelOutputOutcome::Failed { error, .. } => error == CAPABILITY_RELOADING,
+        ModelOutputOutcome::Cancelled { reason } => reason == CAPABILITY_RELOADING,
+        ModelOutputOutcome::Completed { .. } => false,
+    }
+}
+
 /// An applied input waiting for this Loop to consume it.
 struct Applied {
     id: String,
@@ -269,6 +288,7 @@ impl AgentLoop {
             failed: None,
             continued: false,
             deferred: None,
+            unoffered_calls: 0,
             web_search: false,
         });
         self.timeline
@@ -979,6 +999,7 @@ impl AgentLoop {
                     failed: Some(CAPABILITY_RELOADING.into()),
                     continued: false,
                     deferred: None,
+                    unoffered_calls: 0,
                     web_search: false,
                 });
                 query.from = Some(TimelinePosition {
@@ -1627,6 +1648,16 @@ impl AgentLoop {
             // Results closing calls that were never dispatched settle no batch
             // (ADR agent-029); Loop writes some of them with its turn end.
             EventKind::ToolResult(data) if data.call_event_id.is_none() => return Ok(()),
+            // A request cut off by a reload settles with this terminal even
+            // when its turn never opened — a restored history may carry model
+            // calls outside any turn, and their recovery terminals reach this
+            // generation live. They commit no batch and open no turn.
+            EventKind::ModelOutputEnd(data)
+                if reload_settlement(&data.outcome)
+                    && slot.as_ref().is_none_or(|turn| turn.id != data.turn_id) =>
+            {
+                return Ok(());
+            }
             // The prepared request states the switch its consumed inputs
             // chose; every later request of the turn keeps it.
             EventKind::ContextPrepare(data) => {
@@ -1797,29 +1828,63 @@ impl AgentLoop {
                         } else if let Some(reason) = turn.interrupted.clone() {
                             self.end(turn, TurnOutcome::Cancelled { reason })?;
                         } else if !request.calls.is_empty() {
-                            // Claims must precede the append.
-                            let publication = self.binding.claim(
-                                &request.id,
-                                &request.calls,
-                                &ToolExecutionContext {
-                                    turn_id: turn.id.clone(),
-                                    request_id: request.id.clone(),
-                                    branch_id: self.branch.clone(),
-                                },
-                            );
-                            let event = self.timeline.append_registered(
-                                EventKind::ToolCall(ToolCallData {
-                                    turn_id: turn.id.clone(),
-                                    request_id: request.id.clone(),
-                                    calls: request.calls.clone(),
-                                })
-                                .into(),
-                                |event| {
-                                    publication.assign(&self.timeline, event.sequence);
-                                    Ok(())
-                                },
-                            )?;
-                            request.call_event_id = Some(event.id.clone());
+                            // Counting applies to live commits only: a replayed
+                            // generation has no active binding for its requests,
+                            // and its turns must reproduce the history they ran
+                            // under. A live request carries its constrained
+                            // declaration in the snapshot; a binding failure
+                            // reads as no binding, not as an empty one.
+                            let unoffered = match self.binding.definitions(&request.id) {
+                                Ok(definitions) => {
+                                    let offered: std::collections::HashSet<String> =
+                                        definitions.iter().map(|tool| tool.name.clone()).collect();
+                                    request
+                                        .calls
+                                        .iter()
+                                        .filter(|call| !offered.contains(&call.name))
+                                        .count() as u32
+                                }
+                                Err(_) => 0,
+                            };
+                            if turn.unoffered_calls + unoffered > MAX_UNOFFERED_CALLS_PER_TURN {
+                                // The batch is never committed: a turn this far
+                                // into miscopied names gains nothing from the
+                                // batch's valid calls, and their effects would
+                                // land in a turn that already failed.
+                                self.end(
+                                    turn,
+                                    TurnOutcome::Failed {
+                                        error: format!(
+                                            "Too many calls to tools that were not offered in this turn (over {MAX_UNOFFERED_CALLS_PER_TURN})"
+                                        ),
+                                    },
+                                )?;
+                            } else {
+                                turn.unoffered_calls += unoffered;
+                                // Claims must precede the append.
+                                let publication = self.binding.claim(
+                                    &request.id,
+                                    &request.calls,
+                                    &ToolExecutionContext {
+                                        turn_id: turn.id.clone(),
+                                        request_id: request.id.clone(),
+                                        branch_id: self.branch.clone(),
+                                    },
+                                );
+                                let event = self.timeline.append_registered(
+                                    EventKind::ToolCall(ToolCallData {
+                                        turn_id: turn.id.clone(),
+                                        request_id: request.id.clone(),
+                                        calls: request.calls.clone(),
+                                    })
+                                    .into(),
+                                    |event| {
+                                        publication.assign(&self.timeline, event.sequence);
+                                        Ok(())
+                                    },
+                                )?;
+                                request.call_event_id = Some(event.id.clone());
+                            }
                         } else if self.driven() {
                             self.binding.release(&request.id);
                             self.next_model(turn, None, None, event.sequence)?;
@@ -1850,11 +1915,15 @@ impl AgentLoop {
                     && data.call_event_id.is_some()
                     && request.call_event_id == data.call_event_id =>
             {
-                if data
-                    .results
-                    .iter()
-                    .any(|item| crate::tool_executor::is_reload_settled(&item.result))
-                {
+                if data.results.iter().any(|item| {
+                    matches!(
+                        crate::tool_executor::SettlementDisposition::of(
+                            event.tags.as_deref(),
+                            &item.call_id
+                        ),
+                        Some(crate::tool_executor::SettlementDisposition::Reload)
+                    )
+                }) {
                     turn.failed = Some(CAPABILITY_RELOADING.into());
                 }
                 self.binding.release(&request.id);

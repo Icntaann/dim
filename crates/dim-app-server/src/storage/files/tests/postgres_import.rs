@@ -559,6 +559,12 @@ async fn create_postgres_session(pg: &Arc<PostgresStorage>, id: &str) {
 
 fn rewrite_sqlite_format(path: &std::path::Path, version: u32, drop_launch_keys: bool) {
     let connection = rusqlite::Connection::open(path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE INDEX IF NOT EXISTS timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
+             CREATE INDEX IF NOT EXISTS timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');",
+        )
+        .unwrap();
     if drop_launch_keys {
         connection
             .execute_batch("DROP TABLE session_launch_keys")
@@ -1941,7 +1947,7 @@ async fn sqlite_other_source_formats_are_rejected_explicitly() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
 async fn historical_sqlite_request_import_matches_direct_and_forks_own_their_cut() {
-    for format in [57, 58] {
+    for format in [57, 58, crate::storage::STORE_FORMAT] {
         let fixture = Fixture::new().await;
         let database = fixture.home.join("dimcode.sqlite");
         let key = TimelineKey {
@@ -1970,10 +1976,10 @@ async fn historical_sqlite_request_import_matches_direct_and_forks_own_their_cut
         fixture.timeline.close().await.unwrap();
         fixture.db.close().await.unwrap();
         if format == 57 {
-            fixture.connection().execute_batch("DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57)); INSERT INTO agent_store_format VALUES(57)").unwrap();
+            fixture.connection().execute_batch("CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start'; CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction'); DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57)); INSERT INTO agent_store_format VALUES(57)").unwrap();
         }
         if format == 58 {
-            fixture.connection().execute_batch("DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 58)); INSERT INTO agent_store_format VALUES(58)").unwrap();
+            fixture.connection().execute_batch("CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start'; CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction'); DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 58)); INSERT INTO agent_store_format VALUES(58)").unwrap();
         }
         let before = std::fs::read(&database).unwrap();
         let (mut pg, schema, url) = isolated_schema().await;
