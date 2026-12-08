@@ -1,5 +1,3 @@
-//! exec, BackgroundExec and wait flows on a real Unix shell
-//! (`docs/architecture/rust-agent/plugins/{BackgroundExec,WaitBranch}.md`).
 use crate::compaction_support;
 use crate::process_support;
 use crate::task_store;
@@ -7,7 +5,7 @@ use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::toolchain::ToolchainSourceHost;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
-    execution_settings::{ExecutionSettings, ExecutionSettingsHost},
+    execution_settings::{ExecutionSettings, Switches},
     file_storage::FileStoragePlugin,
     history::HistoryRenderer,
     host::*,
@@ -46,13 +44,9 @@ use std::{
     time::Duration,
 };
 
-/// Bounds a flow step that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 const FLOW_GUARD: Duration = Duration::from_secs(60);
 use tokio_util::sync::CancellationToken;
 
-/// Replies with queued tool batches, then with text. `$TASK` in an input is
-/// replaced by the last `Task ID:` the model has seen.
 #[derive(Default)]
 struct Script {
     replies: Mutex<VecDeque<Vec<(String, Value)>>>,
@@ -135,7 +129,6 @@ impl ModelDriver for Script {
     }
 }
 
-/// Provides the process HostPlatform the design lets tests construct.
 struct PlatformPlugin(Arc<HostPlatform>);
 impl Plugin for PlatformPlugin {
     type Deps = ();
@@ -147,15 +140,12 @@ impl Plugin for PlatformPlugin {
         Ok(())
     }
 }
-/// `platform` provided by [`PlatformPlugin`], a row of the harness's host.
 fn test_platform(platform: HostPlatform) -> impl FnOnce(&mut AgentBuilder) {
     let platform = Arc::new(platform);
     move |builder| {
         builder.plugin(move |_| Ok(Box::new(PlatformPlugin(platform.clone()))));
     }
 }
-/// FileStorage over `home` and the HostPlatform plugin reading
-/// `exec-shell.json` there, rows of the harness's host.
 fn configured_platform(home: PathBuf) -> impl FnOnce(&mut AgentBuilder) {
     move |builder| {
         let files = FileStoragePlugin::new(vec![home]);
@@ -180,9 +170,6 @@ enum Hook {
     RewriteTask,
 }
 
-/// Branch probe: keeps each branch Timeline, its plugin context (to restart
-/// one capability) and the tree commands for inspection, with an optional
-/// `before` hook on `exec/started`.
 type Probed = Vec<(String, Arc<Timeline>, Ctx)>;
 #[derive(Clone, Default)]
 struct Seen {
@@ -199,8 +186,6 @@ impl Seen {
             .map(|(_, timeline, _)| timeline.clone())
             .expect("probed branch")
     }
-    /// Restarts `branch`'s BackgroundExec of the latest probed Session and
-    /// nothing else.
     fn restart_background(
         &self,
         branch: &str,
@@ -223,8 +208,6 @@ impl Seen {
     fn tree(&self) -> Arc<TimelineTree> {
         self.tree.lock().unwrap().clone().expect("probed tree")
     }
-    /// The probed branch's own context, which reads the services of its
-    /// instance by key.
     fn ctx(&self, branch: &str) -> Ctx {
         self.timelines
             .lock()
@@ -310,7 +293,7 @@ async fn platform(extra: &[(&str, &str)]) -> HostFacts {
     env.retain(|(key, _)| key != "SHELL");
     env.push(("SHELL".into(), "/bin/bash".into()));
     let mut facts = HostFacts::from_process(resolve_shell(Ok(None), &env).await).unwrap();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches::default())));
     facts.env.extend(
         extra
             .iter()
@@ -323,8 +306,6 @@ impl Harness {
     async fn new(facts: HostFacts, hook: Hook) -> Self {
         Self::with_context(facts, hook, false).await
     }
-    /// The same assembly with a context model and a strategy bound, so a flow
-    /// test can compact (`local_support/compaction.rs`).
     async fn new_compacting(facts: HostFacts, hook: Hook) -> Self {
         Self::with_context(facts, hook, true).await
     }
@@ -348,8 +329,6 @@ impl Harness {
     ) -> Self {
         Self::with_platform_context(platform, hook, cwd, false).await
     }
-    /// A host whose `platform` rows provide HostPlatform, Active before the
-    /// harness runs.
     async fn with_platform_context(
         platform: impl FnOnce(&mut AgentBuilder),
         hook: Hook,
@@ -409,8 +388,8 @@ impl Harness {
             Ok(Box::new(Probe::new(names, hook, probes.clone())?))
         }));
         let agent = MinimalHost::start_with(&builder, |root, _| {
-            root.provide_as::<ExecutionSettingsHost>(Arc::new(ExecutionSettingsHost::fixed(
-                ExecutionSettings::default(),
+            root.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::fixed(
+                Switches::default(),
             )))?;
             root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
             Ok(())
@@ -459,7 +438,6 @@ impl Harness {
             .await
             .unwrap()
     }
-    /// Runs one user turn whose model issues `calls`, then replies `done`.
     async fn run(&self, session: &Session, calls: &[(&str, Value)]) {
         self.model.push(calls);
         session
@@ -476,10 +454,6 @@ async fn local_events(session: &Session) -> Vec<Arc<AgentEvent>> {
     branch_events(session, "main", ..).await.unwrap()
 }
 
-/// Waits until `done` holds over the facts `main` published, waking on the
-/// branch's next publication instead of polling. The subscription is taken
-/// before the first read, so a publication between the read and the await is
-/// not lost.
 async fn until(
     session: &Session,
     what: &str,
@@ -571,8 +545,6 @@ fn tool_results(events: &[Arc<AgentEvent>]) -> usize {
     count(events, "step/tool-result")
 }
 
-/// The local execution profile is sound once its Session and a branch are
-/// live: the assembly check reports nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_local_execution_assembly_passes_the_assembly_check() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
@@ -752,11 +724,7 @@ async fn foreground_output_is_canonical_and_offloaded_like_ts() {
 #[test]
 fn exit_drains_output_even_when_offload_is_slow() {
     use std::sync::Condvar;
-    // Longer than any poll below, so an expired hold fails the phase instead of
-    // quietly releasing the pool before the observation.
     const HOLD: Duration = Duration::from_secs(30);
-    // Two blocking threads: one phase holds both (the offload stalls), the
-    // other holds one and leaves one to the offload so its progress is visible.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(2)
@@ -792,16 +760,11 @@ fn exit_drains_output_even_when_offload_is_slow() {
         let output = harness.output_root.join(session.id());
         let mut sizes = Vec::new();
 
-        // Phase 1: both blocking threads are held, so the offload is fully
-        // stalled while the command runs and exits. The output must survive the
-        // release even though the pipe still held part of it at exit.
         for attempt in 0..8 {
             harness.run(&session, &[("exec", json!({"command": format!(
                 "printf start > started-{attempt}; while [ ! -f go-{attempt} ]; do sleep 0.01; done; awk 'BEGIN {{ for (i=0; i<40000; i++) printf \"x\" }}'; printf done > done-{attempt}"
             )}))]).await;
             tokio::time::timeout(Duration::from_secs(5), async {
-                // A foreground exec publishes no start event; its child's marker
-                // is the only evidence the command is running (#2216).
                 while !harness.cwd.join(format!("started-{attempt}")).exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -858,10 +821,6 @@ fn exit_drains_output_even_when_offload_is_slow() {
         }
         assert_eq!(sizes, vec![DRAIN_BYTES; 8]);
 
-        // Phase 2: one blocking thread is held, so the offload is slower but
-        // runs. Before the release the capture file itself must reach the whole
-        // payload: that is the read side having drained the pipe while a pool
-        // thread was occupied. The result then keeps every byte.
         for attempt in 8..10 {
             let before = capture_names(&output);
             harness.run(&session, &[("exec", json!({"command": format!(
@@ -925,8 +884,6 @@ fn exit_drains_output_even_when_offload_is_slow() {
         }
 
         harness.run(&session, &[("exec", json!({"command": "/bin/sh -c 'sleep 30 & printf inherited'"}))]).await;
-        // The result must arrive well before the 30 s descendant exits, so
-        // waiting for the pipe to close cannot pass this case.
         let events = tokio::time::timeout(
             Duration::from_secs(5),
             until(&session, "inherited pipe", |events| tool_results(events) == 11),
@@ -1032,9 +989,6 @@ async fn find_scans_only_its_starting_points() {
     harness.shutdown().await;
 }
 
-/// Runs `commands` through `exec` in one turn and reports, for each, whether
-/// the high-cost scan guard refused it. A command the guard accepts runs, so
-/// a missing binary or a non-zero exit still counts as accepted.
 async fn refusals(commands: &[&str]) -> Vec<bool> {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
@@ -1061,9 +1015,6 @@ async fn refusals(commands: &[&str]) -> Vec<bool> {
         .collect()
 }
 
-/// Each row is a command and whether the scan guard refuses it. A row the
-/// command scans nothing high-cost in must not be refused, whatever names the
-/// option values, the pattern or a redirect target.
 async fn assert_verdicts(rows: &[(&str, bool)]) {
     let commands: Vec<&str> = rows.iter().map(|(command, _)| *command).collect();
     let refused = refusals(&commands).await;
@@ -1287,13 +1238,8 @@ async fn timeout_and_cancellation_release_the_whole_tree_before_the_result() {
     harness.shutdown().await;
 }
 
-/// The drain fixture's payload: past the inline limit, so the offload runs and
-/// the runtime must drain what the pipe still holds after the child exits.
 const DRAIN_BYTES: usize = 40_000;
 
-/// A command cancelled after it started is declared with no exit status, and
-/// the digest of a later compaction lists it (ContextCompaction §5.10,
-/// acceptance 18(a)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_command_reaches_the_digest_without_an_exit_status() {
     let harness = Harness::new_compacting(platform(&[]).await, Hook::None).await;
@@ -1323,8 +1269,6 @@ async fn a_cancelled_command_reaches_the_digest_without_an_exit_status() {
     assert!(text(&results(&events)[0]).contains("Command cancelled."));
     assert_eq!(results(&events)[0].effects, Some(vec![declared.clone()]));
 
-    // A later turn gives the compaction a cut that replaces the cancelled
-    // call.
     session
         .submit("x".repeat(8_000), InputMode::Queue, "main")
         .await
@@ -1593,8 +1537,6 @@ async fn background_completion_is_recorded_once_and_wakes_with_a_bounded_notice(
     harness.shutdown().await;
 }
 
-/// A short command's final `preview` is its whole output, untruncated; a
-/// command that printed nothing carries an empty preview.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_background_result_carries_its_whole_short_preview_or_an_empty_one() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
@@ -1867,7 +1809,6 @@ async fn closing_a_branch_cancels_only_its_tasks_without_a_wake() {
     let pid = pid_in(&child_pid).await;
     session.idle(&child).await.unwrap();
     let timeline = harness.seen.timeline(&child);
-    // The holder closes the line: this case is the close, not an end.
     session.line_of(&child).unwrap().close().await.unwrap();
     assert!(!alive(&pid));
     let child_events = timeline_events(&timeline, TimelineQueryScope::Branch, ..)
@@ -1895,8 +1836,6 @@ async fn closing_a_branch_cancels_only_its_tasks_without_a_wake() {
     harness.shutdown().await;
 }
 
-/// Appends events to the store of an unloaded Session, as a generation that
-/// stopped right after writing them would have left them.
 async fn stored(harness: &Harness, session_id: &str, kinds: Vec<EventKind>) -> Vec<String> {
     let key = TimelineKey {
         session_id: session_id.into(),
@@ -1935,9 +1874,6 @@ async fn stored(harness: &Harness, session_id: &str, kinds: Vec<EventKind>) -> V
     ids
 }
 
-/// Unloads the idle Session. A task's supervisor drops its hold right after
-/// appending `exec/ended`, so a test that already saw what followed that end
-/// may still find the hold for a moment.
 async fn unload_once_released(session: &Session) {
     for _ in 0..500 {
         if session.unload_if_idle().await.unwrap() {
@@ -1948,10 +1884,6 @@ async fn unload_once_released(session: &Session) {
     panic!("the idle Session was never released");
 }
 
-/// Idle unload R2: a running task holds its Session, so an idle unload is
-/// refused until the task has ended and its woken turn has run. A restart
-/// then wakes once for every end no wake reported, and never again for one
-/// that was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_end() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
@@ -2065,9 +1997,6 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
         !recovered.contains_key("preview") && !recovered.contains_key("previewTruncated"),
         "a recovered end has no final output to preview"
     );
-    // A rebuilt task pages the file its own `exec/started` registered. Its
-    // recovery terminal has no `outputTruncated` flag, so truncation comes
-    // from the file's size there: this file is small.
     let page = restored
         .line("main")
         .and_then(|owner| owner.service::<BackgroundExec>())
@@ -2079,9 +2008,6 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
     assert_eq!(page.bytes, 8);
     assert!(page.next_cursor.is_none());
     assert!(!page.truncated);
-    // A read can land inside one write and see the file end inside a
-    // character; with no whole character to serve the page is empty and
-    // carries no `nextCursor` rather than indexing past the read.
     std::fs::write(&orphan_path, [0xe2, 0x82]).unwrap();
     let partial = restored
         .line("main")
@@ -2093,7 +2019,6 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
     assert_eq!(partial.text, "");
     assert_eq!(partial.bytes, 0);
     assert!(partial.next_cursor.is_none());
-    // A task whose registered file is gone answers the read's own error.
     assert!(matches!(
         restored
             .line("main")
@@ -2124,11 +2049,6 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
     harness.shutdown().await;
 }
 
-/// The page read's cursor rule on a running task, without a product Session:
-/// a short page that ends inside a character being written serves the
-/// complete characters before it, the next offset is always `cursor + bytes`,
-/// a page that fills its budget names that same offset, and `bytes == 0`
-/// ends the file walk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn output_page_advances_by_served_bytes_past_a_partial_character() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
@@ -2178,8 +2098,6 @@ async fn output_page_advances_by_served_bytes_past_a_partial_character() {
     })
     .await
     .unwrap();
-    // A read can meet the file ending inside a character in progress: the
-    // page serves the complete characters before it with no `nextCursor`.
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&output_path)
@@ -2197,9 +2115,6 @@ async fn output_page_advances_by_served_bytes_past_a_partial_character() {
     assert_eq!(full.text, "alph");
     assert_eq!(full.bytes, 4);
     assert_eq!(full.next_cursor, Some(4));
-    // The rest of `é` arrives; the page that fills the budget while the cut
-    // splits the character names `cursor + bytes`, not the read length and
-    // not the budget.
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&output_path)
@@ -2232,9 +2147,6 @@ async fn output_page_advances_by_served_bytes_past_a_partial_character() {
     harness.shutdown().await;
 }
 
-/// Idle unload R2: tasks running together each hold the Session until their
-/// own end is recorded, whether stopped (`cancelled`, no wake) or failed, so
-/// it unloads only once the last end's woken turn has run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn running_tasks_hold_the_session_until_the_last_one_ends() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
@@ -2278,11 +2190,6 @@ async fn running_tasks_hold_the_session_until_the_last_one_ends() {
     harness.shutdown().await;
 }
 
-/// Idle unload R2: a reload of BackgroundExec ends its running tasks
-/// `cancelled` and their holds go with them; a start the reloading instance
-/// still receives is refused and takes none, so the Session unloads after.
-/// A start in a closing Session finds no hold to take and is refused too.
-/// A refused start stops its command and writes no `exec/started`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reload_or_a_closing_session_refuses_a_start_and_leaves_no_hold() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
@@ -2343,8 +2250,6 @@ async fn a_reload_or_a_closing_session_refuses_a_start_and_leaves_no_hold() {
     harness.shutdown().await;
 }
 
-/// If `exec/started` commit fails after `BackgroundExec::start` took a Session
-/// hold, the hold is released immediately while `BackgroundExec`'s row stays alive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_exec_started_commit_releases_its_session_hold() {
     use dim_agent_capabilities::workspace_tools::background::{StartError, StartRequest};
@@ -2389,9 +2294,6 @@ async fn a_failed_exec_started_commit_releases_its_session_hold() {
     let _ = harness.agent.close().await;
 }
 
-/// An end ordered after the branch-close interrupt does not wake, even when
-/// it is not `cancelled` (the command exited on its own just before the
-/// close reached it); a later generation does not post it either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_end_after_the_branch_close_interrupt_does_not_wake() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
@@ -2733,8 +2635,6 @@ async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
     harness.shutdown().await;
 }
 
-/// A steer the model read in an earlier request of the turn has already
-/// reached it: a later `wait` in the same turn waits for what comes next.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_steer_the_model_read_does_not_end_a_later_wait() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
@@ -2789,8 +2689,6 @@ async fn a_steer_the_model_read_does_not_end_a_later_wait() {
     harness.shutdown().await;
 }
 
-/// A background notice the model read in an earlier request of the turn no
-/// longer wakes a later `wait` without a `taskId`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_background_notice_the_model_read_does_not_end_a_later_wait() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
@@ -2847,8 +2745,6 @@ async fn a_background_notice_the_model_read_does_not_end_a_later_wait() {
     harness.shutdown().await;
 }
 
-/// `wait(taskId)` whose notice the model already read answers at once and
-/// says so, instead of waiting for a notice that will not come again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_reports_a_task_whose_notice_the_model_already_read() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
@@ -3084,7 +2980,6 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
     harness.shutdown().await;
 }
 
-/// The instance a group's parts run in: the one its scope part runs in.
 fn group_instance(diagnostics: &RuntimeDiagnostics, scope: &str) -> InstanceId {
     let scope = diagnostics
         .plugins
@@ -3100,7 +2995,6 @@ fn group_instance(diagnostics: &RuntimeDiagnostics, scope: &str) -> InstanceId {
         .instance
 }
 
-/// The call another language makes on `name` in `instance`.
 async fn face_call(
     ctx: &Ctx,
     instance: InstanceId,
@@ -3117,7 +3011,6 @@ async fn face_call(
     decode_value(settle(reply).await.expect("a successful call")).expect("a data reply")
 }
 
-/// The error the call another language makes on `name` returns.
 async fn face_error(
     ctx: &Ctx,
     instance: InstanceId,
@@ -3134,8 +3027,6 @@ async fn face_error(
     settle(reply).await.expect_err("the call fails")
 }
 
-/// `backgroundExec` answers as the typed service: the same tail, page, end
-/// and errors for the task both callers name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn background_exec_face_answers_as_the_typed_service() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
@@ -3414,7 +3305,6 @@ async fn background_exec_face_answers_as_the_typed_service() {
     harness.shutdown().await;
 }
 
-/// The text of every tool result of a batch, in call order.
 fn tool_texts(events: &[Arc<AgentEvent>]) -> Vec<String> {
     events
         .iter()
@@ -3430,7 +3320,6 @@ fn tool_texts(events: &[Arc<AgentEvent>]) -> Vec<String> {
         .collect()
 }
 
-/// The file tools of one batch: a batch keeps the order the model wrote.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_batch_that_edits_then_reads_sees_the_edit() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
@@ -3477,7 +3366,6 @@ async fn a_batch_that_edits_then_reads_sees_the_edit() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
 }
 
-/// A batch of a file edit and a command that reads that file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_batch_that_edits_then_runs_a_command_sees_the_edit() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
@@ -3495,7 +3383,6 @@ async fn a_batch_that_edits_then_runs_a_command_sees_the_edit() {
         .run(
             &session,
             &[
-                // A prior read establishes the edit's text binding.
                 ("read", json!({"path": target})),
                 (
                     "edit",

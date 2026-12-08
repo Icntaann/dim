@@ -37,10 +37,10 @@ const until = async (condition, timeout = 2000) => {
 }
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
 
-function session(t, history, reads = {}, display = true, transcript = false) {
+function session(t, history, reads = {}, display = true, transcript = false, entries = false) {
   setActivePinia(createPinia())
   globalThis.historyStores = {
-    connection: { supports: name => (!["session.history.display.tail", "session.history.display.transcript"].includes(name) || transcript) && name !== "session.permission.get" && (display || !["session.history.display", "session.history.detail"].includes(name)), client: { async call(method, params) {
+    connection: { supports: name => (!["session.history.display.tail", "session.history.display.transcript"].includes(name) || transcript) && (name !== "session.history.display.entries" || entries) && name !== "session.permission.get" && (display || !["session.history.display", "session.history.detail"].includes(name)), client: { async call(method, params) {
       if (method === "session.input.pending" || method === "session.question.pending") {
         assert.deepEqual(Object.keys(params).filter(key => !["sessionId", "branchId", "through", "after"].includes(key)), [], "pending reads reject unknown wire fields")
       }
@@ -822,6 +822,65 @@ test("indexed transcript pages use one fixed head for initial and earlier reads"
   await chat.loadEarlier("session", "main")
   assert.equal(requests.length, 3)
   assert.deepEqual(chat.views.session.rows.map(row => row.text), ["oldest", "newest"])
+})
+
+test("entry-range display reads negotiate entries and fall back without all five features", async t => {
+  const requests = []
+  const chat = session(t, params => {
+    requests.push(params)
+    assert.equal(params.tail, true)
+    assert.equal(params.transcript, true)
+    assert.equal(params.latestTurn, undefined)
+    if (params.before === undefined) {
+      assert.equal(params.entries, 16)
+      assert.equal(params.limit, 128)
+      return { ...page([input(90, "newest")], 100), nextBefore: 90, done: false }
+    }
+    assert.equal(params.entries, 32)
+    assert.equal(params.limit, 256)
+    assert.equal(params.before, 90)
+    assert.equal(params.through, 100)
+    return { ...page([input(1, "oldest")], 100), nextBefore: 1, done: true }
+  }, {}, true, true, true)
+  await flush()
+  assert.equal(requests.length, 1)
+  await chat.loadEarlier("session", "main")
+  assert.equal(requests.length, 2)
+  assert.deepEqual(chat.views.session.rows.map(row => row.text), ["oldest", "newest"])
+
+  const partial = []
+  setActivePinia(createPinia())
+  globalThis.historyStores = {
+    connection: {
+      supports: name => ["session.history.latestTurn", "session.history.display", "session.history.detail", "session.history.display.transcript", "session.history.display.entries", "session.branches", "session.methods", "session.model.get"].includes(name),
+      client: {
+        async call(method, params) {
+          if (method === "session.history.display") {
+            partial.push(params)
+            return { ...page([input(5, "fallback")], 5), nextBefore: 5, done: true }
+          }
+          if (method === "session.attach") return { providerId: "test", modelId: "test" }
+          if (method === "session.methods") return ["session.input.pending", "session.question.pending", "session.turn.get", "session.goal.get"]
+          if (method === "session.branches") return { branches: [], defaultBranchId: "main" }
+          if (method === "session.model.get") return { branchId: params.branchId, through: params.through ?? 0 }
+          if (method === "session.input.pending") return { ...params, inputs: [], next: null }
+          if (method === "session.question.pending") return { ...params, asks: [], next: null }
+          if (method === "session.turn.get") return { ...params, turn: undefined, output: undefined }
+          return undefined
+        },
+      },
+    },
+    sessions: { byId: new Map(), setRunning() {}, refresh: async () => {}, forget() {} },
+    ui: { resetSessionTabs() {}, followDefault() {} },
+  }
+  const partialChat = useChatStore()
+  t.after(() => partialChat.$dispose())
+  partialChat.open("session")
+  await flush()
+  assert.equal(partial.length, 1)
+  assert.equal(partial[0].transcript, true)
+  assert.equal(partial[0].entries, undefined, "entries requires session.history.display.tail")
+  assert.equal(partial[0].limit, 32)
 })
 
 test("a moved centre keeps the model its own timeline adopted", async t => {

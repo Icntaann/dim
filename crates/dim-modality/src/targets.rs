@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// One operation's target, optionally overriding its configured default.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TargetRequest {
@@ -16,7 +15,6 @@ pub struct TargetRequest {
     pub model: Option<ModelId>,
 }
 
-/// The current target or the snapshot's reasons it cannot be used.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum TargetReply {
@@ -24,7 +22,6 @@ pub enum TargetReply {
     Unavailable { reasons: Vec<Reason> },
 }
 
-/// A malformed target query, failed owner read, cancellation or ended generation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TargetError {
     pub code: String,
@@ -51,7 +48,6 @@ impl From<RpcError> for TargetError {
     }
 }
 
-/// The process `modalityTargets` data face; native and wire reads use the same owner.
 #[derive(Clone)]
 pub struct ModalityTargets {
     shared: Arc<Shared>,
@@ -62,9 +58,6 @@ impl ModalityTargets {
         Self { shared }
     }
 
-    /// Resolves from current Settings and Provider reads without creating a task
-    /// or resolving a credential. An unavailable default never selects another
-    /// model. Cancelling or dropping this read releases only this call's work.
     pub async fn resolve(
         &self,
         request: TargetRequest,

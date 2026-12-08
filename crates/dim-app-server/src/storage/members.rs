@@ -895,8 +895,6 @@ pub(super) fn backfill(connection: &Connection) -> Result<()> {
     backfill_profiles(connection, &PROFILES[..10])
 }
 
-/// Builds member indexes for imported events inside their insertion transaction.
-/// The Session's fact rows must not already have been indexed.
 pub fn initialize_session_member_index(connection: &Connection, session: &str) -> Result<()> {
     let mut branches = connection
         .prepare("SELECT session_id,branch_id FROM timeline_branches WHERE session_id=?1")

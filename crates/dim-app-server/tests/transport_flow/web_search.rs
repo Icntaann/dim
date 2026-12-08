@@ -1,7 +1,3 @@
-//! Provider-executed web search through the wire: the hello-negotiated
-//! `web_search` projection, its receipts, the two model-output events, the
-//! stored replay record, and the switch's turn boundary.
-
 use super::*;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
@@ -18,7 +14,6 @@ use dim_agent_types::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The record the first turn stores and the next request replays.
 fn record(items: Vec<serde_json::Map<String, Value>>) -> ProviderResponseOutput {
     ProviderResponseOutput {
         model_id: "deepseek-flash".into(),
@@ -248,7 +243,6 @@ async fn server_with(model: Arc<dyn ModelDriver>, tools: Arc<dyn ToolDriver>) ->
     .unwrap()
 }
 
-/// A client that declares exactly `features` at hello.
 async fn client_with(server: &RunningServer, features: &[&str]) -> Client {
     let mut client = Client {
         transport: Transport::Unix(BufReader::new(
@@ -273,8 +267,6 @@ async fn client_with(server: &RunningServer, features: &[&str]) -> Client {
     client
 }
 
-/// The pre-change strict decoder of `input/message`: it rejects any member it
-/// did not know, which is what an old client does with the new field.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code, reason = "the strict decode is the assertion")]
@@ -455,8 +447,6 @@ async fn the_switch_is_negotiated_across_every_outlet_and_provider_output_persis
         "the first request carries the turn switch"
     );
 
-    // A second turn with no switch: its request carries none, and its empty
-    // terminal array is stored and replayed like any other record.
     let next = declared
         .rpc("session.submit", json!({"sessionId":id,"text":"next"}))
         .await;
@@ -499,7 +489,6 @@ async fn the_switch_is_negotiated_across_every_outlet_and_provider_output_persis
     server.join().await.unwrap();
 }
 
-/// The second turn's request has no assistant output of its own yet.
 fn assistant_after(request: &ModelRequest) -> bool {
     request
         .messages
@@ -661,8 +650,6 @@ struct HeldTurn {
     release: Arc<tokio::sync::Semaphore>,
 }
 
-/// Starts a gated turn and returns once its first request is held, so queued
-/// inputs can be steered before they are applied.
 async fn held_turn(web_search: Option<bool>) -> HeldTurn {
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let entered = Arc::new(tokio::sync::Semaphore::new(0));
@@ -718,8 +705,6 @@ async fn held_turn(web_search: Option<bool>) -> HeldTurn {
     }
 }
 
-/// The adopted Steer input's whole serialized body, and the replacement
-/// request's switch.
 async fn assert_steered(
     held: &mut HeldTurn,
     queue_web_search: bool,
@@ -784,7 +769,6 @@ async fn assert_steered(
     );
 }
 
-/// A queued input's declared search switch survives its conversion to a Steer.
 #[tokio::test]
 async fn a_steer_sequence_carries_a_queued_search_switch() {
     let mut held = held_turn(None).await;
@@ -793,7 +777,6 @@ async fn a_steer_sequence_carries_a_queued_search_switch() {
     held.server.join().await.unwrap();
 }
 
-/// The same conversion carries an explicit off switch onto the next request.
 #[tokio::test]
 async fn a_steer_sequence_carries_a_queued_search_off_switch() {
     let mut held = held_turn(Some(true)).await;
@@ -802,8 +785,6 @@ async fn a_steer_sequence_carries_a_queued_search_off_switch() {
     held.server.join().await.unwrap();
 }
 
-/// An explicit Steer replacement states no switch, so it keeps the turn's
-/// current value rather than the queued input's.
 #[tokio::test]
 async fn an_explicit_steer_keeps_the_turns_search_switch() {
     let mut held = held_turn(Some(true)).await;

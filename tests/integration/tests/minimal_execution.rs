@@ -1,13 +1,10 @@
-//! Integration tests for the persistent shell execution capability.
-//! Recovery contract: docs/design/shell-exec-recovery.md.
-
 use crate::compaction_support;
 use crate::process_support;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::toolchain::ToolchainSourceHost;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
-    execution_settings::{ExecutionSettings, ExecutionSettingsHost},
+    execution_settings::{ExecutionSettings, Switches},
     file_storage::FileStoragePlugin,
     history::HistoryRenderer,
     host::*,
@@ -16,7 +13,7 @@ use dim_agent_capabilities::{
         OutputEncoding, ShellEdition, ShellSource, ShellStatus, resolve_shell, testing,
     },
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, NoCommandRules},
+    permission::PermissionRules,
     skill_settings::SkillSettingsHost,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
 };
@@ -40,7 +37,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Replies with queued tool batches, then with text.
 #[derive(Default)]
 struct Script {
     replies: Mutex<VecDeque<Vec<(String, Value)>>>,
@@ -101,7 +97,6 @@ impl ModelDriver for Script {
     }
 }
 
-/// Provides the process HostPlatform the design lets tests construct.
 struct PlatformPlugin(Arc<HostPlatform>);
 impl Plugin for PlatformPlugin {
     type Deps = ();
@@ -113,15 +108,12 @@ impl Plugin for PlatformPlugin {
         Ok(())
     }
 }
-/// `platform` provided by [`PlatformPlugin`], a row of the harness's host.
 fn test_platform(platform: HostPlatform) -> impl FnOnce(&mut AgentBuilder) {
     let platform = Arc::new(platform);
     move |builder| {
         builder.plugin(move |_| Ok(Box::new(PlatformPlugin(platform.clone()))));
     }
 }
-/// FileStorage over `home` and the HostPlatform plugin reading
-/// `exec-shell.json` there, rows of the harness's host.
 fn configured_platform(home: PathBuf) -> impl FnOnce(&mut AgentBuilder) {
     move |builder| {
         let files = FileStoragePlugin::new(vec![home]);
@@ -157,7 +149,7 @@ async fn platform(extra: &[(&str, &str)]) -> HostFacts {
     env.retain(|(key, _)| key != "SHELL");
     env.push(("SHELL".into(), "/bin/bash".into()));
     let mut facts = HostFacts::from_process(resolve_shell(Ok(None), &env).await).unwrap();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches::default())));
     facts.env.extend(
         extra
             .iter()
@@ -179,8 +171,6 @@ impl Harness {
     async fn new(facts: HostFacts) -> Self {
         Self::with_context(facts, false).await
     }
-    /// The same assembly with a context model and a strategy bound, so a flow
-    /// test can compact (`local_support/compaction.rs`).
     async fn new_compacting(facts: HostFacts) -> Self {
         Self::with_context(facts, true).await
     }
@@ -202,8 +192,6 @@ impl Harness {
     async fn with_platform(platform: impl FnOnce(&mut AgentBuilder), cwd: PathBuf) -> Self {
         Self::with_platform_context(platform, cwd, false).await
     }
-    /// A host whose `platform` rows provide HostPlatform, Active before the
-    /// harness runs.
     async fn with_platform_context(
         platform: impl FnOnce(&mut AgentBuilder),
         cwd: PathBuf,
@@ -221,7 +209,7 @@ impl Harness {
             .session_value(Arc::new(ContextModelHost(compacting.then(|| {
                 Arc::new(compaction_support::Window::default()) as Arc<dyn ResolveContextModel>
             }))))
-            .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))))
+            .session_value(Arc::new(PermissionRules::empty()))
             .session_value(Arc::new(CompactionStrategyHost(compacting.then(|| {
                 Arc::new(compaction_support::Window::default()) as Arc<dyn CompactionStrategy>
             }))))
@@ -239,8 +227,8 @@ impl Harness {
             root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(Arc::new(
                 MemorySkillSettings::default(),
             ))))?;
-            root.provide_as::<ExecutionSettingsHost>(Arc::new(ExecutionSettingsHost::fixed(
-                ExecutionSettings::default(),
+            root.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::fixed(
+                Switches::default(),
             )))?;
             root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
             Ok(())
@@ -318,19 +306,10 @@ async fn local_events(session: &Session) -> Vec<Arc<AgentEvent>> {
     branch_events(session, "main", ..).await.unwrap()
 }
 
-/// Ceiling on one [`until`] wait, the bound the old polls already had.
 const WAIT_GUARD: Duration = Duration::from_secs(60);
-/// How long [`until_settled`] reads while the shell writes nothing before it
-/// calls the consumer stuck: the #1593 bound.
 const SETTLE_IDLE: Duration = Duration::from_secs(10);
-/// How often [`until_settled`] reads the task logs to notice progress. A
-/// publication still settles the wait immediately.
 const SETTLE_TICK: Duration = Duration::from_millis(100);
 
-/// Waits until `done` holds over the facts `main` published, waking on the
-/// branch's next publication instead of polling. The subscription is taken
-/// before the first read, so a publication between the read and the await is
-/// not lost.
 async fn until(
     session: &Session,
     what: &str,
@@ -360,7 +339,6 @@ async fn until(
     })
 }
 
-/// Bytes written so far across every task log the branch started.
 fn exec_output_bytes(events: &[Arc<AgentEvent>]) -> u64 {
     events
         .iter()
@@ -372,13 +350,6 @@ fn exec_output_bytes(events: &[Arc<AgentEvent>]) -> u64 {
         .sum()
 }
 
-/// Waits for a shell burst that publishes no fact while it runs.
-///
-/// The settlement is notification-driven, but a burst that stops writing and
-/// one that writes slowly look the same to the publication watch, so this
-/// keeps #1593's growth budget: no new byte in [`SETTLE_IDLE`] fails at once
-/// with the bytes observed, while progress may continue until [`WAIT_GUARD`],
-/// which fails with the bytes observed and the time since the last growth.
 async fn until_settled(
     session: &Session,
     what: &str,
@@ -497,7 +468,6 @@ fn tool_results(events: &[Arc<AgentEvent>]) -> usize {
     count(events, "step/tool-result")
 }
 
-/// #552: the entry TimelineTree registers for `<dim-branch-line>`.
 const IDENTITY_ENTRY: &str = r#"<dim-branch-line branch="C" parent="P" source="tool">: which line of this session you are, placed by the runtime at the start of a line's own history. A later block of this name replaces the earlier one; a block carrying `default` is the note a move writes. Both are state about the line, not requests."#;
 
 fn system_text(prompt: &SystemPrompt) -> String {
@@ -514,7 +484,6 @@ fn system_text(prompt: &SystemPrompt) -> String {
     }
 }
 
-/// The system of a branch's last model call.
 async fn last_system(session: &Session, branch: &str) -> String {
     chain_events(session, branch, ..)
         .await
@@ -528,8 +497,6 @@ async fn last_system(session: &Session, branch: &str) -> String {
         .expect("a model call carries the system")
 }
 
-/// The minimal execution profile is sound once its Session and a branch are
-/// live: the assembly check reports nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_minimal_execution_assembly_passes_the_assembly_check() {
     let harness = Harness::new(platform(&[]).await).await;
@@ -553,9 +520,6 @@ async fn the_minimal_execution_assembly_passes_the_assembly_check() {
     harness.shutdown().await;
 }
 
-/// #552: this profile installs no branch tool, so nothing writes the roster
-/// and nothing explains it. A host line still carries `<dim-branch-line>`,
-/// and the Session part that writes it explains the marker there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_line_carries_the_identity_entry_without_the_branch_tool() {
     let harness = Harness::new(platform(&[]).await).await;
@@ -915,8 +879,6 @@ async fn timeout_occupies_shell_and_wakes() {
     harness.shutdown().await;
 }
 
-/// An ended command no longer occupies the shell: the next call runs its
-/// command instead of asking for a resend.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_call_after_the_occupying_command_ends_runs() {
     let harness = Harness::new(platform(&[]).await).await;
@@ -953,7 +915,6 @@ async fn a_call_after_the_occupying_command_ends_runs() {
     harness.shutdown().await;
 }
 
-/// A command that moves to the background keeps the exit status it ended with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_handed_off_command_keeps_its_exit_code() {
     let harness = Harness::new(platform(&[]).await).await;
@@ -991,7 +952,6 @@ async fn a_handed_off_command_keeps_its_exit_code() {
     harness.shutdown().await;
 }
 
-/// A detached shell job keeps the exit status it ended with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_detached_job_keeps_its_exit_code() {
     let harness = Harness::new(platform(&[]).await).await;
@@ -1079,11 +1039,6 @@ async fn stop_background_task() {
     harness.shutdown().await;
 }
 
-/// Stopping a command that converted to the background returns a terminal and
-/// leaves the shell usable. A shell may abort the wrapper line on the interrupt,
-/// in which case the owner terminates the shell and the command ends as a reset;
-/// a shell that prints the end marker ends it with the interrupted status. For
-/// this command both are a failed terminal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_an_occupying_command_returns_and_the_shell_keeps_working() {
     let harness = Harness::new(platform(&[]).await).await;
@@ -1126,10 +1081,6 @@ async fn stop_an_occupying_command_returns_and_the_shell_keeps_working() {
     harness.shutdown().await;
 }
 
-/// A command that ignores the interrupt is released by the owner. The command
-/// runs in the terminal's foreground process group, not the shell's, and macOS
-/// has no `/proc` tree to walk, so the owner signals that group itself before
-/// it terminates the shell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stopping_a_command_that_ignores_the_interrupt_leaves_no_process() {
     let harness = Harness::new(platform(&[]).await).await;
@@ -1179,8 +1130,6 @@ async fn stopping_a_command_that_ignores_the_interrupt_leaves_no_process() {
     harness.shutdown().await;
 }
 
-/// A shell slower than the init retry still initializes: every written copy is
-/// watched until the deadline, not only the newest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_shell_still_initializes() {
     let Some(platform) = zsh_platform() else {
@@ -1203,9 +1152,6 @@ async fn a_slow_shell_still_initializes() {
     harness.shutdown().await;
 }
 
-/// Closing a Session releases the command its shell is running, not only
-/// stopping a task. macOS has no `/proc` tree to walk, so the shell's
-/// termination signals the terminal's foreground process group.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn closing_a_session_releases_an_occupying_command() {
     let harness = Harness::new(platform(&[]).await).await;
@@ -1252,17 +1198,12 @@ async fn closing_a_session_releases_an_occupying_command() {
     harness.shutdown().await;
 }
 
-/// A startup consumer cannot skip the initialization. The `.zshrc` lives in the
-/// shell's home, consumes the wrapper line up to the boundary before the final
-/// `printf`, and leaves the shell to run that `printf`: the end marker alone
-/// reaches the tail while the init never ran. `/bin/zsh` absent skips the case.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_startup_consumer_cannot_skip_the_init() {
     let Some(platform) = zsh_platform() else {
         return;
     };
     let harness = Harness::new(platform).await;
-    // The harness makes its cwd the shell's HOME.
     std::fs::write(
         harness.cwd.join(".zshrc"),
         r#"HISTFILE=/tmp/dim-consumer-history
@@ -1307,7 +1248,7 @@ fn zsh_platform() -> Option<HostFacts> {
         output_encoding: OutputEncoding::Utf8,
     };
     let mut facts = HostFacts::from_process(ShellStatus::Available(runtime)).unwrap();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches::default())));
     Some(facts)
 }
 
@@ -1479,9 +1420,6 @@ async fn occupying_task_settles_when_the_output_bursts_past_the_retained_window(
     harness.shutdown().await;
 }
 
-/// A POSIX background job's completion marker is looked for on every chunk,
-/// so a burst must still leave the consumer able to settle the job and the
-/// occupying task that follows it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_occupying_burst_settles_while_a_background_job_runs() {
     let harness = Harness::new(platform(&[]).await).await;
@@ -1637,9 +1575,6 @@ async fn shell_exit_kills_background_jobs() {
     harness.shutdown().await;
 }
 
-/// A job that ignores SIGTERM is gone before its terminal is published: the
-/// shell confirms each job's release while it ends, instead of a single
-/// unconfirmed signal from the terminal sweep.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_term_ignoring_job_is_gone_before_its_terminal() {
     let harness = Harness::new(platform(&[]).await).await;
@@ -1693,9 +1628,6 @@ async fn a_term_ignoring_job_is_gone_before_its_terminal() {
     harness.shutdown().await;
 }
 
-/// An `execute` call declares the command the persistent shell ran with the
-/// exit status it observed, and a later compaction's digest lists it
-/// (ContextCompaction §5.10, acceptance 18(a)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn execute_declares_the_command_it_ran_in_the_digest() {
     let harness = Harness::new_compacting(platform(&[]).await).await;
@@ -1723,7 +1655,6 @@ async fn execute_declares_the_command_it_ran_in_the_digest() {
     };
     assert_eq!(result.effects, Some(vec![declared.clone()]));
 
-    // A later turn gives the compaction a cut that replaces the call.
     session
         .submit("next".into(), InputMode::Queue, "main")
         .await

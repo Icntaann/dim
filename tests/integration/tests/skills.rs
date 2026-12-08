@@ -23,7 +23,6 @@ fn list(input: &InputMessageData) -> Option<Option<String>> {
     state_value(input, "dim/skills/list")
 }
 
-/// Every Skill list input of `main`, oldest first; `None` clears the list.
 async fn lists(session: &Session) -> Vec<Option<String>> {
     inputs(session).await.iter().filter_map(list).collect()
 }
@@ -33,8 +32,6 @@ struct Layout {
     project: PathBuf,
 }
 
-/// User root: `a`. Project root: `b`, a shadowed `a`, invalid `c`, and `d`
-/// whose description has an unquoted colon.
 fn layout(dirs: &Dirs) -> Layout {
     let cwd = dirs.dir("work");
     let user = dirs.home.join(".agents/skills");
@@ -285,10 +282,6 @@ async fn the_configured_instructions_replace_the_builtin_text() {
     env.agent.close().await.unwrap();
 }
 
-/// A profile that requires the Skills parts, registered by the catalog
-/// plugin, without installing the capability creates its Session, and the
-/// built-in instructions are in force: the factory configuration is only
-/// declared and read where an install provides one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parts_required_without_install_keep_the_builtin_instructions() {
     let dirs = Dirs::new();
@@ -423,7 +416,6 @@ async fn skill_loads_the_latest_view_after_queue_and_steer_interleave() {
         .await
         .unwrap();
     entered(&env).await;
-    // The closure borrows the fixture; the host stays owned for its close.
     let (shared, session, cwd) = (&env, &session, &layout.cwd);
     let change = |version: usize| {
         dirs.write(
@@ -599,13 +591,6 @@ async fn enablement_changes_the_list_and_loading() {
     env.agent.close().await.unwrap();
 }
 
-/// `disable-model-invocation` keeps a Skill out of the model's list and makes
-/// the `skill` tool refuse it; `user-invocable: false` keeps it out of the
-/// operator's list and loads nothing, while the tool still loads it. A value
-/// that is neither true nor false is an invalid manifest, as a missing field is,
-/// and so is a number, which a restriction written with one would otherwise
-/// widen to both invocations; a null or an empty value is the default
-/// ([Skills §9](../../../docs/design/plugins/Skills.md#9-references-load-with-the-operators-input)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invocation_flags_narrow_who_may_load_a_skill() {
     let dirs = Dirs::new();
@@ -760,7 +745,6 @@ async fn an_unreadable_root_keeps_the_view() {
     env.agent.close().await.unwrap();
 }
 
-/// Holds the response of the first update after committing it.
 struct SlowFirstResponse {
     inner: std::sync::Arc<dim_agent_capabilities::skills::MemorySkillSettings>,
     first: std::sync::atomic::AtomicBool,
@@ -899,7 +883,6 @@ async fn a_late_update_response_does_not_overwrite_a_newer_setting() {
     root.shutdown().await.unwrap();
 }
 
-/// Fails the next `failing` settings reads; a write fails its read-back.
 struct FailingReads {
     inner: std::sync::Arc<dim_agent_capabilities::skills::MemorySkillSettings>,
     failing: std::sync::atomic::AtomicUsize,
@@ -1385,7 +1368,6 @@ async fn a_closing_session_creates_no_content_instances() {
     env.agent.close().await.unwrap();
 }
 
-/// A source of three Skills with a bundled file, and no manifest.
 fn installation_source(dirs: &Dirs) -> PathBuf {
     let root = dirs.dir("src/acme-skills");
     dirs.write(
@@ -1407,8 +1389,6 @@ fn installation_source(dirs: &Dirs) -> PathBuf {
     root.canonicalize().unwrap()
 }
 
-/// An operation directory beside the user root, as the App Server hands one
-/// to the owner.
 fn operation_dir(dirs: &Dirs) -> PathBuf {
     dirs.dir("operation")
 }
@@ -2187,8 +2167,6 @@ async fn a_file_too_large_for_a_revision_is_reported_and_not_read() {
     env.agent.close().await.unwrap();
 }
 
-/// Settings whose second installation write fails, as storage does after the
-/// files were swapped in.
 struct FailingRecord {
     inner: Arc<MemorySkillSettings>,
     writes: std::sync::atomic::AtomicUsize,

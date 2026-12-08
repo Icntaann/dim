@@ -10,9 +10,6 @@ use tokio_util::sync::CancellationToken;
 
 type ShutdownReply = Box<dyn FnOnce(bool) -> BoxFuture<'static, ()> + Send>;
 
-/// Admission for process-owned work, including work accepted before a Session
-/// exists. A hold starts before acceptance and ends after the last owned effect.
-/// It also observes the host's initial publication.
 pub struct ProcessActivity {
     count: Arc<AtomicUsize>,
     foreign: Mutex<ActivityState>,
@@ -29,7 +26,6 @@ struct ActivityState {
 }
 
 impl Default for ProcessActivity {
-    /// Creates a standalone admission owner whose publication is already complete.
     fn default() -> Self {
         Self::observing(watch::channel(true).1, CancellationToken::new())
     }
@@ -48,10 +44,6 @@ impl ProcessActivity {
 
 #[rutis::service]
 impl ProcessActivity {
-    /// Resolves once the host has opened after every required process row
-    /// became Active. Resolves false when startup fails or shutdown begins
-    /// before that observation. A row reload does not reset it.
-    /// Calls after shutdown begins return false, even after an earlier true.
     pub async fn activated(&self) -> bool {
         let mut ready = self.ready.clone();
         tokio::select! {
@@ -61,7 +53,6 @@ impl ProcessActivity {
         }
     }
 
-    /// The native binding of a hold. Dropping it releases the settled work.
     #[must_use = "dropping the hold releases admission"]
     #[rutis::service(skip)]
     pub fn take_hold(&self) -> Option<ProcessHold> {
@@ -73,9 +64,6 @@ impl ProcessActivity {
         Some(ProcessHold(self.count.clone()))
     }
 
-    /// Admits work unless admission is paused. Release the returned id after
-    /// settlement. A lost owner leaves admission busy until process shutdown;
-    /// an unload or crash is not evidence that its accepted work settled.
     pub fn hold(&self) -> Option<u64> {
         let hold = self.take_hold()?;
         let mut state = self.foreign.lock().expect("process activity");
@@ -85,7 +73,6 @@ impl ProcessActivity {
         Some(id)
     }
 
-    /// Releases a settled operation's hold. Already released holds return false.
     pub fn release(&self, id: u64) -> bool {
         self.foreign
             .lock()
@@ -104,7 +91,6 @@ impl ProcessActivity {
     }
 }
 
-/// A native operation admitted by [`ProcessActivity`].
 pub struct ProcessHold(Arc<AtomicUsize>);
 
 impl Drop for ProcessHold {
@@ -129,7 +115,6 @@ impl Drop for ProcessPause {
     }
 }
 
-/// Process admission: the readiness gate, shutdown intent and listener faults.
 pub struct ServerControl {
     ready: watch::Sender<bool>,
     shutdown: CancellationToken,
@@ -170,7 +155,6 @@ impl ServerControl {
             .expect("shutdown replies")
             .push(reply);
     }
-    /// Called after all connection handoffs; success also requires graph cleanup.
     pub(crate) async fn complete_shutdown(&self, success: bool) {
         self.paused.lock().expect("process pause").clear();
         let replies = std::mem::take(&mut *self.shutdown_replies.lock().expect("shutdown replies"));
@@ -179,7 +163,6 @@ impl ServerControl {
     pub(crate) fn open(&self) {
         self.ready.send_replace(true);
     }
-    /// Resolves once every selected plugin is ready; never after shutdown began.
     pub(crate) async fn opened(&self) -> bool {
         self.activity.activated().await
     }
@@ -195,7 +178,6 @@ impl ServerControl {
     pub(crate) fn forced(&self) -> bool {
         self.force.load(Ordering::Acquire)
     }
-    /// A listener exit is a process failure; the first one is kept.
     pub(crate) fn fail(&self, error: ServerError) {
         self.fault
             .lock()
@@ -214,9 +196,6 @@ impl ServerControlPlugin {
     pub fn new() -> Self {
         Self(Arc::new(ServerControl::new()))
     }
-    /// [`ServerControlPlugin::new`] sharing `shutdown` with the caller.
-    /// Feature `testing` only, so a test can hold publication and exercise
-    /// the host's own shutdown path through the same token.
     #[cfg(feature = "testing")]
     pub fn with_shutdown(shutdown: CancellationToken) -> Self {
         Self(Arc::new(ServerControl::with_shutdown(shutdown)))
@@ -234,10 +213,6 @@ impl Plugin for ServerControlPlugin {
     }
 }
 
-/// Feature `testing`: a hold between the required rows becoming Active and
-/// the host's opening publication. `serve` waits on it; `shutdown` is the
-/// host's own shutdown token, so cancelling it ends the hold the way leaving
-/// startup does.
 #[cfg(feature = "testing")]
 #[derive(Debug, Default)]
 pub struct PublicationHold {
@@ -248,7 +223,6 @@ pub struct PublicationHold {
 
 #[cfg(feature = "testing")]
 impl PublicationHold {
-    /// Notifies `waiting`, then waits for `release` or the host shutdown.
     pub async fn wait(&self) {
         self.waiting.notify_one();
         tokio::select! {
@@ -257,7 +231,6 @@ impl PublicationHold {
         }
     }
 
-    /// Lets the held host continue to publication.
     pub fn release(&self) {
         self.release.notify_one();
     }

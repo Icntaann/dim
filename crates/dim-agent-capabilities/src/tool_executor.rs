@@ -33,15 +33,14 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+struct CurrentBatch {
+    cancel: CancellationToken,
+    context: ToolExecutionContext,
+}
+
 #[derive(Default)]
 struct ToolState {
-    current: Option<CancellationToken>,
-    /// The context of the current top-level batch. A nested gate opens only
-    /// for this context.
-    current_context: Option<ToolExecutionContext>,
-    /// Set by `stop/interrupt` until the interrupted turn ends or the next
-    /// one starts: requests that still arrive belong to the interrupted turn
-    /// and are cancelled. Folded from consumed events, so rebuilt on load.
+    current: Option<CurrentBatch>,
     interrupted: Option<String>,
     closed: bool,
 }
@@ -54,9 +53,6 @@ pub struct ToolExecutor {
     timeline: Arc<Timeline>,
 }
 
-/// The child-call gate of one outer tool call. `invoke` writes a child
-/// `step/tool-call` batch and its terminal `step/tool-result`; `close` rejects
-/// new children and waits for every child task.
 pub trait NestedGate: Send + Sync + 'static {
     fn invoke(
         &self,
@@ -221,13 +217,9 @@ async fn run_child(
     Ok(result)
 }
 impl ToolExecutor {
-    /// The declarations the request delegated to a Code Mode program.
     pub fn definitions(&self, request_id: &str) -> Result<Vec<ToolDefinition>, String> {
         self.binding.delegated_definitions(request_id)
     }
-    /// Opens the child-call gate for the current top-level batch. A gate
-    /// exists only while its context matches the current batch; a closed or
-    /// interrupted executor refuses.
     pub fn open(
         self: &Arc<Self>,
         parent_call_id: String,
@@ -243,7 +235,11 @@ impl ToolExecutor {
                 "ToolExecutor is interrupted: {reason}"
             )));
         }
-        if state.current.is_none() || state.current_context.as_ref() != Some(&context) {
+        if state
+            .current
+            .as_ref()
+            .is_none_or(|current| current.context != context)
+        {
             return Err(HostError::failed(
                 "no current tool batch accepts a Code Mode child",
             ));
@@ -317,7 +313,7 @@ impl DynPlugin for ToolExecutorPlugin {
                 let cancel = {
                     let mut state = closing.state.lock().unwrap();
                     state.closed = true;
-                    state.current.clone()
+                    state.current.as_ref().map(|current| current.cancel.clone())
                 };
                 if let Some(cancel) = cancel {
                     cancel.cancel();
@@ -363,7 +359,10 @@ impl DynPlugin for ToolExecutorPlugin {
                         let mut state = owner.state.lock().unwrap();
                         if let EventKind::StopInterrupt(data) = &event.kind {
                             state.interrupted = Some(data.reason.clone());
-                            let cancel = state.current.clone();
+                            let cancel = state
+                                .current
+                                .as_ref()
+                                .map(|current| current.cancel.clone());
                             drop(state);
                             if let Some(cancel) = cancel {
                                 cancel.cancel();
@@ -408,11 +407,13 @@ impl DynPlugin for ToolExecutorPlugin {
                         }
                         let cancel = lifecycle.child_token();
                         let generation = lifecycle.clone();
-                        state.current = Some(cancel.clone());
-                        state.current_context = Some(ToolExecutionContext {
-                            turn_id: batch.turn_id.clone(),
-                            request_id: batch.request_id.clone(),
-                            branch_id: branch.identity().branch_id,
+                        state.current = Some(CurrentBatch {
+                            cancel: cancel.clone(),
+                            context: ToolExecutionContext {
+                                turn_id: batch.turn_id.clone(),
+                                request_id: batch.request_id.clone(),
+                                branch_id: branch.identity().branch_id,
+                            },
                         });
                         let batch = batch.clone();
                         let call_event_id = event.id.clone();
@@ -459,9 +460,6 @@ impl DynPlugin for ToolExecutorPlugin {
                                         branch_id: branch.identity().branch_id,
                                     };
                                     async move {
-                                        // Releases this call's step on every exit:
-                                        // a result, a refusal, a panic or a dropped
-                                        // future.
                                         let _settled = Settled { turn, segment };
                                         if cancel.is_cancelled() {
                                             return (
@@ -512,10 +510,6 @@ impl DynPlugin for ToolExecutorPlugin {
                                             .await;
                                             match admitted {
                                                 Ok(Ok(admitted)) => {
-                                                    // Two things hold before a call runs:
-                                                    // its own admission is done and every
-                                                    // earlier step settled. A sibling's
-                                                    // admission is not one of them.
                                                     let mut settle = |outcome| {
                                                         settled(
                                                             outcome,
@@ -631,7 +625,6 @@ impl DynPlugin for ToolExecutorPlugin {
                             let unloading = {
                                 let mut state = worker.state.lock().unwrap();
                                 state.current = None;
-                                state.current_context = None;
                                 state.closed || generation.is_cancelled()
                             };
                             let (mut results, mut errors) = match outcome {
@@ -720,17 +713,12 @@ impl DynPlugin for ToolExecutorPlugin {
     }
 }
 
-/// What admission produced for one call: the handler it will run and the call
-/// Approval admitted.
 struct Admitted {
     tool: Arc<ToolContribution>,
     claim: Option<Box<dyn ToolClaim>>,
     call: ToolCall,
 }
 
-/// Why admission refused a call. Only a name outside the request's set is a
-/// corrective refusal the model can recover from; every other refusal is an
-/// ordinary call failure and keeps its Hook behavior.
 enum AdmissionFailure {
     Unoffered(String),
     Failed(HostError),
@@ -741,9 +729,6 @@ impl From<HostError> for AdmissionFailure {
     }
 }
 
-/// Admits one call through Approval. It starts the moment the batch starts
-/// and settles on its own, whatever step is running, so a batch's approval
-/// questions appear together and one call never waits for a sibling's.
 async fn admit(
     binding: &ToolBinding,
     approval: &Approval,
@@ -764,7 +749,6 @@ async fn admit(
         })?;
     let tool = match binding.handler(&context.request_id, &call.name) {
         Ok(tool) => tool,
-        // An unknown tool is denied here, without an approval question.
         Err(message) => return Err(AdmissionFailure::Failed(HostError::failed(message))),
     };
     let claim = binding.take_claim(&context.request_id, &call.id);
@@ -800,7 +784,6 @@ async fn admit(
     Ok(Admitted { tool, claim, call })
 }
 
-/// Runs an admitted call through its handler.
 async fn run(
     admitted: Admitted,
     context: ToolExecutionContext,
@@ -819,35 +802,20 @@ async fn run(
     }
 }
 
-/// The steps of one batch and the barrier between them.
-///
-/// A step is a run of consecutive calls that may share one moment: a call
-/// whose handler answers `Concurrent` joins the step before it, and an
-/// `Exclusive` call starts a step of its own. `segment_of` holds the step of
-/// each call, and `head` the number of leading steps that have settled
-/// completely, so a step starts only after every earlier step finished.
 struct Turn {
-    /// Calls of each step that have not settled yet.
     remaining: Vec<AtomicUsize>,
-    /// Leading steps that settled completely; starts at zero.
     head: watch::Sender<usize>,
 }
 impl Turn {
-    /// Fixes the steps before any call is polled. It also returns one barrier
-    /// receiver per call, taken here so a call subscribes before any of them
-    /// can advance.
     fn new(
         classes: impl IntoIterator<Item = ToolConcurrency>,
         count: usize,
     ) -> (Arc<Self>, Vec<usize>, Vec<watch::Receiver<usize>>) {
         let mut segment_of = Vec::with_capacity(count);
         let mut remaining: Vec<AtomicUsize> = Vec::new();
-        // The step before this call, and whether it is a step reads may share.
         let mut previous: Option<(usize, bool)> = None;
         for class in classes {
             let segment = match (class, previous) {
-                // A read joins a read step before it, and an exclusive call
-                // starts a step of its own; nothing joins an exclusive step.
                 (ToolConcurrency::Concurrent, Some((segment, true))) => segment,
                 _ => {
                     remaining.push(AtomicUsize::new(0));
@@ -865,8 +833,6 @@ impl Turn {
     }
 }
 
-/// Releases one call's place in its step, however the call ends: a settled
-/// result, a refused admission, a panic or a dropped future.
 struct Settled {
     turn: Arc<Turn>,
     segment: usize,
@@ -877,11 +843,6 @@ impl Drop for Settled {
         if left != 0 {
             return;
         }
-        // Only a settled prefix advances the barrier. A later step can reach
-        // zero first, when every call in it was refused during admission while
-        // an earlier step still runs, and starting the steps after it then
-        // would break the call order. `send_if_modified` holds the channel
-        // lock, so concurrent drops advance the prefix one at a time.
         self.turn.head.send_if_modified(|head| {
             let start = *head;
             while *head < self.turn.remaining.len()
@@ -894,8 +855,6 @@ impl Drop for Settled {
     }
 }
 
-/// The result and outcome label of one run, after its panic boundary. A panic
-/// also records a fault, which fails the turn: the run never produced a result.
 fn settled(
     outcome: Result<Result<ToolResult, HostError>, Box<dyn std::any::Any + Send>>,
     interrupted: bool,
@@ -1045,8 +1004,6 @@ async fn child_effects(
     Ok(children)
 }
 
-/// A committed batch without results was left by a reload and settles as
-/// not executed.
 async fn rebuild(owner: &ToolExecutor, timeline: &Timeline) -> dim_agent_runtime::Result<u64> {
     let through = timeline.committed();
     let mut request = TimelineQuery {
@@ -1289,9 +1246,6 @@ async fn rebuild(owner: &ToolExecutor, timeline: &Timeline) -> dim_agent_runtime
     Ok(through)
 }
 
-/// How the executor settled one call of a batch. It is carried in the
-/// `step/tool-result` envelope's private tags, keyed by call id, so a reader
-/// learns the host's disposition without reading the call's business result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettlementDisposition {
     Reload,
@@ -1309,8 +1263,6 @@ impl SettlementDisposition {
         format!("{}{kind}:{call_id}", Self::PREFIX)
     }
 
-    /// This call's disposition in the envelope tags, when the executor
-    /// recorded one.
     pub(crate) fn of(tags: Option<&[String]>, call_id: &str) -> Option<Self> {
         tags?.iter().find_map(|tag| {
             let (kind, id) = tag.strip_prefix(Self::PREFIX)?.split_once(':')?;
@@ -1326,15 +1278,11 @@ impl SettlementDisposition {
     }
 }
 
-/// The result of a call cancelled by a capability reload.
 fn reload_cancelled() -> ToolResult {
     reload_settled(ToolResult::error(format!(
         "Tool execution cancelled: {CAPABILITY_RELOADING}"
     )))
 }
-/// Marks a result settled by a capability reload. The mark is kept on the
-/// executor's own synthesized result; readers decide by the envelope
-/// disposition, never by this field.
 fn reload_settled(mut result: ToolResult) -> ToolResult {
     result
         .structured_content
@@ -1362,15 +1310,12 @@ mod tests {
 
     #[test]
     fn the_barrier_advances_over_the_settled_prefix_only() {
-        // Three exclusive calls: one step each.
         let (turn, _, mut waiters) = waiters(&[
             ToolConcurrency::Exclusive,
             ToolConcurrency::Exclusive,
             ToolConcurrency::Exclusive,
         ]);
         assert_eq!(turn.head.borrow().clone(), 0);
-        // Step 1 settles first because its call was refused during admission
-        // while step 0 still runs. The prefix does not move.
         settle(&turn, 1);
         assert_eq!(
             *turn.head.borrow(),
@@ -1384,7 +1329,6 @@ mod tests {
                 .is_none(),
             "step 1 still waits for step 0"
         );
-        // Step 0 settles: the prefix runs over steps 0 and 1.
         settle(&turn, 0);
         assert_eq!(*turn.head.borrow(), 2);
         assert!(
@@ -1394,7 +1338,6 @@ mod tests {
                 .is_some(),
             "step 1 starts once step 0 settled"
         );
-        // Step 2 settles last.
         settle(&turn, 2);
         assert_eq!(*turn.head.borrow(), 3);
     }
@@ -1402,7 +1345,6 @@ mod tests {
     #[test]
     fn a_step_advances_the_prefix_only_when_all_of_its_calls_settled() {
         use ToolConcurrency::{Concurrent as C, Exclusive as X};
-        // Steps: call 0 alone, calls 1 and 2 together.
         let (turn, segments, mut waiters) = waiters(&[X, C, C]);
         assert_eq!(segments, [0, 1, 1]);
         settle(&turn, segments[1]);

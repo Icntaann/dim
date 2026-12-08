@@ -1,8 +1,5 @@
-//! Hook points through the public Session interfaces and real commands
-//! (`docs/design/plugins/Hooks.md`, appendix D).
 use dim_agent_capabilities::{
     defaults,
-    execution_settings::ExecutionSettingsHost,
     history::HistoryRenderer,
     hooks::{
         HookSourceId, HookSourceSnapshot, HookSourceState, HookSourcesHost, HookSourcesSnapshot,
@@ -17,7 +14,7 @@ use dim_agent_capabilities::{
     input_queue::{Withdrawal, WithdrawalOutcome},
     methods::{RpcError, SessionMethods},
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, ReadCommandRules},
+    permission::{PermissionRules, ReadCommandRules},
     skill_settings::SkillSettingsHost,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
     tool_registry::{ToolContribution, ToolHandler, ToolProvider, ToolRegistry, ToolSourceSet},
@@ -37,8 +34,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// The test compaction strategy: the legal cut the retention rule allows and
-/// a one-message summary.
 #[derive(Clone, Copy, Default)]
 struct Small;
 impl ResolveContextModel for Small {
@@ -106,13 +101,10 @@ impl CompactionStrategy for Small {
     }
 }
 
-/// The hook documents the test serves.
 #[derive(Default)]
 struct Sources {
     user: Mutex<Option<HooksDocument>>,
-    /// Whether the workspace's hooks are enabled, and its document.
     project: Mutex<Option<(bool, HooksDocument)>>,
-    /// The documents plugins registered, with their directories.
     plugins: Mutex<Vec<(String, PathBuf, HooksDocument)>>,
     home: Mutex<Option<PathBuf>>,
 }
@@ -173,15 +165,10 @@ impl ReadHookSources for Sources {
     }
 }
 
-/// The scripted model records each request, then answers like the echo model,
-/// or fails on the provider budget so the turn compacts and retries. A hold
-/// keeps the next answer waiting, so a call can be made while a turn runs.
 #[derive(Default)]
 struct Model {
     requests: Mutex<Vec<Arc<ModelRequest>>>,
     exhaust: bool,
-    /// Holds request number `hold_from` (1-based) until `release` fires, so
-    /// a turn stays open while the test acts.
     hold_from: Mutex<Option<usize>>,
     release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
@@ -257,7 +244,6 @@ impl ModelDriver for Model {
     }
 }
 
-/// The text parts of one message, as the echo model reads them.
 fn message_text(message: &Message) -> String {
     match &message.content {
         MessageContent::Text(text) => text.clone(),
@@ -280,8 +266,6 @@ fn last_user_text(request: &ModelRequest) -> Option<String> {
         .map(|message| message_text(message))
 }
 
-/// The calls of a `tools: name input | name input` submission, in order, so a
-/// test can drive one batch of several calls.
 fn tool_batch(text: String) -> Option<Vec<ToolCall>> {
     let commands = text.strip_prefix("tools:")?;
     Some(
@@ -300,7 +284,6 @@ fn tool_batch(text: String) -> Option<Vec<ToolCall>> {
     )
 }
 
-/// The Session's command rules as the test sets them.
 #[derive(Default)]
 struct TestRules(Mutex<Vec<CommandRule>>);
 impl ReadCommandRules for TestRules {
@@ -313,8 +296,6 @@ impl Model {
     fn requests(&self) -> Vec<Arc<ModelRequest>> {
         self.requests.lock().unwrap().clone()
     }
-    /// Holds request `index` (1-based) and later ones until the returned
-    /// sender fires, and returns that sender.
     fn hold(&self, index: usize) -> tokio::sync::oneshot::Sender<()> {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         *self.hold_from.lock().unwrap() = Some(index);
@@ -323,38 +304,19 @@ impl Model {
     }
 }
 
-/// What a tool declaration in the test's assembly is known by.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Extra {
-    /// The host's tools only.
     #[default]
     None,
-    /// A registered `deploy` tool, with risk `execute_process`.
     Registered,
-    /// A registered `marker` tool whose business result carries the fields the
-    /// call names.
     Marked,
-    /// A tool source offering an MCP-style `lookup` tool, so `ToolBinding`
-    /// adopts a tool part.
     Served,
-    /// [`Served`](Self::Served) plus a registered tool that literally occupies
-    /// the former opaque spelling of `lookup`'s identity, without MCP metadata.
     Squatter,
-    /// [`Served`](Self::Served) plus a `before` callback on `model/call` that
-    /// keeps only `read` and `exec`, so a batch that still names `lookup`
-    /// exercises the narrowed-list refusal.
     Narrowed,
-    /// A Code Mode entry tool whose child calls run through the branch's
-    /// `ToolExecutor`, with no tool source so the branch adopts no tool part.
     CodeMode,
-    /// [`CodeMode`](Self::CodeMode) whose program first calls a name outside
-    /// its delegated set.
     CodeModeOutside,
 }
 
-/// The handler of the test's `marker` tool: its business result carries the
-/// structured object the call asked for, so a business field can share a name
-/// with the host's settlement marks.
 struct Marker;
 impl ToolHandler for Marker {
     fn execute(
@@ -380,7 +342,6 @@ impl ToolHandler for Marker {
     }
 }
 
-/// Registers `marker`, whose result keeps the business fields its call names.
 struct MarkerTool {
     registry: Key<ToolRegistry>,
 }
@@ -410,7 +371,6 @@ impl DynPlugin for MarkerTool {
     }
 }
 
-/// The handler of the test's registered `deploy` tool.
 struct Deploy;
 impl ToolHandler for Deploy {
     fn execute(
@@ -423,7 +383,6 @@ impl ToolHandler for Deploy {
     }
 }
 
-/// Registers `deploy`, a tool other than `exec` with risk `execute_process`.
 struct RegisteredTool {
     registry: Key<ToolRegistry>,
 }
@@ -455,7 +414,6 @@ impl DynPlugin for RegisteredTool {
     }
 }
 
-/// The handler of the test's MCP-style `lookup` tool.
 struct Lookup;
 impl ToolHandler for Lookup {
     fn execute(
@@ -468,8 +426,6 @@ impl ToolHandler for Lookup {
     }
 }
 
-/// A tool source offering one tool with MCP metadata, which names it
-/// `mcp__<server>__<original>` for matchers (G.2).
 struct Served;
 impl ToolProvider for Served {
     fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
@@ -494,7 +450,6 @@ impl ToolProvider for Served {
     }
 }
 
-/// Registers the `served` source, so the branch declares a tool part.
 struct ServedSource {
     registry: Key<ToolRegistry>,
 }
@@ -514,9 +469,6 @@ impl DynPlugin for ServedSource {
     }
 }
 
-/// Keeps only `read` and `exec` in the committed `model/call` declaration, so
-/// a batch that still names `lookup` was calling a tool the final list no
-/// longer offered.
 struct NarrowTools {
     timeline: Key<Timeline>,
 }
@@ -550,15 +502,10 @@ impl DynPlugin for NarrowTools {
     }
 }
 
-/// The name a squatter registers: the former opaque spelling of the `Served`
-/// source's `server`/`lookup_item` identity, which the readable minting left
-/// free for an ordinary registration.
 fn squatter_name() -> String {
     dim_agent_capabilities::mcp_names::legacy("server", "lookup_item")
 }
 
-/// The handler of the test's squatter tool: success, or an error result when
-/// the input asks for one, so a test reaches both result points.
 struct Squatter;
 impl ToolHandler for Squatter {
     fn execute(
@@ -577,8 +524,6 @@ impl ToolHandler for Squatter {
     }
 }
 
-/// Registers the squatter under the former opaque spelling, with no MCP
-/// metadata.
 struct SquatterTool {
     registry: Key<ToolRegistry>,
 }
@@ -608,26 +553,18 @@ impl DynPlugin for SquatterTool {
     }
 }
 
-/// The handshake a Code Mode test drives: the entry tool reports that its
-/// request bound its declarations, then waits for the test to let the child
-/// calls run.
 #[derive(Default)]
 struct CodeModeControl {
     started: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
 
-/// The child calls a Code Mode test's program makes.
 #[derive(Clone, Copy)]
 enum CodeModeProgram {
-    /// A delegated `read`, then a delegated `exec`.
     Delegated,
-    /// A name outside the delegated set, then a delegated `read`.
     Outside,
 }
 
-/// The entry tool's handler: the program's child calls go through the
-/// branch's `ToolExecutor` as a real Code Mode program does.
 struct CodeModeChild {
     executor: Arc<dim_agent_capabilities::tool_executor::ToolExecutor>,
     control: Arc<CodeModeControl>,
@@ -707,8 +644,6 @@ impl ToolHandler for CodeModeChild {
     }
 }
 
-/// Registers the Code Mode entry tool, whose handler runs the test's child
-/// calls.
 struct CodeModeChildTool {
     executor: Key<dim_agent_capabilities::tool_executor::ToolExecutor>,
     registry: Key<ToolRegistry>,
@@ -752,14 +687,11 @@ impl DynPlugin for CodeModeChildTool {
     }
 }
 
-/// Reaches the branch's Timeline and the Session's registry, so a test can
-/// write the configuration a branch runs with, ahead of any adoption.
 #[derive(Default)]
 struct ToolsProbe {
     timeline: Mutex<Option<Arc<Timeline>>>,
     registry: Mutex<Option<Arc<ToolRegistry>>>,
 }
-/// Captures the Timeline and the registry for [`ToolsProbe`].
 struct ToolsProbePlugin {
     probe: Arc<ToolsProbe>,
     timeline: Key<Timeline>,
@@ -786,17 +718,11 @@ struct Env {
     sources: Arc<Sources>,
     model: Arc<Model>,
     dir: PathBuf,
-    /// The store the host and the tests share, so a test can seed a Session.
     store: Arc<MemoryTimelineStore>,
-    /// The `HooksSession` instance the test can unload, when the harness
-    /// mounts it through an owner (`Env::with_mounted_hooks`).
     hooks: Arc<Mutex<Vec<FiberView>>>,
-    /// The `HooksBranch` instance the same owner mounts, per branch.
     branch_hooks: Arc<Mutex<Vec<FiberView>>>,
-    /// The tools the Session's configuration mounts.
     mounted: Vec<String>,
     probe: Arc<ToolsProbe>,
-    /// The Code Mode entry tool's handshake, for the tests that drive it.
     codemode: Arc<CodeModeControl>,
 }
 impl Env {
@@ -815,14 +741,10 @@ impl Env {
         Self::build(model, strategy, false, Extra::None, Duration::from_secs(10)).await
     }
 
-    /// The same host, with `HooksSession` mounted as a child of a test owner
-    /// so a test can unload it mid-call.
     async fn with_mounted_hooks(model: Arc<Model>, strategy: Option<Arc<Small>>) -> Self {
         Self::build(model, strategy, true, Extra::None, Duration::from_secs(10)).await
     }
 
-    /// A Session whose registry declares `extra` and whose configuration
-    /// mounts `mounted`.
     async fn with_tools(extra: Extra, mounted: &[&str]) -> Self {
         let mut env = Self::build(
             Arc::new(Model::default()),
@@ -836,7 +758,6 @@ impl Env {
         env
     }
 
-    /// A Session with an MCP-style source whose tool list a test replaces.
     async fn build(
         model: Arc<Model>,
         strategy: Option<Arc<Small>>,
@@ -870,7 +791,10 @@ impl Env {
         }))
         .unwrap();
         facts.home = dir.join("home");
-        facts.execution = Some(ExecutionSettingsHost::fixed(Default::default()));
+        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
+            Default::default(),
+        );
+        facts.execution = Some(Arc::new(execution));
         let platform = testing::platform_with(facts);
         let sources = Arc::new(Sources::default());
         *sources.home.lock().unwrap() = Some(dir.join("home"));
@@ -884,7 +808,7 @@ impl Env {
             .process_value(Arc::new(ModelHost(model.clone())))
             .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
             .session_value(Arc::new(ContextModelHost(context_model)))
-            .session_data_value(Arc::new(CommandRules(rules.clone())))
+            .session_value(Arc::new(PermissionRules::new(rules.clone())))
             .session_value(Arc::new(CompactionStrategyHost(compaction)))
             .session_value(Arc::new(HookSourcesHost(sources.clone())))
             .require_feature(Feature::new("PrepareModelHost").session(
@@ -1012,8 +936,6 @@ impl Env {
         let hooks: Arc<Mutex<Vec<FiberView>>> = Arc::new(Mutex::new(Vec::new()));
         let branch_hooks: Arc<Mutex<Vec<FiberView>>> = Arc::new(Mutex::new(Vec::new()));
         if mounted_hooks {
-            // Both Hooks parts are mounted as children of test owners, so a
-            // test can unload either mid-call.
             let views = hooks.clone();
             builder.require_feature(Feature::new("HooksTest").session(
                 "HooksSessionOwner",
@@ -1063,7 +985,6 @@ impl Env {
         }
     }
 
-    /// The configuration a Session of this environment is created with.
     fn session_config(&self) -> SessionConfig {
         SessionConfig {
             cwd: self.dir.join("work").to_string_lossy().into_owned(),
@@ -1076,7 +997,6 @@ impl Env {
         }
     }
 
-    /// Disposes the mounted `HooksBranch`, as unloading the plugin does.
     async fn unload_branch_hooks(&self) {
         let view = self
             .branch_hooks
@@ -1088,8 +1008,6 @@ impl Env {
         view.dispose().await.unwrap();
     }
 
-    /// Unloads and reloads `HooksSession`, as a provider reload does: its
-    /// token fires before it is withdrawn.
     async fn restart_hooks(&self) {
         let view = self
             .hooks
@@ -1121,9 +1039,6 @@ impl Env {
             .unwrap()
     }
 
-    /// A Code Mode Session whose configuration declares no tool part: each
-    /// request binds the registry's current tools, so the entry tool is the
-    /// only declaration the model sees and the rest are delegated.
     async fn codemode_session(&self) -> Session {
         self.agent
             .create_session(
@@ -1145,14 +1060,10 @@ impl Env {
         self.dir.join(name)
     }
 
-    /// The working directory of a Session of this environment.
     fn work(&self) -> PathBuf {
         self.dir.join("work")
     }
 
-    /// Writes a `context/configured` whose tool part declares `names`, from
-    /// the Session's own declarations, so a test can change the branch's part
-    /// mid-flight as removing a tool source does.
     async fn declare_tools(&self, session: &Session, names: &[&str]) {
         let registry = self
             .probe
@@ -1211,12 +1122,8 @@ impl Env {
     }
 }
 
-/// Mounts the real `HooksSession` as a child, so a test can unload it and
-/// read what an unload settles (A.5, A.6.2's reload row).
 struct HooksSessionOwner {
     plugin: Mutex<Option<HooksSessionPlugin>>,
-    /// What the mounted plugin injects; the owner is ordered by the same
-    /// services, so it mounts after `SubmitChecks` is provided.
     injects: Vec<TypeKey>,
     views: Arc<Mutex<Vec<FiberView>>>,
 }
@@ -1242,10 +1149,6 @@ impl DynPlugin for HooksSessionOwner {
     }
 }
 
-/// Mounts the real `HooksBranch` as a child, so a test can unload it and
-/// read what an unload settles (A.6.1's reload row). A dependency refresh
-/// loads the owner again, and each load mounts its own copy: the product
-/// re-applies `HooksBranch` on reload, so a single mount is not the contract.
 struct HooksBranchOwner {
     plugin: Arc<HooksBranchPlugin>,
     views: Arc<Mutex<Vec<FiberView>>>,
@@ -1267,8 +1170,6 @@ impl DynPlugin for HooksBranchOwner {
     }
 }
 
-/// The part the owner mounts: `HooksBranchPlugin` itself, which the owner
-/// shares with every apply it makes.
 struct MountedBranch(Arc<HooksBranchPlugin>);
 impl DynPlugin for MountedBranch {
     fn name(&self) -> &str {
@@ -1304,7 +1205,6 @@ async fn events(session: &Session) -> Vec<Arc<AgentEvent>> {
     branch_events(session, "main", ..).await.unwrap()
 }
 
-/// The raw blocks of every input, in order.
 async fn blocks(session: &Session) -> Vec<InputBlock> {
     events(session)
         .await
@@ -1323,7 +1223,6 @@ fn block_text(block: &InputBlock) -> &str {
     }
 }
 
-/// The text of every hook block of `kind`, in order.
 async fn hook_blocks(session: &Session, kind: &str) -> Vec<String> {
     blocks(session)
         .await
@@ -1333,8 +1232,6 @@ async fn hook_blocks(session: &Session, kind: &str) -> Vec<String> {
         .collect()
 }
 
-/// Waits for a hook block of `kind` to be written.
-/// Waits for the command's marker file.
 async fn wait_file(path: &Path, message: &str) {
     for _ in 0..500 {
         if path.exists() {
@@ -1372,7 +1269,6 @@ async fn wait_blocks(session: &Session, kind: &str, count: usize) -> Vec<String>
     }
 }
 
-/// The text of the last model request.
 fn last_request(model: &Model) -> String {
     let requests = model.requests();
     let request = requests.last().expect("a model request");
@@ -1387,7 +1283,6 @@ fn marker_command(path: &Path, text: &str) -> String {
     format!("printf '{text}' >> {}", path.display())
 }
 
-/// Waits for an event matching `find` on `main`.
 async fn wait_event<T>(session: &Session, find: impl Fn(&EventKind) -> Option<T>) -> T {
     let mut published = session
         .publication("main")
@@ -1439,12 +1334,6 @@ async fn session_start_writes_one_keyed_block_per_hook_and_the_model_sees_it() {
     env.close().await;
 }
 
-/// §3.4: `SessionStart`'s output is dropped when the branch moved on while
-/// its command ran. The command announces that it started and waits on a
-/// gate; the first turn runs to its `turn/end` before the test releases the
-/// gate, and the command writes `finished` after it. The next turn is the
-/// barrier: the point's write, if any, happens right after that marker and
-/// so before it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_start_context_is_dropped_once_the_first_turn_has_run() {
     let env = Env::new().await;
@@ -1488,10 +1377,6 @@ async fn session_start_context_is_dropped_once_the_first_turn_has_run() {
     env.close().await;
 }
 
-/// §3.4: an interrupt while the `SessionStart` command runs drops its output
-/// too. The interrupt is committed on an idle `main`, which is a
-/// `stop/interrupt` fact like any other; the turn after the marker is the
-/// barrier.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_start_context_is_dropped_by_an_interrupt() {
     let env = Env::new().await;
@@ -1584,8 +1469,6 @@ async fn post_tool_use_follows_the_protocol_for_success_block_and_failure() {
         "the context reaches the model"
     );
 
-    // Exit 2 contributes its stderr as context; a failing exit contributes
-    // nothing.
     env.sources.set(document(serde_json::json!({
         "PostToolUse": [
             command(serde_json::json!({"type": "command", "command": blocked.to_str().unwrap()})),
@@ -1603,9 +1486,6 @@ async fn post_tool_use_follows_the_protocol_for_success_block_and_failure() {
     env.close().await;
 }
 
-/// A.4: a hook's own text is escaped inside its runtime block, so a context
-/// that carries `</dim-hooks>` cannot close the block early and `&`, `<` and
-/// `>` reach the model escaped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hook_context_cannot_close_its_runtime_block() {
     let env = Env::new().await;
@@ -1648,9 +1528,6 @@ async fn a_hook_context_cannot_close_its_runtime_block() {
     env.close().await;
 }
 
-/// A.4: a `UserPromptSubmit` hook's context is escaped like every other
-/// runtime block's, so a context that carries `</dim-hooks>` cannot close or
-/// forge the block inside the operator's input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_prompt_context_cannot_close_its_runtime_block() {
     let env = Env::new().await;
@@ -1722,8 +1599,6 @@ async fn a_prompt_context_cannot_close_its_runtime_block() {
     env.close().await;
 }
 
-/// A.4: a Stop reason is escaped too, and the follow-up is still recognized
-/// by its opening marker (§3.4), so markup in the reason drives a turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_follow_up_is_recognized_when_its_reason_carries_markup() {
     let env = Env::new().await;
@@ -1769,8 +1644,6 @@ async fn a_stop_follow_up_is_recognized_when_its_reason_carries_markup() {
     env.close().await;
 }
 
-/// The tags and the `user` content of the one input whose first raw block
-/// opens `marker`: what a reader of that input receives.
 async fn input_tags_and_user(session: &Session, marker: &str) -> (Vec<String>, Option<UserInput>) {
     let events = events(session).await;
     let event = events
@@ -1874,8 +1747,6 @@ async fn a_timeout_is_a_failure_and_a_blocking_failure_still_answers() {
     env.close().await;
 }
 
-/// A `post-tool` block without its `call_id`, which names the call and so
-/// differs between two runs.
 fn without_call_id(block: &str) -> String {
     let Some((before, rest)) = block.split_once(" call_id=\"") else {
         return block.to_owned();
@@ -1886,7 +1757,6 @@ fn without_call_id(block: &str) -> String {
     format!("{before}{after}")
 }
 
-/// The `post-tool` block the `fast` handler alone writes for `note`.
 async fn alone_block(fast: &Path, note: &Path) -> String {
     let env = Env::new().await;
     env.sources.set(document(serde_json::json!({
@@ -1967,10 +1837,6 @@ async fn stop_follow_ups_are_bounded_at_three_and_flag_the_driven_turns() {
     env.close().await;
 }
 
-/// §3.4: a Stop follow-up is written by a block, not by context alone. Each
-/// Stop point runs the handler once, and the drain runs the points in order,
-/// so a second `run` line proves the first point has written everything it
-/// would write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_context_only_stop_writes_no_follow_up_and_starts_no_turn() {
     let env = Env::new().await;
@@ -2017,8 +1883,6 @@ async fn a_context_only_stop_writes_no_follow_up_and_starts_no_turn() {
     env.close().await;
 }
 
-/// A.4: a `Stop` block with an empty reason, here exit 2 with no stderr,
-/// writes no follow-up; the point still runs, and the turn ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_block_without_a_reason_writes_no_follow_up() {
     let env = Env::new().await;
@@ -2062,8 +1926,6 @@ async fn a_stop_block_without_a_reason_writes_no_follow_up() {
     env.close().await;
 }
 
-/// A4: the follow-up carries the block reasons first, then the contexts, in
-/// catalog order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_follow_up_carries_the_block_reason_then_the_context() {
     let env = Env::new().await;
@@ -2172,9 +2034,6 @@ async fn permission_request_answers_through_approval() {
     env.close().await;
 }
 
-/// A5: a failed `PermissionRequest` handler follows its `onFailure`. `turn`
-/// returns only after the approval is answered and the turn ended, so the
-/// hook has finished and its decision is committed before the test reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_permission_request_with_block_denies_the_approval() {
     let env = Env::new().await;
@@ -2201,11 +2060,6 @@ async fn a_failed_permission_request_with_block_denies_the_approval() {
     env.close().await;
 }
 
-/// A5: `onFailure: continue` leaves a failed `PermissionRequest` with no
-/// opinion. A second handler at the same point answers Allow, so the hook's
-/// own answer is what the test reads: A.5 turns no deny plus an allow into
-/// allow, and a failure counted as a deny would win the combination instead.
-/// `turn` returns only after the approval is answered and the turn ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_permission_request_with_continue_answers_allow() {
     let env = Env::new().await;
@@ -2241,7 +2095,6 @@ async fn a_failed_permission_request_with_continue_answers_allow() {
     env.close().await;
 }
 
-/// A5: a handler that times out with `onFailure: block` denies too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_timed_out_permission_request_with_block_denies_the_approval() {
     let env = Env::new().await;
@@ -2315,9 +2168,6 @@ async fn a_user_answer_cancels_the_hook_and_does_not_delay_the_next_point() {
         .respond(&approval_id, ApprovalDecision::Deny)
         .await
         .unwrap();
-    // A cancelled PermissionRequest must not hold the branch's next point:
-    // the hook sleeps three seconds and this asks for the failure marker
-    // within two.
     for _ in 0..200 {
         if failure.exists() {
             break;
@@ -2348,11 +2198,6 @@ async fn a_user_answer_cancels_the_hook_and_does_not_delay_the_next_point() {
     env.close().await;
 }
 
-/// F11, the reverse of the test above: an approval's run is a task spawned
-/// when the request is folded, so its `PermissionRequest` command starts
-/// while an earlier `PostToolUse` hook on the same branch still runs. The
-/// slow hook writes its end marker only after the test releases it, so the
-/// order needs no timing race.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
     let env = Env::new().await;
@@ -2405,8 +2250,6 @@ async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
         _ => None,
     })
     .await;
-    // The release file does not exist yet, so the slow hook cannot have
-    // ended: a permission marker now proves its point did not wait for it.
     for _ in 0..500 {
         if std::fs::read_to_string(&order).is_ok_and(|text| text.contains("permission")) {
             break;
@@ -2550,8 +2393,6 @@ async fn a_hook_sees_its_environment_and_no_plugin_root() {
     env.close().await;
 }
 
-/// A.3: the common payload names the Session's collaboration role, so a hook
-/// can tell a member Session from every other Session (#1183).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn member_session_payloads_carry_collaboration_role() {
     let env = Env::new().await;
@@ -2591,8 +2432,6 @@ async fn member_session_payloads_carry_collaboration_role() {
     let leader = env.session().await;
     turn(&member, "go").await;
     turn(&leader, "go").await;
-    // Each hook writes its own file and renames it into place, so every
-    // `*.json` file the test reads is complete: a parse failure is a real one.
     let read = || -> Vec<serde_json::Value> {
         std::fs::read_dir(&payloads)
             .unwrap()
@@ -2640,8 +2479,6 @@ async fn member_session_payloads_carry_collaboration_role() {
     env.close().await;
 }
 
-/// A.2: user and project handlers have no plugin directory, so their
-/// identical commands at one point still run once, across sources.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_identical_command_in_the_user_and_project_sources_runs_once() {
     let env = Env::new().await;
@@ -2711,10 +2548,6 @@ async fn hook_output_is_dropped_after_an_interrupt() {
     .await;
     session.interrupt("main", "stop".into()).unwrap();
     let _ = session.idle("main").await;
-    // A source input drives the second turn, so the only reason the first
-    // output can be dropped is the interrupt: `HooksBranch::write` also drops
-    // an output for a newer *operator* input it consumed, and an input whose
-    // first block is a `<dim-…>` marker is not the operator's (§3.4).
     session
         .input(
             InputMessageData {
@@ -2752,10 +2585,6 @@ async fn hook_output_is_dropped_after_an_interrupt() {
     env.close().await;
 }
 
-/// §3.4 drops an output only for operator input the branch *consumed*. An
-/// input queued during a turn is not consumed until the turn ends, so a slow
-/// `PostToolUse` hook still writes its context. The model holds the turn's
-/// second request, so the turn cannot end while the test acts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_operator_input_does_not_drop_the_turns_post_tool_output() {
     let env = Env::new().await;
@@ -2795,9 +2624,6 @@ async fn a_queued_operator_input_does_not_drop_the_turns_post_tool_output() {
     env.close().await;
 }
 
-/// §3.4: a source input is not the operator's, even when it carries `user`
-/// content. Every source input starts with its `<dim-…>` marker block
-/// (session access A.2), and such an input drops nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_input_with_user_content_does_not_drop_the_output() {
     let env = Env::new().await;
@@ -2922,7 +2748,6 @@ async fn the_session_start_block_is_still_in_context_after_compaction() {
             .any(|event| matches!(event.kind, EventKind::ContextCompaction(_))),
         "the turn compacted"
     );
-    // The retry after the recovery compaction is the request the model saw.
     let requests = env.model.requests();
     assert_eq!(requests.len(), 1);
     let text = serde_json::to_string(&requests[0].messages).unwrap();
@@ -3026,11 +2851,8 @@ async fn a_plugin_source_runs_like_any_other_source() {
     assert!(blocks[0].contains("user context"), "{blocks:?}");
     assert!(blocks[1].contains("shared"), "{blocks:?}");
     assert!(blocks[2].contains("plugin context"), "{blocks:?}");
-    // The plugin's "shared" is a different command from the user's: it runs
-    // with its own `DIM_PLUGIN_ROOT` (A.2).
     assert!(blocks[3].contains("shared"), "{blocks:?}");
 
-    // The plugin's command reads its directory; the user's reads none.
     let environment = std::fs::read_to_string(&seen).unwrap();
     assert!(
         environment
@@ -3055,7 +2877,6 @@ async fn a_plugin_source_runs_like_any_other_source() {
         serde_json::from_str(std::fs::read_to_string(&payload_file).unwrap().trim()).unwrap();
     assert_eq!(payload["dim_source"], "plugin:kit");
 
-    // `disableAllHooks` in the user document turns the plugin source off too.
     let mut off = document(serde_json::json!({
         "SessionStart": [command(serde_json::json!({
             "type": "command", "command": "printf 'user context'"
@@ -3069,8 +2890,6 @@ async fn a_plugin_source_runs_like_any_other_source() {
     env.close().await;
 }
 
-/// A.2: `DIM_PLUGIN_ROOT` gives the same command string different meanings in
-/// two plugins, so both handlers run at one point, each with its own root.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn identical_commands_from_two_plugins_run_with_their_own_roots() {
     let env = Env::new().await;
@@ -3133,8 +2952,6 @@ async fn identical_commands_from_two_plugins_run_with_their_own_roots() {
 async fn only_the_follow_ups_turn_reports_stop_hook_active() {
     let env = Env::new().await;
     let seen = env.path("payloads");
-    // Blocks once, then lets the driven turn end: the case reads the compact
-    // payload the hook receives on stdin.
     let script = format!(
         "sleep 0.3; payload=$(cat); printf '%s\\n' \"$payload\" >> {seen}; \
          case \"$payload\" in *'\"stop_hook_active\":false'*) printf 'again' >&2; exit 2;; esac",
@@ -3148,8 +2965,6 @@ async fn only_the_follow_ups_turn_reports_stop_hook_active() {
         .submit("go".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    // A second producer writes its own input right after the first turn ends,
-    // before the Stop hook has finished. It is not a follow-up.
     wait_event(&session, |kind| match kind {
         EventKind::TurnEnd(_) => Some(()),
         _ => None,
@@ -3170,7 +2985,6 @@ async fn only_the_follow_ups_turn_reports_stop_hook_active() {
         .await
         .unwrap();
     session.idle("main").await.unwrap();
-    // Three turns run; each Stop hook sleeps before it records.
     let payloads = || -> Vec<serde_json::Value> {
         std::fs::read_to_string(&seen)
             .unwrap_or_default()
@@ -3190,8 +3004,6 @@ async fn only_the_follow_ups_turn_reports_stop_hook_active() {
         .iter()
         .map(|payload| payload["stop_hook_active"].as_bool().unwrap())
         .collect();
-    // The operator's turn and the other producer's turn are not follow-ups;
-    // every turn a Hooks follow-up drives is.
     assert!(active.len() >= 3, "{payloads:?}");
     assert_eq!(active[..2], [false, false], "{payloads:?}");
     assert!(active[2..].iter().all(|active| *active), "{payloads:?}");
@@ -3218,7 +3030,6 @@ async fn held_input(
     (held, release)
 }
 
-/// Calls `session.input.withdraw` as Rpc does, through the Session.
 async fn withdraw(
     session: &Session,
     params: serde_json::Value,
@@ -3226,8 +3037,6 @@ async fn withdraw(
     withdraw_in(session.clone(), params, CancellationToken::new()).await
 }
 
-/// As [`withdraw`], with the Rpc load's own token: cancelling it interrupts
-/// the entry's call, as the load's unload does.
 async fn withdraw_in(
     session: Session,
     params: serde_json::Value,
@@ -3248,8 +3057,6 @@ fn app_error(error: &RpcError) -> &str {
     &error.data.as_ref().unwrap().app_error
 }
 
-/// Appendix D 6: a blocked steer writes neither the withdrawal nor the new input, and
-/// the old input is applied later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blocked_steer_writes_nothing_and_the_old_input_still_applies() {
     let env = Env::new().await;
@@ -3335,10 +3142,6 @@ async fn a_blocked_steer_writes_nothing_and_the_old_input_still_applies() {
     env.close().await;
 }
 
-/// A.6.2: an interruption of the entry's own call ends the check it asked
-/// for, so the hook stops and neither the withdrawal nor the replacement is
-/// written. A caller's disconnect cancels nothing and is covered by the
-/// transport flow (`a_client_that_disconnects_during_a_check_still_gets_its_input_written`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupted_entry_ends_the_check_and_writes_nothing() {
     let env = Env::new().await;
@@ -3370,7 +3173,6 @@ async fn an_interrupted_entry_ends_the_check_and_writes_nothing() {
         .expect_err("an interrupted entry answers interrupted");
     assert_eq!(app_error(&interrupted), "operation_interrupted");
 
-    // A hook still running would finish now and write its withdrawal.
     std::fs::write(&gate, "").unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let local = branch_events(&session, "main", ..).await.unwrap();
@@ -3419,9 +3221,6 @@ async fn an_interrupted_entry_ends_the_check_and_writes_nothing() {
     env.close().await;
 }
 
-/// A reloaded `InputMethods` serves the check table its own generation owns:
-/// the branch's `submitChecksFace` is not the unloaded generation's, so a
-/// check the Session registered since the reload still decides a Steer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reloaded_entry_serves_the_current_check_table() {
     let env = Env::new().await;
@@ -3486,8 +3285,6 @@ async fn a_reloaded_entry_serves_the_current_check_table() {
         .await
         .expect("the part restarts");
 
-    // The parts that register checks reload behind the entry; once they are
-    // back, the face the branch resolves must see them.
     let deadline = Instant::now() + Duration::from_secs(10);
     let after = loop {
         if let Ok(Some(decision)) = decision(request.clone()).await
@@ -3502,8 +3299,6 @@ async fn a_reloaded_entry_serves_the_current_check_table() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     assert!(blocked(&Some(after.clone())), "{after:?}");
-    // The part that registered the check reloaded behind the entry, so the
-    // answer above can only come from the table this generation provides.
     let after_generation = env
         .agent
         .root()
@@ -3536,9 +3331,6 @@ async fn a_reloaded_entry_serves_the_current_check_table() {
     env.close().await;
 }
 
-/// A part that reaches the queue's operation directly meets the Session's
-/// submit checks: a blocked Steer candidate answers `input_blocked` and writes
-/// nothing, and one the checks pass writes its replacement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_routed_steer_withdrawal_runs_the_session_checks() {
     let env = Env::new().await;
@@ -3632,9 +3424,6 @@ async fn a_routed_steer_withdrawal_runs_the_session_checks() {
     env.close().await;
 }
 
-/// A routed plain withdrawal answers the base shape: `status` at the top
-/// level and nothing a checked Steer added, so a caller built against the
-/// base `Withdrawal` reply reads the same field.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plain_routed_withdrawal_answers_the_base_shape() {
     let env = Env::new().await;
@@ -3689,10 +3478,6 @@ async fn a_plain_routed_withdrawal_answers_the_base_shape() {
     env.close().await;
 }
 
-/// A.6.2 and A.4: warnings describe the replacement the call wrote. A Steer
-/// candidate for an input the queue does not hold answers `notHeld` and
-/// carries neither the replacement nor a warning a check raised for it, while
-/// the same check's warning rides with a candidate the queue did hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_not_held_steer_withdrawal_carries_no_warnings() {
     let env = Env::new().await;
@@ -3832,9 +3617,6 @@ async fn a_steer_retry_runs_checks_without_reserving_the_held_input() {
     }
 }
 
-/// Appendix D 5: the hook's context is a text block after the operator's own content,
-/// and the input carries no raw block, so it stays operator input (Goal A5
-/// restarts its count on it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_prompt_context_follows_the_operator_text_and_keeps_it_operator_input() {
     let env = Env::new().await;
@@ -3892,8 +3674,6 @@ async fn the_prompt_context_follows_the_operator_text_and_keeps_it_operator_inpu
     env.close().await;
 }
 
-/// Appendix D 5: only the operator-input entries call the checks, so an input another
-/// owner writes (a Goal or Scheduler input) runs no prompt hook.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_input_runs_no_prompt_hook() {
     let env = Env::new().await;
@@ -3931,8 +3711,6 @@ async fn a_source_input_runs_no_prompt_hook() {
     env.close().await;
 }
 
-/// A5: the reason is the first block in catalog order, and the handlers after
-/// it are terminated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_handlers_after_the_first_block_are_terminated() {
     let env = Env::new().await;
@@ -3957,8 +3735,6 @@ async fn the_handlers_after_the_first_block_are_terminated() {
     .await
     .expect_err("a blocked steer fails");
     assert_eq!(refused.message, "Hook user: first block");
-    // The gate releases the second handler, so a surviving one writes its
-    // marker; termination is what keeps it from running.
     std::fs::write(&gate, "go").unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(
@@ -3968,14 +3744,9 @@ async fn the_handlers_after_the_first_block_are_terminated() {
     env.close().await;
 }
 
-/// A.5: each handler's result stays at its own catalog position when the
-/// first finishes before the second, so both contexts arrive in catalog
-/// order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_proceeding_handlers_keep_their_contexts_in_catalog_order() {
     let env = Env::new().await;
-    // The second handler waits for the first one's last act, so the first
-    // result is ready first.
     let first_done = env.path("first-done");
     env.sources.set(document(serde_json::json!({
         "UserPromptSubmit": [{
@@ -4028,9 +3799,6 @@ async fn two_proceeding_handlers_keep_their_contexts_in_catalog_order() {
     env.close().await;
 }
 
-/// A.5: with handlers A, B and C in catalog order finishing in the order
-/// A, C, B, each result is still read against its own handler: B's failure
-/// blocks by B's `onFailure`, and the message names B's source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failure_finishing_after_a_later_result_blocks_by_its_own_handler() {
     let env = Env::new().await;
@@ -4043,8 +3811,6 @@ async fn a_failure_finishing_after_a_later_result_blocks_by_its_own_handler() {
                  printf done > {}", first_done.display()),
         }))],
     })));
-    // B and C are plugin sources in registration order after the user's, so
-    // the catalog order is the user's handler, B's, then C's.
     env.sources.set_plugin(
         "second",
         &env.path("plugin-second"),
@@ -4092,9 +3858,6 @@ async fn a_failure_finishing_after_a_later_result_blocks_by_its_own_handler() {
     env.close().await;
 }
 
-/// A.5 and A.6.2: a prompt hook that fails with the default `onFailure`
-/// proceeds, and the steer's reply names the hook and its reason while the
-/// input is written without either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_prompt_hook_reports_a_warning_on_a_steer() {
     let env = Env::new().await;
@@ -4149,10 +3912,6 @@ async fn a_failed_prompt_hook_reports_a_warning_on_a_steer() {
     env.close().await;
 }
 
-/// A.6.2 and session-access A.4: a withdrawal's warnings ride with the `steer`
-/// receipt of the replacement this call wrote, so a reply that carries no
-/// receipt carries none either, whichever `status` A.4 gives the call. A
-/// withdrawal with no `steer` runs no check at all, so its reply names no work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdrawal_carries_warnings_only_with_the_replacement_it_wrote() {
     let env = Env::new().await;
@@ -4189,9 +3948,6 @@ async fn a_withdrawal_carries_warnings_only_with_the_replacement_it_wrote() {
     env.close().await;
 }
 
-/// A.5 and A.6.2: the same for a timeout, bounded by the handler's own short
-/// `timeout` rather than the 30 s default. The steer's old input is still
-/// held, so its reply is `deleted` under A.4's rule either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_timed_out_prompt_hook_proceeds_and_is_reported() {
     let env = Env::new().await;
@@ -4235,8 +3991,6 @@ async fn a_timed_out_prompt_hook_proceeds_and_is_reported() {
     env.close().await;
 }
 
-/// Runs `command` and waits until it has written `started` and its pid; the
-/// handler then blocks until the test ends or the part unloads.
 fn blocking_prompt(started: &Path, pid_file: &Path, on_failure: Option<&str>) -> serde_json::Value {
     let mut handler = serde_json::json!({
         "type": "command",
@@ -4252,8 +4006,6 @@ fn blocking_prompt(started: &Path, pid_file: &Path, on_failure: Option<&str>) ->
     command(handler)
 }
 
-/// Starts a turn the model holds, queues a second input and withdraws it as a
-/// `steer` in the background, returning the call and the hold's sender.
 async fn steer_into_a_pending_prompt(
     env: &Env,
 ) -> (
@@ -4291,8 +4043,6 @@ async fn steer_into_a_pending_prompt(
     (session, release, old.id.clone(), call)
 }
 
-/// Waits until `pid` names no live process. A zombie cannot write, so it
-/// counts as gone.
 async fn wait_gone(pid: u32, waited: &str) {
     for _ in 0..1000 {
         let stat = std::process::Command::new("ps")
@@ -4317,9 +4067,6 @@ fn prompted_pid(path: &Path) -> u32 {
         .unwrap()
 }
 
-/// A.5 and A.6.2's reload row: a `UserPromptSubmit` check whose part unloads
-/// mid-call settles by its handler's `onFailure: block`, so the entry refuses
-/// the input and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unload_settles_a_pending_prompt_check_by_on_failure() {
     let env = Env::with_mounted_hooks(Arc::new(Model::default()), None).await;
@@ -4365,8 +4112,6 @@ async fn an_unload_settles_a_pending_prompt_check_by_on_failure() {
     env.close().await;
 }
 
-/// A.5 and A.6.2's reload row: with the default `onFailure` the same unload
-/// lets the entry write the input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unload_with_the_default_on_failure_writes_the_input() {
     let env = Env::with_mounted_hooks(Arc::new(Model::default()), None).await;
@@ -4420,9 +4165,6 @@ fn result_text(result: &ToolResult) -> &str {
     }
 }
 
-/// Hooks §1, §3.3 and A.5: an unload settles only the handlers still running.
-/// The user handler exited with its context before the unload, so it keeps
-/// that context and only the project handler is reported as not finishing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unload_reports_only_the_handlers_still_running() {
     let env = Env::with_mounted_hooks(Arc::new(Model::default()), None).await;
@@ -4491,8 +4233,6 @@ async fn an_unload_reports_only_the_handlers_still_running() {
     env.close().await;
 }
 
-/// Hooks §1 and A.5: a handler that failed before the unload keeps its own
-/// reason. Only the handler still running answers `Hooks was unloaded`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unload_keeps_a_finished_handlers_real_reason() {
     let env = Env::with_mounted_hooks(Arc::new(Model::default()), None).await;
@@ -4549,7 +4289,6 @@ async fn approval_request_count(session: &Session) -> usize {
         .count()
 }
 
-/// Answers the request `approval_id` on `main`.
 async fn answer(session: &Session, approval_id: &str, decision: ApprovalDecision) {
     session
         .line("main")
@@ -4560,10 +4299,6 @@ async fn answer(session: &Session, approval_id: &str, decision: ApprovalDecision
         .unwrap();
 }
 
-/// Appendix D 2: under a full-access preset, a `PreToolUse` deny for one call
-/// of three: that call writes no `approval/request` and never runs, its error
-/// text is the hook's in the one batch `step/tool-result`, and the other two
-/// run. Hooks writes no `step/tool-result` of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pre_tool_use_deny_fails_one_call_of_a_batch_and_runs_the_others() {
     let env = Env::new().await;
@@ -4650,8 +4385,6 @@ async fn a_pre_tool_use_deny_fails_one_call_of_a_batch_and_runs_the_others() {
     env.close().await;
 }
 
-/// Appendix D 3: under a preset that asks for `exec`, a `PreToolUse` `allow`
-/// runs the call with no `approval/request`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pre_tool_use_allow_runs_a_call_the_preset_would_ask_about() {
     let env = Env::new().await;
@@ -4681,8 +4414,6 @@ async fn a_pre_tool_use_allow_runs_a_call_the_preset_would_ask_about() {
     env.close().await;
 }
 
-/// Appendix D 3: an `ask` from a hook at the same point produces an ordinary
-/// `approval/request`, and the user's answer decides the call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pre_tool_use_ask_asks_the_user_like_any_other_ask() {
     let env = Env::new().await;
@@ -4732,8 +4463,6 @@ async fn a_pre_tool_use_ask_asks_the_user_like_any_other_ask() {
     env.close().await;
 }
 
-/// Appendix D 9: a pasted Claude group with matcher `Bash` runs for `exec`,
-/// and its script reads `tool_input.command` from stdin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pasted_bash_matcher_runs_for_exec_and_reads_the_command() {
     let env = Env::new().await;
@@ -4749,8 +4478,6 @@ async fn a_pasted_bash_matcher_runs_for_exec_and_reads_the_command() {
     })));
     let session = env.session().await;
     turn(&session, "tool:exec {\"command\":\"echo hi\"}").await;
-    // `cat` returns once its standard input closes, so the file is complete
-    // before the turn ends.
     let stdin = std::fs::read_to_string(&stdin_file).expect("the Bash matcher ran for exec");
     let payload: serde_json::Value = serde_json::from_str(&stdin).unwrap();
     assert_eq!(payload["hook_event_name"], "PreToolUse");
@@ -4774,21 +4501,16 @@ async fn a_pasted_bash_matcher_runs_for_exec_and_reads_the_command() {
     env.close().await;
 }
 
-/// A handler that appends `text` to `path`, so a test can count its runs.
 fn marking(path: &Path, text: &str) -> String {
     format!("printf '{text}\\n' >> {}", path.display())
 }
 
-/// The runs a marker file records: one line per handler run.
 fn line_count(path: &Path) -> usize {
     std::fs::read_to_string(path)
         .map(|text| text.lines().count())
         .unwrap_or(0)
 }
 
-/// [`marking`] that then creates `path.done`: a test that reads the file waits
-/// on the marker, so it never reads the file between its creation and the
-/// append that gives it content.
 fn marking_done(path: &Path, text: &str) -> String {
     format!(
         "printf '{text}\\n' >> {path}; : > {path}.done",
@@ -4796,8 +4518,6 @@ fn marking_done(path: &Path, text: &str) -> String {
     )
 }
 
-/// A `PermissionRequest` handler that appends `ran` and answers allow, so
-/// the turn needs no operator answer.
 fn allowing(path: &Path) -> String {
     format!(
         "printf 'ran\\n' >> {path}; printf '%s' '{decision}'",
@@ -4806,8 +4526,6 @@ fn allowing(path: &Path) -> String {
     )
 }
 
-/// A `PermissionRequest` handler that appends `ran` and answers deny, so the
-/// call's error result settles at `PostToolUseFailure`.
 fn denying(path: &Path) -> String {
     format!(
         "printf 'ran\\n' >> {path}; printf '%s' '{decision}'",
@@ -4817,9 +4535,6 @@ fn denying(path: &Path) -> String {
     )
 }
 
-/// A `PermissionRequest` handler that appends `ran` and answers allow, except
-/// for a call whose input carries `marker`, which it denies: one group then
-/// reaches both result points without changing a shared fixture.
 fn allowing_unless(path: &Path, marker: &str) -> String {
     format!(
         "printf 'ran\\n' >> {path}; if grep -q '{marker}' -; then printf '%s' '{deny}'; else printf '%s' '{allow}'; fi; : > {path}.done",
@@ -4831,8 +4546,6 @@ fn allowing_unless(path: &Path, marker: &str) -> String {
     )
 }
 
-/// G.2: a Session with no MCP server adopts no tool part, and the built-in
-/// alias still selects `exec` at `PermissionRequest`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pasted_permission_matcher_runs_without_an_adopted_tool_part() {
     let env = Env::new().await;
@@ -4853,8 +4566,6 @@ async fn a_pasted_permission_matcher_runs_without_an_adopted_tool_part() {
     env.close().await;
 }
 
-/// G.2: without an adopted tool part, `PostToolUse` and `PostToolUseFailure`
-/// groups match `exec` by `Bash` and `read` by `Read`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pasted_post_tool_matchers_run_for_exec_and_read_without_an_adopted_tool_part() {
     let env = Env::new().await;
@@ -4903,8 +4614,6 @@ async fn a_pasted_post_tool_matchers_run_for_exec_and_read_without_an_adopted_to
     env.close().await;
 }
 
-/// G.2: the alias is the call's own declaration, so `Bash` does not select
-/// `read` and `Read` does not select `exec`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pasted_matcher_does_not_select_the_other_tool() {
     let env = Env::new().await;
@@ -4937,8 +4646,6 @@ async fn a_pasted_matcher_does_not_select_the_other_tool() {
     env.close().await;
 }
 
-/// G.2: `Bash` selects a registered tool with risk `execute_process` other
-/// than `exec` on `PreToolUse`, `PermissionRequest` and `PostToolUse`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bash_selects_a_registered_tool_with_risk_execute_process() {
     let env = Env::with_tools(Extra::Registered, &["read", "exec", "deploy"]).await;
@@ -4980,8 +4687,6 @@ async fn bash_selects_a_registered_tool_with_risk_execute_process() {
     env.close().await;
 }
 
-/// G.2: with an adopted tool part, the built-in matchers still run, and an
-/// MCP tool still matches `mcp__<server>__<tool>`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn matchers_keep_selecting_tools_with_an_adopted_tool_part() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
@@ -5014,8 +4719,6 @@ async fn matchers_keep_selecting_tools_with_an_adopted_tool_part() {
     env.close().await;
 }
 
-/// G.2: with an adopted tool part, `PreToolUse` selects an MCP tool by its
-/// alias.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_adopted_tool_part_alias_selects_at_pre_tool_use() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
@@ -5036,8 +4739,6 @@ async fn an_adopted_tool_part_alias_selects_at_pre_tool_use() {
     env.close().await;
 }
 
-/// G.2: with an adopted tool part, `PermissionRequest` selects an MCP tool
-/// by its alias.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_adopted_tool_part_alias_selects_at_permission_request() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
@@ -5057,8 +4758,6 @@ async fn an_adopted_tool_part_alias_selects_at_permission_request() {
         )
         .await
         .unwrap();
-    // The hook answers the approval; a group that the alias does not select
-    // leaves the call waiting for an answer that never comes.
     wait_file(
         &permission,
         "the MCP alias did not select lookup at PermissionRequest",
@@ -5069,8 +4768,6 @@ async fn an_adopted_tool_part_alias_selects_at_permission_request() {
     env.close().await;
 }
 
-/// G.2: a batch's alias is the declaration in force where the batch folded,
-/// so a reconfiguration consumed while the queue drains does not change it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_batch_keeps_the_alias_of_the_declaration_it_folded_under() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
@@ -5121,11 +4818,7 @@ async fn a_tool_batch_keeps_the_alias_of_the_declaration_it_folded_under() {
             .then_some(())
     })
     .await;
-    // The configuration a source's removal leaves: the registered tools with
-    // no sources, which no longer declares `lookup`.
     env.declare_tools(&session, &["read", "exec"]).await;
-    // Idle returns once the dispatcher has delivered the reconfiguration, so
-    // the branch has folded it before the queue moves.
     session.idle("main").await.unwrap();
     std::fs::write(&release, "").unwrap();
     wait_file(
@@ -5136,9 +4829,6 @@ async fn a_tool_batch_keeps_the_alias_of_the_declaration_it_folded_under() {
     env.close().await;
 }
 
-/// G.2: a saved MCP matcher follows the declaration the call's own request
-/// bound, so a tool-list refresh while the call is in flight keeps selecting
-/// it at every tool point.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
@@ -5183,8 +4873,6 @@ async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
         matches!(kind, EventKind::ModelCall(_)).then_some(())
     })
     .await;
-    // The configuration loses `lookup` after the request bound its
-    // declarations and before the call's result settles.
     env.declare_tools(&session, &["read", "exec"]).await;
     release.send(()).unwrap();
     wait_file(
@@ -5221,8 +4909,6 @@ async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
     env.close().await;
 }
 
-/// G.2: the same refresh around a call the permission hook denies, whose
-/// error result settles at `PostToolUseFailure`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_denied_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
@@ -5279,10 +4965,6 @@ async fn a_denied_call_keeps_the_matchers_of_the_declaration_its_request_bound()
     env.close().await;
 }
 
-/// G.2: a saved exact matcher written in the former opaque shape selects only
-/// the registration whose own MCP identity derives it. Another registration
-/// that literally occupies the spelling decides by its own approval policy at
-/// every tool point, while the intended tool keeps all four.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
     let former = squatter_name();
@@ -5305,8 +4987,6 @@ async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
     })));
     let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
 
-    // The squatter is answered by its own approval policy: it asks, and the
-    // saved matcher neither writes a marker nor answers the question.
     let mut asked: Vec<String> = Vec::new();
     for input in ["{}", "{\"fail\":true}"] {
         session
@@ -5341,8 +5021,6 @@ async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
         "the failing squatter call settled as its own error result"
     );
 
-    // The registration the rule was written for keeps every point: its allowed
-    // call reaches PostToolUse and its denied call reaches PostToolUseFailure.
     turn(&session, "tool:lookup {}").await;
     turn(&session, "tool:lookup {\"query\":\"deny-me\"}").await;
     wait_file(
@@ -5373,9 +5051,6 @@ async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
     env.close().await;
 }
 
-/// G.2: a Code Mode child call takes its matchers from the declarations its
-/// request bound, including the delegated tools the model was not offered, and
-/// a tool-list refresh while the call runs does not change them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_code_mode_child_keeps_the_matchers_of_the_declarations_its_request_bound() {
     let env = Env::with_tools(Extra::CodeMode, &["read", "exec", "codemode"]).await;
@@ -5404,8 +5079,6 @@ async fn a_code_mode_child_keeps_the_matchers_of_the_declarations_its_request_bo
         .await
         .unwrap();
     env.codemode.started.notified().await;
-    // The request bound its declarations; the tool list changes before the
-    // child calls run.
     env.declare_tools(&session, &["codemode"]).await;
     env.codemode.release.notify_one();
     wait_file(
@@ -5433,8 +5106,6 @@ async fn a_code_mode_child_keeps_the_matchers_of_the_declarations_its_request_bo
     env.close().await;
 }
 
-/// G.2: an event whose source is not a tool call takes its aliases from the
-/// configuration in force where it fired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_host_approval_reads_the_configuration_at_its_trigger() {
     let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
@@ -5496,9 +5167,6 @@ async fn a_host_approval_reads_the_configuration_at_its_trigger() {
     .await;
     env.close().await;
 }
-/// Appendix D 10: two denying handlers that finish in reverse catalog order
-/// yield the first handler's reason. The handlers order themselves with
-/// marker files, not with sleeps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_deny_in_catalog_order_is_the_reason() {
     let env = Env::new().await;
@@ -5541,8 +5209,6 @@ async fn the_first_deny_in_catalog_order_is_the_reason() {
     env.close().await;
 }
 
-/// §4: an interrupt while a `PreToolUse` command runs settles the call as
-/// cancelled, and the command is terminated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupt_while_pre_tool_use_runs_cancels_the_call_and_ends_the_command() {
     let env = Env::new().await;
@@ -5593,9 +5259,6 @@ async fn an_interrupt_while_pre_tool_use_runs_cancels_the_call_and_ends_the_comm
     env.close().await;
 }
 
-/// §1 and A.6.1: a Hooks unload while a `PreToolUse` command runs drops the
-/// advice as none, so Permission decides alone, and the command is
-/// terminated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hooks_unload_drops_a_pending_pre_tool_use_advice() {
     let env = Env::with_mounted_hooks(Arc::new(Model::default()), None).await;
@@ -5645,9 +5308,6 @@ async fn a_hooks_unload_drops_a_pending_pre_tool_use_advice() {
     env.close().await;
 }
 
-/// A.6.2 with Skills: a `UserPromptSubmit` hook sees the operator's text
-/// only, and its context comes before the referenced Skill's block, which
-/// is appended after it in name order (`skills` after `hooks`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_prompt_submit_hook_precedes_a_referenced_skill() {
     let env = Env::new().await;
@@ -5738,8 +5398,6 @@ async fn a_prompt_submit_hook_precedes_a_referenced_skill() {
         seen["prompt"], "$skill: checkin keep my words",
         "the hook sees the operator's text only"
     );
-    // A queued input is steered with its recorded content, which carries the
-    // hook's context; the reference inside that context must not load.
     session.idle("main").await.unwrap();
     let _release_again = env.model.hold(1);
     session
@@ -6001,11 +5659,6 @@ async fn recovery_settlements_start_no_hook_but_new_tool_failures_do() {
     env.close().await;
 }
 
-/// A corrective result for a name the final declaration never offered is one
-/// call's error, not a tool failure: it reaches the model but starts no
-/// `PostToolUseFailure`. A declared call that really fails and a declared call
-/// its `PreToolUse` hook refuses each keep one failure-hook run in the same
-/// batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unoffered_call_skips_the_failure_hook_while_declared_failures_keep_it() {
     let env = Env::with_tools(Extra::Narrowed, &["read", "exec", "lookup"]).await;
@@ -6038,8 +5691,6 @@ async fn an_unoffered_call_skips_the_failure_hook_while_declared_failures_keep_i
          exec {\"command\":\"exit 1\"} | exec {\"command\":\"printf denied-call\"}",
     )
     .await;
-    // The denied call is the batch's last failure; its context block is
-    // written after every earlier failure hook run finished.
     let blocks = wait_blocks(&session, "post-tool", 1).await;
     assert!(blocks[0].contains("last-failure"), "{blocks:?}");
 
@@ -6135,10 +5786,6 @@ async fn an_unoffered_call_skips_the_failure_hook_while_declared_failures_keep_i
     env.close().await;
 }
 
-/// A business field named like a host settlement mark is business data: an
-/// admitted call that ran keeps its own post-tool point (success or failure),
-/// the round completes, and a genuinely unoffered call in the same batch still
-/// starts no failure hook.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn business_fields_named_like_settlement_marks_do_not_select_the_hooks() {
     let env = Env::with_tools(Extra::Marked, &["read", "exec", "marker"]).await;
@@ -6260,9 +5907,6 @@ async fn business_fields_named_like_settlement_marks_do_not_select_the_hooks() {
     env.close().await;
 }
 
-/// A Code Mode child call that genuinely fails still reaches
-/// `PostToolUseFailure`; the unoffered-call exclusion is per call and never
-/// suppresses a delegated failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_code_mode_child_failure_still_runs_the_failure_hook() {
     let env = Env::with_tools(Extra::CodeMode, &["read", "exec", "codemode"]).await;
@@ -6279,8 +5923,6 @@ async fn a_code_mode_child_failure_still_runs_the_failure_hook() {
             "command": format!("printf 'failure\\n' >> {}; : > {}", runs.display(), done.display()),
         }))],
     })));
-    // `work/note.txt` stays absent: the child's delegated read fails, while
-    // its exec is allowed and succeeds.
     let session = env.codemode_session().await;
     session
         .submit("tool:codemode {}".into(), InputMode::Queue, "main")
@@ -6330,10 +5972,6 @@ async fn a_code_mode_child_failure_still_runs_the_failure_hook() {
     env.close().await;
 }
 
-/// A Code Mode child call outside the request's delegated set gets the same
-/// corrective result as a top-level unoffered call and starts no
-/// `PostToolUseFailure`; a delegated sibling that really fails still runs the
-/// failure hook once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_outside_its_delegated_scope_is_refused_without_the_failure_hook() {
     let env = Env::with_tools(Extra::CodeModeOutside, &["read", "exec", "codemode"]).await;
@@ -6352,8 +5990,6 @@ async fn a_child_outside_its_delegated_scope_is_refused_without_the_failure_hook
             ),
         }))],
     })));
-    // `work/note.txt` stays absent: the delegated read fails, while the
-    // out-of-scope call is refused before any handler runs.
     let session = env.codemode_session().await;
     session
         .submit("tool:codemode {}".into(), InputMode::Queue, "main")
@@ -6379,8 +6015,6 @@ async fn a_child_outside_its_delegated_scope_is_refused_without_the_failure_hook
         _ => None,
     })
     .await;
-    // The failing read is the program's last call, so its context block is
-    // written after the out-of-scope item's own point was handled.
     let blocks = wait_blocks(&session, "post-tool", 1).await;
     assert!(blocks[0].contains("seen"), "{blocks:?}");
 

@@ -1,8 +1,8 @@
 use super::{
     SqliteStorage, WorktreeDirectory,
     codec::{
-        self, CONTENT_BUDGET, ContentRow, ListReferences, Previous, Reader, RequestBodies, Values,
-        WireEvent,
+        self, CONTENT_BUDGET_BYTES, ContentRow, ListReferences, Previous, Reader, RequestBodies,
+        Values, WireEvent,
     },
     files,
     metadata::Titles,
@@ -40,8 +40,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Rounds of output deltas alone wait until this long after the previous
-/// round started (timeline storage §3).
 const ROUND_WINDOW: Duration = Duration::from_millis(20);
 
 struct Pending {
@@ -90,8 +88,6 @@ enum Command {
     Panic,
 }
 
-/// Holds one Timeline publication for race flow tests. Feature `testing` only;
-/// production builds have no hook.
 #[cfg(feature = "testing")]
 pub mod testing {
     use super::{StoredEvent, TimelineKey};
@@ -108,8 +104,6 @@ pub mod testing {
     );
     static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
 
-    /// One line's publication of `kind`, stopped after its rows commit and
-    /// before the writer reports it.
     pub struct HeldPublication {
         session: String,
         branch: String,
@@ -118,11 +112,9 @@ pub mod testing {
         release: Arc<(Mutex<bool>, Condvar)>,
     }
     impl HeldPublication {
-        /// Resolves once the batch is committed and held before publication.
         pub async fn arrived(&mut self) {
             let _ = self.arrived.recv().await;
         }
-        /// Lets the held publication continue.
         pub fn release(&self) {
             let (released, wake) = &*self.release;
             *released.lock().unwrap() = true;
@@ -146,9 +138,6 @@ pub mod testing {
         }
     }
 
-    /// Holds the next batch of `kind` on `branch_id` in `session_id` after its
-    /// rows commit and before it is published. The tests of one process run in
-    /// parallel, so the key is the Session, the line and the kind.
     pub fn hold_publication(session_id: &str, branch_id: &str, kind: &str) -> HeldPublication {
         let (arrived, arrivals) = mpsc::unbounded_channel();
         let release = Arc::new((Mutex::new(false), Condvar::new()));
@@ -168,9 +157,6 @@ pub mod testing {
         }
     }
 
-    /// Stops the writer when this batch carries the armed kind. It runs on the
-    /// writer thread, so the hold takes no async lock and holds none while it
-    /// waits.
     pub(super) fn publication(key: &TimelineKey, events: &[StoredEvent]) {
         let found = {
             let mut holds = HOLDS.lock().unwrap();
@@ -199,23 +185,15 @@ pub mod testing {
     );
     static RESOLUTION_WATCHES: Mutex<Vec<ResolutionWatch>> = Mutex::new(Vec::new());
 
-    /// One registered watch of the output-root resolution the admission
-    /// comparison runs (#2204). Feature `testing` only; production builds
-    /// have no hook. The tests of one process run in parallel, so the watch
-    /// matches the exact output-root path the store resolves and never
-    /// observes another test's root.
     pub struct RootResolutionWatch {
         output_root: PathBuf,
         arrivals: mpsc::UnboundedReceiver<()>,
         release: Arc<(Mutex<bool>, Condvar)>,
     }
     impl RootResolutionWatch {
-        /// Resolves once the resolution is entered. For a hold, the
-        /// resolution thread is parked at that point.
         pub async fn arrived(&mut self) {
             let _ = self.arrivals.recv().await;
         }
-        /// The arrivals drained so far: how often the watched root resolved.
         pub fn count(&mut self) -> usize {
             let mut count = 0;
             while self.arrivals.try_recv().is_ok() {
@@ -223,7 +201,6 @@ pub mod testing {
             }
             count
         }
-        /// Lets a held resolution continue; a no-op for a pure observer.
         pub fn release(&self) {
             let (released, wake) = &*self.release;
             *released.lock().unwrap() = true;
@@ -255,22 +232,14 @@ pub mod testing {
         }
     }
 
-    /// Reports every output-root resolution of `output_root` without
-    /// disturbing it: the watch counts how often the admission comparison
-    /// resolves the root at all.
     pub fn observe_root_resolutions(output_root: PathBuf) -> RootResolutionWatch {
         watch(output_root, true)
     }
 
-    /// Parks the next output-root resolution of `output_root` at its entry
-    /// until [`RootResolutionWatch::release`]. It runs on the resolving
-    /// thread, so the hold takes no async lock and holds none while it waits.
     pub fn hold_root_resolutions(output_root: PathBuf) -> RootResolutionWatch {
         watch(output_root, false)
     }
 
-    /// Runs at the entry of every output-root resolution; production builds
-    /// carry no hook.
     pub(super) fn resolution(output_root: &std::path::Path) {
         let found = {
             let watches = RESOLUTION_WATCHES.lock().unwrap();
@@ -291,12 +260,9 @@ pub mod testing {
     }
 }
 
-/// One process writer batches every Session; only pending events reside here.
 pub struct SqliteTimelineStore {
     pub(super) db: Arc<SqliteStorage>,
-    /// Bytes of decoded request content each read keeps.
     content_budget: usize,
-    /// Schedules a Session-file sweep after a commit released owner rows.
     sweep_files: Arc<tokio::sync::Notify>,
     admission: Mutex<Admission>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
@@ -316,87 +282,55 @@ struct Admission {
     failures: BTreeMap<String, AgentError>,
     closed: bool,
 }
-/// Per Session and branch, the last request row the writer committed: its
-/// sequence, its request while the runtime still holds it, and its list.
 pub(super) type Memo = BTreeMap<String, BTreeMap<String, MemoEntry>>;
 pub(super) struct MemoEntry {
     sequence: u64,
     request: Weak<ModelRequest>,
     refs: ListReferences,
 }
-/// What the writer prepared for one Session's batches of a round before
-/// its write transaction (§6.1 of the request storage design).
 struct Prepared {
-    /// Per batch and record, the lists of its event request and request
-    /// drafts, in `codec::drafts` order; empty for other records.
     lists: Vec<Vec<Vec<Option<ListReferences>>>>,
-    /// The nodes and changed `tools` and `system` the lists add.
     content: Vec<ContentRow>,
-    /// Per branch, the last request of the round, for the memo.
     last: BTreeMap<String, (u64, Arc<ModelRequest>, ListReferences)>,
 }
-/// The requests a Session's preparation has encoded so far in a round.
 #[derive(Default)]
 struct Round {
-    /// Per branch, its request records, in order.
     requests: BTreeMap<String, Vec<Previous>>,
-    /// Branches created in the round: parent and cut.
     created: BTreeMap<String, (String, u64)>,
-    /// The parent of each node the round adds, which no later record of the
-    /// round can load from the store.
     fresh: HashMap<String, Option<String>>,
 }
 impl SqliteTimelineStore {
     pub fn new(db: Arc<SqliteStorage>) -> Arc<Self> {
-        Self::start(db, CONTENT_BUDGET, true, ROUND_WINDOW)
+        Self::start(db, CONTENT_BUDGET_BYTES, true, ROUND_WINDOW)
     }
-    /// A store whose reads keep at most `bytes` of decoded request content;
-    /// flow tests make it small to force evictions. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn with_content_budget(db: Arc<SqliteStorage>, bytes: usize) -> Arc<Self> {
         Self::start(db, bytes, true, ROUND_WINDOW)
     }
-    /// A store whose writer has no memo, so that every request write reads
-    /// its previous request from the store. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn without_writer_memo(db: Arc<SqliteStorage>) -> Arc<Self> {
-        Self::start(db, CONTENT_BUDGET, false, ROUND_WINDOW)
+        Self::start(db, CONTENT_BUDGET_BYTES, false, ROUND_WINDOW)
     }
-    /// A store whose rounds of output deltas wait until `window` after the
-    /// previous round started; a flow test makes it longer than its publish
-    /// timeout, so that a wait the writer should end or not begin fails the
-    /// test. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn with_round_window(db: Arc<SqliteStorage>, window: Duration) -> Arc<Self> {
-        Self::start(db, CONTENT_BUDGET, true, window)
+        Self::start(db, CONTENT_BUDGET_BYTES, true, window)
     }
-    /// For each write round since the last call, the instant until which it
-    /// was to wait for more batches: the window after the previous round
-    /// started when it began with output deltas, `None` when it started at
-    /// once. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn take_round_deadlines(&self) -> Vec<Option<Instant>> {
         std::mem::take(&mut *self.round_deadlines.lock().unwrap())
     }
-    /// The node rows reads and the writer loaded since the last call, how
-    /// they were spread over connection holds, and the nodes the writer
-    /// encoded. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn take_node_loads(&self) -> codec::NodeLoads {
         std::mem::take(&mut *self.node_loads.lock().unwrap())
     }
-    /// Makes the next query pinned at `through` encounter this driver error.
     #[cfg(feature = "testing")]
     pub fn fail_query_at(&self, through: u64, failure: rusqlite::Error) {
         *self.query_failure.lock().unwrap() = Some((through, failure));
     }
-    /// Starts SQL selection diagnostics on this store; feature `testing` only.
-    /// Records actual statement counters and plans, without bound parameter values.
     #[cfg(feature = "testing")]
     pub fn record_query_statistics(&self) {
         *self.query_statistics.lock().unwrap() = Some(Vec::new());
     }
-    /// Ends diagnostics and returns the statements recorded since enabling them.
     #[cfg(feature = "testing")]
     pub fn take_query_statistics(&self) -> Vec<super::query::QueryStatementStats> {
         self.query_statistics
@@ -405,8 +339,6 @@ impl SqliteTimelineStore {
             .take()
             .unwrap_or_default()
     }
-    /// The requests of Session `session` the writer memo can still reach.
-    /// Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn writer_memo_requests(&self, session: &str) -> usize {
         if self.memo_enabled {
@@ -537,7 +469,6 @@ impl SqliteTimelineStore {
         *store.worker.lock().unwrap() = Some(writer);
         store
     }
-    /// A reader for one read call.
     fn reader(&self, request_bodies: RequestBodies) -> Reader {
         let binary_hashes = self.db.format >= super::sqlite::FORMAT;
         match request_bodies {
@@ -549,8 +480,6 @@ impl SqliteTimelineStore {
             }
         }
     }
-    /// One page of complete batches with rebuilt requests, retaining each stored
-    /// record's `trace` and `batch_end` for SQLite-to-PostgreSQL import.
     pub(super) async fn read_stored_page(
         &self,
         key: &TimelineKey,
@@ -593,7 +522,6 @@ impl SqliteTimelineStore {
         self.finish(reader);
         Ok(events)
     }
-    /// Ends `reader`'s read call; feature `testing` counts its node loads.
     fn finish(&self, reader: Reader) {
         #[cfg(feature = "testing")]
         {
@@ -682,14 +610,6 @@ impl From<dim_agent_runtime::TimelineAppend> for TimelineBatch {
     }
 }
 
-/// Runs a Session-inserting write through the admission's two phases
-/// (#2204): the first transaction passes no output root, so a store whose
-/// legacy index is empty inserts and commits in that one transaction without
-/// a single filesystem probe. When the index is not empty the first
-/// transaction reports it and rolls back unwritten, the output root resolves
-/// outside the write lock and the connection mutex — the resolution walks the
-/// filesystem — and a second transaction re-runs the authoritative conflict
-/// lookup against it and the insertion together.
 async fn write_with_output_root<W>(db: &Arc<SqliteStorage>, write: W) -> Result<()>
 where
     W: Fn(&Connection, Option<&OutputRoot>) -> Result<bool> + Send + Sync + 'static,
@@ -921,11 +841,6 @@ impl SqliteStorage {
         });
         outcomes
     }
-    /// The default branch `session`'s batches write on, for the catalog's recent
-    /// activity: the cache's answer, then the moves and forks among the batches
-    /// themselves, newest last, because those rows are not readable before the
-    /// transaction commits. A Session the cache does not hold reads the fact the
-    /// way restore does, once (design §5, §15).
     fn default_for(&self, session: &str, batches: &[&TimelineBatch]) -> String {
         let mut current = self
             .cached_default(session)
@@ -941,9 +856,6 @@ impl SqliteStorage {
         }
         current
     }
-    /// The default branch the cache holds for `session`; a Session it does not
-    /// hold reads its newest `branch/default` or `session/forked` through the
-    /// kind index and keeps the answer.
     fn cached_default(&self, session: &str) -> Option<String> {
         if let Some(default) = self
             .defaults
@@ -1005,9 +917,6 @@ struct RoundWriter<'a> {
     content_budget: usize,
 }
 impl RoundWriter<'_> {
-    /// Runs `step` with `reader` in connection holds of at most
-    /// `NODE_LOADS_PER_HOLD` node loads until it returns a value; the
-    /// writer's form of `holds`.
     fn hold<T>(
         &self,
         reader: &mut Reader,
@@ -1028,10 +937,6 @@ impl RoundWriter<'_> {
             }
         }
     }
-    /// Prepares the request records of `session`'s batches, in order: each
-    /// request's list against its previous request (§6.1 of the request
-    /// storage design), and each request draft's against its record's
-    /// request.
     fn prepare(&self, session: &str, batches: &[&TimelineBatch]) -> Result<Prepared> {
         let mut reader = Reader::new(self.content_budget);
         let mut round = Round::default();
@@ -1126,10 +1031,6 @@ impl RoundWriter<'_> {
         }
         result.map(|()| prepared)
     }
-    /// `request`'s list against `previous`: the common prefix keeps
-    /// `previous`'s nodes, and the node before the first new message is
-    /// found by stepping back from `previous`'s last node when the prefix
-    /// is shorter than `previous`.
     fn encode_list(
         &self,
         session: &str,
@@ -1174,13 +1075,6 @@ impl RoundWriter<'_> {
         };
         codec::encode_list_sqlite(request, keep, parent, previous, content, &mut round.fresh)
     }
-    /// The previous request of a request on `branch` (§6.1 of the request
-    /// storage design): the last request through `through` on `branch`,
-    /// else through the cut on each ancestor in turn. Earlier records of
-    /// the round come first, then the memo, then the store, whose request
-    /// values are proved from `request`'s addresses or rebuilt from its
-    /// list in bounded holds. A v16 row has no list to share, so it gives
-    /// no previous request.
     fn previous(
         &self,
         session: &str,
@@ -1380,14 +1274,9 @@ impl SqliteTimelineStore {
     }
 }
 
-/// The newest turn at a watermark and the first event a window over it must
-/// include: the turn start, or an input the turn consumed when that is older
-/// (session-history-window §4.2).
 #[derive(Debug, Clone, Copy)]
 pub struct TurnWindow {
-    /// `None` when the branch has no `turn/start` at or below the watermark.
     pub turn_start: Option<u64>,
-    /// The window's first sequence, always a batch start. `1` without a turn.
     pub window_start: u64,
 }
 
@@ -1397,41 +1286,23 @@ pub(super) enum SessionBackend {
     Postgres(Arc<PostgresTimelineStore>),
 }
 
-/// Session directory service; Agent hosting owns the profile and owner meaning.
+struct OwnershipLock;
+
 #[derive(Clone)]
 pub struct SessionStore {
     pub(super) backend: SessionBackend,
     binding: Arc<TimelineStoreBinding>,
-    /// The file steps on the Session's resource node: Session files and the
-    /// command output a delete removes.
     files: files::Files,
-    /// Title metadata (S5b): its one writer.
     pub(super) titles: Titles,
-    /// Serializes output ownership across Sessions: a delete's shared-owner
-    /// check, removal and row deletion, and a fork's copy of the output rows,
-    /// so a fork either copies before the removal or sees no rows (ADR 013 D4).
-    /// A worktree removal holds it for its checks and the registration of its
-    /// path, not for the deletion itself.
-    ownership: Arc<tokio::sync::Mutex<()>>,
-    /// The normalized directories a worktree removal is deleting now. A
-    /// removal registers its path under the ownership lock and clears it when
-    /// the deletion returns, so the path stays refused for the whole deletion
-    /// while unrelated work proceeds. Only memory holds it: a process that dies
-    /// mid-removal leaves a partly deleted directory, which the same removal
-    /// removes again.
+    ownership: Arc<tokio::sync::Mutex<OwnershipLock>>,
     deleting: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
-/// A path a removal registered as being deleted. The removal's own task owns
-/// this: dropping it is what clears the path, so dropping a caller that waits
-/// for the removal does not clear it early.
 struct Deleting {
     store: SessionStore,
     path: PathBuf,
 }
 
-/// A worktree removal's outcome: the store checks, or the caller's deletion
-/// step, which keeps its own error category.
 pub(crate) enum RemovalError<E> {
     Store(AgentError),
     Step(E),
@@ -1447,8 +1318,6 @@ impl Drop for Deleting {
     }
 }
 
-/// A Session's verified subtree in one recorded worktree. The association
-/// survives close, is removed by deletion, and is not copied by a fork.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeUsage {
@@ -1456,9 +1325,6 @@ pub struct WorktreeUsage {
     pub subtree: PathBuf,
 }
 
-/// A recorded worktree directory and the time its last association was
-/// written or removed. `None` is a store that recorded the directory before
-/// the column existed; the time is advisory, not a proof of use.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeDirectoryRecord {
@@ -1466,9 +1332,6 @@ pub struct WorktreeDirectoryRecord {
     pub last_used_at_ms: Option<i64>,
 }
 
-/// The directory a Session creation records in its own transaction, with the
-/// subtree the new Session starts in and the canonical source workspace the
-/// creation started from.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedWorktree {
@@ -1477,10 +1340,6 @@ pub struct PreparedWorktree {
     pub source: PathBuf,
 }
 
-/// A Session's recorded managed-worktree creation: the directory's Git common
-/// directory and root, and the canonical source workspace the creation started
-/// from. Only a managed creation records a source; a discovery association
-/// records none and has no origin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeOrigin {
@@ -1492,9 +1351,6 @@ pub struct WorktreeOrigin {
 
 #[rutis::service(name = "store")]
 impl SessionStore {
-    /// `ctx` is SessionStore's own context, from which each file step reads
-    /// the node's FileStorage; `files_root` is the FileStorage root of the
-    /// database directory.
     #[rutis::service(skip)]
     pub fn new(db: Arc<SqliteStorage>, ctx: Ctx, files_root: usize) -> Self {
         let timeline = SqliteTimelineStore::new(db.clone());
@@ -1526,7 +1382,7 @@ impl SessionStore {
             binding,
             files,
             titles,
-            ownership: Arc::new(tokio::sync::Mutex::new(())),
+            ownership: Arc::new(tokio::sync::Mutex::new(OwnershipLock)),
             deleting: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -1541,7 +1397,6 @@ impl SessionStore {
         self.files.generation()
     }
 
-    /// Native query counters for product-flow verification.
     #[cfg(feature = "testing")]
     #[rutis::service(skip)]
     pub fn timeline_diagnostics(&self) -> &SqliteTimelineStore {
@@ -1552,9 +1407,6 @@ impl SessionStore {
             }
         }
     }
-    /// Adds a canonical user grant for `session_id`. The caller resolves
-    /// `path`; a write grant is not downgraded by a later read grant, and a
-    /// read grant may become write.
     pub async fn add_grant(
         &self,
         session_id: &str,
@@ -1589,8 +1441,6 @@ impl SessionStore {
             })
             .await
     }
-    /// Removes the grant at the canonical `path`; the caller resolves it the
-    /// same way `add_grant` does.
     pub async fn remove_grant(&self, session_id: &str, path: PathBuf) -> Result<()> {
         let id = session_id.to_owned();
         let path = path.to_string_lossy().into_owned();
@@ -1610,9 +1460,6 @@ impl SessionStore {
             })
             .await
     }
-    /// Writes the Session's reply language into its config record as one JSON
-    /// member; the rest of the record is unchanged. A missing Session is
-    /// `Closed`.
     #[rutis::service(skip)]
     pub async fn set_session_tool_mode(
         &self,
@@ -1728,9 +1575,6 @@ impl SessionStore {
             })
             .await
     }
-    /// ADR 013 D2: records `path` as output owned by `session_id` before the
-    /// tool result hands it to the model. A repeated path is a no-op; a
-    /// missing Session fails.
     #[rutis::service(skip)]
     pub async fn register(&self, session_id: &str, path: PathBuf) -> Result<()> {
         self.files
@@ -1738,8 +1582,6 @@ impl SessionStore {
             .await
             .map_err(error)
     }
-    /// ADR 013 D3: whether `session_id` owns the resolved `path` through
-    /// either ownership table.
     #[rutis::service(skip)]
     pub async fn owns(&self, session_id: &str, path: PathBuf) -> Result<bool> {
         self.files
@@ -1747,8 +1589,6 @@ impl SessionStore {
             .await
             .map_err(error)
     }
-    /// ADR 013 D3: the Session file directories and output paths the Session
-    /// owns.
     #[rutis::service(skip)]
     pub async fn owned_paths(&self, session_id: &str) -> Result<Vec<PathBuf>> {
         self.files
@@ -1756,9 +1596,6 @@ impl SessionStore {
             .await
             .map_err(error)
     }
-    /// One Session's stored creation origin and leader link, for an attach
-    /// reply (#557): one row of `agent_sessions`, no config decode, no history
-    /// and no lease.
     pub async fn creation_record(
         &self,
         session_id: &str,
@@ -1783,10 +1620,6 @@ impl SessionStore {
             })
             .await
     }
-    /// The Agent that owns a stored Session, read from `session_owners`,
-    /// which its delete removes with the Session's other rows. Agents reads
-    /// it before a delete, for the notice of a Session this process never
-    /// loaded (EventHub §9.1).
     pub async fn owner(&self, id: &str) -> Result<Option<String>> {
         let id = id.to_owned();
         let sqlite = match &self.backend {
@@ -1828,21 +1661,9 @@ impl SessionStore {
             })
             .await
     }
-    /// The storage steps of `session.delete` ([S5c §3.2](../../../../docs/design/appserver/session-deletion-and-fork.md#32-sequence)),
-    /// once Agents has closed the Session: its output directories go first,
-    /// durably (ADR 013 D4), then the rows that make it visible in one
-    /// transaction and its Timeline rows in bounded ones, the operation a
-    /// creation rollback runs, then the Session-file sweep is scheduled for
-    /// the files it released. Nothing of the Session is read, so a damaged one
-    /// goes too, and an unknown id has nothing to remove. A failure before the
-    /// first commit leaves every row. The
-    /// output removal's last-owner guard is scoped to this database: a
-    /// directory another database's Session uses belongs to that database.
-    /// Rejects an `id` that is not one path component (D3). Returns whether
-    /// this database had rows of the id.
     pub async fn delete_session(&self, id: &str) -> Result<bool> {
         dim_agent_runtime::check_session_id(id)?;
-        let _ownership = self.ownership.lock().await;
+        let ownership = self.ownership.lock().await;
         let stored = self.has_records(id).await?;
         if stored {
             self.files.remove_output(id).await?;
@@ -1856,7 +1677,7 @@ impl SessionStore {
             }
             SessionBackend::Sqlite(timeline) => timeline,
         };
-        Self::touch_worktree_directories(&sqlite.db, id).await?;
+        Self::touch_worktree_directories(&sqlite.db, id, &ownership).await?;
         let session = id.to_owned();
         sqlite
             .db
@@ -1875,11 +1696,11 @@ impl SessionStore {
         Ok(stored)
     }
 
-    /// Marks the directories a Session associated as used at its deletion.
-    /// The association is about to go, so this is the last evidence of use a
-    /// prune can age a candidate by; a directory it never associated is not
-    /// touched. The caller holds the ownership lock.
-    async fn touch_worktree_directories(db: &Arc<SqliteStorage>, session_id: &str) -> Result<()> {
+    async fn touch_worktree_directories(
+        db: &Arc<SqliteStorage>,
+        session_id: &str,
+        _ownership: &tokio::sync::MutexGuard<'_, OwnershipLock>,
+    ) -> Result<()> {
         let session = session_id.to_owned();
         let now = sql_sequence(dim_agent_runtime::core::unix_millis())?;
         db.run(move |connection| {
@@ -1895,11 +1716,6 @@ impl SessionStore {
         })
         .await
     }
-    /// The prepare step of `session.fork`; the ownership lock keeps this copy
-    /// and a delete's output removal apart. [`SqliteTimelineStore::fork_session`]
-    /// copies the rows and writes `config`, the source record's text the
-    /// caller read, into the fork's record unchanged. A workspace the text
-    /// names that is being removed refuses the fork.
     pub async fn fork_session(
         &self,
         source: &str,
@@ -1910,17 +1726,15 @@ impl SessionStore {
         dim_agent_runtime::check_session_id(source)?;
         dim_agent_runtime::check_session_id(fork)?;
         dim_agent_runtime::check_new_session_id(fork)?;
-        let _ownership = self.ownership.lock().await;
+        let ownership = self.ownership.lock().await;
         if let Some(cwd) = config_cwd(config) {
-            self.reject_deletion(&cwd).await?;
+            self.reject_deletion(&cwd, &ownership).await?;
         }
         match &self.backend {
             SessionBackend::Sqlite(t) => t.fork_session(source, fork, at, config).await,
             SessionBackend::Postgres(t) => t.db.fork_session(source, fork, at, config).await,
         }
     }
-    /// The source record's configuration text, for a caller that copies it
-    /// into another record: parsing and re-serializing would change bytes.
     pub async fn session_config_text(&self, session_id: &str) -> Result<Option<String>> {
         match &self.backend {
             SessionBackend::Sqlite(t) => t.session_config_text(session_id).await,
@@ -1975,8 +1789,9 @@ impl SessionStore {
         let config = config.clone();
         let agent = agent_id.to_owned();
         let leader = leader.map(str::to_owned);
-        let _ownership = self.ownership.lock().await;
-        self.reject_deletion(Path::new(&config.cwd)).await?;
+        let ownership = self.ownership.lock().await;
+        self.reject_deletion(Path::new(&config.cwd), &ownership)
+            .await?;
         if !tokio::fs::metadata(&config.cwd)
             .await
             .map(|metadata| metadata.is_dir())
@@ -2078,10 +1893,6 @@ impl SessionStore {
         })
         .await
     }
-    /// Atomically records a Git-verified directory and its Session association.
-    /// Paths must be canonical absolute UTF-8 paths and `subtree` must be inside
-    /// the root. Repeated calls replace this Session's subtree. A missing or
-    /// deleted Session fails as Closed; failure changes neither record.
     pub async fn associate_worktree(
         &self,
         session_id: &str,
@@ -2096,8 +1907,8 @@ impl SessionStore {
                 "the inherited subtree must be inside the worktree root",
             ));
         }
-        let _ownership = self.ownership.lock().await;
-        self.reject_deletion(&directory.root).await?;
+        let ownership = self.ownership.lock().await;
+        self.reject_deletion(&directory.root, &ownership).await?;
         if !tokio::fs::metadata(&directory.root)
             .await
             .map(|metadata| metadata.is_dir())
@@ -2152,8 +1963,6 @@ impl SessionStore {
             .await
     }
 
-    /// Lists recorded directories, including those with no Session association.
-    /// The result is not a Git inventory or authority to delete any directory.
     pub async fn worktree_directories(&self) -> Result<Vec<WorktreeDirectoryRecord>> {
         let sqlite = match &self.backend {
             SessionBackend::Postgres(t) => return t.db.worktree_directories().await,
@@ -2179,9 +1988,6 @@ impl SessionStore {
             .await
     }
 
-    /// The stored Sessions whose workspace is `root` or lies under it,
-    /// including those that are not loaded. A management operation re-checks
-    /// this under the ownership lock before it removes a directory.
     pub async fn sessions_under_workspace(&self, root: &Path) -> Result<Vec<String>> {
         let sqlite = match &self.backend {
             SessionBackend::Postgres(t) => return t.db.sessions_under_workspace(root).await,
@@ -2211,17 +2017,11 @@ impl SessionStore {
             .await
     }
 
-    /// Deletes a directory record after its worktree was removed, or after
-    /// its root was verified missing. Refuses while any Session association
-    /// remains, so the non-cascading foreign key stays satisfied, and while a
-    /// removal is deleting the same path; the caller re-checks under the same
-    /// ownership lock before its Git removal. Returns whether this database
-    /// had the record.
     pub async fn remove_worktree_directory(&self, directory: WorktreeDirectory) -> Result<bool> {
         let repository = stored_worktree_path(&directory.repository)?.to_owned();
         let root = stored_worktree_path(&directory.root)?.to_owned();
-        let _ownership = self.ownership.lock().await;
-        self.reject_deletion(Path::new(&root)).await?;
+        let ownership = self.ownership.lock().await;
+        self.reject_deletion(Path::new(&root), &ownership).await?;
         self.forget_worktree(repository, root).await
     }
 
@@ -2262,15 +2062,6 @@ impl SessionStore {
             .await
     }
 
-    /// Removes one worktree: the ownership lock is held for the association
-    /// and Session-workspace checks and for registering `directory.root` as
-    /// being deleted, then released for `remove` and reacquired to delete the
-    /// record. A late association or Session creation fails the checks or
-    /// meets the registered path instead of slipping in, and an unrelated
-    /// operation proceeds while `remove` runs. The directory must have no
-    /// association and no stored Session workspace at or under it; `remove`
-    /// performs the Git removal and succeeds for a root already verified
-    /// missing. Returns whether the record was removed.
     pub async fn remove_worktree(
         &self,
         directory: WorktreeDirectory,
@@ -2283,9 +2074,6 @@ impl SessionStore {
         }
     }
 
-    /// The same removal with the caller's deletion step keeping its own error
-    /// category. ManagedWorktrees uses this to answer `worktree_git_failed` and
-    /// `worktree_interrupted` instead of folding them into the store error.
     pub(crate) async fn remove_worktree_with<E, F>(
         &self,
         directory: WorktreeDirectory,
@@ -2304,7 +2092,7 @@ impl SessionStore {
         let store = self.clone();
         tokio::spawn(async move {
             let deleting = {
-                let _ownership = store.ownership.lock().await;
+                let ownership = store.ownership.lock().await;
                 if !store
                     .worktree_usages(directory)
                     .await
@@ -2325,7 +2113,7 @@ impl SessionStore {
                     ))));
                 }
                 store
-                    .begin_deletion(&path)
+                    .begin_deletion(&path, &ownership)
                     .await
                     .map_err(RemovalError::Store)?
             };
@@ -2346,18 +2134,6 @@ impl SessionStore {
         })?
     }
 
-    /// Removes an unregistered directory: the ownership lock is held for the
-    /// final record and workspace checks and for registering `path` as being
-    /// deleted, then released for `remove`. A Session created or a directory
-    /// recorded after the check fails the checks or meets the registered path,
-    /// and a creation after the removal re-checks its missing workspace. The
-    /// work runs in its own task, so dropping the caller neither releases the
-    /// registration nor stops the deletion. The path is a store path, absolute
-    /// without relative components, and neither a recorded worktree directory
-    /// nor a stored Session workspace may be at or under it; `remove` re-checks
-    /// the unregistered facts and performs the deletion. Returns whether the
-    /// directory was still present when the lock was acquired; `false` means
-    /// another removal already finished.
     pub async fn remove_unregistered_directory(
         &self,
         path: PathBuf,
@@ -2367,7 +2143,7 @@ impl SessionStore {
         let store = self.clone();
         tokio::spawn(async move {
             let deleting = {
-                let _ownership = store.ownership.lock().await;
+                let ownership = store.ownership.lock().await;
                 match tokio::fs::symlink_metadata(&path).await {
                     Ok(_) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -2390,7 +2166,7 @@ impl SessionStore {
                         path.display()
                     )));
                 }
-                store.begin_deletion(&path).await?
+                store.begin_deletion(&path, &ownership).await?
             };
             remove(path).await?;
             drop(deleting);
@@ -2400,13 +2176,11 @@ impl SessionStore {
         .map_err(|error| AgentError::Storage(format!("the removal task failed: {error}")))?
     }
 
-    /// Registers `path` as being deleted until the returned guard drops. The
-    /// caller holds the ownership lock, so the checks that precede it and this
-    /// registration are one step for every operation that looks at the same
-    /// lock. A path that is itself, above or below a path already being
-    /// removed is refused, which also refuses a second removal of the same
-    /// worktree.
-    async fn begin_deletion(&self, path: &Path) -> Result<Deleting> {
+    async fn begin_deletion(
+        &self,
+        path: &Path,
+        _ownership: &tokio::sync::MutexGuard<'_, OwnershipLock>,
+    ) -> Result<Deleting> {
         let path = normalized(path).await;
         let mut deleting = self
             .deleting
@@ -2425,13 +2199,11 @@ impl SessionStore {
         })
     }
 
-    /// Refuses a workspace or root that a removal is deleting now. The caller
-    /// holds the ownership lock, which is the same lock a removal registers
-    /// under, so a path seen as free cannot be registered before this
-    /// operation records what it does with it. Call it before the caller's own
-    /// existence check: the end of a deletion clears the registration, and a
-    /// workspace that deletion removed then fails that check instead.
-    async fn reject_deletion(&self, path: &Path) -> Result<()> {
+    async fn reject_deletion(
+        &self,
+        path: &Path,
+        _ownership: &tokio::sync::MutexGuard<'_, OwnershipLock>,
+    ) -> Result<()> {
         let path = normalized(path).await;
         let deleting = self
             .deleting
@@ -2446,8 +2218,6 @@ impl SessionStore {
         }
     }
 
-    /// Lists the Session associations of a recorded directory. An unknown
-    /// directory or a candidate without remaining associations has no usages.
     pub async fn worktree_usages(
         &self,
         directory: WorktreeDirectory,
@@ -2479,14 +2249,6 @@ impl SessionStore {
             .await
     }
 
-    /// The managed-worktree creation each of the given Sessions recorded: its
-    /// directory and the canonical source workspace it started from. Only a
-    /// managed creation records a source, so a Session without one has no
-    /// origin. The read walks the partial index over recorded sources.
-    /// `cancelled` is called once when the read starts; when what it returns
-    /// settles, or fails, the SQL is interrupted and `Cancelled` returns once
-    /// the SQL has ended. A caller that never stops the read returns something
-    /// that never settles. A dropped call stops the read too.
     pub async fn worktree_origins(
         &self,
         sessions: &[String],
@@ -2549,23 +2311,16 @@ fn stored_worktree_path(path: &Path) -> Result<&str> {
         .ok_or_else(|| error("a worktree path must be UTF-8"))
 }
 
-/// A path in the form every deletion check compares: the resolved directory, so
-/// a route through a symlink and the directory it names overlap. A path that
-/// cannot be resolved, such as one already deleted, keeps its own form.
 async fn normalized(path: &Path) -> PathBuf {
     tokio::fs::canonicalize(path)
         .await
         .unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Whether one path is at or under the other.
 fn overlaps(one: &Path, other: &Path) -> bool {
     one.starts_with(other) || other.starts_with(one)
 }
 
-/// The workspace a stored Session configuration names, read from the same text
-/// `session_catalog` records it from. Text that does not carry one, or carries
-/// an empty one, has no workspace to check.
 fn config_cwd(config: &str) -> Option<PathBuf> {
     let cwd = serde_json::from_str::<serde_json::Value>(config)
         .ok()?
@@ -2578,9 +2333,6 @@ fn config_cwd(config: &str) -> Option<PathBuf> {
     Some(PathBuf::from(cwd))
 }
 
-/// The Session directory, the `sessionFiles` service and the
-/// `store` title operations. Session files live below the FileStorage root
-/// `files_root`, which is the database directory.
 pub struct SessionStorePlugin {
     pub(crate) postgres: Option<Arc<PostgresStorage>>,
     files_root: usize,
@@ -2651,11 +2403,6 @@ impl DynPlugin for SessionStorePlugin {
     }
 }
 
-/// The stored Session ids equal to `candidate` under the case-insensitive
-/// collation (#2204). The covering derived index `agent_sessions_session_id_nocase`
-/// resolves the lookup; the caller compares bytes to tell a case-only variant,
-/// which it rejects with InvalidInput, from a byte-identical duplicate, which
-/// keeps its Storage error.
 fn case_conflicts(connection: &Connection, candidate: &str) -> Result<Vec<String>> {
     let mut rows = Vec::new();
     let mut statement = connection
@@ -2672,11 +2419,6 @@ fn case_conflicts(connection: &Connection, candidate: &str) -> Result<Vec<String
     Ok(rows)
 }
 
-/// The stored ids outside the alphabet every newly admitted id has, read
-/// through the covering partial index `agent_sessions_session_id_non_ascii_word`
-/// (#2204): they are the only ids that can share an output directory with a
-/// newly admitted one beyond ASCII case folding. A store without legacy rows
-/// is empty here, so the lookup is constant-time.
 fn non_ascii_word_conflicts(connection: &Connection) -> Result<Vec<String>> {
     let mut rows = Vec::new();
     let mut statement = connection
@@ -2693,14 +2435,6 @@ fn non_ascii_word_conflicts(connection: &Connection) -> Result<Vec<String>> {
     Ok(rows)
 }
 
-/// The identity of `name` on a volume that folds case — APFS, HFS+ or a
-/// Linux casefold directory — as one canonical key: the Unicode
-/// default-ignorable code points stripped first, which a casefold volume
-/// drops before comparing, then lowercase, uppercase, then ASCII-lowercase.
-/// Lowercase alone misses the pairs whose lowercase is the same non-ASCII
-/// letter while their uppercase differs; uppercasing in between maps every
-/// folding pair onto one key — ASCII case, the Kelvin sign, the long s, ß/ẞ
-/// onto ss, the ligatures onto their expansion.
 fn casefold_name(name: &str) -> String {
     name.chars()
         .filter(|c| !is_default_ignorable(*c))
@@ -2710,13 +2444,6 @@ fn casefold_name(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// The Unicode default-ignorable code points a casefold volume strips from a
-/// directory name before comparing it. Ranges per the
-/// Default_Ignorable_Code_Point property in DerivedCoreProperties.txt
-/// (Unicode 15.1): the soft hyphen, combining grapheme joiner, Arabic and
-/// Mongolian format characters, the zero-width and directional formatting
-/// characters, the Hangul fillers, variation selectors, tag characters and
-/// the musical format controls.
 fn is_default_ignorable(c: char) -> bool {
     matches!(c as u32,
         0x00AD | 0x034F | 0x061C | 0x115F..=0x1160 | 0x17B4..=0x17B5 | 0x180B..=0x180F
@@ -2725,10 +2452,6 @@ fn is_default_ignorable(c: char) -> bool {
         | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
 }
 
-/// `stored` lowercased under the Windows volume rules: ASCII letters fold,
-/// and the dotted capital İ, the dotless ı, the long s and the Kelvin sign
-/// map onto their ASCII pair. Windows neither expands ß nor strips ignorable
-/// characters; those forms are covered by the casefold rule.
 fn windows_lower(stored: &str) -> String {
     stored
         .chars()
@@ -2742,11 +2465,6 @@ fn windows_lower(stored: &str) -> String {
         .collect()
 }
 
-/// Whether two path components can address the same entry on a Windows
-/// volume: equal after the syntactic rules — the part before the first
-/// colon, which the directory itself and every stream of it share, trailing
-/// dots and spaces trimmed — under the Windows case mapping, or one the 8.3
-/// short name the volume can serve the other as.
 fn windows_names_share(one: &str, other: &str) -> bool {
     let windows_name = |name: &str| {
         windows_lower(
@@ -2760,30 +2478,14 @@ fn windows_names_share(one: &str, other: &str) -> bool {
     one == other || windows_8_3_share(&one, &other) || windows_8_3_share(&other, &one)
 }
 
-/// Whether `short` can be the 8.3 short name a Windows volume serves `long`
-/// as, the directional half of [`windows_names_share`]: the classic form
-/// truncates at the stem, so the name must exceed the eight characters the
-/// volume caps the short form at.
 fn windows_8_3_share(short: &str, long: &str) -> bool {
     long.len() > 8 && short.len() <= 8 && windows_8_3_collides(short, long)
 }
 
-/// Whether two path components can address the same entry under the identity
-/// rules of a supported filesystem — a volume folding case, or a Windows
-/// volume with its colon syntax, trailing characters and 8.3 short names.
 fn components_share(one: &str, other: &str) -> bool {
     casefold_name(one) == casefold_name(other) || windows_names_share(one, other)
 }
 
-/// Whether `stem` (the Windows form of a stored id, tilde and tail included)
-/// can be the 8.3 short name a Windows volume serves `candidate` as: the
-/// classic form truncates the long name at the stem, and the hashed form
-/// keeps the long name's leading characters, replaces the middle with four
-/// hexadecimal checksum digits and appends the tail — so a candidate starting
-/// with what precedes those digits collides with it too. The tails generated
-/// are ASCII digits whose first digit runs from 1 upward, growing to two and
-/// more digits as the collisions of one stem accumulate; the outer length
-/// rule already caps the whole short name at eight characters.
 fn windows_8_3_collides(stem: &str, candidate: &str) -> bool {
     let Some((stem, tail)) = stem.rsplit_once('~') else {
         return false;
@@ -2805,12 +2507,6 @@ fn windows_8_3_collides(stem: &str, candidate: &str) -> bool {
         && candidate.starts_with(&letters[..letters.len() - 4].iter().collect::<String>())
 }
 
-/// The volume a destination lives on, normalized so that the verbatim forms
-/// a canonicalized Windows path carries name the same volume as the plain
-/// forms (#2204): `\\?\C:` is `Disk('C')` and `\\?\UNC\host\share` is
-/// `Unc(host, share)`. `Volume` is the host volume an output root or a rooted
-/// path sits on when no letter or share names it — a POSIX store parsed under
-/// Windows rules has no volume, yet every rooted id inherits it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum VolumeAnchor {
     Posix,
@@ -2819,11 +2515,6 @@ enum VolumeAnchor {
     Volume,
 }
 
-/// A resolved filesystem destination: the volume it lives on and the
-/// components below that volume's anchor, `.` and `..` already consumed.
-/// `undecidable` marks a shape no static resolution can place — a device
-/// namespace path or a drive-relative one on its own volume — which refuses
-/// every candidate rather than a directory it cannot name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Destination {
     anchor: VolumeAnchor,
@@ -2848,33 +2539,18 @@ impl Destination {
     }
 }
 
-/// The output root as the filesystem sees it, parsed once per platform's
-/// rules (#2204): POSIX separator parsing in `posix`, Windows prefix and
-/// separator parsing in `windows`. Each side holds the literal absolute form
-/// and, when it differs, the form the longest existing prefix canonicalizes
-/// to — `/var` and `/private/var` are the same directory, and a comparison
-/// that knew only one spelling would miss the overlap.
 pub(super) struct OutputRoot {
     posix: Vec<Destination>,
     windows: Vec<Destination>,
 }
 
-/// The prefix a Windows parse strips before the segments: the volume the path
-/// is anchored to, or the marker that the join keeps the base's anchor.
 enum Prefix {
     Disk(char),
     Unc(String, String),
-    /// Rooted at the volume of the path it is joined onto (`\abc`).
     Rooted,
-    /// `\\?\` or `\\.\` without a drive letter or UNC share behind it:
-    /// the device namespace, whose destinations no static comparison places.
     Device,
-    /// `c:rest` with no separator after the colon: relative to the drive's
-    /// own current directory, which a static check cannot know.
     DriveRelative(char),
-    /// Two leading separators with no usable host and share.
     Malformed,
-    /// No prefix: the join keeps the base.
     Join,
 }
 
@@ -2883,9 +2559,6 @@ fn ascii_prefix_insensitive(text: &str, prefix: &str) -> bool {
         && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
-/// `host\share\rest` with both parts nonempty: the normalized UNC anchor and
-/// the rest. Host and share compare case-insensitively, so they normalize
-/// lowercase here.
 fn split_unc(text: &str) -> Option<(Prefix, &str)> {
     let mut parts = text.splitn(3, ['/', '\\']);
     let host = parts.next()?;
@@ -2897,9 +2570,6 @@ fn split_unc(text: &str) -> Option<(Prefix, &str)> {
     Some((Prefix::Unc(host.to_lowercase(), share.to_lowercase()), rest))
 }
 
-/// Parses the Windows prefix of `text` — verbatim drive and UNC forms,
-/// ordinary drive and UNC forms, rooted and drive-relative — returning the
-/// rest of the string with the prefix removed.
 fn windows_prefix(text: &str) -> (Prefix, &str) {
     let separator = |byte: u8| byte == b'/' || byte == b'\\';
     let bytes = text.as_bytes();
@@ -2951,23 +2621,8 @@ fn windows_prefix(text: &str) -> (Prefix, &str) {
     (Prefix::Join, text)
 }
 
-/// Resolution states one id may fork into. A segment of nothing but dots and
-/// spaces keeps both its Windows resolution and its literal reading, so the
-/// states multiply with the segment count; a segment whose doubling would
-/// pass this cap ends the resolution as undecidable — the literal branch the
-/// cap would drop is the only one that can prove an overlap, and a comparison
-/// that cannot place the destination refuses rather than guessing disjoint.
 const RESOLUTION_STATES: usize = 16;
 
-/// Advances one Windows resolution state over a segment: exact `.` and `..`
-/// resolve on every platform, a segment of nothing but dots and spaces
-/// normalizes to one of them once the trailing trim consumes the tail — the
-/// parent when it begins with `..`, the current directory otherwise — and
-/// forks into that resolution reading and the literal one, anything else is a
-/// name — pushed raw, since the comparison normalizes trailing characters.
-/// `None` when the fork would pass [`RESOLUTION_STATES`]: the bounded
-/// comparison cannot establish the destination, so the caller treats the id
-/// as undecidable and refuses (#2204).
 fn advance_windows(states: Vec<Vec<String>>, segment: &str) -> Option<Vec<Vec<String>>> {
     let trimmed = segment.trim_end_matches(['.', ' ']);
     if trimmed.is_empty()
@@ -3006,9 +2661,6 @@ fn advance_windows(states: Vec<Vec<String>>, segment: &str) -> Option<Vec<Vec<St
     Some(advanced)
 }
 
-/// Advances one POSIX resolution state over a segment: only exact `.` and
-/// `..` resolve, every other byte sequence — trailing dots and spaces
-/// included — is a literal name.
 fn advance_posix(state: &mut Vec<String>, segment: &str) {
     if segment.is_empty() || segment == "." {
         return;
@@ -3020,9 +2672,6 @@ fn advance_posix(state: &mut Vec<String>, segment: &str) {
     state.push(segment.into());
 }
 
-/// The destinations `stored` resolves to under a POSIX parse: `/` separates,
-/// a leading one anchors the path at the POSIX root and replaces the output
-/// root, anything else joins below it.
 fn posix_destination(root: &Destination, stored: &str) -> Destination {
     let (mut segments, anchor) = if stored.starts_with('/') {
         (Vec::new(), VolumeAnchor::Posix)
@@ -3035,18 +2684,9 @@ fn posix_destination(root: &Destination, stored: &str) -> Destination {
     Destination::decided(anchor, segments)
 }
 
-/// The destinations `stored` resolves to under a Windows parse — both
-/// separators, the prefix handling of [`windows_prefix`], relative segments
-/// resolved — one per fork the ambiguous segments take, and `None` for the
-/// drive-relative shape provably disjoint from the root's volume. A rooted
-/// id inherits the root form's anchor: joining `\abc` onto `C:\x` yields
-/// `C:\abc`.
 fn windows_destinations(root: &Destination, stored: &str) -> Vec<Destination> {
     let (prefix, text) = windows_prefix(stored);
     if let Prefix::DriveRelative(letter) = prefix {
-        // A drive-relative id resolves against the drive's own current
-        // directory, which no static comparison knows: undecidable where the
-        // root can be that drive, disjoint where it provably is not.
         if root.anchor == VolumeAnchor::Disk(letter) || root.anchor == VolumeAnchor::Volume {
             return vec![Destination::undecidable()];
         }
@@ -3063,9 +2703,6 @@ fn windows_destinations(root: &Destination, stored: &str) -> Vec<Destination> {
             unreachable!()
         }
     };
-    // A provably disjoint volume answers the comparison before any segment
-    // resolution runs, so a state-cap undecidable cannot widen a disjoint
-    // drive into a refusal (#2204).
     if anchors_disjoint(&anchor, &root.anchor) {
         return Vec::new();
     }
@@ -3086,9 +2723,6 @@ fn windows_destinations(root: &Destination, stored: &str) -> Vec<Destination> {
         .collect()
 }
 
-/// The Windows parse of an absolute root path: the prefix names its anchor,
-/// the segments below resolve lexically. Rooted and unanchored forms — a
-/// POSIX path read under Windows rules — sit on the host volume.
 fn windows_root(text: &str) -> Destination {
     let (prefix, rest) = windows_prefix(text);
     let mut segments: Vec<String> = Vec::new();
@@ -3110,7 +2744,6 @@ fn windows_root(text: &str) -> Destination {
     Destination::decided(anchor, segments)
 }
 
-/// The POSIX parse of an absolute root path.
 fn posix_root(text: &str) -> Destination {
     let mut segments: Vec<String> = Vec::new();
     for segment in text.split('/') {
@@ -3119,11 +2752,6 @@ fn posix_root(text: &str) -> Destination {
     Destination::decided(VolumeAnchor::Posix, segments)
 }
 
-/// The real forms of `output_root`: the absolute literal spelling and the
-/// spelling the longest existing prefix canonicalizes to with the missing
-/// tail rejoined — the same directory either way once the filesystem
-/// resolves it. Canonicalization failure of the whole chain keeps the
-/// literal form, which is correct for the fresh paths a new home carries.
 fn real_root_forms(output_root: &Path) -> Vec<PathBuf> {
     let absolute = std::env::current_dir()
         .map(|cwd| cwd.join(output_root))
@@ -3157,11 +2785,6 @@ fn real_root_forms(output_root: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// The output root's destinations per platform parse. Components are strings
-/// because resolution and comparison are textual; a non-UTF-8 component
-/// compares by its lossy form, which can only widen a refusal. Resolving the
-/// root probes the filesystem, so the admission only runs it outside every
-/// write lock, once the legacy index proves a comparison is needed (#2204).
 pub(super) fn output_root_destinations(output_root: &Path) -> OutputRoot {
     #[cfg(feature = "testing")]
     testing::resolution(output_root);
@@ -3183,11 +2806,6 @@ pub(super) fn output_root_destinations(output_root: &Path) -> OutputRoot {
     OutputRoot { posix, windows }
 }
 
-/// Whether two anchors provably never name the same volume: the POSIX root
-/// against anything the Windows parse produces, two drive letters, or two
-/// UNC shares. Everything else stays undecided — `Volume` can be any letter,
-/// and a UNC share can alias a drive — so the segments decide, and where the
-/// segments cannot (a UNC path against a non-UNC root) the branch refuses.
 fn anchors_disjoint(one: &VolumeAnchor, other: &VolumeAnchor) -> bool {
     match (one, other) {
         (VolumeAnchor::Posix, anchor) | (anchor, VolumeAnchor::Posix) => {
@@ -3201,14 +2819,6 @@ fn anchors_disjoint(one: &VolumeAnchor, other: &VolumeAnchor) -> bool {
     }
 }
 
-/// Whether one resolved branch overlaps the candidate's output directory:
-/// the candidate's directory is the root form with the candidate appended,
-/// so a positional walk over the shorter side decides — equality or one side
-/// a prefix of the other is an overlap, any divergence within the walk is
-/// disjoint. Segments compare under the union of the identity rules a
-/// supported filesystem applies. A mixed UNC/non-UNC pair can never prove
-/// its segments align on one volume — the share can alias the drive — so it
-/// refuses without the walk.
 fn branch_overlaps_candidate(branch: &Destination, root: &Destination, candidate: &str) -> bool {
     if branch.undecidable {
         return true;
@@ -3234,17 +2844,6 @@ fn branch_overlaps_candidate(branch: &Destination, root: &Destination, candidate
     true
 }
 
-/// Whether a stored Session id can share its output directory with a newly
-/// admitted id, judged on the resolved destinations (#2204): the id parses
-/// under both platforms' rules, each parse against the root forms of its own
-/// platform, and any branch whose destination equals or contains the
-/// candidate's directory — or whose destination no static resolution can
-/// place — refuses. An id resolving onto the output root or one of its
-/// ancestors overlaps every candidate, so it refuses them all until its row
-/// is deleted; that is the isolation the refusal protects, not a false
-/// positive. Both rule sets apply wherever the store runs, so a store moving
-/// between platforms keeps its isolation: refusing too much is safe, missing
-/// a collision is not.
 pub(super) fn shares_output_directory(root: &OutputRoot, stored: &str, candidate: &str) -> bool {
     for form in &root.posix {
         let branch = posix_destination(form, stored);
@@ -3262,10 +2861,6 @@ pub(super) fn shares_output_directory(root: &OutputRoot, stored: &str, candidate
     false
 }
 
-/// Inserts a Session record after the admission check. Returns `true` when
-/// `output_root` was `None` and the legacy index is not empty: nothing was
-/// inserted, and the caller must resolve the output root outside the write
-/// lock and run the insertion again with `Some` (#2204).
 fn create_session(
     connection: &Connection,
     output_root: Option<&OutputRoot>,
@@ -3303,9 +2898,6 @@ fn create_session(
     super::catalog::create(connection, session)?;
     Ok(false)
 }
-/// The creation origin a stored value names. The column's `CHECK` and the
-/// format gate keep any other text out; reaching this error means the store
-/// was written around them, so it is reported rather than mapped to a value.
 pub(super) fn origin_from_stored(text: &str) -> Result<SessionOrigin> {
     SessionOrigin::from_stored(text)
         .ok_or_else(|| error(format!("Session origin {text:?} is not a stored origin")))
@@ -3335,7 +2927,6 @@ fn writer_operation<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
         )))
     })
 }
-/// Writes each Session's prepared content rows, then its batches.
 fn transaction<'a>(
     connection: &mut Connection,
     path: &std::path::Path,
@@ -3431,9 +3022,6 @@ impl Row {
         }
     }
 }
-/// Whether a row of `kind` is written as an output row: several deltas of one
-/// request share one stored row, so their text candidates carry the tail of the
-/// deltas before them rather than only their own body.
 pub(super) fn output_row(kind: &str) -> bool {
     matches!(kind, "step/text" | "step/thinking")
 }
@@ -3541,8 +3129,6 @@ pub(super) fn insert_timeline_event_row(
     Ok(())
 }
 
-/// Inserts one imported `StoredEvent` into `timeline_events` with all v62
-/// structured columns populated (for offline importers such as `dim-migration`).
 pub fn insert_imported_event(
     connection: &Connection,
     session: &str,
@@ -3652,7 +3238,6 @@ fn flush_output(
     Ok(())
 }
 
-/// Writes `batch`, with `lists` the prepared lists of each of its records.
 fn write_batch(
     connection: &Connection,
     batch: &TimelineBatch,
@@ -3850,10 +3435,6 @@ fn write_batch(
             if let Some(output) = outputs.get_mut(&data.branch) {
                 flush_output(connection, &batch.key.session_id, &data.branch, output)?;
             }
-            // A move is not activity: the catalog takes the new line's own
-            // latest activity in this transaction, so an idle move never
-            // leaves the catalog recent by the line it left (design §14,
-            // §15). One indexed read of that line; no scan of the history.
             super::catalog::refresh_activity(connection, &batch.key.session_id, &data.branch)?;
         }
     }
@@ -3868,25 +3449,20 @@ fn write_batch(
             sql_sequence(sequence)?
         ])
         .map_err(error)?;
-    if batch.key.branch_id == default {
-        // The batch's own activity, newest first: a housekeeping batch does
-        // not touch the stored activity time (issue #1099).
-        if let Some(last) = batch
+    if batch.key.branch_id == default
+        && let Some(last) = batch
             .events
             .iter()
             .rev()
             .find(|record| super::catalog::activity(&record.event.kind))
-        {
-            connection
-                .execute(
-                    "UPDATE session_catalog SET updated_at_ms=?2 WHERE session_id=?1",
-                    params![batch.key.session_id, sql_sequence(last.event.create_at)?],
-                )
-                .map_err(error)?;
-        }
+    {
+        connection
+            .execute(
+                "UPDATE session_catalog SET updated_at_ms=?2 WHERE session_id=?1",
+                params![batch.key.session_id, sql_sequence(last.event.create_at)?],
+            )
+            .map_err(error)?;
     }
-    // The preview comes from the root, the line that holds the Session's first
-    // words, whatever line the conversation moved to (session catalog §3.3).
     if batch.key.branch_id == ROOT_BRANCH_ID
         && batch.events.first().is_some_and(|record| record.event.sequence <= 256)
         && batch.events.iter().any(|record| {
@@ -3928,12 +3504,10 @@ fn insert_event(
     )?;
     Ok(body.len())
 }
-/// A stored row whose records are decoded in order, across connection holds.
 struct Fetched {
     first: u64,
     last: u64,
     kind: String,
-    /// Records not decoded yet.
     wires: VecDeque<WireEvent>,
     records: Vec<StoredEvent>,
 }
@@ -3973,13 +3547,11 @@ impl Fetched {
         })
     }
 }
-/// The rows of one query, decoded in sequence order with one `Reader`.
 struct Rows {
     fetched: VecDeque<Fetched>,
     decoded: Vec<Fetched>,
 }
 impl Rows {
-    /// The rows of `key` that hold a sequence of `range`.
     fn fetch(
         connection: &Connection,
         key: &TimelineKey,
@@ -4015,8 +3587,6 @@ impl Rows {
             decoded: vec![],
         })
     }
-    /// Decodes rows in order: `true` once every row is decoded, `false`
-    /// when this hold ran out of node loads.
     fn advance(
         &mut self,
         connection: &Connection,
@@ -4046,9 +3616,6 @@ impl Rows {
         }
         Ok(true)
     }
-    /// The decoded records within `range`, after the row checks of a range
-    /// read; `boundary` also requires `range` to end on a batch boundary
-    /// and, after the first sequence, to have no gap.
     fn records(&mut self, range: &RangeInclusive<u64>, boundary: bool) -> Result<Vec<StoredEvent>> {
         let mut records = vec![];
         for row in std::mem::take(&mut self.decoded) {
@@ -4084,11 +3651,6 @@ impl Rows {
         Ok(records)
     }
 }
-/// Runs `step` with `reader` in read-connection holds until it returns `true`;
-/// each hold is one `run_read` and allows `reader` at most
-/// `NODE_LOADS_PER_HOLD` node loads (§7.2 of the request storage design), so a
-/// waiting writer gets its own connection between them. `state` carries the
-/// work across holds.
 async fn holds<S: Send + 'static>(
     db: &Arc<SqliteStorage>,
     reader: &mut Reader,
@@ -4113,7 +3675,6 @@ async fn holds<S: Send + 'static>(
         }
     }
 }
-/// The records of `key` in `range`, decoded with `reader`.
 pub(super) async fn read_range(
     db: &Arc<SqliteStorage>,
     reader: &mut Reader,
@@ -4143,24 +3704,6 @@ pub(super) async fn read_range(
 }
 
 impl SqliteTimelineStore {
-    /// The prepare step of `session.fork`
-    /// ([S5c §6.3](../../../../docs/design/appserver/session-deletion-and-fork.md#63-what-a-fork-copies)):
-    /// `fork` gets the source's `SessionConfig` text and owner, the source's
-    /// `main` through `at` with the content rows its events reference and the
-    /// snapshots anchored on them, a directory without events for every branch
-    /// `main` created by then, and an owner row for every Session file and
-    /// every output path the source owns (ADR 013 D4). Opening the fork ends the
-    /// copied lines that were still open at the cut. Rows are copied as stored,
-    /// except grants: a fork is a new Session and does not inherit them. A source
-    /// whose delete committed first is `Closed`. The runtime validates the copy
-    /// when it builds the fork.
-    ///
-    /// The events at or before `at` never change, so their references and the
-    /// content closure are read in bounded holds on read connections first.
-    /// The copy then writes bounded transactions on its own connection and
-    /// ends with the fork's session row: only that last transaction makes the
-    /// fork visible, and the writer's commits and publications run between
-    /// the others.
     pub async fn fork_session(
         &self,
         source: &str,
@@ -4192,9 +3735,6 @@ impl SqliteTimelineStore {
             })
             .await;
         if copied.is_ok() {
-            // A fork's default branch is its root: the cache starts the fork
-            // there, and forgets the source's entry nothing reads again (design
-            // §5, §13).
             self.db
                 .defaults
                 .lock()
@@ -4204,8 +3744,6 @@ impl SqliteTimelineStore {
         copied
     }
 
-    /// The source record's configuration text, so a caller can copy it into
-    /// another record without re-serializing the bytes.
     pub async fn session_config_text(&self, session_id: &str) -> Result<Option<String>> {
         let session = session_id.to_owned();
         self.db
@@ -4222,13 +3760,6 @@ impl SqliteTimelineStore {
             .await
     }
 
-    /// The `session.delete` row step ([S5c §3.2](../../../../docs/design/appserver/session-deletion-and-fork.md#32-sequence)).
-    /// One transaction removes what makes the Session visible — its file and
-    /// output owners, grants, title, catalog, owner and session rows and its
-    /// branch directories — then its events, snapshots and content go in
-    /// bounded transactions, so the writer's commits and publications run
-    /// between them. An interruption after the first transaction leaves
-    /// unreachable rows of the id; repeating the delete removes them.
     async fn delete_session_rows(&self, session_id: &str) -> Result<()> {
         let session = session_id.to_owned();
         let released = self
@@ -4248,14 +3779,10 @@ impl SqliteTimelineStore {
     }
 }
 
-/// Rows each copy transaction holds: enough to keep its commit short while
-/// the number of commits stays small (#599).
 const COPY_EVENTS: u64 = 256;
 const COPY_SNAPSHOTS: u64 = 256;
 const COPY_CONTENT: usize = 1024;
 
-/// Runs `step` in one write transaction and lets the writer take SQLite's
-/// write lock before the next one.
 fn chunk<T>(connection: &mut Connection, step: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     chunk_with_yield(connection, true, step)
 }
@@ -4276,13 +3803,6 @@ fn chunk_with_yield<T>(
     Ok(value)
 }
 
-/// Runs `step` with the admission's two phases (#2204): the first
-/// transaction passes no output root, and when the legacy index is not empty
-/// the transaction rolls back unwritten, the root resolves outside the write
-/// transaction — this connection is the copy's own, so the resolution runs on
-/// its blocking thread — and `resolved` keeps it for every later recheck of
-/// the copy. A step that reports the need for a root after it was resolved
-/// never wrote its transaction, so rolling it back loses nothing.
 fn admission_chunk<T>(
     connection: &mut Connection,
     output_root: &Path,
@@ -4309,18 +3829,6 @@ fn admission_chunk<T>(
     }
 }
 
-/// Copies a fork's rows in bounded transactions; the final transaction
-/// inserts the session row, so an interrupted copy leaves no Session.
-///
-/// A fork id that names a stored Session — byte-identical or only by case —
-/// is refused inside the first chunk transaction, before its first write
-/// (#2204): the refusal rolls that transaction back, so it writes nothing and
-/// no cleanup runs — a cleanup would only ever run against rows the copy
-/// itself committed, and that transaction is the copy's only failure point
-/// ahead of its first commit. The cleanup of a copy refused later drops the
-/// id's rows only while no Session of that exact id exists; one another
-/// connection committed during the copy keeps the cleanup from deleting its
-/// rows.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per piece of the copy"
@@ -4364,20 +3872,6 @@ fn copy_fork(
     copied
 }
 
-/// Rejects `candidate` when a stored Session id collides with it: equals it
-/// under the case-insensitive collation or shares its output directory under
-/// a supported filesystem's identity rules. Byte-identical keeps the
-/// duplicate's Storage error even when a case variant or a directory-shape
-/// collision is stored beside it (#2204); a case-only variant and a
-/// directory-shape collision are InvalidInput.
-///
-/// The directory comparison judges the legacy rows of the covering partial
-/// index against `output_root`, resolved before the call because resolving
-/// the root probes the filesystem and must never run inside a write
-/// transaction. With `output_root` `None` only the indexed lookups run: an
-/// empty index clears the candidate with no filesystem access at all, and a
-/// nonempty one returns `true` — undecided — so the caller rolls back, resolves
-/// the root outside the write lock, and runs the authoritative check again.
 fn reject_conflicting_id(
     connection: &Connection,
     output_root: Option<&OutputRoot>,
@@ -4409,9 +3903,6 @@ fn reject_conflicting_id(
     Ok(false)
 }
 
-/// Copies the rows; `committed` flips the moment the first chunk transaction
-/// commits, so the caller can tell rows it may clean up apart from a refusal
-/// that rolled back before the first write.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per piece of the copy plus its commit report"
@@ -4428,25 +3919,15 @@ fn copy_fork_rows(
     committed: &Cell<bool>,
 ) -> Result<()> {
     let cut = sql_sequence(at)?;
-    // Intermediate chunks need no sync of their own: the final transaction
-    // runs with `synchronous=FULL` and its fsync covers every earlier frame.
     connection
         .pragma_update(None, "synchronous", "NORMAL")
         .map_err(error)?;
     let mut resolved = None;
     let mut branches = Vec::new();
     admission_chunk(connection, output_root, &mut resolved, |tx, root| {
-        // The first conflict check shares this transaction's write lock with
-        // the copy's first writes: a conflicting Session committed before the
-        // transaction started is seen here, and none can commit before the
-        // writes once the lock is held (#2204). A refusal rolls the chunk
-        // back, so the copy writes nothing.
         if reject_conflicting_id(tx, root, fork)? {
             return Ok(((), true));
         }
-        // A source that lost its root row has nothing to fork. Failing here,
-        // before this chunk commits, leaves no fork behind: a retained source is
-        // a storage error, and a deleted one is `Closed`.
         let (stored, rooted): (bool, bool) = tx
             .prepare(
                 "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE session_id=?1), \
@@ -4601,14 +4082,9 @@ fn copy_fork_rows(
         .pragma_update(None, "synchronous", "FULL")
         .map_err(error)?;
     admission_chunk(connection, output_root, &mut resolved, |tx, root| {
-        // The first chunk's check covered the copy's start; this re-check
-        // closes the race against an insertion committed while the chunks
-        // copied (#2204).
         if reject_conflicting_id(tx, root, fork)? {
             return Ok(((), true));
         }
-        // A fork is a new Session of the client that forked it, never its
-        // source's origin (session classification §3.2).
         tx.execute(
             "INSERT INTO agent_sessions (session_id, config, created_at_ms, origin) \
              VALUES (?1, ?2, ?3, ?4)",
@@ -4645,9 +4121,6 @@ fn copy_fork_rows(
             )
             .map_err(error)?;
         }
-        // The fork's own fact follows the copied facts in the transaction
-        // that makes the fork visible, so F never exists without it (fork
-        // §6.5). A fork at 0 copies nothing and starts like a new Session.
         if at > 0 {
             let forked = StoredEvent {
                 event: Arc::new(AgentEvent {
@@ -4685,13 +4158,10 @@ fn copy_fork_rows(
         super::catalog::initialize_session_catalog(tx, fork)?;
         files::share(tx, source, fork).map_err(error)?;
         files::share_output(tx, source, fork).map_err(error)?;
-        // A fork is a new Session and does not inherit grants (ADR 012 D1).
         Ok(((), false))
     })
 }
 
-/// The rows that make a Session visible: its file and output owners, grants,
-/// title, catalog, owner and session rows and its branch directories.
 fn drop_visible_rows(tx: &Connection, session: &str) -> Result<usize> {
     let released = files::release(tx, session).map_err(error)?;
     tx.execute(
@@ -4719,11 +4189,6 @@ fn drop_visible_rows(tx: &Connection, session: &str) -> Result<usize> {
     Ok(released)
 }
 
-/// The large Timeline tables of a Session, in bounded transactions. `owned`
-/// gates each transaction together with its delete: a copy cleanup passes a
-/// check that the id still names no stored Session, so rows another
-/// connection commits under the id are never deleted; a delete passes no
-/// gate.
 fn drop_timeline_rows(
     connection: &mut Connection,
     session: &str,
@@ -4769,15 +4234,11 @@ fn drop_timeline_rows(
     Ok(Some(()))
 }
 
-/// Removes what makes a Session visible in one transaction, then its large
-/// Timeline tables in bounded transactions.
 fn drop_session(connection: &mut Connection, session: &str) -> Result<usize> {
     connection
         .pragma_update(None, "synchronous", "FULL")
         .map_err(error)?;
     let released = chunk(connection, |tx| drop_visible_rows(tx, session))?;
-    // The Session is invisible now; a lost delete chunk only leaves
-    // unreachable rows for a retry.
     connection
         .pragma_update(None, "synchronous", "NORMAL")
         .map_err(error)?;
@@ -4785,14 +4246,6 @@ fn drop_session(connection: &mut Connection, session: &str) -> Result<usize> {
     Ok(released)
 }
 
-/// The rows a failed fork copy committed, best effort. Every delete shares
-/// its transaction with a check that the id still names no stored Session:
-/// the copy is the only writer that ever wrote rows of the id without its
-/// session row, so while that check holds the rows are provably the copy's
-/// own. Once another connection has committed a Session of the id the rows
-/// can no longer be told apart, so nothing more is deleted and the copy's
-/// rows stay as unreachable rows of the id (#2204). Returns false when such
-/// a Session stopped the cleanup.
 fn drop_fork_rows(connection: &mut Connection, fork: &str) -> Result<bool> {
     let unclaimed = |connection: &Connection, id: &str| -> Result<bool> {
         connection
@@ -4821,9 +4274,6 @@ fn drop_fork_rows(connection: &mut Connection, fork: &str) -> Result<bool> {
     Ok(drop_timeline_rows(connection, fork, |tx| unclaimed(tx, fork))?.is_some())
 }
 
-/// The content rows the events of `source`'s `main` through `at` reference,
-/// paired with each edge's expected kind, parsed in bounded holds on read
-/// connections.
 async fn fork_references(
     db: &Arc<SqliteStorage>,
     source: &str,
@@ -4890,8 +4340,6 @@ async fn fork_references(
     Ok((references, arrays))
 }
 
-/// The content rows the references reach through node parents and node
-/// `response_output` links, read in one statement on a read connection.
 async fn content_closure(
     db: &Arc<SqliteStorage>,
     source: &str,
@@ -4964,8 +4412,6 @@ impl TimelineStore for SqliteTimelineStore {
     }
     fn rollback_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            // The release command drains the writer's queued batches of the
-            // Session first; the rows then go in bounded transactions (#599).
             self.release_session(session_id).await?;
             self.delete_session_rows(session_id).await?;
             let session = session_id.to_owned();

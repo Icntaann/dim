@@ -2,8 +2,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
 
-/// Returns the launch directory and its counterparts in non-bare Git worktrees.
-/// Outside a worktree, or if discovery fails or takes over two seconds, the set is empty.
 pub async fn repository_workspaces(workspace: &str) -> Vec<String> {
     tokio::time::timeout(Duration::from_secs(2), async {
         let cwd = tokio::fs::canonicalize(workspace).await.ok()?;

@@ -21,31 +21,19 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// What InputQueue writes for an input it decided on.
 #[derive(Debug, Clone)]
 enum Decision {
     Apply(String, InputMode),
     Delete(String, Option<InputMessageData>),
 }
-/// InputQueue's answer to one `input/withdraw`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum Withdrawal {
-    /// The input was held: `input/deleted` at this sequence, never applied.
     Deleted { sequence: u64 },
-    /// Unknown, already applied or already deleted: nothing was written.
     NotHeld,
 }
 
 type WithdrawalAnswer = (Withdrawal, Option<Arc<AgentEvent>>);
-/// A committed withdrawal, and what a Steer candidate wrote beside it.
-///
-/// The withdrawal's own fields stay at the top level, as [`Withdrawal`]
-/// answers them, so a caller that reads `status` reads the same reply with or
-/// without a candidate. Only a candidate that wrote a replacement adds
-/// `replacement` and `warnings`; a plain withdrawal, and a candidate the
-/// queue did not hold, write exactly what a plain withdrawal wrote before the
-/// checks moved into the owner.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WithdrawalOutcome {
@@ -53,35 +41,41 @@ pub struct WithdrawalOutcome {
     pub withdrawal: Withdrawal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement: Option<Arc<AgentEvent>>,
-    /// What the submit checks raised for the replacement this call wrote.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<SubmitWarning>,
 }
 
-/// One committed input until Loop consumes it.
 struct Entry {
     id: String,
     kind: EntryKind,
 }
 enum EntryKind {
-    /// An input this queue releases by its mode.
     Input { mode: InputMode, released: bool },
-    /// Held for the turn it names, never released or counted.
     Handover { turn_id: String },
 }
-/// What InputQueue derives from the events it consumes.
+#[derive(Default)]
+enum TurnSlot {
+    #[default]
+    Idle,
+    Starting,
+    Open(String),
+}
+
+impl TurnSlot {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    fn is_open_id(&self, turn_id: &str) -> bool {
+        matches!(self, Self::Open(open) if open == turn_id)
+    }
+}
+
 #[derive(Default)]
 struct QueueState {
     entries: Vec<Entry>,
     queued: usize,
-    /// The open turn's id, between a dispatched `turn/start` and its
-    /// `turn/end`.
-    turn: Option<String>,
-    /// An input released while no turn ran is about to start one: until
-    /// its `turn/start`, queue inputs wait as if the turn ran. A
-    /// `stop/interrupt` ends the wait, since inputs applied before it no
-    /// longer start a turn.
-    starting: bool,
+    turn: TurnSlot,
 }
 impl QueueState {
     fn step(&mut self, event: &AgentEvent) -> Vec<Decision> {
@@ -94,12 +88,13 @@ impl QueueState {
                     .map(|handover| handover.turn_id.as_str()),
             ),
             EventKind::TurnStart(data) => {
-                self.turn = Some(data.turn_id.clone());
-                self.starting = false;
+                self.turn = TurnSlot::Open(data.turn_id.clone());
                 Vec::new()
             }
             EventKind::StopInterrupt(_) => {
-                self.starting = false;
+                if matches!(self.turn, TurnSlot::Starting) {
+                    self.turn = TurnSlot::Idle;
+                }
                 Vec::new()
             }
             EventKind::TurnEnd(data) => self.end_turn(&data.turn_id),
@@ -120,7 +115,7 @@ impl QueueState {
     }
     fn input(&mut self, id: &str, mode: InputMode, handover: Option<&str>) -> Vec<Decision> {
         if let Some(turn_id) = handover {
-            if self.turn.as_deref() != Some(turn_id) {
+            if !self.turn.is_open_id(turn_id) {
                 return vec![Decision::Delete(id.to_owned(), None)];
             }
             self.entries.push(Entry {
@@ -149,12 +144,12 @@ impl QueueState {
             ) && entry.id != id
         });
         match mode {
-            InputMode::Queue if self.turn.is_some() || self.starting || held_queue => Vec::new(),
+            InputMode::Queue if !self.turn.is_idle() || held_queue => Vec::new(),
             _ => self.release(id),
         }
     }
     fn end_turn(&mut self, turn: &str) -> Vec<Decision> {
-        self.turn = None;
+        self.turn = TurnSlot::Idle;
         let mut decisions = Vec::new();
         self.entries.retain(|entry| {
             let ended = matches!(&entry.kind, EntryKind::Handover { turn_id } if turn_id == turn);
@@ -189,8 +184,6 @@ impl QueueState {
             None => Vec::new(),
         }
     }
-    /// Releases one input. One that drives a turn while none runs makes a
-    /// turn about to start.
     fn release(&mut self, id: &str) -> Vec<Decision> {
         let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) else {
             return Vec::new();
@@ -200,13 +193,12 @@ impl QueueState {
         };
         *released = true;
         let mode = *mode;
-        if self.turn.is_none() && mode != InputMode::Append {
-            self.starting = true;
+        if self.turn.is_idle() && mode != InputMode::Append {
+            self.turn = TurnSlot::Starting;
         }
         vec![Decision::Apply(entry.id.clone(), mode)]
     }
 }
-/// What one `inputQueue.pending` call asks.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PendingRequest {
@@ -215,36 +207,21 @@ pub struct PendingRequest {
     pub published_cutoff: Option<u64>,
 }
 
-/// Whether the queue still held the input at the cutoff.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingReply {
     pub pending: bool,
 }
 
-/// Consumes `input/message` and decides by its mode when Loop may consume
-/// it, writing `input/applied` with the mode then: steer and append inputs
-/// at once; a queue input when no turn runs or is about to start,
-/// otherwise after the turn ends, one per turn. A handover input is never
-/// released: it waits for the turn it names and is deleted when that turn
-/// ends, or on arrival when no such turn is open. Knows of turns only
-/// through `turn/start`, `turn/end` and `stop/interrupt`; Loop decides how
-/// to consume what is applied. Consumes `input/withdraw` in order and
-/// writes `input/deleted` for an input it still holds unapplied.
 pub struct InputQueue {
     state: Mutex<QueueState>,
     observable: Arc<StateCell<InputSnapshot>>,
     pending_snapshot: Mutex<Option<(u64, usize)>>,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
-    /// Answers to `input/withdraw` commands by their sequence, until the
-    /// withdrawal that wrote each one collects it.
     answers: Mutex<HashMap<u64, Option<(u64, WithdrawalAnswer)>>>,
     answered: tokio::sync::Notify,
-    /// Ends waits when this generation unloads.
     lifecycle: CancellationToken,
-    /// This Session's scope: a Steer candidate runs the Session's submit
-    /// checks by name, the same ones a submission meets.
     scope: Arc<dim_agent_runtime::SessionScope>,
 }
 
@@ -261,10 +238,6 @@ impl Drop for WithdrawalWaiter<'_> {
 
 #[rutis::service]
 impl InputQueue {
-    /// Withdraws a held input, optionally replacing it with a Steer candidate.
-    /// The candidate runs the Session's submit checks here, through
-    /// `submitChecksFace` by name: a part that reaches this operation directly
-    /// gets the same checks a submission does, so no caller can skip them.
     pub async fn withdraw(&self, command: InputWithdrawData) -> Result<WithdrawalOutcome> {
         self.withdraw_outcome(command).await
     }
@@ -324,11 +297,6 @@ impl InputQueue {
         }
         Ok(())
     }
-    /// Whether `input_id` is still pending: held by this queue and neither
-    /// consumed nor deleted (session-access §2). An id this queue does not
-    /// hold is not pending. The answer is this queue's state at
-    /// `publishedCutoff`, or at the published head this call captures, after
-    /// dispatch has consumed through that head.
     pub async fn pending(&self, request: PendingRequest) -> Result<PendingReply> {
         if request.input_id.is_empty() {
             return Err(AgentError::InvalidInput("inputId must not be empty".into()));
@@ -347,8 +315,6 @@ impl InputQueue {
         Ok(PendingReply { pending })
     }
 
-    /// Waits until dispatch consumed through `through`; a close or failure
-    /// answers what dispatch reached, as the holder's own read does.
     async fn wait_dispatched(&self, through: u64) -> Result<()> {
         let short = || {
             self.dispatcher
@@ -370,15 +336,6 @@ impl InputQueue {
         }
     }
 
-    /// Withdraws an input by its `input_id` and replies with this queue's
-    /// decision for the command. Only an accepted withdrawal adopts its
-    /// optional Steer candidate, atomically with the deletion.
-    /// A Steer result is committed; callers confirm publication before exposing a receipt.
-    /// Plain withdrawals wait for publication here.
-    ///
-    /// A Steer candidate runs the Session's submit checks here, through
-    /// `submitChecksFace` by name: a part that reaches this operation directly
-    /// gets the same checks a submission does, so no caller can skip them.
     async fn withdraw_outcome(&self, mut request: InputWithdrawData) -> Result<WithdrawalOutcome> {
         let mut warnings = Vec::new();
         if let Some(steer) = request.steer.as_mut() {
@@ -418,8 +375,6 @@ impl InputQueue {
             }
         }
         let (withdrawal, replacement) = self.withdraw_commit(request).await?;
-        // The warnings describe the replacement this call wrote, so a reply
-        // that wrote none carries neither (A.4, Hooks A.6.2).
         let warnings = if replacement.is_some() {
             warnings
         } else {
@@ -576,9 +531,6 @@ impl DynPlugin for InputQueuePlugin {
                 )
                 .await?;
             ctx.provide_at(self.state.clone(), queue.observable.clone())?;
-            // The same face in the instance this copy runs in: the exposer
-            // serves a service type there as its name, which a `lineCall`
-            // reaches.
             ctx.provide_at(
                 rutis::host::Key::<InputQueue>::of().instance(rutis::host::CtxHost::instance(ctx)),
                 queue.clone(),
@@ -589,19 +541,13 @@ impl DynPlugin for InputQueuePlugin {
     }
 }
 
-/// The Session method namespace InputQueue provides through `sessionMethods`.
 pub const INPUT_METHODS: &str = "session.input";
 
-/// The operator-input entry that asks the submit checks (Hooks A.6.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SubmitEntry {
-    /// Rpc `session.submit`.
     Submit,
-    /// Rpc `session.branch_create`, whose prompt becomes the branch's first
-    /// input.
     Branch,
-    /// `session.input.withdraw` with `steer`.
     Steer,
 }
 impl SubmitEntry {
@@ -614,63 +560,44 @@ impl SubmitEntry {
     }
 }
 
-/// The input an entry is about to write, as its checks see it (Hooks A.6.2).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubmitCheckRequest {
     pub entry: SubmitEntry,
     pub branch_id: String,
-    /// The operator's own content; `session.branch_create` passes the prompt.
     pub user: Option<UserInput>,
     pub mode: InputMode,
 }
 
-/// What one check decided for the input (Hooks A.6.2).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SubmitCheckReply {
-    /// The input may be written; these contexts go after the operator's own
-    /// content, in name order. `warnings` are for the caller to show, never
-    /// for the model: work the check did not do, which is not a block.
     Proceed {
         blocks: Vec<String>,
         warnings: Vec<String>,
     },
-    /// The input must not be written; the message is the caller's error.
-    Block { message: String },
+    Block {
+        message: String,
+    },
 }
 
-/// What the table decided for the input (Hooks A.6.2): every check that ran,
-/// combined in name order. A block ends the table's work and carries neither
-/// blocks nor warnings.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SubmitDecision {
-    /// The input may be written.
     Proceed {
         blocks: Vec<String>,
         warnings: Vec<SubmitWarning>,
     },
-    /// The input must not be written; the message is the caller's error.
-    Block { message: String },
+    Block {
+        message: String,
+    },
 }
 
-/// The check-only face of [`SubmitChecks`], the name `submitChecksFace` a
-/// branch resolves: it exposes `check` and no `register`, so reaching it by
-/// name cannot add a check. The registry itself stays a Session part's own
-/// table.
 #[derive(Clone)]
 pub struct SubmitChecksFace(Arc<SubmitChecks>);
 
 #[rutis::service(name = "submitChecksFace")]
 impl SubmitChecksFace {
-    /// Runs every registered check for `request` and answers its decision.
-    ///
-    /// The token the checks receive is cancelled when this future is dropped,
-    /// so a check ends with the call that asked for it. A caller that
-    /// disconnects cancels nothing (session-boundary A.1) and the check runs to
-    /// completion; an interruption of the entry's own call drops this call and
-    /// ends the check, and nothing is written (Hooks A.6.2).
     pub async fn check(
         &self,
         request: SubmitCheckRequest,
@@ -684,8 +611,6 @@ impl SubmitChecksFace {
     }
 }
 
-/// A check of operator input, registered with [`SubmitChecks`] by the part
-/// that answers it. An error is no opinion and counts as proceed.
 pub trait CheckSubmission: Send + Sync + 'static {
     fn check(
         &self,
@@ -694,22 +619,14 @@ pub trait CheckSubmission: Send + Sync + 'static {
     ) -> HostFuture<'_, SubmitCheckReply>;
 }
 
-/// The entry's own call was interrupted; the input must not be written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckInterrupted;
 
-/// The Session table of submit checks (Hooks A.6.2), provided by InputQueue's
-/// Session part. Session parts register checks with it while they run, and
-/// the operator-input entries call them before writing anything. No check is
-/// registered unless a part registers one, and then the entries write
-/// unchecked.
 #[derive(Clone, Default)]
 pub struct SubmitChecks {
     checks: Arc<Registrations<Arc<dyn CheckSubmission>>>,
 }
 impl SubmitChecks {
-    /// Registers `check` under `name` on behalf of the part that owns `ctx`,
-    /// until that part unloads. A second check of the same name fails.
     pub fn register(
         &self,
         ctx: &Ctx,
@@ -719,10 +636,6 @@ impl SubmitChecks {
         self.checks.register(ctx, name, check).map(|_| ())
     }
 
-    /// Calls each registered check in name order. The first block in name
-    /// order is the answer; otherwise every check's blocks and warnings are
-    /// returned in name order. `Err` means the entry's own call was
-    /// interrupted while a check ran, and nothing may be written.
     pub async fn check(
         &self,
         request: &SubmitCheckRequest,
@@ -744,9 +657,6 @@ impl SubmitChecks {
                     warnings: raised,
                 }) => {
                     for block in added {
-                        // A context lands after the operator's own content, so
-                        // index 1 is the first place one may go; anything else
-                        // would be read as the operator's words (A.6.2).
                         if !markup::runtime_context(1, &block) {
                             tracing::warn!(
                                 check = %registration.name,
@@ -775,15 +685,6 @@ impl SubmitChecks {
     }
 }
 
-/// Appends the checks' contexts after the operator's own content (Hooks
-/// A.6.2); an input without operator content takes none. A context placed
-/// there would be the input's first block, which every reader takes for the
-/// operator's words.
-///
-/// Each block must be one runtime marker element
-/// (`dim_agent_types::markup::runtime_context`), which is the producer's
-/// precondition: a block that is not one is dropped with a diagnostic instead
-/// of appended, because both readers would take it for the operator's words.
 pub fn append_blocks(user: &mut Option<UserInput>, blocks: Vec<String>) {
     let Some(user) = user.as_mut().filter(|user| user.has_operator_content()) else {
         if !blocks.is_empty() {
@@ -792,9 +693,6 @@ pub fn append_blocks(user: &mut Option<UserInput>, blocks: Vec<String>) {
         return;
     };
     for text in blocks {
-        // The submit-check table decides this drop for every in-tree entry;
-        // the gate here guards a caller that appends blocks without going
-        // through the table.
         if !markup::runtime_context(user.content.len(), &text) {
             tracing::warn!("submit check context dropped: it is not a runtime marker element");
             continue;
@@ -806,22 +704,18 @@ pub fn append_blocks(user: &mut Option<UserInput>, blocks: Vec<String>) {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WithdrawParams {
-    /// Read by Rpc to route the call; the provider already serves this Session.
     #[serde(rename = "sessionId")]
     _session_id: String,
     branch_id: String,
     input_id: String,
     #[serde(default)]
     reason: Option<String>,
-    /// Replacement content adopted only when withdrawal is accepted.
     #[serde(default)]
     steer: Option<UserInput>,
     #[serde(default, deserialize_with = "crate::host::optional_non_null")]
     steer_sequence: Option<u64>,
 }
 
-/// Serves `session.input.withdraw` for every branch of its Session through
-/// the branch's InputQueue, so Rpc names no owning service.
 pub struct InputMethodsPlugin {
     session: rutis::host::InstanceId,
     tree: Key<TimelineTree>,
@@ -860,10 +754,6 @@ impl DynPlugin for InputMethodsPlugin {
             let files = self.files.as_ref().and_then(|key| ctx.get_at(key));
             let checks = Arc::new(SubmitChecks::default());
             ctx.provide_at(self.checks.clone(), checks.clone())?;
-            // The check-only face a branch resolves by name, over this
-            // generation's table: the generation that provided the table owns
-            // the face, so a reload cannot leave branches reading an unloaded
-            // generation's checks.
             ctx.provide_at(
                 rutis::host::Key::<SubmitChecksFace>::of().instance(self.session),
                 Arc::new(SubmitChecksFace(checks.clone())),
@@ -914,15 +804,6 @@ impl DynPlugin for InputMethodsPlugin {
                             web_search,
                             ..Default::default()
                         });
-                        // The owner runs the submit checks for a Steer
-                        // candidate through `submitChecksFace`, so the RPC and
-                        // a part that reaches the operation directly meet one
-                        // set of checks. An interruption of this entry's own
-                        // call drops the withdrawal here, and with it the check
-                        // the owner asked for, so an interrupted entry leaves
-                        // the input held and the replacement unwritten
-                        // (Hooks A.6.2); a caller that merely disconnects
-                        // cancels nothing (session-boundary A.1).
                         let withdrawal = scope.line_call(LineCall::new(
                             p.branch_id.clone(),
                             "inputQueue",
@@ -948,9 +829,6 @@ impl DynPlugin for InputMethodsPlugin {
                         let replacement = outcome.replacement;
                         let mut result = match outcome.withdrawal {
                             Withdrawal::Deleted { sequence } => {
-                                // A deletion the owner confirmed needs no
-                                // second check; one that carried a replacement
-                                // waits for the replacement's publication.
                                 if replacement.is_some() {
                                     let line = p.branch_id.clone();
                                     let confirmed = scope.line_call(LineCall::new(
@@ -961,14 +839,11 @@ impl DynPlugin for InputMethodsPlugin {
                                     ));
                                     tokio::select! {
                                         result = confirmed => {
-                                            if result.is_err() { /* answered below */ }
+                                            let _ = result;
                                         }
                                         _ = cancel.cancelled() =>
                                             return Err(RpcError::interrupted()),
                                     }
-                                    // The write committed; a read that cannot
-                                    // say where publication stands leaves the
-                                    // caller the same answer as a late one.
                                     let unknown = |reason: String| {
                                         RpcError::app(
                                             -32000,
@@ -1005,9 +880,6 @@ impl DynPlugin for InputMethodsPlugin {
                         };
                         if let Some(event) = replacement {
                             result["steer"] = serde_json::json!({"inputId": event.id, "sequence": event.sequence});
-                            // A warning describes the replacement this call
-                            // wrote; a withdrawal that wrote none carries
-                            // neither.
                             if !outcome.warnings.is_empty() {
                                 result["warnings"] = serde_json::json!(outcome.warnings);
                             }
@@ -1031,8 +903,6 @@ mod tests {
     use std::sync::Mutex;
     use tokio::sync::Notify;
 
-    /// How a [`TestCheck`] answers; `Gate` records that it is running, then
-    /// waits for the token it was handed and reports that the token fired.
     enum Answer {
         Proceed(Vec<String>),
         ProceedWith {
@@ -1043,13 +913,10 @@ mod tests {
         Fail,
         Gate {
             entered: Arc<Notify>,
-            /// Set once the check saw its own token cancelled.
             cancelled: Arc<Mutex<bool>>,
         },
     }
 
-    /// One check: it records every call in its label, in call order, then
-    /// answers as told.
     struct TestCheck {
         label: &'static str,
         log: Arc<Mutex<Vec<&'static str>>>,
@@ -1114,12 +981,9 @@ mod tests {
             answer,
         })
     }
-    /// A check that proceeds with one runtime marker context per text, as a
-    /// producer builds them (A.6.2).
     fn proceed(blocks: &[&str]) -> Answer {
         Answer::Proceed(blocks.iter().map(|block| marker(block)).collect())
     }
-    /// The same, with the check's own work that failed reported as warnings.
     fn proceed_with(blocks: &[&str], warnings: &[&str]) -> Answer {
         Answer::ProceedWith {
             blocks: blocks.iter().map(|block| marker(block)).collect(),
@@ -1129,17 +993,13 @@ mod tests {
                 .collect(),
         }
     }
-    /// One context block, as a producer returns it: a single runtime marker
-    /// element (A.6.2).
     fn marker(text: &str) -> String {
         format!("<dim-hooks kind=\"prompt-submit\">{text}</dim-hooks>")
     }
-    /// The contexts of `blocks`, in the form a producer returns them.
     fn marked(blocks: &[&str]) -> Vec<String> {
         blocks.iter().map(|block| marker(block)).collect()
     }
 
-    /// A part that registers its checks on apply, as an owner does.
     struct ChecksPart {
         checks: Arc<SubmitChecks>,
         entries: Vec<(&'static str, Arc<dyn CheckSubmission>)>,
@@ -1171,8 +1031,6 @@ mod tests {
         part
     }
 
-    /// A.6.2: the checks run in name order; the first block answers and the
-    /// checks after it are not called.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn checks_run_in_name_order_and_the_first_block_answers() {
         let root = Ctx::root().unwrap();
@@ -1202,8 +1060,6 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: without a block every check's contexts come back, in name
-    /// order, and every check is called.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn proceeding_checks_add_their_blocks_in_name_order() {
         let root = Ctx::root().unwrap();
@@ -1231,8 +1087,6 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: each warning names the check that raised it, and the table keeps
-    /// them in name order beside the contexts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn warnings_name_their_check_in_name_order() {
         let root = Ctx::root().unwrap();
@@ -1273,9 +1127,6 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: a block that is not one runtime marker element is dropped here,
-    /// where the registration name is known, and is not a warning: it is a
-    /// producer defect, not work the check did not do.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_block_that_is_not_a_marker_is_dropped_and_is_no_warning() {
         let root = Ctx::root().unwrap();
@@ -1308,8 +1159,6 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: a check that fails is no opinion; the other checks still run
-    /// and the entry proceeds.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_check_that_fails_counts_as_proceed() {
         let root = Ctx::root().unwrap();
@@ -1336,7 +1185,6 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: a call already interrupted runs no check and reports it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_interrupted_call_runs_no_check() {
         let root = Ctx::root().unwrap();
@@ -1359,9 +1207,6 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: interrupting the call while a check runs reaches the check
-    /// through its token, stops it and reports the interruption instead of a
-    /// proceed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_interrupted_call_stops_a_running_check() {
         let root = Ctx::root().unwrap();
@@ -1405,8 +1250,6 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: a name belongs to one check; a second registration of the same
-    /// name fails, and the name is free once that part unloads.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_second_check_under_a_name_fails_until_its_part_unloads() {
         struct DuplicatePart {
@@ -1445,7 +1288,6 @@ mod tests {
         );
         part.shutdown().await.unwrap();
 
-        // The unloaded part's registration is withdrawn, so the name is free.
         let log = Arc::new(Mutex::new(Vec::new()));
         let again = mount(
             &root,
@@ -1465,8 +1307,6 @@ mod tests {
         root.shutdown().await.unwrap();
     }
 
-    /// A.6.2: unloading the registering part withdraws its checks; the entry
-    /// then writes unchecked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unloaded_part_withdraws_its_checks() {
         let root = Ctx::root().unwrap();

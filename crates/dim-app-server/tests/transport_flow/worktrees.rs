@@ -890,8 +890,6 @@ async fn native_repository_scope_reads_git_worktrees_on_the_server() {
     server.join().await.unwrap();
 }
 
-/// A home that never created a worktree has no root directory; listing and
-/// pruning there answer an empty set instead of a storage failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_worktree_listing_and_pruning_on_a_fresh_home_are_empty() {
     let work = Work::new();
@@ -909,8 +907,6 @@ async fn managed_worktree_listing_and_pruning_on_a_fresh_home_are_empty() {
     server.join().await.unwrap();
 }
 
-/// A task directory swapped for a symlink must not let a recorded removal
-/// reach outside the managed root.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_swapped_task_directory_symlink_cannot_escape_the_managed_root() {
     let work = Work::new();
@@ -1043,9 +1039,6 @@ impl Drop for RestorePermissions {
     }
 }
 
-/// A task directory that cannot be emptied must report the failure, and the
-/// permissions must not outlive the test. File permissions do not bind a user
-/// that bypasses them, such as root, so the test skips itself there.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregistered_remove_reports_a_failed_deletion() {
@@ -1123,8 +1116,6 @@ async fn unregistered_remove_refuses_a_git_entry_even_with_force() {
     server.join().await.unwrap();
 }
 
-/// A `.git` entry that is a dangling symlink still counts: the directory is
-/// never deleted, with or without `--force`.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregistered_remove_refuses_a_dangling_git_symlink_even_with_force() {
@@ -1151,8 +1142,6 @@ async fn unregistered_remove_refuses_a_dangling_git_symlink_even_with_force() {
     server.join().await.unwrap();
 }
 
-/// A `.git` directory below a direct child is still inside the tree a forced
-/// removal deletes: the removal refuses and leaves the whole tree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregistered_remove_refuses_a_nested_git_directory_even_with_force() {
     let work = Work::new();
@@ -1182,7 +1171,6 @@ async fn unregistered_remove_refuses_a_nested_git_directory_even_with_force() {
     server.join().await.unwrap();
 }
 
-/// A gitdir file below a direct child is Git metadata too, even with `--force`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregistered_remove_refuses_a_nested_gitdir_file_even_with_force() {
     let work = Work::new();
@@ -1212,8 +1200,6 @@ async fn unregistered_remove_refuses_a_nested_gitdir_file_even_with_force() {
     server.join().await.unwrap();
 }
 
-/// A dangling `.git` symlink below a direct child still counts as Git metadata:
-/// the walk does not follow it, and the removal refuses the whole tree.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregistered_remove_refuses_a_nested_dangling_git_symlink_even_with_force() {
@@ -1250,7 +1236,6 @@ async fn unregistered_remove_refuses_a_nested_dangling_git_symlink_even_with_for
     server.join().await.unwrap();
 }
 
-/// A deep tree without Git metadata is ordinary content: `--force` removes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregistered_remove_with_force_deletes_a_deep_tree_without_git_metadata() {
     let work = Work::new();
@@ -1273,8 +1258,6 @@ async fn unregistered_remove_with_force_deletes_a_deep_tree_without_git_metadata
     server.join().await.unwrap();
 }
 
-/// A Session whose workspace is the task directory itself keeps it, with or
-/// without `--force`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregistered_remove_refuses_a_task_directory_a_session_uses() {
     let work = Work::new();
@@ -1306,8 +1289,6 @@ async fn unregistered_remove_refuses_a_task_directory_a_session_uses() {
     server.join().await.unwrap();
 }
 
-/// A Session created after the content check but before the removal keeps
-/// the directory: the store re-checks under the ownership lock creation uses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregistered_remove_refuses_a_session_created_after_the_content_check() {
     let work = Work::new();
@@ -1337,9 +1318,6 @@ async fn unregistered_remove_refuses_a_session_created_after_the_content_check()
     server.join().await.unwrap();
 }
 
-/// A directory recorded under the task root after the content check keeps the
-/// whole task directory: the store re-checks the directory records under the
-/// ownership lock an association takes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregistered_remove_refuses_a_directory_associated_after_the_content_check() {
     let work = Work::new();
@@ -1404,9 +1382,6 @@ async fn unregistered_remove_refuses_a_directory_associated_after_the_content_ch
     server.join().await.unwrap();
 }
 
-/// A recorded directory at or under the task root is refused before the
-/// removal callback runs, even though no Session's cwd is under the task
-/// directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregistered_removal_refuses_a_recorded_directory_before_the_callback() {
     let work = Work::new();
@@ -1473,9 +1448,6 @@ async fn unregistered_removal_refuses_a_recorded_directory_before_the_callback()
     server.join().await.unwrap();
 }
 
-/// A `.git` entry that appears after the content check refuses the removal:
-/// the removal re-checks the unregistered facts in its own task, after its
-/// path is registered as being deleted, before it deletes anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregistered_remove_refuses_a_git_entry_added_after_the_content_check() {
     let work = Work::new();
@@ -1513,9 +1485,6 @@ async fn unregistered_remove_refuses_a_git_entry_added_after_the_content_check()
     server.join().await.unwrap();
 }
 
-/// A removal registers its path under the ownership lock before it deletes
-/// the directory, so a creation on that path is refused without waiting;
-/// after the removal the deleted workspace fails the creation's own check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_creation_after_an_unregistered_removal_fails_its_workspace_check() {
     let work = Work::new();
@@ -1600,9 +1569,6 @@ async fn session_creation_after_an_unregistered_removal_fails_its_workspace_chec
     server.join().await.unwrap();
 }
 
-/// The store face is public to trusted plugins: a relative path or one with
-/// `..` compares lexically against stored workspaces while the filesystem
-/// resolves it, so the owner must refuse it before the removal runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregistered_removal_refuses_a_path_that_is_not_absolute_and_normal() {
     let work = Work::new();
@@ -1640,8 +1606,6 @@ async fn unregistered_removal_refuses_a_path_that_is_not_absolute_and_normal() {
     server.join().await.unwrap();
 }
 
-/// A second removal of a path another removal reserved is refused while that
-/// removal runs; it never reaches the store's own late not-found check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregistered_remove_refuses_a_path_another_removal_reserved() {
     let work = Work::new();
@@ -1673,8 +1637,6 @@ async fn unregistered_remove_refuses_a_path_another_removal_reserved() {
     server.join().await.unwrap();
 }
 
-/// Dropping the caller of an unregistered removal stops neither the deletion
-/// nor the path's registration, which ends only when the deletion returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_the_caller_keeps_the_removal_until_the_deletion_finishes() {
     let work = Work::new();
@@ -1951,9 +1913,6 @@ async fn committed_shell_completion_recovers_after_notice_failure_and_host_loss(
     }
 }
 
-/// An unregistered removal refuses its own path, its parent and its children
-/// for the whole deletion and does not hold the ownership lock while it
-/// deletes, so an unrelated creation completes while the deletion runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unregistered_removal_refuses_its_path_without_holding_the_lock() {
     let work = Work::new();
@@ -2050,9 +2009,6 @@ async fn an_unregistered_removal_refuses_its_path_without_holding_the_lock() {
     server.join().await.unwrap();
 }
 
-/// A recorded removal runs its Git removal outside the ownership lock: the
-/// recorded root and its task directory stay refused while it runs, and an
-/// unrelated creation completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recorded_removal_refuses_its_path_without_holding_the_lock() {
     let work = Work::new();
@@ -2141,8 +2097,6 @@ async fn a_recorded_removal_refuses_its_path_without_holding_the_lock() {
     server.join().await.unwrap();
 }
 
-/// A removal that fails reports the error to its caller and keeps no
-/// registration: the workspace is usable again as soon as the failure returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_removal_reports_the_error_and_keeps_no_registration() {
     let work = Work::new();
@@ -2198,8 +2152,6 @@ async fn a_failed_removal_reports_the_error_and_keeps_no_registration() {
     server.join().await.unwrap();
 }
 
-/// A stored configuration that names no workspace has nothing to compare, so
-/// a removal elsewhere does not refuse its fork.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fork_without_a_workspace_is_not_refused_by_an_unrelated_removal() {
     let work = Work::new();
@@ -2262,9 +2214,6 @@ async fn a_fork_without_a_workspace_is_not_refused_by_an_unrelated_removal() {
     server.join().await.unwrap();
 }
 
-/// A creation that would pick the task id of a directory a removal registered
-/// moves to another id instead: it never builds at, under or above the path
-/// being deleted, so the removed path keeps no directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_creation_does_not_build_at_a_path_a_removal_is_deleting() {
     let work = Work::new();
@@ -2328,8 +2277,6 @@ async fn a_creation_does_not_build_at_a_path_a_removal_is_deleting() {
     server.join().await.unwrap();
 }
 
-/// Dropping the caller of the host-face create cancels the accepted creation:
-/// the path stays registered until rollback removes the checkout and branch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dropped_managed_create_caller_rolls_back_the_worktree() {
     let work = Work::new();
@@ -2384,8 +2331,6 @@ async fn a_dropped_managed_create_caller_rolls_back_the_worktree() {
     server.join().await.unwrap();
 }
 
-/// A callback that stays reachable deletes its Session through `discard` when
-/// the caller leaves; the owner then removes the checkout and branch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dropped_caller_after_success_runs_the_callback_discard() {
     let work = Work::new();
@@ -2503,9 +2448,6 @@ async fn a_dropped_caller_after_success_runs_the_callback_discard() {
     server.join().await.unwrap();
 }
 
-/// A callback whose peer leaves before its reply keeps its Session: the owner
-/// cannot know the Session id, so the Session, checkout and branch stay. Once
-/// the Session is gone, the recorded worktree is removable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_start_reply_keeps_the_callback_session_and_worktree() {
     let work = Work::new();
@@ -2578,9 +2520,6 @@ async fn a_lost_start_reply_keeps_the_callback_session_and_worktree() {
     server.join().await.unwrap();
 }
 
-/// A callback whose peer leaves after a successful reply but whose discard is
-/// unreachable keeps its Session and the checkout; the owner logs the failed
-/// discard and stops at the occupied worktree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unreachable_discard_keeps_the_callback_session_and_worktree() {
     let work = Work::new();
@@ -2680,8 +2619,6 @@ async fn an_unreachable_discard_keeps_the_callback_session_and_worktree() {
     server.join().await.unwrap();
 }
 
-/// A failing host-face start returns its error only after the owner has removed
-/// the checkout and the branch it created.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_managed_start_rolls_back_the_worktree() {
     let work = Work::new();
@@ -2715,9 +2652,6 @@ async fn a_failed_managed_start_rolls_back_the_worktree() {
     server.join().await.unwrap();
 }
 
-/// A Git refusal is reported as the removal step's failure, not as a store
-/// failure: a locked worktree passes the store's checks and `git worktree
-/// remove` refuses it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removal_reports_git_failure_as_its_own_category() {
     let work = Work::new();
@@ -2751,8 +2685,6 @@ async fn a_removal_reports_git_failure_as_its_own_category() {
     server.join().await.unwrap();
 }
 
-/// A `git worktree prune` failure after the root stopped being a Git worktree
-/// keeps the record and the Git failure category.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_prune_of_an_unregistered_root_keeps_the_record() {
     let work = Work::new();
@@ -2790,8 +2722,6 @@ async fn a_failed_prune_of_an_unregistered_root_keeps_the_record() {
     server.join().await.unwrap();
 }
 
-/// A `git worktree prune` failure on a missing root keeps the record and keeps
-/// the Git failure category instead of reporting a successful removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_prune_keeps_the_record_and_reports_git_failure() {
     let work = Work::new();
@@ -2829,10 +2759,6 @@ async fn a_failed_prune_keeps_the_record_and_reports_git_failure() {
     server.join().await.unwrap();
 }
 
-/// A removal of the task directory a creation is building in is refused: the
-/// creation registers the directory it chose under the ownership lock before it
-/// builds there and holds the registration until its Session row is written, so
-/// the removal cannot delete the worktree in between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removal_does_not_delete_a_path_a_creation_is_building() {
     let work = Work::new();
@@ -2901,9 +2827,6 @@ async fn a_removal_does_not_delete_a_path_a_creation_is_building() {
     server.join().await.unwrap();
 }
 
-/// A creation that fails after it built its worktree still removes it: the
-/// rollback ends the creation's own registration first, so the path it holds
-/// does not refuse the removal the rollback needs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_creation_removes_the_worktree_it_registered() {
     let work = Work::new();
@@ -2960,8 +2883,6 @@ async fn a_failed_creation_removes_the_worktree_it_registered() {
     server.join().await.unwrap();
 }
 
-/// Dropping the caller of a recorded removal keeps the spawned deletion
-/// running, the path refused and its record undeletable until it ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropping_the_caller_keeps_the_removal_and_its_path_refused() {
     let work = Work::new();
@@ -3033,9 +2954,6 @@ async fn dropping_the_caller_keeps_the_removal_and_its_path_refused() {
     server.join().await.unwrap();
 }
 
-/// Two creations that reach the same task id do not share it: the one that
-/// meets the other's registration of the path moves to another id, and the one
-/// that registered it still builds there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_creation_moves_off_the_path_a_creation_registered() {
     let work = Work::new();
@@ -3097,8 +3015,6 @@ async fn a_second_creation_moves_off_the_path_a_creation_registered() {
     server.join().await.unwrap();
 }
 
-/// A temporary lock that makes branch deletion fail keeps the branch and does
-/// not change the creation's own error; checkout removal still completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_branch_delete_keeps_the_creation_result() {
     let work = Work::new();
@@ -3155,10 +3071,6 @@ async fn a_failed_branch_delete_keeps_the_creation_result() {
     server.join().await.unwrap();
 }
 
-/// A failed creation's rollback removes the worktree and the branch it built
-/// even though a creation that found the path free before the failure meets it:
-/// the rollback's registration of the path keeps the second creation off it
-/// until the removal ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_creation_cannot_take_the_path_a_failed_creation_rolls_back() {
     let work = Work::new();
@@ -3274,7 +3186,6 @@ async fn a_creation_cannot_take_the_path_a_failed_creation_rolls_back() {
     server.join().await.unwrap();
 }
 
-/// The element of `rows` whose `key` names `value`.
 fn row<'a>(rows: &'a Value, key: &str, value: &str) -> &'a Value {
     rows.as_array()
         .unwrap_or_else(|| panic!("not an array: {rows}"))
@@ -3482,9 +3393,6 @@ async fn a_worktree_row_names_the_session_it_was_created_for() {
     server.join().await.unwrap();
 }
 
-/// A repository whose Git directory is a separate `.git` directory: the common
-/// directory's parent is not the source workspace, so the field names the real
-/// source instead of the path a derivation from the common directory would give.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_separate_git_directory_worktree_reports_the_real_source_workspace() {
     let home = PathBuf::from("/tmp").join(format!("dim-wt-separate-{}", uuid::Uuid::new_v4()));
@@ -3560,9 +3468,6 @@ async fn a_separate_git_directory_worktree_reports_the_real_source_workspace() {
     server.join().await.unwrap();
 }
 
-/// A worktree path recorded for another repository: its row names no source
-/// workspace, because only the creation association of its own repository and
-/// root can establish one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reused_worktree_path_names_no_source_for_another_repository() {
     let work = Work::new();
@@ -3618,8 +3523,6 @@ async fn a_reused_worktree_path_names_no_source_for_another_repository() {
     server.join().await.unwrap();
 }
 
-/// An unavailable managed root must not fail a catalog read of ordinary
-/// Sessions; it only leaves the rows unenriched.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unavailable_managed_root_leaves_catalog_rows_listed() {
@@ -3645,8 +3548,6 @@ async fn an_unavailable_managed_root_leaves_catalog_rows_listed() {
     server.join().await.unwrap();
 }
 
-/// A cancelled read is answered without waiting for the managed-root lookup,
-/// while an active read still falls back when that root is unavailable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_catalog_read_does_not_wait_for_the_managed_root() {
     let work = Work::new();

@@ -1,19 +1,6 @@
-//! Branch permission: decides a tool call by risk, its file-access facts and
-//! policy. The policy is `SessionConfig.permission_policy` folded with this
-//! branch's dispatched `permission/changed` events. The user's command rules,
-//! read through the Session's `CommandRules` on each decision, deny or
-//! approve commands of process-starting calls. A file read or write reads the
-//! Session's `fileAccessFacts` service, which resolves the workspace, system,
-//! owned and grant facts; without that service a write keeps the
-//! workspace-only rule and a read the preset rule.
-//!
-//! The admission decision also asks the advisors registered with it (Hooks
-//! A.6.1): a branch part registers one with [`Permission::register_advice`]
-//! while it runs, and the advice is folded with Permission's own decision.
-//! [`Permission::decide`] evaluates current policy without asking advisors.
 use crate::{
     file_access::FileAccessFacts,
-    host::{CancelledFn, HostError, HostFuture, call_until_cancelled},
+    host::{CancelledFn, HostError, HostFuture, call_until_cancelled, read_until_cancelled},
     host_platform::HostPlatform,
     mcp_names::LegacyAlias,
     tool_binding::ToolBinding,
@@ -48,24 +35,19 @@ pub enum Decision {
     Deny { reason: String },
 }
 
-/// An admission decision and whether an advisor requires an explicit response.
 pub struct ToolAdmission {
     pub decision: Decision,
-    /// A policy change cannot answer an advisor's approval question.
     pub advisor_approval: bool,
 }
 
 const CANCELLED: &str = "Tool execution cancelled.";
 
-/// Permission's own decision when advisors are asked: `allow` or `ask`,
-/// never `deny` (Hooks A.6.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionDecision {
     Allow,
     Ask,
 }
 
-/// The admission decision asked of one registered advisor (Hooks A.6.1).
 #[derive(Clone, Debug)]
 pub struct ToolAdviceRequest {
     pub source: BranchSource,
@@ -74,8 +56,6 @@ pub struct ToolAdviceRequest {
     pub decision: AdmissionDecision,
 }
 
-/// What one advisor answers (Hooks A.6.1). It is advice, not authority:
-/// Permission folds it with its own decision, and it never overrides a deny.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolAdviceReply {
     None,
@@ -84,9 +64,6 @@ pub enum ToolAdviceReply {
     Deny { reason: String },
 }
 
-/// An advisor registered with the branch's Permission (Hooks A.6.1): asked
-/// at each admission whose own decision is not a deny, in name order. An
-/// error counts as no advice.
 pub trait AdviseTool: Send + Sync + 'static {
     fn advise(
         &self,
@@ -95,8 +72,6 @@ pub trait AdviseTool: Send + Sync + 'static {
     ) -> HostFuture<'_, ToolAdviceReply>;
 }
 
-/// The dispatched policy; `version` is the local sequence of the last
-/// `permission/changed` of this branch, 0 when there is none.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PermissionState {
     pub version: u64,
@@ -113,97 +88,82 @@ pub enum PermissionUpdateError {
     Failed(String),
 }
 
-/// The user's command rules, read when a command call is decided. Errors are
-/// `Failed` (unreadable) or `Cancelled`.
-pub trait ReadCommandRules: Send + Sync + 'static {
-    fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>>;
-}
-/// Session port of the command rules; each profile binds exactly one.
-#[derive(Clone)]
-pub struct CommandRules(pub Arc<dyn ReadCommandRules>);
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct CommandRulesReply {
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PermissionRulesReply {
     pub rules: Vec<CommandRule>,
 }
 
-impl CommandRules {
-    /// Reads the current rules once; cancellation or drop ends only this read.
-    pub async fn read(&self, cancel: CancellationToken) -> Result<CommandRulesReply, HostError> {
-        let rules = crate::port_faces::read(
-            cancel,
+#[derive(Debug, serde::Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum PermissionRulesError {
+    #[error("{message}")]
+    Failed { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
+}
+
+impl From<HostError> for PermissionRulesError {
+    fn from(error: HostError) -> Self {
+        match error {
+            HostError::Cancelled(message) => Self::Cancelled { message },
+            HostError::Failed { message, .. } => Self::Failed { message },
+        }
+    }
+}
+
+pub trait ReadCommandRules: Send + Sync + 'static {
+    fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>>;
+}
+
+pub struct PermissionRules(Arc<dyn ReadCommandRules>);
+
+impl PermissionRules {
+    pub fn new(read: Arc<dyn ReadCommandRules>) -> Self {
+        Self(read)
+    }
+
+    pub fn empty() -> Self {
+        struct Empty;
+        impl ReadCommandRules for Empty {
+            fn rules(&self, _: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+        Self(Arc::new(Empty))
+    }
+}
+
+impl dim_agent_runtime::PublicService for PermissionRules {}
+
+#[rutis::service(name = "permissionRules")]
+impl PermissionRules {
+    pub async fn rules(
+        &self,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<PermissionRulesReply, PermissionRulesError> {
+        let rules = read_until_cancelled(
+            cancelled,
             || HostError::Cancelled("command rules read cancelled".into()),
             |cancel| self.0.rules(cancel),
         )
-        .await?;
-        Ok(CommandRulesReply { rules })
-    }
-}
-
-impl rutis_bridge::session::HostDispatch for CommandRules {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({"read": "async"}))
-    }
-
-    fn invoke(
-        &self,
-        method: &str,
-        args: rutis_bridge::session::Value,
-    ) -> rutis_bridge::session::Reply {
-        if method != "read" {
-            return Err(crate::port_faces::unknown_method("commandRules", method));
-        }
-        let _: crate::port_faces::Empty = crate::port_faces::request("commandRules", args)?;
-        let owner = self.clone();
-        let cancel = rutis_bridge::session::caller_row()
-            .map(|row| row.ctx().cancellation_token())
-            .unwrap_or_default();
-        Ok(rutis_bridge::session::Value::cancellable_future(
-            async move {
-                let result = owner.read(cancel).await;
-                match result {
-                    Ok(reply) => rutis_bridge::session::arg(&reply),
-                    Err(error) => {
-                        let code = match &error {
-                            HostError::Cancelled(_) => "cancelled",
-                            HostError::Failed { .. } => "unavailable",
-                        };
-                        Err(rutis_bridge::exports::failure(
-                            "CommandRulesError",
-                            code,
-                            error.to_string(),
-                            None,
-                        ))
-                    }
-                }
-            },
-        ))
-    }
-}
-
-/// The rules of a host without a rules source.
-pub struct NoCommandRules;
-impl ReadCommandRules for NoCommandRules {
-    fn rules(&self, _: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
-        Box::pin(async { Ok(Vec::new()) })
+        .await
+        .map_err(PermissionRulesError::from)?;
+        Ok(PermissionRulesReply { rules })
     }
 }
 
 #[derive(Default)]
 struct Inner {
     closed: bool,
-    /// Local sequence of the last written `permission/changed`.
     written: u64,
-    /// `update` waiters by event id, released when the event is dispatched.
     waiters: HashMap<String, oneshot::Sender<u64>>,
 }
 
 pub struct Permission {
     timeline: Arc<Timeline>,
     state: Arc<StateCell<PermissionState>>,
-    rules: Arc<CommandRules>,
-    /// Held for reads after publication: the optional facts and platform are
-    /// looked up at decision time, never while the part loads.
+    rules: Arc<PermissionRules>,
     ctx: Ctx,
     facts: Key<FileAccessFacts>,
     platform: Key<HostPlatform>,
@@ -214,17 +174,6 @@ pub struct Permission {
     advisors: Arc<Registrations<Arc<dyn AdviseTool>>>,
 }
 
-/// The former opaque spelling the tool registered under `name` answers to,
-/// by its MCP identity's ownership among the current declarations of this
-/// branch. The alias comes from the contribution's own metadata, never from
-/// the name's shape, so a rule written before the readable minting governs
-/// only the tool it was written for. `None` is no alias: a name nothing
-/// declares, a tool that is not an MCP contribution, or a composition without
-/// a tool binding, and none of those can answer a legacy rule — the rule never
-/// matches by name either, so nothing without the metadata answers it. Only
-/// the unpinned public path reads the branch's binding here; an admission
-/// decides from the spelling its pinned request snapshot derives instead, so a
-/// rotation mid-admission cannot rebind it.
 fn legacy_alias(binding: Option<&Arc<ToolBinding>>, name: &str) -> LegacyAlias {
     match binding {
         Some(binding) => binding.current_alias(name),
@@ -233,9 +182,6 @@ fn legacy_alias(binding: Option<&Arc<ToolBinding>>, name: &str) -> LegacyAlias {
 }
 #[rutis::service]
 impl Permission {
-    /// Decides `call` now, as the `permission` face's `check` does: the
-    /// dispatched policy, the file facts and the command rules of the moment,
-    /// with no advisor (Hooks A.6.1 asks advisors for admission only).
     pub async fn check(
         &self,
         call: ApprovalCallData,
@@ -252,9 +198,6 @@ impl Permission {
         .await
     }
 
-    /// Registers `advise` under `name` on behalf of the part that owns `ctx`,
-    /// until that part unloads (Hooks A.6.1). A second advisor of the same
-    /// name fails.
     #[service(skip)]
     pub fn register_advice(
         &self,
@@ -265,12 +208,6 @@ impl Permission {
         self.advisors.register(ctx, name, advise).map(|_| ())
     }
 
-    /// The admission decision (Hooks A.6.1): its own decision first, then
-    /// the advisors registered when it is made, in name order, when that
-    /// decision is not a deny. Any deny wins, then any ask, then any allow;
-    /// a provider error counts as none, and an advisor withdrawn while its
-    /// advice is pending has that advice dropped as none. A cancelled batch
-    /// drops the advice and fails the admission as cancelled.
     #[service(skip)]
     pub async fn admit_decision(
         &self,
@@ -283,8 +220,6 @@ impl Permission {
             .await
     }
 
-    /// `admit_decision` with the legacy alias the caller's binding pins, or
-    /// `None` for the unpinned form that reads the registry of the moment.
     pub(crate) async fn admit_decision_pinned(
         &self,
         call: &ApprovalCallData,
@@ -348,9 +283,6 @@ impl Permission {
         })
     }
 
-    /// Decides with the policy dispatched when the decision is made and, for a
-    /// command call, the rules read now. A file call resolves its target before
-    /// sampling that policy. Cancelled reads stop admission.
     #[service(skip)]
     pub async fn decide(
         &self,
@@ -361,13 +293,6 @@ impl Permission {
         self.decide_pinned(call, risk, cancel, &None).await
     }
 
-    /// `decide` with the legacy alias the caller's binding pins: the outer
-    /// `None` is the unpinned form that reads the registry of the moment, a
-    /// `Some` carries the ownership of the identity the pinned request
-    /// snapshot holds (`LegacyAlias::None` when the tool has no MCP binding).
-    /// One admission decides every step, recheck and retry from the same
-    /// pinned spelling, so a registry rotation mid-admission cannot unbind a
-    /// saved rule from the registration it governs.
     pub(crate) async fn decide_pinned(
         &self,
         call: &ApprovalCallData,
@@ -406,14 +331,14 @@ impl Permission {
             _ => None,
         };
         let rules = match command {
-            Some(_) => match self
-                .rules
-                .read(cancel.clone())
-                .await
-                .map(|reply| reply.rules)
-            {
-                Err(HostError::Cancelled(reason)) => return Err(HostError::Cancelled(reason)),
-                read => Some(read),
+            Some(_) => match self.rules.rules(crate::host::cancelled_on(cancel)).await {
+                Ok(reply) => Some(Ok(reply.rules)),
+                Err(PermissionRulesError::Cancelled { message }) => {
+                    return Err(HostError::Cancelled(message));
+                }
+                Err(PermissionRulesError::Failed { message }) => {
+                    Some(Err(HostError::failed(message)))
+                }
             },
             None => None,
         };
@@ -425,23 +350,12 @@ impl Permission {
         let policy = dispatched.policy;
         let access = policy.preset.file_access();
         let name = &call.name;
-        // A grant written against the tool's exact name governs the call,
-        // unless the spelling itself has the former opaque shape: that shape
-        // is reserved for the identity a registration derives, so a
-        // contribution that merely occupies it is granted only by its own
-        // rules. The former opaque spelling governs the call through the
-        // alias only while one handler owns that identity; a second handler
-        // makes it ambiguous and neither one is granted through it.
         let alias = legacy.spelling();
         let unique = legacy.unique();
         let matches_allow = |item: &String| {
             (item == name && !crate::mcp_names::is_legacy_spelling(item))
                 || Some(item.as_str()) == unique
         };
-        // A deny keeps its literal name as well: where a stored rule's origin
-        // is ambiguous the compatibility path keeps an existing deny
-        // effective, in an ordinary Session and in a child that kept the rule
-        // verbatim, instead of letting the call fall through to the preset.
         let matches_deny = |item: &String| item == name || Some(item.as_str()) == alias;
         if policy.disallowed_tools.iter().any(matches_deny) {
             return Ok(Decision::Deny {
@@ -637,11 +551,6 @@ impl Permission {
         })
     }
 
-    /// Resolves the call's file target before admission, like the tool owner
-    /// will: `~`, cwd, `..` and symlinks are settled. `None` means no facts
-    /// query needs a target: the call has no path, no facts service is bound to
-    /// a read, a relative path cannot be resolved without HostPlatform, or the
-    /// preset is full-access.
     async fn resolve_target(
         &self,
         category: PermissionRisk,
@@ -685,8 +594,6 @@ impl Permission {
         Ok(Some(target))
     }
 
-    /// Writes `permission/changed` when `expected` is the last written
-    /// version; returns the new version once it is dispatched.
     #[service(skip)]
     pub async fn update(
         &self,
@@ -730,8 +637,6 @@ impl Permission {
         }
         dispatched.await.map_err(|_| PermissionUpdateError::Closed)
     }
-    /// Folds the chain's last `permission/changed`: its policy, and this
-    /// branch's version when the change is the branch's own.
     async fn rebuild(&self) -> dim_agent_runtime::Result<u64> {
         let reply = self
             .timeline
@@ -816,8 +721,6 @@ impl Permission {
     }
 }
 
-/// Resolves when `registration` is no longer the advisor of its name, which
-/// is how its part's unload appears to an admission in flight (Hooks A.6.1).
 async fn withdrawn(
     advisors: &Registrations<Arc<dyn AdviseTool>>,
     registration: &Arc<Registration<Arc<dyn AdviseTool>>>,
@@ -836,7 +739,6 @@ async fn withdrawn(
     }
 }
 
-/// Compares words; `prefix` matches whole leading words.
 fn matches(rule: &CommandRule, command: &str) -> bool {
     let expected: Vec<_> = rule.command.split_whitespace().collect();
     let words: Vec<_> = command.split_whitespace().collect();
@@ -846,13 +748,6 @@ fn matches(rule: &CommandRule, command: &str) -> bool {
     }
 }
 
-/// `allowedTools`, then the preset by risk; `disallowedTools` comes first.
-/// `matches_allow` is the caller's grant match: the exact call name (never a
-/// spelling of the former opaque shape, which only the identity alias may
-/// answer) and, while one handler owns the identity, its legacy spelling —
-/// from the admission's pinned request or the registry on the unpinned public
-/// path. A deny is matched separately, where the literal name keeps deciding
-/// even in that shape.
 fn decide(
     policy: &PermissionPolicy,
     name: &str,
@@ -898,7 +793,7 @@ pub struct PermissionPlugin {
     state: Key<StateCell<PermissionState>>,
     permission: Key<Permission>,
     config: Key<SessionScope>,
-    rules: Key<CommandRules>,
+    rules: Key<PermissionRules>,
     facts: Key<FileAccessFacts>,
     identity: Key<SessionScope>,
     platform: Key<HostPlatform>,

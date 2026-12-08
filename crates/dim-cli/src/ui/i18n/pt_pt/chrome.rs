@@ -134,7 +134,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "That message has already left the queue." => "Essa mensagem já saiu da fila.",
         "Exported {format}: {path}" => "Exportado em {format}: {path}",
-        // tui.rs
         "Enter output / interrupt member · x stop command · Esc close" => {
             "Enter saída/interromper membro · x parar comando · Esc fechar"
         }
@@ -503,7 +502,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "To resume this session:" => "Para retomar esta sessão:",
 
-        // commands.rs: descriptions
         "start a new session" => "iniciar nova sessão",
         "show or set the reasoning effort" => "ver ou definir o esforço de raciocínio",
         "show or set the priority service tier (on|off)" => {
@@ -542,7 +540,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "open settings" => "abrir definições",
         "exit" => "sair",
 
-        // composer/palette.rs
         "Default for new sessions in {folder}: {model}" => {
             "Modelo predefinido para novas sessões em {folder}: {model}"
         }
@@ -561,14 +558,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No matches" => "Sem resultados",
         " (unavailable)" => " (indisponível)",
 
-        // composer/mod.rs
         "[Text: {preview} ({count} chars)]" => "[Texto: {preview} ({count} carateres)]",
         "[... {count} lines]" => "[… {count} linhas]",
         "pasted text" => "texto colado",
 
-        // list_panel.rs
-
-        // settings_panel.rs
         "on" => "ligado",
         "off" => "desligado",
         "Interface" => "Interface",
@@ -592,20 +585,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "↑↓ mover · Enter selecionar · ←→/Space alterar · Esc fechar"
         }
 
-        // language_panel.rs
         "↑↓ preview · Enter save · Esc restore" => {
             "↑↓ pré-visualizar · Enter guardar · Esc repor"
         }
         "System default ({locale})" => "Predefinição do sistema ({locale})",
 
-        // theme_panel.rs
         "↑↓ preview · Enter apply · Esc cancel" => {
             "↑↓ pré-visualizar · Enter aplicar · Esc cancelar"
         }
         "System" => "Sistema",
         "Could not save the theme: {error}" => "Erro ao guardar tema: {error}",
 
-        // sessions_panel.rs
         "Sessions" => "Sessões",
         "Recent sessions unavailable: {error}" => "Sessões recentes indisponíveis: {error}",
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
@@ -631,7 +621,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count}h ago" => "há {count} h",
         "{count}d ago" => "há {count} d",
 
-        // models_panel.rs
         "Select a model" => "Selecionar modelo",
         "Loading models..." => "A carregar modelos…",
         "No models available. Connect a provider first." => {
@@ -730,7 +719,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Subagent model policy: {error}" => "Política de modelos de subagentes: {error}",
         "drawing diagram… {count} lines" => "a desenhar diagrama… {count} linhas",
-        // notify.rs
         "Task complete" => "Tarefa concluída",
         "Background task finished: {label}" => "Tarefa em segundo plano concluída: {label}",
         "Background task failed: {label}" => "Tarefa em segundo plano falhou: {label}",
@@ -747,7 +735,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Suggestions are paused in this session because offers went unused. Turn them off and on in /settings to resume." => {
             "As sugestões estão em pausa nesta sessão porque algumas propostas não foram utilizadas. Desative e volte a ativar em /settings para retomar."
         }
-        // keys.rs
         "show the key bindings" => "ver atalhos de teclado",
         "check for a newer version" => "verificar se existe uma versão mais recente",
         "Application keys" => "Teclas da aplicação",

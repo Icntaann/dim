@@ -22,24 +22,14 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Bounds a flow step that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 const FLOW_GUARD: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Default)]
 struct Context {
     foreign_cursor: bool,
     threshold: Option<f64>,
-    /// The planned replacement size reported to the retention rule; `None`
-    /// reports the size of the replacement this strategy returns.
     replacement: Option<f64>,
-    /// The text of the summary message this strategy returns; `None` returns
-    /// `"short"`. It can overshoot the planned size, which stays planned
-    /// (ContextCompaction §5.2).
     summary: Option<&'static str>,
-    /// Window facts override the default 4096 / 64 when nonzero. `compaction`
-    /// overrides the compaction budget directly, the shaping window a
-    /// startup configuration gives the model (#2235).
     window: f64,
     output: f64,
     compaction: f64,
@@ -112,9 +102,6 @@ fn test_diagnostics() -> StrategyDiagnostics {
         },
     }
 }
-/// The test strategy: the legal cut the retention rule allows, or a cut
-/// outside the fixed context (`foreign_cursor`), or one that separates the
-/// first tool call from its result (`foreign_cursor` with a 10,000 threshold).
 impl CompactionStrategy for Context {
     fn name(&self) -> &str {
         "test"
@@ -276,8 +263,6 @@ fn builder_with_prepare(
     builder
 }
 
-/// Edits the prepared request's timeline prefix: change its first message,
-/// drop it, or append a message after the prefix.
 #[derive(Clone, Copy)]
 enum PrefixEdit {
     Change,
@@ -286,8 +271,6 @@ enum PrefixEdit {
 }
 struct RewritePrefix {
     edit: PrefixEdit,
-    /// Edit only a request that already starts with the replacement a
-    /// completed compaction stores.
     compacted: bool,
 }
 impl RewritePrefix {
@@ -340,7 +323,6 @@ impl PrepareContext for RewritePrefix {
         })
     }
 }
-/// Whether the request starts with a completed compaction's replacement.
 fn starts_with_replacement(request: &ModelRequest) -> bool {
     matches!(
         request.messages.first().map(|message| &message.content),
@@ -358,8 +340,6 @@ fn external_history(events: &ContextHistory) -> std::result::Result<Vec<HistoryE
     Ok(history)
 }
 
-/// The first call sends nothing until it is cancelled; later calls echo.
-/// Every request is recorded.
 #[derive(Default)]
 struct SilentFirstCall {
     requests: std::sync::Mutex<Vec<Arc<ModelRequest>>>,
@@ -388,10 +368,6 @@ impl ModelDriver for SilentFirstCall {
     }
 }
 
-/// A steer applied before the model returned any output replaces the
-/// request: its owner cancels it and writes a Cancelled terminal without
-/// output, and the Loop then starts the next request of the same turn
-/// carrying the steer. The history stays a valid branch boundary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_before_any_model_output_ends_the_request_and_continues_the_turn() {
     tokio::time::timeout(FLOW_GUARD, async {
@@ -498,8 +474,6 @@ async fn provider_budget_recovery_uses_one_fixed_source_and_retries_only_once() 
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        // The turn's input is larger than the summary wrapper plus the
-        // pinned share, so the recovery compaction reduces the request.
         session
             .submit("x".repeat(4_000), InputMode::Queue, "main")
             .await
@@ -518,10 +492,6 @@ async fn provider_budget_recovery_uses_one_fixed_source_and_retries_only_once() 
         assert!(sources[1].recovery.is_some());
         assert_eq!(sources[0].through, sources[1].through);
         assert_ne!(sources[0].request_id, sources[1].request_id);
-        // The retry is prepared from the compacted context: the summary, then
-        // the running turn's pinned input (ContextCompaction §5.9).
-        // The retry is prepared from the compacted context: the summary, then
-        // the running turn's pinned input (ContextCompaction §5.3, §5.9).
         let sent: Vec<_> = events
             .iter()
             .filter_map(|event| match &event.kind {
@@ -874,8 +844,6 @@ async fn compaction_restores_counts_and_uses_the_committed_context_baseline() {
     forged_agent.close().await.unwrap();
 }
 
-/// The definition of `name`, a tool whose call carries the effects its input
-/// names (ContextCompaction §5.10).
 fn declare_definition(name: &str) -> ToolDefinition {
     ToolDefinition {
         risk: Some("session".into()),
@@ -887,7 +855,6 @@ fn declare_definition(name: &str) -> ToolDefinition {
     }
 }
 
-/// A `declare` call's result: `text` carrying the effects its input names.
 fn declared(
     input: &JsonObject,
     text: impl Into<String>,
@@ -1948,9 +1915,6 @@ async fn restoring_pending_inputs_runs_each_queued_input_in_its_own_turn() {
     agent.close().await.unwrap();
 }
 
-/// A handover input its turn ended without consuming is owed one deletion
-/// when InputQueue loads; a second load owes none, because it reads the
-/// committed one.
 #[tokio::test]
 async fn a_restored_queue_writes_one_owed_deletion_for_a_handover_input() {
     let store = Arc::new(MemoryTimelineStore::default());
@@ -2048,8 +2012,6 @@ struct CompactionGate {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
-/// `Context` whose compaction, once armed, waits for a release and then
-/// completes regardless of cancellation, like a host call that finished.
 #[derive(Clone)]
 struct GatedContext(Context, Arc<CompactionGate>);
 impl ResolveContextModel for GatedContext {
@@ -2138,8 +2100,6 @@ async fn a_compaction_completed_after_a_stop_is_committed_not_discarded() {
         session.idle("main").await.unwrap();
     }
     gate.armed.store(true, Ordering::SeqCst);
-    // Enough new history to regrow the 0.25 × B the automatic trigger needs
-    // after the turn's compaction (ContextCompaction §5.6).
     session
         .submit("z".repeat(800), InputMode::Queue, "main")
         .await
@@ -2262,8 +2222,6 @@ async fn a_single_long_turn_compacts_inside_itself_instead_of_skipping() {
     agent.close().await.unwrap();
 }
 
-/// A request whose prefix differs from the branch's projection is refused
-/// before the model sees it.
 #[tokio::test]
 async fn a_changed_prefix_message_fails_the_preparation() {
     let agent = MinimalHost::start(&builder_with_prepare(
@@ -2310,7 +2268,6 @@ async fn a_changed_prefix_message_fails_the_preparation() {
     agent.close().await.unwrap();
 }
 
-/// A request shorter than the branch's projection is refused the same way.
 #[tokio::test]
 async fn a_short_request_fails_the_preparation() {
     let agent = MinimalHost::start(&builder_with_prepare(
@@ -2345,8 +2302,6 @@ async fn a_short_request_fails_the_preparation() {
     agent.close().await.unwrap();
 }
 
-/// The same prefix with a message appended after it is what a renderer may
-/// add, so the turn reaches the model with both messages.
 #[tokio::test]
 async fn a_message_appended_after_the_prefix_reaches_the_model() {
     let agent = MinimalHost::start(&builder_with_prepare(
@@ -2387,9 +2342,6 @@ async fn a_message_appended_after_the_prefix_reaches_the_model() {
     agent.close().await.unwrap();
 }
 
-/// A completed compaction's replacement is part of the prefix the check
-/// compares: a tail appended after it reaches the model, and a changed
-/// replacement is refused before the model.
 #[tokio::test]
 async fn a_completed_compaction_keeps_its_replacement_in_the_prefix_check() {
     let compacting = || Context {

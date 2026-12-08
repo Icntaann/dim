@@ -34,6 +34,7 @@ pub use port_faces::Empty;
 pub mod prompt;
 pub mod prompt_guide;
 pub mod prompt_registry;
+pub mod prompt_settings;
 pub mod prompt_sources;
 pub mod prompt_state;
 pub mod prompt_suggestion;
@@ -58,15 +59,10 @@ pub mod wait;
 pub mod workspace_tools;
 
 use dim_agent_runtime::PublicService;
-/// Registers the names of this crate's Session and branch services (plugin
-/// contract §4). Every installer below applies it; registering twice does
-/// nothing.
 pub fn register_names(builder: &mut dim_agent_runtime::AgentBuilder) {
     register_names_in(builder.catalog_mut());
 }
 
-/// The runtime's catalog with this crate's names, for mounting parts outside
-/// an assembly.
 pub fn catalog() -> dim_agent_runtime::names::ServiceCatalog {
     let mut catalog = dim_agent_runtime::names::catalog();
     register_names_in(&mut catalog);
@@ -97,7 +93,12 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<host::CompactionStrategyHost>(catalog, session);
     catalog.register_shared_instance("promptHost", SESSION_GROUP);
     register::<host::ToolHost>(catalog, session);
-    catalog.register_shared_instance("commandRules", SESSION_GROUP);
+    register::<permission::PermissionRules>(catalog, session);
+    catalog.register_shared_instance(name_of::<permission::PermissionRules>(), SESSION_GROUP);
+    register::<execution_settings::ExecutionSettings>(catalog, None);
+    catalog.register_shared(name_of::<execution_settings::ExecutionSettings>());
+    register::<prompt_settings::PromptSettings>(catalog, None);
+    catalog.register_shared(name_of::<prompt_settings::PromptSettings>());
     register::<hooks::HookSourcesHost>(catalog, session);
     register::<hooks::HooksRuntime>(catalog, session);
     register::<input_queue::SubmitChecks>(catalog, session);
@@ -150,7 +151,6 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<workspace_tools::mentions::MentionIndex>(catalog, None);
     register::<skill_settings::SkillSettingsHost>(catalog, None);
     catalog.register_shared(name_of::<environment_clients::SessionClientsHost>());
-    catalog.register_shared(name_of::<execution_settings::ExecutionSettingsHost>());
     catalog.register_shared(name_of::<toolchain::ToolchainSourceHost>());
     catalog.register_shared("skillsCatalog");
 }

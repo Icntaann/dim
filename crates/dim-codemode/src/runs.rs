@@ -9,11 +9,7 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-/// One branch's program executor, as the Session tool sees it.
 pub trait CodeModeRunner: Send + Sync + 'static {
-    /// Runs one program against the branch's pinned tools. The caller owns
-    /// the outer call and its cancellation; every child call uses the same
-    /// request identity.
     fn run(
         &self,
         outer_call_id: String,
@@ -23,8 +19,6 @@ pub trait CodeModeRunner: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<ToolResult, HostError>> + Send + '_>>;
 }
 
-/// A branch id is session-local (`main` is every Session's default), so the
-/// process map is keyed by both ids.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CodeModeRunKey {
     pub session_id: String,
@@ -40,10 +34,6 @@ impl CodeModeRunKey {
     }
 }
 
-/// The branch runners of one process. A branch part inserts its runner when
-/// it mounts and removes it when it closes; the Session tool resolves the
-/// caller's Session and branch here, never from Session state. The program
-/// semaphore bounds aggregate QuickJS memory.
 pub struct CodeModeRuns {
     runners: Mutex<HashMap<CodeModeRunKey, Arc<dyn CodeModeRunner>>>,
     programs: Arc<Semaphore>,
@@ -57,7 +47,6 @@ impl CodeModeRuns {
         }
     }
 
-    /// Waits for a program slot; cancellation wins over the wait.
     pub async fn acquire_program(
         &self,
         cancel: &CancellationToken,

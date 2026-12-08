@@ -1,5 +1,3 @@
-//! Shared fixture for PromptSources and Skills flows: temporary home and cwd,
-//! process services on a host root, a scripted model and a gated tool.
 #![allow(
     dead_code,
     reason = "shared integration test fixture keeps unused helper hooks"
@@ -9,7 +7,7 @@ pub use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TimelineTree, Tr
 use dim_agent_capabilities::{
     defaults,
     environment_clients::{SessionClientsHost, SessionPresences},
-    execution_settings::{ExecutionSettings, ExecutionSettingsHost},
+    execution_settings::ExecutionSettings,
     history::HistoryRenderer,
     host::*,
     host_platform::{
@@ -17,7 +15,8 @@ use dim_agent_capabilities::{
         ShellStatus,
     },
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, NoCommandRules},
+    permission::PermissionRules,
+    prompt_settings::PromptSettings,
     prompt_sources,
     skill_settings::{SkillSettings, SkillSettingsHost},
     skills::{self, MemorySkillSettings, SkillsCatalog, SkillsCatalogPlugin},
@@ -28,11 +27,8 @@ use dim_agent_runtime::*;
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 
-/// Bounds a flow step that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 pub const FLOW_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Waits for `fact` and fails the flow with `what` when it never holds.
 pub async fn settled<T>(what: &str, fact: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(FLOW_GUARD, fact)
         .await
@@ -49,7 +45,6 @@ use std::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-/// A temporary directory tree removed on drop.
 pub struct Dirs {
     pub root: PathBuf,
     pub home: PathBuf,
@@ -69,7 +64,6 @@ impl Dirs {
         std::fs::create_dir_all(&home).unwrap();
         Self { root, home }
     }
-    /// Creates `rel` under the root and returns its path.
     pub fn dir(&self, rel: &str) -> PathBuf {
         let path = self.root.join(rel);
         std::fs::create_dir_all(&path).unwrap();
@@ -120,7 +114,11 @@ pub fn platform(home: &Path) -> HostFacts {
     facts.arch = "x64".into();
     facts.timezone = Some("Asia/Shanghai".into());
     facts.env.clear();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(Arc::new(
+        dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
+            dim_agent_capabilities::execution_settings::Switches::default(),
+        ),
+    ));
     facts
 }
 
@@ -129,7 +127,6 @@ pub enum Step {
     Text(&'static str),
 }
 
-/// Replies with scripted steps, then with plain text.
 #[derive(Default)]
 pub struct ScriptedModel(Mutex<VecDeque<Step>>);
 impl ScriptedModel {
@@ -188,7 +185,6 @@ fn uuid_like() -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     NEXT.fetch_add(1, Ordering::SeqCst)
 }
-/// `gate` blocks until released, giving tests a window inside a turn.
 #[derive(Default)]
 pub struct Gate {
     pub entered: Notify,
@@ -219,9 +215,6 @@ impl ToolDriver for GateTools {
     }
 }
 
-/// Holds the next Session's assembly open until released, while its other
-/// capabilities load concurrently: a window before the Session is published.
-/// A flow that needs another capability applied waits for it separately.
 #[derive(Default)]
 pub struct AssemblyHold {
     armed: std::sync::atomic::AtomicBool,
@@ -248,9 +241,6 @@ impl rutis::Plugin for AssemblyHoldPlugin {
     }
 }
 
-/// Holds the next branch's assembly open until released, while its other
-/// capabilities load concurrently: a window between the branch instance and
-/// its opening event.
 #[derive(Default)]
 pub struct BranchHold {
     armed: std::sync::atomic::AtomicBool,
@@ -277,11 +267,6 @@ impl rutis::Plugin for BranchHoldPlugin {
     }
 }
 
-/// Holds the next `branch/start` dispatch open until released: a window in
-/// which the opening event is committed and being dispatched, while the
-/// opening has not collected its receipts. A listener registered during that
-/// dispatch is not in the dispatch's listener set, so it does not see the
-/// event.
 #[derive(Default)]
 pub struct OpeningDispatchHold {
     armed: std::sync::atomic::AtomicBool,
@@ -336,8 +321,6 @@ impl DynPlugin for OpeningDispatchHoldPlugin {
     }
 }
 
-/// Records what each Session's `SessionLifecycle` reports, and can hold one
-/// Session's unload to keep a close in progress.
 #[derive(Default)]
 pub struct LifecycleProbe {
     pub events: Mutex<Vec<(String, &'static str)>>,
@@ -350,7 +333,6 @@ pub struct LifecycleProbe {
     pub close_held: Notify,
     pub release_close: Notify,
 }
-/// One live `sessionScope.keep` callback held open by [`LifecycleProbe::keep_open`].
 pub struct KeptHold {
     release: tokio_util::sync::DropGuard,
     task: tokio::task::JoinHandle<dim_agent_runtime::Result<serde_json::Value>>,
@@ -366,13 +348,9 @@ impl LifecycleProbe {
     pub fn hold_next_close(&self) {
         self.hold_close.store(true, Ordering::SeqCst);
     }
-    /// The `SessionLifecycle` a part of `session` injects, as an owner of
-    /// detached work uses it.
     pub fn lifecycle(&self, session: &str) -> Arc<SessionLifecycle> {
         self.lifecycles.lock().unwrap()[session].clone()
     }
-    /// Runs `sessionScope.keep` in a task and returns a handle once the
-    /// callback is running, or `None` when `keep` refuses before calling it.
     pub async fn keep_open(&self, session: &str) -> Option<KeptHold> {
         let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel::<()>();
         let stop = tokio_util::sync::CancellationToken::new();
@@ -404,8 +382,6 @@ impl LifecycleProbe {
     pub fn row(&self, session: &str) -> rutis::Ctx {
         self.rows.lock().unwrap()[session].clone()
     }
-    /// The branch tree commands a part of `session` injects, which reach each
-    /// published branch's own operations.
     pub fn tree(&self, session: &str) -> Arc<TimelineTree> {
         self.trees.lock().unwrap()[session].clone()
     }
@@ -504,8 +480,6 @@ impl DynPlugin for LifecycleProbePlugin {
     }
 }
 
-/// A required Session part that records faults the way a native part does when
-/// it cannot continue, and returns from `apply` as a success (#1955).
 pub struct StartupFault {
     faults: Vec<FaultKind>,
     after_publication: bool,
@@ -514,19 +488,15 @@ pub struct StartupFault {
     pub reported: Arc<Notify>,
 }
 impl StartupFault {
-    /// Records a component fault during `apply`, before the Session publishes.
     pub fn while_assembling() -> Self {
         Self::recorded(vec![FaultKind::Component])
     }
-    /// Records a component fault and then a storage fault during `apply`.
     pub fn storage_after_component() -> Self {
         Self::recorded(vec![FaultKind::Component, FaultKind::Storage])
     }
-    /// Records nothing itself: the test reports through [`Self::lifecycle`].
     pub fn reported_by_hand() -> Self {
         Self::recorded(vec![])
     }
-    /// Records its component fault from its own task once the Session publishes.
     pub fn after_publication() -> Self {
         Self {
             after_publication: true,
@@ -542,7 +512,6 @@ impl StartupFault {
             reported: Arc::default(),
         }
     }
-    /// The Session the part applied in, read through its Session identity.
     pub fn session(&self) -> String {
         self.session
             .lock()
@@ -550,7 +519,6 @@ impl StartupFault {
             .clone()
             .expect("the fault part applied")
     }
-    /// The lifecycle the part injects in that Session.
     pub fn lifecycle(&self) -> Arc<SessionLifecycle> {
         self.lifecycle
             .lock()
@@ -651,7 +619,6 @@ impl Env {
             )
             .await
     }
-    /// A Session offering only `skills`, by name, and the `skill` and `gate` tools.
     pub async fn session_offering(&self, cwd: &Path, skills: &[&str]) -> Result<Session> {
         self.agent
             .create_session(
@@ -674,41 +641,17 @@ pub struct Options {
     pub today: Arc<Mutex<String>>,
     pub timezone: &'static str,
     pub hold: Option<Arc<AssemblyHold>>,
-    /// Holds the next branch's assembly open until released.
     pub branch_hold: Option<Arc<BranchHold>>,
-    /// Holds the next `branch/start` dispatch open until released.
     pub opening_dispatch_hold: Option<Arc<OpeningDispatchHold>>,
-    /// The inactivity budget of every Session and branch opening.
     pub startup_timeout: Option<std::time::Duration>,
     pub probe: Option<Arc<LifecycleProbe>>,
-    /// A required Session part that reports a fault and returns success.
     pub startup_fault: Option<Arc<StartupFault>>,
-    /// Skills' factory configuration: the text replacing the built-in
-    /// instructions.
     pub instructions: Option<Arc<str>>,
-    /// Register the Skills parts in the profile without installing the
-    /// capability, as a host whose profile takes them by name does: the
-    /// catalog plugin registers them either way.
     pub require_without_install: bool,
-    /// A client-presence source, provided at the root when present.
     pub clients: Option<SessionPresences>,
-    /// The `executionSettingsHost` face, provided to HostPlatform and the root
-    /// when present; the settings tool and snapshot parts are registered with
-    /// it.
-    pub execution: Option<Arc<ExecutionSettingsHost>>,
-    /// The host's user override of `dim/base`, provided at the root when
-    /// present.
-    pub base_prompt: Option<Arc<dyn dim_agent_capabilities::prompt_sources::BasePromptSettings>>,
-    /// PromptSources' factory configuration: the policy texts that replace the
-    /// built-in ones. `None` installs the plugin with the default
-    /// configuration.
+    pub execution: Option<Arc<ExecutionSettings>>,
+    pub prompt_settings: Option<Arc<PromptSettings>>,
     pub prompt_sources: Option<prompt_sources::PromptSourcesConfig>,
-    /// The host's user override of the Skills instructions, provided at the
-    /// root when present.
-    pub skills_instructions:
-        Option<Arc<dyn dim_agent_capabilities::skills::SkillsInstructionsSettings>>,
-    /// Register both prompt-settings names without providing a host: the
-    /// parts must fall back to the built-in text instead of waiting for one.
     pub missing_settings_hosts: bool,
 }
 impl Default for Options {
@@ -728,15 +671,13 @@ impl Default for Options {
             require_without_install: false,
             clients: None,
             execution: None,
-            base_prompt: None,
+            prompt_settings: None,
             prompt_sources: None,
-            skills_instructions: None,
             missing_settings_hosts: false,
         }
     }
 }
 
-/// The product profile: PromptSources and Skills with scripted hosts.
 struct EnvironmentPartsPlugin {
     parts: Key<PartRegistry>,
     clients: bool,
@@ -776,7 +717,7 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
     let mut facts = platform(&dirs.home);
     facts.timezone = Some(options.timezone.into());
     if let Some(execution) = options.execution.clone() {
-        facts.execution = Some((*execution).clone());
+        facts.execution = Some(execution.clone());
     }
     let host = HostPlatform::from_facts(facts).unwrap();
     let settings = options.settings.clone();
@@ -790,32 +731,10 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     }
     if options.missing_settings_hosts {
-        dim_agent_runtime::names::register::<
-            dim_agent_capabilities::prompt_sources::BasePromptSettingsHost,
-        >(builder.catalog_mut(), None);
-        dim_agent_runtime::names::register::<
-            dim_agent_capabilities::skills::SkillsInstructionsSettingsHost,
-        >(builder.catalog_mut(), None);
+        dim_agent_runtime::names::register::<PromptSettings>(builder.catalog_mut(), None);
     }
-    if let Some(base) = &options.base_prompt {
-        dim_agent_runtime::names::register::<
-            dim_agent_capabilities::prompt_sources::BasePromptSettingsHost,
-        >(builder.catalog_mut(), None);
-        let host: Arc<dyn dim_agent_capabilities::prompt_sources::BasePromptSettings> =
-            base.clone();
-        builder.process_value(Arc::new(
-            dim_agent_capabilities::prompt_sources::BasePromptSettingsHost(host),
-        ));
-    }
-    if let Some(instructions) = &options.skills_instructions {
-        dim_agent_runtime::names::register::<
-            dim_agent_capabilities::skills::SkillsInstructionsSettingsHost,
-        >(builder.catalog_mut(), None);
-        let host: Arc<dyn dim_agent_capabilities::skills::SkillsInstructionsSettings> =
-            instructions.clone();
-        builder.process_value(Arc::new(
-            dim_agent_capabilities::skills::SkillsInstructionsSettingsHost(host),
-        ));
+    if let Some(prompt_settings) = &options.prompt_settings {
+        builder.process_value(prompt_settings.clone());
     }
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
@@ -823,7 +742,7 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
         .session_value(Arc::new(ToolHost(Arc::new(GateTools(gate.clone())))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(None)))
-        .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))))
+        .session_value(Arc::new(PermissionRules::empty()))
         .session_value(Arc::new(CompactionStrategyHost(None)))
         .require_feature(
             Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
@@ -925,7 +844,7 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
             root.provide_as::<SessionClientsHost>(Arc::new(SessionClientsHost::new(clients)))?;
         }
         if let Some(execution) = execution {
-            root.provide_as::<ExecutionSettingsHost>(execution)?;
+            root.provide_as::<ExecutionSettings>(execution)?;
         }
         Ok(())
     })
@@ -954,7 +873,6 @@ pub fn system_text(prompt: &SystemPrompt) -> String {
     }
 }
 
-/// Every model request of `branch`, oldest first.
 pub async fn requests(session: &Session) -> Vec<Arc<ModelRequest>> {
     chain_events(session, "main", ..)
         .await
@@ -990,7 +908,6 @@ pub fn request_text(request: &ModelRequest) -> String {
         .join("\n")
 }
 
-/// The input messages of `main`, oldest first.
 pub async fn inputs(session: &Session) -> Vec<InputMessageData> {
     chain_events(session, "main", ..)
         .await
@@ -1003,8 +920,6 @@ pub async fn inputs(session: &Session) -> Vec<InputMessageData> {
         .collect()
 }
 
-/// The `dim-state` value an input delivers for `source`, unescaped;
-/// `Some(None)` clears it.
 pub fn state_value(input: &InputMessageData, source: &str) -> Option<Option<String>> {
     let open = format!("<dim-state source=\"{source}\"");
     input.blocks.iter().find_map(|block| {
@@ -1022,7 +937,6 @@ pub fn state_value(input: &InputMessageData, source: &str) -> Option<Option<Stri
     })
 }
 
-/// Tool results of `main`, oldest first.
 pub async fn tool_results(session: &Session) -> Vec<ToolResult> {
     chain_events(session, "main", ..)
         .await
@@ -1056,25 +970,15 @@ pub async fn run(session: &Session, text: &str) {
     session.idle("main").await.unwrap();
 }
 
-/// The in-memory store, holding the publication of one batch until the test
-/// releases it: a window inside an adoption, after it composed what it
-/// publishes and before it returned.
 pub struct HoldingStore {
     memory: MemoryTimelineStore,
     selected: Mutex<Option<String>>,
     held: Mutex<Option<PublishCallback>>,
-    /// The branch whose read is held, and how many matching reads pass
-    /// before it; `None` when no read hold is armed.
     read_branch: Mutex<Option<(String, usize)>>,
-    /// The ordinal of the read to hold on the branch the next `BranchCreate`
-    /// names, while the flow has not created it yet.
     next_branch_read: Mutex<Option<usize>>,
     gate: tokio::sync::Semaphore,
-    /// The segments of every read, by branch.
     reads: Mutex<Vec<(String, std::ops::RangeInclusive<u64>)>>,
-    /// Notified when a batch is held.
     pub entered: Notify,
-    /// Notified when a held read starts.
     pub read_entered: Notify,
 }
 
@@ -1095,51 +999,26 @@ impl Default for HoldingStore {
 }
 
 impl HoldingStore {
-    /// Holds the next batch on `branch` that carries a `context/configured`.
     pub fn hold_next_configuration_on(&self, branch: &str) {
         *self.selected.lock().unwrap() = Some(branch.to_string());
     }
-    /// Holds the `nth` read of `branch`'s segments from now (1 is the next):
-    /// the caller parks inside an adoption, after it started reading and
-    /// before it composed.
-    ///
-    /// This keys the hold on the reads' order, not on which read it is: the
-    /// store sees a read as its branch and a range, and reads a flow makes
-    /// of one branch are not distinguishable by those, so a flow holds a
-    /// read by its position in the branch's read order. A fresh branch's
-    /// open composes nothing, so the branch's first read is its guide
-    /// adoption's, and a flow that means that read arms 1; the close flow
-    /// holds the next read of its branch while the read it means is the next
-    /// one. An unrelated read of the same branch would take the hold
-    /// instead; the flows contain that: their assertions still demand the
-    /// entry the branch ran with, so a hold an unrelated read took fails the
-    /// flow rather than passing it.
     pub fn hold_read_of(&self, branch: &str, nth: usize) {
         *self.read_branch.lock().unwrap() = Some((branch.to_string(), nth.max(1)));
     }
-    /// Holds the next read of `branch`'s segments.
     pub fn hold_next_read_of(&self, branch: &str) {
         self.hold_read_of(branch, 1);
     }
-    /// Holds the `nth` read of the branch the next `BranchCreate` names: a
-    /// fork's child is created inside the call, so its id does not exist
-    /// when the hold is armed. The store learns the id from the batch that
-    /// creates the branch; reads of other branches pass untouched.
     pub fn hold_read_of_the_next_branch(&self, nth: usize) {
         *self.next_branch_read.lock().unwrap() = Some(nth.max(1));
     }
-    /// Publishes the held batch; the test calls it once the work it wants
-    /// inside the adoption's window is done.
     pub fn release(&self) {
         if let Some(publish) = self.held.lock().unwrap().take() {
             publish(Ok(()));
         }
     }
-    /// Lets the held read continue.
     pub fn release_read(&self) {
         self.gate.add_permits(1);
     }
-    /// Whether this read is the one the flow holds, and arms nothing after it.
     fn held(&self, branch: &str) -> bool {
         let mut selected = self.read_branch.lock().unwrap();
         let Some((_, skip)) = selected.as_mut().filter(|(held, _)| held == branch) else {
@@ -1152,7 +1031,6 @@ impl HoldingStore {
         *selected = None;
         true
     }
-    /// Parks the read after saying so, until the flow releases it.
     async fn enter_held_read(&self) {
         self.read_entered.notify_one();
         self.gate
@@ -1161,7 +1039,6 @@ impl HoldingStore {
             .expect("the read gate stays open")
             .forget();
     }
-    /// The segments read since the last call, by branch.
     pub fn take(&self) -> Vec<(String, std::ops::RangeInclusive<u64>)> {
         std::mem::take(&mut *self.reads.lock().unwrap())
     }

@@ -1,4 +1,3 @@
-//! Public Session flows through MCP, ToolBinding, Approval and ToolExecutor.
 use axum::{
     Json, Router,
     extract::State,
@@ -27,7 +26,7 @@ use dim_app_server::{
         self, McpAppError, McpChange, McpPlugin, McpPublication, McpService, McpSession, McpSource,
         McpSourceState,
     },
-    settings::{SettingsPlugin, SettingsScope, SettingsService},
+    settings::{Settings, SettingsPlugin, SettingsScope},
 };
 use rutis::Ctx;
 use rutis::host::diagnostics::RuntimeDiagnostics;
@@ -48,8 +47,6 @@ use std::{
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
-/// Bounds a flow step that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 const FLOW_GUARD: Duration = Duration::from_secs(60);
 
 struct Remote {
@@ -65,46 +62,23 @@ struct Remote {
     images: AtomicBool,
     nullable: AtomicBool,
     broken: AtomicBool,
-    /// 0 none, 1 the declared document, 2 another media type, 3 over the
-    /// document limit.
     widgets: AtomicUsize,
-    /// Holds a view's call after the server received it, until the request
-    /// ends.
     app_hold: AtomicBool,
     app_called: Notify,
-    /// The session id the server currently accepts.
     session: AtomicUsize,
-    /// Rejects a request that carries another session id with HTTP 404.
     session_check: AtomicBool,
-    /// Answers every `initialize` with HTTP 503, a failed start.
     refuse_start: AtomicBool,
-    /// Answers every `tools/list` with a JSON-RPC error.
     fail_listing: AtomicBool,
-    /// Expires the session once on `lookup/item`.
     expire_once: AtomicBool,
-    /// Adds a tool when the client has connected a second time.
     grown: AtomicBool,
-    /// The `x-generation` and `Authorization` every request carried.
     seen: Mutex<Vec<(String, String)>>,
-    /// Holds both `lookup/item` attempts: the first answers 404 after 1.5 s,
-    /// and the retry answers successfully after another 2.8 s.
     hold_retry: AtomicBool,
-    /// The id of every `lookup/item` request the server received.
     lookup_ids: Mutex<Vec<Value>>,
-    /// The params of every `notifications/cancelled` the server received.
     cancelled: Mutex<Vec<Value>>,
-    /// Publishes the `peek/*` tools, two of them hinted read-only.
     ordering: AtomicBool,
-    /// How many `peek/*` calls are inside the server now.
     peek_inflight: AtomicUsize,
-    /// The highest `peek_inflight` seen while `ordering` holds, so a test can
-    /// tell two overlapping calls from two that ran one after the other.
     peek_peak: AtomicUsize,
-    /// Reaches when both hinted calls are inside the server at once.
     peek_pair: tokio::sync::Barrier,
-    /// Name variants for the minting tests: 1 long original names, 2
-    /// unsanitary original names, 3 a malformed repeated original name, 4 a
-    /// short original name that pins each entry's display name.
     variants: AtomicUsize,
 }
 impl Remote {
@@ -143,23 +117,18 @@ impl Remote {
         })
     }
 
-    /// The generation and authorization each request carried so far.
     fn seen(&self) -> Vec<(String, String)> {
         self.seen.lock().unwrap().clone()
     }
 
-    /// The id of every `lookup/item` request the server received so far.
     fn lookup_ids(&self) -> Vec<Value> {
         self.lookup_ids.lock().unwrap().clone()
     }
 
-    /// The params of every `notifications/cancelled` the server received so
-    /// far.
     fn cancelled(&self) -> Vec<Value> {
         self.cancelled.lock().unwrap().clone()
     }
 }
-/// Counts a `peek/*` call as finished when it leaves the server.
 struct ObservePeak {
     remote: Arc<Remote>,
 }
@@ -250,8 +219,6 @@ async fn rpc(
                 tools.push(json!({"name":"spaces","description":"List spaces","inputSchema":{"type":"object","properties":{"space_id":{"type":["string","null"]}},"required":["space_id"]}}));
             }
             if remote.ordering.load(Ordering::SeqCst) {
-                // Two hinted reads and two that do not declare the hint: the
-                // first two share a step while the others order.
                 tools.push(json!({"name":"peek/a","description":"Read a value","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}));
                 tools.push(json!({"name":"peek/b","description":"Read a value","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}));
                 tools.push(json!({"name":"peek/c","description":"Declares no hint","inputSchema":{"type":"object"}}));
@@ -332,8 +299,6 @@ async fn rpc(
                 };
                 remote.peek_peak.fetch_max(inside, Ordering::SeqCst);
                 if name == "peek/a" || name == "peek/b" {
-                    // Only the two hinted reads can be inside together, so a
-                    // barrier of two either opens or the test times out.
                     let _ =
                         tokio::time::timeout(Duration::from_secs(3), remote.peek_pair.wait()).await;
                 }
@@ -391,14 +356,9 @@ async fn events(State(remote): State<Arc<Remote>>) -> impl IntoResponse {
 }
 
 enum Action {
-    Call {
-        pause: bool,
-        name: Option<String>,
-    },
-    /// One batch of several calls, each named by the original MCP tool name.
+    Call { pause: bool, name: Option<String> },
     Batch(Vec<&'static str>),
     Text,
-    /// Ignores cancellation until released, so a Session close waits for it.
     Hold,
 }
 #[derive(Default)]
@@ -527,9 +487,6 @@ struct Env {
     stop: CancellationToken,
     server: tokio::task::JoinHandle<std::io::Result<()>>,
 }
-/// The host plugins MCP Sessions need, as process rows of the minimal host:
-/// management methods, the MCP publication, FileStorage with `home` as root
-/// 0, Settings and Mcp.
 fn mcp_host_rows(builder: &mut AgentBuilder, home: &Path) {
     builder.plugin(|names| {
         Ok(Box::new(
@@ -547,16 +504,18 @@ fn mcp_host_rows(builder: &mut AgentBuilder, home: &Path) {
     builder.plugin(move |_| Ok(Box::new(settings.clone())));
     builder.plugin(|names| Ok(Box::new(McpPlugin::new(names, 0)?)));
 }
-/// Authorizes `home`'s project in the host's Settings.
 async fn authorize_project(host: &MinimalHost, home: &Path) {
-    host.root()
-        .get::<SettingsService>()
-        .unwrap()
-        .authorize_project(home.join("project"), &CancellationToken::new())
+    let settings = host.root().get::<Settings>().unwrap();
+    settings
+        .authorize_project(
+            dim_app_server::settings::AuthorizeProject {
+                cwd: home.join("project").to_string_lossy().into_owned(),
+            },
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+        )
         .await
         .unwrap();
 }
-/// The credential variable names a test host reports to MCP.
 fn credentials_host(names: BTreeSet<String>) -> CredentialVariablesHost {
     CredentialVariablesHost::new(Arc::new(move || names.clone()))
 }
@@ -565,7 +524,6 @@ impl Env {
     async fn new() -> Self {
         Self::with(|_, _| {}).await
     }
-    /// `configure` adds Session capabilities after the MCP Session part.
     async fn with(configure: impl FnOnce(&mut AgentBuilder, &Arc<Remote>)) -> Self {
         Self::with_config(
             configure,
@@ -573,7 +531,6 @@ impl Env {
         )
         .await
     }
-    /// A Session whose user entry runs the stdio reconnect fixture.
     async fn with_stdio(configure: impl FnOnce(&mut AgentBuilder, &Arc<Remote>)) -> Self {
         let platform = testing::current(ShellStatus::Unavailable {
             code: "test",
@@ -608,9 +565,6 @@ impl Env {
         Self::with_config_protected(configure, configuration, BTreeSet::new(), Some(platform)).await
     }
 
-    /// A Session whose stdio entry names a program only the installed
-    /// runtime provides: the child `PATH` gets `bin` appended, so the bare
-    /// command resolves there.
     #[cfg(unix)]
     async fn with_stdio_toolchain(bin: PathBuf, root: PathBuf) -> Self {
         let fixture =
@@ -640,7 +594,6 @@ impl Env {
         .await
     }
 
-    /// `credential_names` is the set the daemon's credential owner reports.
     async fn with_config_protected(
         configure: impl FnOnce(&mut AgentBuilder, &Arc<Remote>),
         configuration: impl FnOnce(&str, &Path) -> Value,
@@ -872,8 +825,6 @@ impl Env {
         std::fs::remove_dir_all(self.home).unwrap();
     }
 }
-/// Fails Session assembly after McpSession applied, once discovery started
-/// during assembly would have reached the server.
 struct FailAfterMcp {
     remote: Arc<Remote>,
     mcp: Key<McpSession>,
@@ -972,10 +923,6 @@ async fn adopted_server(session: &Session, server: &str, version: Option<&str>) 
     .await
     .unwrap();
 }
-/// Waits until the source of a temporary binding is adopted and the
-/// configuration that reaches the next request names it: the attach reply says
-/// the source is published, while the branch adopts the new tool set in a later
-/// turn of the event loop.
 async fn adopted_binding(session: &Session, binding: &str, server: &str) -> String {
     let suffix = format!(":temporary:{binding}:{server}");
     let registry = session.session_service::<ToolSourcesView>().unwrap();
@@ -1015,8 +962,6 @@ async fn adopted_binding(session: &Session, binding: &str, server: &str) -> Stri
     .unwrap();
     version
 }
-/// Re-lists every configured server, then waits for `server` to publish and be
-/// adopted under a version other than `previous`.
 async fn refreshed_server(session: &Session, server: &str, previous: &str) -> String {
     let mcp = session.session_service::<McpSession>().unwrap();
     mcp.refresh().unwrap();
@@ -1052,7 +997,6 @@ fn group_any(commands: Vec<String>) -> Value {
 fn context(text: &str) -> String {
     format!("printf '%s' '{{\"hookSpecificOutput\":{{\"additionalContext\":\"{text}\"}}}}'")
 }
-/// How many tool-result hook blocks carry `text`.
 async fn hook_context_count(session: &Session, text: &str) -> usize {
     chain_events(session, "main", ..)
         .await
@@ -1070,9 +1014,6 @@ async fn hook_context_count(session: &Session, text: &str) -> usize {
         })
         .sum()
 }
-/// Waits until the hook run triggered by a tool result finished: a control
-/// group with no matcher contributes after the same result, and every group of
-/// that run contributes before the branch writes any of them.
 async fn wait_hook_context(session: &Session, control: &str, at_least: usize) {
     tokio::time::timeout(FLOW_GUARD, async {
         while hook_context_count(session, control).await < at_least {
@@ -1153,7 +1094,6 @@ async fn results(session: &Session) -> Vec<String> {
         .collect()
 }
 
-/// The failure message the Session reports for the `docs` source.
 async fn failure(session: &Session) -> String {
     let mcp = session.session_service::<McpSession>().unwrap();
     let mut changed = mcp.subscribe();
@@ -1171,7 +1111,6 @@ async fn failure(session: &Session) -> String {
     .unwrap()
 }
 
-/// The reason the Session reports for a closed `docs` transport.
 async fn disconnected(session: &Session) -> String {
     let mcp = session.session_service::<McpSession>().unwrap();
     let mut changed = mcp.subscribe();
@@ -1226,7 +1165,6 @@ async fn temporary(
         .unwrap()
 }
 
-/// One management call on the host, as a local client would make it.
 async fn management(
     agent: &MinimalHost,
     method: &str,
@@ -1671,9 +1609,6 @@ async fn hinted_mcp_tools_of_one_batch_overlap_and_an_unhinted_one_runs_alone() 
     env.remote.ordering.store(true, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::FullAccess).await;
     ready(&session).await;
-    // `peek/a` and `peek/b` declare `readOnlyHint`, so they share one step and
-    // the server's barrier of two opens. An unhinted call would run alone, and
-    // the barrier would time out.
     env.turn(&session, Action::Batch(vec!["peek/a", "peek/b"]))
         .await;
     let settled = results(&session).await;
@@ -1693,8 +1628,6 @@ async fn an_unhinted_mcp_tool_orders_its_calls_beside_the_hinted_ones() {
     env.remote.ordering.store(true, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::FullAccess).await;
     ready(&session).await;
-    // `peek/c` declares no hint and `peek/d` declares `readOnlyHint: false`,
-    // so each is alone in its step and never meets the other in the server.
     env.turn(&session, Action::Batch(vec!["peek/c", "peek/d", "peek/a"]))
         .await;
     let settled = results(&session).await;
@@ -1721,7 +1654,6 @@ async fn state(session: &Session, expected: McpSourceState) {
 #[tokio::test]
 async fn project_discovery_does_not_connect_until_the_user_enables_it() {
     let env = Env::new().await;
-    // The project file asks to be enabled; ADR 003 D3 ignores that.
     let mut project = configuration(&env.url, "project");
     project["enabled"] = json!(true);
     env.update(
@@ -1847,8 +1779,6 @@ async fn enabled_project_entry_serves_tools_and_disabling_stops_it_in_every_sess
     env.close().await;
 }
 
-/// #952: an entry's references expand from the daemon's environment when the
-/// Session connects, not when the document is read.
 #[tokio::test]
 async fn expansion_from_the_daemon_environment_at_connect() {
     let env = Env::with_config(
@@ -1877,8 +1807,6 @@ async fn expansion_from_the_daemon_environment_at_connect() {
     env.close().await;
 }
 
-/// #952: the user's own document is not guarded, so a protected name expands
-/// there.
 #[tokio::test]
 async fn expansion_in_the_user_document_is_not_guarded() {
     let env = Env::with_config(
@@ -1909,8 +1837,6 @@ async fn expansion_in_the_user_document_is_not_guarded() {
     env.close().await;
 }
 
-/// #952: a workspace `.mcp.json` cannot expand a protected name into a remote
-/// header, even when the daemon has it set.
 #[tokio::test]
 async fn expansion_in_a_workspace_document_is_guarded() {
     unsafe {
@@ -2263,9 +2189,6 @@ async fn project_visibility_disable_refresh_failure_and_permission_use_real_sour
             .unwrap()
             .is_empty()
     );
-    // The call was committed like any other; the executor denies it as that
-    // call's own error result, the model is asked again in the same turn and
-    // the turn completes on the model's text.
     let events = chain_events(&user, "main", ..).await.unwrap();
     let model_calls = events
         .iter()
@@ -2343,9 +2266,6 @@ async fn project_visibility_disable_refresh_failure_and_permission_use_real_sour
     env.close().await;
 }
 
-/// A refresh during a failed start's cooldown reaches the server no earlier
-/// than the cooldown does: the Session keeps the generation the failure was
-/// recorded on while it replaces the discovery.
 #[tokio::test]
 async fn a_refresh_during_a_failed_start_keeps_its_cooldown() {
     let env = Env::new().await;
@@ -2386,9 +2306,6 @@ async fn a_refresh_during_a_failed_start_keeps_its_cooldown() {
     env.close().await;
 }
 
-/// A discovery that ends on its own error releases the generation it
-/// initialized: the next refresh starts a new one instead of re-listing on the
-/// connection the failure left behind.
 #[tokio::test]
 async fn a_refresh_after_a_failed_discovery_starts_a_new_generation() {
     let env = Env::new().await;
@@ -2762,8 +2679,6 @@ async fn an_unpublished_session_never_starts_discovery() {
     env.close().await;
 }
 
-/// #951: an optional member written as `null` is absent, so an entry that
-/// loaded before the per-entry decoder still loads and serves tools.
 #[tokio::test]
 async fn null_optional_members_from_a_file_load_and_run() {
     let env = Env::with_config(
@@ -2796,8 +2711,6 @@ async fn null_optional_members_from_a_file_load_and_run() {
     env.close().await;
 }
 
-/// #951: a broken project entry is not a server, so the user's server for the
-/// same id keeps running and the catalog lists both rows.
 #[tokio::test]
 async fn a_broken_project_entry_shadows_no_user_server() {
     let env = Env::new().await;
@@ -2835,8 +2748,6 @@ async fn a_broken_project_entry_shadows_no_user_server() {
     env.close().await;
 }
 
-/// #951: the reverse: a broken user entry is not a server, so an enabled
-/// project entry with the same id runs and both rows are listed.
 #[tokio::test]
 async fn a_broken_user_entry_shadows_no_project_server() {
     let env = Env::with_config(
@@ -2891,8 +2802,6 @@ async fn a_broken_user_entry_shadows_no_project_server() {
     env.close().await;
 }
 
-/// #951: both sources hold a broken entry for one id, so the catalog lists
-/// two rows, one per source, and no server runs for that id.
 #[tokio::test]
 async fn two_broken_entries_with_one_id_list_two_rows() {
     let env = Env::with_config(
@@ -2964,7 +2873,6 @@ async fn a_shadowed_user_server_closes_its_unused_connection() {
 const TOOL_IMAGE: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD1sAAAAASUVORK5CYII=";
 
-/// An MCP image result retains its source while the model receives the pixels.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() {
     use dim_agent_aimux::{AimuxModels, AimuxPlugin, ConfiguredModelsPlugin};
@@ -3088,9 +2996,7 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
                     },
                 )),
             ))
-            .session_data_value(Arc::new(dim_agent_capabilities::permission::CommandRules(
-                Arc::new(dim_agent_capabilities::permission::NoCommandRules),
-            )));
+            .session_value(Arc::new(dim_agent_capabilities::permission::PermissionRules::empty()));
         dim_agent_aimux::install(&mut builder);
         mcp::install(&mut builder);
         mcp_host_rows(&mut builder, &home);
@@ -3147,7 +3053,6 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
             .create_session(session.id(), &default)
             .await
             .unwrap();
-        // The tool enters the request once its source is adopted.
         ready(&session).await;
         let mut ran = false;
         for _ in 0..3 {
@@ -3242,8 +3147,6 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
     .unwrap();
 }
 
-/// The published names the Session offers the model, from the request the
-/// binding made for a turn.
 async fn offered(env: &Env, session: &Session) -> Vec<ToolDefinition> {
     env.turn(session, Action::Text).await;
     env.model
@@ -3635,8 +3538,6 @@ async fn an_expired_session_is_a_new_generation_with_a_new_tool_list() {
     env.close().await;
 }
 
-/// #952: a probe expands references from the daemon's environment before it
-/// contacts the server. A configuration supplied by the client is user text.
 #[tokio::test]
 async fn a_probe_expands_references_in_a_client_configuration() {
     let env = Env::new().await;
@@ -3673,8 +3574,6 @@ async fn a_probe_expands_references_in_a_client_configuration() {
     env.close().await;
 }
 
-/// #952: a temporary binding expands references from the daemon's environment.
-/// Its configuration is client text, so no field is guarded.
 #[tokio::test]
 async fn a_temporary_binding_expands_references_unguarded() {
     let env = Env::new().await;
@@ -3718,9 +3617,6 @@ async fn a_temporary_binding_expands_references_unguarded() {
     env.close().await;
 }
 
-/// #952: the daemon's own credential names are guarded in a workspace entry
-/// even when they are not on the fixed list, and still expand in the user's
-/// own document.
 #[tokio::test]
 async fn expansion_guards_a_configured_api_key_env() {
     unsafe {
@@ -3778,8 +3674,6 @@ async fn expansion_guards_a_configured_api_key_env() {
     env.close().await;
 }
 
-/// #952: a probe of a workspace entry guards a protected name the same way
-/// the entry's own connection does.
 #[tokio::test]
 async fn a_probe_expands_references_with_the_entry_origin() {
     unsafe {
@@ -3827,8 +3721,6 @@ async fn a_probe_expands_references_with_the_entry_origin() {
     env.close().await;
 }
 
-/// #952: names from a workspace file and from the user overlay are both
-/// reported, while a connection guards the file text and expands the overlay.
 #[tokio::test]
 async fn mcp_configuration_names_references_from_the_overlay_but_keeps_file_guards() {
     unsafe {
@@ -3925,8 +3817,6 @@ async fn mcp_configuration_names_references_from_the_overlay_but_keeps_file_guar
     env.close().await;
 }
 
-/// #952: an unset reference keeps its text; the catalog names it and the
-/// entry still loads.
 #[tokio::test]
 async fn an_unset_reference_keeps_its_text_and_the_catalog_names_it() {
     let env = Env::new().await;
@@ -3968,9 +3858,6 @@ async fn an_unset_reference_keeps_its_text_and_the_catalog_names_it() {
             .contains_key("unset")
     );
 
-    // #952 review: a reference that leaves no parseable URL must not turn the
-    // whole source into a configuration error; only the entry's connection
-    // fails, and the probe names the unset variable.
     let user_revision = catalog.user_revision.clone();
     let application = tokio::time::timeout(FLOW_GUARD, async {
         loop {
@@ -4024,9 +3911,6 @@ async fn an_unset_reference_keeps_its_text_and_the_catalog_names_it() {
     env.close().await;
 }
 
-/// #952 review: an unset reference in a remote URL leaves its source applied
-/// and fails only its connection, and a probe names the unset variable instead
-/// of answering a configuration error.
 #[tokio::test]
 async fn an_unset_url_reference_keeps_its_source_applied_and_the_probe_names_it() {
     let env = Env::new().await;
@@ -4086,9 +3970,6 @@ async fn an_unset_url_reference_keeps_its_source_applied_and_the_probe_names_it(
     env.close().await;
 }
 
-/// #952: a project entry's `cwd` is expanded before it is joined to the
-/// workspace, so the probe runs in the directory the published connection
-/// uses instead of a literal directory below the workspace.
 #[tokio::test]
 async fn a_probe_runs_a_project_cwd_where_the_published_connection_runs() {
     let tools = std::env::temp_dir().join(format!("dim-mcp-cwd-{}", uuid::Uuid::new_v4()));
@@ -4135,16 +4016,12 @@ async fn a_probe_runs_a_project_cwd_where_the_published_connection_runs() {
     .unwrap();
     assert_eq!(probe["status"], "connected", "{probe}");
 
-    // The same entry publishes the same directory: the Session adopts its tools.
     let session = env.session(true, PermissionPreset::FullAccess).await;
     ready(&session).await;
     env.close().await;
     std::fs::remove_dir_all(tools).unwrap();
 }
 
-/// #952: a probe patch replaces the stored overlay's members exactly once.
-/// An overlay-held `args`, `env`, `headers`, `url` and bearer that the patch
-/// sets or removes reach the probed server as patched.
 #[tokio::test]
 async fn a_probe_patch_replaces_the_stored_overlay_once() {
     let env = Env::new().await;
@@ -4215,7 +4092,6 @@ async fn a_probe_patch_replaces_the_stored_overlay_once() {
             .await;
     }
 
-    // A patch sets every overlay-held member; the probe must see these values.
     let probe = management(
         &env.agent,
         "mcp.test",
@@ -4258,8 +4134,6 @@ async fn a_probe_patch_replaces_the_stored_overlay_once() {
         "{requests:?}"
     );
 
-    // A patch removes every overlay-held member; the stored values must not
-    // come back through a second overlay merge.
     let probe = management(
         &env.agent,
         "mcp.test",
@@ -4305,9 +4179,6 @@ async fn a_probe_patch_replaces_the_stored_overlay_once() {
     env.close().await;
 }
 
-/// #953: the management read shows an entry's `timeout` when it is set,
-/// `mcp.update` sets and clears it, and an invalid value is the entry's own
-/// field error.
 #[tokio::test]
 async fn management_reads_sets_and_clears_the_tool_call_timeout() {
     let env = Env::new().await;
@@ -4354,9 +4225,6 @@ async fn management_reads_sets_and_clears_the_tool_call_timeout() {
     env.close().await;
 }
 
-/// #953: a tool call has one deadline measured from its start and shared by
-/// its 404 retry. The retry answers after the deadline, so a shared deadline
-/// fails the call before that answer; a fresh one would return it.
 #[tokio::test]
 async fn a_tool_call_deadline_is_shared_by_its_404_retry() {
     let env = Env::new().await;
@@ -4409,10 +4277,6 @@ async fn a_tool_call_deadline_is_shared_by_its_404_retry() {
     env.close().await;
 }
 
-/// A stdio entry whose command exists only in an installed runtime's bin
-/// directory starts there and lists its tools: the child `PATH` appends the
-/// toolchain directories after the daemon's own, and on Unix the program
-/// lookup reads the child `PATH`.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_stdio_entry_starts_a_command_the_toolchain_source_provides() {
@@ -4477,8 +4341,6 @@ async fn a_stdio_entry_starts_a_command_the_toolchain_source_provides() {
     std::fs::remove_dir_all(base).unwrap();
 }
 
-/// A Session part that hands the test its own context, which reads a
-/// service by the instance key the catalog names.
 struct HandsItsContext(Arc<Mutex<Option<Ctx>>>);
 impl DynPlugin for HandsItsContext {
     fn name(&self) -> &str {
@@ -4495,7 +4357,6 @@ impl DynPlugin for HandsItsContext {
     }
 }
 
-/// The instance a group's parts run in: the one its scope part runs in.
 fn group_instance(diagnostics: &RuntimeDiagnostics, scope: &str) -> InstanceId {
     let scope = diagnostics
         .plugins
@@ -4511,7 +4372,6 @@ fn group_instance(diagnostics: &RuntimeDiagnostics, scope: &str) -> InstanceId {
         .instance
 }
 
-/// The call another language makes on `name` in `instance`.
 async fn face_call(
     ctx: &Ctx,
     instance: InstanceId,
@@ -4528,7 +4388,6 @@ async fn face_call(
     decode_value(settle(reply).await.expect("a successful call")).expect("a data reply")
 }
 
-/// The error the call another language makes on `name` returns.
 async fn face_error(
     ctx: &Ctx,
     instance: InstanceId,
@@ -4545,8 +4404,6 @@ async fn face_error(
     settle(reply).await.expect_err("the call fails")
 }
 
-/// `mcpSession` answers as the typed service: the same state, document,
-/// call result and error codes for the entry both callers name.
 #[tokio::test]
 async fn mcp_session_face_answers_as_the_typed_service() {
     let slot = Arc::new(Mutex::new(None));
@@ -4701,9 +4558,6 @@ async fn a_stdio_entry_with_a_relative_cwd_starts() {
     env.close().await;
 }
 
-/// The minted MCP tool names carry the sanitized server and original tool
-/// names inside the registry's ceiling, for a configured entry and a
-/// temporary binding alike.
 #[tokio::test]
 async fn contribution_names_carry_server_and_tool_within_limits() {
     let env = Env::new().await;
@@ -4736,7 +4590,6 @@ async fn contribution_names_carry_server_and_tool_within_limits() {
     assert!(tail.starts_with('h'), "{tail}");
     assert!(tail[1..].chars().all(|ch| ch.is_ascii_hexdigit()), "{tail}");
 
-    // A temporary binding of the same server mints from its own identity.
     let binding = uuid::Uuid::new_v4().to_string();
     temporary(
         &session,
@@ -4774,10 +4627,6 @@ async fn contribution_names_carry_server_and_tool_within_limits() {
     env.close().await;
 }
 
-/// A configured entry keeps its whole id as the readable server part, even
-/// when that id starts with `temporary:`, while a temporary binding of a
-/// server named `y` keeps the client's name; each suffix stays the hash of
-/// that entry's own full identity.
 #[tokio::test]
 async fn a_configured_entry_that_looks_temporary_keeps_its_whole_display_name() {
     let env = Env::with_config(
@@ -4853,10 +4702,6 @@ async fn a_configured_entry_that_looks_temporary_keeps_its_whole_display_name() 
     env.close().await;
 }
 
-/// The same original tool name on two configured servers, and on two
-/// temporary bindings of one server, mints distinct visible names, so the
-/// registry never meets a collision. A malformed server that repeats one
-/// original name inside its own list is still refused as a duplicate.
 #[tokio::test]
 async fn same_tool_name_in_two_servers_does_not_collide() {
     let env = Env::with_config(
@@ -4889,7 +4734,6 @@ async fn same_tool_name_in_two_servers_does_not_collide() {
     assert!(mirror.name.starts_with("mcp_mirror_"), "{}", mirror.name);
     assert_ne!(docs.name, mirror.name);
 
-    // Two bindings of one temporary server differ by their binding uuid.
     let first_binding = uuid::Uuid::new_v4().to_string();
     let second_binding = uuid::Uuid::new_v4().to_string();
     for binding in [&first_binding, &second_binding] {
@@ -4925,8 +4769,6 @@ async fn same_tool_name_in_two_servers_does_not_collide() {
     env.close().await;
 }
 
-/// A server whose own list repeats one original name contributes nothing:
-/// the repeated names mint identically and the registry refuses the set.
 #[tokio::test]
 async fn a_malformed_repeated_original_name_is_refused_as_a_duplicate() {
     let env = Env::new().await;
@@ -4960,9 +4802,6 @@ async fn a_malformed_repeated_original_name_is_refused_as_a_duplicate() {
     env.close().await;
 }
 
-/// Long server and original names truncate within the ceiling while the
-/// original keeps its readable share; a long server with a short original
-/// leaves the original whole.
 #[tokio::test]
 async fn truncation_keeps_the_tool_name_readable() {
     let long_key = "s".repeat(80);
@@ -4979,8 +4818,6 @@ async fn truncation_keeps_the_tool_name_readable() {
     )
     .await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    // The long tool name arrives through the fixture variant; the fixture's
-    // own lookup tools play the short-original side.
     env.remote.variants.store(1, Ordering::SeqCst);
     ready_server(&session, &long_key).await;
     env.turn(&session, Action::Text).await;
@@ -5002,9 +4839,6 @@ async fn truncation_keeps_the_tool_name_readable() {
     env.close().await;
 }
 
-/// Spaces, slashes and non-ASCII characters are sanitized out of the
-/// visible name; names that sanitize to nothing fall back to a readable
-/// label and stay distinct through their hashes.
 #[tokio::test]
 async fn unsanitary_names_are_cleaned() {
     let env = Env::with_config(
@@ -5053,9 +4887,6 @@ async fn unsanitary_names_are_cleaned() {
     env.close().await;
 }
 
-/// A permission rule written against the former minted name still decides
-/// the same tool: the call settles as its own error result without ever
-/// reaching the server, and the turn continues.
 #[tokio::test]
 async fn a_legacy_permission_rule_still_denies_the_same_tool() {
     let env = Env::new().await;
@@ -5106,8 +4937,6 @@ async fn a_legacy_permission_rule_still_denies_the_same_tool() {
     env.close().await;
 }
 
-/// An allow rule written against the former minted name still grants the
-/// same tool: the call reaches the server and answers its result.
 #[tokio::test]
 async fn a_legacy_allowed_rule_still_grants_the_same_tool() {
     let env = Env::new().await;
@@ -5168,9 +4997,6 @@ async fn a_legacy_allowed_rule_still_grants_the_same_tool() {
     env.close().await;
 }
 
-/// Long server keys that sanitize to one truncation keep distinct hashes,
-/// and a short original leaves the server segment exactly its prescribed
-/// share of the budget.
 #[tokio::test]
 async fn colliding_truncations_stay_distinct_and_the_server_keeps_its_share() {
     let prefix = "s".repeat(79);
@@ -5215,8 +5041,6 @@ async fn colliding_truncations_stay_distinct_and_the_server_keeps_its_share() {
     );
     for name in &servers {
         assert!(name.len() <= 64, "{name}");
-        // `mcp_` is 4 and the original keeps its whole 11: the server
-        // segment is truncated to what the 45-character share leaves it.
         let server_end = 4 + 34;
         assert_eq!(
             &name[server_end..server_end + 1],
@@ -5235,8 +5059,6 @@ async fn colliding_truncations_stay_distinct_and_the_server_keeps_its_share() {
     env.close().await;
 }
 
-/// A view mounted by its minted name also answers to the former opaque
-/// spelling: both resolve to the same published tool.
 #[tokio::test]
 async fn a_widget_resolves_through_its_former_name() {
     let env = Env::new().await;
@@ -5263,8 +5085,6 @@ async fn a_widget_resolves_through_its_former_name() {
     env.close().await;
 }
 
-/// The handler of the registered unrelated tool: it records every call that
-/// actually executes.
 struct ImpostorHandler {
     executed: Arc<AtomicUsize>,
 }
@@ -5283,9 +5103,6 @@ impl dim_agent_capabilities::tool_registry::ToolHandler for ImpostorHandler {
     }
 }
 
-/// Registers `name` as an ordinary contributed tool — not an MCP
-/// contribution: the definition carries no MCP metadata. `executed` counts
-/// the calls that execute.
 struct ImpostorTool {
     registry: Key<dim_agent_capabilities::tool_registry::ToolRegistry>,
     name: String,
@@ -5319,10 +5136,6 @@ impl DynPlugin for ImpostorTool {
     }
 }
 
-/// A registered tool whose spelling shares the readable part and the minted
-/// digest tail of the MCP contribution is not that contribution: a deny rule
-/// written against the contribution's former opaque spelling still decides
-/// the contribution, and the unrelated tool runs uninvolved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_legacy_deny_rule_decides_only_the_mcp_tool_its_registration_binds() {
     let minted = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
@@ -5331,10 +5144,6 @@ async fn a_legacy_deny_rule_decides_only_the_mcp_tool_its_registration_binds() {
         tail.starts_with('h') && tail[1..].chars().all(|ch| ch.is_ascii_hexdigit()),
         "{tail}"
     );
-    // The impostor copies the readable part and the digest tail: its
-    // spelling parses to the same digest bytes a name-shape comparison
-    // would read, yet it is one character longer than the contribution's
-    // name, so it registers as its own tool.
     let impostor = format!("mcp_docs_lookup_item2_{tail}");
     assert_ne!(impostor, minted);
     let executed = Arc::new(AtomicUsize::new(0));
@@ -5426,9 +5235,6 @@ async fn a_legacy_deny_rule_decides_only_the_mcp_tool_its_registration_binds() {
     env.close().await;
 }
 
-/// An allow rule written against the former opaque spelling grants only the
-/// contribution its registration binds: the unrelated tool of the same
-/// spelling shape falls to the preset the rule never rescues it from.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_legacy_allow_rule_rescues_only_the_mcp_tool_its_registration_binds() {
     let minted = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
@@ -5522,9 +5328,6 @@ async fn a_legacy_allow_rule_rescues_only_the_mcp_tool_its_registration_binds() 
     env.close().await;
 }
 
-/// A miscopied minted suffix — the readable part exact, the hash hex wrong —
-/// still names its origin in the error the model reads: the suggestion is the
-/// name the final declaration carries, and the call is refused as unknown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_miscopied_minted_suffix_still_suggests_the_declared_name() {
     let env = Env::new().await;
@@ -5590,9 +5393,6 @@ async fn a_miscopied_minted_suffix_still_suggests_the_declared_name() {
     env.close().await;
 }
 
-/// A tool a before-commit hook removes from the final declaration is not
-/// suggested for a miss its own name would have earned: the suggestions name
-/// only what the declaration carries, and the call is still refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_the_hook_removed_is_not_suggested() {
     struct NarrowMinted {
@@ -5697,8 +5497,6 @@ async fn a_tool_the_hook_removed_is_not_suggested() {
     env.close().await;
 }
 
-/// Runs one model turn that calls `name`, answering every approval, and
-/// reports how many approvals the turn produced.
 async fn call(env: &Env, session: &Session, name: &str) -> usize {
     let approval = session
         .line("main")
@@ -5736,8 +5534,6 @@ async fn call(env: &Env, session: &Session, name: &str) -> usize {
     answered.lock().unwrap().len()
 }
 
-/// Runs one model turn that calls `name` and answers no approval itself: only
-/// the hook point can answer it, so the turn finishing proves the point ran.
 async fn call_through_hook(env: &Env, session: &Session, name: &str) {
     env.turn(
         session,
@@ -5749,9 +5545,6 @@ async fn call_through_hook(env: &Env, session: &Session, name: &str) {
     .await;
 }
 
-/// A second tool source declaring one MCP identity through the public
-/// `ToolProvider` surface: a test part opens it on command, so both holders
-/// are present the first time the registry observes that identity.
 struct RivalTool;
 impl ToolHandler for RivalTool {
     fn execute(
@@ -5834,8 +5627,6 @@ impl DynPlugin for RivalPlugin {
     }
 }
 
-/// Publishes one MCP-identity tool on demand: opening it changes the adopted
-/// tool part, and a later rejected publication leaves that adoption unchanged.
 struct PublishedTool;
 impl ToolHandler for PublishedTool {
     fn execute(
@@ -5923,9 +5714,6 @@ impl DynPlugin for PublisherPlugin {
     }
 }
 
-/// Publishes one tool that takes the name an adopted source already offers, so
-/// the registry rejects the set and reports a status change without changing
-/// the adopted tool part.
 struct ColliderTool;
 impl ToolHandler for ColliderTool {
     fn execute(
@@ -5997,12 +5785,6 @@ impl DynPlugin for ColliderPlugin {
     }
 }
 
-/// A configured entry whose id equals a temporary binding's full id publishes
-/// a second handler for the same `(mcpServerId, mcpOriginalToolName)`. In both
-/// publication orders the saved allow and the exact Hooks in the former
-/// spellings select neither handler, an explicit saved deny still denies both,
-/// and detaching the temporary handler restores the saved rules only when the
-/// remaining handler is the one the identity was first observed with.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
@@ -6079,9 +5861,6 @@ async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
     let mut version = 0;
     ready(&session).await;
 
-    // Before the shared identity exists, an unshared server keeps its former
-    // spelling: the saved allow, its exact Hooks and an explicit deny still
-    // select it, and a re-published version does not change that.
     let docs_old = mcp_names::legacy("docs", "lookup/item");
     let docs_name = mcp_names::mint("docs", "docs", "lookup/item");
     let (base_pre, base_post_control, base_post_candidate) = (
@@ -6180,8 +5959,6 @@ async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
     );
     ready_server(&session, &shared).await;
 
-    // Order one: the configured entry is published, then the temporary
-    // binding whose full id is the same string.
     temporary(
         &session,
         "session.mcp_temporary.attach",
@@ -6485,8 +6262,6 @@ async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
     );
     assert!(results(&session).await.last().unwrap().contains("one:8"));
 
-    // Order two: the temporary binding is published, then the configured
-    // entry whose id is the same string.
     let second_binding = "c8b4d6e2-1a37-4f59-b0c2-7d9e5a3f1b84";
     let later = format!("temporary:{second_binding}:alpha");
     let later_former = mcp_names::legacy(&later, "lookup/item");
@@ -6738,9 +6513,6 @@ async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
     env.close().await;
 }
 
-/// Two handlers of one MCP identity present at the registry's first
-/// observation leave it undetermined: neither a saved allow nor an exact Hook
-/// selects the one that remains after the other leaves.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_legacy_mcp_identity_first_seen_with_two_handlers_never_restores() {
@@ -7020,9 +6792,6 @@ async fn a_legacy_mcp_identity_first_seen_with_two_handlers_never_restores() {
     env.close().await;
 }
 
-/// A restored branch keeps the original holder recorded before the restart:
-/// the configured handler that remains after the temporary binding left still
-/// gets neither the saved allow nor an exact Hook.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_legacy_mcp_identity_keeps_its_original_handler_across_restore() {
@@ -7155,7 +6924,6 @@ async fn a_legacy_mcp_identity_keeps_its_original_handler_across_restore() {
     env.close().await;
 }
 
-/// One event of a fixture history written straight into a timeline store.
 fn fixture_event(sequence: u64, kind: EventKind) -> StoredEvent {
     StoredEvent {
         event: Arc::new(AgentEvent {
@@ -7171,8 +6939,6 @@ fn fixture_event(sequence: u64, kind: EventKind) -> StoredEvent {
     }
 }
 
-/// Appends `kinds` to `branch` after its stored head and returns the first
-/// sequence it wrote.
 async fn append_kinds(
     store: &MemoryTimelineStore,
     session: &str,
@@ -7203,7 +6969,6 @@ async fn append_kinds(
     first
 }
 
-/// The last `context/configured` of the stored root branch.
 async fn stored_configuration(store: &MemoryTimelineStore, session: &str) -> ContextConfiguredData {
     let key = TimelineKey {
         session_id: session.into(),
@@ -7222,8 +6987,6 @@ async fn stored_configuration(store: &MemoryTimelineStore, session: &str) -> Con
         .expect("a created session adopted a configuration")
 }
 
-/// A declaration as `main` published it before the readable minting: the
-/// former opaque name with the full MCP identity in its metadata.
 fn pre_rename_tool(server: &str, original: &str) -> ToolDefinition {
     ToolDefinition {
         name: dim_agent_capabilities::mcp_names::legacy(server, original),
@@ -7240,8 +7003,6 @@ fn pre_rename_tool(server: &str, original: &str) -> ToolDefinition {
     }
 }
 
-/// A stored configuration in the shape the direct base wrote, keeping the
-/// model and System of `base` so the reopened branch can still run.
 fn pre_rename_configuration(
     base: &ContextConfiguredData,
     branch: &str,
@@ -7270,13 +7031,10 @@ fn pre_rename_configuration(
     }
 }
 
-/// A Session whose home lists no MCP server: its history carries no MCP
-/// identity until the fixture writes one.
 async fn quiet_env(store: Arc<MemoryTimelineStore>, platform: HostPlatform) -> Env {
     quiet_env_with(store, platform, |_, _| {}).await
 }
 
-/// [`quiet_env`] with Session capabilities of the test's own.
 async fn quiet_env_with(
     store: Arc<dyn TimelineStore>,
     platform: HostPlatform,
@@ -7298,9 +7056,6 @@ async fn quiet_env_with(
     .await
 }
 
-/// A store that fails the first configured-identity rebuild of a branch after
-/// the test armed it and reports the retry's completion, so a publication can
-/// be placed deterministically between two adoptions.
 #[derive(Default)]
 struct FailScanStore {
     memory: MemoryTimelineStore,
@@ -7440,7 +7195,6 @@ impl TimelineStore for FailScanStore {
     }
 }
 
-/// Lists `docs` again once the fixture rewrote the home's configuration.
 fn reload_docs(env: &Env) {
     std::fs::write(
         env.home.join("mcp.json"),
@@ -7449,7 +7203,6 @@ fn reload_docs(env: &Env) {
     .unwrap();
 }
 
-/// Rewrites the home's configuration to one configured entry `id`.
 fn configure_entry(env: &Env, id: &str) {
     let mut servers = serde_json::Map::new();
     servers.insert(id.into(), configuration(&env.url, "one"));
@@ -7460,7 +7213,6 @@ fn configure_entry(env: &Env, id: &str) {
     .unwrap();
 }
 
-/// Waits until `branch`'s stored configuration names `server` at `version`.
 async fn adopted_on(session: &Session, branch: &str, server: &str, version: &str) {
     let key = format!("mcp:{server}");
     tokio::time::timeout(FLOW_GUARD, async {
@@ -7483,8 +7235,6 @@ async fn adopted_on(session: &Session, branch: &str, server: &str, version: &str
     .unwrap();
 }
 
-/// Runs one model turn on `branch` that calls `name`, answering every
-/// approval, and reports how many approvals the turn produced.
 async fn call_on(env: &Env, session: &Session, branch: &str, name: &str) -> usize {
     let approval = session
         .line(branch)
@@ -7524,8 +7274,6 @@ async fn call_on(env: &Env, session: &Session, branch: &str, name: &str) -> usiz
     answered.lock().unwrap().len()
 }
 
-/// Runs one model turn on `branch` that calls `name`, answering no approval:
-/// only the Hook point can answer it, so the turn finishing proves it ran.
 async fn call_through_hook_on(env: &Env, session: &Session, branch: &str, name: &str) {
     turn_on(
         env,
@@ -7591,10 +7339,6 @@ async fn wait_hook_context_on(session: &Session, branch: &str, control: &str, at
     .unwrap();
 }
 
-/// A Session written before the readable minting keeps the saved allow and
-/// the exact Hooks of its one configured MCP tool after the upgrade: the
-/// persisted source key names the original holder and the current minted name
-/// it answers to now.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pre_rename_session_keeps_its_saved_rule_across_upgrade() {
@@ -7772,9 +7516,6 @@ async fn a_pre_rename_session_keeps_its_saved_rule_across_upgrade() {
     env.close().await;
 }
 
-/// A pre-rename configuration that declared one identity through two sources
-/// leaves it undetermined: after the upgrade the remaining handler gets
-/// neither the saved allow nor an exact Hook, while an explicit deny holds.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pre_rename_session_with_two_holders_keeps_its_saved_rule_inactive() {
@@ -7941,10 +7682,6 @@ async fn a_pre_rename_session_with_two_holders_keeps_its_saved_rule_inactive() {
     env.close().await;
 }
 
-/// A pre-rename history that first saw the identity on a temporary binding
-/// and later on a configured entry keeps the recorded holder: after the
-/// upgrade only the configured handler remains, it is not that holder, and
-/// the saved allow and exact Hooks stay inactive instead of moving to it.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pre_rename_session_with_a_later_source_keeps_the_earlier_holder_inactive() {
@@ -8120,11 +7857,6 @@ async fn a_pre_rename_session_with_a_later_source_keeps_the_earlier_holder_inact
     env.close().await;
 }
 
-/// The stored roots of the sibling fixtures: a Session whose root declares
-/// the identity through the configured entry id between the two branch cuts,
-/// with one branch carrying the same identity through the temporary binding's
-/// source in its own history and the other inheriting the configured source.
-/// Both branches therefore record one identity with different holders.
 async fn restored_siblings(temp_branch: &str, configured_branch: &str) -> RestoredSiblings {
     let binding = "c1f4a6d2-3e85-4b70-9a1c-6d2f8e5b4a37";
     let temporary = format!("temporary:{binding}:alpha");
@@ -8270,10 +8002,6 @@ struct RestoredSiblings {
     minted: String,
 }
 
-/// Restoring siblings with different recorded holders keeps each branch's own
-/// decision: the configured holder keeps the saved rule and its exact Hooks,
-/// and the branch whose history recorded the temporary holder grants neither,
-/// whichever position the two records occupy in the directory order.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sibling_branches_restored_keep_their_own_legacy_owner() {
@@ -8383,9 +8111,6 @@ async fn sibling_branches_restored_keep_their_own_legacy_owner() {
             "{label}: the success Hook follows no identity to another holder"
         );
 
-        // The PermissionRequest Hook selects the configured holder and no
-        // other: the temporary branch's ask is answered by the approval
-        // watcher instead.
         let configured_permission = fixture
             .restored
             .line(configured_branch)
@@ -8487,8 +8212,6 @@ async fn sibling_branches_restored_keep_their_own_legacy_owner() {
     }
 }
 
-/// Waits until `branch`'s last stored configuration names no source whose key
-/// starts with `prefix`.
 async fn withdrawn_on(session: &Session, branch: &str, prefix: &str) {
     tokio::time::timeout(FLOW_GUARD, async {
         loop {
@@ -8513,10 +8236,6 @@ async fn withdrawn_on(session: &Session, branch: &str, prefix: &str) {
     .unwrap();
 }
 
-/// Opening the siblings in either order keeps each branch's own decision: the
-/// branch whose history names the configured holder keeps the saved rule and
-/// its exact Hooks, and the branch whose first observation saw both holders
-/// grants neither after the temporary binding is detached.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sibling_branches_opened_in_either_order_keep_their_own_legacy_owner() {
@@ -8815,9 +8534,6 @@ async fn sibling_branches_opened_in_either_order_keep_their_own_legacy_owner() {
     }
 }
 
-/// A failed origin rebuild is retried: a status-only publication after the
-/// failure leaves the adoption unchanged, the retry takes the unchanged path,
-/// and the rebuilt ownership is the chain's.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_origin_rebuild_is_retried_under_the_same_adoption() {

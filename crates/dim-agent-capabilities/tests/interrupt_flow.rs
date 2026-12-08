@@ -361,16 +361,12 @@ struct Gate {
     once: AtomicBool,
     timeline: Mutex<Option<Timeline>>,
 }
-/// Which capabilities an [`InputGate`] loads after, besides the Timeline and
-/// Dispatcher it reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum After {
     Dispatcher,
     InputQueue,
-    /// InputQueue and Loop.
     Loop,
 }
-/// Holds the first dispatch of its event key (`event`) until released.
 struct InputGate {
     gate: Arc<Gate>,
     event: &'static str,
@@ -380,7 +376,6 @@ struct InputGate {
     loop_state: Option<Key<dyn LoopState>>,
 }
 impl InputGate {
-    /// The gate as a branch part loading after `after`.
     fn part(
         names: &Names<'_>,
         gate: Arc<Gate>,
@@ -557,7 +552,6 @@ async fn a_steer_input_after_a_stop_starts_a_turn() {
     soon(agent.close()).await.unwrap();
 }
 
-/// Model whose first reply proposes one `echo` call; later replies echo.
 struct ProposesTool;
 impl ModelDriver for ProposesTool {
     fn invoke(
@@ -786,9 +780,6 @@ async fn stop_waits_for_an_interrupted_turn_whose_start_is_not_yet_dispatched() 
     soon(agent.close()).await.unwrap();
 }
 
-/// Streams the chunks a test sends to its first call, whatever the
-/// cancellation; the stream ends when the test drops the sender. Later calls
-/// echo.
 struct ChannelModel {
     first: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<ModelChunk>>>,
     cancel: Mutex<Option<CancellationToken>>,
@@ -836,7 +827,6 @@ impl ModelDriver for ChannelModel {
     }
 }
 impl ChannelModel {
-    /// The token of the first call, once it was invoked.
     async fn invoked(&self) -> CancellationToken {
         soon(async {
             loop {
@@ -903,10 +893,6 @@ fn echo_call(id: &str, text: &str) -> ToolCall {
     }
 }
 
-/// A stop during output keeps the text received so far, drops the thinking
-/// block in progress, and closes every started call, complete or not, with
-/// one result batch in start order, committed atomically before the
-/// cancelled terminal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_during_output_keeps_its_text_and_closes_every_started_call() {
     let (model, chunks) = channel_model();
@@ -1073,11 +1059,6 @@ fn replaced_terminal(events: &[Arc<AgentEvent>], request_id: &str) -> bool {
     })
 }
 
-/// A steer consumed before the request received any model output replaces
-/// it: ModelProvider cancels the invocation and writes a Cancelled terminal
-/// once its host ends, with no output even when the host keeps streaming
-/// after the cancellation. The turn then goes on with the steer. A usage
-/// chunk is a billing fact and is still committed for the replaced request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replaced_request_commits_no_output_its_host_still_streams() {
     let (model, chunks) = channel_model();
@@ -1202,9 +1183,6 @@ async fn a_replaced_request_commits_no_output_its_host_still_streams() {
     soon(agent.close()).await.unwrap();
 }
 
-/// A steer consumed while ContextPreparation prepares the request replaces
-/// it: the preparation is cancelled, the request ends Cancelled without a
-/// `model/call`, and the next request of the same turn carries the steer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_during_preparation_ends_the_request_before_the_model_call() {
     let native = Arc::new(Barrier::default());
@@ -1277,8 +1255,6 @@ async fn a_steer_during_preparation_ends_the_request_before_the_model_call() {
     soon(agent.close()).await.unwrap();
 }
 
-/// Holds `input/message` after InputQueue has committed `input/applied`, before
-/// the dispatcher can deliver that next event to any of its subscribers.
 #[derive(Default)]
 struct AppliedGate {
     armed: AtomicBool,
@@ -1330,10 +1306,6 @@ impl DynPlugin for AppliedGatePlugin {
     }
 }
 
-/// A steer applied before the request's first output but consumed by
-/// ModelProvider after that output arrived does not replace the request:
-/// ModelProvider decides by the output it received, and the steer joins the
-/// same turn once the output ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_consumed_after_the_first_output_waits_for_the_output_end() {
     let (model, chunks) = channel_model();
@@ -1418,9 +1390,6 @@ async fn a_steer_consumed_after_the_first_output_waits_for_the_output_end() {
     soon(agent.close()).await.unwrap();
 }
 
-/// Holds the commit of the next `step/model-output-end` once armed: lets the
-/// held `input/applied` of a steer go and waits a while for every handler to
-/// consume it, recording whether they did before the terminal commits.
 #[derive(Default)]
 struct TerminalHold {
     armed: AtomicBool,
@@ -1486,7 +1455,6 @@ impl DynPlugin for TerminalHoldPlugin {
         })
     }
 }
-/// Registers the steer gate after InputQueue and holds the request's terminal.
 fn hold_terminal(builder: &mut AgentBuilder) -> (Arc<AppliedGate>, Arc<TerminalHold>) {
     let gate = Arc::new(AppliedGate::default());
     let hold = Arc::new(TerminalHold::default());
@@ -1509,8 +1477,6 @@ fn hold_terminal(builder: &mut AgentBuilder) -> (Arc<AppliedGate>, Arc<TerminalH
     ));
     (gate, hold)
 }
-/// Applies a steer whose dispatch the gate holds, and arms the hold of the
-/// next terminal with it.
 async fn hold_steer(session: &Session, gate: &AppliedGate, hold: &TerminalHold) {
     gate.armed.store(true, Ordering::SeqCst);
     let steer = session
@@ -1527,9 +1493,6 @@ async fn hold_steer(session: &Session, gate: &AppliedGate, hold: &TerminalHold) 
     hold.applied.store(applied, Ordering::SeqCst);
     hold.armed.store(true, Ordering::SeqCst);
 }
-/// The steer was not consumed while the request's terminal was committed:
-/// the terminal is the failure its owner saw, and the steer still reaches
-/// the model in a later request.
 fn assert_steer_after_terminal(events: &[Arc<AgentEvent>], hold: &TerminalHold, error: &str) {
     assert!(!hold.armed.load(Ordering::SeqCst), "the terminal was held");
     assert!(
@@ -1546,12 +1509,6 @@ fn assert_steer_after_terminal(events: &[Arc<AgentEvent>], hold: &TerminalHold, 
     assert!(echoed(events, "STEER-MARKER"));
 }
 
-/// A model call that fails without output and a steer consumed by
-/// ModelProvider meanwhile: the final recheck, the terminal and releasing
-/// the call are one step under ModelProvider's state, so the steer is
-/// consumed either before it (and replaces the request) or after it; never
-/// in between, where it would find no running call yet not decide the
-/// terminal (time-bus §4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_steer_is_not_consumed_between_a_failed_call_and_its_terminal() {
     let (model, chunks) = channel_model();
@@ -1575,7 +1532,6 @@ async fn a_steer_is_not_consumed_between_a_failed_call_and_its_terminal() {
     soon(agent.close()).await.unwrap();
 }
 
-/// Fails its first preparation once released; later ones pass through.
 #[derive(Default)]
 struct FailingPrepare {
     started: Notify,
@@ -1600,9 +1556,6 @@ impl PrepareContext for FailingPrepare {
     }
 }
 
-/// The same for a preparation that fails: ContextPreparation keeps the
-/// request until its terminal is committed, under the state its steer
-/// handler takes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_steer_is_not_consumed_between_a_failed_preparation_and_its_terminal() {
     let prepare = Arc::new(FailingPrepare::default());
@@ -1638,8 +1591,6 @@ async fn a_steer_is_not_consumed_between_a_failed_preparation_and_its_terminal()
     soon(agent.close()).await.unwrap();
 }
 
-/// `stop_turn` stops the open turn it names and writes nothing for another id
-/// or for a turn that already ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_turn_stops_only_the_open_turn_it_names() {
     let (model, chunks) = channel_model();
@@ -1672,7 +1623,6 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
         .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
         .unwrap();
 
-    // Another id names no open turn: nothing is written.
     assert_eq!(
         dim_agent_capabilities::agent_loop::stop_turn(
             &control,
@@ -1689,7 +1639,6 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
             .any(|event| matches!(&event.kind, EventKind::StopInterrupt(_)))
     );
 
-    // The open turn is stopped, and its model call is cancelled.
     let sequence =
         dim_agent_capabilities::agent_loop::stop_turn(&control, &turn, "operator stop".into())
             .unwrap()
@@ -1720,7 +1669,6 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
         })
     ));
 
-    // The same turn has ended: naming it again writes nothing.
     let stops = events
         .iter()
         .filter(|event| matches!(&event.kind, EventKind::StopInterrupt(_)))
@@ -1745,16 +1693,11 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
     soon(agent.close()).await.unwrap();
 }
 
-/// One batch `[x0, x1, c2]`: X0 holds the turn, the two calls after it wait
-/// for their steps.
 struct HoldingTools {
     entered: Arc<Notify>,
-    /// Names whose calls only read.
     concurrent: Vec<&'static str>,
     started: Arc<Mutex<Vec<String>>>,
-    /// Wakes the test when the held call's cancel token fires.
     cancelled: Arc<Notify>,
-    /// Calls left running when the batch settled.
     live: Arc<AtomicUsize>,
 }
 struct Live(Arc<AtomicUsize>);
@@ -1808,7 +1751,6 @@ impl ToolDriver for HoldingTools {
     }
 }
 
-/// The model's first reply is the batch `[x0, x1, c2]`, then text.
 struct BatchModel;
 impl ModelDriver for BatchModel {
     fn invoke(

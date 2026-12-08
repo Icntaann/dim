@@ -406,9 +406,6 @@ fn interactive_file_completion_navigates_selects_and_dismisses_without_submittin
     assert!(!terminal.transcript.contains("\u{1b}[31m"));
 }
 
-/// The line composer edits graphemes atomically: inserting a combining
-/// character can merge both adjacent graphemes, so the cursor snaps to a
-/// grapheme boundary and the next delete or backspace removes the cluster.
 #[test]
 fn interactive_composer_preserves_multiline_pastes_and_edits_atomic_markers() {
     let home = Home::new();
@@ -1470,8 +1467,6 @@ fn fullscreen_session_attached_before_the_first_frame_shows_one_banner() {
     );
 }
 
-/// The model label carries the reasoning effort the Session adopted, in both
-/// terminal modes, and no suffix when the configuration carries none.
 #[test]
 fn the_model_label_shows_the_adopted_reasoning_effort_in_both_modes() {
     for fullscreen in [false, true] {
@@ -1613,9 +1608,6 @@ fn a_new_session_shows_the_effort_its_creation_adopted() {
     }
 }
 
-/// A model-config profile records the protocol its selection adopts, so the
-/// configured effort reaches the status line; a profile with no effort shows
-/// no suffix.
 #[test]
 #[ignore = "requires DIM_TEST_APP_SERVER pointing to the built production App Server"]
 fn the_model_label_shows_a_configured_profile_effort() {
@@ -1667,8 +1659,6 @@ fn the_model_label_shows_a_configured_profile_effort() {
     }
 }
 
-/// `/new` returns home: the status line keeps the provider and model it
-/// showed and drops the effort, because nothing has been adopted there yet.
 #[test]
 fn home_after_new_drops_the_previous_sessions_effort() {
     let home = Home::new();
@@ -1699,7 +1689,6 @@ fn home_after_new_drops_the_previous_sessions_effort() {
         let providers = wire.read("account.providers");
         wire.reply(&providers, json!([]));
 
-        // `/effort high` adopts the value on the first Session.
         let catalog = wire.read("provider.catalog");
         assert_eq!(catalog["params"], json!({"providerId":"test","modelId":"model"}));
         let mut capabilities = serde_json::to_value(
@@ -1720,8 +1709,6 @@ fn home_after_new_drops_the_previous_sessions_effort() {
         );
         wire.reply(&effort, json!({"outcome":"adopted"}));
 
-        // `/new` and its first message create the next Session, which
-        // inherits the model and has adopted no preference yet.
         let create = wire.read("session.create");
         assert_eq!(create["params"]["modelFromSession"], "session");
         assert!(
@@ -1756,19 +1743,13 @@ fn home_after_new_drops_the_previous_sessions_effort() {
         wire.hold();
     });
     let mut command = home.command();
-    // The waits below close on the end of a synchronized update, which frames
-    // every repaint; tmux would turn that framing off for the child.
     command.env_remove("TMUX");
     let mut terminal = Terminal::resume_tui(command);
     terminal.until("test / model · high");
     terminal.write(b"/effort high\r");
     terminal.until("Reasoning effort configuration adopted: high");
     terminal.write(b"/new\r");
-    // The palette lists `/new` with its description while it is typed, so
-    // wait for the rule the boundary commits once the command has run.
     terminal.until("─ new session ─");
-    // Widen the terminal so the whole label fits and every row is repainted:
-    // the status line at home must carry the model alone.
     let size = libc::winsize {
         ws_row: 24,
         ws_col: 200,
@@ -1889,8 +1870,6 @@ fn tui_resizing_during_thinking_preserves_multiline_history() {
     daemon.join().unwrap();
 }
 
-/// Re-picking the model the label already shows keeps its effort: an
-/// `unchanged` adoption publishes no `context/configured` fact to redraw it.
 #[test]
 fn repicking_the_current_model_keeps_the_effort() {
     let home = Home::new();
@@ -1960,9 +1939,6 @@ fn repicking_the_current_model_keeps_the_effort() {
     terminal.write(b"\r");
     terminal.until("test / model · high");
     terminal.until("Ask anything...");
-    // The picker closes and the label redraws before the host task reads
-    // provider management twice and sends the update; wait for the call the
-    // test asserts, so the deliberate kill cannot land inside that window.
     let deadline = Instant::now() + PATIENCE;
     let mut calls: Vec<Value> = Vec::new();
     while !calls
@@ -1995,8 +1971,6 @@ fn repicking_the_current_model_keeps_the_effort() {
     );
 }
 
-/// A resumed Session draws the model and effort its history adopted, not the
-/// model its `session.attach` record names.
 #[test]
 fn a_resumed_session_draws_the_adopted_model_and_effort() {
     let home = Home::new();
@@ -2027,8 +2001,6 @@ fn a_resumed_session_draws_the_adopted_model_and_effort() {
     daemon.join().unwrap();
 }
 
-/// The startup `--model` lands on the line the attach reply names: a move
-/// between attach and the update must not write it on another line.
 #[test]
 fn a_resumed_tui_adopts_the_startup_model_on_the_attached_line() {
     let home = Home::new();
@@ -2069,7 +2041,6 @@ fn a_resumed_tui_adopts_the_startup_model_on_the_attached_line() {
     daemon.join().unwrap();
 }
 
-/// The capability declaration a configuration states for `model_id`.
 fn effort_snapshot(model_id: &str, efforts: &[&str]) -> Value {
     let mut capabilities = dim_agent_types::ModelCapabilities::with_limits(64_000, 2_048);
     capabilities.reasoning = true;
@@ -2078,12 +2049,6 @@ fn effort_snapshot(model_id: &str, efforts: &[&str]) -> Value {
         "reasoning":{"supported":true,"effortOptions":efforts}})
 }
 
-/// A resumed Session folds the configuration of the line its cursor names: the
-/// attach reply's model is the root's (design §14), so a Session whose
-/// conversation is on a line shows the configuration that line adopted, read
-/// through `session.model.get` at the reply's cursor, and only the root takes
-/// the reply's. The reply's cursor stays the shown line's, and the directory
-/// answers only for a server that does not carry the field.
 #[test]
 fn a_resumed_line_mode_session_folds_the_default_branchs_cursor() {
     for (line, cursor, listed) in [
@@ -2183,7 +2148,6 @@ fn a_resumed_line_mode_session_folds_the_default_branchs_cursor() {
     }
 }
 
-/// An adoption written by another client reaches the label as it arrives.
 #[test]
 fn another_clients_adoption_redraws_the_model_label() {
     let home = Home::new();
@@ -2217,8 +2181,6 @@ fn another_clients_adoption_redraws_the_model_label() {
     daemon.join().unwrap();
 }
 
-/// A composer too narrow for the whole label sheds the effort first and the
-/// model second.
 #[test]
 fn a_narrow_composer_drops_the_effort_before_the_model() {
     for cols in [80, 26, 18] {
@@ -2588,7 +2550,6 @@ fn tui_mcp_without_a_session_reports_the_catalog_only() {
         wire.reply(&providers, json!([]));
         let catalog = wire.read("mcp.catalog");
         wire.reply(&catalog,json!({"userRevision":"1","projectRevision":null,"servers":[],"userApplication":{},"projectApplication":null}));
-        // There is no Session, so there are no Session server states to ask for.
         wire.quiet(Duration::from_millis(1200));
         let _ = quieted.send(());
         let mut line = String::new();
@@ -2607,10 +2568,6 @@ fn tui_mcp_without_a_session_reports_the_catalog_only() {
     assert!(!terminal.transcript.contains("session_closed"));
 }
 
-/// At home, before any Session exists, every command that needs one answers
-/// its own notice and sends nothing: `/export` and `/queue` name the missing
-/// Session, `/agent` names the sign-in, and a valued `/effort` names the
-/// missing model.
 #[test]
 fn tui_home_commands_without_a_session_answer_and_send_nothing() {
     for fullscreen in [false, true] {
@@ -2755,11 +2712,6 @@ fn tui_at_mentions_pick_files_from_the_working_directory() {
         let hello = wire.read("hello");
         wire.reply(&hello,json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.input.pending.blockPresence","session.methods","provider.list"]}));
         let attach = wire.read("session.attach");
-        // `/workspace` deliberately differs from the `--cwd project` this
-        // flow launched with: `@` completes local paths against the selected
-        // `--cwd`, never against the directory a daemon reports, so the
-        // reported workspace is not readable here and the picker still
-        // offers the project's files.
         wire.reply(&attach, attach_record(&attach));
         let history = wire.read("session.history");
         wire.reply(&history,json!({"events":[],"through":8,"nextAfter":8,"done":true}));
@@ -2852,7 +2804,6 @@ fn tui_skill_rows_come_from_the_catalog_and_complete_without_sending() {
         terminal.until_plain("/skill:commit task");
         terminal.write(b"\x03");
 
-        // A disabled or shadowed Skill is not offered: Tab completes nothing.
         terminal.write(b"/dep");
         terminal.raw(b"\t");
         terminal.write(b"x");
@@ -2892,8 +2843,6 @@ fn reloading_skills_changes_the_palette_rows() {
         let providers = wire.read("account.providers");
         wire.reply(&providers, json!([]));
 
-        // `/reload-skills` rescans, then reads the area: its view and the
-        // palette come from that one read.
         let refresh = wire.read("skills.refresh");
         assert_eq!(refresh["params"]["cwd"], json!("/workspace"));
         wire.reply(&refresh, json!({}));
@@ -2911,14 +2860,12 @@ fn reloading_skills_changes_the_palette_rows() {
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.until("test / model");
 
-    // Before the rescan only the command matches; the new Skill is not known.
     terminal.write(b"/rel");
     terminal.until("/reload-skills");
     assert!(!terminal.transcript.contains("/skill:release"));
     terminal.write(b"\x03");
 
     terminal.write(b"/reload-skills\r");
-    // The palette feed takes the rescan's list.
     terminal.write(b"/rel");
     terminal.until("/skill:release");
     terminal.write(b"\x03");
@@ -2953,7 +2900,6 @@ fn a_daemon_without_skill_catalog_keeps_a_working_command_palette() {
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.until("test / model");
 
-    // The failed read shows no error and leaves the command rows untouched.
     terminal.write(b"/ren");
     terminal.until("/rename");
     terminal.raw(b"\t");
@@ -2995,17 +2941,12 @@ fn tui_palette_tab_only_completes_and_enter_still_runs() {
         let mut terminal = Terminal::resume_tui(command);
         terminal.until("test / model");
 
-        // Tab completes `/keys` into the draft; the typed character that
-        // follows lands after it, so the draft proves the completion and that
-        // the key bindings panel did not open.
         terminal.write(b"/ke");
         terminal.raw(b"\t");
         terminal.write(b"x");
         terminal.until("keysx");
         terminal.write(b"\x03");
 
-        // Repeating Tab completes and never exits: the draft is still here
-        // to take the next typed character.
         terminal.write(b"/");
         for _ in 0..3 {
             terminal.raw(b"\t");
@@ -3014,7 +2955,6 @@ fn tui_palette_tab_only_completes_and_enter_still_runs() {
         terminal.until("newx");
         terminal.write(b"\x03");
 
-        // Enter still runs the completed command.
         terminal.write(b"/ke\r");
         terminal.until("Application keys");
 
@@ -3349,8 +3289,6 @@ fn mcp_catalog_and_sign_out_use_public_auth_data_and_the_selected_source() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("Revoked: false"));
 }
 
-/// An empty catalog reads as an empty catalog: one note, and no columns
-/// describing rows that are not there.
 #[test]
 fn mcp_list_says_when_no_server_is_configured() {
     let home = Home::new();
@@ -3410,9 +3348,6 @@ fn tui_mcp_says_when_no_server_is_configured() {
     daemon.join().unwrap();
 }
 
-/// The Session already knows why a server failed and what it refused;
-/// `/mcp` shows those under the server's row, sanitized, and the catalog
-/// error once. `auth_required` keeps its single sign-in hint.
 #[test]
 fn tui_mcp_shows_failure_reasons_rejections_and_the_catalog_error() {
     let home = Home::new();
@@ -3471,9 +3406,6 @@ fn tui_mcp_shows_failure_reasons_rejections_and_the_catalog_error() {
     daemon.join().unwrap();
 }
 
-/// `/mcp enable` and `/mcp disable` send what `dimcode mcp enable` /
-/// `disable` sends, report the same text, and the next `/mcp` lists the new
-/// state.
 #[test]
 fn tui_mcp_enables_and_disables_a_project_server() {
     let home = Home::new();
@@ -3494,12 +3426,10 @@ fn tui_mcp_enables_and_disables_a_project_server() {
             ],"userApplication":{},"projectApplication":null})
         };
         let session = json!({"sessionId":"session","servers":[],"catalogError":null,"closed":false});
-        // `/mcp`: the project entry starts disabled.
         let request = wire.read("mcp.catalog");
         wire.reply(&request, catalog(false));
         let state = wire.read("session.mcp");
         wire.reply(&state, session.clone());
-        // `/mcp enable docs`
         let request = wire.read("mcp.catalog");
         wire.reply(&request, catalog(false));
         let set = wire.read("mcp.set_enabled");
@@ -3519,12 +3449,10 @@ fn tui_mcp_enables_and_disables_a_project_server() {
         );
         assert!(set["params"]["cwd"].is_string());
         wire.reply(&set, json!({}));
-        // The next `/mcp` shows it enabled.
         let request = wire.read("mcp.catalog");
         wire.reply(&request, catalog(true));
         let state = wire.read("session.mcp");
         wire.reply(&state, session.clone());
-        // `/mcp disable docs`
         let request = wire.read("mcp.catalog");
         wire.reply(&request, catalog(true));
         let set = wire.read("mcp.set_enabled");
@@ -3533,7 +3461,6 @@ fn tui_mcp_enables_and_disables_a_project_server() {
             (&json!("docs"), &json!(false))
         );
         wire.reply(&set, json!({}));
-        // The next `/mcp` shows it disabled again.
         let request = wire.read("mcp.catalog");
         wire.reply(&request, catalog(false));
         let state = wire.read("session.mcp");
@@ -3561,8 +3488,6 @@ fn tui_mcp_enables_and_disables_a_project_server() {
     daemon.join().unwrap();
 }
 
-/// The standalone `mcp enable` prints the entry and the source; the TUI's
-/// `/mcp enable` shares that function.
 #[test]
 fn mcp_enable_reports_the_entry_and_the_source() {
     let home = Home::new();
@@ -3698,9 +3623,6 @@ fn interactive_mcp_sign_in_hides_secrets_retries_callbacks_and_drains_before_nex
     assert!(!terminal.transcript.contains("private-code"));
 }
 
-/// A loopback port free on both families, for the CLI to bind. It is taken
-/// below the ephemeral range: an ephemeral port released for the CLI can be
-/// taken meanwhile by an outgoing connection elsewhere on the machine.
 fn loopback_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(0);
@@ -4228,7 +4150,6 @@ fn web_without_the_web_workspace_says_how_to_get_it() {
     }
 }
 
-/// A registry that records the requests it receives; its base URL.
 fn recording_registry() -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -4421,7 +4342,6 @@ fn tui_stays_up_when_the_daemon_leaves_and_restores_the_terminal_on_exit() {
     assert_ne!(unsafe { attributes.assume_init() }.c_lflag & libc::ECHO, 0);
 }
 
-/// Provider edits use the source-built daemon, actual HTTP and a disposable home.
 #[test]
 #[ignore = "requires DIM_TEST_APP_SERVER pointing to the built production App Server"]
 fn tui_provider_management_uses_the_production_daemon_and_survives_restart() {
@@ -4660,8 +4580,6 @@ fn tui_provider_management_uses_the_production_daemon_and_survives_restart() {
         .get("result")
         .is_some()
     );
-    // From the API key: Enter moves to the model id prefix, the next to Test +
-    // apply, and the third presses it.
     terminal.write(b"second-key\r\r\r");
     terminal.until("Provider changed");
     terminal.write(b"\r");
@@ -4776,8 +4694,6 @@ fn tui_provider_management_uses_the_production_daemon_and_survives_restart() {
     terminal.until("disabled");
     terminal.write(b"Provider flow\r");
     terminal.until("Connect ");
-    // From the API key: Enter moves to the model id prefix, the next to
-    // Disconnect, and the third presses it.
     terminal.write(b"\r\r\r");
     terminal.until("Disconnected Provider flow");
     home.kill(&terminal);
@@ -4849,9 +4765,6 @@ fn tui_provider_management_uses_the_production_daemon_and_survives_restart() {
     terminal.until("disabled");
     terminal.write(b"Kimi For Coding\r");
     terminal.until("Connect kimi-for-coding");
-    // Up from the API key reaches the Base URL to replace it; from there the
-    // URL's Enter moves to the API key, the key's to the model id prefix, the
-    // next to Test + apply, and the last presses it.
     terminal.write(b"\x1b[A\x15");
     terminal.write(format!("http://{address}/v1\rfirst-key\r\r\r").as_bytes());
     terminal.until("Connected Kimi For Coding");
@@ -4905,9 +4818,6 @@ fn tui_provider_management_uses_the_production_daemon_and_survives_restart() {
     http.join().unwrap();
 }
 
-/// The daemon's UI registry (Tui design §3.6): the interface registers
-/// after attaching, detaches from a Session it leaves, and leaves with its
-/// reason on screen when the daemon asks it to; the Session is not closed.
 #[test]
 fn tui_registers_with_the_ui_registry_and_leaves_when_asked() {
     let home = Home::new();
@@ -4970,7 +4880,6 @@ fn tui_registers_with_the_ui_registry_and_leaves_when_asked() {
     });
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.until("test / model");
-    // `/new` goes home; the message starts the Session the UI moves to.
     terminal.write(b"/new\r");
     terminal.until("─ new session ─");
     terminal.write(b"hello\r");
@@ -6291,10 +6200,6 @@ fn tui_shift_tab_cycles_permissions_and_preserves_the_draft_in_both_modes() {
     }
 }
 
-/// The terminal's program status (OSC 7501) follows a run through a
-/// permission request and a question to its result, and the record is
-/// cleared on `/exit`, in both interface modes. So does the progress bar (OSC 9;4) where it is
-/// drawn, which is repeated while it shows and removed on `/exit`.
 #[test]
 fn tui_reports_the_run_state_to_the_terminal_and_clears_it_on_exit() {
     let report = |pairs: &str| format!("\x1b]7501;{pairs}\x1b\\");
@@ -6464,9 +6369,6 @@ fn tui_reports_the_run_state_to_the_terminal_and_clears_it_on_exit() {
     daemon.join().unwrap();
 }
 
-/// A terminal that answers the startup probe's `OSC 7501` query keeps the
-/// record of the run itself, so the interface sends only the record: the
-/// title stops carrying a mark and the progress bar (OSC 9;4) is not drawn.
 #[test]
 fn tui_yields_the_title_and_the_bar_to_a_terminal_that_keeps_the_record() {
     let report = |pairs: &str| format!("\x1b]7501;{pairs}\x1b\\");
@@ -6530,9 +6432,6 @@ fn tui_yields_the_title_and_the_bar_to_a_terminal_that_keeps_the_record() {
     assert!(after.contains("\x1b]7501;state=working"), "{after}");
 }
 
-/// The composer's status corner shows the main branch's context use against
-/// its window once attached, and reads it again when a run on main ends, in
-/// both interface modes.
 #[test]
 fn tui_composer_shows_context_use_and_refreshes_it_when_a_run_ends() {
     for fullscreen in [false, true] {
@@ -6622,11 +6521,6 @@ fn tui_compaction_row_runs_then_shows_the_summary_it_recorded() {
         wire.no_context();
         let providers = wire.read("account.providers");
         wire.reply(&providers, json!([]));
-        // The composer's first frame is out before the row is sent: `until`
-        // only searches what follows its last match, and a row painted above
-        // the status line in the same frame would be behind that cursor.
-        // The wait carries no deadline of its own: the main thread's `until`
-        // deadlines bound the flow, and a test that fails drops the sender.
         wait_shown.recv().unwrap();
         let budget = json!({"inputTokens":130969.0,"contextWindow":258400.0,
             "requestedMaxTokens":128000.0,"allowedMaxTokens":127431.0,"ratio":1.0});
@@ -6658,7 +6552,6 @@ fn tui_compaction_row_runs_then_shows_the_summary_it_recorded() {
                      "diagnostics":{"reason":"manual","trigger":"manual","estimatedInputTokens":300.0,
                                     "entriesReplaced":3,"modelCallCount":1,"durationMs":10,"strategy":{"kind":"summary"}}}}}));
         wire.no_context();
-        // A record whose parts cannot meet its bound: the header names them.
         wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":
             {"id":"dim-compaction-start-3","sequence":16,"create_at":1,"type":"context","name":"compaction-start",
              "data":{"through":11,"trigger":"manual","strategy":"summary"}}}));
@@ -6812,8 +6705,6 @@ fn tui_compact_displays_committed_outcomes_and_reports_an_unsupported_daemon() {
     daemon.join().unwrap();
 }
 
-/// The gauge warns at 90% of the threshold the server returned — not below —
-/// and a compaction result outside a run reads the gauge again (§7.5).
 #[test]
 fn tui_context_warning_starts_at_the_threshold_share_and_a_compaction_refreshes_it() {
     let home = Home::new();
@@ -6846,7 +6737,6 @@ fn tui_context_warning_starts_at_the_threshold_share_and_a_compaction_refreshes_
                 method => panic!("unexpected request {method:?}"),
             }
         }
-        // No deadline of its own; the main thread's `until` bounds the flow.
         wait_shown.recv().unwrap();
         wire.notice(
             "session.event",
@@ -6906,8 +6796,6 @@ fn cold_hosted_tui_opens_without_reading_the_session_catalog() {
     daemon.join().unwrap();
 }
 
-/// #556: a resume by id takes the model from the attach record, so opening
-/// the Session reads no other Session.
 #[test]
 fn resume_by_id_takes_its_model_from_the_attach_record() {
     let home = Home::new();
@@ -6937,8 +6825,6 @@ fn resume_by_id_takes_its_model_from_the_attach_record() {
     daemon.join().unwrap();
 }
 
-/// A resume by id against a server whose attach reply has no record finds
-/// the model in the catalog and still becomes ready.
 #[test]
 fn resume_by_id_finds_the_model_in_the_catalog_when_the_attach_reply_is_empty() {
     let home = Home::new();
@@ -6977,7 +6863,6 @@ fn resume_by_id_finds_the_model_in_the_catalog_when_the_attach_reply_is_empty() 
     daemon.join().unwrap();
 }
 
-/// A resumed session rebuilds its compaction rows from history.
 #[test]
 fn tui_rebuilds_compaction_rows_from_history_on_resume() {
     let home = Home::new();
@@ -7001,7 +6886,6 @@ fn tui_rebuilds_compaction_rows_from_history_on_resume() {
                 "through":8,"nextAfter":8,"done":true}),
         );
         wire.no_context();
-        // Replaying the restored compaction marks the reading stale again.
         wire.no_context();
         wire.hold();
     });
@@ -7035,11 +6919,6 @@ fn tui_rebuilds_compaction_rows_from_history_on_resume() {
     assert!(!terminal.transcript.contains("End of recorded background."));
 }
 
-/// #1380: context a prompt hook appended to the operator's message is not
-/// their words. The row carries what they sent, and the hook's block becomes
-/// one muted row naming its size, `▸` closed; its body opens with the detail
-/// setting, `/tools`, exactly as a compaction body does. One stored line is
-/// named in the singular, so the row never says `1 lines`.
 #[test]
 #[ignore = "TUI E2E runs in the local tmux suite"]
 fn tui_draws_a_prompt_hooks_context_as_a_status_row() {
@@ -7096,7 +6975,6 @@ fn tui_draws_a_prompt_hooks_context_as_a_status_row() {
         "a closed hook context keeps its body out of the transcript:\n{}",
         terminal.transcript
     );
-    // The detail setting opens the body, as it does for a compaction's summary.
     terminal.write(b"/tools\r");
     terminal.until("Hook context · 3 lines ▸");
     terminal.until("Hook context · 1 line ▸");
@@ -7117,10 +6995,6 @@ fn tui_draws_a_prompt_hooks_context_as_a_status_row() {
     daemon.join().unwrap();
 }
 
-/// #1381: a `Stop` hook's follow-up is one input a turn already ended on, not
-/// a message. The transcript draws one muted row where the input was written,
-/// `▸` closed, and `/tools` opens and closes its body as it does a hook
-/// context's.
 #[test]
 fn tui_draws_a_stop_hooks_follow_up_as_one_row() {
     let home = Home::new();
@@ -7150,8 +7024,6 @@ fn tui_draws_a_stop_hooks_follow_up_as_one_row() {
     let mut command = home.command();
     command.args(["--resume", "session"]);
     let mut terminal = Terminal::launch_tui(command);
-    // The row is a settled row, so it commits before the replayed answer's
-    // stream starts: wait for it first or the wait consumes past it.
     terminal.until("Stop hook follow-up · 3 lines ▸");
     assert!(
         !terminal.transcript.contains("<dim-hooks"),
@@ -7165,8 +7037,6 @@ fn tui_draws_a_stop_hooks_follow_up_as_one_row() {
             terminal.transcript
         );
     }
-    // The row is not a message: it wears the muted status mark, not the
-    // operator's, and the message rail and the earlier-history count skip it.
     assert!(
         !terminal
             .transcript
@@ -7174,7 +7044,6 @@ fn tui_draws_a_stop_hooks_follow_up_as_one_row() {
         "the message count skips a follow-up:\n{}",
         terminal.transcript
     );
-    // The detail setting opens the body, as it does for a hook's context.
     terminal.write(b"/tools\r");
     terminal.until("Stop hook follow-up · 3 lines ▸");
     terminal.write(b"/tools\r");
@@ -7188,8 +7057,6 @@ fn tui_draws_a_stop_hooks_follow_up_as_one_row() {
     daemon.join().unwrap();
 }
 
-/// #1380: the first block is always the operator's. A message that opens a
-/// hook marker themselves is drawn as they typed it, and gets no status row.
 #[test]
 fn tui_draws_an_operators_own_hook_marker_verbatim() {
     let home = Home::new();
@@ -7273,7 +7140,6 @@ fn tui_provider_create_recovery_preserves_changed_draft_until_confirmation() {
         entry["connection"]["baseUrl"] = json!("https://second.example/v1");
         entry["modelsListed"] = json!("listed");
         wire.reply(&update, entry.clone());
-        // The update stored the listing itself; the CLI never asks again.
         let listed = wire.read("provider.management.list");
         wire.reply(&listed, json!({"providers":[entry],"errors":[]}));
         wait_release.recv_timeout(PATIENCE).unwrap();
@@ -7297,9 +7163,6 @@ fn tui_provider_create_recovery_preserves_changed_draft_until_confirmation() {
     assert!(status.success());
 }
 
-/// `/models` edits the subagent model policy through its own management
-/// methods only: a stale save rereads instead of overwriting, cancel writes
-/// nothing, and neither the Session's model nor the provider default moves.
 #[test]
 fn tui_models_picker_edits_only_the_subagent_model_policy() {
     let home = Home::new();
@@ -7362,7 +7225,6 @@ fn tui_models_picker_edits_only_the_subagent_model_policy() {
     terminal.write(b"/models\r");
     terminal.until("Subagent models");
     terminal.until("Agent choice");
-    // Tab focuses the policy section; Enter opens its page.
     terminal.raw(b"\t\r");
     terminal.until("Inherit requesting branch");
     terminal.until("Existing members keep their models.");
@@ -7432,11 +7294,6 @@ fn tui_models_picker_edits_only_the_subagent_model_policy() {
     );
 }
 
-/// `/models` lists a Provider's models without offering `Manage models` when
-/// the daemon does not advertise the area's method, and keeps the recovery
-/// guidance as a read-only line. A Provider with nothing selectable names its
-/// models with missing limits once, and its other unavailable and disabled
-/// models beside them.
 #[test]
 fn tui_models_picker_hides_manage_models_without_management_methods() {
     let home = Home::new();
@@ -7508,9 +7365,6 @@ fn tui_models_picker_hides_manage_models_without_management_methods() {
     daemon.join().unwrap();
 }
 
-/// ←/→ in `/models` cycles advertised reasoning efforts, including `none`
-/// when the model can turn reasoning off. Enter saves the cycled effort and
-/// adopts the model with that effort plus the other saved preferences.
 #[test]
 fn tui_models_picker_cycles_reasoning_effort() {
     let home = Home::new();
@@ -7612,17 +7466,10 @@ fn tui_models_picker_cycles_reasoning_effort() {
     );
 }
 
-/// `/models` Enter writes the default the next Session in the launch workspace
-/// reads: the folder's own row when it has one, else `global`, with each
-/// write's version read from `provider.selection` for the same scope. The
-/// notice names the scope. The attached Session reports a workspace of its
-/// own, which the write must ignore.
 #[test]
 fn tui_models_picker_writes_the_default_the_launch_workspace_reads() {
     for workspace_default in [true, false] {
         let home = Home::new();
-        // Short enough that the notice stays on one transcript row at the
-        // default width, so the assertion can name the whole line.
         let project = std::path::PathBuf::from("/tmp").join(format!(
             "d-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..6]
@@ -7651,8 +7498,6 @@ fn tui_models_picker_writes_the_default_the_launch_workspace_reads() {
                     "provider.list" => json!({"providers":[{"providerId":"test","displayName":"Test","enabled":true}]}),
                     "provider.catalog" | "provider.models.query" => json!({"catalog":{"version":1,"disabledModelIds":[],"models":[
                         {"id":"model","name":"Model","capabilities":dim_agent_types::CatalogCapabilities::with_limits(128_000, 16_384)}]}}),
-                    // The folder answers only the launch workspace: the
-                    // attached Session's `/workspace` has no row either.
                     "provider.selection" => match request["params"]["cwd"].as_str() {
                         Some(cwd) if workspace_default && cwd == served => {
                             json!({"selection":{"provider_id":"test","model_id":"other","version":7}})
@@ -7681,7 +7526,6 @@ fn tui_models_picker_writes_the_default_the_launch_workspace_reads() {
         terminal.write(b"/models\r");
         terminal.until("Test / model");
         terminal.write(b"\r");
-        // The write itself, before the notice: a wrong scope fails here.
         let written = loop {
             let call = observed
                 .recv_timeout(PATIENCE)
@@ -7718,8 +7562,6 @@ fn tui_models_picker_writes_the_default_the_launch_workspace_reads() {
     }
 }
 
-/// In a non-English interface the picker draws the translated hint: `t` is
-/// applied where the hint is handed to the list, which does not translate it.
 #[test]
 fn tui_models_picker_draws_its_hint_in_the_interface_language() {
     let home = Home::new();
@@ -7761,8 +7603,6 @@ fn tui_models_picker_draws_its_hint_in_the_interface_language() {
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.until("test / model");
     terminal.write(b"/models\r");
-    // `key_hints` colours a key apart from its action, so only the action is
-    // contiguous in the drawn transcript.
     terminal.until("选择并设为默认");
     let shown = strip_ansi(&terminal.transcript);
     assert!(
@@ -8061,7 +7901,6 @@ fn member_approval_without_the_detail_method_offers_only_rejection() {
     }
 }
 
-/// `dimcode recording on` switches the `model-log` source and names the file.
 #[test]
 fn recording_on_switches_the_model_log() {
     let home = Home::new();
@@ -8109,7 +7948,6 @@ fn recording_on_switches_the_model_log() {
     );
 }
 
-/// `dimcode recording` reads the source without writing it.
 #[test]
 fn recording_reports_whether_it_is_on() {
     let home = Home::new();
@@ -8254,9 +8092,6 @@ fn tui_default_theme_respects_background_and_saved_choice() {
     }
 }
 
-/// `dimcode daemon vacuum` removes the content rows nothing references, rewrites
-/// an offline store through the sibling App Server, and reports its size before
-/// and after with what it removed (#600, #1697).
 #[test]
 fn daemon_vacuum_reclaims_an_offline_store() {
     use dim_app_server::storage::SqliteStorage;
@@ -8280,7 +8115,6 @@ fn daemon_vacuum_reclaims_an_offline_store() {
             )
             .unwrap();
     }
-    // A node content row nothing references: the maintenance entry removes it.
     connection
         .execute(
             "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES ('s', unhex(?1), 'node', ?2)",
@@ -8322,9 +8156,6 @@ fn daemon_vacuum_reclaims_an_offline_store() {
     );
 }
 
-/// `dimcode daemon migrate` refuses a held store, migrates an offline pre-v62
-/// store through the sibling App Server with a backup, and is idempotent once
-/// the store reaches the current format (#2403).
 #[test]
 fn daemon_migrate_migrates_an_offline_store() {
     use dim_app_server::storage::{STORE_FORMAT, SqliteStorage};
@@ -8420,9 +8251,6 @@ fn daemon_migrate_migrates_an_offline_store() {
     drop(SqliteStorage::open(database.clone()).unwrap());
 }
 
-/// A reply that opens with `<thinking>` draws its tag as a folded thought
-/// and its answer after it: the bytes are the model's text on the Timeline,
-/// the transcript only groups them.
 #[test]
 fn tui_groups_a_leading_thinking_tag_folded_and_expanded() {
     let home = Home::new();
@@ -8492,8 +8320,6 @@ fn tui_groups_a_leading_thinking_tag_folded_and_expanded() {
     daemon.join().unwrap();
 }
 
-/// A `<thinking>` inside the text is the literal text it is: no thought
-/// row, every byte on the answer.
 #[test]
 fn tui_shows_an_inline_thinking_tag_verbatim() {
     let home = Home::new();
@@ -8540,9 +8366,6 @@ fn tui_shows_an_inline_thinking_tag_verbatim() {
     daemon.join().unwrap();
 }
 
-/// A tag the reply never completes is the literal bytes it is: `<thin`
-/// waits on the rest of the open token, an unclosed `<thinking>` waits on
-/// the close, and neither groups nor loses one byte.
 #[test]
 fn tui_shows_unfinished_tags_verbatim() {
     for (reply, needle) in [
@@ -8593,8 +8416,6 @@ fn tui_shows_unfinished_tags_verbatim() {
     }
 }
 
-/// A tag split across two history pages groups as one row once the read of
-/// the earlier page cut joins the rest the later page carried.
 #[test]
 fn tui_groups_a_tag_split_across_history_pages() {
     let home = Home::new();
@@ -8673,9 +8494,6 @@ fn tui_groups_a_tag_split_across_history_pages() {
     daemon.join().unwrap();
 }
 
-/// A delta that opens with `<thinking>` after literal text already arrived
-/// is still answer text: the transcript keeps the bytes before it, prints
-/// the tag like any other byte, and nothing groups.
 #[test]
 fn tui_keeps_the_text_before_a_tag_starting_delta_verbatim() {
     let home = Home::new();
@@ -8709,8 +8527,6 @@ fn tui_keeps_the_text_before_a_tag_starting_delta_verbatim() {
     let mut terminal = Terminal::launch_tui(command);
     terminal.until("as an example");
     terminal.until_anywhere("The reply opens with");
-    // Inline `<...>` bytes end their visual row in the markdown rendering,
-    // so the reply prints as three contiguous fragments.
     let mut fragments = Vec::new();
     for fragment in [
         "The reply opens with <thinking>",
@@ -8739,19 +8555,12 @@ fn tui_keeps_the_text_before_a_tag_starting_delta_verbatim() {
     daemon.join().unwrap();
 }
 
-/// The text the terminal holds, scrollback included, after painting `text`:
-/// a row a live region repainted in place counts once, and only committed
-/// rows stay in history.
 fn painted_screen(text: &str, cols: u16, rows: u16) -> String {
     let mut parser = vt100::Parser::new(rows, cols, 5000);
     parser.process(text.as_bytes());
     parser.screen().contents()
 }
 
-/// A tag the model never closes keeps its thought in the live region and
-/// settles as its literal text: no row of it reaches native history while
-/// the scan can still turn it into an answer, and a resize of the settled
-/// transcript prints the body once.
 #[test]
 fn tui_holds_an_unclosed_tag_in_the_live_region_until_it_settles() {
     let home = Home::new();
@@ -8833,9 +8642,6 @@ fn tui_holds_an_unclosed_tag_in_the_live_region_until_it_settles() {
     daemon.join().unwrap();
 }
 
-/// A loaded window that starts inside a block prints its leading example
-/// tag literally: the block's start is above the window, so nothing groups
-/// and the joined bytes print once.
 #[test]
 fn tui_keeps_a_page_that_starts_inside_a_block_literal() {
     let home = Home::new();
@@ -8868,8 +8674,6 @@ fn tui_keeps_a_page_that_starts_inside_a_block_literal() {
                 continue;
             }
             if request["method"] == "session.history" && !older {
-                // The page the tail could not pay for: it carries text of
-                // the same block and still no start.
                 older = true;
                 wire.reply(
                     &request,

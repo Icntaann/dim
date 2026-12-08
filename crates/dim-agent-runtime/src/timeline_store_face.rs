@@ -8,10 +8,6 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Shared native and data binding for one Timeline backend.
-/// Clone this binding across Agents using the same provider runtime.
-/// Other runtimes may use read operations. Completion listeners must belong to
-/// the installed provider runtime; sharing this binding does not bridge runtime buses.
 #[derive(Clone)]
 pub struct TimelineStoreBinding(Arc<Binding>);
 struct Subscription {
@@ -53,9 +49,6 @@ impl Event for Completion {
     }
 }
 impl TimelineStoreBinding {
-    /// Creates the one binding shared by all consumers of this backend.
-    /// Providers must call [`Self::install`] before exposing or invoking its
-    /// face; `AgentBuilder` installs it before providing Session services.
     pub fn new(backend: Arc<dyn TimelineStore>) -> Arc<Self> {
         Arc::new(Self(Arc::new(Binding {
             backend,
@@ -64,8 +57,6 @@ impl TimelineStoreBinding {
             subscriptions: Arc::default(),
         })))
     }
-    /// Installs the storage owner context once; Agent assembly only supplies a root
-    /// context when the owner has not already installed one.
     pub fn install(&self, ctx: &Ctx) {
         self.0.ctx.get_or_init(|| ctx.clone());
     }
@@ -258,7 +249,6 @@ pub struct Snapshot {
     interpreter: String,
 }
 
-/// One commit outcome as the face reports it.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitNotice {
@@ -269,8 +259,6 @@ pub struct CommitNotice {
     pub failure: Option<StoreFault>,
 }
 
-/// A store failure as data: the variant a caller matches and the message the
-/// owner wrote.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StoreFault {
@@ -338,23 +326,18 @@ impl From<AgentError> for StoreFault {
     }
 }
 
-/// A commit listener another language hands over: it receives every completion
-/// of the subscription it registered.
 pub type CommitListener = Arc<
     dyn Fn(CommitNotice) -> rutis::host::BoxFuture<'static, std::result::Result<(), rutis::Error>>
         + Send
         + Sync,
 >;
 
-/// One `timelineStore` subscription.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitSubscription {
     pub subscription_id: String,
 }
 
-/// The `timelineStore` data face: every store operation as typed data, served
-/// by the binding that owns the backend.
 #[derive(Clone)]
 pub struct TimelineStoreFace {
     binding: TimelineStoreBinding,
@@ -434,7 +417,6 @@ impl TimelineStoreFace {
 
 #[rutis::service(name = "timelineStore")]
 impl TimelineStoreFace {
-    /// Commits a batch that another language already validated.
     pub fn append(&self, request: TimelineAppend) -> std::result::Result<(), StoreFault> {
         if rutis_bridge::session::caller().is_some() {
             return Err(StoreFault::from(AgentError::InvalidInput(
@@ -459,8 +441,6 @@ impl TimelineStoreFace {
             .map_err(StoreFault::from)
     }
 
-    /// Subscribes the calling row to the commit completions of one Session: the
-    /// subscription ends when the row unloads or the caller closes it.
     pub async fn commits(
         &self,
         ctx: &Ctx,
@@ -471,7 +451,6 @@ impl TimelineStoreFace {
             .await
     }
 
-    /// Ends one commit subscription early.
     pub async fn close_commits(
         &self,
         request: CloseCommits,
