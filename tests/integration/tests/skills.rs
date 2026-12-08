@@ -140,6 +140,7 @@ async fn wait_skill(session: &Session, name: &str, body: &str) {
             content: vec![ContentBlock::Text {
                 text: format!("/skill:{name}"),
             }],
+            citations: vec![],
         }),
         mode: InputMode::Queue,
     };

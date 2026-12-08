@@ -456,7 +456,12 @@ async fn previous_formats_convert_payloads_and_traces_atomically() {
             assert_eq!(reopened.store_id(), id);
             let pg = PostgresTimelineStore::new(reopened);
             assert_eq!(
-                serde_json::to_vec(&pg.read(&key, 1..=2).await.unwrap()).unwrap(),
+                serde_json::to_vec(
+                    &dim_agent_runtime::testing::store_records(pg.as_ref(), &key, 1..=2)
+                        .await
+                        .unwrap()
+                )
+                .unwrap(),
                 serde_json::to_vec(&batch).unwrap()
             );
             let marker = client

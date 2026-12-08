@@ -70,7 +70,7 @@ async fn write(
         )));
     }
     let mut reader =
-        Reader::with_binary_hashes(CONTENT_BUDGET_BYTES, format >= super::sqlite::FORMAT);
+        Reader::with_binary_hashes(CONTENT_BUDGET_BYTES, format >= super::sqlite::LEGACY_V62_FORMAT);
     let branches = db.branches(session.to_owned()).await?;
     line(
         out,

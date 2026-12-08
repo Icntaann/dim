@@ -390,6 +390,7 @@ fn user_input(sequence: u64, text: &str) -> StoredEvent {
         EventKind::InputMessage(InputMessageData {
             user: Some(UserInput {
                 content: vec![ContentBlock::Text { text: text.into() }],
+                citations: vec![],
             }),
             ..Default::default()
         }),
