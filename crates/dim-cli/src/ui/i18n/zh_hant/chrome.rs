@@ -674,8 +674,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "執行中有草稿：Enter {default} · Ctrl+S {alternate}"
         }
         "Empty draft: {keys} steer first queued" => "草稿為空時按 {keys} steer 第一則佇列訊息",
-        "Ctrl+O or Ctrl+P commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O 或 Ctrl+P 指令 · Esc 中斷，佇列訊息回到輸入框 · Shift+← 編輯最後一則佇列訊息"
+        "Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+O 指令 · Esc 中斷，佇列訊息回到輸入框 · Shift+← 編輯最後一則佇列訊息"
         }
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter 中斷並立即傳送：草稿與所有暫存訊息合成一則送出"

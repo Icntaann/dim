@@ -760,8 +760,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Empty draft: {keys} steer first queued" => {
             "Rascunho vazio: {keys} envia a primeira da fila para a execução atual"
         }
-        "Ctrl+O or Ctrl+P commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O ou Ctrl+P comandos · Esc interromper, as mensagens em fila voltam · Shift+← editar a última em fila"
+        "Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+O comandos · Esc interromper, as mensagens em fila voltam · Shift+← editar a última em fila"
         }
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter interrompe e envia já: o rascunho e todas as mensagens retidas como uma só"

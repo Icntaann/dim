@@ -86,9 +86,7 @@ pub fn report(fullscreen: bool, mouse: bool, default_send_mode: SubmitMode) -> V
         ),
         format!(
             "  {}",
-            t(
-                "Ctrl+O or Ctrl+P commands · Esc interrupt, queued messages return · Shift+← edit last queued"
-            )
+            t("Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued")
         ),
         format!(
             "  {}",

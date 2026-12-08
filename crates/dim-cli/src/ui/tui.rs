@@ -1652,7 +1652,7 @@ struct App {
     notified_tasks: HashSet<String>,
     /// The session's runs as the terminal's program status follows them.
     runs: Runs,
-    /// The draft set aside while Ctrl+O/Ctrl+P has the palette open; it
+    /// The draft set aside while Ctrl+O has the palette open; it
     /// comes back when command entry ends.
     palette_stash: Option<SavedDraft>,
     /// The command list a panel opened from the palette returns to: its
@@ -4400,7 +4400,7 @@ impl App {
                 return self.composer_key(key);
             }
             if (key.code == KeyCode::Char('/') && key.mods.0 & !Modifiers::SHIFT.0 == 0)
-                || (ctrl && matches!(key.code, KeyCode::Char('o' | 'p')))
+                || (ctrl && key.code == KeyCode::Char('o'))
             {
                 self.open_palette();
                 return Outcome::Continue;
@@ -4545,7 +4545,7 @@ impl App {
                     .send(self.permission_change(crate::permission::PresetSelection::Next));
                 return Outcome::Continue;
             }
-            KeyCode::Char('o' | 'p') if ctrl && !self.composer.palette_open() => {
+            KeyCode::Char('o') if ctrl && !self.composer.palette_open() => {
                 self.open_palette();
                 return Outcome::Continue;
             }
@@ -7615,7 +7615,9 @@ impl App {
         let input_budget = live_budget
             .saturating_sub(
                 3 + status_rows
-                    + if !self.fullscreen && self.composer.palette_open() {
+                    + if self.composer.palette_open()
+                        && (!self.fullscreen || !self.composer.slash_palette_open())
+                    {
                         3
                     } else {
                         0
@@ -7715,7 +7717,7 @@ impl App {
         };
         let command_entry = self.command_entry_open();
         let palette_overlay = self.fullscreen
-            && self.composer.palette_open()
+            && self.composer.slash_palette_open()
             && (self.prompt.is_none() || command_entry);
         let (cursor_row, cursor_col) = if self.composer.is_empty() || palette_overlay {
             let offer = self

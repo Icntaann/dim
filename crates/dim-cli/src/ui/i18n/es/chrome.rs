@@ -762,8 +762,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Empty draft: {keys} steer first queued" => {
             "Borrador vacío: {keys} dirige la primera de la cola a la ejecución"
         }
-        "Ctrl+O or Ctrl+P commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O o Ctrl+P comandos · Esc interrumpir, los mensajes en cola vuelven · Shift+← editar la última en cola"
+        "Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+O comandos · Esc interrumpir, los mensajes en cola vuelven · Shift+← editar la última en cola"
         }
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter interrumpe y envía ya: el borrador y todos los mensajes retenidos como uno solo"

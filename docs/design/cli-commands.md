@@ -296,6 +296,13 @@ order, not alphabetically or by recent use. The menu draws no category column:
 /tools /tui /theme /language /keys /update /report /exit
 ```
 
+At the start of an empty composer, `/` opens the combined command menu. A `/`
+typed after ordinary draft text is literal, including after whitespace. `Ctrl+P`
+keeps its editor cursor movement without opening the menu or changing the draft
+text. `Ctrl+O` remains the explicit command
+menu shortcut; it can set the draft aside while the menu is open, and closing
+the menu without sending gives the draft back with its attachments.
+
 `/devices` opens the computer picker from Home or a conversation in either
 layout. Selecting a remote computer opens its Sessions: one list ordered by last
 activity, with a green dot on Sessions that are running or have an attached
@@ -353,17 +360,22 @@ follows whitespace. Skills come after commands; a Skill leads only when its name
 starts with the query and no command name or alias does, so a name shared with a
 command keeps both rows, the command first.
 
-In scrollback and fullscreen, typing `$` into an empty composer opens a Skills-only
-list with the same eligible entries. Each row shows the Skill's bare name and
-description, without the `/skill:` prefix. Typing after `$` filters by Skill name;
-Up and Down move the selection. Enter or Tab still inserts the `/skill:<name>`
-reference without sending the draft. With no match, Enter leaves the query in the
-draft without sending it. Esc clears a filter first, then closes the unfiltered
-list. A `$` typed in an existing draft is ordinary text.
-`/` still opens the combined command menu, and `@` stays the file picker.
+In both modes, typing `$` at the start of the draft or after whitespace opens a
+Skills-only list with the same eligible entries. The list stays next to the
+composer and leaves the draft visible and editable. Each row shows the Skill's
+bare name and description. Typing after `$` filters by Skill name; Up and Down
+move the selection. A `$` typed inside a word is literal. Pasting or recalling
+text does not open the list.
+
+Enter or Tab on a match replaces only the `$` query token at the cursor with
+`/skill:<name>`, leaving the surrounding text and attachments in place. Use the
+existing whitespace after the token, or insert a space if needed. Completion
+never sends the draft. With no match, Enter leaves the query in the draft without
+sending. Escape closes only the list, leaving all typed text and the cursor in
+place. `@` stays the file picker.
 
 ```text
-› $|                     Enter → › /skill:status |
+› Check $st| before push    Tab → › Check /skill:status |before push
   > status
     staged
 ```
@@ -4060,7 +4072,7 @@ and its position, including the Confirm tab. Tab/Shift+Tab and Left/Right keep
 their existing switching behavior; tab labels cannot overflow the prompt border.
 
 A pending question does not block commands. While its free-text answer is not being
-edited, `/`, Ctrl+O and Ctrl+P open the command palette over it, drawn where that mode
+edited, `/` and Ctrl+O open the command palette over it, drawn where that mode
 draws the palette, and the question keeps its tabs, selections and typed answers. The
 palette opens command entry, which keeps the keys through the command's argument, shown
 on the composer line; Enter runs the command as it runs during a reply, and command

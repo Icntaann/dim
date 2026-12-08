@@ -4,7 +4,7 @@
 //! `xai-ratatui-textarea`; this layer adds the dim contract on top: Enter
 //! submits and Shift+Enter/Ctrl+J insert a newline, long pastes become atomic
 //! tokens, Up/Down move by drawn row and fall through to the input history,
-//! a `/` draft opens the command palette, `$` typed into an empty draft opens
+//! a `/` draft opens the command palette, `$` typed at a token boundary opens
 //! the Skills picker, and `@` opens the file picker. Files dropped or pasted as
 //! paths become `[name]` tokens, and `!` / `!!` in an empty draft enter shell mode.
 
@@ -135,7 +135,7 @@ pub struct Composer {
     shell: Option<Shell>,
     saved_shell: Option<Shell>,
     palette: PaletteState,
-    dollar_palette: bool,
+    skill_query_start: Option<usize>,
     /// The command list a panel opened from the palette returns to: its
     /// query and the row Enter took.
     palette_return: Option<(String, usize)>,
@@ -165,7 +165,7 @@ impl Composer {
             shell: None,
             saved_shell: None,
             palette: PaletteState::default(),
-            dollar_palette: false,
+            skill_query_start: None,
             palette_return: None,
             context: crate::ui::commands::Context::default(),
             skills: Vec::new(),
@@ -241,7 +241,7 @@ impl Composer {
     }
 
     pub(super) fn put_draft(&mut self, draft: SavedDraft) {
-        self.dollar_palette = false;
+        self.skill_query_start = None;
         self.history_index = draft.recalled.map(|entry| {
             self.history
                 .iter()
@@ -507,7 +507,7 @@ impl Composer {
         self.shell = None;
         self.saved_shell = None;
         self.palette = PaletteState::default();
-        self.dollar_palette = false;
+        self.skill_query_start = None;
         self.palette_return = None;
         self.picker = mentions::Picker::default();
         self.state = TextAreaState::default();
@@ -525,11 +525,19 @@ impl Composer {
     }
 
     fn palette_query(&self) -> Option<&str> {
+        self.skill_query()
+            .or_else(|| self.slash_palette_open().then(|| self.area.text()))
+    }
+
+    fn skill_query(&self) -> Option<&str> {
+        let start = self.skill_query_start?;
+        let query = self.area.text().get(start..self.area.cursor())?;
+        (query.starts_with('$') && !query.contains(char::is_whitespace)).then_some(query)
+    }
+
+    pub(super) fn slash_palette_open(&self) -> bool {
         let text = self.area.text();
-        (self.shell.is_none()
-            && (text.starts_with('/') || (self.dollar_palette && text.starts_with('$')))
-            && !text.contains(char::is_whitespace))
-        .then_some(text)
+        self.shell.is_none() && text.starts_with('/') && !text.contains(char::is_whitespace)
     }
 
     pub fn palette_open(&self) -> bool {
@@ -572,13 +580,21 @@ impl Composer {
         if let Some(outcome) = self.mention_key(key) {
             return outcome;
         }
+        if key.code == KeyCode::Char('$') && plain && self.shell.is_none() {
+            let start = self
+                .area
+                .selection_range()
+                .map_or_else(|| self.area.cursor(), |range| range.start);
+            if start == 0 || self.area.text()[..start].ends_with(char::is_whitespace) {
+                self.area.insert_str_replacing_selection("$");
+                self.prune_tokens();
+                self.skill_query_start = Some(start);
+                self.palette = PaletteState::default();
+                return Outcome::Handled;
+            }
+        }
         if self.area.text().is_empty() {
             match key.code {
-                KeyCode::Char('$') if plain && self.shell.is_none() => {
-                    self.dollar_palette = true;
-                    self.area.insert_str("$");
-                    return Outcome::Handled;
-                }
                 KeyCode::Char('!') if plain && self.shell != Some(Shell::Private) => {
                     self.shell = Some(match self.shell {
                         None => Shell::Recorded,
@@ -617,8 +633,14 @@ impl Composer {
         }
         match to_crossterm(key) {
             Some(event) => {
+                let cursor = self.area.cursor();
+                let len = self.area.text().len();
                 self.area.input(event);
-                self.dollar_palette &= self.area.text().starts_with('$');
+                if self.skill_query().is_none()
+                    || (self.area.text().len() == len && self.area.cursor() != cursor)
+                {
+                    self.skill_query_start = None;
+                }
                 self.prune_tokens();
                 Outcome::Handled
             }
@@ -627,6 +649,7 @@ impl Composer {
     }
 
     fn insert_newline(&mut self) {
+        self.skill_query_start = None;
         self.area.insert_str("\n");
     }
 
@@ -648,7 +671,9 @@ impl Composer {
                 Some(Outcome::Handled)
             }
             KeyCode::Esc => {
-                if filter.is_empty() {
+                if trigger == "$" {
+                    self.skill_query_start = None;
+                } else if filter.is_empty() {
                     self.clear();
                 } else {
                     self.area.set_text(trigger);
@@ -730,8 +755,24 @@ impl Composer {
             }
             crate::ui::rows::Kind::Command(command) => format!("/{}", command.name),
             crate::ui::rows::Kind::Skill { reference } => {
-                self.clear();
-                self.prepend_skill(reference);
+                if let Some(query) = self.skill_query() {
+                    let end = self.area.cursor();
+                    let start = end - query.len();
+                    self.skill_query_start = None;
+                    self.area
+                        .replace_range_with_element(start..end, reference, TOKEN_KIND, None);
+                    let cursor = self.area.cursor();
+                    match self.area.text()[cursor..].chars().next() {
+                        Some(ch) if ch.is_whitespace() => {
+                            self.area.set_cursor(cursor + ch.len_utf8());
+                        }
+                        _ => self.area.insert_str(" "),
+                    }
+                    self.skill_draft = true;
+                } else {
+                    self.clear();
+                    self.prepend_skill(reference);
+                }
                 return Outcome::Handled;
             }
             crate::ui::rows::Kind::Heading | crate::ui::rows::Kind::Item => {
@@ -1287,7 +1328,7 @@ impl Composer {
         {
             let (shell, entry) = Shell::split(&entry);
             self.shell = shell;
-            self.dollar_palette = false;
+            self.skill_query_start = None;
             self.area.set_text(entry);
             self.area.set_cursor(cursor.min(entry.len()));
             self.tokens.clear();
@@ -1299,6 +1340,7 @@ impl Composer {
         if text.is_empty() {
             return;
         }
+        self.skill_query_start = None;
         let chars = text.chars().count();
         let lines = text
             .replace("\r\n", "\n")
@@ -1436,6 +1478,7 @@ impl Composer {
         {
             self.area.clear_selection();
             self.area.set_cursor(offset);
+            self.skill_query_start = None;
         }
     }
 
