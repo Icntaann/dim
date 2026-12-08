@@ -439,10 +439,12 @@ async fn a_v62_store_upgrades_in_place_and_keeps_mixed_rows_reachable() {
         .create_session("mixed", &SessionConfig::default())
         .await
         .unwrap();
+    let mut old_answer = Message::text(Role::Assistant, "first answer");
+    old_answer.response_output = Some(response_output(&"r".repeat(3000), "legacy-output"));
     let old_request = request(
         vec![
             Message::text(Role::User, "first message"),
-            Message::text(Role::Assistant, "first answer"),
+            old_answer.clone(),
         ],
         false,
     );
@@ -538,14 +540,16 @@ async fn a_v62_store_upgrades_in_place_and_keeps_mixed_rows_reachable() {
     assert_eq!(old_nodes.len(), 2);
     drop(connection);
 
+    let mut crossed = Message::text(
+        Role::User,
+        format!("cross the upgrade {}", "n".repeat(3000)),
+    );
+    crossed.response_output = Some(response_output(&"n".repeat(3000), "new-output"));
     let mixed_request = request(
         vec![
             Message::text(Role::User, "first message"),
-            Message::text(Role::Assistant, "first answer"),
-            Message::text(
-                Role::User,
-                format!("cross the upgrade {}", "n".repeat(3000)),
-            ),
+            old_answer.clone(),
+            crossed,
         ],
         false,
     );
