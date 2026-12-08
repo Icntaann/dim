@@ -1,4 +1,3 @@
-//! Safe edit snapshots are projected from one admitted Provider record.
 use super::*;
 use std::time::Instant;
 use tracing::Instrument;
@@ -42,24 +41,16 @@ pub struct ManagementProvider {
     pub info: ManagementInfo,
     pub models: Option<Vec<ManagementModel>>,
     pub preferences: BTreeMap<String, ModelPreferences>,
-    /// What a connection update did with the record's models, including an
-    /// enable that fills an empty bundled catalog or endpoint listing. Absent from reads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models_listed: Option<ModelsListed>,
 }
 
-/// What `provider.update` did with the record's models for a connection change.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelsListed {
-    /// It listed the new endpoint's models and stored them in the same write
-    /// as the endpoint.
     Listed,
-    /// The record keeps its models, which are the bundled catalog's.
     Bundled,
-    /// The driver cannot list models, so the connection was saved alone.
     Unsupported,
-    /// The record is disabled, so nothing was listed.
     Disabled,
 }
 
@@ -89,8 +80,6 @@ pub struct ManagementConnection {
     pub proxy_url: Option<String>,
     pub proxy_auth_configured: bool,
     pub timeout_ms: Option<u64>,
-    /// The prefix this Provider's listed ids carry, absent when it states
-    /// none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub glued_prefix: Option<String>,
 }
@@ -108,13 +97,8 @@ pub struct ManagementModel {
     pub actions: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint_override: Option<NewApiEndpoint>,
-    /// The model this entry's id stands for, when the provider says so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
-    /// The name `provider.catalog` publishes for this row, when it differs from
-    /// `model.displayName`: a client that picks models from this read shows
-    /// what the catalog shows, and an absent field means the display name is
-    /// already the one to show.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_name: Option<String>,
 }
@@ -270,9 +254,6 @@ impl ProviderService {
                     .model_config_overrides
                     .iter()
                     .any(|entry| entry.model_id == model.model_id);
-                // The set governs the entries the provider can use: an
-                // unavailable entry keeps the enablement it has, so the
-                // owner offers no toggle for it.
                 let mut actions = if effective.unavailable_reason.is_none() {
                     vec!["set_enabled", "edit"]
                 } else {
@@ -394,15 +375,9 @@ impl ProviderService {
                     .into_iter()
                     .zip(names)
                     .map(|(effective, name)| {
-                        // The account itself can be unavailable, a fact the
-                        // record does not hold; that reason stands on top of
-                        // the one the effective limits derive.
                         let unavailable_reason = unavailable.map(str::to_owned).or_else(|| {
                             effective.unavailable.map(|unavailable| unavailable.reason)
                         });
-                        // The set governs the entries the account can use: an
-                        // unavailable entry keeps the enablement it has, so the
-                        // owner offers no toggle for it.
                         let mut actions = if unavailable.is_some() {
                             Vec::new()
                         } else if unavailable_reason.is_none() {
@@ -773,7 +748,6 @@ impl ProviderService {
                         ))
                     });
                     let (records, next, timings) = listing.await?;
-                    // Log after releasing the writer so the log sink does not affect the lease.
                     if let Some((transaction, adoptions)) = timings {
                         tracing::trace!(target: "dim_app_server::startup_timing", parent: None,
                             transaction_us = transaction.as_micros(), adoptions_us = ?adoptions,

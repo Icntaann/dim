@@ -954,12 +954,6 @@ async fn temporary_startup_rebinds_after_restart_and_preserves_parent_cut_connec
         seen.lock().unwrap().last().unwrap().1["authorization"],
         "Bearer private-original"
     );
-    // The earlier `delegate-startup` request is detached work: Collaboration
-    // holds this Session from that request until its `collaboration/result`
-    // commits (idle unload R4, §5.1), and the result wakes a turn on `main`
-    // that runs after the hold is gone. `idle` excludes detached work, so no
-    // call above witnesses either the hold or that turn; the release below is
-    // due only once both are history, which is what this waits for.
     let mut changed = session.watch("main").unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -1302,9 +1296,6 @@ async fn an_output_limit_above_the_window_is_adopted_with_the_derived_allowance(
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A compaction window below the floor of 32,000 or 10% of the capacity,
-/// when that is smaller, rises to the floor; a percentage resolves against
-/// the declared context window (ContextCompaction §5.1, #2235).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_compaction_window_resolves_percentages_and_floors() {
     let home = std::env::temp_dir().join(format!("dim-window-resolve-{}", uuid::Uuid::new_v4()));
@@ -1363,9 +1354,6 @@ async fn the_compaction_window_resolves_percentages_and_floors() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A large model window raises the floor to 32,000, and a window small enough
-/// that 10% of it is the floor resolves a small percentage against it
-/// (ContextCompaction §5.1, #2235).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_compaction_window_floor_scales_with_the_model_window() {
     let home = std::env::temp_dir().join(format!("dim-window-floor-{}", uuid::Uuid::new_v4()));
@@ -1425,9 +1413,6 @@ async fn the_compaction_window_floor_scales_with_the_model_window() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A temporary route on the built-in `xai` provider is still an xAI
-/// destination: the route connection names the `xai` vendor package, so a GIF in
-/// the conversation becomes its reference while the PNG stays pixels.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_temporary_route_on_the_builtin_xai_takes_only_the_native_xai_image_formats() {
     use base64::Engine;
@@ -1552,9 +1537,6 @@ async fn a_temporary_route_on_the_builtin_xai_takes_only_the_native_xai_image_fo
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Asserts that both environment snapshots and the `input/applied` events the
-/// queue writes for them are published in `(after, through]`, once each, and
-/// returns the facts of that segment.
 async fn opening_snapshots(
     session: &dim_agent_runtime::Session,
     after: u64,
@@ -1597,7 +1579,6 @@ async fn opening_snapshots(
     events
 }
 
-/// The presence snapshots written on `main`.
 async fn presence_snapshots(session: &dim_agent_runtime::Session) -> usize {
     use dim_agent_capabilities::environment_clients::CLIENTS;
 
@@ -1616,9 +1597,6 @@ async fn presence_snapshots(session: &dim_agent_runtime::Session) -> usize {
         .count()
 }
 
-/// A child line's own history carries TimelineTree's identity input, and both
-/// environment snapshots follow it: they append once the line is published,
-/// after the input that opens it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_line_opens_with_its_identity_input_before_its_environment_snapshots() {
     use dim_agent_capabilities::environment_clients::CLIENTS;
@@ -1721,10 +1699,6 @@ async fn a_child_line_opens_with_its_identity_input_before_its_environment_snaps
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The environment snapshots are facts of the branch opening: `session.create`
-/// and a restore return only after both snapshots and the `input/applied`
-/// events the queue writes for them are committed and dispatched, so a
-/// temporary route is admitted without a `session.idle` in between (#2165).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_opened_branch_returns_its_environment_snapshots_and_admits_a_temporary_route() {
     let home = std::env::temp_dir().join(format!("dim-opening-{}", uuid::Uuid::new_v4()));
@@ -1845,9 +1819,6 @@ async fn an_opened_branch_returns_its_environment_snapshots_and_admits_a_tempora
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A restore returns with the opening snapshots dispatched, so a first attach
-/// adopts the connection's temporary route without a `session.idle` in between
-/// (#2165, `Connection::attach`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_attached_restored_branch_adopts_its_temporary_route_without_an_idle() {
     let home = std::env::temp_dir().join(format!("dim-attach-{}", uuid::Uuid::new_v4()));
@@ -1908,8 +1879,6 @@ async fn an_attached_restored_branch_adopts_its_temporary_route_without_an_idle(
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A fork also opens its line with both environment snapshots and their
-/// `input/applied` events, so `session.fork` returns with them published.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forked_line_opens_with_its_environment_snapshots() {
     let home = std::env::temp_dir().join(format!("dim-fork-{}", uuid::Uuid::new_v4()));
@@ -1945,9 +1914,6 @@ async fn a_forked_line_opens_with_its_environment_snapshots() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A branch whose opening sealed before the part mounted, here a `Connection`
-/// reload onto a live branch, writes its presence snapshot once from the first
-/// pass after activation and not again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reloaded_connection_writes_the_presence_snapshot_once() {
     let home = std::env::temp_dir().join(format!("dim-reload-{}", uuid::Uuid::new_v4()));
@@ -2020,10 +1986,6 @@ async fn a_reloaded_connection_writes_the_presence_snapshot_once() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The startup window's raise is one field with one spelling on every reply
-/// that carries it (#2235): the real admission and the real serialization of
-/// `session.model.preview`, `session.create` and `session.model.update` all
-/// answer `autoCompactWindowElevation`, the spelling the CLI's clients read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_startup_replies_share_one_elevation_spelling() {
     let home = std::env::temp_dir().join(format!("dim-elevation-wire-{}", uuid::Uuid::new_v4()));
@@ -2096,12 +2058,6 @@ async fn the_startup_replies_share_one_elevation_spelling() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A configured Fireworks route is admitted against the model ID the Session
-/// will use. The official URL with the bare Nemotron ID is still the bundled
-/// target and stays unavailable, while a deployment ID on that URL is a
-/// capable target. Ordinary create/model-change and startup use the same
-/// route, including a startup object that carries limits but no direct
-/// connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_availability_follows_the_configured_fireworks_route() {
     const MODEL: &str = "accounts/fireworks/models/nemotron-3-ultra-nvfp4";
@@ -2128,9 +2084,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
             .await,
     );
 
-    // The deployment target is a user model of the saved Provider, on the
-    // official URL; only its deployment ID distinguishes it from the
-    // serverless model.
     let management = client
         .rpc("provider.management", json!({"providerId":"fireworks"}))
         .await;
@@ -2148,7 +2101,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
             .await,
     );
 
-    // The supported default is selectable on the bundled route.
     let ordinary = client
         .rpc(
             "session.create",
@@ -2175,7 +2127,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
         "an ordinary selection has no temporary route"
     );
 
-    // No route: the marked deployment id stays unavailable.
     let refused = client
         .rpc(
             "session.create",
@@ -2184,8 +2135,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
         .await;
     assert!(refused.get("error").is_some(), "{refused}");
 
-    // A route on the official URL still names the bundled target: the bare
-    // Nemotron ID stays unavailable.
     assert_ok(
         &client
             .rpc(
@@ -2203,7 +2152,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
         .await;
     assert!(bare_route.get("error").is_some(), "{bare_route}");
 
-    // The deployment ID on the same URL is the configured target.
     let created = client
         .rpc(
             "session.create",
@@ -2238,7 +2186,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
     };
     bound(&created_id, DEPLOYMENT);
 
-    // Model change on an ordinary Session uses the same route and target.
     assert_ok(
         &client
             .rpc(
@@ -2250,8 +2197,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
     );
     bound(&ordinary_id, DEPLOYMENT);
 
-    // Startup options without a direct connection are admitted on the same
-    // route and bind it for the first request.
     let startup = client
         .rpc(
             "session.create",
@@ -2263,7 +2208,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
     let startup_id = startup["result"]["sessionId"].as_str().unwrap().to_owned();
     bound(&startup_id, DEPLOYMENT);
 
-    // The same startup options do not turn the bare ID into a deployment.
     let bare_startup = client
         .rpc(
             "session.create",
@@ -2273,7 +2217,6 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
         .await;
     assert!(bare_startup.get("error").is_some(), "{bare_startup}");
 
-    // A standalone startup connection does not inherit the bundled marker.
     let direct = client
         .rpc(
             "session.create",

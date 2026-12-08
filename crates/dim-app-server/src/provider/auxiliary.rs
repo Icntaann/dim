@@ -1,5 +1,3 @@
-//! One model call outside any Session for a consumer that cannot hold
-//! credentials. The caller owns the choice of model; no event is written.
 use super::{ProductResolver, ProviderService};
 use dim_agent_capabilities::auxiliary_model::{self, AuxiliaryTarget};
 use dim_agent_capabilities::host::*;
@@ -39,7 +37,6 @@ impl CompleteAuxiliary for AuxiliaryModel {
     }
 }
 
-/// Provider's selectability answer for a model it does not serve.
 fn unavailable() -> AuxiliaryError {
     AuxiliaryError {
         code: AuxiliaryErrorCode::ModelUnavailable,

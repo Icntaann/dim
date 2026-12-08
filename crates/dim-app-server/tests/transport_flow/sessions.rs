@@ -1,6 +1,3 @@
-//! The Agents `sessions` service (sessions service design §16), called by
-//! name through its `dyn HostDispatch` key as a process plugin calls it.
-
 use super::*;
 use dim_agent_capabilities::permission::{Decision, Permission, PermissionRules, PermissionState};
 use dim_agent_runtime::SessionLines;
@@ -14,11 +11,8 @@ use rutis::host::{CtxHost, Key};
 use rutis_bridge::session::HostDispatch;
 use std::sync::OnceLock;
 
-/// Bounds a flow step that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 const GUARD: Duration = Duration::from_secs(30);
 
-/// Waits for `wait` and fails the flow naming the predicate it missed.
 async fn guarded<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(GUARD, wait)
         .await
@@ -31,13 +25,10 @@ mod managed_launch;
 #[path = "idle_unload.rs"]
 pub(super) mod idle_unload;
 
-/// The `sessions` service as a consumer injects it. `serve` takes no extra
-/// process rows, so a Session part injects it by name for the test.
 #[derive(Clone, Default)]
 pub(super) struct Sessions {
     service: Arc<OnceLock<Arc<dyn HostDispatch>>>,
     context: Arc<OnceLock<rutis::Ctx>>,
-    /// How often the consumer part applied; an index reload must not reload it.
     applied: Arc<AtomicUsize>,
 }
 struct SessionsConsumer {
@@ -73,8 +64,6 @@ impl rutis::host::DynPlugin for SessionsConsumer {
     }
 }
 impl Sessions {
-    /// Installs the consumer part: the first Session created injects the
-    /// `sessions` service for the test.
     pub(super) fn install(&self, builder: &mut AgentBuilder) {
         let consumer = self.clone();
         builder.require_feature(
@@ -83,7 +72,6 @@ impl Sessions {
             }),
         );
     }
-    /// One call with one request object; the reply envelope.
     pub(super) async fn call(&self, method: &str, request: Value) -> Value {
         self.raw(method, json!([request])).await
     }
@@ -101,7 +89,6 @@ impl Sessions {
         assert_eq!(reply["ok"], true, "{reply}");
         reply["value"].clone()
     }
-    /// The error code; asserts the envelope's shape.
     async fn error(&self, method: &str, request: Value) -> String {
         let reply = self.call(method, request).await;
         assert_eq!(reply["ok"], false, "{reply}");
@@ -122,8 +109,6 @@ impl Sessions {
         }
         code
     }
-    /// A withdrawal by `request.branchId`/`request.inputId`, through the
-    /// branch's `inputQueue.withdraw` data face.
     pub(super) async fn withdraw_routed(&self, request: Value) -> Value {
         let mut command = json!({"input_id": request["inputId"]});
         if let Some(reason) = request.get("reason") {
@@ -156,8 +141,6 @@ impl Sessions {
             error["code"].as_str().unwrap().to_owned()
         }
     }
-    /// A routed call to the line `at.branchId` names, under the Session
-    /// `at.sessionId` names.
     pub(super) async fn line(&self, at: &Value, method: &str, args: Value) -> Value {
         self.call(
             "call",
@@ -171,13 +154,11 @@ impl Sessions {
         )
         .await
     }
-    /// `timelineContext.idle` on the line, and its dispatched cutoff.
     pub(super) async fn idle(&self, at: &Value) -> u64 {
         let reply = self.line(at, "idle", json!([])).await;
         assert_eq!(reply["ok"], true, "{reply}");
         reply["value"].as_u64().expect("idle answers its cutoff")
     }
-    /// `timelineContext.stop` on the line, and its dispatched cutoff.
     pub(super) async fn stop(&self, at: &Value) -> u64 {
         let reply = self
             .line(at, "stop", json!(["Stopped by automation"]))
@@ -185,8 +166,6 @@ impl Sessions {
         assert_eq!(reply["ok"], true, "{reply}");
         reply["value"].as_u64().expect("stop answers its cutoff")
     }
-    /// `timelineContext.input` on the line the write names, answering the
-    /// committed event.
     pub(super) async fn input(&self, write: Value) -> Value {
         let reply = self
             .line(
@@ -198,7 +177,6 @@ impl Sessions {
         assert_eq!(reply["ok"], true, "{reply}");
         reply["value"]["event"].clone()
     }
-    /// The error code of a routed input, asserting the envelope's shape.
     pub(super) async fn input_error(&self, write: Value) -> String {
         let reply = self
             .line(
@@ -213,8 +191,6 @@ impl Sessions {
             .expect("a failure carries its code")
             .to_owned()
     }
-    /// The line's answer to the submission id `request.submissionId` names:
-    /// the committed event, or null.
     pub(super) async fn lookup(&self, request: Value) -> Value {
         let reply = self
             .line(
@@ -226,16 +202,12 @@ impl Sessions {
         assert_eq!(reply["ok"], true, "{reply}");
         reply["value"].clone()
     }
-    /// Writes one input and waits for the line to publish it, which is the
-    /// pair a caller writes when its record must not outrun the store.
     pub(super) async fn write_published(&self, write: Value) -> Value {
         let at = json!({"sessionId": write["sessionId"], "branchId": write["branchId"]});
         let event = self.input(write).await;
         let sequence = event["sequence"]
             .as_u64()
             .expect("an event carries its sequence");
-        // The write is committed; the publication is a second operation, and a
-        // reloading index answers it retryably.
         loop {
             let reply = self.line(&at, "waitPublished", json!([sequence])).await;
             if reply["ok"] == json!(true) {
@@ -251,8 +223,6 @@ impl Sessions {
     }
 }
 
-/// The `InputMessageData` a write's test shape names: the marker blocks and
-/// the user content, under the submission id and mode.
 fn input_message(write: &Value) -> Value {
     let blocks: Vec<Value> = write["rawBlocks"]
         .as_array()
@@ -282,8 +252,6 @@ fn input_message(write: &Value) -> Value {
     message
 }
 
-/// Host Session defaults of these tests: the bound of a launch without a
-/// starter.
 fn host_policy() -> Value {
     json!({"preset":"workspace-write","allowedTools":["confirm"],"disallowedTools":["blocked"]})
 }
@@ -292,17 +260,11 @@ pub(super) struct Served {
     pub(super) agent: Agent,
     pub(super) sessions: Sessions,
     pub(super) client: Client,
-    /// Executions of the `confirm` tool, which asks for approval.
     pub(super) calls: Arc<AtomicUsize>,
 }
-/// Permission's command rules from a Session part that reloads with the
-/// Agents index, as it injects Collaboration, which injects the index. While
-/// held, a reload waits in `apply`, so every branch's Permission, and with it
-/// `PermissionState`, stays unloaded.
 #[derive(Clone)]
 struct HeldRules {
     hold: Arc<tokio::sync::watch::Sender<bool>>,
-    /// Notified when a held reload waits.
     held: Arc<tokio::sync::Notify>,
 }
 struct HeldRulesPart(
@@ -333,45 +295,29 @@ impl rutis::host::DynPlugin for HeldRulesPart {
     }
 }
 
-/// How a test's daemon differs from the default one.
 #[derive(Default)]
 struct Setup {
     database: Option<std::path::PathBuf>,
     home: Option<std::path::PathBuf>,
-    /// The native execution home: Settings and its store, without a product
-    /// home.
     target_home: Option<std::path::PathBuf>,
     typescript: Option<dim_app_server::session_typescript::SessionTypeScriptConfig>,
     store: Option<Arc<dyn dim_agent_runtime::TimelineStore>>,
     controls: Option<tokio::sync::mpsc::UnboundedSender<super::session_typescript::Control>>,
-    /// Binds Permission's command rules through `HeldRules`.
     rules: Option<HeldRules>,
-    /// Configured models: launches resolve through a model-selection host.
     models: Option<Arc<dim_agent_aimux::AimuxModels>>,
-    /// The idle unload grace period instead of the host default.
     grace: Option<Duration>,
-    /// Records each Session load (idle unload flows).
     loads: Option<idle_unload::Loads>,
-    /// The model instead of the echo model.
     model: Option<Arc<dyn dim_agent_capabilities::host::ModelDriver>>,
     creation: Option<managed_launch::CreationControl>,
     dispatch_gate: Option<Arc<PendingDispatchGate>>,
     close_gate: Option<Arc<PendingCloseGate>>,
-    /// The host's Session defaults instead of the in-process `session
-    /// defaults`: launch caps without a starter bind these.
     host_policy: Option<PermissionPolicy>,
-    /// Session parts that register a lookalike tool (same name, no MCP
-    /// metadata) in exactly the Session whose cwd matches.
     impostors: Vec<(String, String)>,
-    /// Session parts that declare the `docs` identity under another name in
-    /// exactly the Session whose cwd matches, and report what the registry
-    /// answered.
     forged: Vec<(String, String, ForgedReport)>,
 }
 
 type ForgedReport = Arc<std::sync::Mutex<Option<String>>>;
 
-/// The impostor's handler: a test never lets it run.
 struct ImpostorCall;
 impl dim_agent_capabilities::tool_registry::ToolHandler for ImpostorCall {
     fn execute(
@@ -384,9 +330,6 @@ impl dim_agent_capabilities::tool_registry::ToolHandler for ImpostorCall {
     }
 }
 
-/// Registers `impostor`'s (canonicalized Session cwd, tool name) tool — a
-/// plain contribution without MCP metadata — in exactly the Sessions
-/// assembled under that directory.
 struct ImpostorPart {
     impostor: (String, String),
     identity: Key<dim_agent_runtime::SessionScope>,
@@ -433,8 +376,6 @@ impl rutis::host::DynPlugin for ImpostorPart {
     }
 }
 
-/// Declares the `docs` MCP identity under another name in the Sessions
-/// assembled under one directory, and reports the registry's answer.
 struct ForgedIdentityPart {
     forged: (String, String, ForgedReport),
     identity: Key<dim_agent_runtime::SessionScope>,
@@ -495,7 +436,6 @@ impl rutis::host::DynPlugin for ForgedIdentityPart {
 struct PendingDispatchGate {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
-    /// Also hold an `input/message` whose first Raw block starts with this.
     marker: Option<String>,
 }
 impl PendingDispatchGate {
@@ -570,9 +510,6 @@ impl rutis::host::DynPlugin for PendingDispatchPart {
     }
 }
 
-/// Holds the next branch `stop/interrupt` at dispatch, so a close can be
-/// observed between writing its interrupt and settling. Later interrupts, such
-/// as the server's own shutdown, pass.
 #[derive(Default)]
 struct PendingCloseGate {
     entered: tokio::sync::Notify,
@@ -628,9 +565,6 @@ pub(super) async fn serve_sessions(database: Option<std::path::PathBuf>) -> Serv
     })
     .await
 }
-/// Without Collaboration, whose Session parts reload with the Agents index,
-/// so a pending approval outlives an index reload; only `Setup::rules` adds
-/// a part that reloads with it.
 async fn serve_with(setup: Setup) -> Served {
     let sessions = Sessions::default();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -779,7 +713,6 @@ async fn serve_with(setup: Setup) -> Served {
         calls,
     }
 }
-/// A client Session; creating it also gives the test its consumer part.
 async fn client_session(client: &mut Client, agent: &Agent, policy: Value) -> Session {
     client_session_with(
         client,
@@ -791,9 +724,6 @@ async fn client_session(client: &mut Client, agent: &Agent, policy: Value) -> Se
     .await
 }
 
-/// A client Session whose creation names `cwd` and mounts `tools` — a
-/// registered tool is only offered when the Session's mount list names it, so
-/// a fixture that squats on a registered spelling mounts that name alongside.
 async fn client_session_with(
     client: &mut Client,
     agent: &Agent,
@@ -926,8 +856,6 @@ async fn launch_policy_cap_matches_the_shared_scheduler_contract() {
     server.shutdown();
     server.join().await.unwrap();
 }
-/// The launched Session is non-interactive, starts with the effective policy
-/// and is served to current clients.
 async fn assert_launched(client: &mut Client, agent: &Agent, reply: &Value, expected: Value) {
     assert_eq!(reply["policy"], expected);
     let session = agent
@@ -1060,7 +988,6 @@ async fn launch_caps_the_policy_by_the_starters_current_policy_or_the_host_defau
     server.join().await.unwrap();
 }
 
-/// A private directory for a native store, removed on drop.
 struct Store(std::path::PathBuf);
 impl Store {
     fn new() -> Self {
@@ -1233,8 +1160,6 @@ async fn input_replies_after_publication_and_lookup_waits_for_committed_inputs()
     })
     .await
     .unwrap();
-    // The write answers its commit; the publication is the store's, and the
-    // lookup waits for it.
     let receipt = write.await.unwrap();
     assert!(
         publication.has_pending(),
@@ -1256,7 +1181,6 @@ async fn input_replies_after_publication_and_lookup_waits_for_committed_inputs()
     server.join().await.unwrap();
 }
 
-/// Waits until the branch holds an event of `key`.
 async fn event_written(session: &Session, key: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while !chain_events(session, "main", ..)
@@ -1271,8 +1195,6 @@ async fn event_written(session: &Session, key: &str) {
     .await
     .expect("event was written");
 }
-/// A `confirm` call waits for approval: workspace-write asks for it, and the
-/// host bound allows it unconditionally only where the request does too.
 async fn awaiting_approval(sessions: &Sessions, agent: &Agent) -> Session {
     let session = launched(sessions, agent, json!({"preset":"workspace-write"})).await;
     sessions
@@ -1397,9 +1319,6 @@ async fn idle_covers_written_turns_and_waits_on_a_pending_approval_until_stop() 
     server.join().await.unwrap();
 }
 
-/// An index reload after launch admitted creation must not reply a retryable
-/// `reloading` while the Session is still created: the reply is the
-/// creation's own outcome (§6.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launch_admitted_before_an_index_reload_replies_the_created_session() {
     let store = Store::new();
@@ -1440,9 +1359,6 @@ async fn launch_admitted_before_an_index_reload_replies_the_created_session() {
     server.join().await.unwrap();
 }
 
-/// A routed idle wait on a line with a pending approval keeps waiting across
-/// an Agents index reload, which replaces the index and not the Session, and
-/// ends when the Session closes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_ends_reloading_on_an_index_reload_and_session_closed_on_close() {
     let Served {
@@ -1489,8 +1405,6 @@ async fn idle_ends_reloading_on_an_index_reload_and_session_closed_on_close() {
     server.join().await.unwrap();
 }
 
-/// Issue #62: a process plugin launches a Session, writes input, waits for
-/// idle and withdraws a held input by its `inputId`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_consumer_launches_writes_waits_and_withdraws_by_input_id() {
     let Served {
@@ -1576,8 +1490,6 @@ async fn a_consumer_launches_writes_waits_and_withdraws_by_input_id() {
     server.join().await.unwrap();
 }
 
-/// Whether `kind` is the client-presence snapshot the EnvironmentClients
-/// branch part appends once after publication (EnvironmentClients §5).
 fn client_presence(kind: &EventKind) -> bool {
     let presence = format!(
         "<dim-state source=\"{}\">",
@@ -1589,10 +1501,6 @@ fn client_presence(kind: &EventKind) -> bool {
                 if text.starts_with(&presence)))
 }
 
-/// Waits for the branch's first published event after `after` that is not the
-/// client-presence snapshot, and returns it. That snapshot comes from the
-/// part's own task, so it can take any sequence after `after`; every other
-/// event is returned in order.
 async fn published_after(session: &Session, after: u64) -> Arc<AgentEvent> {
     let publication = session.publication("main").unwrap();
     let mut watch = publication.watch();
@@ -1619,11 +1527,6 @@ async fn published_after(session: &Session, after: u64) -> Arc<AgentEvent> {
     .expect("the next event is published")
 }
 
-/// Sessions §6.6: a withdraw whose command was written before a close starts
-/// is decided by that branch's InputQueue, not by the close. Dispatch is held
-/// before the command, so the close's `stop/interrupt` is published ahead of
-/// the deletion: the reply is `deleted` with the deletion's sequence, a retry
-/// after the close fails `session_closed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn withdraw_is_decided_when_its_command_precedes_a_close() {
     let gate = Arc::new(PendingDispatchGate::default());
@@ -1714,9 +1617,6 @@ async fn withdraw_is_decided_when_its_command_precedes_a_close() {
     server.join().await.unwrap();
 }
 
-/// Sessions §6.6: a close that starts after the command was written replies
-/// neither `reloading` nor `session_closed` when InputQueue decides the command
-/// `notHeld` either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn withdraw_replies_not_held_when_its_command_precedes_a_close() {
     let gate = Arc::new(PendingDispatchGate::default());
@@ -1788,9 +1688,6 @@ async fn withdraw_replies_not_held_when_its_command_precedes_a_close() {
     server.join().await.unwrap();
 }
 
-/// Sessions §6.6: after the command was written, an index unload during the
-/// call replies `reloading` and leaves the outcome to InputQueue, which decides
-/// the command from history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn withdraw_replies_reloading_when_the_index_unloads_after_its_command() {
     let gate = Arc::new(PendingDispatchGate::default());
@@ -1964,12 +1861,6 @@ async fn history_pages_the_branch_through_a_fixed_sequence_on_batch_boundaries()
     server.join().await.unwrap();
 }
 
-/// Sessions §6.8 and §8.7: a consumer deletes a Session it launched through
-/// S5c's delete. A wait on the run ends `session_closed`, so do later calls,
-/// and deleting an absent Session succeeds. An index reload does not cut a
-/// started delete short. A delete that fails after its close replies
-/// `failed` and leaves the Session closed with its rows; the consumer's retry
-/// deletes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_consumer_deletes_its_launched_session_and_retries_a_failed_delete() {
     use std::os::unix::fs::PermissionsExt;
@@ -2086,8 +1977,10 @@ async fn a_consumer_deletes_its_launched_session_and_retries_a_failed_delete() {
     let failed = sessions.error("delete", delete(&id)).await;
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(failed, "failed");
-    // Closed in this process with its rows kept (S5c D5).
-    assert!(stored(&id));
+    assert!(
+        stored(&id),
+        "failed delete must keep stored rows while Session stays closed"
+    );
     let closed = sessions
         .line(
             &json!({"sessionId":id,"branchId":"main"}),
@@ -2105,9 +1998,6 @@ async fn a_consumer_deletes_its_launched_session_and_retries_a_failed_delete() {
     server.join().await.unwrap();
 }
 
-/// Sessions §6.1 and D5: a starter whose Permission is reloading fails the
-/// launch with `reloading` instead of falling back to the host bound; once
-/// Permission is back, the same launch succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_launch_fails_reloading_while_the_starters_permission_reloads() {
     let rules = HeldRules {
@@ -2170,10 +2060,6 @@ async fn a_launch_fails_reloading_while_the_starters_permission_reloads() {
     server.join().await.unwrap();
 }
 
-/// Sessions §6.1, the `model` row: with a model-selection host (configured
-/// models, as in the product), a launch resolves its model through the host,
-/// the request's over the Agent profile's; a model the host cannot resolve
-/// fails the launch and creates nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_launch_resolves_its_model_through_the_model_selection_host() {
     use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
@@ -2247,10 +2133,6 @@ async fn a_launch_resolves_its_model_through_the_model_selection_host() {
     server.join().await.unwrap();
 }
 
-/// Sessions §5 and §17 #6: a launch whose caller drops the call after
-/// creation started still creates and registers its Session, so Rpc serves
-/// it. The native writer is held so the call is dropped while creation waits
-/// on its rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_launch_still_registers_its_session() {
     let store = Store::new();
@@ -2304,15 +2186,6 @@ async fn a_dropped_launch_still_registers_its_session() {
     server.join().await.unwrap();
 }
 
-/// Sessions §6.2 and §6.6, §17 #1: a `withdraw` replies only once its event
-/// is published; when the store fails that write, the reply is the
-/// retryable `publication_unknown`. An input write answers its commit, and
-/// the publication is a second operation on the line: a publication the
-/// store cannot write closes the Session. A wait registered on the line's
-/// own face before that close answers the terminal `Storage` failure
-/// ([#2365]).
-///
-/// [#2365]: https://github.com/arcships/dim/issues/2365
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn input_and_withdraw_reply_publication_unknown_when_the_store_fails_the_write() {
     let store = Store::new();
@@ -2338,8 +2211,6 @@ async fn input_and_withdraw_reply_publication_unknown_when_the_store_fails_the_w
     };
 
     let session = launched(&sessions, &agent, json!({})).await;
-    // An absent line keeps its own code while its Session is live; a Session
-    // that started closing answers the closing error for every line id.
     assert_eq!(
         sessions
             .withdraw_error(
@@ -2354,18 +2225,12 @@ async fn input_and_withdraw_reply_publication_unknown_when_the_store_fails_the_w
         "test:lost",
         json!([{"type":"text","text":"lost"}]),
     );
-    // The write is one operation and its publication another: the store that
-    // refuses the write leaves the event committed and unpublished, so the
-    // write answers its commit and the publication wait is what fails.
     let at = json!({"sessionId":session.id(),"branchId":"main"});
     let mut held_publication = dim_app_server::storage::timeline_testing::hold_publication(
         session.id(),
         "main",
         "input/message",
     );
-    // A reply that waited for publication would wait on this held writer, and
-    // the hold is only released below: the reply gets its own deadline so a
-    // regression reports there and releases the writer instead of hanging.
     let written = match tokio::time::timeout(
         GUARD,
         sessions.line(&at, "input", json!([input_message(&lost)])),
@@ -2381,10 +2246,6 @@ async fn input_and_withdraw_reply_publication_unknown_when_the_store_fails_the_w
     assert_eq!(written["ok"], json!(true), "{written}");
     let sequence = written["value"]["event"]["sequence"].as_u64().unwrap();
     guarded("the failed publication is held", held_publication.arrived()).await;
-    // The wait is taken on the line's own face: a routed `waitPublished`
-    // issued once the close has started is answered by selection
-    // (`session_closing`) before its target runs, and the close cannot start
-    // before the held publication is released.
     let line = agent
         .routed_session(session.id())
         .expect("the Session is loaded")
@@ -2505,8 +2366,6 @@ async fn input_and_withdraw_reply_publication_unknown_when_the_store_fails_the_w
     let _ = server.join().await;
 }
 
-/// The generated process export reads live state and keeps its directory
-/// binding across index reload, including a temporarily absent Permission.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_permissions_reads_live_policy_and_survives_index_reload() {
@@ -2599,8 +2458,6 @@ async fn node_session_permissions_reads_live_policy_and_survives_index_reload() 
         starter.config().permission_policy.preset,
         dim_agent_types::PermissionPreset::FullAccess
     );
-    // `sessionPermissions` answers its own `SessionsError` codes; the routed
-    // `sessions.call` answers its selection codes (#2127).
     for (request, code, routed) in [
         (
             json!({"sessionId":"missing","branchId":"main"}),
@@ -2755,9 +2612,6 @@ async fn node_input_settlement_outlives_reloads_and_a_resubmission_gets_its_rece
     let (restarted, ()) = tokio::join!(server.restart("Agents"), async {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                // `history` acquires its Session as the removed `idle` did, so
-                // it answers `session_closed` for a missing one until the index
-                // stops, and `reloading` from then on.
                 let probe = sessions
                     .call("history", json!({"sessionId":"missing","branchId":"main"}))
                     .await;
@@ -2902,9 +2756,6 @@ async fn rust_named_input_keeps_its_outcome_across_reload_and_a_dropped_result()
     server.join().await.unwrap();
 }
 
-/// The branch's submission ids survive a host restart through its stored
-/// history; ids with several inputs, written before branches accepted each
-/// id once, stay `ambiguous` and are never written again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn submission_ids_survive_restart_and_legacy_duplicates_stay_ambiguous() {
     use dim_agent_runtime::{Timeline, TimelineKey};
@@ -3057,7 +2908,6 @@ async fn node_input_preparation_refuses_a_retired_row_before_handoff() {
     let reply = client.response(call).await;
     assert_ok(&reply);
     let reply: Value = serde_json::from_str(reply["result"].as_str().unwrap()).unwrap();
-    // The routed call answers a retired row with its transient selection code.
     assert_eq!(reply["error"]["code"], "session_reloading", "{reply}");
     assert_eq!(sessions.lookup(json!({"sessionId":target.id(),"branchId":"main","submissionId":"test:retired-before-handoff"})).await, Value::Null);
     assert_ne!(
@@ -3190,7 +3040,6 @@ async fn temporary_route_adoption_requires_inputs_to_finish_dispatching() {
     server.join().await.unwrap();
 }
 
-/// The execution-settings snapshots `branch` holds.
 async fn settings_snapshots(session: &Session, branch: &str) -> usize {
     let marker = "<dim-state source=\"dim/settings/execution\">";
     branch_events(session, branch, ..)
@@ -3205,16 +3054,9 @@ async fn settings_snapshots(session: &Session, branch: &str) -> usize {
         .count()
 }
 
-/// A settings source that misses a branch's opening read leaves the snapshot
-/// to the published branch. The branch publishes it before it dispatches it,
-/// so a temporary route adoption that arrives in that window is refused with
-/// `provider_route_conflict`; the branch dispatches the snapshot next and the
-/// same call is adopted (#2165).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_temporary_route_is_adopted_once_a_missed_snapshot_is_dispatched() {
     let store = Store::new();
-    // The document is invalid, so the opening read fails and leaves `pending`
-    // set without waiting for the read's bound.
     let execution = store.0.join("execution.json");
     std::fs::write(&execution, "{").unwrap();
     let gate = Arc::new(PendingDispatchGate::holding(
@@ -3252,8 +3094,6 @@ async fn a_temporary_route_is_adopted_once_a_missed_snapshot_is_dispatched() {
             .await,
     );
 
-    // The source answers now: the first pass after activation appends the
-    // snapshot, and the dispatcher holds it here, published but not applied.
     std::fs::write(&execution, "{\"sandbox\":true,\"network\":false}\n").unwrap();
     tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
         .await
@@ -3382,9 +3222,6 @@ async fn routed_model_update_restores_the_previous_model_on_disconnect() {
     server.join().await.unwrap();
 }
 
-/// `session.model.get` names the catalog Provider an adoption was selected
-/// from when a temporary route made the route its execution identity, on the
-/// default line and on the root.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn model_get_names_the_catalog_provider_of_a_routed_adoption() {
     let store = Store::new();
@@ -3413,7 +3250,6 @@ async fn model_get_names_the_catalog_provider_of_a_routed_adoption() {
     session.idle("main").await.unwrap();
     let provider = session.config().model.provider_id.clone();
 
-    // The line the conversation is on, opened from the idle root.
     let head = client
         .rpc(
             "session.history",
@@ -3443,9 +3279,6 @@ async fn model_get_names_the_catalog_provider_of_a_routed_adoption() {
             .await,
     );
 
-    // The move writes its status note on the line after it answers
-    // (default-branch design §5, §20.21); routing admits only a line with no
-    // write in flight, so wait until the note is published and applied.
     super::default_branch::wait_notes(&mut client, &id, &line, 1).await;
     session.idle(&line).await.unwrap();
     let mut routed = Client::new_version(&server, false, 4).await;
@@ -3584,12 +3417,6 @@ async fn pending_waits_for_published_input_dispatch_and_abandonment_is_local() {
     server.join().await.unwrap();
 }
 
-/// `inputQueue.pending` answers session-access §2's rule at the published head:
-/// an input admitted behind a busy branch is pending, the same input once a
-/// turn consumed it is not, a withdrawn input is not, and an id the branch
-/// never held is not. `input/consumed` is what ends it
-/// (`crates/dim-agent-capabilities/src/input_queue.rs:86-96`); `input/applied`
-/// alone does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_follows_the_queue_until_an_input_is_consumed_or_deleted() {
     let Served {
@@ -3611,8 +3438,6 @@ async fn pending_follows_the_queue_until_an_input_is_consumed_or_deleted() {
         request
     };
 
-    // The turn stays open on its approval, so a Queue input waits behind it
-    // and is pending.
     let held = sessions
         .write_published(input(
             &session,
@@ -3625,11 +3450,6 @@ async fn pending_follows_the_queue_until_an_input_is_consumed_or_deleted() {
         json!({"pending":true})
     );
 
-    // A turn consumes the held input, and from then on it is not pending. The
-    // turn parks on an approval, so it is still open when the withdrawal below
-    // runs: a Queue input written into an idle branch is applied at once and can
-    // then only be consumed, while one written behind a running turn is held
-    // unapplied (session access A.4). Only the held one can be withdrawn.
     sessions.stop(&at.clone()).await;
     sessions.idle(&at.clone()).await;
     let drain = sessions
@@ -3666,8 +3486,6 @@ async fn pending_follows_the_queue_until_an_input_is_consumed_or_deleted() {
     .await
     .expect("the consuming turn parks on its approval");
 
-    // A withdrawn input is not pending, and neither is an id the branch never
-    // held.
     let deleted = sessions
         .write_published(input(
             &session,
@@ -3714,9 +3532,6 @@ async fn pending_follows_the_queue_until_an_input_is_consumed_or_deleted() {
     server.join().await.unwrap();
 }
 
-/// #1449: a consumer model does not inherit. The same default model carries a
-/// saved effort for the person's own Sessions, and `sessions.launch` still
-/// starts at the model's declared defaults.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_launch_does_not_inherit_a_saved_preference() {
     let store = Store::new();
@@ -3766,8 +3581,6 @@ async fn a_launch_does_not_inherit_a_saved_preference() {
             )
             .await,
     );
-    // A client Session applies the saved effort, so the fixture proves the
-    // saved value reaches a person's Session.
     let mine = client_session(&mut client, &agent, host_policy()).await;
     let attached = client
         .rpc("session.attach", json!({"sessionId":mine.id()}))
@@ -3777,7 +3590,6 @@ async fn a_launch_does_not_inherit_a_saved_preference() {
         json!({"reasoningEffort":"low"}),
         "the client Session applies the saved effort: {attached}"
     );
-    // A launch of the same model keeps the declared default.
     let launched = sessions
         .ok("launch", json!({"cwd":std::env::temp_dir()}))
         .await;
@@ -3804,10 +3616,6 @@ async fn docs_mcp() -> (String, CancellationToken) {
     docs_mcp_describing("Subtract two numbers").await
 }
 
-/// A one-tool streamable-http MCP server fixture: `lookup/item` is the only
-/// tool, every other method answers the smallest valid reply. `description`
-/// is the tool description the fixture reports, so two differently
-/// configured instances of the same server entry are told apart.
 async fn docs_mcp_describing(description: &'static str) -> (String, CancellationToken) {
     use axum::{
         Json, Router,
@@ -3868,8 +3676,6 @@ async fn docs_mcp_describing(description: &'static str) -> (String, Cancellation
     (format!("http://{endpoint}/mcp"), stop)
 }
 
-/// A configured offline model catalog, so a launch daemon with an
-/// execution home resolves models without any provider.
 fn launch_models() -> Arc<dim_agent_aimux::AimuxModels> {
     Arc::new(
         dim_agent_aimux::AimuxModels::from_config(
@@ -3884,7 +3690,6 @@ fn launch_models() -> Arc<dim_agent_aimux::AimuxModels> {
     )
 }
 
-/// Registers `docs` against the fixture in the daemon's user MCP settings.
 async fn save_docs_mcp(client: &mut Client, url: &str) {
     let catalog = client.rpc("mcp.catalog", json!({})).await;
     assert_ok(&catalog);
@@ -3899,8 +3704,6 @@ async fn save_docs_mcp(client: &mut Client, url: &str) {
     );
 }
 
-/// The name `lookup/item`'s contribution was published under in `session`.
-/// Waiting for it covers the discovery round trip.
 async fn minted(session: &Session) -> String {
     let registry = session
         .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
@@ -3921,13 +3724,10 @@ async fn minted(session: &Session) -> String {
     .await
 }
 
-/// The `lookup/item` registration's legacy spelling, computed for the `docs`
-/// server id the tests configure.
 fn docs_legacy_spelling() -> String {
     dim_agent_capabilities::mcp_names::legacy("docs", "lookup/item")
 }
 
-/// What `main`'s permission service decides for one call of `tool`.
 async fn decide(session: &Session, tool: &str) -> Decision {
     session
         .line("main")
@@ -3981,9 +3781,6 @@ async fn launch_inherits_a_legacy_allow_that_admits_only_the_registration_it_was
     let at = json!({"sessionId":starter.id(),"branchId":"main"});
     let expected = json!({"preset":"workspace-write","allowedTools":[legacy],"disallowedTools":[]});
 
-    // Without a request policy the starter's policy is inherited verbatim:
-    // the legacy spelling itself enters the child, where the registration
-    // answers it through the alias its own metadata derives.
     let reply = sessions
         .ok("launch", json!({"cwd":std::env::temp_dir(),"starter":at}))
         .await;
@@ -3997,8 +3794,6 @@ async fn launch_inherits_a_legacy_allow_that_admits_only_the_registration_it_was
         Decision::Allow
     ));
 
-    // A squatter on the minted spelling carries no MCP metadata, so the
-    // inherited legacy rule binds nothing to it: its decision stays its own.
     let reply = sessions
         .ok("launch", json!({"cwd":child_cwd,"starter":at}))
         .await;
@@ -4058,9 +3853,6 @@ async fn launch_cap_drops_a_cross_spelling_entry_and_inherits_it_for_no_lookalik
     let at = json!({"sessionId":starter.id(),"branchId":"main"});
     let cap = json!({"preset":"workspace-write","allowedTools":["confirm"],"disallowedTools":[]});
 
-    // The starter writes the legacy spelling where the request writes the
-    // current one: the two spellings never intersect, the entry is dropped,
-    // and only the exact `confirm` both sides carry survives.
     let request = |cwd: &std::path::Path| json!({"cwd":cwd,"starter":at.clone(),"policy":{"preset":"workspace-write","allowedTools":[minted_name.clone(),"confirm"]}});
     let reply = sessions
         .ok("launch", request(std::env::temp_dir().as_path()))
@@ -4074,9 +3866,6 @@ async fn launch_cap_drops_a_cross_spelling_entry_and_inherits_it_for_no_lookalik
         Decision::Ask { .. }
     ));
 
-    // Squatters on either spelling inherit nothing from the dropped entry:
-    // the minted squatter has no rule of its own, and the legacy squatter
-    // lost the only rule that ever named it.
     let reply = sessions.ok("launch", request(minted_cwd.as_path())).await;
     assert_launched(&mut client, &agent, &reply, cap.clone()).await;
     let child = agent
@@ -4133,9 +3922,6 @@ async fn a_legacy_spelling_squatter_keeps_its_own_allow_decision() {
     save_docs_mcp(&mut client, &url).await;
     let policy = json!({"preset":"workspace-write","allowedTools":[legacy]});
 
-    // In an ordinary Session the saved legacy allow admits the registration it
-    // was written for through its derived alias; the squatter that literally
-    // occupies the spelling, without MCP metadata, keeps its own decision.
     let ordinary = client_session_with(
         &mut client,
         &agent,
@@ -4154,8 +3940,6 @@ async fn a_legacy_spelling_squatter_keeps_its_own_allow_decision() {
         Decision::Ask { .. }
     ));
 
-    // A child inherits the same allow verbatim: inside it the registration
-    // keeps its grant and the squatter again answers only to its own rules.
     let starter = client_session(&mut client, &agent, policy).await;
     assert_eq!(minted(&starter).await, minted_name);
     let at = json!({"sessionId":starter.id(),"branchId":"main"});
@@ -4225,10 +4009,6 @@ async fn a_legacy_spelling_squatter_keeps_its_own_deny_decision() {
     save_docs_mcp(&mut client, &url).await;
     let policy = json!({"preset":"workspace-write","disallowedTools":[legacy]});
 
-    // The saved legacy deny decides the registration it was written for, and
-    // keeps its literal name too: where the rule's origin is ambiguous the
-    // compatibility path keeps the deny effective, so the squatter that
-    // occupies the spelling is denied instead of falling back to the preset.
     let ordinary = client_session_with(
         &mut client,
         &agent,
@@ -4279,9 +4059,6 @@ async fn a_legacy_spelling_squatter_keeps_its_own_deny_decision() {
         Decision::Deny { .. }
     ));
 
-    // Under full access the preset would allow both calls, so a squatter that
-    // falls through to it would be admitted here: the explicit deny still
-    // decides, in the ordinary Session and in the child that kept the rule.
     let policy = json!({"preset":"full-access","disallowedTools":[legacy]});
     let ordinary = client_session_with(
         &mut client,
@@ -4327,7 +4104,6 @@ async fn a_legacy_spelling_squatter_keeps_its_own_deny_decision() {
     std::fs::remove_dir_all(&child_cwd).ok();
 }
 
-/// Waits for the forged declaration's registry answer.
 async fn forged_answer(report: &ForgedReport) -> String {
     guarded("the forged declaration is answered", async {
         loop {
@@ -4380,9 +4156,6 @@ async fn a_forged_mcp_identity_cannot_take_a_saved_legacy_decision() {
     .await;
     save_docs_mcp(&mut client, &url).await;
 
-    // A saved legacy allow still admits the registration it was written for;
-    // the declaration that forges the same identity is refused and answers
-    // for itself.
     let allow_policy = json!({"preset":"workspace-write","allowedTools":[legacy]});
     let ordinary = client_session_with(
         &mut client,
@@ -4407,8 +4180,6 @@ async fn a_forged_mcp_identity_cannot_take_a_saved_legacy_decision() {
         "{answer}"
     );
 
-    // A child inherits the same allow; the forged declaration is refused
-    // there too, and only the real registration keeps the grant.
     let starter = client_session(&mut client, &agent, allow_policy).await;
     assert_eq!(minted(&starter).await, minted_name);
     let at = json!({"sessionId":starter.id(),"branchId":"main"});
@@ -4430,8 +4201,6 @@ async fn a_forged_mcp_identity_cannot_take_a_saved_legacy_decision() {
         Decision::Ask { .. }
     ));
 
-    // The saved legacy deny keeps denying its registration; the forged
-    // declaration is not denied by it.
     let deny_policy = json!({"preset":"workspace-write","disallowedTools":[legacy]});
     let ordinary = client_session_with(
         &mut client,
@@ -4513,10 +4282,6 @@ async fn launch_cap_without_a_starter_keeps_exact_spelling_matching() {
             json!({"cwd":std::env::temp_dir(),"policy":{"preset":"workspace-write","allowedTools":["confirm",minted]}}),
         )
         .await;
-    // No starter: there is no session registry to resolve spellings against,
-    // so the legacy spelling in the host defaults does not intersect with
-    // the minted one the launch asks for — `confirm` shows the cap itself
-    // still intersects exact spellings.
     assert_launched(
         &mut client,
         &agent,
@@ -4529,9 +4294,6 @@ async fn launch_cap_without_a_starter_keeps_exact_spelling_matching() {
     std::fs::remove_dir_all(&home).ok();
 }
 
-/// `timelineContext.state` answers the active turn's identity under the wire
-/// spelling the generated TypeScript declares, and drops it once the line is
-/// idle (#2290).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn line_state_answers_the_active_turns_identity() {
     let Served {

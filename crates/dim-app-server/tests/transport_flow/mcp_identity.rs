@@ -1,5 +1,3 @@
-//! Structured MCP identity on the `v3+` product projection.
-
 use super::deletion::Store;
 use super::*;
 use dim_agent_runtime::Session;
@@ -131,9 +129,6 @@ impl ToolDriver for DeclaredTools {
     }
 }
 
-/// The declarations a restarted daemon reads from its current configuration:
-/// the first start still has the MCP entry, the second starts after it was
-/// removed.
 struct StoredTools {
     mcp: bool,
 }
@@ -1228,9 +1223,6 @@ async fn branch_fork_and_ended_lines_keep_identity_after_a_restart() {
     std::fs::remove_dir_all(&socket_dir).unwrap();
 }
 
-/// Rows read by a history-window query. `selected_events` reports the
-/// distinct physical rows of its page separately; this contract counts the
-/// statements that locate the window and its start predecessor.
 fn counted_rows(statistics: &[dim_app_server::storage::QueryStatementStats]) -> i64 {
     statistics
         .iter()

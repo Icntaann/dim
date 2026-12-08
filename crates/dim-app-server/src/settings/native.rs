@@ -1,4 +1,3 @@
-//! User-source SQLite authority. Import commits the document and provenance atomically.
 use super::*;
 use crate::storage::{ImportUser, ReplaceUser, UserDecision, UserDocument, UserWriteError};
 

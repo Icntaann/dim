@@ -1,5 +1,3 @@
-//! SessionStore Session files through the `sessionFiles` service and the
-//! native store (session-files design §16).
 use dim_agent_capabilities::{
     file_storage::FileStoragePlugin,
     host::{SessionFileErrorCode, SessionFiles, StoredSessionFile},
@@ -17,7 +15,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// A disposable database directory; never the product home.
 struct Home(PathBuf);
 impl Home {
     fn new() -> Self {
@@ -46,7 +43,6 @@ impl Home {
         rows.sort();
         rows
     }
-    /// The entries of the Session-files directory, without FileStorage's own.
     fn entries(&self) -> Vec<String> {
         let mut entries: Vec<String> = match std::fs::read_dir(self.files()) {
             Ok(entries) => entries
@@ -66,7 +62,6 @@ impl Drop for Home {
     }
 }
 
-/// A process-scope consumer, as Attachments' enclosing-scope dependency is.
 struct Consumer(Arc<OnceLock<(Arc<SessionFiles>, Arc<SessionStore>)>>);
 impl Plugin for Consumer {
     type Deps = (Arc<SessionFiles>, Arc<SessionStore>);
@@ -86,8 +81,6 @@ struct Store {
     sessions: Arc<SessionStore>,
 }
 impl Store {
-    /// Mounts the native store with the database directory as FileStorage
-    /// root 0, or without FileStorage.
     async fn mount(home: &Home, file_storage: bool) -> Self {
         let root = Ctx::root().unwrap();
         if file_storage {
@@ -193,8 +186,6 @@ async fn a_put_stores_an_immutable_file_its_session_owns() {
     assert_ne!(again.file_id, stored.file_id);
     assert_eq!(home.entries().len(), 2);
 
-    // Ownership reads the attachment table: only the Session that owns the
-    // file id owns its path, and only a path inside that file's directory.
     store.session("s2").await;
     assert!(store.owns("s1", &stored.path).await);
     assert!(store.owns("s1", &again.path).await);
@@ -273,7 +264,6 @@ async fn a_put_stores_an_immutable_file_its_session_owns() {
     store.root.shutdown().await.unwrap();
 }
 
-/// Polls until `done`, for the background sweep.
 async fn eventually(done: impl Fn() -> bool) {
     for _ in 0..500 {
         if done() {
@@ -284,9 +274,6 @@ async fn eventually(done: impl Fn() -> bool) {
     panic!("the sweep did not finish");
 }
 
-/// §16 item 4, and the release trigger: the first put of a generation sweeps
-/// what crashed generations left, a release sweeps what it unowned, and a
-/// second database's Session files in the same directory are never touched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sweeps_remove_only_what_no_row_of_this_database_owns() {
     let home = Home::new();
@@ -360,9 +347,6 @@ async fn a_put_without_active_file_storage_reports_node_unavailable() {
     store.root.shutdown().await.unwrap();
 }
 
-/// §11.1: the model reads a Session file the way it reads any file. The read
-/// asks nothing and leaves the Session's permission state as it was, under
-/// the product default preset and under read-only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_reads_its_own_file_without_an_approval_request() {
     use dim_agent_capabilities::{
@@ -737,8 +721,6 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
     let connection = Connection::open(home.database()).unwrap();
     connection
         .execute_batch(
-            // Build an exact v49 store from the empty v62 tables before seeding
-            // legacy inline base64/url image events and running offline migration.
             "PRAGMA foreign_keys=OFF;
              DROP INDEX IF EXISTS timeline_history_anchors;
              DROP INDEX IF EXISTS timeline_events_by_kind;

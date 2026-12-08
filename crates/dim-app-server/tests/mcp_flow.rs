@@ -150,8 +150,6 @@ impl Fixture {
     }
 }
 
-/// Holds one file's key until the returned task is aborted: a write takes the
-/// key before it pulls its source and never yields a chunk.
 fn hold_file(
     files: &Arc<FileStorage>,
     path: String,
@@ -209,8 +207,6 @@ async fn loader_publication_is_scoped_secret_free_and_restart_stable() {
             .applied_revision,
         Some(catalog.user_revision)
     );
-    // The applied token is the catalog's token for the same source, so a
-    // client holding both never reads a matching configuration as not applied.
     let project = fixture.mcp.application(SettingsScope::Project(1));
     assert_eq!(project.applied_revision, catalog.project_revision);
     assert!(project.error.is_none());
@@ -268,9 +264,6 @@ async fn loader_publication_is_scoped_secret_free_and_restart_stable() {
         fixture.mcp.server(Some(1), "shared".into(), &cancel).await,
         Err(McpError::Disabled)
     ));
-    // The application carries the token the update returned, which is the
-    // catalog's token for the source: the document revision alone never
-    // matches a project source's token.
     let application = settled_at(&fixture, SettingsScope::Project(1), &revision).await;
     assert_eq!(application.applied_revision, Some(revision.clone()));
     fixture
@@ -334,10 +327,6 @@ async fn loader_publication_is_scoped_secret_free_and_restart_stable() {
     restarted.close().await;
 }
 
-/// A project source is served from `.mcp.json` and the workspace's withheld
-/// records, so its applied token covers both, exactly as the catalog's
-/// `projectRevision` does (D5, D23). A records-only write renews both without
-/// touching the project file, and the publisher refreshes to it.
 #[tokio::test]
 async fn a_project_application_follows_a_records_only_change() {
     let fixture = Fixture::new().await;
@@ -368,7 +357,6 @@ async fn a_project_application_follows_a_records_only_change() {
     let application = settled_at(&fixture, SettingsScope::Project(1), &token).await;
     assert_eq!(application.applied_revision, Some(token.clone()));
 
-    // The record changes alone; the project document is not written.
     let snapshot = dim_app_server::settings::read_typed::<McpSecrets>(
         &fixture.settings,
         SettingsScope::User,
@@ -505,8 +493,6 @@ async fn project_entries_start_disabled_and_only_the_users_record_enables_them()
         Err(McpError::Disabled)
     ));
 
-    // ADR 003 D4: a changed project command runs without a new decision, and
-    // a retained connection keeps its generation.
     let mut changed = config.clone();
     changed["args"] = json!(["--second"]);
     write(&changed);
@@ -642,9 +628,6 @@ async fn project_entries_start_disabled_and_only_the_users_record_enables_them()
     restarted.close().await;
 }
 
-/// Waits until `source` is applied at `token`, which the publisher announces
-/// after the refresh a settings write wakes. A published state is a separate
-/// task's answer, so a read of it races the write without this wait.
 async fn settled_at(
     fixture: &Fixture,
     source: SettingsScope,
@@ -1163,8 +1146,6 @@ async fn scope_move_needs_readable_records_and_remove_cleans_the_overlay() {
             &cancel,
         )
         .await;
-    // The source token covers the withheld records, so a move that cannot read
-    // them refuses before it writes anything: no half-changed scope is left.
     assert!(result.is_err(), "{result:?}");
     let project = dim_app_server::settings::read_typed::<McpSettings>(
         &fixture.settings,
@@ -1188,8 +1169,6 @@ async fn scope_move_needs_readable_records_and_remove_cleans_the_overlay() {
     fs::remove_dir(&secrets_path).unwrap();
     let catalog = fixture.mcp.catalog(Some(1), &cancel).await.unwrap();
     assert_eq!(catalog.servers["user-only"].source, McpSource::User);
-    // A project side takes its token, never its document revision: the
-    // document revision alone is stale even when no record exists.
     let document_revision = dim_app_server::settings::read_typed::<McpSettings>(
         &fixture.settings,
         SettingsScope::Project(1),
@@ -1397,9 +1376,6 @@ async fn scope_move_back_to_user_keeps_the_merged_entry_and_its_enablement() {
     fixture.close().await;
 }
 
-/// #953: an overlay `timeout` is not the entry's limit. A move to user scope
-/// writes the declared value once, and writes none when the entry declares
-/// none.
 #[tokio::test]
 async fn an_overlay_timeout_is_not_the_limit_a_move_to_user_carries() {
     for declared in [Some(1_000), None] {
@@ -1600,8 +1576,6 @@ async fn a_conflicting_remove_keeps_the_project_entry_and_its_overlay() {
         panic!("the moved entry is remote");
     };
     extra.insert("note".into(), json!(1));
-    // A writer outside Mcp takes Settings' revision for the document, not the
-    // source token a client holds.
     dim_app_server::settings::replace_typed(
         &fixture.settings,
         SettingsScope::Project(1),
@@ -1714,9 +1688,6 @@ async fn a_conflicting_remove_keeps_the_project_entry_and_its_overlay() {
 async fn an_into_project_partial_is_finished_after_a_restart() {
     let fixture = Fixture::new().await;
     let cancel = CancellationToken::new();
-    // The state a move into project leaves when its record write fails after
-    // the destination committed: the public skeleton is in the project, the
-    // source entry is still in user scope, and no withheld record exists.
     let snapshot = dim_app_server::settings::read_typed::<McpSettings>(
         &fixture.settings,
         SettingsScope::Project(1),
@@ -1828,10 +1799,6 @@ async fn a_save_racing_a_move_keeps_the_moves_overlay() {
         .await
         .unwrap();
 
-    // B's move committed the entry and its record. A save that read the entry
-    // first now sees the move's record and reads the entry again; the entry in
-    // this state decides its answer: user-scoped, not the stale refusal that
-    // names mcp.remove.
     let overlay = fixture
         .mcp
         .overlay(SettingsScope::Project(1), "user-only".into(), &cancel)
@@ -2029,8 +1996,6 @@ async fn remove_keeps_a_replacement_moves_overlay() {
     fixture.close().await;
 }
 
-/// #951: entries decode one by one, and a write keeps every entry it did
-/// not change exactly as it was read, broken entries included.
 #[tokio::test]
 async fn entries_decode_one_by_one_and_writes_keep_every_other_entry_as_written() {
     let fixture = Fixture::new().await;
@@ -2077,8 +2042,11 @@ async fn entries_decode_one_by_one_and_writes_keep_every_other_entry_as_written(
         .iter()
         .map(|entry| entry.id.as_str())
         .collect();
-    // Rows are ordered by source in precedence order, then by id.
-    assert_eq!(broken, ["leaky", "untyped", "ws", "project-broken"]);
+    assert_eq!(
+        broken,
+        ["leaky", "untyped", "ws", "project-broken"],
+        "invalid rows must be ordered by source precedence, then id"
+    );
     let ws = catalog
         .invalid
         .iter()
@@ -2115,8 +2083,11 @@ async fn entries_decode_one_by_one_and_writes_keep_every_other_entry_as_written(
     assert_eq!(project_broken.source, McpSource::Project(1));
     assert_eq!(project_broken.error.field.as_deref(), Some("command"));
 
-    // A read writes nothing: bytes and revision stay as the file had them.
-    assert_eq!(fs::read(&user_path).unwrap(), user_bytes);
+    assert_eq!(
+        fs::read(&user_path).unwrap(),
+        user_bytes,
+        "catalog read must not modify user config file"
+    );
     assert_eq!(fs::read(&project_path).unwrap(), project_bytes);
     assert_eq!(
         dim_app_server::settings::read_typed::<McpSettings>(
@@ -2130,8 +2101,6 @@ async fn entries_decode_one_by_one_and_writes_keep_every_other_entry_as_written(
         catalog.user_revision
     );
 
-    // A broken entry has no effective or editable configuration, and its
-    // enablement is refused.
     for id in ["ws", "untyped"] {
         assert!(matches!(
             fixture.mcp.entry(McpSource::User, id.into(), &cancel).await,
@@ -2172,8 +2141,6 @@ async fn entries_decode_one_by_one_and_writes_keep_every_other_entry_as_written(
         Err(McpError::InvalidEntry(_))
     ));
 
-    // Removing one broken entry keeps every other entry and the document's
-    // other members as written.
     let revision = fixture
         .mcp
         .update(
@@ -2202,7 +2169,6 @@ async fn entries_decode_one_by_one_and_writes_keep_every_other_entry_as_written(
     assert_eq!(persisted["extension"], user_file["extension"]);
     assert_eq!(fs::read(&project_path).unwrap(), project_bytes);
 
-    // Saving an entry that was broken replaces only that entry.
     let replacement =
         serde_json::from_value(json!({"type": "http", "url": "https://replacement.test/mcp"}))
             .unwrap();
@@ -2224,8 +2190,6 @@ async fn entries_decode_one_by_one_and_writes_keep_every_other_entry_as_written(
     );
     assert_eq!(persisted["mcpServers"]["stream"]["type"], "streamable-http");
 
-    // A broken project entry takes no overlay; its record is kept until the
-    // entry is removed, and the removal deletes it.
     let workspace = fs::canonicalize(fixture.home.join("project")).unwrap();
     let workspace = workspace.to_str().unwrap();
     let secrets = json!({"entries": {workspace: {"project-broken": {
@@ -2297,8 +2261,6 @@ async fn entries_decode_one_by_one_and_writes_keep_every_other_entry_as_written(
     fixture.close().await;
 }
 
-/// #951: a write keeps the document's id order and every untouched entry's
-/// bytes: a new id is appended and a removed id leaves its place.
 #[tokio::test]
 async fn a_write_keeps_the_documents_id_order() {
     fn block<'a>(text: &'a str, id: &str) -> &'a str {
@@ -2354,7 +2316,6 @@ async fn a_write_keeps_the_documents_id_order() {
     assert!(position(&after, "alpha") < position(&after, "middle"));
     assert!(after.contains("m-edited"), "{after}");
 
-    // A new id is appended after the document's ids.
     let snapshot = dim_app_server::settings::read_typed::<McpSettings>(
         &fixture.settings,
         SettingsScope::User,
@@ -2378,7 +2339,6 @@ async fn a_write_keeps_the_documents_id_order() {
     assert!(position(&after, "middle") < position(&after, "new"));
     assert!(position(&after, "new") < after.find("  \"extension\"").unwrap());
 
-    // A removed id leaves its place.
     let snapshot = dim_app_server::settings::read_typed::<McpSettings>(
         &fixture.settings,
         SettingsScope::User,
@@ -2405,15 +2365,10 @@ async fn a_write_keeps_the_documents_id_order() {
     fixture.close().await;
 }
 
-/// A broken project entry with the same id as a valid user entry must not hide
-/// the user server: the catalog reports the valid row under `servers` and the
-/// broken row under `invalid`, and runtime selection reaches the user entry.
 #[tokio::test]
 async fn a_broken_project_entry_does_not_hide_the_user_entry_with_the_same_id() {
     let fixture = Fixture::new().await;
     let cancel = CancellationToken::new();
-    // The default fixture gives `shared` a valid user entry; make the project
-    // `shared` entry broken.
     let project_file = fixture.home.join("project/.mcp.json");
     fs::write(
         &project_file,
@@ -2436,7 +2391,6 @@ async fn a_broken_project_entry_does_not_hide_the_user_entry_with_the_same_id() 
     assert_eq!(broken.source, McpSource::Project(1));
     assert_eq!(broken.error.field.as_deref(), Some("command"));
 
-    // Runtime selection reaches the user entry, not the broken project row.
     let connection = fixture
         .mcp
         .server(Some(1), "shared".into(), &cancel)
@@ -2447,9 +2401,6 @@ async fn a_broken_project_entry_does_not_hide_the_user_entry_with_the_same_id() 
     fixture.close().await;
 }
 
-/// #952: a reference keeps its spelling in the project file when an entry
-/// moves into a workspace; the full text and the credentials stay in the
-/// user's overlay.
 #[tokio::test]
 async fn a_moved_entry_keeps_a_reference_name_in_the_project_file() {
     let fixture = Fixture::new().await;
@@ -2524,8 +2475,6 @@ async fn a_moved_entry_keeps_a_reference_name_in_the_project_file() {
     fixture.close().await;
 }
 
-/// #952: a stored reference survives reads, an enablement write and a move in
-/// each direction.
 #[tokio::test]
 async fn a_stored_reference_survives_reads_writes_and_moves() {
     let fixture = Fixture::new().await;
@@ -2617,8 +2566,6 @@ async fn a_stored_reference_survives_reads_writes_and_moves() {
     fixture.close().await;
 }
 
-/// #952: a write stores the reference, never an expanded value, even when the
-/// daemon's environment has the name set.
 #[tokio::test]
 async fn a_write_never_stores_an_expanded_value() {
     unsafe {
@@ -2660,9 +2607,6 @@ async fn a_write_never_stores_an_expanded_value() {
     fixture.close().await;
 }
 
-/// #952: a move into a project writes the reference URL's public skeleton and
-/// its full text to the overlay, for every shape a reference can take, and a
-/// read back returns the stored text.
 #[tokio::test]
 async fn a_moved_reference_url_is_split_between_the_skeleton_and_the_overlay() {
     let fixture = Fixture::new().await;
@@ -2735,9 +2679,6 @@ async fn a_moved_reference_url_is_split_between_the_skeleton_and_the_overlay() {
     fixture.close().await;
 }
 
-/// #953: a stored plugin document decodes entry by entry. One out-of-range
-/// timeout is invalid on its own, its plugin's other entries load, and a
-/// re-registration replaces the document and heals it.
 #[tokio::test]
 async fn a_stored_plugin_document_decodes_entry_by_entry() {
     let fixture = Fixture::new().await;
@@ -2810,10 +2751,6 @@ async fn a_stored_plugin_document_decodes_entry_by_entry() {
     fixture.close().await;
 }
 
-/// #953: a plugin document registers its entries; the wrapper's own members
-/// are never the plugin's to set. A top-level `dir` and extension members are
-/// dropped, so the stored file names one directory, the next read succeeds and
-/// every plugin's entries still load.
 #[tokio::test]
 async fn a_plugin_document_cannot_set_the_wrappers_members() {
     let fixture = Fixture::new().await;
@@ -2882,9 +2819,6 @@ async fn management(fixture: &Fixture, method: &str, params: Value) -> Value {
         .expect("the method succeeds")
 }
 
-/// #952: a `://` inside a query value is withheld text, so a move never puts
-/// the preceding query into the project file or the configuration view, and
-/// the overlay keeps the full URL.
 #[tokio::test]
 async fn a_moved_reference_url_keeps_its_query_in_the_overlay() {
     let fixture = Fixture::new().await;
@@ -2949,9 +2883,6 @@ async fn a_moved_reference_url_keeps_its_query_in_the_overlay() {
     fixture.close().await;
 }
 
-/// #1014: a member dim does not read is unknown and goes back as written, and
-/// `$generation` stays reserved: the entry that carries it reads as broken,
-/// beside the entries that load.
 #[tokio::test]
 async fn unread_entry_members_are_kept_and_a_reserved_generation_is_broken() {
     let fixture = Fixture::new().await;
@@ -2991,7 +2922,6 @@ async fn unread_entry_members_are_kept_and_a_reserved_generation_is_broken() {
         "the reserved member breaks only its own entry"
     );
 
-    // Read the entry, edit another member, and write it back.
     let revision = dim_app_server::settings::read_typed::<McpSettings>(
         &fixture.settings,
         SettingsScope::User,
@@ -3033,7 +2963,6 @@ async fn unread_entry_members_are_kept_and_a_reserved_generation_is_broken() {
         user_file["mcpServers"]["collision"]
     );
 
-    // The read back returns the stored text of both unknown members.
     let catalog = fixture.mcp.catalog(None, &cancel).await.unwrap();
     let McpServerSettings::Stdio { extra, .. } = &catalog.servers["legacy"].configuration else {
         panic!("the edited entry is stdio");
@@ -3044,8 +2973,6 @@ async fn unread_entry_members_are_kept_and_a_reserved_generation_is_broken() {
     fixture.close().await;
 }
 
-/// A project server the user disables stops even while the withheld records
-/// cannot be read: the user's decision does not depend on them (D24).
 #[tokio::test]
 async fn a_disabled_project_server_stops_when_the_records_cannot_be_read() {
     let fixture = Fixture::new().await;
@@ -3078,7 +3005,6 @@ async fn a_disabled_project_server_stops_when_the_records_cannot_be_read() {
         .project_revision
         .unwrap();
 
-    // The records stop being readable.
     fs::remove_file(&secrets_path).unwrap();
     fs::create_dir(&secrets_path).unwrap();
 

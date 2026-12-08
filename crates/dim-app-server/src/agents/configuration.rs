@@ -20,13 +20,6 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// Checks an attach's or a fork's `expectedConfig` against one line at that
-/// line's own published sequence: attach names the current default branch and
-/// its cursor, so a client that follows the default line reconnects against
-/// the configuration it shows; a fork names the root and its inherited cut,
-/// which is the configuration a fork copies. The configuration and the
-/// permission policy are read from the line's published facts, so a line that
-/// ends after an attach captured its cursor still answers with what it had.
 pub(crate) async fn check_configuration(
     session: &Session,
     initial: &SessionConfig,
@@ -92,11 +85,6 @@ pub(crate) async fn check_configuration(
         }
     }
     if let Some(expected) = expected.permission_preset {
-        // The line's policy is the last change on its ancestor chain: a line
-        // that inherited its parent's change and wrote none of its own reads
-        // that change, not its creation configuration. The read stays at the
-        // cursor the attach captured, in the tree's published history, so the
-        // line may end while the check runs and still answer.
         let event = published_permission_change(&tree, line)
             .await
             .map_err(read_error)?;
@@ -111,9 +99,6 @@ pub(crate) async fn check_configuration(
     Ok(())
 }
 
-/// The last `permission/changed` on `line`'s ancestor chain at its pinned
-/// sequence, read from the tree's published history: a line that ended after
-/// the cursor was captured keeps the facts it published.
 async fn published_permission_change(
     tree: &TimelineTree,
     line: &BranchCursor,
@@ -135,8 +120,6 @@ async fn published_permission_change(
     Ok(events.into_iter().next().map(|row| row.event))
 }
 
-/// Agents' Session entry adopts profile configuration on the addressed branch
-/// and reads back the profile the branch's configuration was adopted from.
 pub(crate) struct AgentsSessionPlugin {
     index: Key<AgentIndex>,
     tree: Key<TimelineTree>,
@@ -200,9 +183,6 @@ impl DynPlugin for AgentsSessionPlugin {
     }
 }
 
-/// `session.agent.get`: the profile recorded on the branch's adopted
-/// configuration. It reads the branch's published Prompt snapshot, which
-/// projects the configuration inherited from the branch's ancestry.
 async fn configured_agent(tree: &TimelineTree, value: Value) -> Result<Value, RpcError> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -218,8 +198,6 @@ async fn configured_agent(tree: &TimelineTree, value: Value) -> Result<Value, Rp
         agent_id: Option<String>,
     }
     let Params { branch_id, .. } = params(value)?;
-    // An ended line keeps its adopted configuration in history, but this RPC
-    // has always answered it as ended, and its callers handle that.
     if tree
         .line(branch_id.clone())
         .is_ok_and(|entry| entry.state != dim_agent_runtime::BranchDirectoryState::Open)
@@ -237,10 +215,6 @@ async fn configured_agent(tree: &TimelineTree, value: Value) -> Result<Value, Rp
     reply(Answer { agent_id })
 }
 
-/// `session.agent.update`: adopts the named profile's prompt and optional
-/// model on the line the call names, and on the default branch when it names
-/// none (design §20.23). The configuration it publishes records the profile, so
-/// the record is the adopted configuration's own metadata.
 async fn adopt_profile(
     index: Arc<AgentIndex>,
     tree: Arc<TimelineTree>,
@@ -294,8 +268,6 @@ async fn adopt_profile(
             config: None,
             metadata: None,
         }),
-        // A profile without a model keeps the adopted configuration; it is
-        // materialized so the configuration can carry the profile's record.
         None => tree
             .adopted_configuration(branch_id.clone(), None)
             .await?
@@ -325,8 +297,6 @@ async fn adopt_profile(
     };
     let entry = prompt_sources::session_entry(profile.system_prompt, prompt_scope);
     let adoption = async {
-        // Cancellation before the owner admits the adoption prevents it; one
-        // already admitted settles on its own.
         if cancel.is_cancelled() {
             return Err(RpcError::interrupted());
         }

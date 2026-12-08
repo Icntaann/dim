@@ -1,4 +1,3 @@
-//! PostgreSQL projections for the Session picker and revisioned titles.
 use super::{PostgresStorage, db_error};
 use crate::{
     protocol::{Catalog, SessionInfo, SessionOrigin, SessionSummary, WorkspaceSummary, Workspaces},
@@ -39,9 +38,6 @@ fn model_fields(config: &serde_json::Value) -> (Option<&[u8]>, Option<&[u8]>) {
     )
 }
 
-// Match v57's visibility rule for malformed imported models. PostgreSQL JSON
-// extraction rejects an escaped NUL even in an unrelated configuration field.
-// Decode the original wire in Rust and leave a missing string SQL NULL.
 pub(super) async fn import_models(tx: &Transaction<'_>) -> Result<()> {
     let query = tx.prepare("SELECT c.session_id, s.config FROM session_catalog c JOIN agent_sessions s ON s.session_id=c.session_id COLLATE \"default\" ORDER BY c.session_id").await.map_err(db_error)?;
     let cursor = tx.bind(&query, &[]).await.map_err(db_error)?;
@@ -177,8 +173,6 @@ fn decode_metadata(row: &Row, column: usize) -> Result<SessionMetadata> {
     Ok(SessionMetadata { revision, title })
 }
 
-// The same valid model strings qualify a row for both a catalog page and the
-// workspace counts. A malformed persisted config is skipped before pagination.
 const DECODABLE: &str = "c.model_provider_id IS NOT NULL AND c.model_id IS NOT NULL";
 
 fn summary(row: &Row, id: String, updated_at: u64) -> Result<SessionSummary> {
@@ -235,8 +229,6 @@ impl PostgresStorage {
             .transpose()
     }
 
-    // A cancel request uses a separate connection. Retire the interrupted
-    // checkout so a delayed cancellation can never reach a later operation.
     pub(super) async fn query_cancellable(
         &self,
         sql: &str,
@@ -255,9 +247,6 @@ impl PostgresStorage {
             _ = cancel.cancelled() => {}
         }
         let client = deadpool_postgres::Object::take(client);
-        // Dropping the query future stops unsent protocol steps. A Sync behind
-        // any step already sent settles after it, even if cancellation raced
-        // the start of execution on the server's separate connection.
         let settled = client.batch_execute("");
         tokio::pin!(settled);
         loop {
@@ -290,8 +279,6 @@ impl PostgresStorage {
         let query = request.query.map(|text| text.to_lowercase().into_bytes());
         let (time, id) = cursor.map(|(time, id)| (time as i64, id)).unzip();
         let limit = request.limit.map(|limit| (limit + 1) as i64);
-        // Directory order uses C, while the Session primary keys use the
-        // database collation. Matching the latter on joins permits index seeks.
         let sql = format!(
             "SELECT c.session_id, c.cwd, s.created_at_ms, b.sequence, o.agent_id, \
             COALESCE(m.revision,0), m.title, m.title_source, c.preview, c.updated_at_ms, \
@@ -413,8 +400,6 @@ impl PostgresStorage {
         Ok(decode_metadata(&row, 0)?)
     }
 
-    /// A missing metadata row represents revision zero. Lock the parent for
-    /// the statement so concurrent deletion and the very first write agree.
     pub(in crate::storage) async fn set_title(
         &self,
         session: &str,

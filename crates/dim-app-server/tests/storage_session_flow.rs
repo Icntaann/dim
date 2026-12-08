@@ -171,8 +171,6 @@ async fn storage_failure_during_generic_cleanup_supersedes_the_session_fault() {
                     title: None,
 }).await.unwrap();
         session.idle(&idle).await.unwrap();
-        // The holder closes the idle sibling without ending it, which is the
-        // close this test exercises.
         session.line_of(&idle).unwrap().close().await.unwrap();
         assert!(session.line_of(&idle).unwrap().is_closing());
         session.idle("main").await.unwrap();

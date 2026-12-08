@@ -1,5 +1,3 @@
-//! Skills management wire boundary; discovery, enablement and installations
-//! belong to SkillsCatalog.
 use crate::{
     methods::{ManagementMethods, SelectionScope},
     plugin_manager::{
@@ -34,19 +32,14 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Where an installation's source is read and prepared before it is renamed
-/// into the user skills root.
 const STAGING: &str = ".agents/.staging";
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SkillDocument {
     disabled_skill_ids: Vec<String>,
-    /// Skills roots registered by plugins, by plugin id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     plugin_skills: BTreeMap<String, PathBuf>,
-    /// Installations the user made from a local directory or a Git
-    /// repository, by installation id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     installations: BTreeMap<String, SkillInstallation>,
     #[serde(flatten)]
@@ -104,8 +97,6 @@ impl BusinessDocument for SkillDocument {
     }
 }
 
-/// Adapts the owner's business document to the reusable Skill catalog port.
-/// Settings announces its writes; the catalog listens to them itself.
 struct SkillStorage {
     settings: Arc<Settings>,
 }
@@ -324,15 +315,12 @@ pub struct SetSkillEnabled {
 #[serde(rename_all = "camelCase")]
 pub struct SkillEntry {
     pub id: String,
-    /// `user`, `project` or `plugin:<plugin id>`: where the Skill was found.
     pub source: String,
     pub name: String,
     pub description: String,
     pub file_path: String,
     pub allowed_tools: Vec<String>,
-    /// `disable-model-invocation: true`: the model may not invoke the Skill.
     pub model_invocable: bool,
-    /// `user-invocable: false`: the operator may not invoke the Skill.
     pub user_invocable: bool,
     pub enabled: bool,
     pub shadowed_by: Option<String>,
@@ -549,10 +537,6 @@ fn acquire_error(error: PluginError) -> RpcError {
     }
 }
 
-/// Deletes the staging root an earlier process left behind: an operation's
-/// directory is removed when it settles, and this is the one ending that does
-/// not run. Every component from `home` down must be a real directory, so a
-/// link or a file in that chain is left alone.
 fn clean_staging(home: &Path) {
     let mut path = home.to_owned();
     for part in STAGING.split('/') {
@@ -565,17 +549,12 @@ fn clean_staging(home: &Path) {
     let _ = std::fs::remove_dir_all(&path);
 }
 
-/// A source read for one operation. A Git source is cloned into a staging
-/// directory, which is removed when this is dropped; a path source is read in
-/// place, and an operation directory is created only when the caller prepares
-/// files in one.
 struct Acquired {
     source: SkillInstallSource,
     root: PathBuf,
     staging: Option<Staging>,
 }
 impl Acquired {
-    /// `<home>/.agents/.staging/<random>`, created on first use.
     fn operation_dir(&mut self, home: &Path) -> Result<&Path, RpcError> {
         if self.staging.is_none() {
             self.staging = Some(Staging::in_root(&home.join(STAGING)).map_err(acquire_error)?);
@@ -635,7 +614,6 @@ async fn acquire(params: SourceParams, home: &Path) -> Result<Acquired, RpcError
     }
 }
 
-/// Reads an installation's recorded source again.
 fn recorded(source: &SkillInstallSource) -> SourceParams {
     match source {
         SkillInstallSource::Path { path } => SourceParams::Path { path: path.clone() },

@@ -2,9 +2,6 @@ use super::*;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionConfig};
 use std::time::Duration;
 
-/// `exists` answers what `acquire` reads: a loaded Session exists, an
-/// unloaded one exists through its rows, a closed one exists because its rows
-/// remain, and a deleted one does not (sessions service §6.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exists_answers_loaded_unloaded_closed_and_deleted() {
     let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -22,8 +19,6 @@ async fn exists_answers_loaded_unloaded_closed_and_deleted() {
         builder,
         crate::ServerConfig {
             database_path: Some(directory.join("dimcode.sqlite")),
-            // This test does not exercise the startup deadline; a whole-suite
-            // run can make assembly slower than the product default.
             startup_timeout: Duration::from_secs(30),
             ..Default::default()
         },
@@ -43,7 +38,6 @@ async fn exists_answers_loaded_unloaded_closed_and_deleted() {
         }
     };
 
-    // Loaded, then unloaded with its rows kept: still exists.
     let unloaded = agent
         .create_session(SessionConfig::default(), Default::default())
         .await
@@ -76,7 +70,6 @@ async fn exists_answers_loaded_unloaded_closed_and_deleted() {
         "a deleted Session does not exist"
     );
 
-    // Closed keeps its rows, so it exists; deleting it removes them.
     let closed = agent
         .create_session(SessionConfig::default(), Default::default())
         .await
@@ -118,8 +111,6 @@ async fn launch_lifecycle(postgres: Option<std::path::PathBuf>) {
     let home = tempfile::tempdir().unwrap();
     let directory = home.path();
     let config = |generation: u32| crate::ServerConfig {
-        // A fresh local database at each PostgreSQL restart exposes any Session reads
-        // or writes that bypass the configured store.
         database_path: Some(directory.join(if postgres.is_some() {
             format!("local-{generation}.sqlite")
         } else {
@@ -163,7 +154,6 @@ async fn launch_lifecycle(postgres: Option<std::path::PathBuf>) {
         skills: None,
         worktree: None,
     };
-    // The previous process reserved the launch but stopped before committing a Session.
     let mut incomplete = request();
     incomplete.title = Some("unpublished".into());
     assert!(
@@ -187,7 +177,6 @@ async fn launch_lifecycle(postgres: Option<std::path::PathBuf>) {
             .unwrap()
             .exists
     );
-    // Rollback releases the key, so a request with a different fingerprint can claim it.
     let first = index.launch(request()).await.unwrap();
     let second = index.launch(request()).await.unwrap();
     assert_eq!(first.session_id, second.session_id);
@@ -200,7 +189,6 @@ async fn launch_lifecycle(postgres: Option<std::path::PathBuf>) {
         Err(SessionsError::Rejected { .. })
     ));
 
-    // A member's role must survive restart even when an unrelated field contains NUL.
     let host = index.host(None).unwrap();
     let member = index
         .create_session(
@@ -282,8 +270,6 @@ async fn launch_lifecycle(postgres: Option<std::path::PathBuf>) {
     server.join().await.unwrap();
 }
 
-/// Without a starter, a launch that chooses no policy is read-only; a wider
-/// request is still capped by the host Session default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_launch_without_a_starter_is_read_only_unless_it_requests_a_policy() {
     use crate::agents::sessions::LaunchRequest;
@@ -416,9 +402,6 @@ async fn launch_id_reclaims_a_stale_reservation() {
     server.join().await.unwrap();
 }
 
-/// A launch stored before `tools` and `skills` existed omits both keys. An
-/// identical retry with both omitted must match that stored fingerprint, while
-/// naming either list is a different request.
 #[test]
 fn an_omitted_tool_or_skill_list_keeps_the_stored_fingerprint() {
     use crate::agents::sessions::{LaunchRequest, launch_fingerprint};

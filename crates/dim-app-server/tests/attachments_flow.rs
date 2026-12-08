@@ -1,9 +1,3 @@
-//! Attachments ([design](../../../docs/design/plugins/Attachments.md),
-//! Appendix D): `attachment.put` through public RPC on an App Server with
-//! native storage and local execution, each in a disposable home. Outcomes
-//! RPC cannot trigger reliably (an unload, a Session record gone before the
-//! commit, an inactive node) are driven at the `sessionMethods` contract Rpc
-//! dispatches to, over the real SessionStore.
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
     adapters::{EchoModel, MockTools},
@@ -32,8 +26,6 @@ use tokio_util::sync::CancellationToken;
 
 const MIB: usize = 1024 * 1024;
 
-/// A disposable home: the database directory, a working directory and the
-/// socket. Never the product home.
 struct Home(PathBuf);
 impl Home {
     fn new() -> Self {
@@ -49,7 +41,6 @@ impl Home {
     fn files(&self) -> PathBuf {
         self.0.join("dimcode.sqlite.session-files")
     }
-    /// The entries of the Session-files directory, without FileStorage's own.
     fn entries(&self) -> Vec<String> {
         let mut entries: Vec<String> = match std::fs::read_dir(self.files()) {
             Ok(entries) => entries
@@ -62,7 +53,6 @@ impl Home {
         entries.sort();
         entries
     }
-    /// The files a Session owns in the native store.
     fn owned(&self, session: &str) -> i64 {
         Connection::open(self.database())
             .unwrap()
@@ -80,9 +70,6 @@ impl Drop for Home {
     }
 }
 
-/// Serves from `home`: with native storage and local execution (the
-/// scripted model with `read`) when `native`, otherwise the default host
-/// without native storage.
 async fn launch(home: &Home, native: bool) -> RunningServer {
     launch_with_model(home, native, Arc::new(EchoModel), None).await
 }
@@ -155,7 +142,6 @@ impl Client {
         assert_eq!(hello["result"]["protocolVersion"], version, "{hello}");
         client
     }
-    /// The response to one request; notifications in between are skipped.
     async fn rpc(&mut self, method: &str, params: Value) -> Value {
         self.id += 1;
         let request = json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params});
@@ -188,7 +174,6 @@ impl Client {
     }
 }
 
-/// `(JSON-RPC code, appError)` of a failed reply.
 fn failure(reply: &Value) -> (i64, &str) {
     (
         reply["error"]["code"]
@@ -200,7 +185,6 @@ fn failure(reply: &Value) -> (i64, &str) {
     )
 }
 
-/// Keep the first turn running while clients act on held inputs.
 struct HeldModel {
     entered: tokio::sync::Notify,
     release: CancellationToken,
@@ -371,9 +355,6 @@ async fn held_upload_steer_preserves_original_files_and_checks_explicit_replacem
     server.join().await.unwrap();
 }
 
-/// Appendix D item 1: the reply is SessionStore's, the path is under the
-/// database directory, and a scripted model reads it with `read` without an
-/// approval request. Every put is a new file; a given name is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_put_stores_a_session_file_the_model_reads_without_approval() {
     let home = Home::new();
@@ -479,8 +460,6 @@ async fn a_put_stores_a_session_file_the_model_reads_without_approval() {
     server.join().await.unwrap();
 }
 
-/// The same binary stream used by the CLI uploads the bytes. The returned
-/// reference must survive reconnect and be readable with the original Session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_sources_pages_reopened_uploads_and_tool_images() {
     check_reopened_sources(None).await;
@@ -780,9 +759,6 @@ async fn check_reopened_sources(postgres_url_file: Option<PathBuf>) {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 2 and the error mapping of A.2 that RPC reaches:
-/// Attachments' own checks, SessionStore's name rule and storage failure,
-/// and a closed Session. A rejected put stores nothing; 10 MiB is accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attachment_put_rejects_bad_requests_and_reports_store_failures() {
     let home = Home::new();
@@ -854,8 +830,6 @@ async fn attachment_put_rejects_bad_requests_and_reports_store_failures() {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 3: without native storage the host does not install
-/// Attachments, so the name lies in no recorded namespace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_host_without_native_storage_answers_unknown_method() {
     let home = Home::new();
@@ -891,10 +865,6 @@ async fn a_host_without_native_storage_answers_unknown_method() {
     server.join().await.unwrap();
 }
 
-/// The native store and an Agent with Attachments in one process, without
-/// Rpc, so a test controls the calling load's token. `root` holds the store
-/// and the node's FileStorage; the Agent's host has the store's
-/// `sessionFiles` as a process value.
 struct Contract {
     root: rutis::Ctx,
     store: Arc<SessionStore>,
@@ -941,7 +911,6 @@ impl Contract {
         self.root.shutdown().await.unwrap();
     }
 }
-/// One `attachment.put` admitted under the calling load's token `stopping`.
 async fn put(
     methods: &SessionMethods,
     session: &str,
@@ -962,15 +931,11 @@ async fn put(
         .await
         .unwrap()
 }
-/// `(JSON-RPC code, appError)` of a failed put.
 fn rejected(reply: Result<Value, RpcError>) -> (i32, String) {
     let error = reply.expect_err("the put was rejected");
     (error.code, error.data.unwrap().app_error)
 }
 
-/// A.2 `cancelled`: an unload fired the call's token before the put
-/// committed. The drained call answers `service_reloading` and nothing is
-/// stored, so a retry is safe and stores the file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unload_during_a_put_answers_service_reloading_and_stores_nothing() {
     let home = Home::new();
@@ -1006,8 +971,6 @@ async fn an_unload_during_a_put_answers_service_reloading_and_stores_nothing() {
     contract.close().await;
 }
 
-/// A.2 `not_found`: the Session's record is gone before the commit, here by
-/// a creation rollback under the loaded Session, so nothing is stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_record_gone_before_the_commit_answers_session_closed() {
     let home = Home::new();
@@ -1029,8 +992,6 @@ async fn a_session_record_gone_before_the_commit_answers_session_closed() {
     contract.root.shutdown().await.unwrap();
 }
 
-/// A.2 `node_unavailable`: the node's FileStorage is not active, so nothing
-/// is stored and Attachments stays loaded to serve a later retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_inactive_node_storage_answers_node_unavailable() {
     let home = Home::new();
