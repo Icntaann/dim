@@ -1604,3 +1604,85 @@ async fn a_suggestion_request_after_a_search_turn_declares_no_search_tool() {
         })
     );
 }
+
+#[tokio::test]
+async fn a_request_started_while_polling_the_stream_is_recorded_once() {
+    use aimux_core::recording::Recorder;
+    use aimux_provider::options::CallOptions;
+    use aimux_provider_utils::observe_leaf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingFetch {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Fetch for CountingFetch {
+        async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(FetchResponse::from_bytes(
+                http::StatusCode::OK,
+                http::HeaderMap::new(),
+                request.url,
+                Bytes::from_static(b"{}"),
+            ))
+        }
+    }
+
+    let directory =
+        std::env::temp_dir().join(format!("dim-recording-lazy-{}", uuid::Uuid::new_v4()));
+    crate::recording::set_request_recording(Some(&directory)).unwrap();
+    let capture =
+        crate::recording::capture("lazy-call".into(), false).expect("recording is enabled");
+    capture.input(&CallOptions::new(vec![]), "recording.test", "test-model");
+    let mut pending = capture.pending();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetch: FetchFunction = Arc::new(CountingFetch { calls: calls.clone() });
+    let fetch = observe_leaf(Some(fetch));
+    let url = url::Url::parse("http://recording.test/v1/chat/completions").unwrap();
+    let lazy = futures_util::stream::once(async move {
+        let mut response = fetch
+            .fetch(FetchRequest::new(http::Method::POST, url))
+            .await
+            .expect("the counted exchange succeeds");
+        while let Some(chunk) = response.body.next().await {
+            chunk.expect("the counted response body reads");
+        }
+        Ok::<_, AiMuxError>(response.status.as_u16())
+    })
+    .boxed();
+    let mut stream = capture.scope_stream(lazy);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the request must start only when the stream is polled"
+    );
+    assert_eq!(stream.next().await.unwrap().unwrap(), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    pending.cancelled();
+    drop(pending);
+    drop(stream);
+    capture.recorder.try_flush().unwrap();
+    crate::recording::set_request_recording(None).unwrap();
+    drop(capture);
+
+    let content = std::fs::read_to_string(directory.join("recordings.jsonl")).unwrap();
+    let lines: Vec<Value> = content
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "one cancelled lazy call keeps one line: {content}"
+    );
+    assert_eq!(lines[0]["callId"], "lazy-call");
+    assert_eq!(lines[0]["outcome"]["status"], "cancelled");
+    assert_eq!(
+        lines[0]["exchanges"][0]["request"]["url"],
+        "http://recording.test/v1/chat/completions"
+    );
+    assert_eq!(lines[0]["exchanges"][0]["response"]["status"], 200);
+    assert!(lines[0]["complete"].as_bool().unwrap());
+    std::fs::remove_dir_all(directory).unwrap();
+}
