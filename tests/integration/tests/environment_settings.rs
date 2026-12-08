@@ -24,11 +24,8 @@ fn changed(env: &Env, revision: &str) {
         .unwrap();
 }
 
-/// A mutable execution-settings source: the test changes it as another client
-/// would.
 struct Execution(Arc<Mutex<Switches>>);
 impl Execution {
-    /// The switches as the face's `read` answers them.
     fn host(&self) -> Arc<ExecutionSettings> {
         let settings = self.0.clone();
         Arc::new(ExecutionSettings::from_read(move |_| {
@@ -79,9 +76,6 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     .await;
     let session = env.session(&cwd, "").await.unwrap();
 
-    // The branch may take its first turn before the part's detached append
-    // lands (`execution_settings/prompt.rs`), so wait for the snapshot's
-    // Timeline append before the turn that must carry it.
     until_block(
         &session,
         "<dim-state source=\"dim/settings/execution\">Execution sandbox: off.",
@@ -147,8 +141,6 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     env.agent.close().await.unwrap();
 }
 
-/// A settings source the test holds: every read waits until [`Self::release`]
-/// and then answers the switches the test configured.
 struct Held {
     settings: Switches,
     open: tokio::sync::watch::Sender<bool>,
@@ -184,7 +176,6 @@ impl Held {
     }
 }
 
-/// The execution-settings snapshot bodies `branch` holds, oldest first.
 async fn settings_snapshots(session: &Session, branch: &str) -> Vec<String> {
     dim_agent_runtime::testing::branch_events(session, branch, ..)
         .await
@@ -270,9 +261,6 @@ async fn a_held_settings_read_never_holds_a_branch_open() {
     second.agent.close().await.unwrap();
 }
 
-/// The opening read is bounded by the branch's own opening budget: with a
-/// budget shorter than the part's retry interval, a stalled source still lets
-/// the session open, and its snapshot is appended once the source answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_read_fits_a_budget_shorter_than_the_retry_interval() {
     let dirs = Dirs::new();

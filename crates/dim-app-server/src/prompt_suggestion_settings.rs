@@ -1,10 +1,3 @@
-//! The `prompt-suggestion` Settings source.
-//!
-//! The source is a declared Settings document (`prompt-suggestion.json`, user
-//! scope only) with the feature's switch and its length limit. The App Server
-//! owns the source and serves it through the `promptSuggestionSettings` data
-//! face; PromptSuggestion's Session part reads it at each decision
-//! ([PromptSuggestion](../../../docs/design/plugins/PromptSuggestion.md)).
 use crate::settings::{
     ReadSettings, Settings, SettingsFaceError, SettingsScope, SourceDeclaration, SourceId,
 };

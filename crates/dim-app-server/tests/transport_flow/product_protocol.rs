@@ -413,8 +413,6 @@ async fn project_entry_edits_keep_the_declared_configuration() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A remove whose revision is stale writes nothing: the project entry stays
-/// in the file, and the user's enablement of it still stands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_project_remove_leaves_the_enablement_unchanged() {
     let home = std::path::PathBuf::from("/tmp").join(format!("dsr-{}", uuid::Uuid::new_v4()));
@@ -441,7 +439,6 @@ async fn a_stale_project_remove_leaves_the_enablement_unchanged() {
     let stale = catalog["result"]["projectRevision"].clone();
     assert_ok(&client.rpc("mcp.set_enabled", json!({"source":"project","id":"local","cwd":project,"expectedVersion":stale,"enabled":true})).await);
 
-    // Another write to the source makes the catalog's revision stale.
     let view = client
         .rpc(
             "mcp.configuration",
@@ -622,9 +619,6 @@ async fn mcp_scope_move_preserves_withheld_values_and_enablement() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A source removal that fails after the destination committed answers
-/// `mcp_move_partial`; the destination is complete and the documented
-/// into-user recovery removes the project source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_into_user_partial_keeps_the_complete_user_entry_and_remove_finishes_the_move() {
     use std::os::unix::fs::PermissionsExt;
@@ -681,8 +675,6 @@ async fn an_into_user_partial_keeps_the_complete_user_entry_and_remove_finishes_
             )
             .await,
     );
-    // The entry's public skeleton moves into the project and its withheld
-    // values into the workspace's record.
     let catalog = client.rpc("mcp.catalog", json!({"cwd":project})).await;
     assert_ok(&catalog);
     assert_ok(
@@ -704,8 +696,6 @@ async fn an_into_user_partial_keeps_the_complete_user_entry_and_remove_finishes_
             .await,
     );
 
-    // The project source cannot be rewritten, so the move's last step fails
-    // after its destination write committed.
     let readonly = ReadonlyProject::new(&project);
     let catalog = client.rpc("mcp.catalog", json!({"cwd":project})).await;
     assert_ok(&catalog);
@@ -788,9 +778,6 @@ async fn an_into_user_partial_keeps_the_complete_user_entry_and_remove_finishes_
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A source removal that fails after the destination committed answers
-/// `mcp_move_partial`; the user source is intact and the documented
-/// into-project recovery removes the destination and retries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_into_project_partial_keeps_the_user_source_and_remove_finishes_the_move() {
     struct HoldsUserSource(rusqlite::Connection);
@@ -854,8 +841,6 @@ async fn an_into_project_partial_keeps_the_user_source_and_remove_finishes_the_m
             .await,
     );
 
-    // A trigger refuses the user source's rewrite, so the move's last step
-    // fails after its destination write committed.
     let holds = HoldsUserSource::new(&home.join("native"));
     let catalog = client.rpc("mcp.catalog", json!({"cwd":project})).await;
     assert_ok(&catalog);
@@ -932,8 +917,6 @@ async fn an_into_project_partial_keeps_the_user_source_and_remove_finishes_the_m
     assert_eq!(servers[0]["source"], json!("project"));
     assert_eq!(servers[0]["enabled"], false);
 
-    // The documented into-project recovery: remove the destination, then
-    // resend the move.
     assert_ok(
         &client
             .rpc(
@@ -1910,7 +1893,6 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     ] {
         assert!(client.features.as_array().unwrap().contains(&json!(method)));
     }
-    // ADR 003: no host-local approval methods or catalog approval state.
     for (method, params) in [
         (
             "mcp.approve",
@@ -2597,10 +2579,6 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The public `context/configured` view carries the effective preferences of
-/// the adopted configuration: what a client can draw and send back, the same
-/// after the Session is reopened, and absent when the configuration carries
-/// none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_configured_view_reads_back_the_adopted_model_preferences() {
     let home = std::env::temp_dir().join(format!("dim-effort-{}", uuid::Uuid::new_v4()));
@@ -2644,7 +2622,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
             .await,
     );
 
-    /// The `context/configured` payload of the newest public history read.
     async fn configured(client: &mut Client, session_id: &str) -> Value {
         let attached = client
             .rpc("session.attach", json!({"sessionId":session_id}))
@@ -2676,8 +2653,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
     assert_ok(&created);
     let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
 
-    // The first adoption through the public flow: the explicit target starts
-    // from the catalog defaults, and nothing names a preference of its own.
     assert_ok(
         &client
             .rpc(
@@ -2691,7 +2666,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
     assert_eq!(data["model_id"], "reasoning");
     assert!(data.get("model_preferences").is_none(), "{data}");
 
-    // `/effort high` reports the value the configuration will send.
     assert_ok(
         &client
             .rpc(
@@ -2706,7 +2680,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
         json!({"reasoningEffort":"high"})
     );
 
-    // `/fast on` keeps the effort and adds the tier.
     assert_ok(
         &client
             .rpc(
@@ -2722,15 +2695,12 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
         adopted
     );
 
-    // A Session reopened on another connection reads the same values.
     let mut reopened = Client::new_version(&server, false, 3).await;
     assert_eq!(
         configured(&mut reopened, &session_id).await["model_preferences"],
         adopted
     );
 
-    // The attach reply names the adopted model and values, not the creation
-    // configuration.
     let attached = client
         .rpc("session.attach", json!({"sessionId":session_id}))
         .await;
@@ -2740,7 +2710,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
         "{attached}"
     );
 
-    // Clearing one field keeps the other.
     assert_ok(
         &client
             .rpc(
@@ -2763,7 +2732,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
         "{attached}"
     );
 
-    // Repeating the clear changes nothing and publishes no new configured fact.
     let revision = configured(&mut client, &session_id).await["revision"].clone();
     let repeated = client
         .rpc(
@@ -2777,7 +2745,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
     assert_eq!(data["revision"], revision);
     assert_eq!(data["model_preferences"], tier_only);
 
-    // A set beside a clear in one request applies both.
     assert_ok(
         &client
             .rpc(
@@ -2793,7 +2760,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
         json!({"reasoningEffort":"low"})
     );
 
-    // Clearing the other field leaves no value, and the attach reply agrees.
     assert_ok(
         &client
             .rpc(
@@ -2814,7 +2780,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
     );
     assert_eq!(attached["result"]["model"]["modelId"], "reasoning");
 
-    // A model whose configuration carries no preference shows no field.
     assert_ok(
         &client
             .rpc(
@@ -2844,9 +2809,6 @@ async fn the_configured_view_reads_back_the_adopted_model_preferences() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The creation and attach replies name the preferences the Session's adopted
-/// configuration sends, so a client can label a Session that has not run yet;
-/// a configuration with no preference replies without the field.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_creation_replies_name_the_adopted_model_preferences() {
     let home = std::env::temp_dir().join(format!("dim-effort-create-{}", uuid::Uuid::new_v4()));
@@ -2900,8 +2862,6 @@ async fn the_creation_replies_name_the_adopted_model_preferences() {
         "{attached}"
     );
 
-    // The same live Session lists without the field: only the create and
-    // attach replies name the preferences.
     let listed = client.rpc("session.summaries", json!({})).await;
     assert_ok(&listed);
     let item = listed["result"]
@@ -2935,15 +2895,12 @@ async fn the_creation_replies_name_the_adopted_model_preferences() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Each Session's ModelProvider progress cell. The writer lands separately;
-/// the test sets the cell as ModelProvider would.
 struct ProgressCapture {
     cells: ProgressCells,
     cell: rutis::host::Key<dim_agent_runtime::StateCell<dim_agent_runtime::ModelProgress>>,
     identity: rutis::host::Key<dim_agent_runtime::SessionScope>,
 }
 impl ProgressCapture {
-    /// The branch's progress cell is a state cell, keyed by type there.
     fn new(names: &dim_agent_runtime::Names<'_>, cells: ProgressCells) -> rutis::Result<Self> {
         Ok(Self {
             cells,
@@ -2981,9 +2938,6 @@ impl rutis::host::DynPlugin for ProgressCapture {
     }
 }
 
-/// `session.model.progress` carries each branch's current snapshot to v3
-/// subscribers: on attach, on change (coalesced) and again on re-attach.
-/// It is not a Timeline event and v2 subscribers never receive it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_progress_reaches_v3_subscribers_without_persisting() {
     use dim_agent_runtime::{ModelProgress, ToolProgress};
@@ -3137,8 +3091,6 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
     server.join().await.unwrap();
 }
 
-/// Provides the Session `PrepareContextHost` from a child plugin; restarting
-/// it reloads ContextPreparation and so ModelProvider.
 struct ContextHostOwner {
     host: rutis::host::Key<dim_agent_capabilities::host::PrepareContextHost>,
     views: Arc<std::sync::Mutex<Vec<rutis::host::FiberView>>>,
@@ -3172,9 +3124,6 @@ impl Plugin for ContextHostPlugin {
     }
 }
 
-/// A ModelProvider reload replaces its progress cell; the subscription follows the new cell
-/// without re-attaching. The activation listener is registered before any progress cell is read,
-/// so a reload cannot be missed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_progress_follows_a_reloaded_provider() {
     use dim_agent_capabilities::{
@@ -3316,7 +3265,6 @@ async fn mcp_save_refuses_a_leftover_overlay_and_remove_cleans_it() {
         removed["error"]["data"]["appError"], "mcp_unknown_server",
         "removing an entry that is already absent deletes the leftover record"
     );
-    // The remove deleted the record, which the project revision covers.
     let catalog = client.rpc("mcp.catalog", json!({"cwd":project})).await;
     assert_ok(&catalog);
     assert_ok(&client.rpc("mcp.save", json!({"source":"project","id":"gh","cwd":project,"expectedVersion":catalog["result"]["projectRevision"],"configuration":{"command":"newcmd","args":["new-arg"],"enabled":false}})).await);
@@ -3445,8 +3393,6 @@ async fn mcp_update_refuses_oauth_over_an_overlay_static_credential() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An in-process MCP server that declares a widget tool, an app-only tool and
-/// a model-only tool, and serves the `ui://` document.
 struct Apps {
     calls: std::sync::Mutex<Vec<String>>,
 }
@@ -3704,8 +3650,6 @@ async fn mcp_app_methods_are_session_built_ins_that_json_rpc_serves() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// #951: a move names an entry, not a broken row: a broken source answers
-/// invalid config, a broken destination conflicts, and nothing moves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_move_refuses_broken_sources_and_destinations() {
     let home =
@@ -3791,8 +3735,6 @@ async fn mcp_move_refuses_broken_sources_and_destinations() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// #951: over the RPC path too, `null` in an optional member means absent;
-/// the saved entry loads as a server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_save_reads_null_optional_members_as_absent() {
     let home = std::path::PathBuf::from("/tmp").join(format!("dm-null-{}", uuid::Uuid::new_v4()));
@@ -3879,10 +3821,6 @@ async fn mcp_save_reads_null_optional_members_as_absent() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// #951: a document decodes entry by entry. A broken entry is reported in
-/// `invalid` with its field and expected kind, never a value, and is not a
-/// server; it is removable and replaceable, while an edit, enable, test or
-/// inspect is refused with its error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_broken_entries_are_reported_and_managed_entry_by_entry() {
     let home = std::path::PathBuf::from("/tmp").join(format!("dm-broken-{}", uuid::Uuid::new_v4()));
@@ -4000,7 +3938,6 @@ async fn mcp_broken_entries_are_reported_and_managed_entry_by_entry() {
         );
     }
 
-    // A save replaces the broken entry with a valid definition.
     assert_ok(
         &client
             .rpc(
@@ -4027,10 +3964,6 @@ async fn mcp_broken_entries_are_reported_and_managed_entry_by_entry() {
             .any(|entry| entry["id"] == "broken")
     );
 
-    // A broken project entry takes no overlay. Its kept record belongs to
-    // the entry a move created and a save replaces, so the save deletes it
-    // at the generation it read and the new entry starts without withheld
-    // values.
     assert_ok(
         &client
             .rpc(
@@ -4111,8 +4044,6 @@ async fn mcp_broken_entries_are_reported_and_managed_entry_by_entry() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// #952: management reads name the variables an entry references, and the
-/// names that are unset, without returning an expanded value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_catalog_names_referenced_and_unset_variables_without_expanding_them() {
     let home = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -4188,8 +4119,6 @@ async fn mcp_catalog_names_referenced_and_unset_variables_without_expanding_them
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// #952: one entry's configuration view keeps a reference as written instead
-/// of rejecting the entry because its URL is not yet a URL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_configuration_keeps_a_variable_reference_as_written() {
     let home = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -4256,9 +4185,6 @@ async fn mcp_configuration_keeps_a_variable_reference_as_written() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// `provider.catalog` is a public `provider.*` reply. The App Server's own
-/// rule for non-conversational use decides what `modality.*` offers, and it
-/// must not ride the reply; the rule itself still excludes the entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_catalog_does_not_publish_the_modality_rule() {
     let home = std::env::temp_dir().join(format!("dim-{}", uuid::Uuid::new_v4()));
@@ -4276,9 +4202,6 @@ async fn provider_catalog_does_not_publish_the_modality_rule() {
     .await;
     let mut client = Client::new_version(&server, false, 3).await;
     const PROVIDER: &str = "00000000-0000-4000-8000-000000000051";
-    // Disabled, so the entry is `provider_unavailable`: the same rule the
-    // App Server derives its own modality reason from, which makes that
-    // reason Some for this entry.
     let created = client
         .rpc(
             "provider.create",

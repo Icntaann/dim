@@ -26,24 +26,25 @@ const runSelector=(cwd,event,before='')=>{
 };
 
 test('documentation and non-code repository metadata need no build group',()=>{
-  assert.deepEqual(classify(['docs/adr/006-plugin-contract.md','docs/zh/INDEX.md']),only());
+  assert.deepEqual(classify(['docs/rules/architecture.md','docs/decisions/README.md']),only());
   assert.deepEqual(classify(['README.md','AGENTS.md']),only());
   assert.deepEqual(classify(['benchmarks/baselines/result.json']),only());
+  assert.deepEqual(classify(['models/tool-model/ToolSegments.tla','assets/dimagent-banner.png']),only());
   assert.deepEqual(classify([
     '.agents/skills/dim-release/SKILL.md',
-    'skills/dim-alpha-release/SKILL.md',
     '.github/ISSUE_TEMPLATE/bug.yml',
     '.github/pull_request_template.md',
     '.github/PULL_REQUEST_TEMPLATE.md',
   ]),only());
 });
 
-test('documents that code reads keep their checks',()=>{
-  assert.deepEqual(classify(['docs/architecture/rust-agent/plugins/ModelProvider.md']),only('xtask'));
-  assert.deepEqual(classify(['docs/design/appserver/native-storage-format.md']),only('rust'));
-  assert.deepEqual(classify(['docs/architecture/tui-e2e.md']),only('scripts'));
-  assert.deepEqual(classify(['docs/design/plugins/EventHub.md']),only('rust'));
-  assert.deepEqual(classify(['docs/typescript-plugin-authoring.md']),only('rust','node'));
+test('all docs paths skip every build group',()=>{
+  assert.deepEqual(classify(['docs/architecture/rust-agent/plugins/ModelProvider.md']),only());
+  assert.deepEqual(classify(['docs/design/appserver/native-storage-format.md']),only());
+  assert.deepEqual(classify(['docs/architecture/tui-e2e.md']),only());
+  assert.deepEqual(classify(['docs/design/plugins/EventHub.md']),only());
+  assert.deepEqual(classify(['docs/typescript-plugin-authoring.md']),only());
+  assert.deepEqual(classify(['docs/examples/Cargo.toml']),only());
 });
 
 test('Web sources that static checks read avoid the heavy xtask build',()=>{
@@ -220,7 +221,7 @@ test('main push checks use the whole push range in a shallow checkout',{skip:!ha
   writeFileSync(path.join(plugins,'ModelProvider.md'),'# ModelProvider\n');
   git(checkout,'add','-A');
   git(checkout,'commit','-q','-m','document the model provider plugin');
-  assert.deepEqual(runSelector(checkout,'push',pluginBase),only(...groups),'checked architecture documents keep the full main run');
+  assert.deepEqual(runSelector(checkout,'push',pluginBase),only(),'documentation under docs/architecture skips all build groups');
 
   const clientBase=git(checkout,'rev-parse','HEAD').trim();
   mkdirSync(path.join(checkout,'crates/dim-client/src'),{recursive:true});

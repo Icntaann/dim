@@ -1,11 +1,3 @@
-//! ToolBinding: a branch's adopted tool set and each request's tools, see
-//! `docs/architecture/rust-agent/plugins/ToolExecution.md#toolbinding` and
-//! `tool-contributions.md` §7.
-//!
-//! The branch adopts the registry's current tool set as the tool part of its
-//! configuration, pins the source sets its prefix may still declare, and
-//! fixes each request's handlers when Loop binds it, so a call always runs
-//! the implementation of the version its request declared.
 use crate::{
     context_preparation::ToolSetAdoption,
     host::{ModelSettings, ToolExecutionContext},
@@ -32,65 +24,37 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 struct Snapshot {
     tools: HashMap<String, Arc<ToolContribution>>,
-    /// The request's declarations: top-level calls may name only these.
     visible: HashSet<String>,
-    /// The names a Code Mode child may call; empty outside `codemode`.
     delegated: HashSet<String>,
-    /// Keeps the versions this request declared alive until it is released.
     _sets: Vec<Arc<ToolSourceSet>>,
-    /// The former spelling each bound tool answered to when the request was
-    /// bound: a later registration change cannot flip an in-flight call.
     legacy: HashMap<String, crate::mcp_names::LegacyAlias>,
-    /// What the request's handlers claimed before their batch was published,
-    /// by call id, released with this snapshot.
     claims: HashMap<String, Box<dyn ToolClaim>>,
 }
 
 #[derive(Default)]
 struct State {
-    /// Sets this branch adopted at a local sequence (0: before this
-    /// generation) that a later request prefix may still declare.
     pins: Vec<(u64, Vec<Arc<ToolSourceSet>>)>,
-    /// The tool part this branch adopted last.
     adopted: Option<ToolSetAdoption>,
-    /// Whether the adopted configuration carries a tool part. Without one,
-    /// each request declares the registry's current host and contributed
-    /// tools (`bind_current`), so only another source's tools need adoption.
     declares_tools: bool,
     snapshots: HashMap<String, Snapshot>,
 }
 
-/// Why a call may not use the request's binding.
 #[derive(Debug)]
 pub enum AdmitError {
-    /// The request has no active binding.
     Unbound(String),
-    /// The name is outside the request's visible or delegated set.
     Unoffered(String),
 }
 
 pub struct ToolBinding {
     registry: Arc<ToolRegistry>,
-    /// The first holder of each MCP identity in this branch's persisted
-    /// configurations. Rebuilt from the branch's own chain, never written by
-    /// a live registry observation.
     origins: Arc<crate::mcp_names::LegacyOrigins>,
     state: Mutex<State>,
     changed: tokio::sync::Notify,
 }
 
-/// Shortest suggestable tail segment; below this the match is noise.
 const MIN_SUGGESTION_SEGMENT: usize = 3;
-/// Cap on names listed for an ambiguous miss, so the error stays readable.
 const MAX_SUGGESTIONS: usize = 3;
 
-/// `Unknown tool: <name>`, plus the closest names of the set the call may use,
-/// matched on the trailing `_`-delimited segments of the missed name — the
-/// part a model reproduces most reliably when it mis-transcribes a long name —
-/// and, as a final pass, on everything before the missed name's last segment:
-/// a miss that copies the readable part and garbles only the suffix matches
-/// the name it started from. Purely advisory: it shapes the error text and
-/// never selects a tool.
 fn unknown_tool(name: &str, candidates: &HashSet<String>) -> String {
     let mut segments: Vec<&str> = Vec::new();
     for boundary in ["__", "_"] {
@@ -142,7 +106,6 @@ fn unknown_tool(name: &str, candidates: &HashSet<String>) -> String {
     }
 }
 
-/// The registry's tool part and the sets it was built from.
 fn current(registry: &ToolRegistry) -> (ToolSetAdoption, Vec<Arc<ToolSourceSet>>) {
     let (tools, sets) = registry.snapshot();
     let adoption = ToolSetAdoption {
@@ -159,13 +122,10 @@ fn current(registry: &ToolRegistry) -> (ToolSetAdoption, Vec<Arc<ToolSourceSet>>
 }
 
 impl ToolBinding {
-    /// The mode in force for a step with no open turn.
     pub fn effective_mode(&self) -> ToolMode {
         self.registry.effective_tool_mode_now()
     }
 
-    /// Fixes the handlers of `request_id` to the tools its prefix (through
-    /// `through`) adopted, then releases the pins no later prefix declares.
     pub fn bind(
         &self,
         request_id: &str,
@@ -206,9 +166,6 @@ impl ToolBinding {
         Ok(visible)
     }
 
-    /// Binds a request whose configuration declares no tool part: declares
-    /// the registry's current tools, or checks `declared` against them.
-    /// Returns the declaration.
     pub fn bind_current(
         &self,
         request_id: &str,
@@ -289,8 +246,6 @@ impl ToolBinding {
         )
     }
 
-    /// The tool a call of `request_id` runs: its definition (for admission)
-    /// and its handler, from the request's snapshot only.
     pub fn handler(&self, request_id: &str, name: &str) -> Result<Arc<ToolContribution>, String> {
         let state = self.state.lock().unwrap();
         let snapshot = state
@@ -307,21 +262,16 @@ impl ToolBinding {
         })
     }
 
-    /// Every visible declaration the request pinned, sorted by name, from the
-    /// request's snapshot only.
     pub fn definitions(&self, request_id: &str) -> Result<Vec<ToolDefinition>, String> {
         self.definitions_where(request_id, |snapshot, name| snapshot.visible.contains(name))
     }
 
-    /// Every delegated declaration the request pinned, sorted by name.
     pub fn delegated_definitions(&self, request_id: &str) -> Result<Vec<ToolDefinition>, String> {
         self.definitions_where(request_id, |snapshot, name| {
             snapshot.delegated.contains(name)
         })
     }
 
-    /// Every declaration the request pinned, visible and delegated, sorted by
-    /// name: the set its Hooks read to decide an MCP identity's ownership.
     pub(crate) fn bound_definitions(
         &self,
         request_id: &str,
@@ -329,9 +279,6 @@ impl ToolBinding {
         self.definitions_where(request_id, |_, _| true)
     }
 
-    /// The former spelling `name` answered to when this request was bound:
-    /// fixed at binding, so admission, a pending approval, a `before` hook
-    /// that narrowed the visible set and a retry all read one judgment.
     pub(crate) fn legacy_alias(
         &self,
         request_id: &str,
@@ -346,9 +293,6 @@ impl ToolBinding {
             .unwrap_or(crate::mcp_names::LegacyAlias::None)
     }
 
-    /// The former spelling `name` answers to now: the current declarations
-    /// and this branch's own records decide, so the permission face's unpinned
-    /// path reads the same ownership a bound request derives.
     pub(crate) fn current_alias(&self, name: &str) -> crate::mcp_names::LegacyAlias {
         let Some((definition, owners)) = self.registry.owners_of(name) else {
             return crate::mcp_names::LegacyAlias::None;
@@ -364,9 +308,6 @@ impl ToolBinding {
         crate::mcp_names::legacy_alias(&definition, owners, origin.as_ref())
     }
 
-    /// Whether this branch's record says the declaration `name` of this
-    /// identity is the original holder, checking the source key when the set
-    /// is still current.
     pub(crate) fn origin_selects(&self, server: &str, original: &str, name: &str) -> bool {
         let Some(origin) = self.origins.get(server, original) else {
             return false;
@@ -394,8 +335,6 @@ impl ToolBinding {
         Ok(definitions)
     }
 
-    /// Whether a call may name `name`: a top-level call only inside the
-    /// request's visible set, a Code Mode child only inside its delegated set.
     pub fn admit(&self, request_id: &str, name: &str, child: bool) -> Result<(), AdmitError> {
         let state = self.state.lock().unwrap();
         let snapshot = state.snapshots.get(request_id).ok_or_else(|| {
@@ -413,13 +352,6 @@ impl ToolBinding {
         }
     }
 
-    /// Narrows a bound request's visible set to the tool list its
-    /// `model/call` actually committed: before-commit hooks may narrow or
-    /// replace the declaration after the snapshot was taken, and only what
-    /// the model was finally offered may execute at the top level. Names the
-    /// final list added cannot enter the snapshot — nothing in it could serve
-    /// them. The delegated set is untouched: it is not part of the top-level
-    /// declaration a hook edits.
     pub fn constrain(&self, request_id: &str, tools: Option<&[ToolDefinition]>) {
         let mut state = self.state.lock().unwrap();
         if let Some(snapshot) = state.snapshots.get_mut(request_id) {
@@ -432,7 +364,6 @@ impl ToolBinding {
         }
     }
 
-    /// Moves a request's snapshot to its budget recovery request.
     pub fn transfer(&self, from: &str, to: &str) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         let snapshot = state
@@ -447,7 +378,6 @@ impl ToolBinding {
         self.state.lock().unwrap().snapshots.remove(request_id);
     }
 
-    /// Keeps only the snapshot of `request_id`.
     pub fn retain_only(&self, request_id: Option<&str>) {
         self.state
             .lock()
@@ -456,13 +386,6 @@ impl ToolBinding {
             .retain(|id, _| Some(id.as_str()) == request_id);
     }
 
-    /// Has each call's handler take what a client needs before the batch is
-    /// published, and holds the claims with the request's snapshot: every
-    /// release of that snapshot drops them.
-    ///
-    /// A call whose handler takes nothing, or whose handler is not in the
-    /// request's snapshot, takes nothing here. This does not admit execution:
-    /// ToolExecutor still checks the pinned handler and approval for a live call.
     pub fn claim(
         &self,
         request_id: &str,
@@ -491,8 +414,6 @@ impl ToolBinding {
         publication
     }
 
-    /// The claim a handler made for `call`, if the request holds one. It is
-    /// removed: the claim keeps the registration until it settles.
     pub fn take_claim(&self, request_id: &str, call_id: &str) -> Option<Box<dyn ToolClaim>> {
         self.state
             .lock()
@@ -503,20 +424,7 @@ impl ToolBinding {
             .remove(call_id)
     }
 
-    /// Rebuilds the ownership cache from the first declaration each MCP
-    /// identity has in this branch's persisted configurations, oldest first.
-    /// The cache is replaced, never merged: the chain is the only source, so a
-    /// restart cannot let a source that reconnected first take an identity the
-    /// branch's history already named. Called at branch opening, after an
-    /// adoption commits. Reads
-    /// the `name`, MCP metadata and `tool_sources` of `settings`: the same
-    /// event carries the source keys the declarations came from, so an old
-    /// declaration minted a former spelling resolves to the holder and the
-    /// readable name it answers to now.
     async fn restore_origins(&self, timeline: &Timeline) -> dim_agent_runtime::Result<()> {
-        // One published cutoff for the whole scan: a publication between two
-        // pages must not move the cursor's binding, and a failed scan can be
-        // retried from the same prefix.
         let through = timeline.sequence();
         let mut after = None;
         let mut origins = Vec::new();
@@ -630,9 +538,6 @@ impl ToolBinding {
         Ok(())
     }
 
-    /// Matches the adopted configuration's tool part with the registry once a
-    /// model configuration exists. Without one the branch prepares requests
-    /// through PrepareModelHost and binds them with `bind_current`.
     async fn reconcile(
         &self,
         prompt: &Prompt,
@@ -701,10 +606,6 @@ impl ToolBinding {
         }
     }
 
-    /// Adopts the registry's current tool part when it differs from the last
-    /// adopted one, and pins its sets at the adoption's sequence. A new
-    /// `context/configured` may name an MCP identity for the first time, so the
-    /// branch rebuilds its ownership cache from the chain after it commits.
     async fn adopt(
         &self,
         prompt: &Prompt,
@@ -728,10 +629,6 @@ impl ToolBinding {
                     let mut state = self.state.lock().unwrap();
                     state.pins.push((sequence, sets));
                     state.declares_tools = true;
-                    // The rebuild decides the records this adoption's
-                    // configuration just changed; until it succeeds the
-                    // branch has not adopted the set, so a retry runs the
-                    // rebuild instead of taking the early return.
                     state.adopted = None;
                 }
                 self.restore_origins(timeline).await?;
@@ -758,12 +655,6 @@ fn only_contributed(adoption: &ToolSetAdoption) -> bool {
         .all(|source| crate::tool_registry::is_contributed(&source.key))
 }
 
-/// The record one persisted configuration gives an identity it declares once.
-/// An old declaration (the former opaque spelling) names no readable tool, so
-/// the event's own source keys decide: exactly one key naming the server
-/// yields the holder and the readable name it mints now, while no key or
-/// several leave the identity undetermined. A declaration already in the
-/// readable scheme keeps its name and takes a source key when one names it.
 fn backfilled_origin(
     server: &str,
     original: &str,
@@ -980,8 +871,6 @@ mod tests {
     };
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// A `context/configured` record: `tools` and `sources` name one holder of
-    /// each MCP identity the record declares.
     fn configured(
         revision: u64,
         tools: Option<Vec<ToolDefinition>>,
@@ -1023,9 +912,6 @@ mod tests {
         }
     }
 
-    /// One store two pages of one scan read through: the first
-    /// configured-identity page waits until the test published on the same
-    /// Timeline, then answers the page the caller asked for.
     #[derive(Default)]
     struct PagedStore {
         memory: MemoryTimelineStore,
@@ -1147,10 +1033,6 @@ mod tests {
         }
     }
 
-    /// One scan reads one fixed prefix of the branch: a publication between
-    /// its pages changes the branch's sequence, but the next page keeps the
-    /// cutoff the scan started with and the rebuilt ownership stays the
-    /// prefix's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_scan_reads_the_prefix_it_started_on_across_pages() {
         let store = Arc::new(PagedStore::default());

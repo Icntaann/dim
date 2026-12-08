@@ -56,7 +56,6 @@ fn position(row: &QueryRow, index: usize) -> TimelinePosition {
 }
 
 struct Search<'a> {
-    /// The line the candidates come from, its read bound to this line's id.
     branch: Line<'a>,
     head: u64,
     chain: Vec<String>,
@@ -64,8 +63,6 @@ struct Search<'a> {
     person: Person,
     reader: &'static str,
 }
-/// One line's history read through the tree: the shape `Branch::query` had,
-/// now that a line is reached by id.
 struct Line<'a> {
     tree: &'a TimelineTree,
     id: String,

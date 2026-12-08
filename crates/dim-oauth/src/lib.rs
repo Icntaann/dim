@@ -1,8 +1,3 @@
-//! DimOAuth: the Dim account provider (`dimcode-api-oauth`). It owns account
-//! login (browser PKCE and device flow), the `auth.json` account record,
-//! token refresh, the relay model catalog and request credential leases, and
-//! publishes them as the process's `ManagedProvider`. The account build's
-//! `dimcode` executable installs it through [`row`].
 mod http;
 mod models;
 pub mod remote_host;
@@ -51,14 +46,10 @@ use uuid::Uuid;
 
 pub(crate) const PROVIDER_ID: &str = "dimcode-api-oauth";
 const ATTEMPT_MS: u64 = 300_000;
-// Leases outlive one model request; longer requests need a longer bound.
 const LEASE_MS: u64 = 30 * 60_000;
 const MAX_LEASES: usize = 1024;
 const USAGE_DIAGNOSTIC_COOLDOWN: Duration = Duration::from_secs(300);
-/// Retry after a transient background refresh failure.
 const RENEW_RETRY: Duration = Duration::from_secs(60);
-/// Floor between background resolutions, so a grant issued already inside
-/// the freshness window cannot spin the loop.
 const RENEW_MIN: Duration = Duration::from_secs(1);
 
 type Result<T> = std::result::Result<T, ManagedError>;
@@ -70,11 +61,9 @@ fn now() -> u64 {
         .as_millis() as u64
 }
 
-/// A persisted grant record. Unknown fields are preserved as written.
 #[derive(Clone)]
 struct Tokens(Map<String, Value>);
 impl Tokens {
-    /// A field already validated at the file or token-response boundary.
     fn str(&self, key: &str) -> &str {
         self.0.get(key).and_then(Value::as_str).unwrap_or_default()
     }
@@ -167,18 +156,13 @@ struct Browser {
     state: String,
     verifier: String,
 }
-/// Attempt secrets are memory-only and cleared on completion, cancellation
-/// or expiry. A terminal attempt stays queryable until its deadline.
 struct Attempt {
     status: LoginState,
     revision: Revision,
     config: Config,
     expires_at: u64,
-    /// Aborts the attempt's network and lock waits.
     cancel: CancellationToken,
-    /// Stops the expiry timer once the attempt settles.
     timer: CancellationToken,
-    /// The accepted completion or polling work, once started.
     work: Option<TaskTracker>,
     browser: Option<Browser>,
 }
@@ -227,7 +211,6 @@ struct UsageRead {
     cached: Option<(Instant, Usage)>,
 }
 
-/// Cancels the operation it guards when its caller drops the wait.
 struct CancelOnDrop(CancellationToken);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
@@ -240,7 +223,6 @@ struct Inner {
     client: Client,
     ids: ClientIds,
     bundled: OnceLock<BundledCatalog>,
-    /// Lease IDs carry the instance so a reload never resolves an old handle.
     generation: Uuid,
     closed: Mutex<bool>,
     tasks: TaskTracker,
@@ -248,9 +230,7 @@ struct Inner {
     leases: Mutex<HashMap<String, HeldLease>>,
     catalog_flight: Mutex<Option<Arc<AccountFlight<ManagedCatalog>>>>,
     usage_read: Mutex<Option<UsageRead>>,
-    /// Wakes the background refresher after this process signs an account in.
     signed_in: tokio::sync::Notify,
-    /// Ends the background refresher on quiesce.
     stop: CancellationToken,
 }
 impl LeaseOwner for Inner {
@@ -261,8 +241,6 @@ impl LeaseOwner for Inner {
 
 pub struct DimOAuth(Arc<Inner>);
 impl DimOAuth {
-    /// Runs an accepted operation as owned work: a caller dropping the
-    /// returned future never abandons it, and disposal joins it.
     fn owned<T, F>(&self, operation: impl FnOnce(Arc<Inner>) -> F) -> ManagedFuture<T>
     where
         T: Send + 'static,
@@ -297,11 +275,6 @@ impl Inner {
             flight.cancel.cancel();
         }
     }
-    /// Renews the grant as it enters the freshness window, so an idle process
-    /// keeps its refresh token alive. Request-time resolution stays the
-    /// correctness boundary; this only renews ahead of it, and a record that
-    /// needs normalization keeps it until an explicit account operation. A
-    /// signed-out or unusable account waits for a login in this process.
     async fn keep_fresh(self: Arc<Self>) {
         loop {
             let wait = match self.store.renew().await {
@@ -323,11 +296,6 @@ impl Inner {
             }
         }
     }
-    /// Publishes the account file's current state as the watch's initialized
-    /// observation, so a binding installed over an existing account starts from
-    /// it instead of waiting for the next write. The read is read-only and
-    /// validated; a failed read leaves the watch uninitialized, and the next
-    /// write still moves it.
     async fn initialize_account(self: Arc<Self>) {
         let _ = self.store.observe_account(None).await;
     }
@@ -337,7 +305,6 @@ impl Inner {
         }
     }
 
-    /// Registers an attempt while admission is open and arms its expiry.
     fn register(self: &Arc<Self>, attempt: Attempt) -> Result<String> {
         let id = Uuid::new_v4().to_string();
         let (timer, cancel, deadline) = (
@@ -379,7 +346,6 @@ impl Inner {
         });
         Ok(id)
     }
-    /// Starts an attempt's single accepted work.
     fn start_work(&self, id: &str) -> Result<TaskTracker> {
         let mut attempts = self.attempts.lock().unwrap();
         let attempt = attempts.get_mut(id).ok_or(ManagedError::AttemptNotFound)?;
@@ -444,7 +410,6 @@ impl Inner {
         if let Some(email) = &login.email {
             params.push(("login_hint", email.trim().to_owned()));
         }
-        // Like URLSearchParams.set: ours replace any the endpoint carries.
         let kept: Vec<(String, String)> = authorization
             .query_pairs()
             .filter(|(key, _)| !params.iter().any(|(name, _)| name == key))
@@ -641,8 +606,8 @@ impl Inner {
             revision,
             device_code,
             verifier,
-            interval,
-            expires_at,
+            poll_interval: Duration::from_secs(interval),
+            expires_at_ms: expires_at,
             cancel,
             timer,
         });
@@ -663,19 +628,20 @@ impl Inner {
             revision,
             device_code,
             verifier,
-            mut interval,
-            expires_at,
+            mut poll_interval,
+            expires_at_ms,
             cancel,
             timer,
         } = poll;
         let result: Result<()> = async {
             loop {
-                let wait = (interval * 1000).min(expires_at.saturating_sub(now()).max(1));
+                let remaining = Duration::from_millis(expires_at_ms.saturating_sub(now()).max(1));
+                let wait = poll_interval.min(remaining);
                 tokio::select! {
                     _ = cancel.cancelled() => return Err(ManagedError::ServiceReloading),
-                    _ = tokio::time::sleep(Duration::from_millis(wait)) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
-                if now() >= expires_at {
+                if now() >= expires_at_ms {
                     self.update(&id, |a| a.status = LoginState::Expired);
                     return Ok(());
                 }
@@ -698,7 +664,7 @@ impl Inner {
                     let failed = match body.get("error").and_then(Value::as_str) {
                         Some("authorization_pending") => continue,
                         Some("slow_down") => {
-                            interval += 5;
+                            poll_interval += Duration::from_secs(5);
                             continue;
                         }
                         Some("expired_token") => LoginState::Expired,
@@ -740,7 +706,6 @@ impl Inner {
         timer.cancel();
     }
 
-    /// Cancels attempts, waits for their accepted work and settles them.
     async fn cancel_attempts(&self, ids: &[String]) {
         let works: Vec<TaskTracker> = {
             let attempts = self.attempts.lock().unwrap();
@@ -786,7 +751,6 @@ impl Inner {
         Ok(account)
     }
 
-    /// One authenticated request with a single controlled refresh after 401.
     async fn authorized(
         &self,
         build: impl Fn(&Client, &Tokens) -> reqwest::RequestBuilder,
@@ -1281,8 +1245,8 @@ struct DevicePoll {
     revision: Revision,
     device_code: String,
     verifier: String,
-    interval: u64,
-    expires_at: u64,
+    poll_interval: Duration,
+    expires_at_ms: u64,
     cancel: CancellationToken,
     timer: CancellationToken,
 }
@@ -1306,8 +1270,6 @@ impl ManagedProvider for DimOAuth {
     fn subscribe_account(&self) -> tokio::sync::watch::Receiver<Option<bool>> {
         self.0.store.account()
     }
-    /// The observation belongs to the caller: dropping the wait ends its lease
-    /// wait instead of leaving a retry behind.
     fn observe_account(&self, provider: &str) -> ManagedFuture<()> {
         let provider = provider.to_owned();
         let cancel = CancellationToken::new();
@@ -1472,7 +1434,6 @@ impl ManagedProvider for DimOAuth {
     }
 }
 
-/// Provides the Dim account service under the product home's file root.
 pub struct DimOAuthPlugin {
     root: usize,
     ids: ClientIds,
@@ -1488,7 +1449,6 @@ impl DimOAuthPlugin {
     }
 }
 
-/// The App Server row that installs DimOAuth under the product root.
 pub fn row(ids: ClientIds) -> ManagedProviderRow {
     ManagedProviderRow(Arc::new(move |builtins, root| {
         let ids = ids.clone();

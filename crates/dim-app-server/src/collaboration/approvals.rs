@@ -89,8 +89,6 @@ impl Source {
 pub(super) type HeldApprovalForward = (String, tokio::sync::oneshot::Sender<()>);
 
 impl Collaboration {
-    /// Pauses the next forwarded request before it is submitted to the leader.
-    /// The receiver names the member and supplies the sender that releases the write.
     #[cfg(feature = "testing")]
     pub fn hold_next_approval_forward(
         &self,
@@ -118,7 +116,6 @@ impl Collaboration {
 
 impl dim_agent_runtime::PublicService for CollaborationSession {}
 
-/// The active delegation destination and its immutable approval capability flags.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovalDestination {
@@ -200,7 +197,6 @@ impl CollaborationSession {
         }
     }
 
-    /// Returns the current live delegation destination, or `None` when it is absent or closing.
     pub fn approval_destination(&self, member: &str) -> Option<ApprovalDestination> {
         let state = self.state.lock().unwrap();
         let request = state
@@ -220,9 +216,6 @@ impl CollaborationSession {
         })
     }
 
-    /// Forwards each of the member branch's own approval asks to the leader
-    /// branch, and its terminated ask back. Only the member's own events are
-    /// read; the leader branch folds the committed inputs and settles them.
     pub(super) fn member_approval_event(self: &Arc<Self>, branch_id: &str, event: &AgentEvent) {
         match &event.kind {
             EventKind::ApprovalRequest(data) => self.forward_approval(branch_id, data),
@@ -708,7 +701,6 @@ impl CollaborationSession {
         if p.branch_id.is_empty() || p.request_id.is_empty() {
             return Err(RpcError::invalid("Approval identity must not be empty"));
         }
-        // The one classification every caller of a named line reads.
         if !matches!(
             dim_agent_runtime::line_selection(&self.scope, &p.branch_id),
             dim_agent_runtime::LineSelection::Live

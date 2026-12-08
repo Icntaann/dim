@@ -1,5 +1,3 @@
-//! Data encoding at the process host-port boundary and cancellation of
-//! typed owner reads. Native calls do not pass through the dispatcher.
 use rutis::host::Key;
 use rutis_bridge::session::{
     Error as BridgeError, HostDispatch, Reply, Value as BridgeValue, host_key,
@@ -9,12 +7,10 @@ use serde::de::DeserializeOwned;
 use std::future::Future;
 use tokio_util::sync::CancellationToken;
 
-/// The request of an operation that takes none: the documented `{}`.
 #[derive(Debug, Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
 
-/// The one request object `args` carries, decoded as `T`.
 pub(crate) fn request<T: DeserializeOwned>(
     port: &str,
     args: BridgeValue,
@@ -44,8 +40,6 @@ pub(crate) fn request<T: DeserializeOwned>(
     serde_json::from_value(request).map_err(|error| invalid(port, error))
 }
 
-/// Encodes a typed operation's reply for a caller across the bridge.
-/// Abandoning the wait drops the operation and its cancellation guard.
 pub(crate) fn serving<T, E>(
     port: &'static str,
     call: impl Future<Output = Result<T, E>> + Send + 'static,
@@ -62,7 +56,6 @@ where
     }))
 }
 
-/// One owner's error as its caller reads it: its serde `code`, and its text.
 pub(crate) fn failure<E: Serialize + std::fmt::Display>(
     port: &'static str,
     error: E,
@@ -74,18 +67,14 @@ pub(crate) fn failure<E: Serialize + std::fmt::Display>(
     rutis_bridge::exports::failure(port, &code, error.to_string(), None)
 }
 
-/// A caller's argument the port refuses: `invalid_request`.
 pub(crate) fn invalid(port: &str, message: impl std::fmt::Display) -> BridgeError {
     rutis_bridge::exports::failure(port, "invalid_request", format!("{port}: {message}"), None)
 }
 
-/// A method the port does not serve.
 pub(crate) fn unknown_method(port: &str, method: &str) -> BridgeError {
     BridgeError::value(format!("{port} has no method {method}"))
 }
 
-/// Runs an owner read in the caller's task. Cancelling or dropping the call
-/// cancels only its child token; a pre-cancelled call never reaches the owner.
 pub(crate) async fn read<T, E, F: Future<Output = Result<T, E>>>(
     cancel: CancellationToken,
     cancelled: impl FnOnce() -> E,
@@ -102,8 +91,6 @@ pub(crate) async fn read<T, E, F: Future<Output = Result<T, E>>>(
     }
 }
 
-/// The key a port type's face is served at: its name in camelCase, as a
-/// marked service is named.
 pub(crate) fn face_key<T: ?Sized>() -> Key<dyn HostDispatch> {
     host_key(&dim_agent_runtime::names::name_of::<T>())
 }

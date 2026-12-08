@@ -1,7 +1,3 @@
-//! The local execution product profile end to end: real file tools, exec,
-//! Permission and Approval, PromptSources and Skills; only the model is
-//! scripted.
-
 use crate::local_support;
 
 use dim_agent_capabilities::{
@@ -106,7 +102,6 @@ async fn session(product: &Product, cwd: &Path) -> Session {
         .unwrap()
 }
 
-/// Waits for the first pending approval of the main branch.
 async fn approval_request(session: &Session) -> ApprovalRequestData {
     for _ in 0..400 {
         let mut pending = None;
@@ -139,8 +134,6 @@ async fn tool_results(session: &Session) -> Vec<ToolResult> {
         .collect()
 }
 
-/// The product assembly with its default plugins is sound once its Session
-/// and a branch are live: the assembly check reports nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_product_assembly_passes_the_assembly_check() {
     let dirs = Dirs::new();

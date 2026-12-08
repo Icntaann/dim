@@ -9,8 +9,6 @@ pub struct TaskStore {
     pub fail_next_wake: std::sync::atomic::AtomicUsize,
     pub fail_next_exec_started: std::sync::atomic::AtomicBool,
     next_query: Mutex<Option<oneshot::Receiver<Result<()>>>>,
-    /// A failed Session's error: the store rejects its later batches with it
-    /// until the Session is released, as the SQLite store does.
     failures: Mutex<BTreeMap<String, AgentError>>,
     pub entered: Notify,
 }

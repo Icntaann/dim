@@ -6,7 +6,6 @@ use dim_agent_runtime::{
 use serde_json::{Value, json};
 use std::num::NonZeroU64;
 
-/// Frozen v60 JSON decouples this query check from the current writer.
 #[tokio::test]
 async fn frozen_query_rows_keep_branch_order_and_the_legacy_output_default() {
     let database = Database::new();
@@ -89,7 +88,6 @@ async fn frozen_query_rows_keep_branch_order_and_the_legacy_output_default() {
     query.select = QuerySelect::Events;
     parity(&store, &memory, &chain, &query).await;
 
-    // The old exact-position query accepted an output envelope without its tag.
     assert_eq!(physical.execute("UPDATE timeline_events SET body=json_remove(body,'$.encoding') WHERE session_id='properties' AND branch_id='child' AND sequence=1", []).unwrap(), 1);
     chain.segments.remove(0);
     query.order_by.clear();
@@ -2627,7 +2625,6 @@ async fn postgres_recovered_positions_rank_numeric_and_extension_values_before_p
     let session = uuid::Uuid::new_v4().to_string();
     let mut range = scope(7);
     range.key.session_id = session;
-    // A third-party or historical event can have a different JSON type at this same path.
     let positions = [
         json!(1),
         json!(9007199254740993u64),
@@ -3547,10 +3544,6 @@ async fn kind_pages_bound_index_work_and_preserve_packed_output_cursors() {
     );
 }
 
-/// A membership list on a physical column binds its members once per statement
-/// role, and a role compiled only to learn whether a physical form exists must
-/// not leave its parameters behind. A statement numbers every parameter it
-/// binds, so a surplus over the roles that reach the SQL is a leak.
 #[tokio::test]
 async fn a_discarded_physical_check_leaves_no_parameter_behind() {
     let database = Database::new();
@@ -3607,11 +3600,6 @@ async fn a_discarded_physical_check_leaves_no_parameter_behind() {
     db.close().await.unwrap();
 }
 
-/// Every value type and every size a membership list can carry must answer the
-/// same from storage and from the memory store, which has no list limit. The
-/// cases are grouped: which values match, the edges where an equality key and a
-/// comparison can disagree, the filter shapes around a membership, and the sizes
-/// where SQLite's expression depth and parameter count used to refuse the query.
 #[tokio::test]
 async fn membership_lists_match_the_memory_store_for_every_value_type_and_size() {
     let database = Database::new();
@@ -3654,7 +3642,6 @@ async fn membership_lists_match_the_memory_store_for_every_value_type_and_size()
             ),
         ));
     }
-    // A null tag, an array tag, and an event with no tag at all.
     for data in [
         json!({"tag": null}),
         json!({"tag": ["alpha", "beta"]}),
@@ -3723,8 +3710,6 @@ async fn membership_lists_match_the_memory_store_for_every_value_type_and_size()
     };
 
     let mut cases: Vec<QueryFilter> = vec![
-        // The key and a comparison must agree on these pairs; the encoding of a
-        // member decides whether they do.
         in_list("data.tag", vec![json!(1), json!(1.0)]),
         in_list("data.tag", vec![json!(9007199254740993i64)]),
         in_list("data.tag", vec![json!(9007199254740992.0)]),
@@ -3748,11 +3733,9 @@ async fn membership_lists_match_the_memory_store_for_every_value_type_and_size()
         QueryFilter::Or {
             conditions: mixed.iter().map(|v| eq("data.tag", v.clone())).collect(),
         },
-        // A structured member can never match, and neither can an empty set.
         in_list("data.tag", vec![json!([1, 2])]),
         in_list("data.tag", vec![json!({"a": 1})]),
         in_list("data.tag", vec![json!([1, 2]), json!({"a": 1})]),
-        // `Not` must keep a missing field, a null field and an array field.
         QueryFilter::Not {
             condition: Box::new(in_list("data.tag", vec![json!("alpha"), json!(1)])),
         },
@@ -3773,7 +3756,6 @@ async fn membership_lists_match_the_memory_store_for_every_value_type_and_size()
                 },
             ],
         },
-        // Every operand form `In` accepts.
         in_list("data.tag", vec![json!("alpha"), json!(1)]),
         QueryFilter::Any {
             field: "data.items".into(),
@@ -3795,7 +3777,6 @@ async fn membership_lists_match_the_memory_store_for_every_value_type_and_size()
             values: vec![json!(1), json!(1.0), json!("1")],
         },
     ];
-    // A long `Or` of comparisons stays a tree; a membership is what becomes a set.
     for path in ["data.tag", "kind"] {
         cases.push(QueryFilter::Or {
             conditions: (0..997)
@@ -3803,11 +3784,6 @@ async fn membership_lists_match_the_memory_store_for_every_value_type_and_size()
                 .collect(),
         });
     }
-    // 12,000 members is past the old depth limit on every path. 20,000 on a
-    // physical column and on `id` is past the widest physical list the store
-    // binds: uncapped that list binds the members a second time and the
-    // statement exceeds SQLite's parameter count, so the cap is what keeps
-    // these cases answerable.
     let wide = 12_000;
     let capped = 20_000;
     for (path, list) in [
@@ -3837,7 +3813,6 @@ async fn membership_lists_match_the_memory_store_for_every_value_type_and_size()
             };
             cases.push(in_list(path, Vec::from_fn(size, member)));
         }
-        // A known `kind` is what makes `position.sequence` a physical column.
         cases.push(QueryFilter::And {
             conditions: vec![
                 in_list("kind", vec![json!("probe/saved")]),

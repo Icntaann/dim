@@ -1,7 +1,3 @@
-//! Declared Settings sources through a TypeScript row loaded on C4's path
-//! (settings-service §11): the row registers source `example` when it
-//! starts, its owner code uses `settings`, and local clients use
-//! `settings.*`.
 use super::*;
 use dim_agent_runtime::Names;
 use dim_app_server::{
@@ -20,8 +16,6 @@ fn repository() -> PathBuf {
         .canonicalize()
         .unwrap()
 }
-/// The owner row; its code registers source `example` (or the sources of
-/// `config.settings`) when it starts.
 fn owner_row(id: &str) -> Value {
     json!({
         "id": id,
@@ -66,8 +60,6 @@ fn config(home: &std::path::Path, session_typescript: SessionTypeScriptConfig) -
         ..Default::default()
     }
 }
-/// A protected local profile without a TypeScript row: the client methods, the
-/// authorization map and `session.create` need no runtime of their own.
 fn local_config(home: &std::path::Path) -> ServerConfig {
     ServerConfig {
         model_catalog: Some(configured_models()),
@@ -75,8 +67,6 @@ fn local_config(home: &std::path::Path) -> ServerConfig {
         ..Default::default()
     }
 }
-/// The `--model-config` catalog: one selectable model, so `session.create`
-/// resolves a model without a product home. No request reaches it.
 fn configured_models() -> Arc<dim_agent_aimux::AimuxModels> {
     let file: dim_agent_aimux::config::ModelConfigFile = serde_json::from_value(json!({
         "defaultModel": {"providerId":"local","modelId":"main"},
@@ -98,8 +88,6 @@ fn configured_models() -> Arc<dim_agent_aimux::AimuxModels> {
     Arc::new(dim_agent_aimux::AimuxModels::from_config(file).unwrap())
 }
 
-/// Registers a declared source with project scope, the way a C4 owner row does
-/// (§3.1): `settings.read`/`settings.update` need one to take `{project: root}`.
 struct ProjectSource(Key<Settings>);
 impl ProjectSource {
     fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -139,7 +127,6 @@ impl DynPlugin for ProjectSource {
 
 #[derive(Clone)]
 struct Changes(Arc<tokio::sync::watch::Sender<Vec<SettingsChanged>>>);
-/// A Session part with a Rust listener on `settings_changes("example")`.
 struct Probe(Changes);
 impl Plugin for Probe {
     type Deps = ();
@@ -161,8 +148,6 @@ impl Plugin for Probe {
     }
 }
 
-/// Reads `source` once its owner row has started and registered it: the
-/// row applies after native startup, and the source appears only then.
 pub(super) async fn registered(client: &mut Client, source: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -179,7 +164,6 @@ pub(super) async fn registered(client: &mut Client, source: &str) -> Value {
     .unwrap()
 }
 
-/// A call to the owner's Session method; the `settings` envelope it returned.
 async fn owner(client: &mut Client, session: &str, method: &str, mut params: Value) -> Value {
     params["sessionId"] = json!(session);
     let reply = client
@@ -189,8 +173,6 @@ async fn owner(client: &mut Client, session: &str, method: &str, mut params: Val
     reply["result"].clone()
 }
 
-/// §11 items 1–3 with the owner code running in the Node runtime, and §4.5
-/// event delivery to that TypeScript part.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_settings_typescript_owner_reads_and_writes() {
@@ -371,8 +353,6 @@ async fn node_settings_typescript_owner_reads_and_writes() {
     let fourth = after_kept["value"]["revision"].clone();
     assert_ne!(fourth, third);
 
-    // Item 3: one change per successful write on either path, none for a
-    // rejected one, in the §4.5 shape.
     let changed = tokio::time::timeout(
         Duration::from_secs(5),
         changes.wait_for(|log| log.len() >= 3),
@@ -392,9 +372,6 @@ async fn node_settings_typescript_owner_reads_and_writes() {
 
     assert_eq!(log.0.borrow().len(), 3);
 
-    // §4.5 delivery: the TypeScript part listens to `settings/example` and
-    // `settings/projects` with `ctx.on`, and receives the same changes in
-    // commit order, and a project authorized after it loaded.
     let delivered = |events: &Value, name: &str| -> Vec<Value> {
         events
             .as_array()
@@ -436,10 +413,6 @@ async fn node_settings_typescript_owner_reads_and_writes() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// The client path (§4.3) and the registration boundary (§3.1, §11 item 5):
-/// local connections read and write registered sources, Rust sources and
-/// paired devices are not served, and invalid or conflicting registrations
-/// fail the registering row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_settings_clients_and_declaration_boundaries() {
@@ -563,12 +536,6 @@ async fn node_settings_clients_and_declaration_boundaries() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// §4.3 discovery is local-only by admission: an authenticated Web entry
-/// connection is answered `unknown_method` for `settings.sources`, while the
-/// allowlisted `settings.read` still serves `model-log`. The guarantee is the
-/// absence of `settings.sources` from `WEB_MANAGEMENT_METHODS` and from the
-/// per-source admission of `settings.read`/`settings.update`, so the entry's
-/// `||` branch denies it by decision, not by oversight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_web_entry_is_not_served_settings_sources() {
     let home = product_home();
@@ -636,9 +603,6 @@ async fn a_web_entry_is_not_served_settings_sources() {
     let _ = std::fs::remove_dir_all(&assets);
 }
 
-/// §4.3: `settings.projects` is the read of the map a client needs to pass
-/// `{project: root}`. It grows with every authorization — including one a
-/// Session never made — and it is not pushed: one read answers it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_client_lists_authorized_project_roots() {
     let home = product_home();
@@ -679,7 +643,6 @@ async fn a_local_client_lists_authorized_project_roots() {
     assert_eq!(projects[0]["cwd"], json!(cwd));
     let root = projects[0]["root"].as_u64().expect("root number");
 
-    // The listed root is exactly the scope `settings.read` takes.
     let read = client
         .rpc(
             "settings.read",
@@ -690,14 +653,12 @@ async fn a_local_client_lists_authorized_project_roots() {
     assert_eq!(read["result"]["revision"], "missing");
     assert_eq!(read["result"]["document"], json!({"maxResults": 5}));
 
-    // Authorizing the same cwd again adds no duplicate.
     assert_ok(&client.rpc("session.create", json!({"cwd": project})).await);
     assert_eq!(
         client.rpc("settings.projects", json!({})).await["result"],
         listed["result"]
     );
 
-    // A root this process never authorized is not a scope.
     let unknown = client
         .rpc(
             "settings.read",
@@ -706,8 +667,6 @@ async fn a_local_client_lists_authorized_project_roots() {
         .await;
     assert_eq!(unknown["error"]["data"]["appError"], "invalid_params");
 
-    // A root authorized for a cwd with no Session is listed too: the read is
-    // Settings' map, not the Session directory.
     assert_ok(&client.rpc("hooks.catalog", json!({"cwd": hook_only})).await);
     let listed = client.rpc("settings.projects", json!({})).await;
     let projects = listed["result"]["projects"].as_array().unwrap();
@@ -733,9 +692,6 @@ async fn a_local_client_lists_authorized_project_roots() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// §4.1/§4.3: a root is a number this process assigned, never a durable
-/// identity. A restarted daemon on the same home lists nothing until
-/// something authorizes a project again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn project_roots_are_process_local_across_a_restart() {
     let home = product_home();

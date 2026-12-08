@@ -78,17 +78,9 @@ pub(crate) struct Read {
     pub etag: Option<String>,
 }
 
-/// The page a read returns when the caller names no `limit`.
-pub(crate) const DEFAULT_PAGE: usize = 1024 * 1024;
-/// The most a caller may read in one reply; a larger `limit` is clamped.
-pub(crate) const MAX_PAGE: usize = 4 * 1024 * 1024;
+pub(crate) const DEFAULT_PAGE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
-/// One page of a UI resource: the reply both read methods share. `offset` is
-/// where the page starts and `data` is `bytes` bytes of the resource from
-/// there, base64 encoded, so the next page starts at `offset + bytes`. The
-/// resource is immutable and `total` is fixed: a client is done when
-/// `offset + bytes == total` and never needs an empty page to learn the end.
-/// A page can be empty only when the caller asks for `offset == total`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Page {
@@ -99,18 +91,13 @@ pub(crate) struct Page {
     pub data: String,
 }
 
-/// Reads one page of `read`, honoring the caller's cancellation. The read
-/// keeps its [`Reads`] token for the whole page, so a withdrawal waits for it
-/// and a closed resource answers `resource_gone` instead of a partial page.
-/// `offset` defaults to 0 and `limit` to [`DEFAULT_PAGE`], clamped to
-/// [`MAX_PAGE`].
 pub(crate) async fn read_page(
     read: Read,
     offset: Option<u64>,
     limit: Option<usize>,
     cancel: CancellationToken,
 ) -> Result<Page, ResourceError> {
-    let limit = limit.unwrap_or(DEFAULT_PAGE).min(MAX_PAGE);
+    let limit = limit.unwrap_or(DEFAULT_PAGE_BYTES).min(MAX_PAGE_BYTES);
     if limit == 0 {
         return Err(ResourceError::invalid("limit must be positive"));
     }
@@ -162,16 +149,11 @@ fn page_error(error: FileError) -> ResourceError {
 }
 
 impl ResourceError {
-    /// The wire error a client receives: the resource code becomes the
-    /// application error of the same name.
     pub(crate) fn wire(self) -> RpcError {
         RpcError::service(&self.code, self.message)
     }
 }
 
-/// The `session.ui.resources.read` request. Rpc routes the call on
-/// `sessionId`, which the handler does not need, but the request declares it
-/// so a mistyped member is `invalid_params` rather than silently ignored.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ResourcePageRequest {
@@ -205,7 +187,6 @@ pub struct ResourceRef {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublishFile {
-    /// Absolute host path inside an already authorized FileStorage root.
     pub path: String,
     pub media_type: String,
 }
@@ -227,9 +208,6 @@ impl PublicService for UiResources {}
 
 #[rutis::service]
 impl UiResources {
-    /// Publishes a finalized regular file at a canonical absolute host path
-    /// inside an already authorized FileStorage root; relative paths are invalid.
-    /// The calling part owns the reference until withdrawal or unload.
     pub async fn publish_file(
         &self,
         caller: &Ctx,
@@ -319,7 +297,6 @@ impl UiResources {
         })
     }
 
-    /// Withdraws only a reference this calling part published; waits for reads to end.
     pub async fn withdraw(
         &self,
         caller: &Ctx,

@@ -1,5 +1,3 @@
-//! The `prompts` Settings source: the three texts it accepts, the schema that
-//! refuses an empty one, and the `promptSettings` data face each capability reads.
 use dim_agent_capabilities::{
     host::cancelled_on,
     prompt_settings::{PromptSettings, PromptSettingsError},

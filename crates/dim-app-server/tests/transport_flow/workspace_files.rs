@@ -1,6 +1,3 @@
-//! The sessionless workspace file search `workspace.files.search`
-//! (WorkspaceTools §1): the same candidates as `session.files.search` over one
-//! shared index, its limits, its `cwd` rule, and its local-only admission.
 use super::*;
 use dim_agent_capabilities::{
     model_provider::ModelProviderPlugin, timeline_tree::BranchToolConfig,
@@ -8,8 +5,6 @@ use dim_agent_capabilities::{
 };
 use std::path::{Path, PathBuf};
 
-/// A product home, so `HostPlatform`, Settings and the Web entry are
-/// assembled beside the search's own row.
 fn home() -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let home = std::env::temp_dir().join(format!("dim-workspace-files-{}", uuid::Uuid::new_v4()));
@@ -18,8 +13,6 @@ fn home() -> PathBuf {
     home
 }
 
-/// The model catalog the mock hosts serve: one selectable model, so
-/// `session.create` resolves without a model file. No request reaches it.
 fn configured_models() -> Arc<dim_agent_aimux::AimuxModels> {
     Arc::new(
         dim_agent_aimux::AimuxModels::from_config(
@@ -42,8 +35,6 @@ fn config(home: &Path) -> ServerConfig {
     ServerConfig {
         model_catalog: Some(models),
         target_home: Some(home.to_owned()),
-        // Under /tmp so the socket path stays below SUN_LEN; the server
-        // creates the missing parent 0700.
         unix_path: Some(
             PathBuf::from("/tmp").join(format!("dws-{}/server.sock", uuid::Uuid::new_v4())),
         ),
@@ -62,9 +53,6 @@ fn config(home: &Path) -> ServerConfig {
     }
 }
 
-/// The local execution assembly: the WorkspaceTools Session part provides the
-/// Session `ToolHost`, so this launcher installs no `tool_host` value of its
-/// own (`shell_input.rs`'s launcher, without its probe parts).
 async fn launch_server(home: &Path, web_assets: Option<PathBuf>) -> RunningServer {
     let mut config = config(home);
     config.web_assets = web_assets;
@@ -83,13 +71,10 @@ async fn launch_server(home: &Path, web_assets: Option<PathBuf>) -> RunningServe
     serve(builder, config).await.unwrap()
 }
 
-/// A server whose Sessions mount WorkspaceTools, so `session.files.search`
-/// and `workspace.files.search` can be compared over the same tree.
 async fn launch(home: &Path) -> RunningServer {
     launch_server(home, None).await
 }
 
-/// A tree with several ranks of one query, plus one file outside it.
 fn tree() -> PathBuf {
     let root = std::env::temp_dir().join(format!("dim-workspace-tree-{}", uuid::Uuid::new_v4()));
     for (path, content) in [
@@ -112,10 +97,6 @@ fn candidates(value: &Value) -> &Vec<Value> {
         .unwrap_or_else(|| panic!("{value}"))
 }
 
-/// Without a Session the method answers exactly what `session.files.search`
-/// answers for a Session on the same tree, and both read one index: a file
-/// that appears after the Session's walk is not offered by the second
-/// method's first call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workspace_search_matches_the_session_search_and_shares_its_index() {
     let home = home();
@@ -156,9 +137,6 @@ async fn workspace_search_matches_the_session_search_and_shares_its_index() {
     assert_ok(&session_search);
     assert!(!candidates(&session_search).is_empty(), "{session_search}");
 
-    // The Session's walk is the index's walk. A file written after it is not
-    // offered by the second method before the TTL expires, so a second index
-    // (the Session part building its own) would fail here.
     std::fs::write(root.join("late-notes.txt"), "late").unwrap();
     let late = client
         .rpc(
@@ -185,7 +163,6 @@ async fn workspace_search_matches_the_session_search_and_shares_its_index() {
         "the same tree and query rank the same"
     );
 
-    // Both entry points share the limit rule: 0 answers the first candidate.
     let zero = client
         .rpc(
             "session.files.search",
@@ -201,8 +178,6 @@ async fn workspace_search_matches_the_session_search_and_shares_its_index() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `limit` defaults to 20 and clamps to `1..=50` on both methods, so 0 answers
-/// one candidate; a negative value is the caller's error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn search_limit_defaults_clamps_and_refuses_a_negative() {
     let home = home();
@@ -241,7 +216,6 @@ async fn search_limit_defaults_clamps_and_refuses_a_negative() {
     assert_ok(&zero);
     assert_eq!(candidates(&zero).len(), 1, "{zero}");
 
-    // The Session method keeps the answer it always had on the same tree.
     let created = client.rpc("session.create", json!({"cwd": root})).await;
     assert_ok(&created);
     let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
@@ -271,8 +245,6 @@ async fn search_limit_defaults_clamps_and_refuses_a_negative() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `cwd` must be absolute, canonical and a directory; a refusal registers no
-/// project with Settings, and a successful search does not either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workspace_search_requires_an_absolute_existing_directory() {
     let home = home();
@@ -325,8 +297,6 @@ async fn workspace_search_requires_an_absolute_existing_directory() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `hello.features` lists the method on a local v3 connection; the Web entry
-/// does not serve it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workspace_search_is_local_only() {
     let home = home();

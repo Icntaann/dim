@@ -1,7 +1,3 @@
-//! Session tool mode (agent tool modes §5): `session.create.toolMode`,
-//! `session.tool_mode.get` and `.update` over public RPC. The assembly mounts
-//! neither entry tool, so a chosen `codemode` or `shell` reports `normal` as
-//! the mode in force.
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
     adapters::MockTools,
@@ -63,7 +59,6 @@ fn builder_with_model(codemode: bool, model: Option<Arc<dyn ModelDriver>>) -> Ag
     builder
 }
 
-/// The model calls a tool the request does not declare, then answers.
 struct HiddenCallModel;
 
 impl ModelDriver for HiddenCallModel {
@@ -113,8 +108,6 @@ impl ModelDriver for HiddenCallModel {
     }
 }
 
-/// Each invocation emits its scripted tool calls, until the script runs out;
-/// then the model ends the turn with text.
 struct ScriptedModel {
     scripts: Vec<Vec<(String, serde_json::Value)>>,
     rounds: std::sync::atomic::AtomicUsize,
@@ -151,9 +144,6 @@ impl ModelDriver for ScriptedModel {
         _: ModelConnection,
         _: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
-        // Invocation index, not the tool-result message count: one batch of
-        // several calls becomes several result messages and would skip
-        // rounds.
         let round = self
             .rounds
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -196,7 +186,6 @@ impl ModelDriver for ScriptedModel {
     }
 }
 
-/// Submits one prompt with the scripted model and reads the committed events.
 async fn scripted_turn(
     server: &RunningServer,
     client: &mut Client,
@@ -262,24 +251,17 @@ async fn launch_scripted(home: &Home, model: ScriptedModel) -> RunningServer {
     launch_with(home, builder_with_model(false, Some(Arc::new(model)))).await
 }
 
-/// A call to a name the declaration never offered settles as that call's own
-/// error result; the turn does not fail and the model is asked again inside
-/// the same turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_to_a_tool_not_offered_gets_an_error_result_and_the_turn_continues() {
     for (name, expect) in [
-        // A fully invented name reports as unknown.
         (
             "totally_invented_tool",
             vec!["Unknown tool: totally_invented_tool"],
         ),
-        // A miscopied readable part with a plausible suffix shape is still
-        // unknown: it never resolves back to echo or anything else.
         (
             "miscopied_h0123456789ab",
             vec!["Unknown tool: miscopied_h0123456789ab"],
         ),
-        // A few characters off the real name earns a suggestion.
         (
             "wrong_echo",
             vec!["Unknown tool: wrong_echo", "Did you mean echo"],
@@ -304,8 +286,6 @@ async fn a_call_to_a_tool_not_offered_gets_an_error_result_and_the_turn_continue
     }
 }
 
-/// The first three unoffered calls each settle as error results and the turn
-/// recovers; the batch carrying the fourth never commits and the turn fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_third_unoffered_call_recovers_and_the_fourth_fails_the_turn() {
     let home = Home::new();
@@ -330,8 +310,6 @@ async fn the_third_unoffered_call_recovers_and_the_fourth_fails_the_turn() {
             "{round}: {errors:?}"
         );
     }
-    // The fourth batch never commits: its stream-opened call closes instead
-    // as its own error result without running, and the turn fails.
     let unexecuted = errors
         .iter()
         .filter(|text| text.contains("Tool was not executed"))
@@ -352,8 +330,6 @@ async fn the_third_unoffered_call_recovers_and_the_fourth_fails_the_turn() {
     );
 }
 
-/// A batch mixing valid and unoffered calls settles the valid ones and the
-/// error side, within the same committed batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mixed_batch_settles_valid_calls_and_counts_only_unoffered() {
     let home = Home::new();
@@ -392,9 +368,6 @@ async fn a_mixed_batch_settles_valid_calls_and_counts_only_unoffered() {
     assert!(outcome.starts_with("Completed"), "{outcome}");
 }
 
-/// A call to a former minted MCP name is no different from any other name
-/// the declaration never offered: it settles as its own error result, counts
-/// toward the unoffered budget, and the turn recovers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_to_the_former_minted_name_recovers_as_unoffered() {
     let legacy = dim_agent_capabilities::mcp_names::legacy("docs", "lookup/item");
@@ -739,9 +712,6 @@ async fn a_top_level_call_outside_the_mode_is_refused() {
     let events = chain_events(&live_session(&server, &session), "main", ..)
         .await
         .unwrap();
-    // The stream commits the call like any other; the executor refuses it as
-    // that call's own error result — echo is invisible under codemode — and
-    // the turn completes on the model's follow-up text.
     let refused = events.iter().any(|event| {
         matches!(
             &event.kind,

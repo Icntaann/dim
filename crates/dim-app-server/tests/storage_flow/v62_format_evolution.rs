@@ -1,5 +1,3 @@
-//! Model 2 acceptance flow tests for SQLite native store format v62 (#2403, #2402, #2400).
-
 use super::*;
 use dim_agent_runtime::{
     QueryComparison, QueryFilter, QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage,
@@ -317,7 +315,6 @@ async fn v62_lossless_round_trip_binary_ids_tagged_columns_and_batch_end() {
         "explicit JSON null in data.user sets has_user = 1"
     );
 
-    // Verify Present(data.user) matches MemoryTimelineStore on explicit JSON null as well.
     let present_user = QuerySpec {
         filter: Some(QueryFilter::Present {
             value: QueryOperand::Field {
@@ -349,7 +346,6 @@ async fn v62_lossless_round_trip_binary_ids_tagged_columns_and_batch_end() {
         .unwrap()
     );
 
-    // Verify binary ID lookup works for canonical UUID, uppercase UUID, braced UUID, and merged output IDs.
     for target_id in [
         &uuid_v4,
         &upper_uuid,
@@ -393,7 +389,6 @@ async fn v62_schema_drops_all_legacy_json_expression_indexes_and_hits_all_eight_
             .unwrap();
     }
 
-    // Verify zero legacy JSON-expression indexes and retired timeline_tool_use_starts.
     {
         let connection = Connection::open(&database.0).unwrap();
         let indexes: Vec<(String, String)> = connection
@@ -722,7 +717,6 @@ async fn v62_fts_watermarks_partition_completeness_bounded_catchup_and_two_phase
             .unwrap();
     }
 
-    // 1. Streaming-only rounds write zero FTS rows and leave watermark at 0.
     let stream1 = vec![
         record(
             1,
@@ -773,7 +767,6 @@ async fn v62_fts_watermarks_partition_completeness_bounded_catchup_and_two_phase
         );
     }
 
-    // Close output 1, then append a second unclosed output reusing `req-shared`.
     let close1 = vec![output_end(4, "t1", "req-shared")];
     let stream2 = vec![text_delta(5, "t1", "req-shared", "suffixbridge", "d-5")];
     let tail_event = text_delta(6, "t1", "req-shared", "inmemoryonly", "d-6");
@@ -790,7 +783,6 @@ async fn v62_fts_watermarks_partition_completeness_bounded_catchup_and_two_phase
         .append(key("fts", "main"), stream2, Box::new(|r| r.unwrap()))
         .unwrap();
 
-    // Partition-completeness check BEFORE closing output 2 (output 1 is <= W_eff=4, output 2 is at seq 5 > W_eff, seq 6 is in-memory tail!).
     let scope_with_tail = TimelineReadScope {
         key: key("fts", "main"),
         through: 6,
@@ -803,7 +795,6 @@ async fn v62_fts_watermarks_partition_completeness_bounded_catchup_and_two_phase
         }],
     };
     for term in ["prefix suffixbridge", "suffixbridge", "inmemoryonly"] {
-        // Top-level partitioned TextCandidate
         let top_level = QuerySpec {
             filter: Some(QueryFilter::And {
                 conditions: vec![
@@ -848,7 +839,6 @@ async fn v62_fts_watermarks_partition_completeness_bounded_catchup_and_two_phase
             "all 4 members (seq 2,3,5,6) of req-shared must be returned"
         );
 
-        // Correlated Exists inline_text path
         let correlated = QuerySpec {
             filter: Some(QueryFilter::And {
                 conditions: vec![
@@ -902,7 +892,6 @@ async fn v62_fts_watermarks_partition_completeness_bounded_catchup_and_two_phase
         );
     }
 
-    // Commit seq 6 and close output 2: verify cross-output term ("prefix suffixbridge") is indexed via overlap without timeline_text_tails!
     append(
         &store,
         key("fts", "main"),
@@ -950,7 +939,6 @@ async fn v62_fts_watermarks_partition_completeness_bounded_catchup_and_two_phase
         "reused request_id across two closed outputs retains cross-output recall"
     );
 
-    // Deleting the watermark row falls back safely to COALESCE(0) with zero false negatives.
     {
         let conn = Connection::open(&database.0).unwrap();
         conn.execute(
@@ -973,7 +961,6 @@ async fn v62_fts_watermarks_partition_completeness_bounded_catchup_and_two_phase
         "missing watermark row must fall back to W_eff=0"
     );
 
-    // Single closed output with >256 deltas (300 deltas) closes cleanly in one catch-up.
     store
         .create_session("bigout", &SessionConfig::default())
         .await
@@ -1010,8 +997,6 @@ async fn v62_fts_watermarks_partition_completeness_bounded_catchup_and_two_phase
         );
     }
 
-    // Multi-segment Chain partition completeness: parent has closed output <= W_eff and child branch
-    // continues the same request_id with an unclosed persisted delta (> W_eff) and an in-memory tail.
     let create_child = record(
         8,
         EventKind::BranchCreate(BranchCreateData {
@@ -1155,7 +1140,6 @@ async fn v62_fts_watermarks_partition_completeness_bounded_catchup_and_two_phase
         );
     }
 
-    // Fork starts with watermark 0 and catches up in bounded <=256-seq increments on subsequent single-event writes.
     store
         .create_session("backlog-src", &SessionConfig::default())
         .await
@@ -1207,7 +1191,6 @@ async fn v62_fts_watermarks_partition_completeness_bounded_catchup_and_two_phase
         assert_eq!(w, 0, "fork seeds watermark at 0");
         assert_eq!(docs, 0, "fork does not rebuild FTS");
     }
-    // Note: 240 seqs < 256, so let's test with 400 seqs (200 outputs) to assert strictly <= 256 per single-event commit!
     store
         .create_session("bigbacklog", &SessionConfig::default())
         .await
@@ -1290,8 +1273,6 @@ async fn v62_fts_watermarks_partition_completeness_bounded_catchup_and_two_phase
         );
     }
 
-    // Interrupted two-phase delete: Phase 1 deletes timeline_branches without FK violations from watermarks,
-    // and Phase 2 rollback_session cleans up watermarks + timeline_text + FTS cleanly.
     {
         let conn = Connection::open(&database.0).unwrap();
         conn.execute_batch(
@@ -1449,7 +1430,6 @@ async fn v62_offline_migration_fault_recovery_checkpoint_hit_and_backup_restore(
     store.close().await.unwrap();
     db.close().await.unwrap();
 
-    // Downgrade to exact v61 to exercise full Model 2 v61 -> v62 migration.
     {
         let conn = Connection::open(&database.0).unwrap();
         downgrade_v62_to_v61(&conn);
@@ -1461,14 +1441,12 @@ async fn v62_offline_migration_fault_recovery_checkpoint_hit_and_backup_restore(
         .await
         .unwrap();
 
-    // Runtime open refuses v61 without mutating the file.
     assert!(SqliteStorage::open(database.0.clone()).is_err());
     assert_eq!(std::fs::read(&database.0).unwrap(), v61_bytes);
     let note = read_startup_note(&database.0);
     assert!(note.contains("Store format: v61"), "{note}");
     assert!(note.contains("dimcode daemon migrate"), "{note}");
 
-    // Fault injection at staging stages leaves source DB intact and cleans up staging files.
     fn fail_after_copy(stage: &str) -> dim_agent_runtime::Result<()> {
         if stage == "after_copy" {
             return Err(AgentError::Storage("injected after_copy fault".into()));
@@ -1497,20 +1475,17 @@ async fn v62_offline_migration_fault_recovery_checkpoint_hit_and_backup_restore(
         );
     }
 
-    // Complete offline migration succeeds, writes backup, preserves W_closed < head for open tail.
     let migrated = migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 61);
     assert_eq!(migrated.to, STORE_FORMAT);
     let backup = migrated.backup.expect("v61 migration creates a backup");
     assert!(backup.exists());
 
-    // Idempotent second call.
     let again = migrate_store(database.0.clone()).unwrap();
     assert_eq!(again.from, STORE_FORMAT);
     assert_eq!(again.to, STORE_FORMAT);
     assert_eq!(again.backup, None);
 
-    // Migrated DB has W_closed = 6 < head = 7 (seq 7 is unclosed output), and 32B binary content/array hashes.
     {
         let conn = Connection::open(&database.0).unwrap();
         let w: i64 = conn
@@ -1550,7 +1525,6 @@ async fn v62_offline_migration_fault_recovery_checkpoint_hit_and_backup_restore(
         );
     }
 
-    // Export parity across v61 -> v62.
     let mut exported_v62 = Vec::new();
     export_timeline(database.0.clone(), "mig", &mut exported_v62)
         .await
@@ -1566,7 +1540,6 @@ async fn v62_offline_migration_fault_recovery_checkpoint_hit_and_backup_restore(
             .collect::<Vec<_>>()
     );
 
-    // Unified content reachability across vacuum -> fork -> delete source / delete fork.
     assert_eq!(vacuum_store(database.0.clone()).unwrap().reclaimed.rows, 0);
     {
         let db = SqliteStorage::open(database.0.clone()).unwrap();
@@ -1580,7 +1553,6 @@ async fn v62_offline_migration_fault_recovery_checkpoint_hit_and_backup_restore(
             .fork_session("mig", "mig-fork-b", 7, &cfg)
             .await
             .unwrap();
-        // Deleting fork-b leaves source ("mig") readable.
         store.rollback_session("mig-fork-b").await.unwrap();
         assert_eq!(
             store_events(store.as_ref(), &key("mig", "main"), 1..=7)
@@ -1593,7 +1565,6 @@ async fn v62_offline_migration_fault_recovery_checkpoint_hit_and_backup_restore(
     }
     assert_eq!(vacuum_store(database.0.clone()).unwrap().reclaimed.rows, 0);
 
-    // Backup & restore round-trip on v62.
     let backup_dir = database.0.parent().unwrap().join("backup-archive");
     let restore_dir = database.0.parent().unwrap().join("restored-store");
     backup_store(database.0.clone(), backup_dir.clone()).unwrap();
@@ -1606,7 +1577,6 @@ async fn v62_offline_migration_fault_recovery_checkpoint_hit_and_backup_restore(
             .unwrap(),
         original.iter().map(|r| r.event.clone()).collect::<Vec<_>>()
     );
-    // Deleting source ("mig") in restored DB still leaves fork-a completely readable.
     restored_store.rollback_session("mig").await.unwrap();
     assert_eq!(
         store_events(restored_store.as_ref(), &key("mig-fork-a", "main"), 1..=7)
@@ -1619,8 +1589,6 @@ async fn v62_offline_migration_fault_recovery_checkpoint_hit_and_backup_restore(
     let _ = std::fs::remove_dir_all(&backup_dir);
     let _ = std::fs::remove_dir_all(&restore_dir);
 
-    // Real checkpoint hit proof (F3): tamper seq 1 body (pre-resume) and confirm HistoryRenderer::context
-    // hits the v62 column-header snapshot at seq 6 (resuming at seq 5) without reading seq 1!
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
     let snap = store
@@ -1682,9 +1650,6 @@ async fn v62_cutover_crash_recovery_preserves_committed_wal_across_rename_and_si
         db.close().await.unwrap();
     }
 
-    // Build an authentic v61 store with committed data residing only in its WAL
-    // (copying the base DB and uncheckpointed WAL before closing the writer so
-    // SQLite's clean-close checkpoint does not delete `-wal`).
     let base_wal = PathBuf::from(format!("{}-wal", base_dir.0.display()));
     let (base_db_bytes, wal_bytes) = {
         let conn = Connection::open(&base_dir.0).unwrap();
@@ -1734,7 +1699,6 @@ async fn v62_cutover_crash_recovery_preserves_committed_wal_across_rename_and_si
         !wal_bytes.is_empty(),
         "source WAL must carry committed frames"
     );
-    // Confirm the uncheckpointed main file alone does not yet hold the WAL-only session.
     assert!(
         !base_db_bytes
             .windows(b"committed-in-wal".len())
@@ -1802,12 +1766,10 @@ async fn v62_cutover_crash_recovery_preserves_committed_wal_across_rename_and_si
 
         match post_fault {
             "inject_stale_wal" => {
-                // Simulate a crash right after rename while the old v61 WAL still sits beside the installed v62 DB.
                 let stale_wal = PathBuf::from(format!("{}-wal", target.display()));
                 std::fs::write(&stale_wal, &wal_bytes).unwrap();
             }
             "move_canonical_to_old" => {
-                // Simulate Windows interruption between rename(db -> .migrate-old) and rename(staging -> db).
                 let old = PathBuf::from(format!("{}.migrate-old", target.display()));
                 std::fs::rename(&target, &old).unwrap();
                 let _ = std::fs::remove_file(format!("{}-wal", target.display()));
@@ -1925,7 +1887,6 @@ async fn v62_fts_interleaved_outputs_and_multipage_backfill_keep_full_prefix_sea
             .collect()
     };
 
-    // Case 1 (A:1, B:2, A:3, close A at 4, close B at 5).
     let phase1 = vec![
         text_delta(1, "t1", "req-a", "apricot prefix ", "out-a-1"),
         text_delta(2, "t1", "req-b", "banana middle ", "out-b-1"),
@@ -2020,7 +1981,6 @@ async fn v62_fts_interleaved_outputs_and_multipage_backfill_keep_full_prefix_sea
         assert_eq!(got, mem, "parity for {term}");
     }
 
-    // Case 2 (seq 1 non-output, A at 2,4,5, B at 3, close A at 6, close B at 8).
     for backend in [&*store as &dyn TimelineStore, &memory] {
         backend
             .create_session("interleave2", &SessionConfig::default())
@@ -2103,7 +2063,6 @@ async fn v62_fts_interleaved_outputs_and_multipage_backfill_keep_full_prefix_sea
         vec!["out-x-1", "out-x-2", "out-x-3"]
     );
 
-    // Multi-page streaming backfill (>300 events, reused request_id crossing page boundary).
     for backend in [&*store as &dyn TimelineStore, &memory] {
         backend
             .create_session("multipage", &SessionConfig::default())
@@ -2158,7 +2117,6 @@ async fn v62_fts_interleaved_outputs_and_multipage_backfill_keep_full_prefix_sea
     store.close().await.unwrap();
     db.close().await.unwrap();
 
-    // Downgrade to v61 and run offline migration to exercise streaming multi-page backfill + reopen recall.
     {
         let conn = Connection::open(&database.0).unwrap();
         downgrade_v62_to_v61(&conn);
@@ -2235,7 +2193,6 @@ async fn v62_save_snapshot_rejects_packed_output_anchor_matching_latest_snapshot
     .await
     .unwrap();
 
-    // A packed output event has NULL timeline_events.event_id and cannot anchor a column-header snapshot (§4.5).
     assert!(
         store
             .save_snapshot(

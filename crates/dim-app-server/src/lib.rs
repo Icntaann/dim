@@ -92,79 +92,31 @@ pub struct ServerConfig {
     pub pipe_name: Option<String>,
     pub websocket_address: Option<SocketAddr>,
     pub database_path: Option<PathBuf>,
-    /// Daemon-owned file containing the PostgreSQL connection URL for Session storage.
     pub session_postgres_url_file: Option<PathBuf>,
-    /// The root Session output directories join under, when it is not
-    /// `<database directory>/command-output` (session files §3.1): a host
-    /// whose command-output layout moves away from the database — the CLI's
-    /// split home, the xtask harness — names it here so the Session-id
-    /// admission compares resolved output directories against the root the
-    /// writing side actually uses (#2204). Rust-internal: it stays out of
-    /// every serialized configuration and protocol surface.
     pub output_root: Option<PathBuf>,
     pub target_home: Option<PathBuf>,
     pub product_home: Option<PathBuf>,
-    /// The user home the process reports, `$HOME` by default. A host that
-    /// runs with an isolated home sets it; every capability then resolves
-    /// `~` and the user Skill root inside it.
     pub platform_home: Option<PathBuf>,
-    /// A managed provider plugin built outside this repository.
     pub managed_provider: Option<managed_provider::ManagedProviderRow>,
     pub session_typescript: Option<session_typescript::SessionTypeScriptConfig>,
     pub daemon_profile: protocol::DaemonProfile,
-    /// Admission is disabled until the product execution profile is installed.
     pub session_execution: bool,
-    /// The tool modes the assembly can serve: `hello.features` advertises each
-    /// as `session.tool_mode.<mode>`.
     pub tool_modes: Vec<dim_agent_types::ToolMode>,
     pub model_catalog: Option<Arc<dim_agent_aimux::AimuxModels>>,
-    /// The late binding between the process's model stacks, wired while the
-    /// host builds them, and the compaction port the `compaction` settings
-    /// row publishes (#2235 PR 1b). A process serving no compaction-reading
-    /// model stack leaves the cell empty and its resolutions are unchanged.
     pub compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsCell,
-    /// The late binding between the Provider row's live route read and the
-    /// context model the host assembles. Empty on a process without the row.
     pub provider_routes: provider::ProviderRouteCell,
-    /// The override `DIM_USER_AGENT` names, read and validated once by the
-    /// process that hosts models and passed to this Server's Aimux part.
-    /// `None` leaves dim's built-in User-Agent, subject to the `provider`
-    /// settings source.
     pub user_agent: Option<String>,
     pub file_roots: Vec<PathBuf>,
     pub session_defaults: SessionConfig,
     pub hello_timeout: Duration,
     pub write_timeout: Duration,
-    /// Maximum time without an opening process row becoming Active.
     pub startup_timeout: Duration,
-    /// Grace period `G` of idle unload: with a native store, Agents unloads a
-    /// loaded Session that no lease has held for at least this long.
-    /// Positive: `serve` refuses zero, which would run the pass in a loop.
     pub idle_unload_after: Duration,
-    /// Built Web workspace assets served by the local web entry.
     pub web_assets: Option<PathBuf>,
-    /// The default plugin configuration file (PluginManager §2.3).
     pub plugin_defaults: Option<PathBuf>,
-    /// A default plugin's row configuration (PluginManager §2.1): the
-    /// manifest's `config` with this plugin name's patch deep-merged over
-    /// it. The product sets none, so a shipped plugin reads its manifest's
-    /// value; the evaluation tooling sets the member a candidate text
-    /// replaces, so both arms run the same plugin code.
     pub plugin_configs: BTreeMap<String, Value>,
-    /// The plugin files root (PluginManager §2.1): `<root>/<plugin id>/` is
-    /// a plugin's data directory. The product sets it through a product
-    /// home; a host without one names it here.
     pub plugin_files: Option<PathBuf>,
-    /// Whether the `plugin` management tool is offered to the Sessions this
-    /// process serves. `true` by default. `false` leaves the `PluginTools`
-    /// Session part unregistered, so no Session, a collaboration member
-    /// included, can name the tool; the process's plugins still load and the
-    /// `plugin.*` management methods stay registered. The scenario
-    /// evaluation serves with `false`, so the registered tools, not a
-    /// Session's mount list, are the ceiling a run's Sessions can declare.
     pub plugin_tools: bool,
-    /// Feature `testing`: held between the required rows becoming Active and
-    /// opening publication. `None` opens as soon as the rows are ready.
     #[cfg(feature = "testing")]
     pub publication_hold: Option<Arc<PublicationHold>>,
 }
@@ -206,7 +158,6 @@ impl Default for ServerConfig {
     }
 }
 impl ServerConfig {
-    /// Public execution capabilities do not depend on an account provider.
     pub(crate) fn local_execution(&self) -> bool {
         self.session_execution && self.protected_profile()
     }
@@ -239,9 +190,6 @@ pub enum ShutdownReason {
     Forced,
 }
 
-/// Feature `testing`: a hold on one unregistered worktree removal after its
-/// content check and before the store's final Session check. It notifies
-/// `reached` once held and returns once `release` is notified.
 #[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct UnregisteredRemovalHold {
@@ -249,13 +197,6 @@ pub struct UnregisteredRemovalHold {
     pub release: tokio::sync::Notify,
 }
 
-/// Feature `testing`: a hold on one managed worktree creation at a point a test
-/// picked: after it registered the directory it chose and before it builds
-/// there, after it found the directory free and before it registers it, or in a
-/// failed creation before its rollback removes the worktree. It notifies
-/// `reached` once held and returns once `release` is notified. At the handoff,
-/// `abandon` set before `release` makes the creation's caller leave there, as
-/// a caller that drops its wait does, while the callback's peer stays reachable.
 #[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct WorktreeCreationHold {
@@ -264,9 +205,6 @@ pub struct WorktreeCreationHold {
     pub abandon: std::sync::atomic::AtomicBool,
 }
 
-/// Feature `testing`: a hold on one subscription's `follow` task. It notifies
-/// `waiting` once it is held, `cancelled` once retirement cancels it, and
-/// returns once `release` is notified.
 #[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct FollowHold {
@@ -275,9 +213,6 @@ pub struct FollowHold {
     pub release: tokio::sync::Notify,
 }
 
-/// Feature `testing`: a hold on one `session.branches` read before it takes
-/// its tree snapshot. It notifies `entered` once the read is held and answers
-/// once `release` is notified.
 #[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct BranchesHold {
@@ -285,9 +220,6 @@ pub struct BranchesHold {
     pub release: tokio::sync::Notify,
 }
 
-/// Feature `testing`: a hold on one attach's `expectedConfig` check after the
-/// reply's record is captured. It notifies `entered` once the check is held and
-/// answers once `release` is notified.
 #[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct AttachCheckHold {
@@ -295,10 +227,6 @@ pub struct AttachCheckHold {
     pub release: tokio::sync::Notify,
 }
 
-/// Feature `testing`: a hold on the business close of one Session. It
-/// notifies `admission` once the close stopped the Session's restoration in
-/// this process, `waiting` once its runtime close returned and before the close
-/// is recorded, and returns from `wait` once `release` is notified.
 #[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct CloseHold {
@@ -308,7 +236,6 @@ pub struct CloseHold {
 }
 #[cfg(feature = "testing")]
 impl CloseHold {
-    /// Notifies `waiting`, then waits for `release`.
     pub async fn wait(&self) {
         self.waiting.notify_one();
         self.release.notified().await;
@@ -329,20 +256,12 @@ pub struct RunningServer {
     task: Option<JoinHandle<Result<ShutdownReason>>>,
 }
 impl RunningServer {
-    /// Starts owned cleanup; dropping the returned future does not stop it.
     pub fn shutdown(&self) {
         self.control.shutdown().cancel();
     }
     pub fn shutdown_signal(&self) -> CancellationToken {
         self.control.shutdown().clone()
     }
-    /// Explicitly reloads one process plugin; plugins that inject its services
-    /// reload with it, and this returns once every process plugin is Active.
-    /// Only plugins in [`RESTARTABLE`] are accepted. Unloading `Rpc` (alone or
-    /// with a provider it injects) ends commands waiting on client input with
-    /// `service_reloading` and waits for the others to settle, without deadline.
-    /// Windows named pipe transport reloads also close connections so all pipe
-    /// handles are released before reclaiming the endpoint exclusively.
     pub async fn restart(&self, plugin: &str) -> Result<()> {
         #[cfg(windows)]
         let plugin = if plugin == "Transport" && self.pipe_name.is_some() {
@@ -372,31 +291,23 @@ impl RunningServer {
             .await?;
         Ok(())
     }
-    /// The default Agent of the current Agents generation.
     pub fn agent(&self) -> Option<Agent> {
         self.root
             .get::<AgentIndex>()
             .and_then(|index| index.default_host())
             .map(|host| host.agent.clone())
     }
-    /// Live diagnostics of the process tree.
     pub fn diagnostics(&self) -> rutis::host::diagnostics::RuntimeDiagnostics {
         self.root.diagnostics()
     }
-    /// A process service of the served profile; the `summary-eval` runner reads
-    /// the provider catalog, the model host and file storage this way.
     pub fn service<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.root.get::<T>()
     }
-    /// The managed worktree host face, for a test that must exercise the
-    /// public dispatcher rather than the typed owner. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn managed_worktrees_face(&self) -> Option<Arc<dyn rutis_bridge::session::HostDispatch>> {
         let key = rutis_bridge::session::host_key("managedWorktrees");
         self.root.get_at(&key)
     }
-    /// Emits a Session notice from the process root, standing in for an
-    /// owner of process-level state after its commit. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn notify(
         &self,
@@ -405,18 +316,12 @@ impl RunningServer {
     ) {
         dim_agent_capabilities::session_broadcast::notify(&self.root, session_id, notice);
     }
-    /// Holds the next unregistered worktree removal after its content check,
-    /// so a test can create a Session before the store's final check. Feature
-    /// `testing` only.
     #[cfg(feature = "testing")]
     pub fn hold_next_unregistered_removal(&self) -> Option<Arc<UnregisteredRemovalHold>> {
         self.root
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_unregistered_removal())
     }
-    /// Holds the next recorded worktree removal after it reserved its path, so
-    /// a test can start a creation before the store checks it. Feature
-    /// `testing` only.
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_removal(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
@@ -424,18 +329,12 @@ impl RunningServer {
             .map(|managed| managed.hold_next_recorded_removal())
     }
 
-    /// Holds the next successful managed creation after its callback returns
-    /// and before the result is handed to the waiting caller. Feature
-    /// `testing` only.
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_handoff(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_handoff())
     }
-    /// Names the task id the next managed worktree creation tries first, so a
-    /// test can make it meet a path a removal registered. Answers whether the
-    /// part is present. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn prefer_next_worktree_task_id(&self, task_id: &str) -> bool {
         match self.root.get::<worktrees::ManagedWorktrees>() {
@@ -446,95 +345,66 @@ impl RunningServer {
             None => false,
         }
     }
-    /// Holds the next managed worktree creation after it checked its directory
-    /// and before it builds there, so a test can remove that path in between.
-    /// Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_creation(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_creation())
     }
-    /// Holds the next managed worktree creation after it found its directory
-    /// free and before it registers that path, so a test can let a rollback of
-    /// that path run in between. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_creation_check(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_creation_check())
     }
-    /// Holds the next failed managed worktree creation before its rollback
-    /// removes the worktree it built, so a test can register that path first.
-    /// Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_rollback(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_rollback())
     }
-    /// Holds the next catalog enrichment before it reads the managed worktree
-    /// root, so a test can cancel the read while that lookup is pending.
-    /// Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_source(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_source())
     }
-    /// Holds the next subscription's `follow` task open until `release`, so a
-    /// test can keep an attach or detach in flight at a known point. Feature
-    /// `testing` only.
     #[cfg(feature = "testing")]
     pub fn hold_next_follow(&self) -> Option<Arc<FollowHold>> {
         self.root
             .get::<ConnectionHub>()
             .map(|hub| hub.hold_next_follow())
     }
-    /// Holds the next `session.branches` read before its tree snapshot until
-    /// `release`, so a test can move the default and end the former default at
-    /// a known point. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn hold_next_branches(&self) -> Option<Arc<BranchesHold>> {
         self.root
             .get::<ConnectionHub>()
             .map(|hub| hub.hold_next_branches())
     }
-    /// Holds the next attach's `expectedConfig` check after its record is
-    /// captured until `release`, so a test can move the default away and end
-    /// the former default at a known point. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn hold_next_attach_check(&self) -> Option<Arc<AttachCheckHold>> {
         self.root
             .get::<ConnectionHub>()
             .map(|hub| hub.hold_next_attach_check())
     }
-    /// Makes the next attach fail before it registers its listener. Feature
-    /// `testing` only.
     #[cfg(feature = "testing")]
     pub fn fail_next_attach_before_registration(&self) {
         if let Some(hub) = self.root.get::<ConnectionHub>() {
             hub.fail_next_attach_before_registration();
         }
     }
-    /// How many uses Session `session_id` has right now. Feature `testing`
-    /// only.
     #[cfg(feature = "testing")]
     pub fn uses(&self, session_id: &str) -> usize {
         self.root
             .get::<AgentIndex>()
             .map_or(0, |index| index.uses(session_id))
     }
-    /// Holds the next business close of a Session after its runtime close
-    /// returns and before the close is recorded. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn hold_next_close(&self) -> Option<Arc<CloseHold>> {
         self.root
             .get::<AgentIndex>()
             .map(|index| index.hold_next_close())
     }
-    /// The business close of Session `session_id`, as `session.close` and
-    /// Collaboration's member close run it. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub async fn close_session(&self, session_id: &str) -> dim_agent_runtime::Result<()> {
         self.root
@@ -553,9 +423,6 @@ impl Drop for RunningServer {
     }
 }
 
-/// Process plugins whose reload keeps Session state consistent: reloaded
-/// Session capabilities follow the capability reload protocol; `ServerControl`
-/// is owned by `RunningServer`.
 pub const RESTARTABLE: [&str; 6] = [
     "Rpc",
     "Connection",
@@ -565,7 +432,6 @@ pub const RESTARTABLE: [&str; 6] = [
     "Modality",
 ];
 
-/// The process loader and its rows.
 struct Processes {
     loader: rutis_loader::Loader,
     view: FiberView,
@@ -573,13 +439,11 @@ struct Processes {
     required: Vec<String>,
 }
 
-/// A runtime's Session rows gate and the connection row that names it.
 struct RuntimeRow {
     row: &'static str,
     key: Key<SessionRows>,
 }
 impl Processes {
-    /// The loader and required host rows; extension readiness stays local.
     fn views(&self) -> Vec<FiberView> {
         let rows = self
             .loader
@@ -692,9 +556,6 @@ impl Processes {
 
 const INACTIVE_ROW_LIMIT: usize = 8;
 
-/// The message for a process assembly that stopped making progress while its
-/// required rows are Active: it names every row that is not Active, up to
-/// [`INACTIVE_ROW_LIMIT`], and counts the rest.
 fn timed_out_message(root: &Ctx) -> String {
     let mut inactive: Vec<_> = root
         .diagnostics()
@@ -725,8 +586,6 @@ fn timed_out_message(root: &Ctx) -> String {
     }
 }
 
-/// Shuts the process tree down if `serve` ends before handing it to a
-/// `RunningServer`, including when the `serve` future is dropped.
 struct Startup {
     root: Ctx,
     control: Arc<ServerControl>,
@@ -746,9 +605,6 @@ impl Drop for Startup {
     }
 }
 
-/// Builds the process tree, opens admission once required host rows are Active
-/// and the runtimes have released their rows, and returns the listener addresses.
-/// The `localId` data face: the daemon's peer id, readable by a leaf.
 struct LocalIdDispatch(rutis_bridge::PeerId);
 
 impl rutis_bridge::session::HostDispatch for LocalIdDispatch {
@@ -895,12 +751,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             );
         }
     }
-    // The plugin files root is `plugin_files` when an embedding host names it,
-    // else the product home, else the execution home the host was started with
-    // (`--home`); it never comes from `--database` or the working directory.
-    // PluginManager's home is the product home, else `--home`, so a host
-    // started with only a database file has no plugin files root and runs no
-    // PluginManager (PluginManager §2.1, process TypeScript §5.2).
     let plugin_home = config
         .product_home
         .clone()
@@ -930,8 +780,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         }),
     };
     let plugin_files = plugin_root.map(|index| config.file_roots[index].clone());
-    // SessionStore keeps Session files next to the native database, below
-    // the database directory as a FileStorage root (session-files §3.1).
     let session_files_root = match &config.database_path {
         Some(path) => {
             let directory = std::env::current_dir()?
@@ -996,17 +844,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         std::sync::Arc::new(LocalIdDispatch(peer)),
     )
     .map_err(|error| ServerError::Runtime(error.into()))?;
-    // One reservation check for the process: every Session table consults it
-    // (methods contract A.1). A process-wide value stays the one the served
-    // rows resolve, as a per-Agent value did, and keeps its name's one
-    // dispatcher.
     root.provide(methods::reserved_for_sessions())
         .map_err(|error| ServerError::Runtime(error.into()))?;
     let mut builtins = Modules::new();
     dim_agent_capabilities::register_names(&mut builder);
     register_names(builder.catalog_mut());
-    // Share the foreign-part names after every typed name exists: a later
-    // typed registration overwrites a shared key (managementMethods).
     crate::session_typescript::share_names(builder.catalog_mut());
     register_faces(&mut builder);
     builder
@@ -1027,9 +869,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         builder.catalog(),
         move |_| Ok(Box::new(files.clone())),
     )?);
-    // The identity of this Server's model requests. Its Aimux part owns the
-    // state; the `provider` settings row writes the configured override into
-    // the same value, so two Servers in one process keep theirs apart.
     let identity = dim_agent_aimux::ModelIdentity::new(config.user_agent.clone());
     if config.model_catalog.is_some() || product_root.is_some() {
         let has_files = config.database_path.is_some();
@@ -1103,8 +942,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             },
         )?);
     }
-    // The managed root outlives a Session, so its owner exists only where the
-    // product home and the native store do.
     if let Some(home) = config
         .product_home
         .clone()
@@ -1124,8 +961,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     rows.push(register_part(&mut builtins, builder.catalog(), |names| {
         Ok(Box::new(methods::ManagementMethodsPlugin::new(names)?))
     })?);
-    // The sessionless workspace file search reads the index the WorkspaceTools
-    // owner provides, so the row is assembled only where that part is.
     if builder.requires_part("WorkspaceTools") {
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(workspace_files::WorkspaceFilesPlugin::new(names)?))
@@ -1756,9 +1591,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     })
 }
 
-/// The names the App Server's parts provide or read (rutis usage §3.4), and
-/// the names its process parts share across languages. Registering them again
-/// does nothing, so each installer applies them.
 pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     use dim_agent_capabilities::host::SelectableModelsHost;
     use dim_agent_runtime::{SESSION_GROUP, names::register};
@@ -1814,7 +1646,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     }
 }
 
-/// The reasons for the product profile's internal names (#1300).
 pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
     for (name, reason) in [
         ("promptSourcesBranch", "hot-path"),
@@ -1831,7 +1662,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("historyRenderer", "hot-path"),
         ("loader", "owner-api"),
         ("loopState", "hot-path"),
-        // Session creation calls it directly; no leaf needs the service.
         ("mentionIndex", "host-resource"),
         ("modelHost", "owner-api"),
         ("openAICodexOAuthService", "secret"),
@@ -1851,16 +1681,12 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
     }
 }
 
-/// The capabilities' catalog with the App Server's names, for mounting its
-/// parts outside [`serve`].
 pub fn catalog() -> dim_agent_runtime::names::ServiceCatalog {
     let mut catalog = dim_agent_capabilities::catalog();
     register_names(&mut catalog);
     catalog
 }
 
-/// Creates a directory that holds the native store, and any missing parents,
-/// owner-only (0700) on Unix. On Windows they inherit the parent's DACL.
 fn create_private_directory(path: &Path) -> std::io::Result<()> {
     let mut directory = std::fs::DirBuilder::new();
     directory.recursive(true);
@@ -1872,8 +1698,6 @@ fn create_private_directory(path: &Path) -> std::io::Result<()> {
     directory.create(path)
 }
 
-/// Graceful shutdown: stop admission, settle Agent work, drain commands,
-/// close connections, then release the process tree.
 async fn coordinate(root: Ctx, control: Arc<ServerControl>) -> Result<ShutdownReason> {
     control.shutdown().cancelled().await;
     let hub = root.get::<ConnectionHub>();

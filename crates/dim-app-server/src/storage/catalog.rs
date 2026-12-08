@@ -18,19 +18,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-/// The stored rows a catalog read decodes into a `SessionSummary`: its model id
-/// and provider are required fields, and a config that is not JSON yields
-/// neither. The catalog query and the workspace aggregate apply the same
-/// condition, so a row the catalog skips never moves a count, a time or a page
-/// position.
 const DECODABLE: &str = "json_valid(s.config) \
      AND json_type(s.config, '$.model.providerId') = 'text' \
      AND json_type(s.config, '$.model.modelId') = 'text'";
 
-/// The ordering a workspace cursor was taken under: every listed workspace's
-/// `(latestUpdatedAt, cwd)` in order. If activity, a default-branch move, a
-/// close or a delete changes it between pages, a returned workspace can fall
-/// behind the boundary; the continuation then asks the client to restart.
 fn ordering_digest(workspaces: &[WorkspaceSummary]) -> String {
     let mut hasher = Sha256::new();
     for workspace in workspaces {
@@ -49,8 +40,6 @@ pub(super) fn create(connection: &Connection, session: &str) -> Result<()> {
     Ok(())
 }
 
-/// Initializes the catalog after importing a Session's native rows.
-/// Call inside the transaction that inserts those rows, before committing.
 pub fn initialize_session_catalog(connection: &Connection, session: &str) -> Result<()> {
     create(connection, session)?;
     refresh(connection, session, ROOT_BRANCH_ID)
@@ -81,14 +70,6 @@ pub(crate) fn truncate_preview(value: &str, limit: usize) -> String {
     result
 }
 
-/// Kinds whose presence on `main` is a Session's own activity (issue #1099):
-/// a user message, a completed turn, a `branch/create` (it records the branch
-/// prompt on the parent) and a `session/forked`. Every other kind — the rest
-/// of the branch events, and the `context`, `prompt`, `model`, `step`,
-/// `tool`, `approval`, `stop`, `exec`, `permission`, `collaboration` and
-/// extension events — is housekeeping, and does not move a Session's activity
-/// time. This is the only place the kinds are listed: the writers and the
-/// SQL selection build on it.
 pub(crate) const ACTIVITY_KINDS: &[&str] = &[
     "input/message",
     "turn/end",
@@ -96,9 +77,6 @@ pub(crate) const ACTIVITY_KINDS: &[&str] = &[
     "session/forked",
 ];
 
-/// Whether `kind` is Session activity: one of [`ACTIVITY_KINDS`], except that
-/// an `input/message` without a user message (a host-injected one) is
-/// housekeeping.
 pub(crate) fn activity(kind: &EventKind) -> bool {
     match kind {
         EventKind::InputMessage(input) => input.user.is_some(),
@@ -106,9 +84,6 @@ pub(crate) fn activity(kind: &EventKind) -> bool {
     }
 }
 
-/// The SQL selection of the newest activity event on `main`: the kinds of
-/// [`ACTIVITY_KINDS`], with the host-injected messages excluded, so the first
-/// row of the primary key scan is the answer.
 fn activity_selection() -> String {
     let kinds = ACTIVITY_KINDS
         .iter()
@@ -120,24 +95,11 @@ fn activity_selection() -> String {
     )
 }
 
-/// Rebuilds both catalog columns for `session`: the activity time from
-/// `default` and a missing preview from the root. Imports, forks and the
-/// backfills need both, whichever line the Session's conversation is on.
 pub(super) fn refresh(connection: &Connection, session: &str, default: &str) -> Result<()> {
     refresh_activity(connection, session, default)?;
     refresh_preview(connection, session)
 }
 
-/// Rebuilds `session`'s activity time from its most recent activity on
-/// `default`, the line its conversation is on (design §5, §14, §15). A line
-/// other than the root that has no activity of its own yet is dated by its own
-/// opening event: a tool line switched to while its first turn runs is work in
-/// progress, not a Session waiting at its creation, and the opening input
-/// carries no user, so the activity predicate does not count it. The creation
-/// time answers for the root and for a line with no event at all. Writes only
-/// `updated_at_ms`. The writer calls it in the transaction that records a
-/// `branch/default`, so a move between idle lines leaves the catalog on the
-/// new line's own activity at once.
 pub(super) fn refresh_activity(
     connection: &Connection,
     session: &str,
@@ -166,8 +128,6 @@ pub(super) fn refresh_activity(
             )
             .optional()
             .map_err(error)?;
-        // The same failures the activity read answers: a row that exists but
-        // cannot be dated is damaged storage, not a line without an opening.
         first
             .map(|body| stored_timestamp(&body, true))
             .transpose()?
@@ -184,11 +144,6 @@ pub(super) fn refresh_activity(
     Ok(())
 }
 
-/// The time a catalog row reports for a Session line (session catalog §3.2):
-/// its newest activity event, or, while a line other than the root has none,
-/// its own opening event. The Session's creation time answers only for the
-/// root and for a line with no event at all. The stored rows and a daemon
-/// without a store decide here.
 pub(crate) fn activity_time(
     latest: Option<u64>,
     opening: Option<u64>,
@@ -202,8 +157,6 @@ pub(crate) fn activity_time(
     }
 }
 
-/// The `create_at` of a stored event row: the newest wire of an activity row's
-/// batch, the first wire of an opening row's.
 fn stored_timestamp(body: &str, opening: bool) -> Result<u64> {
     let row: Row = serde_json::from_str(body).map_err(error)?;
     let wire = if opening {
@@ -215,8 +168,6 @@ fn stored_timestamp(body: &str, opening: bool) -> Result<u64> {
         .ok_or_else(|| error("catalog activity event has no timestamp"))
 }
 
-/// The Session's creation time: the catalog's date for a line that has no
-/// event to date it by.
 fn created_at(connection: &Connection, session: &str) -> Result<u64> {
     Ok(connection
         .query_row(
@@ -229,10 +180,6 @@ fn created_at(connection: &Connection, session: &str) -> Result<u64> {
         .ok_or_else(|| error("catalog Session has no creation time"))? as u64)
 }
 
-/// Fills `session`'s missing preview from its first user input within the
-/// root's first 256 events: the root holds a Session's first words, whatever
-/// line its conversation moved to (session catalog §3.3). Writes only
-/// `preview`, and only while it is undecided.
 pub(super) fn refresh_preview(connection: &Connection, session: &str) -> Result<()> {
     let preview: Option<String> = connection
         .query_row(
@@ -296,8 +243,6 @@ pub(super) fn backfill(connection: &Connection) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(error)?;
     for session in sessions {
-        // A store that predates the catalog has no row yet; one that has it
-        // keeps it, and `refresh` rewrites the derived column (#1099).
         let present: bool = connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM session_catalog WHERE session_id=?1)",
@@ -316,9 +261,6 @@ pub(super) fn backfill(connection: &Connection) -> Result<()> {
 
 #[rutis::service(name = "store")]
 impl SessionStore {
-    /// The Session's last activity from the catalog projection, when its row
-    /// exists. One indexed read; the active picker uses it as the Session's
-    /// sort time beside the catalog's Recent rows.
     #[rutis::service(skip)]
     pub async fn catalog_updated_at(&self, session: &str) -> Result<Option<u64>> {
         let timeline = match &self.backend {
@@ -344,11 +286,6 @@ impl SessionStore {
             .await
     }
 
-    /// One page of the Session catalog. `cancelled` is called once when the
-    /// read starts; when what it returns settles, or fails, the SQL is
-    /// interrupted and `Cancelled` returns once the SQL has ended (session
-    /// catalog §3.6). A caller that never stops the read returns something
-    /// that never settles. A dropped call stops the read too.
     pub async fn catalog(
         &self,
         request: Catalog,
@@ -411,9 +348,6 @@ impl SessionStore {
             };
             let page = timeline.db.run_read_cancellable(cancel, move |connection| {
             let acp_history = request.with_acp_sessions && request.with_acp_history;
-            // A named set is sought by the catalog's primary key and only its rows are sorted, so the
-            // read costs the set and the page rather than the catalog (#2246). Every other read walks
-            // the activity or preview index in page order.
             let preview_order = request.with_preview && !acp_history;
             let forced_index = match (request.session_ids.is_some(), preview_order) {
                 (true, _) => "".to_owned(),
@@ -499,11 +433,7 @@ impl SessionStore {
                         },
                         preview: row.get(8).map_err(error)?,
                         updated_at: read_sequence(row, 9).map_err(error)?,
-                        // Agents marks the rows this daemon closed; the query
-                        // already leaves them out unless it asked for them.
                         closed: false,
-                        // Agents fills the source workspace of a managed
-                        // worktree once the page is read.
                         source_cwd: None,
                     })
                 })();
@@ -521,10 +451,6 @@ impl SessionStore {
         .await
     }
 
-    /// One page of the workspace aggregate (session catalog §3.7): per
-    /// workspace the counted Sessions, their non-ACP split, the earliest
-    /// creation and the newest activity time, ordered by activity and then
-    /// workspace path.
     #[rutis::service(skip)]
     pub async fn workspace_summaries(
         &self,
@@ -649,8 +575,6 @@ pub(super) struct CatalogWindow {
 }
 
 impl CatalogWindow {
-    /// A malformed row still occupies a slot in the SQL window. Continue past
-    /// the last fetched row if skipping it left room on the page.
     fn finish(self, limit: Option<usize>, digest: &str) -> Result<CatalogResult> {
         let Self {
             mut sessions,
@@ -741,8 +665,6 @@ mod tests {
         wire
     }
 
-    /// Returns once the server has dropped every websocket connection: a
-    /// connection cancels its in-flight calls before it leaves the hub.
     async fn wait_until_disconnected(hub: &ConnectionHub) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while hub.entry_count(Entry::Bare) > 0 {

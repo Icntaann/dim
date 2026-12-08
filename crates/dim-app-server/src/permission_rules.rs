@@ -1,5 +1,3 @@
-//! The user's command rules: the `permission` Settings source, its management
-//! methods, and the Session binding of Permission's `ReadCommandRules` port.
 use crate::{
     methods::ManagementMethods,
     protocol::Empty,
@@ -18,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// User scope only: no project file can grant itself a rule.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PermissionSettings {
@@ -43,8 +40,6 @@ impl BusinessDocument for PermissionSettings {
     }
 }
 
-/// Registers the Session part; the host registers `PermissionRulesPlugin`
-/// with its Settings.
 pub fn install(builder: &mut AgentBuilder) {
     crate::register_names(builder.catalog_mut());
     builder.require_feature(
@@ -55,7 +50,6 @@ pub fn install(builder: &mut AgentBuilder) {
     );
 }
 
-/// Reads the user source on each call; nothing is cached.
 struct SettingsRules(Arc<Settings>);
 impl ReadCommandRules for SettingsRules {
     fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
@@ -77,8 +71,6 @@ impl ReadCommandRules for SettingsRules {
     }
 }
 
-/// The Session part: provides the `permissionRules` data face until this
-/// generation unloads.
 struct PermissionRulesSession {
     settings: Key<Settings>,
     rules: Key<PermissionRules>,
@@ -135,7 +127,6 @@ fn error(error: SettingsError) -> RpcError {
     RpcError::app(-32000, kind, error.to_string())
 }
 
-/// Process owner of the `permission` source and its management methods.
 pub struct PermissionRulesPlugin {
     settings: Key<Settings>,
     methods: Key<ManagementMethods>,

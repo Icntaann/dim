@@ -1,4 +1,3 @@
-//! Local execution profile diagnostics for graph generation and plugin documentation checks.
 use dim_agent_capabilities::{
     defaults,
     execution_settings::ExecutionSettings,
@@ -33,8 +32,6 @@ const TOOLS: [&str; 8] = [
     "read", "write", "edit", "glob", "grep", "exec", "wait", "skill",
 ];
 
-/// Graph-only host facts. Keep real local-execution dependencies but never scan
-/// the developer's home or make the graph depend on their installed skills.
 struct GraphPlatform {
     home: PathBuf,
     storage: Key<FileStorage>,
@@ -71,8 +68,6 @@ impl DynPlugin for GraphPlatform {
     }
 }
 
-/// Graph-only `sessionFiles`, which SessionStore provides in a host with
-/// native storage. The graph stores no files.
 struct GraphFiles;
 impl SessionFilesService for GraphFiles {
     fn put(
@@ -142,8 +137,6 @@ impl SessionFilesService for GraphFiles {
     }
 }
 
-/// Assembles the local execution profile as the product composition root
-/// does, with scripted model hosts, and returns its diagnostics per scope.
 pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
     let dir = std::env::temp_dir().join(format!("dim-xtask-local-{}", std::process::id()));
     let (storage, work) = (dir.join("storage"), dir.join("work"));
@@ -157,8 +150,6 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
     )?;
     let home = storage.canonicalize()?;
     let mut builder = AgentBuilder::new(AgentConfig::default());
-    // The host's own plugins are rows of its loader, as the App Server places
-    // them.
     let files = FileStoragePlugin::new(vec![home.clone()]);
     builder.plugin(move |_| Ok(Box::new(files.clone())));
     builder.plugin(move |_| {
@@ -260,7 +251,6 @@ pub async fn local_graph() -> Result<BTreeMap<&'static str, Value>> {
     Ok(graphs)
 }
 
-/// Writes the local execution profile under the selected graph directory.
 pub fn write(out: &Path, graphs: &BTreeMap<&'static str, Value>) -> Result<()> {
     let dir = out.join("local");
     std::fs::create_dir_all(&dir)?;

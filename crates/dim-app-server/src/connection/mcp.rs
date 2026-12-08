@@ -1,4 +1,3 @@
-//! Local product wire projections over native MCP owners.
 use super::*;
 pub(super) use crate::mcp::management::error;
 use crate::{
@@ -37,8 +36,6 @@ fn project_state(id: &str, state: McpSessionState, tools: ToolSourcesState) -> M
         closed: state.closed,
     }
 }
-/// The refusal vocabulary of `session.mcp.app` (MCP Apps §4.3). A refusal and
-/// an unknown outcome are separate codes: only the first may be retried.
 pub(super) fn app_error(error: crate::mcp::McpAppError) -> RpcError {
     let kind = match error {
         crate::mcp::McpAppError::Absent => "mcp_app_absent",
@@ -60,7 +57,6 @@ pub(super) fn session_state(session: &Session) -> Result<McpStateResult, RpcErro
     ))
 }
 
-/// Reacquire services when their Plugins become active; never poll readiness.
 pub(super) struct Availability(pub(super) watch::Sender<()>);
 impl Availability {
     pub(super) async fn on_event(

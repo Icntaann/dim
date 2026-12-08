@@ -1,4 +1,3 @@
-//! Handle-relative Windows filesystem operations. No pathname fallback.
 use super::*;
 use std::{
     mem::{offset_of, size_of},
@@ -91,7 +90,6 @@ fn nt_result(status: i32) -> io::Result<()> {
         ))
     }
 }
-/// Opens or creates the entry itself: a reparse point is opened, not followed.
 fn create(
     parent: Option<&File>,
     name: &OsStr,
@@ -141,9 +139,6 @@ fn create(
     }
     Ok(unsafe { File::from_raw_handle(handle) })
 }
-/// Whether the file or directory behind `file` has been deleted. POSIX
-/// semantics deletion unlinks the name at once while open handles stay
-/// valid; those handles report the deletion.
 fn deleted(file: &File) -> io::Result<bool> {
     let mut standard = FILE_STANDARD_INFO::default();
     if unsafe {
@@ -159,11 +154,6 @@ fn deleted(file: &File) -> io::Result<bool> {
     }
     Ok(standard.DeletePending || standard.NumberOfLinks == 0)
 }
-/// Unix fails an operation on a deleted entry, or inside a deleted
-/// directory, with ENOENT. Windows fails it with access denied
-/// (`STATUS_DELETE_PENDING` or `STATUS_FILE_DELETED`), as it does a real
-/// denial, so this checks whether `file` is deleted and then reports
-/// NotFound, which removal treats as absent and locking as a stale key.
 fn absent_if_deleted(error: io::Error, file: &File) -> io::Error {
     if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) && deleted(file).unwrap_or(false) {
         io::Error::new(io::ErrorKind::NotFound, "deleted by a concurrent removal")
@@ -171,8 +161,6 @@ fn absent_if_deleted(error: io::Error, file: &File) -> io::Error {
         error
     }
 }
-/// Opens or creates a disk file or directory of the requested type, never a
-/// reparse point.
 fn open(
     parent: Option<&File>,
     name: &OsStr,
@@ -215,8 +203,6 @@ fn directory(parent: &File, name: &OsStr) -> io::Result<File> {
         null_mut(),
     )
 }
-/// Creates the directory `name`, inheriting the parent's DACL; an existing
-/// entry is left as it is for the caller to check.
 pub(super) fn create_directory(parent: &File, name: &OsStr) -> io::Result<()> {
     match open(
         Some(parent),
@@ -230,12 +216,9 @@ pub(super) fn create_directory(parent: &File, name: &OsStr) -> io::Result<()> {
         result => result.map(drop),
     }
 }
-/// Windows cannot provide the Unix directory-fsync durability contract; as
-/// for `replace`, durability rests on NTFS metadata journaling.
 pub(super) fn sync_directory(_: &File) -> io::Result<()> {
     Ok(())
 }
-/// Opens or creates the reserved directory and the temporary directory in it.
 pub(super) fn directories(parent: &File) -> io::Result<(File, File)> {
     let locks = directory(parent, OsStr::new(LOCK_DIRECTORY))?;
     let temporary = directory(&locks, OsStr::new(TEMPORARY_DIRECTORY))?;
@@ -317,8 +300,6 @@ pub(super) fn same_identity(a: &File, b: &File) -> io::Result<bool> {
     let (a, b) = (identity(a)?, identity(b)?);
     Ok(a.VolumeSerialNumber == b.VolumeSerialNumber && a.FileId.Identifier == b.FileId.Identifier)
 }
-/// Whether `name` in `directory` still refers to `file`. A deleted file's
-/// handle reports the deletion, also once the directory itself is gone.
 pub(super) fn linked(directory: &File, name: &OsStr, file: &File) -> io::Result<bool> {
     if deleted(file)? {
         return Ok(false);
@@ -346,8 +327,6 @@ pub(super) fn parent(mut root: File, path: &Path) -> io::Result<(File, OsString)
     }
     unreachable!("validated file path")
 }
-/// Opens a business directory below `parent`; the reserved directory is
-/// refused under every spelling the filesystem equates with it.
 pub(super) fn open_directory(parent: &File, name: &OsStr) -> io::Result<File> {
     let next = open(
         Some(parent),
@@ -365,9 +344,6 @@ pub(super) fn open_directory(parent: &File, name: &OsStr) -> io::Result<File> {
         _ => Ok(next),
     }
 }
-/// Opens a directory to remove. Mount points are reparse points, which
-/// `open` refuses, so another volume is never entered. A leftover tree may
-/// itself hold the reserved directory's name.
 pub(super) fn subdirectory(parent: &File, name: &OsStr, tree: Tree<'_>) -> io::Result<File> {
     match tree {
         Tree::Business => open_directory(parent, name),
@@ -381,7 +357,6 @@ pub(super) fn subdirectory(parent: &File, name: &OsStr, tree: Tree<'_>) -> io::R
         ),
     }
 }
-/// Opens one of this module's directories in `directory`, if present.
 pub(super) fn reserved_directory(directory: &File, name: &OsStr) -> io::Result<Option<File>> {
     match open(
         Some(directory),
@@ -416,9 +391,7 @@ pub(super) fn create_key(locks: &File, name: &OsStr) -> io::Result<File> {
         null_mut(),
     )
 }
-/// The 128-bit file id within the listed directory's volume.
 pub(super) type Identity = [u8; 16];
-/// What identifies the directory an authorized root serves.
 pub(super) type RootIdentity = (u64, [u8; 16]);
 pub(super) fn root_identity(file: &File) -> io::Result<RootIdentity> {
     let identity = identity(file)?;
@@ -470,7 +443,6 @@ pub(super) fn entry_kind(parent: &File, name: &OsStr) -> io::Result<Option<Entry
         Err(error) => Err(error),
     }
 }
-/// Identities of the reserved directory and account marker in `directory`.
 pub(super) fn reserved(directory: &File) -> io::Result<[Option<Identity>; 2]> {
     let entry = |name: &str| match create(
         Some(directory),
@@ -648,8 +620,6 @@ struct SecurityDescriptor {
     pointer: PSECURITY_DESCRIPTOR,
     derived: bool,
 }
-/// Snapshot native ownership and DACL (including protection flags), without a storage
-/// authorization/service dependency. Used to detect concurrent security changes.
 pub(crate) fn workspace_security_revision(file: &File) -> io::Result<Vec<u8>> {
     let mut streams = vec![0usize; 8192];
     if unsafe {
@@ -901,9 +871,6 @@ fn cleanup_created(file: &File, error: io::Error) -> io::Error {
 pub(super) fn remove_account(_: &File, _: &OsString, file: &File) -> io::Result<()> {
     delete(file)
 }
-/// Removes a non-directory entry. A reparse point is removed itself, never
-/// followed, except that a volume mounted there is refused, as Unix refuses
-/// to remove a directory on another filesystem.
 pub(super) fn remove(parent: &File, name: &OsStr) -> io::Result<()> {
     let (entry, kind) = deletable(parent, name)?;
     if kind == EntryKind::Directory {
@@ -914,9 +881,6 @@ pub(super) fn remove(parent: &File, name: &OsStr) -> io::Result<()> {
     }
     delete_entry(&entry, kind)
 }
-/// Removes a link or other reparse point through the handle that checked
-/// it, so an entry replaced since it was listed, as by a key or business
-/// file, fails instead.
 pub(super) fn remove_other(parent: &File, name: &OsStr) -> io::Result<()> {
     let (entry, kind) = match deletable(parent, name) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -927,7 +891,6 @@ pub(super) fn remove_other(parent: &File, name: &OsStr) -> io::Result<()> {
     }
     delete_entry(&entry, kind)
 }
-/// Opens an entry itself for deletion, with its type.
 fn deletable(parent: &File, name: &OsStr) -> io::Result<(File, EntryKind)> {
     let entry = create(
         Some(parent),
@@ -940,7 +903,6 @@ fn deletable(parent: &File, name: &OsStr) -> io::Result<(File, EntryKind)> {
     let kind = kind(entry.metadata()?.file_attributes());
     Ok((entry, kind))
 }
-/// Deletes an opened non-directory entry, refusing a volume mount point.
 fn delete_entry(entry: &File, kind: EntryKind) -> io::Result<()> {
     if kind == EntryKind::Other && volume_mount_point(entry)? {
         return Err(io::Error::new(
@@ -950,11 +912,7 @@ fn delete_entry(entry: &File, kind: EntryKind) -> io::Result<()> {
     }
     delete(entry)
 }
-/// Whether a reparse point mounts a volume: a mount point whose target is a
-/// volume GUID path, not a directory as a junction's is. Reads the reparse
-/// data without following it.
 fn volume_mount_point(entry: &File) -> io::Result<bool> {
-    // Defined in Win32_System_Ioctl, which this crate does not enable.
     const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00a8;
     let mut buffer = vec![0u32; MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize / size_of::<u32>()];
     let mut returned = 0;
@@ -1009,8 +967,6 @@ pub(super) fn remove_directory(parent: &File, name: &OsStr) -> io::Result<()> {
         null_mut(),
     )?)
 }
-/// The directories a removal descended from, held open: Windows reopens no
-/// parent from a handle without a path, and has no small handle limit.
 #[derive(Default)]
 pub(super) struct Ancestors(Vec<File>);
 impl Ancestors {
@@ -1018,9 +974,6 @@ impl Ancestors {
         self.0.push(directory);
         Ok(())
     }
-    /// The directory `child` was entered from. NotFound once a concurrent
-    /// removal deleted it, so the removal starts again from its target
-    /// rather than empty a deleted directory.
     pub(super) fn pop(&mut self, _: &File) -> io::Result<File> {
         let parent = self.0.pop().expect("a directory removal descended from");
         if deleted(&parent)? {

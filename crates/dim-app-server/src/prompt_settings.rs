@@ -1,10 +1,3 @@
-//! The `prompts` Settings source: user overrides of the built-in model-facing
-//! policy texts ([prompt overrides](../../../docs/design/appserver/prompt-overrides.md)).
-//!
-//! The App Server owns the document because it owns Settings, and serves it
-//! through the `promptSettings` data face; each capability reads only its
-//! field. The factory configuration of every owner outranks this setting, so a
-//! candidate assembly keeps the text it was built with.
 use crate::settings::{
     ReadSettings, Settings, SettingsFaceError, SettingsScope, SourceDeclaration, SourceId,
 };
@@ -22,8 +15,6 @@ use tokio_util::sync::CancellationToken;
 
 pub const SOURCE: &str = "prompts";
 
-/// The user document. Its fields are independent: a missing one keeps that
-/// text's built-in value.
 #[derive(Debug, Default, Deserialize)]
 struct PromptDocument {
     #[serde(default)]

@@ -34,58 +34,23 @@ pub struct SessionConfig {
     pub cwd: String,
     pub model: ModelSelection,
     pub system_prompt: String,
-    /// The Session's mount list, fixed at creation: the tools it declares,
-    /// in this order. Without one, it declares every host tool and every
-    /// tool a part registers (#364). Permission decides whether a declared
-    /// tool's call runs, without changing what is declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
-    /// Tool names this Session never mounts, even when `tools` is absent or
-    /// names them. The App Server uses it to keep the pre-v4 `codemode` tool
-    /// out of a Session whose client cannot read child batches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_tools: Vec<String>,
-    /// The Skills this Session offers, by name, fixed at creation; absent:
-    /// every Skill its `cwd` resolves. A selection narrows what the Session's
-    /// Skill list shows and what its `skill` tool loads; a name the catalog
-    /// does not hold is not offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<String>>,
-    /// Fixed at creation; only the collaboration host creates members.
     #[serde(default)]
     pub collaboration_role: CollaborationRole,
-    /// Fixed at creation: whether an interaction counterpart (the user
-    /// through a client, or an agent in another Session or branch) can
-    /// answer this Session's questions and approvals. Assembly never reads
-    /// it. A stored record without it predates the field and was a client
-    /// Session, so absence means `true`; only `false` is written, keeping
-    /// interactive records in their earlier v13 form. The omission belongs to
-    /// this serde form, which only the native store serializes; exposing
-    /// `SessionConfig` anywhere else inherits it and needs its own decision.
     #[serde(
         default = "default_interactive",
         skip_serializing_if = "is_interactive"
     )]
     pub interactive: bool,
-    /// The language the model writes to the operator in (model-facing prompts
-    /// §7), when the operator selected one. Absent means no selection and the
-    /// base rule stands. Unlike the other fields, the native store updates this
-    /// member in place while the Session runs; a fork copies it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<ReplyLanguage>,
-    /// The tool surface the Session runs ([agent tool modes] §2). `normal` is
-    /// omitted, so a record written before this field reads as `normal`; the
-    /// native store updates it in place while the Session runs, and a fork
-    /// copies it.
-    ///
-    /// [agent tool modes]: ../../../docs/design/agent-tool-modes.md
     #[serde(default, skip_serializing_if = "ToolMode::is_normal")]
     pub tool_mode: ToolMode,
-    /// The title the creating caller already knew for the Session, fixed at
-    /// creation. Only `sessions.launch` sets it (#1421); SessionTitle applies
-    /// its text rules and writes it as the first manual title. It stays in the
-    /// stored record, so a daemon that stops before that write still makes it
-    /// on the next load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_title: Option<String>,
 }
@@ -96,11 +61,6 @@ fn is_interactive(interactive: &bool) -> bool {
     *interactive
 }
 
-/// The operator's reply-language choices, by their stable wire codes. The
-/// names are the ones the operator selects, named in English for the prompt
-/// text ([PromptSources §3]).
-///
-/// [PromptSources §3]: ../../../docs/design/plugins/PromptSources.md
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReplyLanguage {
     #[serde(rename = "en")]
@@ -127,7 +87,6 @@ pub enum ReplyLanguage {
     PortuguesePortugal,
 }
 impl ReplyLanguage {
-    /// Every choice, in the order the design names them.
     pub const ALL: [Self; 11] = [
         Self::English,
         Self::SimplifiedChinese,
@@ -141,7 +100,6 @@ impl ReplyLanguage {
         Self::PortugueseBrazil,
         Self::PortuguesePortugal,
     ];
-    /// The stable wire code.
     pub fn code(self) -> &'static str {
         match self {
             Self::English => "en",
@@ -157,7 +115,6 @@ impl ReplyLanguage {
             Self::PortuguesePortugal => "pt-PT",
         }
     }
-    /// The English name the prompt states for this choice.
     pub fn name(self) -> &'static str {
         match self {
             Self::English => "English",
@@ -182,9 +139,6 @@ pub enum CollaborationRole {
     Member,
 }
 impl SessionConfig {
-    /// Removes tools a connection below protocol 4 cannot project. The
-    /// App Server calls this on every creation, fork and restore path; the
-    /// stored `excluded_tools` keeps an old Session settled across restart.
     pub fn exclude_codemode_below(&mut self, protocol_version: u32) {
         if protocol_version < 4 && !self.excluded_tools.iter().any(|name| name == "codemode") {
             self.excluded_tools.push("codemode".into());
@@ -222,46 +176,35 @@ pub struct TimelineIdentity {
     pub session_id: String,
     pub branch_id: String,
 }
-/// One Session as its own scope describes it: its identity, whether it was
-/// restored, the configuration it was created with, and the Agent that owns it.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDescription {
     pub session_id: String,
-    /// True when this Session was loaded from storage rather than newly created.
     pub restored: bool,
     pub config: SessionConfig,
     pub agent: AgentConfig,
 }
 
-/// Phase of one branch's lifecycle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BranchPhase {
-    /// Its capabilities are loading; it may still fail and never start.
     #[default]
     Loading,
-    /// Fully started and published: background work may begin.
     Active,
     Closing,
     Closed,
 }
 
-/// Phase of one Session's lifecycle, ordered like [`BranchPhase`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SessionPhase {
-    /// Its capabilities are loading; it may still fail and never be published.
     #[default]
     Loading,
-    /// Built and published by its Agent: background work may begin.
     Active,
     Closing,
     Closed,
 }
 
-/// Monotonic phase behind both lifecycles: Loading < Active < Closing <
-/// Closed, and a later phase is never replaced by an earlier one.
 #[derive(Clone)]
 struct Phases<P>(std::sync::Arc<tokio::sync::watch::Sender<P>>);
 impl<P: Copy + Ord + Default + Send + Sync + 'static> Phases<P> {
@@ -288,46 +231,27 @@ impl<P: Copy + Ord + Default + Send + Sync + 'static> Phases<P> {
     }
 }
 
-/// How a line's owner opened it, as the fact it wrote: the structural part of
-/// the opening a receipt decides from, without reading the line's Timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpeningKind {
-    /// The root line's `branch/start`.
     Root,
-    /// A child line's `branch/start`, which names the parent it was cut from.
     Child,
-    /// A stored line's `branch/resume`.
     Resume,
 }
 
-/// Lifecycle of one branch: provided by its scope, advanced only by the
-/// branch's [`crate::TimelineContext`]. Capabilities that spawn background
-/// work in `apply` wait for [`Self::activated`] before doing it.
 #[derive(Clone)]
 pub struct BranchLifecycle {
     phases: Phases<BranchPhase>,
     session_id: String,
     branch_id: String,
-    /// This line's committed `branch/end`, shared with the runtime that
-    /// records it: a part reads the end without taking any lock.
     ended: Arc<std::sync::atomic::AtomicU64>,
 }
 
-/// One branch opening's receipt collection and budget, a private key of the
-/// branch instance: assembly provides it and only in-process Rust parts
-/// register completions with it, so it is not a service name. The branch's
-/// [`crate::TimelineContext`] seals it once the opening event is in place and
-/// hands every receipt the [`OpeningKind`] the branch's owner wrote.
 #[derive(Clone)]
 pub struct BranchOpening {
     opening: Arc<Mutex<Option<Vec<OpeningCompletion>>>>,
-    /// The inactivity budget this branch's opening is given.
     opening_budget: std::time::Duration,
 }
-/// A receipt the opening waits for, answering with the typed failure.
 pub type OpeningReceipt = rutis::host::BoxFuture<'static, crate::Result<()>>;
-/// A registered receipt, which the opening calls with the kind its owner wrote
-/// once the opening event is in place.
 pub type OpeningCompletion = Box<dyn FnOnce(OpeningKind) -> OpeningReceipt + Send>;
 
 impl BranchOpening {
@@ -337,16 +261,9 @@ impl BranchOpening {
             opening_budget,
         }
     }
-    /// The inactivity budget of this branch's opening: a receipt that waits
-    /// for an outside source bounds that wait inside it, so the wait cannot
-    /// outlast the opening.
     pub fn budget(&self) -> std::time::Duration {
         self.opening_budget
     }
-    /// Registers a receipt that [`OpeningKind`] is handed to, so it decides
-    /// from the kind the branch's owner wrote rather than from a read of the
-    /// line's Timeline. Once opening seals, registration fails. A failed
-    /// receipt fails the opening.
     pub fn admit_with(&self, completion: OpeningCompletion) -> crate::Result<()> {
         let mut receipts = self.opening.lock().unwrap();
         receipts
@@ -355,7 +272,6 @@ impl BranchOpening {
             .push(completion);
         Ok(())
     }
-    /// [`Self::admit_with`] for a receipt that does not decide from the kind.
     pub fn admit(&self, receipt: OpeningReceipt) -> crate::Result<()> {
         self.admit_with(Box::new(|_| receipt))
     }
@@ -393,45 +309,33 @@ impl BranchLifecycle {
             ended,
         }
     }
-    /// The committed `branch/end` sequence, `None` before it.
     pub fn ended_committed(&self) -> Option<u64> {
         match self.ended.load(std::sync::atomic::Ordering::Acquire) {
             0 => None,
             sequence => Some(sequence),
         }
     }
-    /// Whether `branch/end` committed.
     pub fn is_ended(&self) -> bool {
         self.ended_committed().is_some()
     }
-    /// The counter this lifecycle and the branch's runtime share.
     pub(crate) fn ended_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
         self.ended.clone()
     }
-    /// This branch's identity as data: the Session it belongs to and its own
-    /// id, which is its line id. A branch part reads it while assembling,
-    /// before the line's [`crate::TimelineContext`] row serves the same value.
     pub fn identity(&self) -> TimelineIdentity {
         TimelineIdentity {
             session_id: self.session_id.clone(),
             branch_id: self.branch_id.clone(),
         }
     }
-    /// Where this branch is in its lifecycle. The waits are [`Self::activated`]
-    /// and [`Self::closing`].
     pub fn phase(&self) -> BranchPhase {
         self.phases.get()
     }
-    /// Waits until the branch leaves `Loading`: true when it became Active,
-    /// false when it closes without ever starting.
     pub async fn activated(&self) -> bool {
         self.phases
             .reach(|phase| *phase != BranchPhase::Loading)
             .await
             == Some(BranchPhase::Active)
     }
-    /// Waits until the branch starts closing; background work ends then,
-    /// without waiting for its capability to unload.
     pub async fn closing(&self) {
         self.phases
             .reach(|phase| *phase >= BranchPhase::Closing)
@@ -442,26 +346,12 @@ impl BranchLifecycle {
     }
 }
 
-/// One Session's own activity: its phase, the token its close follows, the
-/// faults its work reported and the holds accepted detached work took. It is
-/// the owner state the runtime and the `sessionScope` face both read, so it
-/// offers no service block: the face is [`crate::SessionScope`], whose `phase`,
-/// `reportFault` and `keep` operations are the only cross-scope reach.
-///
-/// Its Agent publishes it (`Active`) and the runtime records `Closed` after
-/// close or failed assembly. Closing follows the Session's close admission:
-/// [`Self::phase`] is `Closing` from the moment the closing token is cancelled,
-/// by `Session::close`, by `Agent::close` or during assembly, so no observer
-/// sees a closing Session as active.
 #[derive(Clone)]
 pub(crate) struct SessionActivity {
     phases: Phases<SessionPhase>,
     closing: tokio_util::sync::CancellationToken,
     faults: crate::FaultReporter,
-    /// Live holds, with [`RELEASING`] set once an idle release is decided.
     holds: Arc<AtomicUsize>,
-    /// Fault observations this Session's caller rows own, settled when the
-    /// calling row unloads.
     foreign: Arc<Mutex<ForeignResources>>,
 }
 
@@ -485,8 +375,6 @@ impl SessionActivity {
         }
     }
 
-    /// Waits until the Session is published or starts closing: true only when
-    /// it was published and is not closing.
     pub(crate) async fn activated(&self) -> bool {
         tokio::select! {
             phase = self.phases.reach(|phase| *phase != SessionPhase::Loading) => {
@@ -496,8 +384,6 @@ impl SessionActivity {
         }
     }
 
-    /// Waits until the Session starts closing; background work ends then,
-    /// without waiting for its capability to unload.
     pub(crate) async fn closing(&self) {
         tokio::select! {
             _ = self.phases.reach(|phase| *phase >= SessionPhase::Closing) => {}
@@ -509,18 +395,10 @@ impl SessionActivity {
         self.phases.advance(next);
     }
 
-    /// The faults this Session's work reported; `sessionScope.reportFault`
-    /// reports one and [`SessionLifecycle::failure`] reads it.
     pub(crate) fn faults(&self) -> &crate::FaultReporter {
         &self.faults
     }
 
-    /// Takes an activity hold for one piece of accepted detached work: while
-    /// any hold exists, [`crate::Session::unload_if_idle`] refuses. Take it
-    /// while the turn or lease that admitted the work still keeps the Session
-    /// loaded, and drop it once the work's last fact is committed. `None` once
-    /// the Session is closing or an idle release has been decided. A hold
-    /// reports and cancels nothing, and never delays or refuses a close.
     #[must_use = "dropping the hold releases it"]
     pub(crate) fn take_hold(&self) -> Option<SessionHold> {
         if self.phase() >= SessionPhase::Closing {
@@ -534,13 +412,10 @@ impl SessionActivity {
         Some(SessionHold(self.holds.clone()))
     }
 
-    /// True while a hold exists or once a release has been decided.
     pub(crate) fn held(&self) -> bool {
         self.holds.load(Ordering::Acquire) != 0
     }
 
-    /// The idle release decision: true only while no hold exists, and then
-    /// every later hold is `None`.
     pub(crate) fn refuse_holds(&self) -> bool {
         self.holds
             .compare_exchange(0, RELEASING, Ordering::AcqRel, Ordering::Acquire)
@@ -552,14 +427,6 @@ impl SessionActivity {
     }
 }
 
-/// Lifecycle of one Session, provided by its scope. Session capabilities that
-/// spawn background work in `apply`, such as replacing Session-owned instances
-/// or contacting external services, wait for [`Self::activated`] and end that
-/// work when [`Self::closing`] returns. A Session whose assembly fails never
-/// activates, and readiness of its assembly never depends on that work.
-///
-/// It reads the Session's [`SessionActivity`]: the phase, the faults and the
-/// holds belong to the Session, and this face serves the waits and the report.
 #[derive(Clone)]
 pub struct SessionLifecycle {
     activity: SessionActivity,
@@ -578,7 +445,6 @@ pub(crate) type FaultListener = Arc<
         + Send
         + Sync,
 >;
-/// Set in the hold count by the idle release decision; no hold follows it.
 const RELEASING: usize = 1 << (usize::BITS - 1);
 #[service]
 impl SessionLifecycle {
@@ -591,8 +457,6 @@ impl SessionLifecycle {
             unloading,
         }
     }
-    /// Whether this Session is leaving by idle instance release rather than by
-    /// a business close. A part reads it instead of a flag on the identity.
     pub fn unloading(&self) -> bool {
         self.unloading.is_cancelled()
     }
@@ -605,20 +469,15 @@ impl SessionLifecycle {
             .failure()
             .map(crate::SessionFault::from)
     }
-    /// Waits until the Session is published or starts closing: true only when
-    /// it was published and is not closing.
     pub async fn activated(&self) -> bool {
         self.activity.activated().await
     }
-    /// Waits until the Session starts closing; background work ends then,
-    /// without waiting for its capability to unload.
     pub async fn closing(&self) {
         self.activity.closing().await
     }
     pub(crate) fn advance(&self, next: SessionPhase) {
         self.activity.advance(next);
     }
-    /// Observes the current failure and subsequent reports until release or caller unload.
     pub fn observe_fault(
         &self,
         ctx: &rutis::Ctx,
@@ -627,16 +486,12 @@ impl SessionLifecycle {
         self.activity.observe_fault(ctx, listener)
     }
 
-    /// Releases a fault observation. The caller's unload also releases it.
     pub async fn release(&self, id: u64) -> std::result::Result<bool, crate::AgentError> {
         self.activity.release_observation(id).await
     }
-    /// True while a hold exists or once a release has been decided.
     pub(crate) fn held(&self) -> bool {
         self.activity.held()
     }
-    /// The idle release decision: true only while no hold exists, and then
-    /// every later hold is `None`.
     pub(crate) fn refuse_holds(&self) -> bool {
         self.activity.refuse_holds()
     }
@@ -647,8 +502,6 @@ impl SessionLifecycle {
 }
 
 impl SessionActivity {
-    /// Observes the current failure and every later report until the calling
-    /// row releases the observation or unloads.
     pub(crate) fn observe_fault(
         &self,
         caller: &rutis::Ctx,
@@ -707,8 +560,6 @@ impl SessionActivity {
         Ok(id)
     }
 }
-/// An activity hold from [`SessionActivity::take_hold`]; dropping it releases
-/// it. It carries no identity, result or cancellation.
 pub(crate) struct SessionHold(Arc<AtomicUsize>);
 impl Drop for SessionHold {
     fn drop(&mut self) {

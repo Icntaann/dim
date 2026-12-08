@@ -1,12 +1,3 @@
-//! Offline write-new-database migration for native SQLite stores (Model 2,
-//! format v62).
-//!
-//! Migrates any recognized pre-v62 (`v13..=v61`) store to `FORMAT` (v62) by
-//! building a fresh v62 database in a sibling staging file, verifying schema,
-//! integrity, foreign keys, content reachability, row counts, and binary ID
-//! decode round-trips, backing up the source store (and its `-wal` if present),
-//! and atomically swapping the verified database into place. The source
-//! database is never mutated in place.
 use super::{
     arrays,
     compact::{EventColumns, decode_hex32, encode_event_id},
@@ -31,7 +22,6 @@ use std::{
     time::Duration,
 };
 
-/// Result of one offline migration run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigratedStore {
     pub from: u32,
@@ -184,8 +174,6 @@ fn verify_installed_database(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Idempotently completes an offline migration cutover once the source backup,
-/// verified staging database, and durable `.migrate-commit` journal exist.
 fn finish_cutover(
     path: &Path,
     cutover: &PendingCutover,
@@ -196,8 +184,6 @@ fn finish_cutover(
     let old_path = sibling_with_suffix(path, ".migrate-old");
     let commit_file = commit_path(path);
 
-    // Clear stale source WAL/SHM before installing or opening the new database so
-    // SQLite can never replay old-format WAL frames onto the installed v62 store.
     remove_sidecars(path)?;
     if let Some(fault) = fault {
         fault("after_remove_wal")?;
@@ -564,13 +550,10 @@ fn table_count(connection: &Connection, table: &str) -> Result<u64> {
     u64::try_from(count).map_err(error)
 }
 
-/// Migrates a native SQLite store offline to `FORMAT` (v62) via write-new-database
-/// staging, full verification, backup, and atomic swap. Idempotent if already v62.
 pub fn migrate_store(path: PathBuf) -> Result<MigratedStore> {
     migrate_store_inner(path, None)
 }
 
-/// Offline migration with an optional stage fault hook for crash-recovery flow tests.
 #[cfg(feature = "testing")]
 pub fn migrate_store_with_fault(
     path: PathBuf,

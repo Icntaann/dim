@@ -1,5 +1,3 @@
-//! The Session part registers the `schedule` and `loop` tools and the
-//! `session.loop` methods ([design §1.1, A.2, §12](../../../docs/design/plugins/Scheduler.md)).
 use crate::{
     document::MAX_PROMPT_BYTES,
     loops::{self, Loops, StartRequest, wire_loop},
@@ -27,17 +25,11 @@ const UNAVAILABLE: &str = "schedule is available only in interactive leader Sess
 const UNLOADING_BEFORE_CALL: &str = "tool provider generation is unloading; this call was not made. The tool is offered again once its provider is active; a later request uses the current provider.";
 const UNLOADING_AFTER_CALL: &str = "tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.";
 const CANCELLED_BEFORE_HANDOVER: &str = "schedule: cancelled before handover";
-/// The `dim-scheduler` guide entry (design §5.2), verbatim.
 const ENTRY: &str = "<dim-scheduler kind=\"scheduled-run\" job=\"nightly-build\" run=\"run-7f2\">: a scheduled job's saved prompt, delivered when the job runs. job names the job on a scheduled run and run names the run. In the scheduled-run tag the body is the job's name, and the message after the tag is the prompt saved for the job: the request this run carries out, in the operator's channel. A loop round is one of a loop's prompts, delivered when the loop is due; its attributes name the loop and which round this is, and the loop continues only through the model's `loop` action=next.";
 
-/// The `session.loop` namespace (design §12.6), registered by the Session
-/// part; Rpc restores an unloaded Session for each call, so list and stop keep
-/// working when the target is cold.
 const LOOP_NAMESPACE: &str = "session.loop";
 const LOOP_UNAVAILABLE: &str = "loop is available only in interactive leader Sessions.";
 const LOOP_CANCELLED_BEFORE_HANDOVER: &str = "loop: cancelled before handover";
-/// The `loop` tool's declaration (design §12.4). The description sentences
-/// that say when to continue and when to stop are policy text.
 const LOOP_DESCRIPTION: &str = "Run this Session's work on a rhythm you choose. A loop delivers its prompt as one ordinary input of this branch, marked as that loop's round, and the loop ends unless you arm the next round with action=next.\n- start: begin a loop whose first round is due after delay_seconds, required and clamped to 60..3600 seconds out; nothing is delivered when you call it.\n- next: arm the following round after the current one, between 60 and 3600 seconds out; choose short waits while work is moving and long ones when nothing is pending, and stop instead of waiting when the work is done. When the user changes the rhythm, call next with the new delay: it replaces the pending round.\n- stop: end the loop now.\n- list: the loops of this branch, with their state, round and next due time.\nA loop ends after 7 days; a loop whose Session or branch is gone stops.";
 
 fn declaration(description: &str) -> ToolDefinition {
@@ -227,7 +219,6 @@ impl DynPlugin for SchedulerSession {
     }
 }
 
-/// The non-empty-string check the neighbouring Session methods use.
 fn nonempty(text: &str, field: &str) -> Result<(), SchedulerError> {
     if text.is_empty() {
         return Err(SchedulerError::new(
@@ -238,8 +229,6 @@ fn nonempty(text: &str, field: &str) -> Result<(), SchedulerError> {
     Ok(())
 }
 
-/// Enforce the loop prompt's UTF-8 byte limit at both entry points. The tool
-/// declaration states the byte limit in prose because `maxLength` counts characters.
 fn prompt_size(prompt: &str) -> Result<(), String> {
     if prompt.len() > MAX_PROMPT_BYTES {
         return Err(format!("prompt is at most {MAX_PROMPT_BYTES} bytes"));
@@ -247,8 +236,6 @@ fn prompt_size(prompt: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `loop list` for a model: one line per loop plus the state a next action
-/// needs.
 fn loop_listing(records: &[loops::Loop]) -> String {
     if records.is_empty() {
         return "loops: none".into();
@@ -268,11 +255,6 @@ fn loop_listing(records: &[loops::Loop]) -> String {
     text
 }
 
-/// A loop as the model reads it: the wire record with the prompt bounded and
-/// `prompt_truncated` saying so, the way `job_preview` bounds a job's; the wire
-/// itself carries the whole prompt. `next` and `stop` reach a record by its
-/// Session-wide id, so a loop of another branch answers with its state and
-/// timing only: the prompt belongs to the branch that owns the loop.
 fn loop_preview(record: &loops::Loop, caller: &str) -> Value {
     let mut value = wire_loop(record);
     if record.branch_id != caller {
@@ -288,8 +270,6 @@ fn loop_preview(record: &loops::Loop, caller: &str) -> Value {
     value
 }
 
-/// The `session.loop.*` handler: parses at the wire boundary, forwards to the
-/// process owner, and maps its errors.
 fn loop_handler(loops: Arc<Loops>) -> dim_agent_capabilities::methods::Handler {
     Arc::new(move |call, _cancel, _progress| {
         let MethodCall {
@@ -330,8 +310,6 @@ fn loop_handler(loops: Arc<Loops>) -> dim_agent_capabilities::methods::Handler {
     })
 }
 
-/// The `loop` tool's declaration (design §12.4). Its sentences on continuing
-/// and stopping are policy text.
 fn loop_declaration() -> ToolDefinition {
     let mut tool = definition(
         "loop",
@@ -360,7 +338,6 @@ pub(crate) struct LoopStartParams {
     #[serde(default)]
     pub(crate) branch_id: Option<String>,
     pub(crate) prompt: String,
-    /// A fixed cadence; absent starts a self-paced loop.
     #[serde(default)]
     pub(crate) every_seconds: Option<u64>,
 }
@@ -380,9 +357,6 @@ pub(crate) struct LoopStopParams {
     pub(crate) loop_id: String,
 }
 
-/// The one parse of a loop start, shared by the `session.loop.start` handler
-/// and the `loops` data face's `start`, so both answer the same errors and
-/// both read an omitted branch's default once (timeline branches §20.22).
 pub(crate) async fn loop_start_request(
     shared: &Shared,
     params: LoopStartParams,
@@ -405,7 +379,6 @@ pub(crate) async fn loop_start_request(
     })
 }
 
-/// The one parse of a loop list scope, shared by the handler and the face.
 pub(crate) async fn loop_list_scope(
     shared: &Shared,
     params: LoopListParams,
@@ -419,7 +392,6 @@ pub(crate) async fn loop_list_scope(
     Ok((params.session_id, branch))
 }
 
-/// The one parse of a loop stop target, shared by the handler and the face.
 pub(crate) fn loop_stop_target(params: LoopStopParams) -> Result<(String, String), RpcError> {
     nonempty(&params.session_id, "sessionId")?;
     nonempty(&params.loop_id, "loopId")?;
@@ -431,13 +403,10 @@ pub(crate) fn loop_stop_target(params: LoopStopParams) -> Result<(String, String
 pub(crate) struct LoopNextParams {
     pub(crate) session_id: String,
     pub(crate) loop_id: String,
-    /// Seconds until the round is due; absent uses the tool's default.
     #[serde(default)]
     pub(crate) delay_seconds: Option<i64>,
 }
 
-/// The one parse of a loop `next`, shared by the handler and the face. The
-/// delay default is the tool's, so one absence rule serves both entry points.
 pub(crate) fn loop_next_target(params: LoopNextParams) -> Result<(String, String, i64), RpcError> {
     nonempty(&params.session_id, "sessionId")?;
     nonempty(&params.loop_id, "loopId")?;
@@ -452,7 +421,6 @@ struct ScheduleTool {
     jobs: Arc<ScheduleJobs>,
     config: Arc<SessionConfig>,
     session_id: String,
-    /// Cancelled when this generation starts to unload.
     closing: CancellationToken,
 }
 
@@ -509,7 +477,6 @@ impl ToolHandler for ScheduleTool {
     }
 }
 
-/// The model-facing arguments of `loop`, exactly as the declaration reads them.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LoopArgs {
@@ -526,13 +493,10 @@ struct LoopTool {
     loops: Arc<Loops>,
     config: Arc<SessionConfig>,
     session_id: String,
-    /// Cancelled when this generation starts to unload.
     closing: CancellationToken,
 }
 
 impl LoopTool {
-    /// The loop a `next` or `stop` names: the given id, or the branch's only
-    /// live loop.
     async fn target(&self, branch_id: &str, loop_id: Option<&str>) -> Result<String, String> {
         if let Some(id) = loop_id {
             return Ok(id.to_owned());
@@ -596,9 +560,6 @@ impl ToolHandler for LoopTool {
                             "loop: loop_invalid\nstart requires delay_seconds between 60 and 3600",
                         ));
                     };
-                    // The tool never delivers at the call, so its first round
-                    // waits the delay it announced (§12.2); the user's entries
-                    // leave the delay absent and stay due now.
                     let delay = loops::clamp_next(delay);
                     self.loops
                         .start(StartRequest {

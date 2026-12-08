@@ -37,8 +37,6 @@ impl std::ops::Deref for Directory {
     }
 }
 
-/// Provides the process value MCP needs for reference expansion. A fixture
-/// host reads no provider credential from the environment.
 pub fn provide_credentials(root: &Ctx) {
     root.provide(dim_agent_capabilities::host::CredentialVariablesHost::new(
         std::sync::Arc::new(std::collections::BTreeSet::<String>::new),

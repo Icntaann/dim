@@ -163,9 +163,6 @@ struct CounterConfiguration {
     control_identity: Option<String>,
     #[serde(default)]
     configured_tools: Option<bool>,
-    /// Whether this counter folds provider response record bytes into its
-    /// message contribution. Absent and false for statistics written before
-    /// the split.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     replays_provider_output: bool,
     algorithm: String,
@@ -416,8 +413,6 @@ fn total(summary: &Summary, replays: bool) -> Result<Contribution> {
     }
 }
 
-/// The provider response record bytes of the active context: the cumulative
-/// gross replay bytes less the removed prefix plus the replacement.
 fn replay_bytes(summary: &Summary) -> Result<u64> {
     match &summary.compression {
         Some(compression) => summary
@@ -578,9 +573,6 @@ fn reading(
     })
 }
 
-/// The usage of the retained history under one counter: every entry's
-/// contribution and the replacement of the compaction in effect. The caller
-/// adds the configuration's fixed contribution and the request estimate.
 fn history_summary(
     history: &[crate::history::HistoryEntry],
     compaction: Option<&AgentEvent>,
@@ -1164,7 +1156,6 @@ impl ContextUsage {
         reading(through, &summary, None, 0.)
     }
 
-    /// The position of the last model request at or before `through`.
     async fn request_position(&self, through: u64) -> Result<Option<u64>> {
         let reply = self
             .timeline
@@ -1207,7 +1198,6 @@ impl ContextUsage {
         })
     }
 
-    /// The tools the last model request at or before `through` declared.
     async fn request_tools(&self, through: u64) -> Result<Option<Vec<ToolDefinition>>> {
         let reply = self
             .timeline

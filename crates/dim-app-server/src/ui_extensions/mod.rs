@@ -48,9 +48,6 @@ pub struct Directory {
     pub extensions: Vec<Extension>,
     pub errors: Vec<Unavailable>,
 }
-/// The `ui.extensions.read` request: one file of the generation
-/// `ui.extensions.list` named, from `offset` (default 0) up to `limit` bytes
-/// (default [`resources::DEFAULT_PAGE`], clamped to [`resources::MAX_PAGE`]).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ExtensionRead {

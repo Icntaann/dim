@@ -1,30 +1,19 @@
-//! Declared sources (settings-service §3–§4): JSON documents checked against
-//! the owner's JSON Schema, the `settings` face owners register and use, and
-//! the client's `settings.*` management methods.
 use super::*;
 use dim_agent_runtime::{CancelledFn, call_until_cancelled, read_until_cancelled};
 use serde_json::{Value, json};
 
-/// A JSON Schema source an owner registers (§3.1).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SourceDeclaration {
     pub source: String,
     pub user_file: String,
-    /// Present when the source also has project scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_file: Option<String>,
-    /// JSON Schema (draft 2020-12) whose root is `type: object`.
     pub schema: Value,
-    /// JSON Pointers to members reachable through `properties`.
     #[serde(default)]
     pub user_only: Vec<String>,
 }
 
-/// An owner rule JSON Schema cannot express (settings-service §3.2), as a
-/// check of the document after its defaults are filled and the schema
-/// passes. The document is the owner's own data, so the reason is static
-/// text the client may read.
 pub type DocumentCheck = fn(&Value) -> std::result::Result<(), &'static str>;
 
 pub(super) struct Declared {
@@ -33,10 +22,6 @@ pub(super) struct Declared {
     check: Option<DocumentCheck>,
 }
 impl Declared {
-    /// Checks a declaration once, where it enters the host. `check` is the
-    /// owner's rule beyond the schema; in-process Rust owners register one
-    /// when their document has a typed reader, so an accepted write is
-    /// always one the reader decodes (#2235 PR 1b).
     pub(super) fn compile(
         declaration: SourceDeclaration,
         check: Option<DocumentCheck>,
@@ -78,7 +63,6 @@ impl Declared {
             self.declaration.project_file.clone(),
         )
     }
-    /// Defaults, then the schema, then the owner's own rule (§3.2).
     fn prepare(&self, mut document: Value) -> std::result::Result<Value, String> {
         if !document.is_object() {
             return Err("document must be an object".into());
@@ -92,7 +76,6 @@ impl Declared {
         }
         Ok(document)
     }
-    /// An owner write fails at the first user-only member it changes.
     fn user_only(&self, current: &Value, next: &Value) -> Result<()> {
         match self
             .declaration
@@ -122,9 +105,6 @@ impl Format for Declared {
     }
 }
 
-/// The document an agent may read (§1.2): every member reachable through
-/// `properties` whose schema has `writeOnly: true` is removed, and the JSON
-/// Pointers of those that held a value are returned in schema order.
 fn without_write_only(schema: &Value, mut document: Value) -> (Value, Vec<String>) {
     fn hide(schema: &Value, value: &mut Value, at: &str, set: &mut Vec<String>) {
         let (Some(properties), Value::Object(members)) =
@@ -148,8 +128,6 @@ fn without_write_only(schema: &Value, mut document: Value) -> (Value, Vec<String
     (document, set)
 }
 
-/// Whether `schema`, or a member reachable from it through `properties`, has
-/// `writeOnly: true`: an agent may not write a value there (§1.2).
 fn holds_write_only(schema: &Value) -> bool {
     schema.get("writeOnly") == Some(&Value::Bool(true))
         || schema
@@ -158,7 +136,6 @@ fn holds_write_only(schema: &Value) -> bool {
             .is_some_and(|properties| properties.values().any(holds_write_only))
 }
 
-/// Fills missing members that have a `default`, through `properties` only.
 fn fill(schema: &Value, value: &mut Value) {
     let (Some(properties), Value::Object(members)) =
         (schema.get("properties").and_then(Value::as_object), value)
@@ -176,7 +153,6 @@ fn fill(schema: &Value, value: &mut Value) {
         }
     }
 }
-/// The subschema a JSON Pointer names through `properties`.
 fn schema_at<'a>(schema: &'a Value, pointer: &str) -> Option<&'a Value> {
     let tokens = pointer.strip_prefix('/')?;
     tokens.split('/').try_fold(schema, |schema, token| {
@@ -185,11 +161,9 @@ fn schema_at<'a>(schema: &'a Value, pointer: &str) -> Option<&'a Value> {
             .get(token.replace("~1", "/").replace("~0", "~"))
     })
 }
-/// Whether an RFC 6901 pointer names an object member through `properties`.
 fn reachable(schema: &Value, pointer: &str) -> bool {
     schema_at(schema, pointer).is_some()
 }
-/// Inserts or replaces the object member at an RFC 6901 pointer.
 fn set_pointer(root: &mut Value, pointer: &str, value: Value) -> bool {
     let Some(tokens) = pointer.strip_prefix('/') else {
         return false;
@@ -214,8 +188,6 @@ fn set_pointer(root: &mut Value, pointer: &str, value: Value) -> bool {
     true
 }
 
-/// A registered source as its owner names it: the row that registered it and
-/// the source name. An id of another row is `invalid` to `read` and `change`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SourceId {
@@ -223,30 +195,24 @@ pub struct SourceId {
     pub source: String,
 }
 
-/// `read` request: the owner's binding and the scope it reads.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadSettings {
     pub source: SourceId,
     pub scope: SettingsScope,
 }
-/// `change` request: the owner's binding and the scope it changes.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Change {
     pub source: SourceId,
     pub scope: SettingsScope,
 }
-/// `read_user`, `replace_user` and `agent_read` requests: a source name, as a
-/// client names it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadUser {
     pub source: String,
     pub scope: SettingsScope,
 }
-/// `replace_user` request: the whole document under the revision the client
-/// held when it edited it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReplaceUser {
@@ -255,7 +221,6 @@ pub struct ReplaceUser {
     pub expected_revision: String,
     pub document: Value,
 }
-/// `agent_set` request: one member to set, by JSON Pointer.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentSet {
@@ -264,22 +229,18 @@ pub struct AgentSet {
     pub pointer: String,
     pub value: Value,
 }
-/// `declared_sources` request: one row, or every row when absent.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeclaredSources {
     #[serde(default)]
     pub instance: Option<String>,
 }
-/// `authorize_project` request: the working directory to admit.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorizeProject {
     pub cwd: String,
 }
 
-/// The document an agent may read (§1.2): `write_only` names the pointers
-/// whose member held a value and was hidden.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentDocument {
@@ -296,22 +257,16 @@ impl AgentDocument {
     }
 }
 
-/// One declared source as its registration row sees it: the id it reads and
-/// changes by, the schema, the user-only pointers and whether any member is
-/// hidden from agents.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeclaredSource {
     pub id: SourceId,
     pub schema: Value,
-    /// Whether the source also has project scope; never its file name.
     pub project: bool,
     pub user_only: Vec<String>,
     pub write_only_hint: bool,
 }
 
-/// What `settings` fails with: `{code, message}` (§6). A refused change keeps
-/// the fixed code `rejected` and carries the owner's own code in `reason`.
 #[derive(Debug, Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum SettingsFaceError {
@@ -376,18 +331,10 @@ impl From<rutis::host::CallError> for SettingsFaceError {
     }
 }
 
-/// The `settings` face over the owner's documents (§4.2). `SettingsEngine`
-/// holds them; this type is the only way in, for this process and for every
-/// other language. Only `register` reads the caller's row identity, to
-/// withdraw the registration when that row unloads; `read` and `change` check
-/// the `SourceId` the registering row received.
 pub struct Settings(pub(super) Arc<SettingsEngine>);
 
 #[rutis::service(name = "settings")]
 impl Settings {
-    /// Registers a declared source until the calling row unloads, and answers
-    /// the id its owner reads and changes it by. A gone caller row is
-    /// refused; the row's `apply` fails.
     pub fn register(
         &self,
         caller: &Ctx,
@@ -398,8 +345,6 @@ impl Settings {
             .register_declared_checked(caller, declaration, None)?)
     }
 
-    /// The owner's document as it stands: no revision, because an owner
-    /// states changes, not versions.
     pub async fn read(
         &self,
         request: ReadSettings,
@@ -421,9 +366,6 @@ impl Settings {
         .await
     }
 
-    /// Applies one change to the owner's document. Settings serializes the
-    /// writes, fills defaults, checks the schema and runs `change` again when
-    /// the stored document moved; user-only members stay the user's.
     pub async fn change<F>(
         &self,
         request: Change,
@@ -448,8 +390,6 @@ impl Settings {
         .await
     }
 
-    /// A client's draft read: the stored document and the revision it was
-    /// read at. A write is accepted only at the revision the client held.
     pub async fn read_user(
         &self,
         request: ReadUser,
@@ -468,8 +408,6 @@ impl Settings {
         .await
     }
 
-    /// A client's whole-document write at the revision it read; a stale
-    /// revision is `conflict`, and a client may change user-only members.
     pub async fn replace_user(
         &self,
         request: ReplaceUser,
@@ -491,8 +429,6 @@ impl Settings {
         .await
     }
 
-    /// The document an agent may read: every `writeOnly` member is hidden and
-    /// its pointer listed.
     pub async fn agent_read(
         &self,
         request: ReadUser,
@@ -511,8 +447,6 @@ impl Settings {
         .await
     }
 
-    /// Sets one member as an agent: user-only and `writeOnly` members are
-    /// refused, and the answer is the document as `agent_read` returns it.
     pub async fn agent_set(
         &self,
         request: AgentSet,
@@ -533,16 +467,10 @@ impl Settings {
         .await
     }
 
-    /// The declared sources the row `instance` registered and still holds,
-    /// each with the id it reads and changes by. Without `instance`, every
-    /// declared source of this process.
     pub fn declared_sources(&self, request: DeclaredSources) -> Vec<DeclaredSource> {
         self.0.declared_sources(request.instance.as_deref())
     }
 
-    /// Admits `cwd` as a project root: opens the directory, records the root
-    /// number and announces the authorization once. The same `cwd` answers the
-    /// same number.
     pub async fn authorize_project(
         &self,
         request: AuthorizeProject,
@@ -555,9 +483,6 @@ impl Settings {
         .await
     }
 
-    /// The authorized projects of this process generation, each with the number
-    /// its scopes carry. The table only grows; a reload rebuilds it from the
-    /// admissions.
     pub fn authorized_projects(&self) -> Vec<ProjectAuthorized> {
         self.0
             .project_sources()
@@ -600,9 +525,6 @@ impl SettingsEngine {
         )?;
         Ok((declared, path))
     }
-    /// The same lookup for a source id: an id that names another row's
-    /// registration is invalid, so an owner cannot reach a document it did not
-    /// register.
     pub(super) fn declared_of(
         &self,
         id: &SourceId,
@@ -617,8 +539,6 @@ impl SettingsEngine {
         }
         self.declared(&id.source, scope)
     }
-    /// A client's draft read of a declared source; a missing file is the
-    /// default document.
     pub(super) async fn read_user(
         &self,
         source: &str,
@@ -629,8 +549,6 @@ impl SettingsEngine {
         let (declared, path) = self.declared(source, scope)?;
         self.read_source(declared, path, scope, cancel).await
     }
-    /// A client's draft replace of a declared source if `expected` is its
-    /// current revision, returning the stored document (with defaults).
     pub(super) async fn replace_user(
         self: &Arc<Self>,
         source: &str,
@@ -655,10 +573,6 @@ impl SettingsEngine {
         )
         .await
     }
-    /// An owner's change of a declared source: the callback states
-    /// `current → next`, Settings fills defaults and checks the schema on each
-    /// attempt, and a write that lost the document's revision re-reads and runs
-    /// the callback again. User-only members stay the user's on this path.
     pub(super) async fn change_declared_at<F>(
         self: &Arc<Self>,
         declared: Arc<Declared>,
@@ -702,8 +616,6 @@ impl SettingsEngine {
             }
         }
     }
-    /// The document an agent may read: every `writeOnly` member is hidden and
-    /// its pointer listed.
     pub(super) async fn agent_read(
         &self,
         source: &str,
@@ -720,8 +632,6 @@ impl SettingsEngine {
             snapshot.document,
         ))
     }
-    /// Sets one member as an agent: user-only and `writeOnly` members are
-    /// refused, and the answer is the document as `agent_read` returns it.
     pub(super) async fn agent_set(
         self: &Arc<Self>,
         source: &str,
@@ -764,7 +674,6 @@ impl SettingsEngine {
             .await?;
         Ok(AgentDocument::redact(&declaration, snapshot.document))
     }
-    /// One row's declared sources, or every row's when `instance` is none.
     pub(super) fn declared_sources(&self, instance: Option<&str>) -> Vec<DeclaredSource> {
         self.sources
             .all()
