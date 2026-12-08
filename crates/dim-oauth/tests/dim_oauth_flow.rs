@@ -10,8 +10,9 @@ use dim_agent_capabilities::{
     host::{
         HostError, HostFuture, ModalityConnectionHost, ModalityTarget, ModelConnection,
         ModelDriver, ModelHost, ModelProtocol, ModelStream, ProviderConnectionResolver,
-        SelectableModelsHost,
     },
+    provider_service::ProviderService as ProviderFace,
+    provider_service::SelectableRequest,
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Names};
 use dim_agent_types::{
@@ -199,33 +200,23 @@ async fn title_call(
     root: &Ctx,
     provider: &str,
     cancel: CancellationToken,
-) -> dim_session_title::GenerateTitleReply {
-    use rutis_bridge::session::{Value as V, host_key, settle};
-    let service = root
-        .get_at(&host_key(dim_session_title::GENERATOR))
-        .unwrap();
-    let callback = V::callback(move |_| {
-        let cancel = cancel.clone();
-        Ok(V::cancellable_future(async move {
-            cancel.cancelled().await;
-            Ok(V::Undefined)
-        }))
-    });
-    let call = service
-        .invoke(
-            "generate",
-            V::List(vec![
-                json!({"providerId":provider,"text":"the opening user request"}).into(),
-                callback,
-            ]),
+) -> dim_app_server::account::TitleReply {
+    root.get::<dim_app_server::account::DimAccount>()
+        .unwrap()
+        .title(
+            dim_app_server::account::TitleRequest {
+                provider_id: provider.into(),
+                text: "the opening user request".into(),
+            },
+            dim_agent_capabilities::host::cancelled_on(&cancel),
         )
-        .unwrap();
-    serde_json::from_value(settle(call).await.unwrap().json().unwrap()).unwrap()
+        .await
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn optional_title_service_owns_authentication_rejection_and_cancellation() {
-    use dim_session_title::{GenerateTitleReply as Reply, TitleUnavailableReason as Reason};
+    use dim_app_server::account::{TitleReply as Reply, TitleUnavailableReason as Reason};
     let fixture = oauth::start().await;
     let home = home();
     let Process { root, providers } = process(&home).await;
@@ -242,18 +233,37 @@ async fn optional_title_service_owns_authentication_rejection_and_cancellation()
         }
     );
     assert_eq!(fixture.service.calls("POST /v1/session/rename"), 0);
+    let account = root.get::<dim_app_server::account::DimAccount>().unwrap();
+    for text in ["".to_owned(), "a".repeat(2001)] {
+        let error = account
+            .title(
+                dim_app_server::account::TitleRequest {
+                    provider_id: PROVIDER.into(),
+                    text,
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel()),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            dim_app_server::account::AccountError::InvalidRequest { .. }
+        ));
+    }
     let service = root
-        .get_at(&rutis_bridge::session::host_key(
-            dim_session_title::GENERATOR,
+        .get_at::<dyn rutis_bridge::session::HostDispatch>(&rutis_bridge::session::host_key(
+            "dimAccount",
         ))
         .unwrap();
-    for request in [
-        json!({"providerId":PROVIDER,"text":""}),
-        json!({"providerId":PROVIDER,"text":"a".repeat(2001)}),
-        json!({"providerId":PROVIDER,"text":"valid","issuer":"https://injected.example"}),
-    ] {
-        assert!(service.invoke("generate", json!([request]).into()).is_err());
-    }
+    assert!(
+        service
+            .invoke(
+                "title",
+                json!([{"providerId":PROVIDER,"text":"valid","issuer":"https://injected.example"}])
+                    .into(),
+            )
+            .is_err()
+    );
     login(&providers, &fixture.base).await;
     assert_eq!(
         title_call(&root, PROVIDER, cancel()).await,
@@ -508,14 +518,14 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
     assert_eq!(usage.features[0].key, "web_search");
 
     let searched = root
-        .get::<dim_app_server::managed_provider::ManagedSearch>()
+        .get::<dim_app_server::account::DimAccount>()
         .unwrap()
         .search(
             dim_app_server::managed_provider::WebSearchRequest {
                 query: "dim query".into(),
                 count: 5,
             },
-            &cancel(),
+            dim_agent_capabilities::host::cancelled_on(&cancel()),
         )
         .await
         .unwrap();
@@ -2297,12 +2307,12 @@ async fn managed_media_model_leases_for_modality_and_chat_refuses_it() {
         .await
         .unwrap();
     let operations = root
-        .get::<SelectableModelsHost>()
+        .get::<ProviderFace>()
         .unwrap()
-        .selectable_for_modality(cancel())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
-        .models
+        .modality
         .into_iter()
         .find(|model| {
             model.target.provider_id == PROVIDER && model.target.model_id == "fixture-image"
@@ -2388,12 +2398,12 @@ async fn a_stored_unavailable_media_model_is_excluded_from_every_use() {
     drop(database);
 
     let listed = root
-        .get::<SelectableModelsHost>()
+        .get::<ProviderFace>()
         .unwrap()
-        .selectable_for_modality(cancel())
+        .selectable(SelectableRequest {})
         .await
         .unwrap()
-        .models;
+        .modality;
     assert!(
         listed
             .iter()
@@ -2512,5 +2522,252 @@ async fn directory_reads_share_only_in_flight_work_and_cancel_independently() {
     );
     root.shutdown().await.unwrap();
     fixture.service.models_release.notify_waiters();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dim_account_credentials_issue_over_1024_times_and_settle_cancel_and_reject_statelessly() {
+    use dim_agent_capabilities::host::cancelled_on;
+    use dim_app_server::account::{
+        AccountError, CredentialRequest, DimAccount, RejectedRequest, TitleRequest,
+    };
+    use dim_app_server::managed_provider::WebSearchRequest;
+    use rutis_bridge::session::{HostDispatch, Value as RpcValue, host_key, settle};
+
+    fn never_callback() -> RpcValue {
+        RpcValue::callback(|_| {
+            Ok(RpcValue::cancellable_future(async {
+                std::future::pending::<()>().await;
+                Ok(RpcValue::Undefined)
+            }))
+        })
+    }
+
+    fn cancelled_callback() -> RpcValue {
+        RpcValue::callback(|_| {
+            Ok(RpcValue::cancellable_future(async {
+                Ok(RpcValue::Undefined)
+            }))
+        })
+    }
+
+    let fixture = oauth::start().await;
+    let home = home();
+    let Process { root, providers } = process(&home).await;
+    login(&providers, &fixture.base).await;
+    let account = root
+        .get::<DimAccount>()
+        .expect("DimOAuth provides dimAccount");
+    let face = root
+        .get_at::<dyn HostDispatch>(&host_key("dimAccount"))
+        .expect("DimOAuth provides dimAccount dispatch");
+
+    let mut first_generation = None;
+    for index in 0..1025 {
+        let reply = account
+            .credential(
+                CredentialRequest {
+                    provider_id: PROVIDER.into(),
+                    model_id: "fixture-model".into(),
+                },
+                cancelled_on(&cancel()),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("credential {index} failed: {error:?}"));
+        assert_eq!(reply.bearer, "access-0");
+        if first_generation.is_none() {
+            first_generation = Some(reply.generation);
+        }
+    }
+    let first_generation = first_generation.unwrap();
+
+    let wire_reply = settle(
+        face.invoke(
+            "credential",
+            RpcValue::List(vec![
+                json!({"providerId": PROVIDER, "modelId": "fixture-model"}).into(),
+                never_callback(),
+            ]),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(wire_reply["generation"], first_generation);
+    assert!(
+        wire_reply.get("ticket").is_none(),
+        "credential replies carry generation without a ticket: {wire_reply}"
+    );
+
+    let pre_cancelled = cancel();
+    pre_cancelled.cancel();
+    let cancelled_native = account
+        .credential(
+            CredentialRequest {
+                provider_id: PROVIDER.into(),
+                model_id: "fixture-model".into(),
+            },
+            cancelled_on(&pre_cancelled),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(cancelled_native, AccountError::Cancelled { .. }));
+    let cancelled_wire = settle(
+        face.invoke(
+            "credential",
+            RpcValue::List(vec![
+                json!({"providerId": PROVIDER, "modelId": "fixture-model"}).into(),
+                cancelled_callback(),
+            ]),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(cancelled_wire.code(), Some("cancelled"));
+
+    account
+        .rejected(
+            RejectedRequest {
+                generation: "stale-generation".into(),
+            },
+            cancelled_on(&cancel()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        providers
+            .status(PROVIDER, &cancel())
+            .await
+            .unwrap()
+            .account
+            .is_some()
+    );
+
+    let lease = providers
+        .credential(PROVIDER, "fixture-model", &cancel())
+        .await
+        .unwrap();
+    assert_eq!(lease.bearer, "access-0");
+    fixture
+        .service
+        .rejected
+        .lock()
+        .unwrap()
+        .push("access-0".into());
+    let recovered = providers.recover(&lease, &cancel()).await.unwrap();
+    assert_eq!(recovered.bearer, "access-1");
+
+    account
+        .rejected(
+            RejectedRequest {
+                generation: first_generation,
+            },
+            cancelled_on(&cancel()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        providers
+            .status(PROVIDER, &cancel())
+            .await
+            .unwrap()
+            .account
+            .is_some(),
+        "rejecting a prior generation must not sign out its successor"
+    );
+
+    let after_1025 = providers
+        .credential(PROVIDER, "fixture-model", &cancel())
+        .await
+        .unwrap();
+    assert_eq!(after_1025.bearer, "access-1");
+
+    let current = account
+        .credential(
+            CredentialRequest {
+                provider_id: PROVIDER.into(),
+                model_id: "fixture-model".into(),
+            },
+            cancelled_on(&cancel()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(current.bearer, "access-1");
+    account
+        .rejected(
+            RejectedRequest {
+                generation: current.generation,
+            },
+            cancelled_on(&cancel()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        providers
+            .status(PROVIDER, &cancel())
+            .await
+            .unwrap()
+            .account
+            .is_none(),
+        "rejecting the current generation signs out the account"
+    );
+
+    let search_err = account
+        .search(
+            WebSearchRequest {
+                query: "dim".into(),
+                count: 1,
+            },
+            cancelled_on(&cancel()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(search_err, AccountError::Unavailable { .. }));
+    let search_wire_err = settle(
+        face.invoke(
+            "search",
+            RpcValue::List(vec![
+                json!({"query": "dim", "count": 1}).into(),
+                never_callback(),
+            ]),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(search_wire_err.code(), Some("unavailable"));
+
+    let invalid_title_native = account
+        .title(
+            TitleRequest {
+                provider_id: PROVIDER.into(),
+                text: "   ".into(),
+            },
+            cancelled_on(&cancel()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        invalid_title_native,
+        AccountError::InvalidRequest { .. }
+    ));
+    let invalid_title_wire = settle(
+        face.invoke(
+            "title",
+            RpcValue::List(vec![
+                json!({"providerId": PROVIDER, "text": "   "}).into(),
+                never_callback(),
+            ]),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(invalid_title_wire.code(), Some("invalid_request"));
+
+    root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }

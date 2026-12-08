@@ -40,6 +40,9 @@ test('packed plugin service types compile the fixtures and enforce the public ca
   const eventHubFixture = path.join(directory, 'event-hub-producer.mts');
   writeFileSync(eventHubFixture, readFileSync(path.join(root, 'runtime/fixtures/event-hub-producer.ts'), 'utf8')
     .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
+  const dimAccountFixture = path.join(directory, 'dim-account.mts');
+  writeFileSync(dimAccountFixture, readFileSync(path.join(root, 'runtime/fixtures/dim-account.ts'), 'utf8')
+    .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const promptFixtures = ['prompt-consumer', 'prompt-source'].map(name => {
     const file = path.join(directory, `${name}.mts`);
     writeFileSync(file, readFileSync(path.join(root, `runtime/fixtures/${name}.ts`), 'utf8')
@@ -58,11 +61,11 @@ test('packed plugin service types compile the fixtures and enforce the public ca
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, AuxiliaryModel, AuxiliaryReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
-import type { ModalityTasks } from 'dimcode/plugin';
+import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
+import type { ModalityTasks, ModalityTargets, DimAccount } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
-import type { ConfigureUpdate, InitialPromptConfiguration } from 'dimcode/branch-services.js';
+import type { AccountErrorThrown, ConfigureUpdate, InitialPromptConfiguration } from 'dimcode/branch-services.js';
 declare const initial: InitialPromptConfiguration;
 declare const entry: PromptEntry;
 const initialReply: MethodReply<ConfigureUpdate | null> = { kind: 'value', value: await initial.get() };
@@ -82,7 +85,7 @@ declare const sessions: Sessions;
 declare const permissions: SessionPermissions;
 declare const store: Store;
 declare const managed: ManagedWorktrees;
-declare const auxiliary: AuxiliaryModel;
+declare const provider: ProviderService;
 declare const files: PluginFiles;
 declare const tools: ToolRegistry;
 declare const execute: ToolExecute;
@@ -248,10 +251,35 @@ const capabilitySnapshot: Promise<unknown> = modality.capabilities(() => Promise
 void capabilitySnapshot;
 // @ts-expect-error a call that can wait takes the caller's cancellation function.
 void modality.wait({ task_id: 'mt_1' });
-const titleReply: Promise<AuxiliaryReply> = auxiliary.complete({
-  model: { providerId: 'provider', modelId: 'title' },
-  request: { messages: [{ role: 'user', content: 'hello' }], maxOutputTokens: 32 },
-});
+declare const modalityTargets: ModalityTargets;
+void modalityTargets.resolve({ category: 'image', operation: 'understand' }, neverCancel);
+// @ts-expect-error modalityTargets.resolve requires a cancellation callback.
+void modalityTargets.resolve({ category: 'image', operation: 'understand' });
+declare const dimAccount: DimAccount;
+declare const accountError: AccountErrorThrown;
+const accountErrorCode: 'unavailable' | 'search_failed' | 'invalid_request' | 'cancelled' | 'reloading' | 'failed' = accountError.code;
+void [
+  accountErrorCode,
+  dimAccount.availability(),
+  dimAccount.subscribe(neverCancel),
+  dimAccount.catalog(neverCancel),
+  dimAccount.credential({ providerId: 'dimcode-api-oauth', modelId: 'm' }, neverCancel),
+  dimAccount.rejected({ generation: 'epoch:1:1' }, neverCancel),
+  dimAccount.search({ query: 'dim', count: 3 }, neverCancel),
+  dimAccount.title({ providerId: 'dimcode-api-oauth', text: 'hello' }, neverCancel),
+];
+// @ts-expect-error DimAccount.search requires a cancellation callback.
+void dimAccount.search({ query: 'dim', count: 3 });
+// @ts-expect-error DimAccount.credential requires a cancellation callback.
+void dimAccount.credential({ providerId: 'dimcode-api-oauth', modelId: 'm' });
+// @ts-expect-error DimAccount.rejected requires a cancellation callback and takes generation only.
+void dimAccount.rejected({ generation: 'epoch:1:1' });
+// @ts-expect-error DimAccount.rejected no longer carries a ticket field.
+void dimAccount.rejected({ generation: 'epoch:1:1', ticket: 'old' }, neverCancel);
+const titleReply: Promise<ProviderInvokeReply> = provider.invoke({
+  request: { providerId: 'provider', modelId: 'title', messages: [{ role: 'user', content: 'hello' }] },
+  mode: 'once',
+}, () => Promise.resolve());
 void titleReply;
 void titleReply.then(({ usage }) => {
   const extra: [number | undefined, number | undefined, number | undefined, string | undefined] = [
@@ -259,14 +287,23 @@ void titleReply.then(({ usage }) => {
   ];
   void extra;
 });
-void auxiliary.complete({ model: { providerId: 'provider', modelId: 'title' },
-  request: { messages: [] } }, () => Promise.resolve());
-// @ts-expect-error cancellation uses a function reference, as C5 does.
-void auxiliary.complete({ model: { providerId: 'provider', modelId: 'title' }, request: { messages: [] } }, new AbortController().signal);
+void provider.invoke({ request: { providerId: 'provider', modelId: 'title', messages: [] }, mode: 'dialogue' }, () => Promise.resolve());
+const adoptedStartup = provider.adoptStartup(
+  { target: { modelId: 'startup' }, cwd: '/workspace' },
+  async () => ({ sessionId: at.sessionId }),
+);
+void adoptedStartup;
+void provider.retainStartup({ sessionId: at.sessionId, model: { providerId: 'p', modelId: 'm' } });
+// @ts-expect-error prepareStartup was replaced by adoptStartup.
+void provider.prepareStartup({ target: {}, cwd: '/workspace' });
+// @ts-expect-error releaseStartup was removed with admissionId.
+void provider.releaseStartup({ admissionId: 'a' });
+// @ts-expect-error the mode is once or dialogue.
+void provider.invoke({ request: { providerId: 'provider', modelId: 'title', messages: [] }, mode: 'retry' }, neverCancel);
 // @ts-expect-error the caller selects the model explicitly.
-void auxiliary.complete({ request: { messages: [] } });
+void provider.invoke({ request: { messages: [] }, mode: 'once' }, neverCancel);
 // @ts-expect-error the binding accepts one call object, not positional arguments.
-void auxiliary.complete({ providerId: 'provider', modelId: 'title' }, { messages: [] });
+void provider.invoke({ providerId: 'provider', modelId: 'title' }, { });
 // @ts-expect-error a title's source is auto or manual.
 void store.setTitle(at.sessionId, 1, { text: 'x', source: 'user' });
 const page: { data?: string | null; size: number | bigint; eof: boolean } =
@@ -488,7 +525,7 @@ void panel;
   assert.equal(declarations.status, 0, declarations.stdout + declarations.stderr);
   const checked = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
-    sdkContract, extensionEvents, ...promptFixtures, waitToolHostFixture, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, uiFixture], { encoding: 'utf8' });
+    sdkContract, extensionEvents, ...promptFixtures, waitToolHostFixture, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, dimAccountFixture, uiFixture], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr);
 });
 

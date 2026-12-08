@@ -1,8 +1,7 @@
 use super::{AgentHost, AgentIndex, Session};
 use crate::protocol::{Empty, PROTOCOL_VERSION, SessionId, SessionOrigin, session_cwd};
 use dim_agent_capabilities::{
-    host::{ModelPortError, ModelSelectionRequest},
-    permission::PermissionState,
+    host::ModelPortError, permission::PermissionState, provider_service::ResolveRequest,
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::AgentError;
@@ -471,19 +470,19 @@ impl AgentIndex {
     async fn resolve_launch_model(
         &self,
         host: &AgentHost,
-        request: ModelSelectionRequest,
+        request: ResolveRequest,
         validating: bool,
     ) -> Result<ModelSelection, SessionsError> {
         let selection = self
-            .model_selection()
+            .provider_service()
             .ok_or_else(|| SessionsError::reloading("model selection"))?;
         let typed_errors = validating || request.reasoning_effort.is_some();
-        let request = ModelSelectionRequest {
+        let request = ResolveRequest {
             explicit: request.explicit.or_else(|| host.profile.model.clone()),
             ..request
         };
         selection
-            .resolve(request, self.stopping.clone())
+            .resolve(request)
             .await
             .map_err(|error| match error {
                 ModelPortError::InvalidRequest { message }
@@ -518,7 +517,7 @@ impl AgentIndex {
                 .await?;
             self.resolve_launch_model(
                 &host,
-                ModelSelectionRequest {
+                ResolveRequest {
                     explicit: request.model,
                     cwd: Some(cwd),
                     reasoning_effort: request.reasoning_effort,
@@ -663,7 +662,7 @@ impl AgentIndex {
                     config.model = self
                         .resolve_launch_model(
                             &host,
-                            ModelSelectionRequest {
+                            ResolveRequest {
                                 explicit: request.model,
                                 cwd: Some(config.cwd.clone()),
                                 reasoning_effort: request.reasoning_effort,

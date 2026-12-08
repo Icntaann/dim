@@ -595,7 +595,23 @@ impl Connection {
                     )
                     .await?;
                 configuration_outcome(outcome)?;
-                if let Err(error) = provider.retain_startup(&session, &route.model) {
+                let retained = match rpc
+                    .ctx
+                    .get::<dim_agent_capabilities::provider_service::ProviderService>(
+                ) {
+                    Some(face) => face
+                        .retain_startup(
+                            dim_agent_capabilities::provider_service::RetainStartupRequest {
+                                session_id: session.id().to_owned(),
+                                generation: session.instance().ok().map(|id| id.to_string()),
+                                model: route.model.clone(),
+                            },
+                        )
+                        .await
+                        .map_err(port_error),
+                    None => Err(RpcError::reloading()),
+                };
+                if let Err(error) = retained {
                     let rollback = session
                         .configure(
                             dim_agent_runtime::ConfigureUpdate {
@@ -606,7 +622,7 @@ impl Connection {
                         )
                         .await?;
                     configuration_outcome(rollback)?;
-                    return Err(provider_error(error));
+                    return Err(error);
                 }
                 record.info.sequence =
                     rpc_line(rpc.index.as_ref(), session.id(), ROOT_BRANCH_ID)?.sequence();

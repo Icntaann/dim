@@ -45,6 +45,34 @@ pub(super) enum Revision {
     Digest(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GrantRef {
+    pub epoch: String,
+    pub generation: u64,
+    pub revision: u64,
+}
+
+impl GrantRef {
+    pub fn encode(&self) -> String {
+        format!("{}:{}:{}", self.epoch, self.generation, self.revision)
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut parts = value.rsplitn(3, ':');
+        let revision = parts.next()?.parse::<u64>().ok()?;
+        let generation = parts.next()?.parse::<u64>().ok()?;
+        let epoch = parts.next()?.to_owned();
+        if epoch.is_empty() {
+            return None;
+        }
+        Some(Self {
+            epoch,
+            generation,
+            revision,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Grant {
     pub tokens: Tokens,
@@ -52,6 +80,14 @@ pub(super) struct Grant {
     pub revision: u64,
 }
 impl Grant {
+    pub fn reference(&self) -> GrantRef {
+        GrantRef {
+            epoch: self.account.credential_epoch.clone(),
+            generation: self.account.generation,
+            revision: self.revision,
+        }
+    }
+
     pub fn renews_in(&self) -> Duration {
         let expires = safe_integer(self.tokens.0.get("expires")).unwrap_or(0);
         Duration::from_millis(expires.saturating_sub(now() + FRESH_MS))
@@ -268,8 +304,8 @@ fn revision(doc: &Doc) -> Result<Revision> {
         },
     })
 }
-fn same_grant(state: &State, grant: &Grant) -> bool {
-    state.epoch == grant.account.credential_epoch && state.revision == grant.revision
+fn same_grant(state: &State, grant: &GrantRef) -> bool {
+    state.epoch == grant.epoch && state.revision == grant.revision
 }
 fn recoverable(error: ManagedError) -> bool {
     matches!(
@@ -608,7 +644,7 @@ impl Store {
         Some(snapshot(&doc))
     }
 
-    async fn current(&self, rejected: Option<&Grant>) -> Result<Option<Grant>> {
+    async fn current(&self, rejected: Option<&GrantRef>) -> Result<Option<Grant>> {
         let Some(doc) = self.read_current().await else {
             return Ok(None);
         };
@@ -761,7 +797,7 @@ impl Store {
         Ok(answer)
     }
 
-    pub async fn resolve(&self, rejected: Option<&Grant>) -> Result<Grant> {
+    pub async fn resolve(&self, rejected: Option<&GrantRef>) -> Result<Grant> {
         self.resolve_in(rejected, true).await
     }
 
@@ -769,7 +805,7 @@ impl Store {
         self.resolve_in(None, false).await
     }
 
-    async fn resolve_in(&self, rejected: Option<&Grant>, normalize: bool) -> Result<Grant> {
+    async fn resolve_in(&self, rejected: Option<&GrantRef>, normalize: bool) -> Result<Grant> {
         if let Some(grant) = self.current(rejected).await? {
             return Ok(grant);
         }
@@ -833,7 +869,7 @@ impl Store {
         })
     }
 
-    pub async fn finish(&self, rejected: &Grant) -> Result<()> {
+    pub async fn finish(&self, rejected: &GrantRef) -> Result<()> {
         let mut file = self.open(None).await?;
         let (mut doc, _) = file.read().await?;
         let Parsed { tokens, state } = parse(&doc, true)?;

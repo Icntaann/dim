@@ -9,9 +9,9 @@ use management::{
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
-use rutis_bridge::session::{Error as BridgeError, HostDispatch, Reply, Value as ServiceValue};
+
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
@@ -59,7 +59,7 @@ pub struct AccountView {
     pub name: Option<String>,
     pub granted_scopes: Vec<String>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManagedModel {
     pub entry: ModelEntry,
@@ -105,43 +105,6 @@ pub struct WebSearchHit {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WebSearchResponse {
     pub results: Vec<WebSearchHit>,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-#[serde(rename_all = "snake_case")]
-pub enum ManagedSearchError {
-    #[error("Managed search is unavailable")]
-    Unavailable,
-    #[error("Managed search failed")]
-    SearchFailed,
-}
-impl From<ManagedError> for ManagedSearchError {
-    fn from(error: ManagedError) -> Self {
-        match error {
-            ManagedError::TokenMissing
-            | ManagedError::RefreshRejected
-            | ManagedError::PlanNotGranted
-            | ManagedError::InvalidStore
-            | ManagedError::UnsupportedSchema
-            | ManagedError::AccountRecoveryRequired
-            | ManagedError::AccountResetBlocked
-            | ManagedError::IdentityRejected
-            | ManagedError::ConfigError => Self::Unavailable,
-            ManagedError::AccountChanged
-            | ManagedError::StorageError
-            | ManagedError::Transient
-            | ManagedError::InvalidResponse
-            | ManagedError::InvalidCallback
-            | ManagedError::AttemptNotFound
-            | ManagedError::AttemptClosed
-            | ManagedError::Cancelled
-            | ManagedError::ServiceReloading
-            | ManagedError::InvalidInput
-            | ManagedError::ResetDenied
-            | ManagedError::UnknownModel
-            | ManagedError::LeaseNotFound
-            | ManagedError::LeaseCapacity => Self::SearchFailed,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -973,76 +936,10 @@ impl DynPlugin for ManagedProvidersPlugin {
                     chatgpt::provide(ctx, &methods, chatgpt.clone())?;
                 }
             }
-            let search = Arc::new(ManagedSearch(service.clone()));
             ctx.provide_at(owner_key(), service)?;
-            ctx.provide_as::<ManagedSearch>(search.clone())?;
-            ctx.provide_at(rutis_bridge::session::host_key("managedSearch"), search)?;
             Ok(Effect::Done)
         })
     }
-}
-
-#[derive(Clone)]
-pub struct ManagedSearch(Arc<ManagedProviders>);
-
-impl ManagedSearch {
-    pub fn usable(&self) -> bool {
-        self.0.usable()
-    }
-    pub fn subscribe_usable(&self) -> watch::Receiver<bool> {
-        self.0.subscribe_usable()
-    }
-    pub async fn refresh_usable(&self, cancel: &CancellationToken) -> bool {
-        self.0.refresh_usable(cancel).await
-    }
-    pub async fn search(
-        &self,
-        request: WebSearchRequest,
-        cancel: &CancellationToken,
-    ) -> Result<WebSearchResponse, ManagedSearchError> {
-        let child = cancel.child_token();
-        let _dropped = child.clone().drop_guard();
-        let provider = self
-            .0
-            .provider(&child)
-            .map_err(|_| ManagedSearchError::Unavailable)?;
-        Ok(provider.web_search(request, child).await?)
-    }
-}
-
-impl HostDispatch for ManagedSearch {
-    fn methods(&self) -> Option<Value> {
-        Some(json!({ "search": "async" }))
-    }
-
-    fn invoke(&self, method: &str, args: ServiceValue) -> Reply {
-        if method != "search" {
-            return Err(BridgeError::value(format!(
-                "unknown managedSearch method {method}"
-            )));
-        }
-        let [request]: [WebSearchRequest; 1] =
-            serde_json::from_value(args.json()?).map_err(|error| {
-                BridgeError::value(format!(
-                    "expected one managedSearch request object: {error}"
-                ))
-            })?;
-        let search = self.clone();
-        Ok(ServiceValue::cancellable_future(async move {
-            match search.search(request, &CancellationToken::new()).await {
-                Ok(reply) => rutis_bridge::session::arg(&reply),
-                Err(error) => Err(failure(error)),
-            }
-        }))
-    }
-}
-
-fn failure(error: ManagedSearchError) -> BridgeError {
-    let code = match error {
-        ManagedSearchError::Unavailable => "unavailable",
-        ManagedSearchError::SearchFailed => "search_failed",
-    };
-    rutis_bridge::exports::failure("ManagedSearchError", code, error.to_string(), None)
 }
 
 pub struct ManagedProviderBinding;

@@ -1,6 +1,6 @@
-mod auxiliary;
 pub mod config;
 mod driver;
+mod face;
 mod identity;
 mod models;
 mod plugin;

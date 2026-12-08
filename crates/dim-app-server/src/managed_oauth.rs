@@ -115,6 +115,10 @@ impl CredentialLease {
     pub fn bearer(&self) -> &str {
         &self.access
     }
+
+    pub fn generation(&self) -> String {
+        self.generation.to_string()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
