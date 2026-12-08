@@ -85,36 +85,69 @@ impl ProviderService {
                 native.insert(id.to_owned(), self.account_available(id, cancel).await?);
             }
         }
-        let db = self.db.clone();
-        let bundled = self.bundled.clone();
-        self.owned(cancel,move |cancel| Box::pin(async move {
-            db.run(move |connection| {
-                #[cfg(feature="testing")]
-                read_work::reset();
-                let tx = connection.transaction().map_err(storage)?;
-                let provider_ids = if let Some(provider) = &input.provider_id {
-                    BTreeSet::from([provider.clone()])
-                } else if let Some(model) = &input.model_id {
-                    persistence::providers_for_model(&tx,&bundled,model)?
-                } else {
-                    let mut ids = persistence::ids(&tx,&bundled)?;
-                    ids.extend(descriptors.iter().map(|d|d.provider_id.clone()));
-                    ids
-                };
-                let query = input.query.as_ref().map(|q|q.to_lowercase());
-                let mut candidates = Vec::new();
-                for id in provider_ids {
-                    if id == LEGACY_CODEX_ID && !show_legacy { continue; }
-                    if cancel.is_cancelled() { return Err(storage("Provider query cancelled")); }
-                    if input.after.as_ref().is_some_and(|a| id < a.provider_id) { continue; }
-                    let mut header = persistence::read(&tx,&id,persistence::Models::Header);
-                    if !matches!(
-                        &header,
-                        Ok(Some(PersistedProviderRecord::Static(record))) if !record.enabled
-                    ) {
-                        persistence::adopt(&tx,&id,&bundled,&cancel)?;
-                        header=persistence::read(&tx,&id,persistence::Models::Header);
-                    }
+        enum QueryPass {
+            Ready(ModelPage),
+            Adopt(i64, Vec<String>),
+        }
+        let descriptors = Arc::new(descriptors);
+        let accounts = Arc::new(accounts);
+        let native = Arc::new(native);
+        let input = Arc::new(input);
+        let mut adopted = HashSet::new();
+        loop {
+            let db = self.db.clone();
+            let bundled = self.bundled.clone();
+            let descriptors = descriptors.clone();
+            let accounts = accounts.clone();
+            let native = native.clone();
+            let input = input.clone();
+            let seen_adopted = adopted.clone();
+            let pass = self
+                .owned(cancel, move |cancel| {
+                    Box::pin(async move {
+                        db.run_read(move |connection| {
+                            #[cfg(feature = "testing")]
+                            read_work::reset();
+                            let tx = connection.transaction().map_err(storage)?;
+                            let activation = persistence::catalog_activation(&tx)?;
+                            let provider_ids = if let Some(provider) = &input.provider_id {
+                                BTreeSet::from([provider.clone()])
+                            } else if let Some(model) = &input.model_id {
+                                persistence::providers_for_model(&tx, &bundled, model)?
+                            } else {
+                                let mut ids = persistence::ids(&tx, &bundled)?;
+                                ids.extend(descriptors.iter().map(|d| d.provider_id.clone()));
+                                ids
+                            };
+                            let query = input.query.as_ref().map(|q| q.to_lowercase());
+                            let mut candidates = Vec::new();
+                            let mut pending_adoptions = Vec::new();
+                            for id in provider_ids {
+                                if id == LEGACY_CODEX_ID && !show_legacy {
+                                    continue;
+                                }
+                                if cancel.is_cancelled() {
+                                    return Err(storage("Provider query cancelled"));
+                                }
+                                if input.after.as_ref().is_some_and(|a| id < a.provider_id) {
+                                    continue;
+                                }
+                                let header =
+                                    persistence::read(&tx, &id, persistence::Models::Header);
+                                let disabled = matches!(
+                                    &header,
+                                    Ok(Some(PersistedProviderRecord::Static(r))) if !r.enabled
+                                );
+                                if !disabled
+                                    && !seen_adopted.contains(&id)
+                                    && persistence::needs_adopt(&tx, &id, &bundled, activation)?
+                                {
+                                    pending_adoptions.push(id);
+                                    continue;
+                                }
+                                if !pending_adoptions.is_empty() {
+                                    continue;
+                                }
                     let display = descriptors
                         .iter()
                         .find(|d| d.provider_id == id)
@@ -211,6 +244,9 @@ impl ProviderService {
                         candidates.push((id.clone(), String::new(), display));
                     }
                     if candidates.len() > limit { break; }
+                }
+                if !pending_adoptions.is_empty() {
+                    return Ok(QueryPass::Adopt(activation, pending_adoptions));
                 }
                 let more = candidates.len() > limit;
                 candidates.truncate(limit);
@@ -337,9 +373,19 @@ impl ProviderService {
                 {
                     page.work = read_work::get();
                 }
-                tx.commit().map_err(storage)?;
-                Ok(page)
+                Ok(QueryPass::Ready(page))
             }).await.map_err(ProviderError::from)
-        })).await
+        })
+        }).await?;
+            match pass {
+                QueryPass::Ready(page) => return Ok(page),
+                QueryPass::Adopt(activation, ids) => {
+                    for id in ids {
+                        adopted.insert(id.clone());
+                        self.adopt_provider_at(&id, activation, cancel).await?;
+                    }
+                }
+            }
+        }
     }
 }

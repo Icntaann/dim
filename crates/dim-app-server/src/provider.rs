@@ -1544,6 +1544,9 @@ fn reseed_candidate(
     definition
 }
 
+type AdoptionKey = (String, i64);
+type AdoptionWaiter = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+
 pub struct ProviderService {
     db: Arc<SqliteStorage>,
     sessions: Option<Arc<crate::storage::SessionStore>>,
@@ -1556,6 +1559,7 @@ pub struct ProviderService {
     stop: CancellationToken,
     tasks: TaskTracker,
     admission: Mutex<()>,
+    adoptions: Mutex<HashMap<AdoptionKey, AdoptionWaiter>>,
     startup: Mutex<startup::StartupBindings>,
 }
 fn failure(error: impl std::fmt::Display) -> HostError {
@@ -2061,18 +2065,104 @@ impl ProviderService {
         let id = provider_id.to_owned();
         let db = self.db.clone();
         let bundled = self.bundled.clone();
-        self.owned(cancel, move |cancel| {
-            Box::pin(async move {
-                db.run(move |connection| {
-                    let tx = connection.transaction().map_err(storage)?;
-                    persistence::adopt(&tx, &id, &bundled, &cancel)?;
-                    tx.commit().map_err(storage)
+        let (activation, needed) = self
+            .owned(cancel, move |_| {
+                Box::pin(async move {
+                    db.run_read(move |connection| {
+                        let activation = persistence::catalog_activation(connection)?;
+                        let needed =
+                            persistence::needs_adopt(connection, &id, &bundled, activation)?;
+                        Ok((activation, needed))
+                    })
+                    .await
+                    .map_err(failure)
                 })
-                .await
-                .map_err(failure)
             })
-        })
-        .await
+            .await?;
+        if !needed {
+            return Ok(());
+        }
+        self.adopt_provider_at(provider_id, activation, cancel)
+            .await
+    }
+
+    async fn adopt_provider_at(
+        self: &Arc<Self>,
+        provider_id: &str,
+        activation: i64,
+        cancel: &CancellationToken,
+    ) -> Result<(), HostError> {
+        self.check(cancel)?;
+        let key = (provider_id.to_owned(), activation);
+        let mut rx = {
+            let _admission = self.admission.lock().unwrap();
+            self.check(cancel)?;
+            let mut flights = self
+                .adoptions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = flights.get(&key) {
+                existing.clone()
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                flights.insert(key.clone(), rx.clone());
+                let owner = self.clone();
+                let id = provider_id.to_owned();
+                let stop = self.stop.clone();
+                let flight_key = key.clone();
+                self.tasks.spawn(async move {
+                    struct ClearFlight {
+                        owner: Arc<ProviderService>,
+                        key: AdoptionKey,
+                    }
+                    impl Drop for ClearFlight {
+                        fn drop(&mut self) {
+                            self.owner
+                                .adoptions
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&self.key);
+                        }
+                    }
+                    let clear = ClearFlight {
+                        owner: owner.clone(),
+                        key: flight_key,
+                    };
+                    let bundled = owner.bundled.clone();
+                    let result = owner
+                        .db
+                        .run(move |connection| {
+                            let tx = connection.transaction().map_err(storage)?;
+                            persistence::adopt(&tx, &id, &bundled, &stop)?;
+                            tx.commit().map_err(storage)
+                        })
+                        .await
+                        .map_err(|error| error.to_string());
+                    drop(clear);
+                    let _ = tx.send(Some(result));
+                });
+                rx
+            }
+        };
+        loop {
+            if let Some(outcome) = rx.borrow_and_update().clone() {
+                return outcome.map_err(failure);
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(HostError::Cancelled("Provider operation cancelled".into()));
+                }
+                _ = self.stop.cancelled() => {
+                    return Err(HostError::Cancelled("Provider service stopped".into()));
+                }
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Err(failure("Provider adoption task ended"));
+                    }
+                }
+            }
+        }
     }
 
     pub async fn list(
@@ -3904,6 +3994,7 @@ impl DynPlugin for ProviderPlugin {
                     stop: CancellationToken::new(),
                     tasks: TaskTracker::new(),
                     admission: Mutex::new(()),
+                    adoptions: Mutex::new(HashMap::new()),
                     startup: Mutex::new(startup::StartupBindings::default()),
                 });
             let owner = service.clone();
@@ -4063,5 +4154,295 @@ pub mod testing {
             .execute("DELETE FROM provider_bases WHERE provider_id=?1", [id])
             .map_err(storage)?;
         persistence::write_pinned(connection, id, version, body)
+    }
+}
+
+#[cfg(test)]
+mod read_isolation_tests {
+    use super::*;
+    use crate::{
+        codex_oauth::OpenAICodexOAuthPlugin,
+        grok_oauth::GrokOAuthPlugin,
+        managed_provider::ManagedProvidersPlugin,
+        methods::ManagementMethodsPlugin,
+        storage::{SqliteStorage, SqliteStoragePlugin},
+    };
+    use dim_agent_capabilities::file_storage::FileStoragePlugin;
+
+    async fn test_root(
+        prefix: &str,
+    ) -> (
+        std::path::PathBuf,
+        Ctx,
+        Arc<SqliteStorage>,
+        Arc<ProviderService>,
+    ) {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let root = Ctx::root().unwrap();
+        let catalog = crate::catalog();
+        let build = rutis_loader::resolve::Build::default();
+        let names = Names::copy(&catalog, &build);
+        root.plugin(ManagementMethodsPlugin::typed(&catalog).unwrap());
+        root.plugin(FileStoragePlugin::new(vec![dir.clone()]));
+        root.plugin(SqliteStoragePlugin::new(dir.join("native.sqlite")));
+        root.plugin(ManagedProvidersPlugin::new(None));
+        root.plugin(OpenAICodexOAuthPlugin::new(&names, 0).unwrap());
+        root.plugin(GrokOAuthPlugin::new(&names, 0).unwrap());
+        root.plugin(dim_agent_aimux::AimuxPlugin::default());
+        let view = root.plugin(ProviderPlugin::new(&names).unwrap());
+        let mut status = view.watch();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while status.borrow().state != rutis::host::FiberState::Active {
+                assert_ne!(
+                    status.borrow().state,
+                    rutis::host::FiberState::Failed,
+                    "{:?}",
+                    *status.borrow()
+                );
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let db = root.get::<SqliteStorage>().unwrap();
+        let provider = root.get::<ProviderService>().unwrap();
+        (dir, root, db, provider)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn provider_reads_complete_on_pooled_readers_while_writer_is_held() {
+        let (dir, root, db, provider) = test_root("dim-provider-read-isolation").await;
+        let cancel = CancellationToken::new();
+
+        let target = "openai".to_owned();
+        let initial = provider
+            .management(target.clone(), None, &cancel)
+            .await
+            .unwrap();
+        provider
+            .update(
+                target.clone(),
+                initial.providers[0].info.version.unwrap(),
+                serde_json::from_value(serde_json::json!({
+                    "credential": {"action": "set", "value": "fixture-key"},
+                    "enabled": true
+                }))
+                .unwrap(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let warmed = provider
+            .management_page(
+                ManagementPageRequest {
+                    limit: Some(32),
+                    ..Default::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(warmed.providers.len(), 32);
+        provider
+            .query_models(
+                ModelQuery {
+                    provider_id: Some(target.clone()),
+                    ..Default::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hold_db = db.clone();
+        let holder = tokio::spawn(async move {
+            hold_db
+                .run(move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("writer lock released");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        entered_rx.await.unwrap();
+
+        let page = tokio::time::timeout(
+            Duration::from_secs(3),
+            provider.management_page(
+                ManagementPageRequest {
+                    limit: Some(32),
+                    ..Default::default()
+                },
+                &cancel,
+            ),
+        )
+        .await
+        .expect("management_page must not wait on the SQLite writer")
+        .unwrap();
+        assert_eq!(page.providers.len(), 32);
+
+        let detail = tokio::time::timeout(
+            Duration::from_secs(3),
+            provider.management(target.clone(), None, &cancel),
+        )
+        .await
+        .expect("management view must not wait on the SQLite writer")
+        .unwrap();
+        assert_eq!(detail.providers[0].info.provider_id, target);
+
+        let models = tokio::time::timeout(
+            Duration::from_secs(3),
+            provider.query_models(
+                ModelQuery {
+                    provider_id: Some(target.clone()),
+                    ..Default::default()
+                },
+                &cancel,
+            ),
+        )
+        .await
+        .expect("query_models must not wait on the SQLite writer")
+        .unwrap();
+        assert!(!models.models.is_empty() || !models.empty.is_empty());
+
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+        root.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_adoptions_share_one_inflight_write_and_isolate_cancellation() {
+        let (dir, root, db, provider) = test_root("dim-provider-singleflight").await;
+        let cancel = CancellationToken::new();
+
+        for id in ["openai", "anthropic", "deepseek"] {
+            let detail = provider.management(id.into(), None, &cancel).await.unwrap();
+            let version = detail.providers[0].info.version.unwrap();
+            provider
+                .update(
+                    id.into(),
+                    version,
+                    serde_json::from_value(serde_json::json!({
+                        "credential": {"action": "set", "value": "fixture-key"},
+                        "enabled": true
+                    }))
+                    .unwrap(),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+        }
+        db.run(|connection| {
+            connection
+                .execute_batch(
+                    "DELETE FROM provider_bundle; \
+                     CREATE TABLE adoption_audit (provider_id TEXT NOT NULL); \
+                     CREATE TRIGGER adoption_audit_trigger AFTER INSERT ON provider_bundle \
+                     BEGIN INSERT INTO adoption_audit VALUES (NEW.provider_id); END;",
+                )
+                .map_err(storage)
+        })
+        .await
+        .unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hold_db = db.clone();
+        let holder = tokio::spawn(async move {
+            hold_db
+                .run(move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("writer lock released");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        entered_rx.await.unwrap();
+
+        let cancel_a = CancellationToken::new();
+        let cancel_b = CancellationToken::new();
+        let cancel_c = CancellationToken::new();
+        let spawn_read = |cancel: CancellationToken| {
+            let provider = provider.clone();
+            tokio::spawn(async move {
+                provider
+                    .management_page(
+                        ManagementPageRequest {
+                            provider_id: Some("anthropic".into()),
+                            ..Default::default()
+                        },
+                        &cancel,
+                    )
+                    .await
+            })
+        };
+        let call_a = spawn_read(cancel_a.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !call_a.is_finished(),
+            "first caller should block behind the held SQLite writer"
+        );
+        let call_b = spawn_read(cancel_b.clone());
+        let call_c = spawn_read(cancel_c.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!call_b.is_finished());
+        assert!(!call_c.is_finished());
+
+        cancel_a.cancel();
+        let result_a = tokio::time::timeout(Duration::from_secs(2), call_a)
+            .await
+            .expect("cancelled waiter returns while writer is held")
+            .unwrap();
+        assert!(matches!(result_a, Err(ProviderError::Cancelled)));
+
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+
+        for (label, call) in [("call_b", call_b), ("call_c", call_c)] {
+            let page = tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .unwrap_or_else(|_| panic!("{label} completes once writer releases"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.providers.len(), 1);
+            assert_eq!(page.providers[0].provider_id, "anthropic");
+        }
+
+        let (adopted, writes) = db
+            .run_read(|connection| {
+                let adopted: Vec<String> = connection
+                    .prepare("SELECT provider_id FROM provider_bundle ORDER BY provider_id")
+                    .map_err(storage)?
+                    .query_map([], |row| row.get(0))
+                    .map_err(storage)?
+                    .collect::<rusqlite::Result<_>>()
+                    .map_err(storage)?;
+                let writes: i64 = connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM adoption_audit WHERE provider_id='anthropic'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage)?;
+                Ok((adopted, writes))
+            })
+            .await
+            .unwrap();
+        assert_eq!(adopted, vec!["anthropic".to_owned()]);
+        assert_eq!(writes, 1);
+
+        root.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

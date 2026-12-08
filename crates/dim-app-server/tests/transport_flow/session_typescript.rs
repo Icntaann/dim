@@ -3771,3 +3771,170 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_wait_and_tool_host_faces_cross_the_bridge() {
+    use dim_agent_capabilities::wait::{self, Wait};
+
+    let home = std::env::temp_dir().join(format!(
+        "dm-wait-host-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let mut parts = fixture();
+    parts.rows = vec![json!({
+        "id": "wait-tool-host",
+        "name": parts.anchor.parent().unwrap().join("fixtures/wait-tool-host.ts"),
+        "provides": {},
+        "config": {},
+    })];
+    let (mut builder, _requests, release) = setup();
+    let (send, mut controls) = tokio::sync::mpsc::unbounded_channel();
+    builder.require_feature(ControlledGate::feature(send));
+    builder.require_feature(Feature::new("Wait").branch("WaitBranch", |names| {
+        Ok(Box::new(wait::WaitBranchPlugin::new(names)?))
+    }));
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(home.join("run/server.sock")),
+            database_path: Some(home.join("sessions.sqlite")),
+            session_typescript: Some(parts.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    plugin_active(&server, &parts.rows[0]).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let sid = new_session(&mut client, json!(["echo"])).await;
+    let (_session_instance, ctx, _, _) = controls.recv().await.unwrap();
+
+    let declarations = when_served(
+        &mut client,
+        "session.waitface.call",
+        json!({"sessionId": sid, "operation": "declarations"}),
+    )
+    .await;
+    assert_ok(&declarations);
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    let expected_decls = serde_json::to_value(SlowTools(release).definitions()).unwrap();
+    assert_eq!(declarations["result"]["direct"], expected_decls);
+    assert_eq!(declarations["result"]["routed"], expected_decls);
+
+    let ordering = client
+        .rpc(
+            "session.waitface.call",
+            json!({"sessionId": sid, "operation": "ordering", "toolName": "echo"}),
+        )
+        .await;
+    assert_ok(&ordering);
+    assert_eq!(ordering["result"]["direct"], json!("exclusive"));
+    assert_eq!(ordering["result"]["routed"], json!("exclusive"));
+
+    let resolved = client
+        .rpc(
+            "session.waitface.call",
+            json!({
+                "sessionId": sid,
+                "operation": "resolveWrite",
+                "toolName": "echo",
+                "input": {"text": "ok"},
+            }),
+        )
+        .await;
+    assert_ok(&resolved);
+    assert_eq!(resolved["result"]["name"], "echo");
+    assert_eq!(resolved["result"]["input"], json!({"text": "ok"}));
+
+    let executed = client
+        .rpc(
+            "session.waitface.call",
+            json!({
+                "sessionId": sid,
+                "operation": "execute",
+                "toolName": "echo",
+                "input": {"text": "bridge"},
+            }),
+        )
+        .await;
+    assert_ok(&executed);
+    assert_eq!(executed["result"]["content"], "bridge", "{executed}");
+
+    let short = client
+        .rpc(
+            "session.waitface.call",
+            json!({"sessionId": sid, "operation": "wait", "timeoutMs": 1}),
+        )
+        .await;
+    assert_ok(&short);
+    assert_eq!(short["result"]["reason"], "timeout", "{short}");
+
+    let wait_service = session
+        .line("main")
+        .and_then(|owner| owner.service::<Wait>())
+        .unwrap();
+    let mut subscribed = wait::subscribe(&wait_service);
+    let mut waiter_client = Client::new_version(&server, false, 3).await;
+    let first = waiter_client
+        .send(
+            "session.waitface.call",
+            json!({"sessionId": sid, "operation": "wait", "timeoutMs": 60000}),
+        )
+        .await;
+    guard("Node routed wait claims the slot", subscribed.subscribed()).await;
+
+    let duplicate = client
+        .rpc(
+            "session.waitface.call",
+            json!({"sessionId": sid, "operation": "wait", "timeoutMs": 1}),
+        )
+        .await;
+    assert_ok(&duplicate);
+    assert_eq!(duplicate["result"]["error"]["code"], "owner", "{duplicate}");
+    assert_eq!(
+        duplicate["result"]["error"]["data"]["owner"]["code"], "AlreadyWaiting",
+        "{duplicate}"
+    );
+
+    let id = session
+        .branch_diagnostics("main")
+        .unwrap()
+        .plugins
+        .iter()
+        .find(|part| part.name == "WaitBranch")
+        .unwrap()
+        .id;
+    guard("WaitBranch restarts", ctx.view(id).unwrap().restart())
+        .await
+        .unwrap();
+    let first_reply = waiter_client.response(first).await;
+    assert_ok(&first_reply);
+    assert_eq!(
+        first_reply["result"]["error"]["code"], "owner",
+        "{first_reply}"
+    );
+    assert_eq!(
+        first_reply["result"]["error"]["data"]["owner"]["code"], "Reloading",
+        "{first_reply}"
+    );
+    assert_eq!(
+        first_reply["result"]["error"]["data"]["owner"]["reloading"], true,
+        "{first_reply}"
+    );
+
+    let after = client
+        .rpc(
+            "session.waitface.call",
+            json!({"sessionId": sid, "operation": "wait", "timeoutMs": 1}),
+        )
+        .await;
+    assert_ok(&after);
+    assert_eq!(after["result"]["reason"], "timeout", "{after}");
+
+    drop((waiter_client, client));
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

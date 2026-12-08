@@ -12776,3 +12776,110 @@ async fn selectable_modality_models_read_the_minimax_h3_catalog_entries() {
     }
     cancel.cancel();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn targeted_provider_read_adopts_only_requested_provider() {
+    use dim_app_server::provider::ManagementPageRequest;
+    let home = temp_home("provider-targeted-adoption");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    for id in ["openai", "anthropic", "deepseek"] {
+        let detail = provider.management(id.into(), None, &cancel).await.unwrap();
+        let version = detail.providers[0].info.version.unwrap();
+        provider
+            .update(
+                id.into(),
+                version,
+                serde_json::from_value(json!({
+                    "credential": {"action": "set", "value": "fixture-key"},
+                    "enabled": true
+                }))
+                .unwrap(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+    let db_path = home.join("native.sqlite");
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "DELETE FROM provider_bundle; \
+                 CREATE TABLE adoption_audit (provider_id TEXT NOT NULL); \
+                 CREATE TRIGGER adoption_audit_trigger AFTER INSERT ON provider_bundle \
+                 BEGIN INSERT INTO adoption_audit VALUES (NEW.provider_id); END;",
+            )
+            .unwrap();
+    }
+
+    let page = provider
+        .management_page(
+            ManagementPageRequest {
+                provider_id: Some("openai".into()),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.providers.len(), 1);
+    assert_eq!(page.providers[0].provider_id, "openai");
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        let adopted: Vec<String> = connection
+            .prepare("SELECT provider_id FROM provider_bundle ORDER BY provider_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            adopted,
+            vec!["openai".to_owned()],
+            "targeted management_page adopts only the requested provider"
+        );
+        let writes: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM adoption_audit WHERE provider_id='openai'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(writes, 1);
+    }
+
+    let models = provider
+        .query_models(
+            ModelQuery {
+                limit: Some(128),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(!models.models.is_empty());
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        let adopted: Vec<String> = connection
+            .prepare("SELECT provider_id FROM provider_bundle ORDER BY provider_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            adopted,
+            vec![
+                "anthropic".to_owned(),
+                "deepseek".to_owned(),
+                "openai".to_owned(),
+            ],
+            "untargeted query_models adopts every pending enabled provider in one batch"
+        );
+    }
+
+    root.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+}

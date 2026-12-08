@@ -168,9 +168,9 @@ pub const LIFECYCLE_METHODS: [(&str, &str); 10] = [
     ("timelineStore", "commits"),
     ("timelineTree", "create"),
     ("toolHost", "execute"),
+    ("toolHost", "resolveWrite"),
     ("uiResources", "publishFile"),
     ("uiResources", "withdraw"),
-    ("wait", "wait"),
 ];
 
 const NOT_CALLABLE: [&str; 1] = ["sessionScope"];

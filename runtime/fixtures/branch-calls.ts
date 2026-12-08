@@ -49,7 +49,24 @@ export async function readByCalls(
     method: 'remove',
     args: [{ instanceId: 0 }],
   })
-  void [status, committed, loaderInstance, removed]
+  const waited = await scope.lineCall({
+    lineId: 'main',
+    service: 'wait',
+    method: 'wait',
+    args: [{ timeoutMs: 1000 }],
+  })
+  const waitReason: string = waited.reason
+  const hostDeclarations = await scope.call({
+    service: 'toolHost',
+    method: 'declarations',
+    args: [],
+  })
+  const hostOrder: 'concurrent' | 'exclusive' = await scope.call({
+    service: 'toolHost',
+    method: 'ordering',
+    args: [{ id: 'c1', name: 'read', input: {} }],
+  })
+  void [status, committed, loaderInstance, removed, waitReason, hostDeclarations, hostOrder]
 
   // @ts-expect-error a service the route does not resolve is refused.
   void scope.lineCall({ lineId: 'main', service: 'inputQueueX', method: 'withdraw', args: [] })
@@ -66,7 +83,9 @@ export async function readByCalls(
   // @ts-expect-error a subscription an operation hands the caller is not routed.
   void scope.lineCall({ lineId: 'main', service: 'dispatcher', method: 'listen', args: ['n', [], (_e: unknown) => {}] })
   // @ts-expect-error an operation that needs a caller-side cancellation is not routed.
-  void scope.lineCall({ lineId: 'main', service: 'wait', method: 'wait', args: [] })
+  void scope.call({ service: 'toolHost', method: 'resolveWrite', args: [{ id: 'c1', name: 'write', input: {} }] })
+  // @ts-expect-error an operation that needs a caller-side cancellation is not routed.
+  void scope.lineCall({ lineId: 'main', service: 'permission', method: 'check', args: [] })
   // @ts-expect-error a Session service takes no lineId.
   void sessions.call({ sessionId, lineId: 'main', service: 'sessionLoader', method: 'remove', args: [{ instanceId: 0 }] })
   // @ts-expect-error a line call takes no Session id.

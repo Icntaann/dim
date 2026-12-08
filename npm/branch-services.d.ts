@@ -228,9 +228,58 @@ export type ToolExecutionContext = {
   branchId: string
 }
 
+export type SchemaType = "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
+
+export type JsonSchema = {
+  type?: SchemaType | null
+  properties?: Record<string, JsonSchema> | null
+  items?: JsonSchema | null
+  required?: string[] | null
+  enum?: import('./plugin.js').BridgeJsonValue[] | null
+  description?: string | null
+} & import('./plugin.js').BridgeJsonObject
+
+export type ToolSource = "static" | "builtin" | "extension" | "dynamic"
+
+export type ToolMetadata = {
+  version?: string | null
+  author?: string | null
+  docsUrl?: string | null
+  sourcePluginId?: string | null
+  mcpServerId?: string | null
+  mcpOriginalToolName?: string | null
+} & import('./plugin.js').BridgeJsonObject
+
+export type ToolFilePathSelector = "path" | "affectedPaths"
+
+export type ToolPreExecutePaths = {
+  selector: ToolFilePathSelector
+}
+
+export type ToolFileChangeDeclaration = {
+  preExecutePaths?: ToolPreExecutePaths | null
+  postExecutePaths?: ToolFilePathSelector | null
+}
+
+export type ToolDefinition = {
+  name: string
+  description: string
+  inputSchema: JsonSchema
+  source: ToolSource
+  risk?: string | null
+  metadata?: ToolMetadata | null
+  fileChanges?: ToolFileChangeDeclaration | null
+}
+
+export type ToolConcurrency = "concurrent" | "exclusive"
+
 export interface ToolHost {
   /** @throws {HostErrorThrown} */
   execute(call: { id: string; name: string; input: { [key: string]: unknown } }, caller: ToolExecutionContext, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').ToolResult>
+  declarations(): Promise<ToolDefinition[]>
+  /** @throws {HostErrorThrown} */
+  resolveWrite(call: { id: string; name: string; input: { [key: string]: unknown } }, cancelled: () => void | Promise<void>): Promise<{ id: string; name: string; input: { [key: string]: unknown } }>
+  ordering(call: { id: string; name: string; input: { [key: string]: unknown } }): Promise<ToolConcurrency>
 }
 
 export type OutputLimits = {
@@ -1093,49 +1142,6 @@ export type DirectoryDisplay = {
   end?: BranchEndData | null
 }
 
-export type SchemaType = "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
-
-export type JsonSchema = {
-  type?: SchemaType | null
-  properties?: Record<string, JsonSchema> | null
-  items?: JsonSchema | null
-  required?: string[] | null
-  enum?: import('./plugin.js').BridgeJsonValue[] | null
-  description?: string | null
-} & import('./plugin.js').BridgeJsonObject
-
-export type ToolSource = "static" | "builtin" | "extension" | "dynamic"
-
-export type ToolMetadata = {
-  version?: string | null
-  author?: string | null
-  docsUrl?: string | null
-  sourcePluginId?: string | null
-  mcpServerId?: string | null
-  mcpOriginalToolName?: string | null
-} & import('./plugin.js').BridgeJsonObject
-
-export type ToolFilePathSelector = "path" | "affectedPaths"
-
-export type ToolPreExecutePaths = {
-  selector: ToolFilePathSelector
-}
-
-export type ToolFileChangeDeclaration = {
-  preExecutePaths?: ToolPreExecutePaths | null
-  postExecutePaths?: ToolFilePathSelector | null
-}
-
-export type ToolDefinition = {
-  name: string
-  description: string
-  inputSchema: JsonSchema
-  source: ToolSource
-  risk?: string | null
-  metadata?: ToolMetadata | null
-  fileChanges?: ToolFileChangeDeclaration | null
-}
-
 export type ToolSourceVersion = {
   key: string
   version: string
@@ -1212,7 +1218,7 @@ export interface ToolchainSourceHost {
   list(request: Empty): Promise<ToolchainSourceReply>
 }
 
-export type WaitRequest2 = {
+export type WaitCallRequest = {
   taskId?: string | null
   timeoutMs: number | bigint
 }
@@ -1226,9 +1232,7 @@ export type WaitResult =
 
 export interface Wait {
   /** @throws {WaitCallErrorThrown} */
-  waitFor(request: WaitRequest2): Promise<WaitResult>
-  /** @throws {WaitCallErrorThrown} */
-  wait(taskId: string | null, timeoutMs: number | bigint, cancelled: () => void | Promise<void>): Promise<WaitResult>
+  wait(request: WaitCallRequest): Promise<WaitResult>
 }
 
 export type TaskError = { read: [] } | "unknown" | "closed" | "running"
@@ -2309,7 +2313,7 @@ export type LineFaces = {
   shellSession: ShellSession
   timeline: Timeline
   timelineContext: TimelineContext
-  wait: Omit<Wait, 'wait'>
+  wait: Wait
 }
 
 /** The data faces a Session reaches. */
@@ -2325,7 +2329,7 @@ export type SessionFaces = {
   submitChecksFace: SubmitChecksFace
   timelineStore: Omit<TimelineStoreFace, 'commits'>
   timelineTree: Omit<TimelineTree, 'create'>
-  toolHost: Omit<ToolHost, 'execute'>
+  toolHost: Omit<ToolHost, 'execute' | 'resolveWrite'>
   uiResources: Omit<UiResources, 'publishFile' | 'withdraw'>
 }
 

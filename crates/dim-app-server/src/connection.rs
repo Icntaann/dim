@@ -1351,6 +1351,10 @@ impl Connection {
                         preview,
                         updated_at,
                         source_cwd: None,
+                        branches: crate::session_tree::directory(&session)
+                            .ok()
+                            .as_ref()
+                            .map(crate::protocol::BranchSummary::from_directory),
                     });
                 }
                 Ok(Reply::Summaries(summaries))

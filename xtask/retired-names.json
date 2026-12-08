@@ -41,6 +41,16 @@
       "old": "session_line_face",
       "new": "SessionScope::lineCall",
       "note": "a line's face is reached by name"
-    }
+    },
+    {
+      "old": "Wait::wait_for",
+      "new": "Wait::wait",
+      "note": "a line's wait is cancelled by dropping the call"
+    },
+    { "old": "waitFor", "new": "wait" },
+    { "old": "WaitRequest2", "new": "WaitCallRequest" },
+    { "old": "Wait::subscription", "new": "wait::subscribe" },
+    { "old": "HostPlatform::start_shell", "new": "hostPlatform.shell" },
+    { "old": "ToolHost::0", "new": "ToolHost::new" }
   ]
 }
