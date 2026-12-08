@@ -1,4 +1,3 @@
-//! Branch permission through the public Session interfaces.
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     approval::{AdmitCall, Approval},
@@ -35,7 +34,6 @@ use std::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-/// One tool per risk category; `hold` waits for the test.
 #[derive(Default)]
 struct RiskTools {
     calls: AtomicUsize,
@@ -78,8 +76,6 @@ impl ToolDriver for RiskTools {
     }
 }
 
-/// The user's command rules as the test sets them; `None` is an unreadable
-/// source.
 struct TestRules(Mutex<Option<Vec<CommandRule>>>);
 impl TestRules {
     fn new(rules: Vec<CommandRule>) -> Arc<Self> {
@@ -96,8 +92,6 @@ impl ReadCommandRules for TestRules {
     }
 }
 
-/// The Session's grants as the test sets them; `None` is an unreadable
-/// source.
 struct TestGrants(Mutex<Option<Vec<SessionGrant>>>);
 impl TestGrants {
     fn new(grants: Vec<SessionGrant>) -> Arc<Self> {
@@ -114,8 +108,6 @@ impl ReadSessionGrants for TestGrants {
     }
 }
 
-/// The Session's owned artifact directories as the test sets them; `fails`
-/// is an unreadable ownership query.
 #[derive(Default)]
 struct TestFiles {
     owned: Mutex<Vec<PathBuf>>,
@@ -302,7 +294,6 @@ async fn restore_cancels_only_unsettled_approvals_across_pages_without_running_t
     assert_eq!(tools.calls.load(Ordering::SeqCst), 0);
     agent.close().await.unwrap();
 }
-/// The default profile with `rules` bound in place of its empty host.
 async fn ruled_agent(tools: Arc<RiskTools>, rules: Arc<dyn ReadCommandRules>) -> MinimalHost {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
@@ -317,8 +308,6 @@ async fn ruled_agent(tools: Arc<RiskTools>, rules: Arc<dyn ReadCommandRules>) ->
     defaults::tool_host(&mut builder, tools);
     MinimalHost::start(&builder).await.unwrap()
 }
-/// The same profile with grants, the fixed facts and their `sessionFiles`
-/// source bound.
 async fn granted_agent(
     tools: Arc<RiskTools>,
     grants: Arc<dyn ReadSessionGrants>,
@@ -382,7 +371,6 @@ fn preset(preset: PermissionPreset) -> PermissionPolicy {
         ..PermissionPolicy::default()
     }
 }
-/// Runs `tool:<name>` on main; returns whether its result was an error.
 async fn call(session: &Session, name: &str) -> bool {
     session
         .submit(format!("tool:{name} {{}}"), InputMode::Queue, "main")
@@ -391,7 +379,6 @@ async fn call(session: &Session, name: &str) -> bool {
     session.idle("main").await.unwrap();
     last_result(session, "main").await.is_error == Some(true)
 }
-/// Submits `exec` with `command` on main.
 async fn submit_exec(session: &Session, command: &str) {
     let input = serde_json::json!({ "command": command });
     session
@@ -399,13 +386,11 @@ async fn submit_exec(session: &Session, command: &str) {
         .await
         .unwrap();
 }
-/// Runs `exec` with `command`; returns its result.
 async fn exec(session: &Session, command: &str) -> ToolResult {
     submit_exec(session, command).await;
     session.idle("main").await.unwrap();
     last_result(session, "main").await
 }
-/// Waits for the approval request of a call with `command` on main.
 async fn approval_request(session: &Session, command: &str) -> String {
     loop {
         let found = branch_events(session, "main", ..)
@@ -457,7 +442,6 @@ async fn last_result(session: &Session, branch: &str) -> ToolResult {
         })
         .unwrap()
 }
-/// Decides a call of `name` without input.
 async fn verdict(permission: &Permission, name: &str, risk: Option<&str>) -> &'static str {
     let call = ApprovalCallData {
         name: name.into(),
@@ -473,7 +457,6 @@ async fn verdict(permission: &Permission, name: &str, risk: Option<&str>) -> &'s
         Decision::Deny { .. } => "deny",
     }
 }
-/// Decides a `write` call for `path`.
 async fn decide_write(permission: &Permission, path: &Path) -> Decision {
     let mut input = JsonObject::new();
     input.insert("path".into(), path.to_string_lossy().into_owned().into());
@@ -489,7 +472,6 @@ async fn decide_write(permission: &Permission, path: &Path) -> Decision {
         .await
         .unwrap()
 }
-/// Decides a `write` call for `path`; returns its verdict.
 async fn write_verdict(permission: &Permission, path: &Path) -> &'static str {
     match decide_write(permission, path).await {
         Decision::Allow => "allow",
@@ -497,8 +479,6 @@ async fn write_verdict(permission: &Permission, path: &Path) -> &'static str {
         Decision::Deny { .. } => "deny",
     }
 }
-/// Decides a file-read tool `name` for `path`; `None` omits the path input,
-/// which `grep` and `glob` read as the Session cwd.
 async fn decide_read(permission: &Permission, name: &str, path: Option<&Path>) -> Decision {
     let mut input = JsonObject::new();
     if let Some(path) = path {
@@ -516,7 +496,6 @@ async fn decide_read(permission: &Permission, name: &str, path: Option<&Path>) -
         .await
         .unwrap()
 }
-/// Decides a `read` call for `path`; returns its verdict.
 async fn read_verdict(permission: &Permission, path: &Path) -> &'static str {
     match decide_read(permission, "read", Some(path)).await {
         Decision::Allow => "allow",
@@ -622,8 +601,6 @@ async fn file_write_facts_decide_each_path_by_preset() {
             session.close().await.unwrap();
         }
 
-        // A relative target is resolved against the Session cwd with the
-        // tools' resolver before the facts.
         let session = agent
             .create_session(
                 config_in(&work, preset(PermissionPreset::WorkspaceWrite)),
@@ -648,7 +625,6 @@ async fn file_write_facts_decide_each_path_by_preset() {
         assert_eq!(write_verdict(&permission, Path::new("")).await, "ask");
         session.close().await.unwrap();
 
-        // An explicit tool allow does not bypass a path fact.
         let session = agent
             .create_session(
                 config_in(
@@ -672,7 +648,6 @@ async fn file_write_facts_decide_each_path_by_preset() {
         assert_eq!(write_verdict(&permission, &system).await, "deny");
         session.close().await.unwrap();
 
-        // An unreadable ownership or grants source denies instead of asking.
         files.fail(true);
         let session = agent
             .create_session(
@@ -762,7 +737,6 @@ async fn file_read_facts_decide_each_path_by_preset() {
                     path.display()
                 );
             }
-            // A write grant also permits reads.
             assert_eq!(read_verdict(&permission, &write_granted).await, "allow");
             if policy != PermissionPreset::FullAccess {
                 let approval = session
@@ -793,9 +767,6 @@ async fn file_read_facts_decide_each_path_by_preset() {
             session.close().await.unwrap();
         }
 
-        // A relative read is resolved against the Session cwd with the tools'
-        // resolver before the facts. `grep` and `glob` without a path search
-        // the cwd, which is the workspace.
         let session = agent
             .create_session(
                 config_in(&work, preset(PermissionPreset::WorkspaceWrite)),
@@ -833,8 +804,6 @@ async fn file_read_facts_decide_each_path_by_preset() {
         }
         session.close().await.unwrap();
 
-        // A workspace symlink that points outside does not match the workspace,
-        // and one that points inside does.
         let escape = work.join("escape");
         let into_workspace = root.join("into-workspace");
         std::fs::create_dir_all(&into_workspace).unwrap();
@@ -861,7 +830,6 @@ async fn file_read_facts_decide_each_path_by_preset() {
         );
         session.close().await.unwrap();
 
-        // An explicit tool allow does not bypass a path fact.
         let session = agent
             .create_session(
                 config_in(
@@ -884,7 +852,6 @@ async fn file_read_facts_decide_each_path_by_preset() {
         assert_eq!(read_verdict(&permission, &outside).await, "ask");
         session.close().await.unwrap();
 
-        // An unreadable ownership or grants source denies instead of asking.
         files.fail(true);
         let session = agent
             .create_session(
@@ -960,14 +927,12 @@ async fn a_session_grant_matches_only_the_canonical_target_and_mode() {
         )]));
         assert_eq!(decide_write(&permission, &target).await, Decision::Allow);
 
-        // A read grant cannot authorize a write.
         grants.set(Some(vec![grant(&target, GrantKind::File, GrantMode::Read)]));
         assert!(matches!(
             decide_write(&permission, &target).await,
             Decision::Ask { .. }
         ));
 
-        // A directory grant covers children but not a `..` escape.
         grants.set(Some(vec![grant(
             &granted,
             GrantKind::Dir,
@@ -986,9 +951,6 @@ async fn a_session_grant_matches_only_the_canonical_target_and_mode() {
         {
             use std::os::unix::fs::symlink;
 
-            // A symlink is matched by its canonical target: a file grant on
-            // the target admits the link, and a directory grant does not
-            // cover a link that resolves outside it.
             let real = granted.join("real.txt");
             let link = granted.join("link.txt");
             std::fs::write(&real, b"real").unwrap();
@@ -1011,8 +973,6 @@ async fn a_session_grant_matches_only_the_canonical_target_and_mode() {
             ));
         }
 
-        // The end-to-end call re-checks through Permission and runs without
-        // an approval prompt.
         grants.set(Some(vec![grant(
             &granted,
             GrantKind::Dir,
@@ -1028,7 +988,6 @@ async fn a_session_grant_matches_only_the_canonical_target_and_mode() {
         assert_eq!(approval_requests(&session).await, 0);
         assert_eq!(tools.calls.load(Ordering::SeqCst), 1);
 
-        // A grant source that cannot be read denies instead of asking.
         grants.set(None);
         assert!(matches!(
             decide_write(&permission, &target).await,
@@ -1475,9 +1434,6 @@ async fn a_policy_denial_settles_a_waiting_call_without_a_user_response() {
     .expect("approval flow completed");
 }
 
-/// Commits an `allow` for every pending approval while `stop/interrupt` is
-/// dispatched, after ToolExecutor cancelled the batch and before the admit
-/// waiting on it runs: the response then finds its request cancelled.
 struct RespondOnStop {
     dispatcher: rutis::host::Key<Dispatcher>,
     approval: rutis::host::Key<Approval>,
@@ -1804,7 +1760,6 @@ async fn unreadable_rules_deny_command_calls_only() {
     .expect("unreadable rules flow completed");
 }
 
-/// No rules; while `hold` is set a read waits for `release`.
 #[derive(Default)]
 struct HeldRules {
     hold: std::sync::atomic::AtomicBool,
@@ -1916,7 +1871,6 @@ async fn a_policy_tightened_during_the_rules_read_decides_the_call() {
     .expect("policy race flow completed");
 }
 
-/// What one advisor a test registers answers (Hooks A.6.1).
 enum Advice {
     Allow,
     Ask(&'static str),
@@ -1924,22 +1878,15 @@ enum Advice {
     None,
     Error,
     Pause,
-    /// Waits for its cancellation token.
     Hold,
-    /// Never answers and never looks at its token, so only Permission
-    /// dropping the call ends it.
     Hang,
 }
 
-/// One advisor a test part registers with the branch's Permission.
 struct TestAdvisor {
     label: &'static str,
     answer: Advice,
-    /// The labels of the advisors asked, in the order they were asked.
     asked: Arc<Mutex<Vec<&'static str>>>,
-    /// The requests the advisors received.
     requests: Arc<Mutex<Vec<ToolAdviceRequest>>>,
-    /// Released when the advisor runs, so a test can act on a pending advice.
     entered: Arc<tokio::sync::Semaphore>,
     cancel: Arc<Mutex<Option<CancellationToken>>>,
     release: Arc<Notify>,
@@ -1982,16 +1929,12 @@ impl AdviseTool for TestAdvisor {
     }
 }
 
-/// The advisors a test part registers, and what a test observes of them.
 #[derive(Default)]
 struct Advised {
-    /// Whether each registration succeeded, in entry order.
     registered: Arc<Mutex<Vec<bool>>>,
-    /// The mounted part's view, which a test disposes to unload it.
     views: Arc<Mutex<Vec<rutis::host::FiberView>>>,
 }
 impl Advised {
-    /// Disposes the mounted part, withdrawing its registrations.
     async fn unload(&self) {
         let view = self
             .views
@@ -2004,7 +1947,6 @@ impl Advised {
     }
 }
 
-/// Registers the entries on apply, as a branch part does.
 struct AdvicePart {
     permission: Key<Permission>,
     entries: Vec<(String, Arc<dyn AdviseTool>)>,
@@ -2032,8 +1974,6 @@ impl DynPlugin for AdvicePart {
     }
 }
 
-/// Mounts [`AdvicePart`] as a child of a branch part, so a test can unload it
-/// on its own.
 struct AdviceOwner {
     mounted: Mutex<Option<AdvicePart>>,
     injects: Vec<TypeKey>,
@@ -2061,8 +2001,6 @@ impl DynPlugin for AdviceOwner {
     }
 }
 
-/// The default profile with `advisors` registered with each branch's
-/// Permission, and `rules` bound in place of its empty host.
 async fn advised_agent(
     tools: Arc<RiskTools>,
     rules: Arc<PermissionRules>,
@@ -2103,8 +2041,6 @@ async fn advised_agent(
     (agent, mounted)
 }
 
-/// Admits a call the test answers no question for; an admission that does not
-/// settle fails the test instead of hanging it.
 async fn admit(
     approval: &Approval,
     call: AdmitCall,
@@ -2116,16 +2052,12 @@ async fn admit(
         .expect("the admission did not settle")
 }
 
-/// Waits for the approval request of a call with `command`; a request that
-/// never comes fails the test instead of hanging it.
 async fn asked_approval(session: &Session, command: &str) -> String {
     tokio::time::timeout(Duration::from_secs(10), approval_request(session, command))
         .await
         .expect("the call asked for no approval")
 }
 
-/// One advisor with its observations and its entry into the test. `asked`
-/// is shared by the advisors of one test, so it holds their order.
 fn advisor(
     label: &'static str,
     answer: Advice,
@@ -2151,8 +2083,6 @@ struct AdvisorHandles {
     cancel: Arc<Mutex<Option<CancellationToken>>>,
     release: Arc<Notify>,
 }
-/// Waits for the advisor to run; a missing call fails the test instead of
-/// hanging it.
 async fn entered(handles: &AdvisorHandles) {
     tokio::time::timeout(Duration::from_secs(10), handles.entered.acquire())
         .await
@@ -2171,7 +2101,6 @@ impl Default for AdvisorHandles {
     }
 }
 
-/// An admission of `exec` with `command`, as ToolExecutor asks for one.
 fn exec_call(command: &str) -> AdmitCall {
     let mut input = JsonObject::new();
     input.insert("command".into(), command.to_owned().into());
@@ -2190,10 +2119,6 @@ fn exec_call(command: &str) -> AdmitCall {
     }
 }
 
-/// A.6.1: the advisors are asked in name order, after Permission's own
-/// decision, and any ask turns its allow into an ask carrying the first
-/// ask's reason. The request carries the call, its source, its risk and
-/// Permission's own decision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advisors_are_asked_in_name_order_and_an_ask_refines_an_allow() {
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -2381,9 +2306,6 @@ async fn a_policy_change_during_advice_does_not_leave_a_stale_question() {
     agent.close().await.unwrap();
 }
 
-/// A.6.1: an allow advice admits a call the preset would have asked about,
-/// with no `approval/request`; Permission's own decision is the ask the
-/// advisor sees.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_allow_advice_admits_a_call_the_preset_would_ask_about() {
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -2427,8 +2349,6 @@ async fn an_allow_advice_admits_a_call_the_preset_would_ask_about() {
     agent.close().await.unwrap();
 }
 
-/// A.6.1: any deny wins over an allow and an ask, and the first deny in name
-/// order is the reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deny_advice_wins_over_an_allow_and_an_ask() {
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -2466,7 +2386,6 @@ async fn a_deny_advice_wins_over_an_allow_and_an_ask() {
     agent.close().await.unwrap();
 }
 
-/// A.6.1: a second advisor of the same name fails; the first one stands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_registration_of_the_same_name_fails() {
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -2494,8 +2413,6 @@ async fn a_second_registration_of_the_same_name_fails() {
     agent.close().await.unwrap();
 }
 
-/// A.6.1: a registration belongs to its part and is withdrawn when it
-/// unloads; without an advisor the preset decides alone again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_registration_is_withdrawn_when_its_part_unloads() {
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -2554,8 +2471,6 @@ async fn a_registration_is_withdrawn_when_its_part_unloads() {
     agent.close().await.unwrap();
 }
 
-/// A.6.1: advice is not asked when the policy already denies, whether the
-/// tool is disallowed or the preset refuses it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advisors_are_not_asked_when_the_policy_denies() {
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -2618,7 +2533,6 @@ async fn advisors_are_not_asked_when_the_policy_denies() {
     agent.close().await.unwrap();
 }
 
-/// A.6.1: a command-rule deny is final too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advisors_are_not_asked_when_a_command_rule_denies() {
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -2665,8 +2579,6 @@ async fn advisors_are_not_asked_when_a_command_rule_denies() {
     agent.close().await.unwrap();
 }
 
-/// A.6.1: Approval's recheck after an answer is a plain decision and asks no
-/// advisor again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advisors_are_not_asked_on_the_recheck_after_an_answer() {
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -2715,8 +2627,6 @@ async fn advisors_are_not_asked_on_the_recheck_after_an_answer() {
     agent.close().await.unwrap();
 }
 
-/// A.6.1: a provider error counts as none: it neither denies nor stops the
-/// other advisors.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_advisor_error_counts_as_none() {
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -2752,8 +2662,6 @@ async fn an_advisor_error_counts_as_none() {
     agent.close().await.unwrap();
 }
 
-/// A.6.1: cancelling the batch drops the admission as cancelled, and the
-/// advisor sees the token it is handed cancelled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_the_batch_fails_the_admission_and_the_advisor_sees_it() {
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -2810,9 +2718,6 @@ async fn cancelling_the_batch_fails_the_admission_and_the_advisor_sees_it() {
     agent.close().await.unwrap();
 }
 
-/// A.6.1: cancelling the batch makes Permission drop an advice that never
-/// answers and never looks at its token, so the admission fails as cancelled
-/// in a bound instead of waiting for the advisor, and no approval is asked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_the_batch_drops_an_advice_that_never_answers() {
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -2860,8 +2765,6 @@ async fn cancelling_the_batch_drops_an_advice_that_never_answers() {
     agent.close().await.unwrap();
 }
 
-/// A.6.1: an advisor withdrawn while its advice is pending has that advice
-/// dropped, counted as none, so Permission decides alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_advisor_withdrawn_while_its_advice_is_pending_counts_as_none() {
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -2918,8 +2821,6 @@ async fn an_advisor_withdrawn_while_its_advice_is_pending_counts_as_none() {
     agent.close().await.unwrap();
 }
 
-/// The rotating `served` source's tool; its answer identifies the
-/// registration that ran, whichever generation offered it.
 struct RotationLookup;
 impl dim_agent_capabilities::tool_registry::ToolHandler for RotationLookup {
     fn execute(
@@ -2932,10 +2833,6 @@ impl dim_agent_capabilities::tool_registry::ToolHandler for RotationLookup {
     }
 }
 
-/// A tool source whose `served` set rotates on the test's flag: generation
-/// `1` binds `lookup` to the MCP identity `server`/`lookup_item`, generation
-/// `2` offers the same tool without metadata — the rotation a server
-/// reconfiguration or a metadata-bearing entry's replacement produces.
 struct MutableServed {
     rotated: Arc<AtomicBool>,
 }
@@ -2969,7 +2866,6 @@ impl dim_agent_capabilities::tool_registry::ToolProvider for MutableServed {
     }
 }
 
-/// Registers the rotating source and hands the test the Session's registry.
 struct RotationServed {
     rotated: Arc<AtomicBool>,
     captured: Arc<Mutex<Option<Arc<dim_agent_capabilities::tool_registry::ToolRegistry>>>>,
@@ -3001,12 +2897,6 @@ impl DynPlugin for RotationServed {
     }
 }
 
-/// The echo model, except the first invocation flips the rotation and
-/// synchronously rebuilds the registry before streaming its answer: the
-/// binding for this request's calls was snapshotted when the request was
-/// prepared, before this invocation, so every admission inside the step runs
-/// against the pre-rotation contribution while the registry itself already
-/// serves the rotated generation.
 struct RotatingModel {
     rotated: Arc<AtomicBool>,
     registry: Arc<Mutex<Option<Arc<dim_agent_capabilities::tool_registry::ToolRegistry>>>>,
@@ -3026,8 +2916,6 @@ impl ModelDriver for RotatingModel {
     }
 }
 
-/// The rotation harness: the echo flow, except the model rotates the
-/// registry mid-step as [`RotatingModel`] describes.
 async fn rotation_agent(
     rotated: Arc<AtomicBool>,
     registry: Arc<Mutex<Option<Arc<dim_agent_capabilities::tool_registry::ToolRegistry>>>>,
@@ -3059,9 +2947,6 @@ async fn rotation_agent(
     MinimalHost::start(&builder).await.unwrap()
 }
 
-/// The policy the rotation tests save: `lookup`'s exact allow is written
-/// against the former opaque spelling the `server`/`lookup_item` identity
-/// minted before the naming scheme changed.
 fn rotation_policy() -> PermissionPolicy {
     PermissionPolicy {
         preset: PermissionPreset::WorkspaceWrite,
@@ -3073,8 +2958,6 @@ fn rotation_policy() -> PermissionPolicy {
     }
 }
 
-/// The deny twin of [`rotation_policy`]: the rule the rotation must not
-/// unbind lives in `disallowed_tools`.
 fn rotation_deny_policy() -> PermissionPolicy {
     PermissionPolicy {
         preset: PermissionPreset::WorkspaceWrite,
@@ -3086,8 +2969,6 @@ fn rotation_deny_policy() -> PermissionPolicy {
     }
 }
 
-/// Waits for any approval request; a request that never comes fails the test
-/// instead of hanging it.
 async fn any_approval(session: &Session) -> String {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {

@@ -26,8 +26,6 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const SKILLS_DIR: &str = ".agents/skills";
 
-/// The catalog advanced to `version`: a root was rescanned or the disabled set
-/// changed. It never carries the view; a listener queries the catalog.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CatalogChanged {
     pub version: CatalogVersion,
@@ -39,46 +37,34 @@ impl Event for CatalogChanged {
         catalog_changes()
     }
 }
-/// The rutis channel of catalog changes, in version order.
 pub fn catalog_changes() -> &'static str {
     "skills/catalog"
 }
 
 struct CatalogState {
     user: Option<Arc<RootSnapshot>>,
-    /// Scanned plugin roots, by plugin id, with the root they were scanned at.
     plugins: BTreeMap<String, (PathBuf, Arc<RootSnapshot>)>,
     projects: HashMap<PathBuf, Arc<RootSnapshot>>,
     settings: Result<SkillSettingsSnapshot, SkillsError>,
     version: CatalogVersion,
 }
 
-/// How a view treats the project root of its `cwd`.
 #[derive(Clone, Copy)]
 enum ProjectRoot {
-    /// Scan it only when the catalog holds no snapshot of it yet.
     Cached,
-    /// Rescan it and announce a snapshot whose content changed.
     Rescan,
 }
 
-/// Process-wide Skill discovery and global enablement.
 pub struct SkillsCatalog {
     user_root: PathBuf,
     settings: Arc<dyn SkillSettings>,
     state: tokio::sync::Mutex<CatalogState>,
-    /// Serializes settings reloads so a later read is never overwritten by
-    /// an earlier one.
     reloading: tokio::sync::Mutex<()>,
-    /// Serializes the scans of the roots with an installation placing or
-    /// removing files, so no view is built from a half-swapped directory.
     operating: tokio::sync::Mutex<()>,
-    /// The owner's context, which announces catalog changes.
     events: Ctx,
     closed: CancellationToken,
 }
 
-/// The private native binding for Skills' own parts and embedding hosts.
 pub fn owner_key() -> Key<SkillsCatalog> {
     Key::named("dim/skills/catalog-owner")
 }
@@ -104,7 +90,6 @@ impl SkillsCatalog {
         }
     }
 
-    /// The project root of `cwd`, unless it is the user root.
     fn project_root(&self, cwd: &Path) -> Option<PathBuf> {
         let root = cwd.join(SKILLS_DIR);
         let same = matches!(
@@ -114,7 +99,6 @@ impl SkillsCatalog {
         (!same).then_some(root)
     }
 
-    /// A root that cannot be read on first use is recorded as an issue.
     async fn first_scan(root: PathBuf, kind: RootKind) -> Arc<RootSnapshot> {
         Arc::new(scan(root, kind).await.unwrap_or_else(|issue| RootSnapshot {
             skills: Vec::new(),
@@ -128,19 +112,12 @@ impl SkillsCatalog {
         self.view(cwd, ProjectRoot::Cached).await
     }
 
-    /// The view a Session takes when it starts: the project root of `cwd` is
-    /// rescanned and replaces the cached snapshot when its content differs, so
-    /// a Skill installed while the process runs is listed by the next Session.
-    /// A root that cannot be read keeps the cached snapshot, or is recorded as
-    /// an issue when there is none; the Session still assembles.
     pub(crate) async fn first_view(&self, cwd: Option<&Path>) -> Result<CatalogView, SkillsError> {
         self.check_open()?;
         let _operating = self.operating.lock().await;
         self.view(cwd, ProjectRoot::Rescan).await
     }
 
-    /// The assembled view; the caller holds the operating lock (or is the
-    /// query that took it).
     async fn view(
         &self,
         cwd: Option<&Path>,
@@ -184,8 +161,6 @@ impl SkillsCatalog {
                             self.advance(&mut state);
                         }
                     }
-                    // A root unreadable now keeps what the process serves; a
-                    // cwd without a snapshot records the issue its first scan does.
                     Err(_) => {
                         if !state.projects.contains_key(root) {
                             let snapshot = Self::first_scan(root.clone(), RootKind::Project).await;
@@ -237,8 +212,6 @@ impl SkillsCatalog {
         })
     }
 
-    /// Advances the version and announces it. Callers hold the state lock, so
-    /// announcements follow version order.
     fn advance(&self, state: &mut CatalogState) -> CatalogVersion {
         state.version += 1;
         let changed = CatalogChanged {
@@ -250,8 +223,6 @@ impl SkillsCatalog {
         state.version
     }
 
-    /// Reads the settings service and stores its snapshot; a changed
-    /// disabled set is a new version. Reloads run one at a time, in order.
     async fn reload_settings(&self) -> Result<(), SkillsError> {
         let _order = self.reloading.lock().await;
         let snapshot = self
@@ -290,7 +261,6 @@ impl SkillsCatalog {
         self.set_enabled_if(id, enabled, cwd, None).await
     }
 
-    /// A conditional toggle keeps the installation lock through the settings commit and readback.
     pub async fn set_enabled_if(
         &self,
         id: &str,
@@ -308,7 +278,6 @@ impl SkillsCatalog {
                 SkillsError::UnknownSkill(id.into())
             });
         }
-        // Ordinary toggles can overlap while awaiting their settings write responses.
         let operating = expected_instance_id.map(|_| operating);
         let settings_error = |error: SkillSettingsError| match error {
             SkillSettingsError::Conflict => SkillsError::SettingsConflict,
@@ -360,10 +329,6 @@ impl SkillsCatalog {
         Ok((entry, view.version))
     }
 
-    /// Registers `root` as the skills root of `plugin`, replacing what the
-    /// plugin registered before, and scans it now. The registration is kept
-    /// in the settings and restored after the catalog reloads. Returns the
-    /// issues of the scan: Skills that do not parse, or an unreadable root.
     pub async fn register_plugin(
         &self,
         plugin: &str,
@@ -384,7 +349,6 @@ impl SkillsCatalog {
         Ok(issues)
     }
 
-    /// Withdraws what `plugin` registered; nothing when it registered nothing.
     pub async fn withdraw_plugin(&self, plugin: &str) -> Result<(), SkillsError> {
         self.check_open()?;
         self.settings
@@ -395,14 +359,11 @@ impl SkillsCatalog {
         self.reload_settings().await
     }
 
-    /// The plugin ids whose skills roots the catalog holds.
     pub async fn plugins(&self) -> Result<Vec<String>, SkillsError> {
         self.query(None).await?;
         Ok(self.state.lock().await.plugins.keys().cloned().collect())
     }
 
-    /// The issues of the skills root `plugin` registered, as the catalog
-    /// holds them now.
     pub async fn plugin_issues(&self, plugin: &str) -> Result<Vec<SkillIssue>, SkillsError> {
         self.query(None).await?;
         Ok(self
@@ -415,7 +376,6 @@ impl SkillsCatalog {
             .unwrap_or_default())
     }
 
-    /// Rescans whole roots; any unreadable root keeps every old snapshot.
     pub async fn refresh(
         &self,
         target: RefreshTarget,
@@ -457,9 +417,6 @@ impl SkillsCatalog {
         Ok((self.advance(&mut state), issues))
     }
 
-    /// The Skills a source tree holds, what installing them as `id` would
-    /// collide with, and what it would hide. Nothing is written. `cwd` adds
-    /// that project root to what it would hide.
     pub async fn preview(
         &self,
         root: &Path,
@@ -536,9 +493,6 @@ impl SkillsCatalog {
         })
     }
 
-    /// Installs `selection` from the acquired tree `root` as `id`, replacing
-    /// only what `replace` names. The files, then the record, then the catalog
-    /// view: a listener never sees an installation the record does not hold.
     pub async fn install(
         &self,
         id: &str,
@@ -677,8 +631,6 @@ impl SkillsCatalog {
         })
     }
 
-    /// Removes the files of installation `id`, then its record. A failed
-    /// deletion keeps the record: it is the only proof of what was installed.
     pub async fn uninstall(
         &self,
         id: &str,
@@ -686,7 +638,6 @@ impl SkillsCatalog {
         self.uninstall_if(id, None).await
     }
 
-    /// Checks the caller's instance under the installation lock before deletion.
     pub async fn uninstall_if(
         &self,
         id: &str,
@@ -707,19 +658,16 @@ impl SkillsCatalog {
         Ok((previous, version))
     }
 
-    /// The installations the user made, by id.
     pub async fn installations(&self) -> Result<BTreeMap<String, SkillInstallation>, SkillsError> {
         self.query(None).await?;
         self.installations_locked().await
     }
 
-    /// One recorded installation.
     pub async fn installation(&self, id: &str) -> Result<Option<SkillInstallation>, SkillsError> {
         self.query(None).await?;
         Ok(self.installations_locked().await?.get(id).cloned())
     }
 
-    /// Reads the current record, for removal or to capture the source of an update.
     pub async fn matching_installation(
         &self,
         id: &str,
@@ -765,8 +713,6 @@ impl SkillsCatalog {
             .clone())
     }
 
-    /// Rescans the user root and advances the version; the caller holds the
-    /// operating lock.
     async fn rescan_user(&self) -> Result<(CatalogVersion, Vec<SkillIssue>), SkillsError> {
         let snapshot = scan(self.user_root.clone(), RootKind::User)
             .await
@@ -778,8 +724,6 @@ impl SkillsCatalog {
     }
 }
 
-/// `<user root>/<id>` without a record: what is there is reported, never
-/// replaced.
 fn unmanaged(id: &str, user_root: &Path, view: &CatalogView) -> SkillsError {
     let owned = format!("user:{id}/");
     let found: Vec<&str> = view
@@ -798,7 +742,6 @@ fn unmanaged(id: &str, user_root: &Path, view: &CatalogView) -> SkillsError {
     ))
 }
 
-/// A scan failure of a root the caller named.
 fn root_error(issue: SkillIssue) -> SkillsError {
     match issue {
         SkillIssue::RootUnreadable { root, reason } => SkillsError::RootUnreadable { root, reason },
@@ -814,7 +757,6 @@ fn write_error(error: SkillSettingsError) -> SkillsError {
     }
 }
 
-/// A non-empty selection of distinct relative paths.
 fn validate_selection(selection: &[SelectedSkill]) -> Result<Vec<SelectedSkill>, SkillsError> {
     if selection.is_empty() {
         return Err(SkillsError::SelectionInvalid("no Skills selected".into()));
@@ -837,8 +779,6 @@ fn validate_selection(selection: &[SelectedSkill]) -> Result<Vec<SelectedSkill>,
     Ok(selection.to_vec())
 }
 
-/// The Skills plugin: `SkillsCatalog` at the process, and the Session and
-/// branch parts it registers ([`super::register_parts`]).
 pub struct SkillsCatalogPlugin {
     platform: Key<HostPlatform>,
     settings: Key<SkillSettingsHost>,
@@ -883,9 +823,6 @@ impl DynPlugin for SkillsCatalogPlugin {
     }
 }
 impl SkillsCatalogPlugin {
-    /// Initializes the catalog in its owner's context. An embedding host may
-    /// publish additional interfaces in the same plugin without an adapter row,
-    /// and registers the parts there too ([`super::register_parts`]).
     pub async fn mount(
         ctx: &Ctx,
         (platform, settings): (Arc<HostPlatform>, Arc<SkillSettingsHost>),
@@ -946,9 +883,6 @@ impl SkillsCatalogPlugin {
     }
 }
 
-/// In-memory `SkillSettings` for tests and embedded hosts without storage. The
-/// catalog is its only writer and reads back its own writes, so it announces
-/// nothing.
 pub struct MemorySkillSettings {
     state: Mutex<SkillSettingsSnapshot>,
 }

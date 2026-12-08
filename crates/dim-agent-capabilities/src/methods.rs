@@ -1,10 +1,3 @@
-//! The Rust binding shared by method contributions (methods contract A.1,
-//! Appendix F): declarations, the handler, wire errors, the call admission
-//! and the method table that both `ManagementMethods` (App Server, process
-//! scope) and `SessionMethods` (Session scope) build on, so the two cannot
-//! diverge. A part registers a namespace with its owner's table; the
-//! registration is withdrawn when the part unloads
-//! ([rutis usage R6](../../../docs/design/rutis-usage.md#r6-contributions-register-with-their-owner)).
 use dim_agent_runtime::{AgentError, Names, Registrations};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -20,8 +13,6 @@ use std::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-/// A JSON-RPC error as the client receives it; `data.appError` is the stable
-/// application code.
 #[derive(Debug, Clone, Serialize)]
 pub struct RpcError {
     pub code: i32,
@@ -33,15 +24,11 @@ pub struct RpcError {
 #[serde(rename_all = "camelCase")]
 pub struct ErrorData {
     pub app_error: String,
-    /// Owner-defined wire fields; must not shadow `appError` or built-in fields.
     #[serde(flatten)]
     pub details: BTreeMap<String, Value>,
-    /// What a refused `daemon.shutdown {ifIdle}` found in use; boxed so a
-    /// wire error stays small.
     #[serde(flatten)]
     pub daemon_busy: Option<Box<DaemonBusy>>,
 }
-/// The counts of a `daemon_busy` refusal.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonBusy {
@@ -64,8 +51,6 @@ impl RpcError {
             }),
         }
     }
-    /// `daemon.shutdown {ifIdle:true}` found the daemon in use: other client
-    /// connections, Sessions with an attached client, and running turns.
     pub fn daemon_busy(connections: usize, attached_sessions: usize, running: usize) -> Self {
         Self {
             code: -32000,
@@ -88,7 +73,6 @@ impl RpcError {
             data: None,
         }
     }
-    /// The server service is reloading; the request did not run and may be retried.
     pub fn reloading() -> Self {
         Self::app(
             -32000,
@@ -96,12 +80,9 @@ impl RpcError {
             "Server service is reloading; retry",
         )
     }
-    /// No owner serves the name.
     pub fn unknown_method() -> Self {
         Self::app(-32601, "unknown_method", "Unknown method")
     }
-    /// An admitted operation was interrupted by an unload; it may already
-    /// have committed.
     pub fn interrupted() -> Self {
         Self::app(
             -32000,
@@ -121,9 +102,6 @@ impl RpcError {
             "Session is closed or does not exist",
         )
     }
-    /// A service error, `{code, message}`, as the client receives it: the
-    /// code is the application code and Rpc chooses the JSON-RPC code
-    /// (plugin contract R3).
     pub fn service(code: &str, message: impl Into<String>) -> Self {
         let wire = match code {
             "invalid_params" => -32602,
@@ -132,7 +110,6 @@ impl RpcError {
         };
         Self::app(wire, code, message)
     }
-    /// The native `AgentError` named by its variant, with its message.
     fn agent(variant: &str, message: String) -> Self {
         match variant {
             "InvalidInput" | "UnknownBranch" => Self::app(-32000, "session_invalid_input", message),
@@ -168,13 +145,10 @@ impl From<AgentError> for RpcError {
 }
 
 impl RpcError {
-    /// The failure of a read before the request could make any change.
     pub fn from_session_read(error: AgentError) -> Self {
         Self::from_agent(error, true)
     }
 
-    /// A failed prerequisite (such as restoration or dispatch) can prevent a
-    /// read. Preserve its public recovery code if it already has one.
     pub fn for_failed_read(self) -> Self {
         if self.code == -32603 && self.data.is_none() {
             Self::session_read_failed()
@@ -188,14 +162,6 @@ impl RpcError {
     }
 
     fn from_agent(error: AgentError, read: bool) -> Self {
-        // A capability's refusal reaches its caller as `Framework` when a
-        // `rutis::Result` wrapped the `AgentError` as `PluginFailed` and a
-        // host boundary read it back as a framework fault. The variant is
-        // still there, in the wrapped source, and it is the caller's only
-        // way to learn that a refusal can be corrected; the RPC mapping is
-        // where it would otherwise be lost. Only `PluginFailed` carrying an
-        // `AgentError` unwraps: every other `Framework` stays a framework
-        // fault, classified at the operation's boundary.
         let error = match &error {
             AgentError::Framework(kind) => match kind.as_ref() {
                 rutis::host::ErrorKind::PluginFailed(source) => source
@@ -206,9 +172,6 @@ impl RpcError {
             },
             _ => error,
         };
-        // A tree refusal is the caller's own to correct, and its code is the
-        // one the tree named (design §20.21): the wire keeps both instead of
-        // reporting a Session operation failure.
         if let AgentError::BranchRefused { refusal, message } = &error {
             return Self::service(refusal.code(), message.clone());
         }
@@ -240,19 +203,15 @@ impl RpcError {
     }
 }
 
-/// Decodes a method's raw params at the wire boundary.
 pub fn params<T: DeserializeOwned>(value: Value) -> Result<T, RpcError> {
     serde_json::from_value(value).map_err(|_| RpcError::invalid("Invalid request parameters"))
 }
 
-/// Encodes a method's reply.
 pub fn reply(value: impl Serialize) -> Result<Value, RpcError> {
     serde_json::to_value(value)
         .map_err(|_| RpcError::wire(-32603, "Method reply serialization failed"))
 }
 
-/// The name grammar of namespaces and methods (A.1): dot-separated segments
-/// `[a-z][a-z0-9_]*`, at most 128 bytes.
 pub fn valid_name(name: &str) -> bool {
     name.len() <= 128
         && name.split('.').all(|part| {
@@ -263,7 +222,6 @@ pub fn valid_name(name: &str) -> bool {
         })
 }
 
-/// Whether `name` equals `namespace` or lies inside it.
 pub fn within(name: &str, namespace: &str) -> bool {
     name == namespace
         || name
@@ -271,8 +229,6 @@ pub fn within(name: &str, namespace: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('.'))
 }
 
-/// One admitted call as its handler receives it (methods contract A.1,
-/// `MethodCall`): the declared name, the raw params and who called.
 #[derive(Clone)]
 pub struct MethodCall {
     pub method: String,
@@ -280,16 +236,11 @@ pub struct MethodCall {
     pub origin: Origin,
 }
 
-/// Who called (methods contract A.1, `origin`): the connection that made the
-/// call, when a client connection did. An in-process call, and a call a test
-/// admits without a connection, has no caller.
 #[derive(Clone, Default)]
 pub struct Origin {
     pub caller: Option<Caller>,
 }
 
-/// Serves one call: `(call, cancellation token, progress)`. The token fires
-/// when the provider's generation or the calling load unloads.
 pub type Handler = Arc<
     dyn Fn(MethodCall, CancellationToken, Progress) -> BoxFuture<'static, Result<Value, RpcError>>
         + Send
@@ -298,12 +249,6 @@ pub type Handler = Arc<
 
 type Sink = Box<dyn Fn(Value) + Send + Sync>;
 
-/// Why a connection-bound notification was not written (methods contract
-/// A.2). `Undeclared` is a name the provider generation did not declare,
-/// `Gone` a connection that has closed or a generation or load that has
-/// unloaded, and `TooLarge` an encoded notification over the frame limit.
-/// An unloaded generation answers `Gone` for every name; while it is loaded,
-/// `Undeclared` is decided before the connection's state, in both bindings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotifyError {
     Undeclared,
@@ -311,7 +256,6 @@ pub enum NotifyError {
     TooLarge,
 }
 impl NotifyError {
-    /// The stable code a foreign caller reads.
     pub fn code(&self) -> &'static str {
         match self {
             Self::Undeclared => "undeclared",
@@ -326,54 +270,33 @@ impl std::fmt::Display for NotifyError {
     }
 }
 
-/// The host side of the connection a call arrived on; Rpc implements it. A
-/// `Caller` holds no strong reference to the connection, so a provider that
-/// keeps one does not keep a closed connection alive.
 pub trait CallerConnection: Send + Sync + 'static {
-    /// The contract's `connectionId`.
     fn id(&self) -> &str;
-    /// The capabilities the calling connection declared at hello.
     fn features(&self) -> &[String] {
         &[]
     }
-    /// Whether [`Self::closed`] has resolved: the same signal, read now.
     fn is_closed(&self) -> bool;
-    /// Writes the notification to this connection only, in order with
-    /// replies and other notices.
     fn notify(
         &self,
         method: &str,
         params: serde_json::Map<String, Value>,
     ) -> Result<(), NotifyError>;
-    /// Resolves once the connection closes or the Rpc load that admitted the
-    /// call unloads.
     fn closed(&self) -> BoxFuture<'static, ()>;
 }
 
-/// The Rust binding of `callChannel` (methods contract A.2): the calling
-/// connection of one admitted call, bound to the notifications the serving
-/// provider generation declared. The provider may keep it after the call
-/// returns.
 #[derive(Clone)]
 pub struct Caller(Arc<CallerInner>);
 
 struct CallerInner {
     connection: Arc<dyn CallerConnection>,
     notifications: Arc<HashSet<String>>,
-    /// The serving generation's stopping signal: after it fires, a
-    /// notification is `Gone`, as it is for the foreign binding, whose
-    /// entries the same unload removes (A.2).
     stopping: CancellationToken,
-    /// The foreign binding's `callId` of the call that produced this caller;
-    /// `None` for a native provider, which never records into [`Callers`].
     call: Option<String>,
 }
 impl Caller {
-    /// The contract's `connectionId`.
     pub fn id(&self) -> &str {
         self.0.connection.id()
     }
-    /// Whether the calling connection declared `feature` at hello.
     pub fn offers(&self, feature: &str) -> bool {
         self.0
             .connection
@@ -381,18 +304,9 @@ impl Caller {
             .iter()
             .any(|offered| offered == feature)
     }
-    /// The foreign binding's `callId` of this call. A part of another
-    /// language sends its notifications with it so they follow its own
-    /// reply, not a later call's.
     pub(crate) fn call_id(&self) -> Option<&str> {
         self.0.call.as_deref()
     }
-    /// Sends a connection-bound notification. A generation that has unloaded
-    /// is `Gone` for every name; while it is loaded, a name it did not
-    /// declare is `Undeclared` and nothing is written, whatever the
-    /// connection's state; a closed connection is `Gone`; an encoded
-    /// notification over the frame limit is `TooLarge` and the connection
-    /// stays open.
     pub fn notify(
         &self,
         method: &str,
@@ -406,68 +320,36 @@ impl Caller {
         }
         self.0.connection.notify(method, params)
     }
-    /// Whether the calling connection has closed or the calling load has
-    /// unloaded; the state [`Self::closed`] resolves to.
     pub fn is_closed(&self) -> bool {
         self.0.connection.is_closed()
     }
-    /// Resolves once the caller's connection closes or the calling load
-    /// unloads (methods contract A.2, `closed`).
     pub fn closed(&self) -> impl Future<Output = ()> + Send + 'static {
         self.0.connection.closed()
     }
 }
 
-/// The client connection a call arrived on, its direct writer, and the
-/// process's caller index: what lets a part of another language name a call
-/// and a connection long after the call returned.
 #[derive(Clone)]
 pub struct CallSite {
-    /// This call's channel: notifications sent before its reply are held.
     pub connection: Arc<dyn CallerConnection>,
-    /// The same connection without this call's hold, for a notification whose
-    /// call has finished.
     pub direct: Arc<dyn CallerConnection>,
     pub callers: Arc<Callers>,
-    /// The calling connection's close signal, cancelled before the index
-    /// forgets the connection: a call admitted in that window records
-    /// nothing.
     pub closed: CancellationToken,
 }
 
-/// One row instance's calls on one connection: the connection's direct
-/// writer and the calls whose replies are not written yet.
 struct ConnectionEntry {
     connection: Arc<dyn CallerConnection>,
     calls: HashMap<String, Weak<dyn CallerConnection>>,
 }
 
-/// The caller index under [`Callers`]' one lock.
 #[derive(Default)]
 struct CallerIndex {
-    /// Per row instance, the notification names its generation declared.
-    /// They outlive the connections that called it, so a name the provider
-    /// did not declare answers `Undeclared` rather than `Gone`.
     declared: HashMap<InstanceId, HashSet<String>>,
-    /// Per row instance and connection id, the connection's direct writer
-    /// and its unfinished calls.
     entries: HashMap<(InstanceId, String), ConnectionEntry>,
 }
 
-/// The calls a row of another language has in flight, by row instance and
-/// connection id (methods contract A.2, foreign `notify`): the process's only
-/// caller index. A native provider keeps its own [`Caller`] and records
-/// nothing here. Entries are removed when the connection closes, when the
-/// admitting Rpc load unloads and when the row's generation unloads; the
-/// instance's declared names are removed with its generation. No write
-/// happens under this index's lock: `notify` looks up and clones the target
-/// connection and lets go of the lock before it encodes or sends anything.
 #[derive(Default)]
 pub struct Callers(Mutex<CallerIndex>);
 
-/// One foreign call's record in [`Callers`]: its entry exists exactly while
-/// its sink holds frames, and [`finish`](Self::finish) removes it after the
-/// reply is written.
 pub struct CallRegistration {
     callers: Arc<Callers>,
     instance: InstanceId,
@@ -475,8 +357,6 @@ pub struct CallRegistration {
     call: String,
 }
 impl CallRegistration {
-    /// The call's reply is written: a later `notify` with its `callId` is
-    /// written directly, and the index no longer holds the call.
     pub fn finish(self) {
         let Self {
             callers,
@@ -492,12 +372,6 @@ impl CallRegistration {
 }
 
 impl Callers {
-    /// Records one foreign call of the provider generation `instance`:
-    /// `connection` holds its frames until the reply, `direct` writes without
-    /// that hold, and `notifications` are the names the serving generation
-    /// declared. A connection that closed before this call reached the index
-    /// gets no entry: the close already removed its entries and will not run
-    /// again. The returned registration removes the call from the index.
     pub fn record(
         self: &Arc<Self>,
         instance: InstanceId,
@@ -534,11 +408,6 @@ impl Callers {
             call: call.to_owned(),
         }
     }
-    /// Writes `method` for the call `call`: through that call while its reply
-    /// is not written, and directly once it is or when the id is not in
-    /// flight. A name the generation did not declare is `Undeclared` before
-    /// the connection is looked at; a connection the generation received no
-    /// call from, or one that closed, is `Gone`.
     pub fn notify(
         &self,
         instance: InstanceId,
@@ -547,8 +416,6 @@ impl Callers {
         method: &str,
         params: serde_json::Map<String, Value>,
     ) -> Result<(), NotifyError> {
-        // Only look up and clone under the lock: encoding a large frame and
-        // taking the sink's lock must not hold the process's index.
         let target = {
             let index = self.0.lock().expect("caller index");
             let Some(declared) = index.declared.get(&instance) else {
@@ -567,8 +434,6 @@ impl Callers {
         };
         target.notify(method, params)
     }
-    /// The connection to await for `closed({connectionId})`; an id the
-    /// generation never received a call from is `Gone`.
     pub fn closed(
         &self,
         instance: InstanceId,
@@ -581,12 +446,9 @@ impl Callers {
             .ok_or(NotifyError::Gone)?;
         Ok(entry.connection.closed())
     }
-    /// The admitting Rpc load unloaded: no call it admitted can be named.
     pub fn clear(&self) {
         *self.0.lock().expect("caller index") = CallerIndex::default();
     }
-    /// `connection` closed: every generation's entries for it are gone. The
-    /// declared names stay until their generation unloads.
     pub fn close_connection(&self, connection: &str) {
         self.0
             .lock()
@@ -594,8 +456,6 @@ impl Callers {
             .entries
             .retain(|(_, id), _| id != connection);
     }
-    /// The row generation `instance` unloaded: its entries and declared names
-    /// are gone.
     pub fn forget_instance(&self, instance: InstanceId) {
         let mut index = self.0.lock().expect("caller index");
         index.declared.remove(&instance);
@@ -607,12 +467,6 @@ impl Callers {
     }
 }
 
-/// The progress channel of one call (methods contract A.2, `progress`): the
-/// provider sends progress data on the call it serves, and the caller's entry
-/// delivers it to the calling connection only, before the call's reply. Data
-/// sent on a method that does not declare `progress`, or once the reply has
-/// been handed over, is dropped. Delivery is best effort: the entry may also
-/// drop progress its connection cannot take, which never affects the reply.
 #[derive(Clone)]
 pub struct Progress(Arc<Mutex<Option<Sink>>>);
 impl Progress {
@@ -621,16 +475,11 @@ impl Progress {
             sink(data);
         }
     }
-    /// Ends the channel. A send in flight completes first, so everything the
-    /// caller received precedes the reply handed over next.
     fn close(&self) {
         self.0.lock().unwrap().take();
     }
 }
 
-/// How the provider replies to an admitted call that an unload interrupts:
-/// `Report` replies `operation_interrupted` at once and settles afterwards;
-/// `Drain` replies with the call's own result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Interruption {
@@ -638,25 +487,19 @@ pub enum Interruption {
     Drain,
 }
 
-/// One declared method. Serialized as the listing entry `{name, mutating}`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MethodDecl {
-    /// Full wire name inside the provider's namespace.
     pub name: String,
     pub mutating: bool,
     #[serde(skip_serializing)]
     pub interruption: Interruption,
-    /// Whether the caller receives the progress the provider sends.
     #[serde(skip_serializing)]
     pub progress: bool,
-    /// The notification names inside the namespace the provider may send on
-    /// this method's caller (A.2). Checked once when the generation is built.
     #[serde(default, skip_serializing)]
     pub notifications: Vec<String>,
 }
 impl MethodDecl {
-    /// A method without progress or notifications.
     pub fn new(name: &str, mutating: bool, interruption: Interruption) -> Self {
         Self {
             name: name.into(),
@@ -668,25 +511,12 @@ impl MethodDecl {
     }
 }
 
-/// The methods one provider generation serves under its namespace, and the
-/// calls it admitted. The generation owns them: its unload interrupts
-/// `Report` calls and waits for every call to settle, so `Drain` calls hold
-/// the unload.
 pub struct MethodProvider {
     declarations: Vec<MethodDecl>,
     handler: Handler,
-    /// The notification names of the whole declaration set: a notification
-    /// belongs to the generation, not to one of its methods, so it is
-    /// declared once.
     notifications: Arc<HashSet<String>>,
-    /// The provider generation's own fiber, which ties it to the row that
-    /// registered it.
     instance: InstanceId,
-    /// Whether the handler belongs to a part of another language: only those
-    /// record their calls in [`Callers`].
     foreign: bool,
-    /// The caller index this generation first recorded into, for the unload
-    /// effect that removes the instance's entries.
     index: Mutex<Option<Arc<Callers>>>,
     gate: Mutex<()>,
     stopping: CancellationToken,
@@ -694,18 +524,6 @@ pub struct MethodProvider {
 }
 
 impl MethodProvider {
-    /// Rejects an invalid namespace or declarations (A.1: grammar, at least
-    /// one method, each unique and inside the namespace; and its declared
-    /// notifications: grammar, inside the namespace, unique across the set
-    /// and never a method's name), then registers the unload effect on
-    /// `ctx`, which waits for every admitted call.
-    ///
-    /// The generation of `ctx` stops admitting and interrupts its calls when
-    /// it is cancelled, the first step of its unload, before any of its
-    /// effects runs. Effects run last in, first out, and a row of another
-    /// language unloads its plugin there in the effect its apply returns,
-    /// which runs before the effects registered during that apply; so its
-    /// accepted calls are told to settle while the plugin still runs.
     pub fn new(
         ctx: &Ctx,
         namespace: &str,
@@ -766,20 +584,6 @@ impl MethodProvider {
         &self.declarations
     }
 
-    /// Admits one call of this generation; a name it does not declare is
-    /// `unknown_method`. Both this provider's unload and the calling load's
-    /// unload (`entry_stopping`) interrupt a `Report` call, which replies at
-    /// once and then settles; a `Drain` call replies with its own result. The
-    /// handler's token fires on either unload. A caller's disconnect cancels
-    /// nothing. `progress` delivers the call's progress to its caller when
-    /// the method declares it; the channel closes before the reply is handed
-    /// over. `site` is the client connection the call arrived on: the handler
-    /// receives its [`Caller`] bound to this generation's declared
-    /// notifications; once this generation unloads, the caller answers
-    /// `Gone`, like the foreign binding's index entry. A provider of another
-    /// language also records the call
-    /// under its `callId`, so a notification follows this call's reply until
-    /// [`Accepted::registration`] ends it.
     pub fn accept(
         &self,
         method: String,
@@ -874,13 +678,9 @@ impl MethodProvider {
     }
 }
 
-/// An admitted call: its reply, and a signal that closes once its operation
-/// has settled, which may follow an interrupted reply.
 pub struct Accepted {
     pub reply: tokio::sync::oneshot::Receiver<Result<Value, RpcError>>,
     pub settled: tokio::sync::oneshot::Receiver<()>,
-    /// The caller-index entry a foreign call holds until its reply is
-    /// written; `None` for a native provider.
     pub registration: Option<CallRegistration>,
 }
 
@@ -898,12 +698,11 @@ enum ForeignReply {
         #[serde(default)]
         value: Value,
     },
-    /// Error data; Rpc maps it to the wire (plugin contract R3).
-    Error { code: String, message: String },
+    Error {
+        code: String,
+        message: String,
+    },
 }
-/// The error a contributed method rethrew, as Rpc maps it: a native
-/// `AgentError` as Rpc maps that error, another error with a `code` as that
-/// service error. `None` for a throw without a code: a binding failure.
 fn rethrown(error: &rutis_bridge::session::Error) -> Option<RpcError> {
     let rutis_bridge::session::Error::Remote { name, message, .. } = error else {
         return None;
@@ -916,15 +715,6 @@ fn rethrown(error: &rutis_bridge::session::Error) -> Option<RpcError> {
     })
 }
 
-/// The handler of a namespace a part of another language registered: `call`
-/// is the part's function, called with the call, a Promise that settles
-/// when the call is cancelled, and a progress callback.
-///
-/// The Promise settles before the row's plugin is unloaded in its runtime
-/// ([`MethodProvider::new`]), so a call that settles on it replies with its
-/// own result. One that is still running when the plugin unloads cannot
-/// reply: it is `operation_interrupted`, and it may already have taken
-/// effect (rutis usage R6).
 pub fn foreign_handler(call: Reference) -> Handler {
     Arc::new(
         move |MethodCall {
@@ -993,31 +783,20 @@ pub fn foreign_handler(call: Reference) -> Handler {
     )
 }
 
-/// Checks a namespace and its declarations before they are registered: the
-/// names an owner keeps to itself, such as the protocol's built-in methods.
 pub type Check = Arc<dyn Fn(&str, &[MethodDecl]) -> Result<(), Error> + Send + Sync>;
 
 struct Entry {
     provider: Arc<MethodProvider>,
 }
 
-/// Who answers a method name in a table.
 pub enum Owner {
-    /// The namespace's current provider.
     Active(Arc<MethodProvider>),
-    /// The namespace was registered and withdrawn; the row that registered it
-    /// last, which tells a reloading part from a failed one.
     Left { row: Option<String> },
-    /// Nothing ever registered a namespace that holds the name.
     None,
 }
 
-/// A table of method namespaces, each registered by the part that serves it
-/// until that part unloads. A name belongs to the longest namespace that
-/// holds it, also while that namespace is between registrations.
 pub struct MethodTable {
     entries: Arc<Registrations<Entry>>,
-    /// Namespaces registered once and withdrawn since, with their last row.
     left: Arc<Mutex<HashMap<String, Option<String>>>>,
     check: Check,
 }
@@ -1031,11 +810,6 @@ impl MethodTable {
         }
     }
 
-    /// Registers `namespace` on behalf of the part that owns `ctx`, until
-    /// that part unloads: its declarations are checked as A.1 requires, a
-    /// namespace registered already fails, and the calls the registration
-    /// admits belong to it (an unload interrupts `report` calls and waits for
-    /// every call).
     pub fn register(
         &self,
         ctx: &Ctx,
@@ -1069,8 +843,6 @@ impl MethodTable {
         Ok(())
     }
 
-    /// The owner of `name`: the longest registered or withdrawn namespace
-    /// that holds it. A name outside the declaration grammar has none.
     pub fn owner(&self, name: &str) -> Owner {
         if !valid_name(name) {
             return Owner::None;
@@ -1099,7 +871,6 @@ impl MethodTable {
         }
     }
 
-    /// The provider of `name` registered now, if any.
     pub fn provider(&self, name: &str) -> Option<Arc<MethodProvider>> {
         match self.owner(name) {
             Owner::Active(provider) => Some(provider),
@@ -1107,13 +878,10 @@ impl MethodTable {
         }
     }
 
-    /// Whether a registered or withdrawn namespace holds `name`.
     pub fn holds(&self, name: &str) -> bool {
         !matches!(self.owner(name), Owner::None)
     }
 
-    /// The methods of the registered namespaces, each under the namespace
-    /// that owns it, by name.
     pub fn listed(&self) -> Vec<MethodDecl> {
         let entries = self.entries.all();
         let mut methods: Vec<MethodDecl> = entries
@@ -1139,8 +907,6 @@ impl MethodTable {
         methods
     }
 
-    /// Registers a namespace for a part of another language: `declarations`
-    /// as data and `call` the part's function.
     fn register_foreign(
         &self,
         ctx: &Ctx,
@@ -1154,8 +920,6 @@ impl MethodTable {
     }
 }
 
-/// `register(namespace, declarations, call)` for other languages: the
-/// registration belongs to the calling row.
 pub struct ForeignMethods(pub Arc<MethodTable>);
 impl HostDispatch for ForeignMethods {
     fn methods(&self) -> Option<serde_json::Value> {
@@ -1202,10 +966,6 @@ impl HostDispatch for ForeignMethods {
     }
 }
 
-/// One declared method as the reservation question reads it: the name, whether
-/// it mutates and the notification names it may send. `interruption` and
-/// `progress` belong to an actual registration, not to the question, so they do
-/// not cross.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReservedMethod {
@@ -1215,7 +975,6 @@ pub struct ReservedMethod {
     pub notifications: Vec<String>,
 }
 
-/// A namespace and the declarations it would register.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReservedMethodsRequest {
@@ -1224,7 +983,6 @@ pub struct ReservedMethodsRequest {
     pub declarations: Vec<ReservedMethod>,
 }
 
-/// What `reservedMethods` fails with: `{code, message}`.
 #[derive(Debug, Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum ReservedMethodsError {
@@ -1232,20 +990,13 @@ pub enum ReservedMethodsError {
     Reserved { message: String },
 }
 
-/// The method names a host keeps from Session namespaces, such as its
-/// protocol's built-ins and roots: a process value the Session's table
-/// consults when a namespace is registered. A host that serves no protocol
-/// names no such value, and its Session tables reserve nothing.
 pub struct ReservedMethods(Check);
 
 impl ReservedMethods {
-    /// Binds the owner's check as the face's operation.
     pub fn new(check: Check) -> Self {
         Self(check)
     }
 
-    /// The check a [`MethodTable`] consults for the Session's own
-    /// registrations.
     pub(crate) fn check_type(&self) -> Check {
         self.0.clone()
     }
@@ -1253,7 +1004,6 @@ impl ReservedMethods {
 
 #[rutis::service]
 impl ReservedMethods {
-    /// Refuses a namespace and declarations the host keeps for itself.
     pub fn check(
         &self,
         request: ReservedMethodsRequest,
@@ -1276,8 +1026,6 @@ impl ReservedMethods {
     }
 }
 
-/// The Session's method table: the namespaces its parts register, which Rpc
-/// dispatches through the Session (methods contract A.1).
 pub struct SessionMethods(pub Arc<MethodTable>);
 impl std::ops::Deref for SessionMethods {
     type Target = MethodTable;
@@ -1286,17 +1034,12 @@ impl std::ops::Deref for SessionMethods {
     }
 }
 
-/// Session part: the Session's method table, at its native key and, for
-/// other languages, at its dispatcher key.
 pub struct SessionMethodsPlugin {
     session: InstanceId,
     table: Key<SessionMethods>,
     reserved: Option<Key<ReservedMethods>>,
 }
 impl SessionMethodsPlugin {
-    /// The table of this copy's Session. When the assembly names
-    /// [`ReservedMethods`] (App Server does, with the names its protocol
-    /// keeps), the table waits for them and refuses what they reserve.
     pub fn part(names: &Names<'_>) -> Result<Box<dyn DynPlugin>, Error> {
         Ok(Box::new(Self {
             session: names.instance(dim_agent_runtime::SESSION_GROUP)?,
@@ -1339,7 +1082,6 @@ impl DynPlugin for SessionMethodsPlugin {
 mod tests {
     use super::*;
 
-    /// A connection stand-in that records which handle wrote a notification.
     struct Channel {
         id: &'static str,
         tag: &'static str,
@@ -1382,9 +1124,6 @@ mod tests {
         HashSet::from(["notes.changed".to_owned()])
     }
 
-    /// F2: the index holds a connection entry only until the connection
-    /// closes or the row unloads, and a call entry only until its reply is
-    /// written. A finished call's id writes directly.
     #[tokio::test]
     async fn the_index_forgets_finished_calls_closed_connections_and_unloaded_rows() {
         let first = Ctx::root().unwrap();
@@ -1443,8 +1182,6 @@ mod tests {
             ),
             Err(NotifyError::Undeclared)
         );
-        // The reply is written: the call entry is gone and later ids write
-        // directly.
         registration.finish();
         callers
             .notify(
@@ -1459,8 +1196,6 @@ mod tests {
             writes.lock().unwrap().last().unwrap(),
             "direct:notes.changed"
         );
-        // Closing one connection leaves another row's entries; unloading the
-        // row removes its own.
         let other = channel("second", "held", &writes);
         callers.record(
             second.instance(),
@@ -1473,9 +1208,6 @@ mod tests {
         assert_eq!(callers.count(), 2);
         callers.close_connection("first");
         assert_eq!(callers.count(), 1);
-        // A closed connection answers a name the generation declared `Gone`,
-        // and an undeclared name `Undeclared`: the provider's error comes
-        // first in both bindings (A.2).
         assert_eq!(
             callers.notify(
                 first.instance(),
@@ -1498,8 +1230,6 @@ mod tests {
         );
         callers.forget_instance(second.instance());
         assert_eq!(callers.count(), 0);
-        // The generation that unloaded declared nothing any more: its names
-        // are `Gone`, as they are for a native caller after the same unload.
         assert_eq!(
             callers.notify(
                 second.instance(),
@@ -1514,9 +1244,6 @@ mod tests {
         second.shutdown().await.unwrap();
     }
 
-    /// F6: a call admitted as its connection closes records no entry, so the
-    /// index keeps nothing for a connection that will never see `finish` run
-    /// against it again.
     #[tokio::test]
     async fn a_call_recorded_after_its_connection_closed_leaves_no_entry() {
         let root = Ctx::root().unwrap();

@@ -1,7 +1,3 @@
-//! The execution switches the host applies at process start. The storage is a
-//! Settings source owned by the App Server, which serves it as
-//! `executionSettings`; this module holds the value and the `executionSettings`
-//! data face, and has no settings or file dependency.
 use crate::host::{CancelledFn, HostError, HostFuture, read_until_cancelled};
 use dim_agent_runtime::PublicService;
 use rutis::host::BoxFuture;
@@ -12,8 +8,6 @@ pub const SOURCE: &str = "execution";
 
 pub mod prompt;
 
-/// The switches the host applies at process start: the `execution` settings
-/// document, and the `read` reply of `executionSettings`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Switches {
@@ -21,7 +15,6 @@ pub struct Switches {
     pub network: bool,
 }
 
-/// What `executionSettings` fails with: `{code, message}`.
 #[derive(Debug, serde::Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum ExecutionSettingsError {
@@ -40,14 +33,10 @@ impl From<HostError> for ExecutionSettingsError {
     }
 }
 
-/// Host implementation behind [`ExecutionSettings`]: reads the switches in
-/// force now.
 pub trait ExecutionSettingsRead: Send + Sync + 'static {
     fn read(&self, cancel: CancellationToken) -> HostFuture<'_, Switches>;
 }
 
-/// The `executionSettings` data face: both Rust capabilities and plugins of
-/// other languages read the switches through this face.
 pub struct ExecutionSettings(Arc<dyn ExecutionSettingsRead>);
 
 impl ExecutionSettings {
@@ -55,8 +44,6 @@ impl ExecutionSettings {
         Self(read)
     }
 
-    /// The read an assembly with no stored source serves: the switches it was
-    /// built with, such as an evaluation or the architecture graph (ADR 011 D1).
     pub fn fixed(switches: Switches) -> Self {
         struct Fixed(Switches);
         impl ExecutionSettingsRead for Fixed {
@@ -68,8 +55,6 @@ impl ExecutionSettings {
         Self(Arc::new(Fixed(switches)))
     }
 
-    /// A read an assembly supplies as a closure: `fixed` covers the constant
-    /// case, and this covers a fixture that must fail or wait.
     pub fn from_read<F>(read: F) -> Self
     where
         F: Fn(
@@ -103,8 +88,6 @@ impl PublicService for ExecutionSettings {}
 
 #[rutis::service(name = "executionSettings")]
 impl ExecutionSettings {
-    /// The switches in force now; a read that cannot produce the document
-    /// fails process preparation rather than running unsandboxed.
     pub async fn read(
         &self,
         cancelled: CancelledFn,

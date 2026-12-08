@@ -1,9 +1,3 @@
-//! The Session's tools: the fixed table of host tools from
-//! `SessionConfig.tools`, the tools parts register and the dynamic sets of
-//! the tool sources parts register, see
-//! `docs/architecture/rust-agent/plugins/ToolRegistry.md`. A part in any
-//! language registers a tool here; a registration is withdrawn when its part
-//! unloads ([rutis usage R6](../../../docs/design/rutis-usage.md#r6-contributions-register-with-their-owner)).
 use crate::host::*;
 use dim_agent_runtime::{
     AgentError, Names, Registration, Registrations, SessionConfig, SessionLifecycle, SessionScope,
@@ -22,11 +16,8 @@ use std::{
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-/// A provider updated its sets; emitted under its Session's
-/// [`tool_provider_changes`] name.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ToolProviderChanged {
-    /// The Session's [`tool_provider_changes`] name; picks the name only.
     #[serde(skip)]
     pub name: String,
 }
@@ -38,26 +29,16 @@ impl Event for ToolProviderChanged {
     }
 }
 
-/// The private name a Session's tool providers announce changes under. The
-/// bus is flat, so the name carries the Session instance; callers use this
-/// constructor rather than spelling the name.
 pub fn tool_provider_changes(session: InstanceId) -> String {
     format!("dim/tools/{session}/provider-changed")
 }
 
-/// Whether a call may run beside the other calls of its batch.
-///
-/// The class decides execution order only: a `Concurrent` call shares its
-/// step with the calls around it, and an `Exclusive` call runs alone, after
-/// every call of an earlier step settled. It never grants permission, and it
-/// never reaches a model request or a persisted declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolConcurrency {
     Concurrent,
     Exclusive,
 }
 
-/// Tracks when the Timeline publishes the batch that owns a tool call.
 #[derive(Clone, Default)]
 pub struct ToolCallPublication(watch::Sender<Option<BatchPosition>>);
 
@@ -83,7 +64,6 @@ impl ToolCallPublication {
             .is_some_and(|batch| batch.timeline.publication_state().published >= batch.sequence)
     }
 
-    /// Resolves at this batch's publication, or returns false if its Timeline closes first.
     pub async fn published(&self) -> bool {
         let mut assigned = self.0.subscribe();
         let batch = match assigned.wait_for(Option::is_some).await {
@@ -94,23 +74,15 @@ impl ToolCallPublication {
     }
 }
 
-/// The connection that supplied one temporary MCP binding, shared by the
-/// binding and every tool and approval it published. Ownership is read
-/// relative to a receiving connection, so the binding records the connection
-/// and resolves later; a live connection is never replaced.
 #[derive(Clone, Default)]
 pub struct McpBindingOwner(Arc<Mutex<Option<crate::methods::Caller>>>);
 impl McpBindingOwner {
-    /// Records `caller`: when none is recorded, or the recorded connection has
-    /// closed. A live recorded connection keeps the binding.
     pub fn adopt(&self, caller: &crate::methods::Caller) {
         let mut owner = self.0.lock().unwrap();
         if owner.as_ref().is_none_or(|caller| caller.is_closed()) {
             *owner = Some(caller.clone());
         }
     }
-    /// Who supplied the binding, as `recipient` reads it: the recorded
-    /// connection itself, another live connection, or nobody known.
     pub fn resolve(&self, recipient: &str) -> McpToolOwner {
         let owner = self.0.lock().unwrap();
         match owner.as_ref() {
@@ -122,8 +94,6 @@ impl McpBindingOwner {
     }
 }
 
-/// What an MCP handler was published from: its public origin and, for a
-/// temporary binding, the connection that supplied it.
 #[derive(Clone)]
 pub struct McpToolProvenance {
     pub origin: McpToolOrigin,
@@ -131,51 +101,24 @@ pub struct McpToolProvenance {
 }
 
 pub trait ToolHandler: Send + Sync + 'static {
-    /// Resolve a filesystem write's target without effects before admission.
     fn resolve_write(&self, call: ToolCall, _: CancellationToken) -> HostFuture<'_, ToolCall> {
         Box::pin(async move { Ok(call) })
     }
-    /// The risk Approval admits this call under; `None` admits it under the
-    /// definition's risk.
     fn risk(&self, _: &ToolCall) -> Option<&'static str> {
         None
     }
-    /// The MCP entry this handler was published from; `None` for every other
-    /// tool. The host that mints an MCP handler injects it; a handler a part
-    /// registers cannot claim one.
     fn mcp_origin(&self) -> Option<McpToolOrigin> {
         None
     }
-    /// The connection that supplied this handler's temporary MCP binding;
-    /// `None` for every other tool. Read where an approval is projected to a
-    /// receiving connection, never persisted.
     fn mcp_owner(&self) -> Option<McpBindingOwner> {
         None
     }
-    /// Whether this call may run beside other calls of its batch.
-    ///
-    /// The default is [`ToolConcurrency::Exclusive`]: a handler that says
-    /// nothing keeps the order the model wrote it in, which is what a call
-    /// whose effects nobody declared needs.
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
         ToolConcurrency::Exclusive
     }
-    /// Takes whatever a client must be able to reach once the call is
-    /// published, before Loop publishes it. The default takes nothing: a
-    /// handler whose effects begin at [`Self::execute`] needs no claim.
-    ///
-    /// ToolBinding holds the claim with the request's tool snapshot, so a path
-    /// that never dispatches releases it by drop. [`ToolClaim::dispatch`]
-    /// receives the call as resolved and approved.
-    ///
-    /// A call is claimed once: Loop claims each call of a batch once, before it
-    /// appends `step/tool-call`. ToolBinding keeps one guard per call id, so a
-    /// second claim that returns a guard replaces the first rather than adding
-    /// one; a claim that returns `None` leaves the first in place.
     fn claim(&self, _: &ToolCall, _: &ToolExecutionContext) -> Option<Box<dyn ToolClaim>> {
         None
     }
-    /// Claims a call before append with a receipt for its batch's publication.
     fn claim_in_batch(
         &self,
         call: &ToolCall,
@@ -184,8 +127,6 @@ pub trait ToolHandler: Send + Sync + 'static {
     ) -> Option<Box<dyn ToolClaim>> {
         self.claim(call, context)
     }
-    /// Executes an unclaimed call. A nested batch can still be publishing when
-    /// it reaches execution; a dispatched top-level batch is already published.
     fn execute_in_batch(
         &self,
         call: ToolCall,
@@ -203,13 +144,7 @@ pub trait ToolHandler: Send + Sync + 'static {
     ) -> HostFuture<'_, ToolResult>;
 }
 
-/// What a handler registered for one call before it was published.
-///
-/// Dropping it releases the registration, which is how every path between the
-/// claim and dispatch ends.
 pub trait ToolClaim: Send + Sync {
-    /// Runs `call` as resolved and approved, keeping the registration until it
-    /// settles or the cancel token fires.
     fn dispatch(
         self: Box<Self>,
         call: ToolCall,
@@ -217,33 +152,21 @@ pub trait ToolClaim: Send + Sync {
         cancel: CancellationToken,
     ) -> HostFuture<'static, ToolResult>;
 }
-/// A tool and its handler: a host tool, or one a part registers with
-/// [`ToolRegistry::register`].
 pub struct ToolContribution {
     pub definition: ToolDefinition,
     pub handler: Arc<dyn ToolHandler>,
 }
 
-/// After replacing its sets, a provider emits `ToolProviderChanged` under
-/// [`tool_provider_changes`] for its Session instance, from its own context.
 pub trait ToolProvider: Send + Sync + 'static {
-    /// Every complete set this provider currently offers, one per key.
     fn sets(&self) -> Vec<Arc<ToolSourceSet>>;
 }
 
-/// One complete version of a source's tools. The handlers are bound to this
-/// version's resources, which live as long as the set.
 pub struct ToolSourceSet {
-    /// `<registered name>` or `<registered name>:<instance>`.
     pub key: String,
-    /// Never reused for this key, also across registry instances and
-    /// processes: a version persisted in `tool_sources` names one set.
     pub version: String,
     pub tools: Vec<Arc<ToolContribution>>,
 }
 
-/// Read-only view of the source statuses for hosts; unlike `ToolRegistry`
-/// it exposes no handler, so a Session handle may obtain it.
 pub struct ToolSourcesView {
     state: watch::Receiver<ToolSourcesState>,
     generation: CancellationToken,
@@ -317,7 +240,6 @@ impl HostDispatch for ToolSourcesView {
     }
 }
 
-/// What the registry did with each source key, for management views.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolSourcesState(pub BTreeMap<String, ToolSourceStatus>);
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -334,50 +256,29 @@ pub struct ToolSourceRejection {
 #[derive(Default)]
 struct Sources {
     current: BTreeMap<String, Arc<ToolSourceSet>>,
-    /// Replaced versions, reachable while someone still holds them.
     replaced: HashMap<(String, String), Weak<ToolSourceSet>>,
-    /// Every version ever held, so none is adopted twice.
     held: HashSet<(String, String)>,
 }
 
-/// The source of registered tools; its keys are `#contributed:<tool>`.
-/// It starts with `#`, which no source name may contain, so it never meets a
-/// source's key.
 const CONTRIBUTED: &str = "#contributed";
 
-/// The set a registered tool is offered as: one per registration, so a
-/// request keeps the generation its prefix adopted. Each version is a new
-/// UUID, so a restored prefix never names a later generation.
 struct Offered {
     registration: Arc<Registration<Arc<ToolContribution>>>,
     set: Arc<ToolSourceSet>,
 }
 
 pub struct ToolRegistry {
-    /// Every host tool, in the host's order; a part cannot register one of
-    /// these names.
     host: Vec<Arc<ToolContribution>>,
-    /// `SessionConfig.tools`, the Session's mount list: the host and
-    /// registered tools it declares, in this order. `None` declares every
-    /// host tool and every registered tool.
     configured: Option<Vec<String>>,
-    /// Names removed even when the mount list is absent or names them.
     excluded: HashSet<String>,
     tools: Arc<Registrations<Arc<ToolContribution>>>,
     providers: Arc<Registrations<Arc<dyn ToolProvider>>>,
-    /// The set each registered tool is offered as.
     offered: Mutex<HashMap<String, Offered>>,
-    /// Configured names nothing has registered, reported once each.
     missing: Mutex<HashSet<String>>,
-    /// The operator's chosen mode; the effective one may fall back to
-    /// `normal` when its entry tool is not mounted.
     mode: Mutex<ToolMode>,
-    /// Serializes the record write and the live replacement of an update.
     mode_update: tokio::sync::Mutex<()>,
     session_id: String,
     config: Arc<SessionConfig>,
-    /// Serializes refreshes from read to commit, so an earlier read never
-    /// overwrites a later one.
     refreshing: Mutex<()>,
     sources: Mutex<Sources>,
     state: watch::Sender<ToolSourcesState>,
@@ -385,8 +286,6 @@ pub struct ToolRegistry {
 
 #[cfg(test)]
 impl ToolRegistry {
-    /// An empty registry, so a unit test of a consumer of its identity views
-    /// runs without a Session. Test builds only.
     pub(crate) fn empty_for_test() -> Self {
         Self {
             host: Vec::new(),
@@ -407,13 +306,6 @@ impl ToolRegistry {
     }
 }
 impl ToolRegistry {
-    /// Registers `tool` under its name on behalf of the part that owns
-    /// `ctx`, until that part unloads. It is offered from the next read when
-    /// the Session has no mount list or its list names it (#364); Permission
-    /// still admits each call. The name must follow the tool name grammar,
-    /// and neither a host tool nor another registration may have it. A
-    /// declaration may not declare the MCP identity fields: the host's MCP
-    /// session writes those on the tools it contributes.
     pub fn register(&self, ctx: &Ctx, tool: ToolContribution) -> Result<(), Error> {
         let name = tool.definition.name.clone();
         if !valid_tool_name(&name) {
@@ -439,10 +331,6 @@ impl ToolRegistry {
         }
         self.tools.register(ctx, name, Arc::new(tool)).map(|_| ())
     }
-    /// Registers a dynamic tool source under `name` on behalf of the part
-    /// that owns `ctx`, until that part unloads. Its keys are `<name>` or
-    /// `<name>:<instance>`; the name follows the tool name grammar, so they
-    /// never meet the registry's own `#contributed:<tool>` keys.
     pub fn register_source(
         &self,
         ctx: &Ctx,
@@ -457,10 +345,6 @@ impl ToolRegistry {
         }
         self.providers.register(ctx, name, source).map(|_| ())
     }
-    /// Every declaration, after taking in what is registered now (a
-    /// request's read, as `snapshot`): the mounted host and registered tools
-    /// (in mount list order, or the host's tools then the registered ones by
-    /// name), then other source tools by key, in set order.
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         self.snapshot().0
     }
@@ -504,7 +388,6 @@ impl ToolRegistry {
             .map(|tool| tool.definition.clone())
             .collect()
     }
-    /// Whether the Session mounts `name`.
     fn mounts(&self, name: &str) -> bool {
         !self.excluded.contains(name)
             && self
@@ -515,15 +398,12 @@ impl ToolRegistry {
     fn is_host(&self, name: &str) -> bool {
         self.host.iter().any(|tool| tool.definition.name == name)
     }
-    /// Declarations and the source sets they were built from, read together,
-    /// after taking in what is registered now.
     pub fn snapshot(&self) -> (Vec<ToolDefinition>, Vec<Arc<ToolSourceSet>>) {
         self.refresh();
         let sources = self.sources.lock().unwrap();
         let sets: Vec<_> = sources.current.values().cloned().collect();
         (self.declared(&sources), sets)
     }
-    /// The mounted host tool of this name.
     pub fn fixed(&self, name: &str) -> Option<Arc<ToolContribution>> {
         if !self.mounts(name) {
             return None;
@@ -533,7 +413,6 @@ impl ToolRegistry {
             .find(|tool| tool.definition.name == name)
             .cloned()
     }
-    /// The current version of a registered tool.
     pub fn contributed(&self, name: &str) -> Option<Arc<ToolContribution>> {
         if self.excluded.contains(name) {
             return None;
@@ -542,10 +421,6 @@ impl ToolRegistry {
         let set = sources.current.get(&format!("{CONTRIBUTED}:{name}"))?;
         set.tools.first().cloned()
     }
-    /// The declaration named `name` and every `(source key, tool name)` that
-    /// currently holds its MCP identity, after taking in what is registered
-    /// now: the ownership a branch decides by. A tool without an MCP identity
-    /// yields no owners and no alias.
     pub(crate) fn owners_of(&self, name: &str) -> Option<(ToolDefinition, Vec<(String, String)>)> {
         self.refresh();
         let sources = self.sources.lock().unwrap();
@@ -570,7 +445,6 @@ impl ToolRegistry {
             .unwrap_or_default();
         Some((definition, owners))
     }
-    /// The source set currently offering `name`, when one does.
     pub(crate) fn source_of(&self, name: &str) -> Option<String> {
         self.sources
             .lock()
@@ -580,7 +454,6 @@ impl ToolRegistry {
             .find(|set| set.tools.iter().any(|tool| tool.definition.name == name))
             .map(|set| set.key.clone())
     }
-    /// The current sets, by key.
     pub fn sources(&self) -> Vec<Arc<ToolSourceSet>> {
         self.sources
             .lock()
@@ -590,7 +463,6 @@ impl ToolRegistry {
             .cloned()
             .collect()
     }
-    /// The mode in force if `mode` were chosen now.
     pub fn effective_of_mode(&self, mode: ToolMode) -> ToolMode {
         let declared = self.snapshot().0;
         match mode.entry_tool() {
@@ -598,19 +470,13 @@ impl ToolRegistry {
             _ => ToolMode::Normal,
         }
     }
-    /// The operator's chosen mode.
     pub fn tool_mode(&self) -> ToolMode {
         *self.mode.lock().unwrap()
     }
-    /// The mode in force: the chosen one, or `normal` when its entry tool is
-    /// not mounted.
     pub fn effective_tool_mode(&self) -> ToolMode {
         let declared = self.snapshot().0;
         self.effective_of(&declared)
     }
-    /// The effective mode from the current sets, without reading providers:
-    /// for callers on the input or prompt path that must not wait on a
-    /// source read.
     pub fn effective_tool_mode_now(&self) -> ToolMode {
         let sources = self.sources.lock().unwrap();
         let declared = self.declared(&sources);
@@ -623,27 +489,20 @@ impl ToolRegistry {
             _ => ToolMode::Normal,
         }
     }
-    /// Holds the update gate across the record write and the live change.
     pub async fn lock_mode(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.mode_update.lock().await
     }
-    /// Replaces the live mode. It does not re-adopt a tool set: the next
-    /// request projects the same callable set under the new mode.
     pub fn set_tool_mode(&self, mode: ToolMode) {
         *self.mode.lock().unwrap() = mode;
     }
-    /// The declarations the model request carries: the callable set projected
-    /// by the effective mode.
     pub fn visible_definitions(&self) -> Vec<ToolDefinition> {
         let declared = self.snapshot().0;
         project(self.effective_of(&declared), &declared).0
     }
-    /// The tool names a Code Mode program may call; empty in the other modes.
     pub fn delegated_definitions(&self) -> Vec<ToolDefinition> {
         let declared = self.snapshot().0;
         project(self.tool_mode(), &declared).1
     }
-    /// The current or a still-held replaced version of a key.
     pub fn source(&self, key: &str, version: &str) -> Option<Arc<ToolSourceSet>> {
         let sources = self.sources.lock().unwrap();
         match sources.current.get(key) {
@@ -658,9 +517,6 @@ impl ToolRegistry {
         self.state.subscribe()
     }
 
-    /// The registered tool sets offered now: one per mounted registration.
-    /// A name the mount list gives that is neither a host tool nor
-    /// registered is reported once, and offered once something registers it.
     fn contributed_sets(&self) -> Vec<Arc<ToolSourceSet>> {
         let registered: Vec<_> = self
             .tools
@@ -711,10 +567,6 @@ impl ToolRegistry {
             .collect()
     }
 
-    /// Applies what is registered now: each changed key is validated as a
-    /// whole and replaced atomically; a missing key is withdrawn. Every
-    /// source is read on any change, so a set rejected for a name another
-    /// source held is retried once that name is free.
     fn refresh(&self) {
         let _serial = self.refreshing.lock().unwrap();
         let registered: HashSet<String> = self
@@ -817,10 +669,6 @@ impl ToolRegistry {
         });
     }
 
-    /// A host tool's name and a registered tool's name are offered only by
-    /// their own owner, never by another source. A name the mount list names
-    /// may come from a source: the list filters host and registered tools,
-    /// and each source decides its own visibility.
     fn validate(
         &self,
         name: &str,
@@ -863,9 +711,6 @@ impl ToolRegistry {
         Ok(())
     }
 
-    /// Registers a tool of another language: `declaration` is its
-    /// definition and `execute` the caller's function, called with the call
-    /// and a Promise that settles when the call is cancelled.
     fn register_foreign(
         &self,
         ctx: &Ctx,
@@ -890,10 +735,6 @@ impl ToolRegistry {
     }
 }
 
-/// The ordering class a foreign registration asked for. It is a registration
-/// option rather than a declaration field: the class is a property of the
-/// bound handler, and `ToolDefinition` is persisted in the adopted
-/// configuration, so a key there would change a stored shape.
 fn foreign_concurrency(options: Option<serde_json::Value>) -> Result<ToolConcurrency, Error> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -918,8 +759,6 @@ fn invalid(message: String) -> Error {
     AgentError::InvalidInput(message).into()
 }
 
-/// Parses a foreign tool's declaration, naming the tool and the offending
-/// schema path when it is refused.
 fn foreign_definition(declaration: serde_json::Value) -> Result<ToolDefinition, Error> {
     let tool = declaration
         .get("name")
@@ -937,8 +776,6 @@ fn foreign_definition(declaration: serde_json::Value) -> Result<ToolDefinition, 
     Ok(definition)
 }
 
-/// Whether a source key is a registered tool's. Like a host tool, it is
-/// declared by a configuration without a tool part through `bind_current`.
 pub fn is_contributed(key: &str) -> bool {
     owns(CONTRIBUTED, key)
 }
@@ -950,25 +787,17 @@ fn owns(name: &str, key: &str) -> bool {
             .is_some_and(|rest| rest.starts_with(':'))
 }
 
-/// Whether `key` names `server` as a configured entry or as a temporary
-/// binding: `mcp:<server>`, or `temporary_mcp_<uuid simple>:<server>` when
-/// `server` is that binding's full id. The key must name the source outright;
-/// nothing is inferred from the server id's prefix alone.
 pub(crate) fn source_key_matches(key: &str, server: &str) -> bool {
     key == format!("mcp:{server}")
         || temporary_source_key(server).is_some_and(|expected| key == expected)
 }
 
-/// The source key a temporary binding whose server id is `server` publishes.
 fn temporary_source_key(server: &str) -> Option<String> {
     let (uuid, _) = server.strip_prefix("temporary:")?.split_once(':')?;
     let id = uuid::Uuid::parse_str(uuid).ok()?;
     Some(format!("temporary_mcp_{}:{}", id.simple(), server))
 }
 
-/// The readable name the declaration of `server` on the source `key` carries
-/// now, exactly as the registering source mints it: a configured entry mints
-/// its own id, a temporary binding its server name.
 pub(crate) fn minted_for_source(key: &str, server: &str, original: &str) -> Option<String> {
     if key == format!("mcp:{server}") {
         return Some(crate::mcp_names::mint(server, server, original));
@@ -1002,10 +831,6 @@ impl ToolHandler for HostTool {
     }
 }
 
-/// A tool of another language: `execute` is the function its row
-/// registered, and `generation` that row's generation. Once the row starts
-/// unloading, a call is not made, and a call in flight is cut short, as it
-/// may already have taken effect.
 struct ForeignTool {
     execute: Reference,
     generation: CancellationToken,
@@ -1062,8 +887,6 @@ impl ToolHandler for ForeignTool {
     }
 }
 
-/// `toolRegistry` for other languages: `register(declaration, execute,
-/// options?)` registers a tool for as long as the calling row is loaded.
 struct ForeignRegistry(Arc<ToolRegistry>);
 impl HostDispatch for ForeignRegistry {
     fn methods(&self) -> Option<serde_json::Value> {
@@ -1118,9 +941,6 @@ impl HostDispatch for ForeignRegistry {
     }
 }
 
-/// Whether `name` is declared under `mode` (§2): `normal` hides both entry
-/// tools, `codemode` declares only its entry and `skill`, and `shell`
-/// declares only its entry and the dialogue tools.
 fn visible_under(mode: ToolMode, name: &str) -> bool {
     match mode {
         ToolMode::Normal => !matches!(name, "codemode" | "execute"),
@@ -1129,9 +949,6 @@ fn visible_under(mode: ToolMode, name: &str) -> bool {
     }
 }
 
-/// Projects `declared` under `mode`: the request's `visible` declarations and
-/// the child `delegated` set. A mode whose entry tool is not in `declared`
-/// runs `normal`.
 pub(crate) fn project(
     mode: ToolMode,
     declared: &[ToolDefinition],

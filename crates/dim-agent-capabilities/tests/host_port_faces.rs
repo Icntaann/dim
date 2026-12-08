@@ -1,9 +1,3 @@
-//! The process and Session read faces whose owner is a Settings source,
-//! toolchain list or model catalogue. Request-object ports take `{}` while
-//! generated read faces (`executionSettings`, `promptSettings`,
-//! `permissionRules`) take a cancellation callback. These tests pin binding and
-//! wire parity, error codes, and caller cancellation
-//! ([service faces §4.10](../../../docs/design/service-faces.md#410-宿主读取端口与-provider-选择)).
 use dim_agent_capabilities::execution_settings::ExecutionSettingsError;
 use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin};
 use dim_agent_capabilities::host::{
@@ -25,14 +19,11 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// The face `name` is provided under, as a caller of another language reads
-/// it.
 fn face(root: &Ctx, name: &str) -> Arc<dyn HostDispatch> {
     root.get_at::<dyn HostDispatch>(&host_key(name))
         .unwrap_or_else(|| panic!("{name} is a data face"))
 }
 
-/// One call of `port`'s face with its request object, waiting for its result.
 async fn call(port: &Arc<dyn HostDispatch>, method: &str, request: Value) -> Result<Value, Error> {
     match port.invoke(method, RpcValue::List(vec![request.into()]))? {
         RpcValue::Reference(reply) if reply.is_future() => Ok(reply.wait_async().await?.json()?),
@@ -40,7 +31,6 @@ async fn call(port: &Arc<dyn HostDispatch>, method: &str, request: Value) -> Res
     }
 }
 
-/// What the face `name` answers `method` to its documented `{}` request.
 async fn wire<T: DeserializeOwned>(root: &Ctx, name: &str, method: &str) -> T {
     let reply = call(&face(root, name), method, json!({}))
         .await
@@ -48,7 +38,6 @@ async fn wire<T: DeserializeOwned>(root: &Ctx, name: &str, method: &str) -> T {
     serde_json::from_value(reply).unwrap_or_else(|error| panic!("{name}.{method}: {error}"))
 }
 
-/// What the face `name` answers `method` to `args`.
 async fn call_args(
     port: &Arc<dyn HostDispatch>,
     method: &str,
@@ -60,13 +49,11 @@ async fn call_args(
     }
 }
 
-/// A cancellation callback that never resolves: the call is not cancelled.
 fn never_callback() -> RpcValue {
     let pending = RpcValue::future(std::future::pending::<Result<RpcValue, Error>>());
     RpcValue::callback(move |_| Ok(pending.clone()))
 }
 
-/// What an operation of the face `name` answers to the empty request.
 async fn wire_without_request<T: DeserializeOwned>(root: &Ctx, name: &str, method: &str) -> T {
     let reply = match face(root, name)
         .invoke(method, serde_json::json!([{}]).into())
