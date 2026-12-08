@@ -1,13 +1,13 @@
 # AGENTS.md
 
-This repository is Dim: a Rust coding agent (Agent v4), its App Server and the native `dimcode` CLI. See [README](README.md) and the [documentation index](docs/INDEX.md).
+This repository is Dim: a Rust coding agent (Agent v4), its App Server and the native `dimcode` CLI. See [README](README.md) and [decisions index](docs/decisions/README.md).
 
 ## Working conventions
 
 - [Build and verification rules](docs/rules/build-and-verification.md) apply to both local development and CI.
-- Write code, comments and commit messages in English. Documentation may be written in English or Chinese; translations live under `docs/zh/`, mirroring `docs/`.
+- Write code, comments and commit messages in English. Documentation may be written in English or Chinese (single-language; no mirror copies).
 - Illustrate terminal UI and interaction changes with ASCII diagrams.
-- Follow the [CLI command menu contract](docs/design/cli-commands.md#command-menu) for the curated order and keyboard-only actions in both TUI modes.
+- Follow [clients and interaction requirements](docs/requirements/clients-and-interaction.md) for the CLI command menu order and keyboard-only actions in both TUI modes.
 - The corresponding design document is authoritative. When a requirement conflicts with the design, update the document and get confirmation first.
 - After each design or implementation, do an ablation review: check whether every change is necessary and prefer removing abstractions, wrappers, intermediate state and extra branches that do not serve the requirement. Where a simplification is plausible, try it and confirm the result still satisfies the requirement and interface contracts within the affected scope. For structure that is required, state its purpose; do not deliberately revert fixes or manufacture test failures to prove necessity. If nothing can be removed, say so instead of inventing experiments.
 - Process serves delivery; keep effort proportional to the complexity and risk of the change. Handle ordinary changes directly and only delegate complex work that can progress independently. Tracking issues individually does not mean a separate agent, report or full verification run per issue.
@@ -37,7 +37,7 @@ This repository is Dim: a Rust coding agent (Agent v4), its App Server and the n
 
 ## Cross-language compatibility
 
-Every public service is a data face. The contract is [service faces](docs/design/service-faces.md) §2.
+Every public service is a data face. The contract is [architecture rules §5](docs/rules/architecture.md#5-cross-language-pure-data-faces).
 
 - An existing `internal(reason)` entry must migrate to a data face or leave the catalog when its role is private implementation. New public services start as data faces. Secret values stay with the owner and public methods expose operations.
 - A data face is a name shared in the catalog **and** a `HostDispatch` at `host_key(name)`. Shared alone is not enough.
@@ -57,7 +57,7 @@ Every public service is a data face. The contract is [service faces](docs/design
 
 ## Documentation
 
-- For changes affecting a plugin's Timeline events, state or lifecycle, explain the actual use, affected public promises and how to verify them. Link existing design material where it already answers these questions; no separate argument or proof is required. The [design guide](docs/design/capability-design-arguments.md) offers optional help.
+- For changes affecting a plugin's Timeline events, state or lifecycle, explain the actual use, affected public promises and how to verify them. Link existing rule, decision, or requirement material where it already answers these questions; no separate argument or proof is required.
 - Cross-module flows live in higher-level documents; lower-level documents only describe their own inputs, outputs and error contracts.
 - Read the [decisions index](docs/decisions/README.md) and [harness decisions](docs/decisions/harness-and-events.md) for active architectural decisions. Do not use decision documents as the source of implementation status; that lives in issues. Keep accepted decisions, current contracts and proposals distinct. A branch implementation does not supersede an issue's agreed design, and contributors must not be required to use APIs that do not exist yet.
 - A rule is stated once, at its layer ([Decision 028](docs/decisions/documentation-and-governance.md)): theory and contract rules do not restate a binding's spelling, and rule and decision documents carry no delivery status or history. Status and history live in issues.
@@ -106,15 +106,13 @@ Dim's architecture and the way Dim uses rutis are documented apart ([plugin mode
 | Layer | Document |
 | --- | --- |
 | Dim architecture: sequence, ownership, commands, handover, `before`, rebuild, side effects, placement | [architecture rules](docs/rules/architecture.md), [plugin model decisions](docs/decisions/plugin-model-and-routing.md) |
-| Dim architecture as it applies to plugins: instance tree, Dim's services and bus events, facts and their consumption, Capability, publication and closing | [plugin contract](docs/design/plugin-contract.md) |
-| Using rutis: plugins as rows and parts mounted by their instance, services by name, the catalog, crossing languages, the rutis lifecycle and bus | [How Dim uses rutis](docs/design/rutis-usage.md) |
-| Binding: how Rust or TypeScript writes them | The appendices of How Dim uses rutis, the [TypeScript authoring guide](docs/typescript-plugin-authoring.md), and the current Rust binding below |
+| Plugin model & cross-language authoring | [plugin authoring skill](runtime/plugins/plugin-authoring/skills/plugin-authoring/SKILL.md), `npm/branch-services.d.ts`, and the current Rust binding below |
 
-A rule is stated once, at its layer. The Rust spelling of a rule is a binding, not the rule. See the [documentation index](docs/INDEX.md) for the full document index.
+A rule is stated once, at its layer. The Rust spelling of a rule is a binding, not the rule. See [docs/decisions/README.md](docs/decisions/README.md) for active decisions.
 
-Before designing or changing a plugin, capability or event, read [architecture rules](docs/rules/architecture.md), [plugin model decisions](docs/decisions/plugin-model-and-routing.md), the [plugin contract](docs/design/plugin-contract.md) and [How Dim uses rutis](docs/design/rutis-usage.md). Pull requests answer the checklist in the pull request template.
+Before designing or changing a plugin, capability or event, read [architecture rules](docs/rules/architecture.md) and [plugin model decisions](docs/decisions/plugin-model-and-routing.md). Pull requests answer the checklist in the pull request template.
 
-1. A feature is split into parts by the owner of their state, and each part lives in that owner's scope: the process, a Session or a branch ([architecture rules §1](docs/rules/architecture.md#1-scope-single-tree-ownership-and-configuration-placement)). A part declares every dependency, including those only needed for load order. How a part is mounted and names its dependencies is [How Dim uses rutis](docs/design/rutis-usage.md); the current Rust spelling is below. `apply` acquires resources and registers their cleanup immediately, then registers services and subscriptions. Once `apply` completes, services and subscriptions are available. Input consumption and background work start only after the Session or branch is published (`activated()`); if assembly fails, they never start. They end on `closing()` without waiting for unload, and a Session is closing from the moment its close starts. A process part whose background work depends on the initial process assembly waits for the host-wide `processActivity.activated()` in its own tasks; `apply` does not block on it, and a row reload does not reset it ([plugin contract §7.1](docs/design/plugin-contract.md#71-phases)).
+1. A feature is split into parts by the owner of their state, and each part lives in that owner's scope: the process, a Session or a branch ([architecture rules §1](docs/rules/architecture.md#1-scope-single-tree-ownership-and-configuration-placement)). A part declares every dependency, including those only needed for load order. `apply` acquires resources and registers their cleanup immediately, then registers services and subscriptions. Once `apply` completes, services and subscriptions are available. Input consumption and background work start only after the Session or branch is published (`activated()`); if assembly fails, they never start. They end on `closing()` without waiting for unload, and a Session is closing from the moment its close starts. A process part whose background work depends on the initial process assembly waits for the host-wide `processActivity.activated()` in its own tasks; `apply` does not block on it, and a row reload does not reset it.
 2. Behavior that produces or consumes events with critical effects (affecting a part's execution, or context content and its processing or insertion) writes facts to the Timeline, and the Dispatcher delivers them. Parts coordinate through facts and the named services they declare; direct calls are limited to handles they own.
 3. Event handlers register their own tasks and return. Network and tool waits run in the part's own tasks; on cancellation, release resources first, then write the terminal state. Events appended inside a handler go to the Timeline tail and are consumed later by the Dispatcher.
 4. State belongs to the part that owns it. The Timeline owns persistent state, and business memory state must be rebuildable from the Timeline; only I/O resources are excepted, and they are settled to a terminal state on reload. Async operations and cancellation belong to the part that started them. Timeline writes go through the branch's `timeline` service, and producers guarantee the validity of what they write. External input enters only through the Session and branch input entries, validated at the boundary. Ordinary callers read through the Session and branch facades and cannot write arbitrary events.
@@ -128,9 +126,9 @@ Before designing or changing a plugin, capability or event, read [architecture r
 
 ### Current Rust binding
 
-Rust parts are written this way; the full binding is [How Dim uses rutis, appendix A](docs/design/rutis-usage.md#appendix-a-rust-binding). Do not use this spelling to state a rule in a design document.
+Rust parts are written this way (do not use this spelling to state a rule in a decision document):
 
-- A part with no named dependency is a plain rutis `Plugin`, its `Deps` given by type; one that depends on names is a rutis `host::DynPlugin` that keeps a `Key<T>` per dependency, taken by its factory from `Names` (`names.key::<T>()` for a name registered with the Rust type `T`, `names.named::<T>(name)` for any name), listed in `injects` and read in `apply` with `require_at`. A required service is never read with `get_at`; `get_at` reads only a service the part works without, whose key is not listed ([rutis usage §3.5](docs/design/rutis-usage.md#35-how-each-runtime-resolves-a-name)). A key listed in `injects` and never read only orders loading. A dependency the configuration chooses is an `Option<Key<T>>` the factory fills or not; it is listed in `injects` and read only when set. `apply` registers cleanup with `ctx.effect`.
+- A part with no named dependency is a plain rutis `Plugin`, its `Deps` given by type; one that depends on names is a rutis `host::DynPlugin` that keeps a `Key<T>` per dependency, taken by its factory from `Names` (`names.key::<T>()` for a name registered with the Rust type `T`, `names.named::<T>(name)` for any name), listed in `injects` and read in `apply` with `require_at`. A required service is never read with `get_at`; `get_at` reads only a service the part works without, whose key is not listed. A key listed in `injects` and never read only orders loading. A dependency the configuration chooses is an `Option<Key<T>>` the factory fills or not; it is listed in `injects` and read only when set. `apply` registers cleanup with `ctx.effect`.
 - A Rust name's group is the one it is registered in with `names::register::<T>(catalog, group)`: `None` for the process, `Some("session")` or `Some("branch")`. A part that names a group it is not inside fails at composition.
 - A feature is one process plugin that registers its Session and branch parts with the part registry (`partRegistry`, `PartRegistry::register`); they are withdrawn when it unloads. A plugin that owns nothing for the process is a `Feature` (`Feature::new(name).session(part, make).branch(part, make)`, or `.when(scope, part, generator)`), added with `AgentBuilder::feature`; one that owns process state is its own plugin, added with `AgentBuilder::plugin`. The install functions are the profile: `require_feature` and `require_part` make parts required. An App Server process row is `register_part`, and `AgentBuilder::plugin_rows` places the builder's plugins. External crates export parts; the runtime keeps no part enum.
 - `AgentBuilder::session_value` provides a host value under a Session name, `AgentBuilder::process_value` under a process name.

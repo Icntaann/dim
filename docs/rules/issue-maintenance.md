@@ -36,7 +36,7 @@ Issue 不只是 bug。用户问题、新功能、新设计和维护任务都按�
 
 三条都满足即可 accepted。对架构变更和产品方向变更，按 [PRODUCT.md](../../PRODUCT.md) 追加论证；如果改变产品定义、主要交互或用户/Agent 责任边界，升级为 product-direction change，先取得明确方向确认，不能用普通 issue 接受。
 
-feature、design 和架构变更的产品定位与技术目标按 [PRODUCT.md](../../PRODUCT.md) 及现行 `docs/rules/`、`docs/decisions/` 判断；本文只要求 issue 说明归属（core/plugin/client/integration）、承载仓库/表面，以及是否改变产品边界。若改变，按 PRODUCT.md 的 product-direction 流程先确认，不能用普通 issue 接受。
+feature、design 和架构变更的产品定位与技术目标按 [PRODUCT.md](../../PRODUCT.md) 及现行 `docs/rules/`、`docs/decisions/`、`docs/requirements/` 判断；本文只要求 issue 说明归属（core/plugin/client/integration）、承载仓库/表面，以及是否改变产品边界。若改变，按 PRODUCT.md 的 product-direction 流程先确认，不能用普通 issue 接受。
 
 结论是产品判断，不要求和 GitHub 标签一一对应；标签表达类型、领域、结论状态和优先级，具体理由写在评论里。代码完成、PR 已开都不等于完成。
 
