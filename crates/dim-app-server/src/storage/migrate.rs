@@ -624,9 +624,6 @@ fn migrate_store_inner(
         (from, fk)
     };
 
-    // A Model 2 store (v62) takes the same in-place Model 1 step as the
-    // admission transaction: schema additions and the marker only, no new
-    // database and no FTS rebuild.
     if from >= MODEL2_FORMAT {
         let upgraded = Connection::open(&path).map_err(error)?;
         functions(&upgraded)?;

@@ -1,5 +1,3 @@
-//! Read latency over a replayed database: single-event point reads by
-//! sequence, full-history sequential reads, checkpoint-anchor and trace reads.
 use super::*;
 
 const SESSIONS: usize = 100;

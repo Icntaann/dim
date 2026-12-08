@@ -393,22 +393,14 @@ pub(super) fn hash(kind: &str, body: &str) -> String {
             .finalize()
     )
 }
-/// The encoding tag of a zstd-compressed content body; `0` is UTF-8 text.
 pub(super) const CONTENT_ENCODING_ZSTD: i64 = 1;
-/// Bodies above this many bytes are compressed, the same size at which a
-/// response output already leaves the event row.
 pub(super) const CONTENT_COMPRESSION_THRESHOLD_BYTES: usize = RESPONSE_OUTPUT_THRESHOLD_BYTES;
-/// The largest a stored content body may decode to. A frame that decodes past
-/// this is damage, not content.
 pub(super) const CONTENT_DECODED_LIMIT_BYTES: usize = 16 << 20;
 
-/// A content body as it is bound: plain UTF-8 text, or a zstd frame.
 pub(super) enum StoredBody<'a> {
     Text(&'a str),
     Zstd(Vec<u8>),
 }
-/// A content row prepared for storage: its body, the links reclaim follows
-/// without decoding that body, and the body encoding.
 pub(super) struct StoredContent<'a> {
     pub body: StoredBody<'a>,
     pub refs: Option<String>,
@@ -422,9 +414,6 @@ fn stored_body<'a>(plain: &'a str, compressed: Option<Vec<u8>>) -> StoredBody<'a
     }
 }
 
-/// Prepares `kind`'s body for a store at the current format: a body above the
-/// threshold is compressed, and a node row also records its `parent` and
-/// `response_output` links so reclaim never decodes it.
 pub(super) fn store_content<'a>(kind: &str, body: &'a str) -> Result<StoredContent<'a>> {
     let refs = Some(if kind == "node" {
         let value: Value = serde_json::from_str(body).map_err(error)?;
@@ -454,9 +443,6 @@ pub(super) fn store_content<'a>(kind: &str, body: &'a str) -> Result<StoredConte
     })
 }
 
-/// Writes one content row. `binary_hashes` is the store's addressing shape:
-/// a legacy store holds the four pre-v62 columns and plain text, while a
-/// current store adds the body encoding and the links reclaim reads.
 pub(super) fn insert_content(
     connection: &Connection,
     session: &str,
@@ -519,9 +505,6 @@ pub(super) fn insert_content(
     Ok(())
 }
 
-/// The UTF-8 body of a stored content row, decompressing it when it carries a
-/// zstd frame. A frame larger than [`CONTENT_DECODED_LIMIT_BYTES`], one that is not
-/// a frame, and an unknown encoding are all damage.
 pub(super) fn decode_content(body: &[u8], encoding: i64) -> Result<String> {
     use std::io::Read;
     match encoding {
@@ -545,7 +528,6 @@ pub(super) fn decode_content(body: &[u8], encoding: i64) -> Result<String> {
     }
 }
 
-/// One stored body read from its column, text or bytes.
 pub(super) fn content_body(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<u8>> {
     use rusqlite::types::ValueRef;
     match row.get_ref(index)? {
@@ -959,7 +941,6 @@ struct ContentCache {
     bytes: usize,
     budget: usize,
     binary_hashes: bool,
-    /// Whether the store carries v63's body encoding column.
     encoded: bool,
 }
 impl ContentCache {
@@ -1109,9 +1090,6 @@ impl Reader {
     pub(super) fn new(budget: usize) -> Self {
         Self::with_options(budget, RequestBodies::Rebuild, true, true)
     }
-    /// A reader of a store at `binary_hashes`/`encoded` ground: a v62 store
-    /// has binary hashes and no body encoding, while a legacy store has
-    /// neither.
     pub(super) fn with_format(budget: usize, binary_hashes: bool, encoded: bool) -> Self {
         Self::with_options(budget, RequestBodies::Rebuild, binary_hashes, encoded)
     }

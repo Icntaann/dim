@@ -1,6 +1,3 @@
-//! #2404: `daemon migrate` on a v62 store takes the same in-place Model 1
-//! step as admission: two content columns, the marker, and no row rewrite.
-
 use super::content_compression::{call, prepare, request};
 use super::*;
 use dim_agent_runtime::testing::store_records;

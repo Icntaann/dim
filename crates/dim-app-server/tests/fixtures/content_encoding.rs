@@ -1,7 +1,3 @@
-//! Fixtures that take a current store back to a format before v63 stored a
-//! content row's links and body encoding. A compressed body is decoded first,
-//! so the copy is readable at every earlier format.
-
 use rusqlite::{Connection, types::ValueRef};
 
 pub(crate) fn decode(body: &[u8], encoding: i64) -> Vec<u8> {
@@ -20,8 +16,6 @@ fn stored(row: &rusqlite::Row<'_>) -> Vec<u8> {
     }
 }
 
-/// Takes `timeline_content` back to its four columns. A store that never had
-/// the two v63 columns is left as it is.
 pub(crate) fn without_content_encoding(connection: &Connection) {
     let columns: Vec<String> = connection
         .prepare("SELECT name FROM pragma_table_info('timeline_content')")

@@ -1,11 +1,3 @@
-//! Times one App Server daemon operation over its Unix socket. Measurement
-//! helper for #2404; it is not part of the product.
-//!
-//! `daemon-probe ping SOCKET`
-//! `daemon-probe attach SOCKET SESSION`
-//! `daemon-probe detach SOCKET SESSION`
-//! `daemon-probe stop SOCKET`
-
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,

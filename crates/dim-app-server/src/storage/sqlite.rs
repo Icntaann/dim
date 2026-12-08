@@ -507,9 +507,6 @@ const UPGRADES: [(u32, &[&str]); 47] = [
     (60, &[]),
 ];
 
-/// Applies the in-place Model 1 steps between `from` and `FORMAT` inside the
-/// caller's admission transaction: schema additions only, no row rewrite.
-/// The marker is replaced before the caller commits.
 pub(super) fn upgrade_model1(connection: &Connection, from: u32) -> Result<()> {
     debug_assert!((MODEL2_FORMAT..FORMAT).contains(&from));
     let actual = schema(connection)?;
@@ -531,12 +528,7 @@ pub(super) fn upgrade_model1(connection: &Connection, from: u32) -> Result<()> {
     Ok(())
 }
 
-/// The text of `timeline_content` at `MODEL2_FORMAT`: the binary address and
-/// body before v63 adds the stored links and the body encoding.
 pub(super) const TIMELINE_CONTENT_BEFORE_V63: &str = "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))";
-/// v63 adds the two columns a compressed content row needs. Old rows keep
-/// `refs` NULL and `encoding` 0: the step rewrites no row, and every reader
-/// falls back to the plain body for them.
 const V63_COLUMNS: &str = "ALTER TABLE timeline_content ADD COLUMN refs TEXT;
 ALTER TABLE timeline_content ADD COLUMN encoding INTEGER NOT NULL DEFAULT 0;";
 

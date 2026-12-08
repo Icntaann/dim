@@ -1,10 +1,3 @@
-//! Deterministic non-repetitive content corpus for #2404 measurement.
-//!
-//! `content-corpus ROOT` writes ROOT/dimcode.sqlite with ten Sessions whose
-//! requests, tools, system prompts, capability snapshots, response outputs,
-//! provider-tool payloads and before-trace drafts carry pseudo-random text, so
-//! the compression ratio is measured on content that does not repeat.
-
 use dim_agent_runtime::{
     SessionConfig, StoredEvent, TimelineStore, TimelineTrace, core::TraceStep,
 };

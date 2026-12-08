@@ -1,8 +1,3 @@
-//! #2404: large `timeline_content` rows stored with a per-row body encoding.
-//! These flows pin the format: which rows compress, that every reader decodes
-//! them, the v62 in-place upgrade with mixed old and new rows, export, backup,
-//! and the failure paths that must refuse a damaged row without reclaiming it.
-
 use super::*;
 use dim_agent_runtime::testing::store_records;
 use dim_agent_runtime::{
@@ -382,8 +377,6 @@ async fn large_content_rows_compress_by_kind_and_read_back_like_memory() {
     store.close().await.unwrap();
     db.close().await.unwrap();
 
-    // The threshold is exclusive: a 1024-byte body stays text, 1025 bytes
-    // compress.
     let pad = 1024 - node_body_len("");
     assert_eq!(node_body_len(&"a".repeat(pad)), 1024);
     assert_eq!(node_body_len(&"a".repeat(pad + 1)), 1025);
@@ -462,8 +455,6 @@ async fn a_v62_store_upgrades_in_place_and_keeps_mixed_rows_reachable() {
     store.close().await.unwrap();
     db.close().await.unwrap();
 
-    // Take the current store back to the v62 shape: decode any compressed
-    // body, drop the two v63 columns, and write the v62 marker.
     let before = {
         let connection = Connection::open(&database.0).unwrap();
         content_encoding::without_content_encoding(&connection);
@@ -487,8 +478,6 @@ async fn a_v62_store_upgrades_in_place_and_keeps_mixed_rows_reachable() {
     };
     assert!(!before.is_empty());
 
-    // The v62 store opens in place: the Model 1 step adds the columns and the
-    // marker, and rewrites no content row.
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
     let connection = Connection::open(&database.0).unwrap();
@@ -585,7 +574,6 @@ async fn a_v62_store_upgrades_in_place_and_keeps_mixed_rows_reachable() {
     assert_eq!(reachable, 3);
     drop(connection);
 
-    // A read through every cut, and paginated subranges, see the whole chain.
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
     let expected = store_records(store.as_ref(), &key("mixed", "main"), 1..=5)
@@ -618,7 +606,6 @@ async fn a_v62_store_upgrades_in_place_and_keeps_mixed_rows_reachable() {
         }
     }
 
-    // Vacuum keeps the old rows the new node reaches through its parent.
     store.close().await.unwrap();
     db.close().await.unwrap();
     let vacuumed = vacuum_store(database.0.clone()).unwrap();
@@ -646,8 +633,6 @@ async fn a_v62_store_upgrades_in_place_and_keeps_mixed_rows_reachable() {
         .unwrap();
     drop(connection);
 
-    // A fork copies the mixed rows byte for byte, and deleting the source
-    // leaves the fork reading its whole chain.
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
     store
@@ -760,8 +745,6 @@ async fn compressed_rows_export_back_up_restore_and_refuse_a_newer_store() {
     store.close().await.unwrap();
     db.close().await.unwrap();
 
-    // A store written by a newer format is refused at admission and keeps a
-    // startup diagnostic, as every format step does.
     let newer = Database::new();
     std::fs::copy(&database.0, &newer.0).unwrap();
     let future = STORE_FORMAT + 1;
