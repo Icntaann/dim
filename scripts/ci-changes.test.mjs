@@ -32,7 +32,6 @@ test('documentation and non-code repository metadata need no build group',()=>{
   assert.deepEqual(classify(['models/tool-model/ToolSegments.tla','assets/dimagent-banner.png']),only());
   assert.deepEqual(classify([
     '.agents/skills/dim-release/SKILL.md',
-    'skills/dim-alpha-release/SKILL.md',
     '.github/ISSUE_TEMPLATE/bug.yml',
     '.github/pull_request_template.md',
     '.github/PULL_REQUEST_TEMPLATE.md',

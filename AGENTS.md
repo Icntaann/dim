@@ -1,77 +1,66 @@
 # AGENTS.md
 
-This repository is Dim: a Rust coding agent (Agent v4), its App Server and the native `dimcode` CLI. See [README](README.md) and [decisions index](docs/decisions/README.md).
+Dim is a Rust coding agent, its App Server, and the native `dimcode` CLI. See [README](README.md) for product overview and setup.
 
-## Working conventions
+## Code and documentation boundary
 
-- [Build and verification rules](docs/rules/build-and-verification.md) apply to both local development and CI.
-- Write code, comments and commit messages in English. Documentation may be written in English or Chinese (single-language; no mirror copies).
-- Illustrate terminal UI and interaction changes with ASCII diagrams.
-- Follow [clients and interaction requirements](docs/requirements/clients-and-interaction.md) for the CLI command menu order and keyboard-only actions in both TUI modes.
-- The corresponding design document is authoritative. When a requirement conflicts with the design, update the document and get confirmation first.
-- After each design or implementation, do an ablation review: check whether every change is necessary and prefer removing abstractions, wrappers, intermediate state and extra branches that do not serve the requirement. Where a simplification is plausible, try it and confirm the result still satisfies the requirement and interface contracts within the affected scope. For structure that is required, state its purpose; do not deliberately revert fixes or manufacture test failures to prove necessity. If nothing can be removed, say so instead of inventing experiments.
-- Process serves delivery; keep effort proportional to the complexity and risk of the change. Handle ordinary changes directly and only delegate complex work that can progress independently. Tracking issues individually does not mean a separate agent, report or full verification run per issue.
-- Development and tests use an isolated `--home` (or `DIMCODE_HOME`); never touch the product home `~/.dimcode`.
-- When a check needs a clean user `HOME` as well (shell integration, history), build first with the real environment (`cargo build --locked -p dimcode`), then run `target/debug/dimcode` under the temporary `HOME`, and delete that directory afterwards; the [TUI end-to-end rules](docs/rules/build-and-verification.md#5-native-tui-end-to-end-gating) work this way. Never run `cargo` under a temporary `HOME`: the toolchain and build-cache stores move with it, so every run rebuilds the workspace from scratch and leaves gigabytes behind.
-- This is a public repository. The Dim account plugin (`crates/dim-oauth`) lives here, but its OAuth client IDs and any credentials stay out of it: they are build-time secrets; see the [secret boundaries](docs/rules/build-and-verification.md#3-public-repository-and-build-time-secret-boundaries).
-- Review correctness, security, compatibility and unnecessary abstraction before committing. Commit complete, reviewable units on their declared parent, with their documentation and observable-behavior tests. Never commit secrets or scratch experiments.
+Code and documentation form an orthogonal partition with zero redundancy ([Decision 028](docs/decisions/documentation-and-governance.md)):
 
-## Issues and pull requests
-
-- Every pull request needs a linked primary issue: `Fixes #N` when it completes the issue, `Refs #N` when it only advances it. Open the issue first when the change's scope, design, or acceptance needs agreement; routine dependency updates, typo and formatting fixes also need a lightweight issue, because the merge gate reads the linked accepted issue. When in doubt, open the issue; it is cheap.
-- Before starting, search open issues and pull requests for the same change and read the assignee and comments. If someone already owns it, coordinate in that issue instead of opening a parallel branch or pull request.
-- When the change has an issue, assign it to yourself before opening the pull request; if you cannot assign it, ask a maintainer in the issue. If you stop working on it, unassign yourself and leave a status comment.
-- Keep incomplete work as a draft PR and avoid expanding scope mid-review. When fixing review findings or recurring defects, classify the root layer first: contract/design gap, structural/invariant flaw, or local bug. Do not stack flags, locks or special-case branches to prop up a broken premise—if the same flow fails twice, or a fix adds workaround state or weakens a spec, stop patching, settle the design or structure first, push back on local workarounds, and re-run the ablation check.
-
-## Data and interface conventions
-
-- Each kind of internal data has one type definition. The producer guarantees the contract; consumers use it directly without re-validating, converting or filling in fields.
-- Parsing, validation and format conversion happen at the boundary where external data enters the system (user input, network responses, persisted files). Afterwards data is passed as explicit types and is not reprocessed layer by layer.
-- In new code, outgoing protocol messages are typed structs (the protocol dependency's own types or serde structs), not `json!` literals, the same way incoming data is parsed into explicit types.
-- When internal data does not match its contract, fix the producer, the type definition or the call flow. Do not mask the problem in consumers with field aliases, defaults, casts or conversion functions.
-- Do not add read/parse/normalize wrappers for data of a known type; access fields and call interfaces directly. Such a function must correspond to a real external data boundary or business transformation.
-- Missing values and recovery behavior must have a clear business meaning; do not introduce them because of uncertainty about what upstream returns.
-- Error enums tell failures apart by kind: in new code, do not add a variant that carries only a message when a variant with a kind fits.
-- `ToolResult.content` is the only text the model can read. Handles, cursors and state the model needs later must be written into `content`; `structuredContent` is only for persistence, UI and internal logic.
-- Incompatible persistence changes require an explicit format decision; do not silently reuse a version for incompatible committed formats. Validate against disposable databases, never a user's existing store.
-
-## Cross-language compatibility
-
-Every public service is a data face. The contract is [architecture rules §5](docs/rules/architecture.md#5-cross-language-pure-data-faces).
-
-- An existing `internal(reason)` entry must migrate to a data face or leave the catalog when its role is private implementation. New public services start as data faces. Secret values stay with the owner and public methods expose operations.
-- A data face is a name shared in the catalog **and** a `HostDispatch` at `host_key(name)`. Shared alone is not enough.
-- The face is the only public contract. Rust bindings call the same operations directly in-process and share the owner's business logic. Test binding and wire parity.
-- Method parameters, replies and errors are data: serde types, ids, operations and events. Handles, `&mut`, iterators, channels and `PathBuf`/`OsString` do not cross; the bridge may carry references and callbacks, but they are not the default, and a callback is never called synchronously inside the commit lock.
-- A part is leaf-ready only if every `inject` is a data face, every name it `provides` is a data face, it uses only dispatched methods, and it captures no non-service Rust state.
-- Every design and implementation states the face of each service it adds or consumes; link to the owner contract instead of restating or changing it.
-- Do not add an adapter layer or a second business logic. The data face delegates to the owner.
-- Before review, check the name, shape, field spelling, cancellation and owner document against the current head.
+- **Code is the sole primary context** for structure, protocols, schemas, SQL formats and migrations, CLI flags and menus, assembly graphs, control flow, and local invariants. Read source, types, tests, and on-demand `xtask graph` output rather than prose summaries.
+- **Documentation (`docs/`) holds only what code cannot express**, stated once in a single language (English or Chinese, no translation mirrors):
+  - `docs/rules/`: stable maintenance, verification, release, and architecture-invariant rules;
+  - `docs/decisions/`: active high-level architectural and product trade-offs and their lifecycle ledger ([docs/decisions/README.md](docs/decisions/README.md) — never silently rewrite an accepted decision; record revisions and supersessions with owner confirmation);
+  - `docs/requirements/`: non-code product requirements, user interaction contracts, and security/trust boundaries.
+- Never couple `docs/` to internal Rust type/function names, source paths, SQL DDL, JSON Schema copies, or language-binding appendices.
 
 ## Comments
 
-- Prefer code that needs no comment. A comment is only for what code cannot carry: a stable external reference (`#169`, `ADR 006 D3`), a tool or compiler directive, a `// SAFETY:` precondition, a generated-file marker, or a license header.
-- Pin behavior with names, types, tests and assertion messages; put design rationale in commit messages and design documents, and external context in issues and specifications.
-- Do not narrate code or tests, label sections, restate what a test asserts, or leave a TODO without an issue. Update or remove a comment when the fact it carries changes.
-- `///` and `//!` document caller-visible contracts: behavior, preconditions, errors, panics, and examples where useful, not internal implementation.
+- Code must be self-explanatory through types, naming, and module structure.
+- Do not write narrating or restating comments (`///`, `//!`, or `//`), section dividers, test-narration comments, or links/references to `docs/` or `ADR` numbers.
+- Convert functionally coupled comments into code:
+  - physical units (timeouts, budgets, byte limits) -> `Duration`, newtypes, or explicit unit-suffixed names;
+  - valid state combinations -> explicit `enum` types;
+  - unclear identifiers -> precise domain names;
+  - internal preconditions and invariants -> type boundaries, `debug_assert!`, or clear test assertion messages.
+- The only allowed comments are concise `// SAFETY:` preconditions on `unsafe` blocks, compiler/Clippy lint attributes (such as `#[allow(..., reason = "...")]`), and required license or generated-file headers.
 
-## Documentation
+## Working conventions
 
-- For changes affecting a plugin's Timeline events, state or lifecycle, explain the actual use, affected public promises and how to verify them. Link existing rule, decision, or requirement material where it already answers these questions; no separate argument or proof is required.
-- Cross-module flows live in higher-level documents; lower-level documents only describe their own inputs, outputs and error contracts.
-- Read the [decisions index](docs/decisions/README.md) and [harness decisions](docs/decisions/harness-and-events.md) for active architectural decisions. Do not use decision documents as the source of implementation status; that lives in issues. Keep accepted decisions, current contracts and proposals distinct. A branch implementation does not supersede an issue's agreed design, and contributors must not be required to use APIs that do not exist yet.
-- A rule is stated once, at its layer ([Decision 028](docs/decisions/documentation-and-governance.md)): theory and contract rules do not restate a binding's spelling, and rule and decision documents carry no delivery status or history. Status and history live in issues.
-- Decisions follow the living lifecycle in [docs/decisions/README.md](docs/decisions/README.md) ([Decision 028](docs/decisions/documentation-and-governance.md), superseding ADR 006 D1/D9 doc-layer clauses and ADR 008): never silently rewrite an accepted decision; record revisions and supersessions with owner confirmation in the ledger.
-- A document owns only its own scope. A feature or plugin design states its own inputs, outputs, events, state, errors and declared dependencies, and links to another module's contract instead of restating or changing it. Put a cross-module requirement in the design that raises it; the owner changes its own document.
-- Technical detail stays at its layer: public contract terms in the contract or design, language spelling in a binding appendix, active rules in `docs/rules/`, and decisions in `docs/decisions/`. Do not describe another module's internals.
-- Document type comes from the existing path; there is no manifest.
+- Write code, comments, and commit messages in English.
+- Illustrate terminal UI and interaction changes with ASCII diagrams.
+- **Ablation review:** after each design or implementation, check whether every change is necessary and prefer removing unnecessary abstractions, wrappers, intermediate state, and extra branches. Confirm simplifications still satisfy requirements and contracts; state the purpose of required structure instead of inventing experiments.
+- **Proportional effort:** handle ordinary changes directly and delegate only independent, complex work.
+- **Isolated home:** development and tests always use an isolated `--home` or `DIMCODE_HOME`; never touch `~/.dimcode`. When a check needs a clean user `HOME`, build first in the real environment (`cargo build --locked -p dimcode`), run `target/debug/dimcode` under the temporary `HOME`, and delete it afterwards. Never run `cargo` under a temporary `HOME`.
+- **Public repository boundary:** build-time secrets (OAuth client IDs, remote credentials) stay out of the repository. See [build and verification rules](docs/rules/build-and-verification.md).
+- **Issues and PRs:** every PR links a primary issue (`Fixes #N` or `Refs #N`; routine fixes also need a lightweight issue for `issue-gate`). Search existing issues/PRs before starting, assign the issue to yourself before opening a PR, keep incomplete work as a draft PR, and never expand scope mid-review. When fixing review findings or recurring defects, classify the root layer first (design, structure, or local bug) and escalate instead of stacking flags, locks, or workaround branches. See [issue maintenance rules](docs/rules/issue-maintenance.md) and [REVIEW.md](REVIEW.md).
+- Review correctness, security, compatibility, and unnecessary abstraction before committing. Never commit secrets or scratch files.
 
-## Testing
+## Data and interface contracts
 
-- Verify that the remaining necessary changes satisfy the user flow, reusing relevant tests first; after integration, check the interfaces and flows actually affected. Reuse evidence that still applies; only expand or repeat verification for new changes, failures or unresolved doubts. Progress is not measured by test count, failure count or number of runs.
-- Automated tests only protect architectural flows, public interfaces, cross-crate contracts, persistence formats, user flows and release artifacts. Assertions about private modules, helper functions, single functions, internal call order or mock configuration belong in the nearest flow test, not in standalone tests.
-- Scenarios involving security, data loss, data migration, protocol compatibility or release artifacts may keep a dedicated test if they cannot be triggered reliably in a flow test.
-- Run terminal-interaction E2E tests for the native TUI through the local tmux suite. A TUI case keeps running in CI until a tmux scenario, or a focused component or protocol test, proves the same user-visible behavior; once it does, the case is `#[ignore]`d in `crates/dimcode/tests/cli_flow*` and runs only there. No workflow may invoke the suite. CI keeps the component render and keyboard tests, the protocol contract tests and the line-mode CLI flows; [TUI E2E gating rules](docs/rules/build-and-verification.md#5-native-tui-end-to-end-gating) record the routing and #1810 tracks the cases still awaiting a replacement.
+- Each internal data kind has one type definition. Producers guarantee the contract; consumers use it directly without re-validating, converting, or masking with field aliases, defaults, or wrappers.
+- Parse, validate, and convert external data once at the system boundary (user input, network responses, persisted files).
+- Outgoing protocol messages use typed structs, not `json!` literals.
+- Error enums distinguish failures by kind rather than carrying message-only catch-all variants.
+- `ToolResult.content` is the only text the model can read; handles, cursors, and state the model needs later must go into `content`. `structuredContent` is only for persistence, UI, and internal logic.
+- Incompatible persistence changes require an explicit format decision; never reuse a version for incompatible committed formats. Validate only against disposable databases, never a user's store.
+
+## Architecture invariants
+
+Full rules live in [docs/rules/architecture.md](docs/rules/architecture.md). Every change preserves these invariants:
+
+1. **Scope and ownership:** split features by state owner (`process`, `Session`, or `branch`); declare every dependency. Start input consumption and background work only after publication and stop on closing without waiting for unload.
+2. **Timeline and Dispatcher:** behavior with critical effects writes facts to the Timeline and consumes them through the Dispatcher. Event handlers register their own tasks and return without blocking; on cancellation, release resources first, then write terminal state.
+3. **Rebuildable state:** business memory state is owned by its part and rebuildable from Timeline facts; I/O resources settle to a terminal state on reload. Recovery snapshots are optional derived state and never replace required facts. Publish events only after atomic batch commit.
+4. **Model context boundary:** events reach model context only through adopted inputs and tool results; never add a second context-input path.
+5. **Cross-language data faces:** every public service is a pure data face (shared catalog name + host dispatch) whose parameters, replies, and errors are data. Rust bindings share the owner's logic directly with binding/wire parity tests; do not add adapter layers or duplicate logic.
+6. **Trust and approval boundary:** dependency declarations do not sandbox trusted in-process plugins. Approval and Permission govern only agent-decided tool calls; configured commands run when enabled (project-scoped entries start disabled until enabled in user configuration).
+7. **Compatibility baseline:** frozen event fixtures under `crates/dim-agent-types/tests/fixtures/` must not change as a side effect of other work.
+
+## Testing and verification
+
+- Verify affected user flows and interfaces, reusing relevant tests and valid prior evidence.
+- Automated tests protect architectural flows, public interfaces, cross-crate contracts, persistence formats, user flows, and release artifacts. Keep private-helper assertions inside the nearest flow test rather than standalone unit tests (except security, data-loss/migration, protocol compatibility, or release-artifact scenarios that cannot be triggered reliably in a flow test).
+- Run native TUI terminal-interaction E2E checks through the local tmux suite (never in CI). Details and verification tiers live in [build and verification rules](docs/rules/build-and-verification.md).
 
 ### Verification commands
 
@@ -79,59 +68,23 @@ Run at the workspace root:
 
 | Command | When |
 | --- | --- |
-| `./dev check` | Daily: formatting and Clippy for the CLI and App Server |
+| `./dev check` | Daily: formatting and Clippy for CLI and App Server |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Before merging |
 | `cargo test --workspace --locked` | Before merging |
-| `cargo run --locked -p xtask-check` | Pure static repository checks only (crate/module boundaries, `npm/branch-services.d.ts`, plugin locks, `literal_main`, i18n table keys), without compiling business crates |
-| `cargo run --locked -p xtask -- check` | After changing capabilities, assembly or crate dependencies (runs `xtask-check` plus live service-face checks) |
+| `cargo run --locked -p xtask-check` | Pure static checks (crate/module boundaries, `npm/branch-services.d.ts`, plugin locks, skill versions, i18n keys, `literal_main`) |
+| `cargo run --locked -p xtask -- check` | After changing capabilities, assembly, or dependencies (`xtask-check` plus live service-face and retired-name checks) |
 | `node --test scripts/*.test.mjs` | After changing development or release scripts |
-| `cargo build --locked -p dimcode -p dim-app-server && node scripts/tui-tmux/run.mjs` | Before and after changing terminal UI behavior; local only, never in CI ([rules](docs/rules/build-and-verification.md#5-native-tui-end-to-end-gating)) |
+| `cargo build --locked -p dimcode -p dim-app-server && node scripts/tui-tmux/run.mjs` | Before and after changing terminal UI behavior (local only) |
 
-The full CI sequence, including the ignored CLI profile and Node-backed flow tests, is in `.github/workflows/ci.yml`. Release preparation and draft publication follow [.agents/skills/dim-release/SKILL.md](.agents/skills/dim-release/SKILL.md).
+The full CI pipeline is defined in `.github/workflows/ci.yml`. Release preparation and publication follow [docs/rules/release.md](docs/rules/release.md) and [.agents/skills/dim-release/SKILL.md](.agents/skills/dim-release/SKILL.md).
 
-## Additional development commands
+### Additional development commands
 
-| Command (workspace root) | Purpose |
+| Command | Purpose |
 | --- | --- |
-| `cargo run --locked -p xtask -- types` | Regenerate `npm/branch-services.d.ts`, the TypeScript declarations of the services marked `#[rutis::service]`, after changing one of them or a type it uses |
-| `cargo run --release --locked -p xtask -- measure` | Resource measurement; pass `--model-config PATH` (e.g. `crates/dim-agent-aimux/examples/offline.json`) |
-| `cargo run --release --locked -p xtask -- context-replay` | Opt-in context memory baseline: 100 mock turns against a temporary SQLite store |
-| `cargo run --release --locked -p xtask -- restore-replay DB SESSION` | Restore a stored session and measure restore/prepare/close memory |
-| `cargo run --release --locked -p xtask -- context-breakdown DB SESSION` | Split one prepare into read/project/messages/request memory |
-
-## Agent v4 development rules
-
-Dim's architecture and the way Dim uses rutis are documented apart ([plugin model decisions](docs/decisions/plugin-model-and-routing.md)):
-
-| Layer | Document |
-| --- | --- |
-| Dim architecture: sequence, ownership, commands, handover, `before`, rebuild, side effects, placement | [architecture rules](docs/rules/architecture.md), [plugin model decisions](docs/decisions/plugin-model-and-routing.md) |
-| Plugin model & cross-language authoring | [plugin authoring skill](runtime/plugins/plugin-authoring/skills/plugin-authoring/SKILL.md), `npm/branch-services.d.ts`, and the current Rust binding below |
-
-A rule is stated once, at its layer. The Rust spelling of a rule is a binding, not the rule. See [docs/decisions/README.md](docs/decisions/README.md) for active decisions.
-
-Before designing or changing a plugin, capability or event, read [architecture rules](docs/rules/architecture.md) and [plugin model decisions](docs/decisions/plugin-model-and-routing.md). Pull requests answer the checklist in the pull request template.
-
-1. A feature is split into parts by the owner of their state, and each part lives in that owner's scope: the process, a Session or a branch ([architecture rules §1](docs/rules/architecture.md#1-scope-single-tree-ownership-and-configuration-placement)). A part declares every dependency, including those only needed for load order. `apply` acquires resources and registers their cleanup immediately, then registers services and subscriptions. Once `apply` completes, services and subscriptions are available. Input consumption and background work start only after the Session or branch is published (`activated()`); if assembly fails, they never start. They end on `closing()` without waiting for unload, and a Session is closing from the moment its close starts. A process part whose background work depends on the initial process assembly waits for the host-wide `processActivity.activated()` in its own tasks; `apply` does not block on it, and a row reload does not reset it.
-2. Behavior that produces or consumes events with critical effects (affecting a part's execution, or context content and its processing or insertion) writes facts to the Timeline, and the Dispatcher delivers them. Parts coordinate through facts and the named services they declare; direct calls are limited to handles they own.
-3. Event handlers register their own tasks and return. Network and tool waits run in the part's own tasks; on cancellation, release resources first, then write the terminal state. Events appended inside a handler go to the Timeline tail and are consumed later by the Dispatcher.
-4. State belongs to the part that owns it. The Timeline owns persistent state, and business memory state must be rebuildable from the Timeline; only I/O resources are excepted, and they are settled to a terminal state on reload. Async operations and cancellation belong to the part that started them. Timeline writes go through the branch's `timeline` service, and producers guarantee the validity of what they write. External input enters only through the Session and branch input entries, validated at the boundary. Ordinary callers read through the Session and branch facades and cannot write arbitrary events.
-5. Crate dependency restrictions are enforced by `xtask check`; run `check` as described [above](#verification-commands) after adding or removing a part or changing assembly or crate dependencies.
-6. When requirements change, update or delete old assertions to match. Use `tests/integration` for everyday behavior verification. The event format fixtures in `crates/dim-agent-types/tests/fixtures/` are a frozen compatibility baseline; do not change them as a side effect of other work.
-7. Before writing code, read the relevant rules/decisions and neighboring implementation (or run `cargo run --locked -p xtask -- graph`), and reuse existing mechanisms: Dispatcher subscriptions, owner state cells, and host ports (see `tests/extension-a` and `tests/extension-b` for examples).
-8. Settle a generation's accepted work and required terminal facts before removing its services. Detaching a client is not closing a Session. Runtime handles are not durable identities.
-9. Publish Timeline events only after their atomic batch commits. Compression facts are durable history; recovery snapshots are optional derived state and cannot replace required facts.
-10. Events enter model context only through adopted inputs and tool results; runtime context injection uses adopted inputs containing final content. Domain-specific history rendering must not introduce another context-input path.
-11. A trusted in-process plugin is not sandboxed by dependency declarations. Authorization and isolation require explicit host execution boundaries. Approval and Permission govern only actions an agent decides (tool calls). Commands that run because of configuration (MCP servers, Hook commands, workflow definitions, plugin packages) need no host-local approval and run when enabled; entries from a project source start disabled, and only the user's local configuration can enable them. File-root authorization, tool permission presets and replay never confer authority. See [permission and trust decisions](docs/decisions/permission-sandbox-and-access.md).
-
-### Current Rust binding
-
-Rust parts are written this way (do not use this spelling to state a rule in a decision document):
-
-- A part with no named dependency is a plain rutis `Plugin`, its `Deps` given by type; one that depends on names is a rutis `host::DynPlugin` that keeps a `Key<T>` per dependency, taken by its factory from `Names` (`names.key::<T>()` for a name registered with the Rust type `T`, `names.named::<T>(name)` for any name), listed in `injects` and read in `apply` with `require_at`. A required service is never read with `get_at`; `get_at` reads only a service the part works without, whose key is not listed. A key listed in `injects` and never read only orders loading. A dependency the configuration chooses is an `Option<Key<T>>` the factory fills or not; it is listed in `injects` and read only when set. `apply` registers cleanup with `ctx.effect`.
-- A Rust name's group is the one it is registered in with `names::register::<T>(catalog, group)`: `None` for the process, `Some("session")` or `Some("branch")`. A part that names a group it is not inside fails at composition.
-- A feature is one process plugin that registers its Session and branch parts with the part registry (`partRegistry`, `PartRegistry::register`); they are withdrawn when it unloads. A plugin that owns nothing for the process is a `Feature` (`Feature::new(name).session(part, make).branch(part, make)`, or `.when(scope, part, generator)`), added with `AgentBuilder::feature`; one that owns process state is its own plugin, added with `AgentBuilder::plugin`. The install functions are the profile: `require_feature` and `require_part` make parts required. An App Server process row is `register_part`, and `AgentBuilder::plugin_rows` places the builder's plugins. External crates export parts; the runtime keeps no part enum.
-- `AgentBuilder::session_value` provides a host value under a Session name, `AgentBuilder::process_value` under a process name.
-- Background tasks wait for publication: branch parts depend on `BranchLifecycle` (branch started and published), Session parts on `SessionLifecycle` (Session published by its Agent), and both wait for `activated()`.
-- Owner state is published through `StateCell` and read externally through the line handle (`Session::line(id)?.get/on`); a branch's runtime memory state lives in its TimelineContext. External input enters through `Session::input`/`Branch::input`. Ordinary callers read through `Session::line(id)` or `Branch::query`; the facades' service reads take only `PublicService` types registered in the matching group.
-- Host ports include `PrepareModelHost`, `ModelHost` and `ToolHost`.
+| `cargo run --locked -p xtask -- types` | Regenerate `npm/branch-services.d.ts` after changing exported services or types |
+| `cargo run --locked -p xtask -- graph` | Introspect live runtime assembly, dependency graphs, and service catalog into `target/architecture/` |
+| `cargo run --release --locked -p xtask -- measure` | Resource measurement (`--model-config PATH` optional) |
+| `cargo run --release --locked -p xtask -- context-replay` | Context memory baseline against a temporary SQLite store |
+| `cargo run --release --locked -p xtask -- restore-replay DB SESSION` | Measure restore/prepare/close memory on a disposable copy |
+| `cargo run --release --locked -p xtask -- context-breakdown DB SESSION` | Split prepare memory across read/project/messages/request |
