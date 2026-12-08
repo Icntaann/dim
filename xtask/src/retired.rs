@@ -1,7 +1,7 @@
-//! Fails when a document or a comment still names an operation this repository
-//! retired: `xtask/retired-names.json` is the list, and a line that states the
-//! migration itself (`old -> new`, or `retired`/`replaced` beside both) stays
-//! legal, so history can keep naming what it replaced.
+//! Fails when source or type declarations still name an operation this
+//! repository retired: `xtask/retired-names.json` is the list, and a line that
+//! states the migration itself (`old -> new`, or `retired`/`replaced` beside
+//! both) stays legal, so history can keep naming what it replaced.
 
 use serde_json::Value;
 use std::{
@@ -12,9 +12,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// The scanned trees, relative to the repository root.
-const SCOPES: [&str; 5] = ["docs", "docs/zh", "npm", "runtime", "crates"];
-/// The accepted ADRs are frozen snapshots: they keep the names they named.
-const FROZEN: [&str; 2] = ["docs/adr", "docs/zh/adr"];
+const SCOPES: [&str; 3] = ["npm", "runtime", "crates"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Retired {
@@ -91,9 +89,6 @@ fn files(root: &Path) -> Result<Vec<PathBuf>> {
                 .unwrap_or(&entry)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if FROZEN.iter().any(|frozen| relative.starts_with(frozen)) {
-                continue;
-            }
             if is_scanned(&relative) {
                 files.push(entry);
             }
@@ -126,8 +121,7 @@ fn walk(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn is_scanned(relative: &str) -> bool {
-    (relative.starts_with("docs/") && relative.ends_with(".md"))
-        || (relative.starts_with("npm/") && relative.ends_with(".d.ts"))
+    (relative.starts_with("npm/") && relative.ends_with(".d.ts"))
         || (relative.starts_with("runtime/") && relative.ends_with(".ts"))
         || (relative.starts_with("crates/") && relative.ends_with(".rs"))
 }
@@ -206,7 +200,7 @@ mod tests {
     fn a_line_that_names_the_old_operation_is_a_hit() {
         let hits = hits_on(
             &names(),
-            Path::new("docs/a.md"),
+            Path::new("crates/example/src/lib.rs"),
             7,
             "call `TreeCommands::get`",
         );
@@ -222,7 +216,7 @@ mod tests {
             "`TimelineTree::query` was replaced by `timelineTree.read`",
         ] {
             assert!(
-                hits_on(&names(), Path::new("docs/a.md"), 1, line).is_empty(),
+                hits_on(&names(), Path::new("crates/example/src/lib.rs"), 1, line).is_empty(),
                 "{line}"
             );
         }

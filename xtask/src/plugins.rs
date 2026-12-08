@@ -1,4 +1,4 @@
-//! Local execution profile diagnostics for graph generation and plugin documentation checks.
+//! Local execution profile diagnostics for graph generation.
 use dim_agent_capabilities::{
     defaults,
     execution_settings::ExecutionSettings,

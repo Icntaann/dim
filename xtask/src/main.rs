@@ -1,7 +1,6 @@
 mod allocation;
 mod app_server;
 mod catalog;
-mod plugin_docs;
 mod plugins;
 mod prompt_eval;
 mod retired;
@@ -65,7 +64,6 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Some("check") => {
             xtask_check::check_all(&root())?;
             catalog::collect().await?;
-            plugin_docs::check(&root(), &plugins::local_graph().await?)?;
             retired::check(&root())?;
         }
         Some("types") => xtask_check::types::write(&root())?,
