@@ -255,9 +255,6 @@ async fn scheduler_faces_match_the_native_operations_over_a_bridge() {
     rig.close().await;
 }
 
-/// The `loops` face answers the same records and errors as the native binding
-/// across a bridge: `start`, `list`, `next` and `stop` over one loop, and a
-/// missing target as the owner's code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn loops_face_matches_the_native_operations_over_a_bridge() {
     let rig = Rig::start().await;
@@ -337,8 +334,6 @@ async fn loops_face_matches_the_native_operations_over_a_bridge() {
     rig.close().await;
 }
 
-/// Every `loops` reply carries the whole prompt, including one longer than a
-/// client's display bound: truncation belongs to the reader.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_loops_face_carries_the_whole_prompt() {
     let rig = Rig::start().await;
@@ -386,9 +381,6 @@ async fn the_loops_face_carries_the_whole_prompt() {
     rig.close().await;
 }
 
-/// The face's malformed requests answer `invalid_params`, the code the
-/// `session.loop.*` handler gives the same requests, because one parse serves
-/// both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn malformed_loop_face_calls_return_the_documented_data_errors() {
     let rig = Rig::start().await;
@@ -439,9 +431,6 @@ async fn malformed_loop_face_calls_return_the_documented_data_errors() {
     rig.close().await;
 }
 
-/// A cancelled or dropped `loops` read stops its wait, and an accepted `start`
-/// settles in the owner's task tracker so a caller that leaves cannot abandon
-/// it: cancellation before handover returns `cancelled` and writes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn loop_face_cancellation_stops_reads_and_keeps_committed_starts() {
     let rig = Rig::start().await;
@@ -590,9 +579,6 @@ async fn a_process_call_by_id_reaches_a_live_session_and_names_the_reason_it_can
         face["ok"], true,
         "a Session-scope face answers through Agents: {face}"
     );
-    // The line's head may advance between the two reads (a fact publishes in
-    // between), so the routed answer must lie in the window the two direct
-    // reads bound, not equal one of them.
     let before = session.sequence("main").unwrap();
     let line = rig
         .call(
@@ -623,8 +609,6 @@ async fn a_process_call_by_id_reaches_a_live_session_and_names_the_reason_it_can
         )
         .await;
     assert_eq!(missing["error"]["code"], "no_line", "{missing}");
-    // A Session that closed itself keeps stored rows Agents cannot load, which
-    // is `session_unavailable`; a deleted one is `no_session`.
     session.close().await.unwrap();
     let closed = rig
         .call(

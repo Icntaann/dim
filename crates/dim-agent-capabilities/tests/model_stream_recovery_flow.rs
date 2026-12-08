@@ -18,14 +18,13 @@ use std::{
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-/// The interval `output.rs` shows thinking progress at.
 const THINKING_SHOW_INTERVAL: Duration = Duration::from_millis(250);
 
 fn builder(model: Arc<dyn ModelDriver>, tools: Arc<dyn ToolDriver>) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(tools)))
+        .session_value(Arc::new(ToolHost::new(tools)))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -41,8 +40,6 @@ fn builder(model: Arc<dyn ModelDriver>, tools: Arc<dyn ToolDriver>) -> AgentBuil
     builder
 }
 
-/// Hands each attempt the next scripted stream; a request that runs out of
-/// scripted streams fails the test.
 struct ScriptedModel {
     calls: AtomicUsize,
     streams: Mutex<Vec<mpsc::UnboundedReceiver<std::result::Result<ModelChunk, HostError>>>>,
@@ -157,7 +154,6 @@ fn send(
     }
 }
 
-/// A complete reply, for a stream whose content the test does not inspect.
 fn reply(message_id: &str) -> Vec<std::result::Result<ModelChunk, HostError>> {
     vec![
         Ok(ModelChunk::MessageStart {
@@ -172,8 +168,6 @@ fn reply(message_id: &str) -> Vec<std::result::Result<ModelChunk, HostError>> {
     ]
 }
 
-/// Waits until the branch published `count` usage facts, so everything the
-/// stream sent before the last one was consumed without moving the clock.
 async fn wait_for_usage(session: &Session, count: usize) {
     let mut dispatch = session.dispatch_watch("main").unwrap();
     loop {
@@ -190,8 +184,6 @@ async fn wait_for_usage(session: &Session, count: usize) {
     }
 }
 
-/// Waits until the branch ends its turn; its outcome tells a missing retry
-/// apart from a retry still starting.
 async fn turn_end(session: &Session) -> String {
     let mut dispatch = session.dispatch_watch("main").unwrap();
     loop {
@@ -206,7 +198,6 @@ async fn turn_end(session: &Session) -> String {
     }
 }
 
-/// Takes every progress snapshot the cell published since the last call.
 fn snapshots(progress: &mut tokio::sync::watch::Receiver<ModelProgress>) -> Vec<ModelProgress> {
     let mut taken = Vec::new();
     while progress.has_changed().unwrap_or(false) {
@@ -215,8 +206,6 @@ fn snapshots(progress: &mut tokio::sync::watch::Receiver<ModelProgress>) -> Vec<
     taken
 }
 
-/// Adds the snapshots a subscriber received since the last call, and their
-/// serialized size, to `updates` and `bytes`.
 fn drain(
     progress: &mut tokio::sync::watch::Receiver<ModelProgress>,
     updates: &mut usize,
@@ -248,7 +237,6 @@ fn text_events(events: &[Arc<AgentEvent>]) -> Vec<String> {
         .collect()
 }
 
-/// The terminal fact's failure, as the wire carries it.
 fn model_end_failure(events: &[Arc<AgentEvent>]) -> serde_json::Value {
     let event = events
         .iter()
@@ -492,8 +480,6 @@ async fn a_usage_fact_before_a_cut_stops_the_retry() {
     .unwrap();
 }
 
-/// The failure the aimux stream builds when no part arrives inside its idle
-/// allowance: a network failure with no provider response behind it.
 fn idle_timeout() -> HostError {
     let reason = "the stream delivered nothing for 300 seconds";
     HostError::Failed {
@@ -518,8 +504,6 @@ fn idle_timeout() -> HostError {
     }
 }
 
-/// An idle timeout before the attempt committed anything is replaced in place,
-/// as any network failure is: one request, two attempts, one reply.
 #[tokio::test(start_paused = true)]
 async fn an_idle_timeout_before_any_committed_event_retries_in_place() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -587,8 +571,6 @@ async fn an_idle_timeout_before_any_committed_event_retries_in_place() {
     .unwrap();
 }
 
-/// An idle timeout after committed text is not replayed: the turn ends with the
-/// network failure and resending is the user's call.
 #[tokio::test(start_paused = true)]
 async fn an_idle_timeout_after_a_committed_event_ends_the_turn_without_retrying() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1129,9 +1111,6 @@ async fn a_pending_thinking_buffer_is_not_shown_after_a_retry() {
     .unwrap();
 }
 
-/// Hands each attempt the next scripted stream; the stream that ends in an
-/// error reports the drain that follows it and holds it until the test lets
-/// it end, so an input can arrive while the failed attempt still drains.
 struct DrainingModel {
     calls: AtomicUsize,
     streams: Mutex<Vec<mpsc::UnboundedReceiver<std::result::Result<ModelChunk, HostError>>>>,
@@ -1191,8 +1170,6 @@ impl ModelDriver for DrainingModel {
     }
 }
 
-/// Waits until the applied input's event was dispatched, so every listener,
-/// the steer gate included, handled it.
 async fn wait_input_applied(session: &Session, input_id: &str) {
     let mut dispatch = session.dispatch_watch("main").unwrap();
     loop {
@@ -1212,9 +1189,6 @@ async fn wait_input_applied(session: &Session, input_id: &str) {
     }
 }
 
-/// A steer consumed while the request waits to retry replaces it: the
-/// attempt that showed its thought wrote no fact, so the next attempt starts
-/// without visible output and the request is still replaceable.
 #[tokio::test(start_paused = true)]
 async fn a_steer_during_the_retry_backoff_replaces_the_attempt() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1310,9 +1284,6 @@ async fn a_steer_during_the_retry_backoff_replaces_the_attempt() {
     .unwrap();
 }
 
-/// A steer that arrives while a failed attempt drains does not rewrite a
-/// terminal failure: the gate a shown thought closed stays closed, and the
-/// turn ends with the provider's failure instead of a replacement.
 async fn a_steer_during_a_terminal_failure(kind: ModelFailureKind, retry_after: Option<Duration>) {
     let (cut, cut_stream) = mpsc::unbounded_channel();
     let (steer, steer_stream) = mpsc::unbounded_channel();
@@ -1423,8 +1394,6 @@ async fn a_steer_during_a_non_retryable_failure_drain_keeps_the_failure() {
     .unwrap();
 }
 
-/// A retryable failure whose wait does not fit the budget stops at once; a
-/// steer during the drain cannot replace it either.
 #[tokio::test(start_paused = true)]
 async fn a_steer_during_a_spent_retry_budget_drain_keeps_the_failure() {
     tokio::time::timeout(
@@ -1438,8 +1407,6 @@ async fn a_steer_during_a_spent_retry_budget_drain_keeps_the_failure() {
     .unwrap();
 }
 
-/// Rejects the first attempt's credential and holds the refresh until the test
-/// releases it, while the scripted model keeps the next attempt at the driver.
 #[derive(Clone)]
 struct CredentialRefresh {
     refreshing: Arc<Notify>,
@@ -1469,8 +1436,6 @@ impl ResolveModelConnection for CredentialRefresh {
     }
 }
 impl RecoverModelConnection for CredentialRefresh {
-    /// A rejected credential is refreshed once; the refreshed connection
-    /// rejects it for good.
     fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection {
         if !matches!(
             error,
@@ -1518,9 +1483,6 @@ impl Plugin for CredentialRefreshHosts {
     }
 }
 
-/// A credential refresh keeps the failed attempt's shown thought and does not
-/// let a steer replace the request; the retry that follows a successful
-/// refresh starts from nothing and is replaceable again.
 #[tokio::test(start_paused = true)]
 async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1535,7 +1497,7 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
         let refresh = CredentialRefresh::new();
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder
-            .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+            .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
             .session_value(Arc::new(
                 dim_agent_capabilities::history::HistoryRenderer::default(),
             ))
@@ -1696,8 +1658,6 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
     .unwrap();
 }
 
-/// The comparison the pull request reports: 2,000 deltas of 8 bytes, 20 ms
-/// apart, measure the updates and serialized bytes one subscriber sees.
 #[tokio::test(start_paused = true)]
 async fn thinking_progress_volume_is_throttled() {
     let (chunks, receiver) = mpsc::unbounded_channel();
@@ -1765,9 +1725,6 @@ async fn thinking_progress_volume_is_throttled() {
     agent.close().await.unwrap();
 }
 
-/// A retry that replaces a shown attempt and stops without showing anything
-/// of its own must say so on the terminal fact: the empty progress frame
-/// between the attempts can be coalesced away.
 #[tokio::test(start_paused = true)]
 async fn a_retry_that_emits_no_output_names_its_boundary_on_the_terminal() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1851,8 +1808,6 @@ async fn a_retry_that_emits_no_output_names_its_boundary_on_the_terminal() {
     .unwrap();
 }
 
-/// The final attempt's own shown thought is not the replaced attempt's: the
-/// terminal fact names the block it left open, so clients keep that row.
 #[tokio::test(start_paused = true)]
 async fn a_retry_that_shows_its_own_thought_names_that_block_on_the_terminal() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1911,8 +1866,6 @@ async fn a_retry_that_shows_its_own_thought_names_that_block_on_the_terminal() {
                 Ok(ModelChunk::Thinking("second attempt".into())),
             ],
         );
-        // The guard holds the progress cell; drop it before the request can
-        // clear the progress and finish the turn.
         let part = {
             let shown = progress
                 .wait_for(|progress| progress.thinking == "second attempt")
@@ -1942,7 +1895,6 @@ async fn a_retry_that_shows_its_own_thought_names_that_block_on_the_terminal() {
     .unwrap();
 }
 
-/// A request that was never retried omits the retry boundary.
 #[tokio::test(start_paused = true)]
 async fn a_failure_without_a_retry_omits_the_retry_boundary() {
     tokio::time::timeout(Duration::from_secs(10), async {

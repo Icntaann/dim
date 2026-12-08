@@ -125,8 +125,6 @@ async fn an_idle_shutdown_is_refused_for_process_work_and_accepted_once_the_firs
     let created = client.rpc("session.create", create(json!([]))).await;
     assert_ok(&created);
     let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    // `session.create` returns before its opening input is dispatched; until
-    // then the Session counts as running for `ifIdle`.
     assert_ok(
         &client
             .rpc("session.idle", json!({"sessionId":sid,"branchId":"main"}))
@@ -140,10 +138,6 @@ async fn an_idle_shutdown_is_refused_for_process_work_and_accepted_once_the_firs
     );
 }
 
-/// The daemon an idle shutdown would disturb is counted and kept: another
-/// connection, a Session another connection attached, and a Session the
-/// requesting connection attached itself all refuse it, with the counts that
-/// refused it, and the daemon keeps serving.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_shutdown_is_refused_while_another_client_uses_the_daemon() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -222,8 +216,6 @@ async fn an_idle_shutdown_is_refused_while_another_client_uses_the_daemon() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
-/// A turn running in a Session whose client left still counts as use: the
-/// daemon is kept, and the running turn is not interrupted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_shutdown_is_refused_while_a_turn_runs() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -283,8 +275,6 @@ async fn an_idle_shutdown_is_refused_while_a_turn_runs() {
         .expect("a refused idle shutdown does not prevent cleanup");
 }
 
-/// With nothing else attached or running, the idle variant stops the daemon
-/// exactly as the plain call does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_shutdown_stops_an_idle_daemon() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
@@ -293,8 +283,6 @@ async fn an_idle_shutdown_stops_an_idle_daemon() {
     let created = client.rpc("session.create", create(json!([]))).await;
     assert_ok(&created);
     let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    // `session.create` returns before its opening input is dispatched; until
-    // then the Session counts as running for `ifIdle`.
     assert_ok(
         &client
             .rpc("session.idle", json!({"sessionId":sid,"branchId":"main"}))
@@ -306,8 +294,6 @@ async fn an_idle_shutdown_stops_an_idle_daemon() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
-/// Without `ifIdle`, a shutdown request still proceeds whatever other
-/// clients are connected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plain_shutdown_ignores_other_connections() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;

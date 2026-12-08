@@ -1,5 +1,3 @@
-//! #656: workspace reads retain images in history; a vision model receives
-//! them as pixels and a text-only model as references.
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
@@ -448,8 +446,6 @@ async fn accumulated_user_and_read_images_follow_model_routing() {
     assert!(endpoint.await.unwrap_err().is_cancelled());
 }
 
-/// Captures what WorkspaceTools registers, as SessionStore's `sessionFiles`
-/// service would receive it.
 struct RecordedOutputs(Arc<Mutex<Vec<PathBuf>>>);
 impl SessionFilesService for RecordedOutputs {
     fn put(
@@ -493,8 +489,6 @@ impl SessionFilesService for RecordedOutputs {
     }
 }
 
-/// ADR 013 D2: an offloaded `read` result registers its path before the
-/// result reaches the model, through the Session part's process service.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_offloaded_read_result_registers_its_output_path() {
     let home = home();

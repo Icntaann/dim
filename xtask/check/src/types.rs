@@ -1,9 +1,3 @@
-//! `types` writes the TypeScript declarations of the services marked
-//! `#[rutis::service]` that `dim-app-server` serves (rutis usage §3.4) to
-//! `npm/branch-services.d.ts`, and the addresses a plugin of any language uses
-//! to call a Session's or a line's data face by id
-//! ([#2127](https://github.com/arcships/dim/issues/2127)); `check` fails when
-//! that file is stale.
 use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -12,10 +6,6 @@ fn file(root: &Path) -> PathBuf {
     root.join("npm/branch-services.d.ts")
 }
 
-/// The two data operations' requests, narrowed to what a route resolves: the
-/// `service` is a data face of the target scope, `method` one of its methods,
-/// and `args` the method's parameters, so a typo fails `tsc`
-/// ([#2127](https://github.com/arcships/dim/issues/2127)).
 fn calls(root: &Path, services: &str) -> Result<String> {
     let unroutable = unroutable(root)?;
     let exported = exported_services(services);
@@ -30,8 +20,6 @@ fn calls(root: &Path, services: &str) -> Result<String> {
     let mut session = Vec::new();
     let mut line = Vec::new();
     for (name, group) in registered(root)? {
-        // The Session's own scope resolves a line and the Session's faces; it
-        // is not one of the faces a routed call resolves.
         if unroutable.contains(&name) || name == "sessionScope" {
             continue;
         }
@@ -53,16 +41,10 @@ fn calls(root: &Path, services: &str) -> Result<String> {
     line.sort();
     line.dedup();
     let refused = lifecycle(root)?;
-    // The list and the signatures must name the same operations: a signature
-    // that cannot cross languages but is missing fails, and so does a listed
-    // operation whose signature can.
     let groups = registered(root)?;
     let derived: Vec<(String, String)> = derived_lifecycle(root)?
         .into_iter()
-        // Only a service a route resolves, and only an operation the file
-        // declares, is part of that surface.
         .filter(|(service, method)| {
-            // Only a Session or branch face crosses through a route at all.
             let in_scope = groups
                 .iter()
                 .any(|(name, group)| name == service && (group == "session" || group == "branch"));
@@ -120,8 +102,6 @@ fn calls(root: &Path, services: &str) -> Result<String> {
     Ok(text)
 }
 
-/// Service catalog names mapped to their exported TypeScript interface names
-/// from the generated `Services` interface.
 fn exported_services(services: &str) -> std::collections::BTreeMap<&str, &str> {
     let mut map = std::collections::BTreeMap::new();
     let Some(start) = services.find("export interface Services {") else {
@@ -143,9 +123,6 @@ fn exported_services(services: &str) -> std::collections::BTreeMap<&str, &str> {
     map
 }
 
-/// The catalog name and group of every service the workspaces' crates
-/// register, read from the registration calls themselves: a name is in a group
-/// because some `register`/`register_shared_instance` call puts it there.
 fn registered(root: &Path) -> Result<Vec<(String, String)>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(root.join("crates"))? {
@@ -211,8 +188,6 @@ fn expressions(block: &syn::Block, found: &mut Vec<(String, String)>) {
     }
 }
 
-/// One `register`/`register_shared_instance` call, with the group its
-/// arguments name.
 fn call(expression: &syn::Expr, found: &mut Vec<(String, String)>) {
     if let syn::Expr::MethodCall(method) = expression {
         if method.method == "register_shared_instance" {
@@ -259,7 +234,6 @@ fn call(expression: &syn::Expr, found: &mut Vec<(String, String)>) {
     }
 }
 
-/// The role a group argument names: `session`, `branch`, or their constants.
 fn group_of(expression: &syn::Expr) -> Option<&'static str> {
     match expression {
         syn::Expr::Path(path) => {
@@ -278,13 +252,10 @@ fn group_of(expression: &syn::Expr) -> Option<&'static str> {
     }
 }
 
-/// The Rust type a registration is for: `register::<T>`'s argument, or a
-/// string name.
 fn type_argument(arguments: &syn::PathArguments) -> Option<String> {
     Some(catalog_name(&rust_type_argument(arguments)?))
 }
 
-/// The Rust type a turbofish names, as written.
 fn rust_type_argument(arguments: &syn::PathArguments) -> Option<String> {
     let syn::PathArguments::AngleBracketed(arguments) = arguments else {
         return None;
@@ -306,7 +277,6 @@ fn rust_type_argument(arguments: &syn::PathArguments) -> Option<String> {
     })
 }
 
-/// A name argument as written: `"name"` or `name_of::<T>()`.
 fn name_of(expression: &syn::Expr) -> Option<String> {
     match expression {
         syn::Expr::Lit(syn::ExprLit {
@@ -341,9 +311,6 @@ fn name_of(expression: &syn::Expr) -> Option<String> {
     }
 }
 
-/// The operations routing does not resolve, read from the runtime's own list:
-/// a call that needs a cancellation or a caller-side cleanup keeps its lifetime
-/// only when it is made directly.
 fn lifecycle(root: &Path) -> Result<Vec<(String, String)>> {
     let path = root.join("crates/dim-agent-runtime/src/route.rs");
     let ast = syn::parse_file(&std::fs::read_to_string(&path)?)?;
@@ -393,17 +360,6 @@ fn lifecycle(root: &Path) -> Result<Vec<(String, String)>> {
     Ok(found)
 }
 
-/// The operations a catalog's own method signatures say a routed call cannot
-/// carry: a parameter that is the calling row, a cancellation, or a callback.
-/// Read from the `#[rutis::service]` blocks themselves, so a new operation of
-/// that kind cannot slip past the list the runtime refuses.
-///
-/// What it recognizes: a `Ctx` or a reference to one, the `CancelledFn` and
-/// `CancellationToken` aliases, and `Fn(..)` as a trait object, behind `Arc`, or
-/// as `impl Fn`, and a bare `fn(..)` pointer. What it still misses: any other
-/// alias of those types; an operation written that way is a review-time
-/// guarantee, and the two-way comparison reports it as a listed operation whose
-/// signature looks routable.
 fn derived_lifecycle(root: &Path) -> Result<Vec<(String, String)>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(root.join("crates"))? {
@@ -460,8 +416,6 @@ fn service_blocks(items: &[syn::Item], found: &mut Vec<(String, String)>) {
     }
 }
 
-/// Whether a parameter type is one a routed call cannot carry: the calling
-/// row, a cancellation, or a callback.
 fn carries_lifecycle(ty: &syn::Type) -> bool {
     match ty {
         syn::Type::Reference(reference) => carries_lifecycle(&reference.elem),
@@ -495,7 +449,6 @@ fn carries_lifecycle(ty: &syn::Type) -> bool {
     }
 }
 
-/// Whether the file declares `method` on `service`'s interface.
 fn declares_method(services: &str, service: &str, method: &str) -> bool {
     let exported = exported_services(services);
     let typed = exported.get(service).copied().or_else(|| {
@@ -521,8 +474,6 @@ fn declares_method(services: &str, service: &str, method: &str) -> bool {
         .any(|line| line.trim_start().starts_with(&format!("{method}(")))
 }
 
-/// The catalog name of a `#[rutis::service]` impl block: the explicit
-/// `name = "..."` argument when set, else the camelCased Rust type name.
 fn service_name(block: &syn::ItemImpl) -> String {
     for attr in &block.attrs {
         if !is_service(attr) {
@@ -543,7 +494,6 @@ fn service_name(block: &syn::ItemImpl) -> String {
     catalog_name(&type_name(&block.self_ty))
 }
 
-/// `#[service]`, `#[service(skip)]` or their `rutis::` spellings.
 fn is_service(attr: &syn::Attribute) -> bool {
     let path = attr.path();
     let segments: Vec<String> = path
@@ -560,7 +510,6 @@ fn skip_argument(attr: &syn::Attribute) -> bool {
         .is_ok_and(|argument| argument == "skip")
 }
 
-/// The last path segment of a type.
 fn type_name(ty: &syn::Type) -> String {
     match ty {
         syn::Type::Path(path) => path
@@ -573,7 +522,6 @@ fn type_name(ty: &syn::Type) -> String {
     }
 }
 
-/// The name a method crosses as: `publish_file` is `publishFile`.
 fn camel(ident: &str) -> String {
     let mut camel = String::new();
     for (index, part) in ident.split('_').enumerate() {
@@ -590,9 +538,6 @@ fn camel(ident: &str) -> String {
     camel
 }
 
-/// The names routing does not resolve, read from the runtime that refuses
-/// them: its registration points, plus the two lifecycle services. A missing
-/// list is an error, never an empty one.
 fn unroutable(root: &Path) -> Result<Vec<String>> {
     let path = root.join("crates/dim-agent-runtime/src/route.rs");
     let source = std::fs::read_to_string(&path)?;
@@ -632,9 +577,6 @@ fn unroutable(root: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// The names an assembly marks internal, read from the calls that mark them and
-/// from the product's table of `(name, reason)` pairs: a route refuses them, so
-/// the generated requests do not offer them.
 fn internal(root: &Path) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(root.join("crates"))? {
@@ -674,8 +616,6 @@ fn marks(items: &[syn::Item], names: &mut Vec<String>) {
     }
 }
 
-/// The product's table of internal names: `for (name, reason) in [("a", "r"), …]`
-/// feeding `internal_name(name, reason)`.
 fn internal_table(items: &[syn::Item], names: &mut Vec<String>) {
     for item in items {
         match item {
@@ -715,8 +655,6 @@ fn tables_in(block: &syn::Block, names: &mut Vec<String>) {
     }
 }
 
-/// Whether a loop body hands its pair to `internal_name`, as the product's
-/// face table does; any other table of pairs is unrelated data.
 fn feeds_internal_name(block: &syn::Block) -> bool {
     fn mentions(expression: &syn::Expr) -> bool {
         match expression {
@@ -780,9 +718,6 @@ fn marks_in(block: &syn::Block, names: &mut Vec<String>) {
     }
 }
 
-/// The catalog name of a Rust type: its type name with the leading word
-/// lowercased, as `#[rutis::service]` names a type (`InputQueue` is
-/// `inputQueue`).
 fn catalog_name(type_name: &str) -> String {
     let ident = type_name
         .trim_start_matches("dyn ")
@@ -818,8 +753,6 @@ fn declarations(root: &Path) -> Result<String> {
         )
         .declared("serde_json::Value", "import('./plugin.js').BridgeJsonValue")
         .declared("dim_app_server::protocol::SessionIds", "string[]")
-        // The generator reads neither `optional_non_null` decoding nor a
-        // flattened `Option` group, so these keep hand-written shapes (#2606).
         .declared("dim_app_server::protocol::Workspaces", "string | string[]")
         .declared(
             "dim_app_server::protocol::Catalog",
@@ -887,16 +820,8 @@ fn declarations(root: &Path) -> Result<String> {
     Ok(text + "\n" + &calls)
 }
 
-/// The members the wire carries as present or absent and never as `null`:
-/// their serde form refuses an explicit null
-/// (`dim_agent_types::optional_non_null`). `rutis-types` writes every
-/// `Option<T>` as `T | null` and ignores `deserialize_with`, so their
-/// declarations are narrowed to the wire's form here.
 const PRESENT_OR_ABSENT: &[(&str, &str)] = &[("TimelineInfo", "title"), ("BranchOptions", "title")];
 
-/// Writes the [`PRESENT_OR_ABSENT`] members as `T` rather than `T | null`. A
-/// listed member the declarations no longer carry fails: a renamed or retyped
-/// field must not leave a stale `| null` behind.
 fn present_or_absent(services: String) -> Result<String> {
     let mut text = String::with_capacity(services.len());
     let mut owner = String::new();
@@ -944,8 +869,6 @@ fn present_or_absent(services: String) -> Result<String> {
     Ok(text)
 }
 
-/// Drops the generated `LineCall`/`SessionCall` declarations, which the
-/// narrowed ones replace.
 fn replaced(services: String) -> String {
     let mut text = String::new();
     let mut skipping = false;

@@ -1,6 +1,3 @@
-//! A raw rutis root with EventHub, the real plugin files and a fixture
-//! `sessions` service, so a test can observe every input write, fail one on
-//! demand, and hold deliveries in flight together.
 #![allow(
     dead_code,
     reason = "shared EventHub test fixture keeps unused helper hooks"
@@ -34,7 +31,6 @@ use std::{
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-/// One `timelineContext.input` write as the fake service received it.
 #[derive(Debug, Clone)]
 pub struct InputCall {
     pub session_id: String,
@@ -42,7 +38,6 @@ pub struct InputCall {
     pub mode: String,
     pub submission_id: String,
     pub text: String,
-    /// The block's key name, absent for a block that is delivered once.
     pub key: Option<String>,
     pub retire: bool,
 }
@@ -59,35 +54,19 @@ impl InputCall {
 
 struct Inner {
     calls: Mutex<Vec<InputCall>>,
-    /// Session id to the error code its input answers; absent accepts.
     failures: Mutex<HashMap<String, &'static str>>,
-    /// A submission-id needle and the error code a matching input answers,
-    /// so a test can refuse one guide write of a creation (design §3.3).
     refusals: Mutex<Vec<(String, &'static str)>>,
-    /// Submission-id needles whose input call fails at the transport level,
-    /// so the caller cannot know whether the write happened.
     transports: Mutex<Vec<String>>,
-    /// `session|branch|submission` to the input an accepted write committed,
-    /// which `lookup` answers (design §2.4).
     accepted: Mutex<HashMap<String, (String, u64)>>,
-    /// Session ids `exists` answers `false` for (design §3.4).
     missing: Mutex<std::collections::HashSet<String>>,
-    /// Session id to the error code its `defaultBranchId` read answers.
     default_failures: Mutex<HashMap<String, &'static str>>,
-    /// Session id to the error code its first `defaultBranchId` read answers;
-    /// that read removes it, so the next one answers the branch.
     default_once: Mutex<HashMap<String, &'static str>>,
-    /// The `defaultBranchId` reads answered (timeline branches §20.22).
     defaults: AtomicUsize,
-    /// The `lookup` calls answered (design §2.4).
     lookups: AtomicUsize,
     sequence: AtomicU64,
     gate: Mutex<Option<Arc<Gate>>>,
 }
 
-/// The fixture `sessions` service (design Appendix F's `Key<dyn HostDispatch>`
-/// at `host_key("sessions")`), with the envelope `{ok, value}` the real one
-/// answers.
 #[derive(Clone)]
 pub struct FakeSessions {
     inner: Arc<Inner>,
@@ -121,7 +100,6 @@ impl FakeSessions {
     pub fn clear(&self) {
         self.inner.calls.lock().unwrap().clear();
     }
-    /// Answers the inputs of `session` with `code` (design §2.3's `failed`).
     pub fn fail(&self, session: &str, code: &'static str) {
         self.inner
             .failures
@@ -132,8 +110,6 @@ impl FakeSessions {
     pub fn accept(&self, session: &str) {
         self.inner.failures.lock().unwrap().remove(session);
     }
-    /// Answers `session`'s `defaultBranchId` read with `code`, as a Session
-    /// whose Session service cannot answer does.
     pub fn fail_default(&self, session: &str, code: &'static str) {
         self.inner
             .default_failures
@@ -141,9 +117,6 @@ impl FakeSessions {
             .unwrap()
             .insert(session.to_owned(), code);
     }
-    /// Answers `session`'s first `defaultBranchId` read with `code` and the
-    /// next ones with its branch, so a test can tell a reused answer from a
-    /// second read (timeline branches §20.22).
     pub fn fail_default_once(&self, session: &str, code: &'static str) {
         self.inner
             .default_once
@@ -151,8 +124,6 @@ impl FakeSessions {
             .unwrap()
             .insert(session.to_owned(), code);
     }
-    /// Answers `exists` `false` for `session`, as a deleted Session does
-    /// (design §3.4).
     pub fn deleted(&self, session: &str) {
         self.inner
             .missing
@@ -163,19 +134,12 @@ impl FakeSessions {
     pub fn restored(&self, session: &str) {
         self.inner.missing.lock().unwrap().remove(session);
     }
-    /// How many `defaultBranchId` reads the fixture answered (timeline
-    /// branches §20.22): a publish that is refused before it resolves its
-    /// targets reads none.
     pub fn default_reads(&self) -> usize {
         self.inner.defaults.load(Ordering::SeqCst)
     }
-    /// How many `lookup` calls the fixture answered (design §2.4).
     pub fn lookups(&self) -> usize {
         self.inner.lookups.load(Ordering::SeqCst)
     }
-    /// Answers any input whose submission id contains `needle` with `code`,
-    /// so one guide write of a creation fails while its others succeed
-    /// (design §3.3).
     pub fn refuse(&self, needle: &str, code: &'static str) {
         self.inner
             .refusals
@@ -183,9 +147,6 @@ impl FakeSessions {
             .unwrap()
             .push((needle.to_owned(), code));
     }
-    /// Makes any input whose submission id contains `needle` fail at the
-    /// transport level: the call itself fails, so whether the write happened
-    /// is unknown (design Appendix C).
     pub fn fail_transport(&self, needle: &str) {
         self.inner
             .transports
@@ -193,14 +154,9 @@ impl FakeSessions {
             .unwrap()
             .push(needle.to_owned());
     }
-    /// Holds every input call until [`Gate::release`], counting those in
-    /// flight.
     pub fn gate(&self) -> Arc<Gate> {
         self.install(Gate::default())
     }
-    /// Holds every guide write (`key.use` `live`) until [`Gate::release`];
-    /// retires pass, so a test can keep a creation in flight while a removal
-    /// runs against the same source (design §3.3).
     pub fn gate_live(&self) -> Arc<Gate> {
         self.install(Gate {
             live_only: true,
@@ -226,9 +182,7 @@ impl HostDispatch for FakeSessions {
             return Err(BridgeError::value("expected one request object"));
         };
         match method {
-            // One `timelineContext` operation on a line (design §2.4).
             "call" => self.line_call(write),
-            // The `sessions.exists` read (design §3.4).
             "exists" => {
                 let session = write["sessionId"].as_str().unwrap_or_default().to_owned();
                 let exists = !self.inner.missing.lock().unwrap().contains(&session);
@@ -236,9 +190,6 @@ impl HostDispatch for FakeSessions {
                     Ok(json!({ "ok": true, "value": { "exists": exists } }).into())
                 }))
             }
-            // The `sessions.defaultBranchId` read (timeline branches §20.22):
-            // every fixture Session is on its root, and one the fixture was
-            // told is gone answers as a closed Session does.
             "defaultBranchId" => {
                 self.inner.defaults.fetch_add(1, Ordering::SeqCst);
                 let session = write["sessionId"].as_str().unwrap_or_default().to_owned();
@@ -282,8 +233,6 @@ impl HostDispatch for FakeSessions {
 }
 
 impl FakeSessions {
-    /// A routed call the fixture resolves itself: `timelineContext.input`,
-    /// `waitPublished` and `lookup` on the line `lineId` names.
     fn line_call(&self, request: Json) -> Reply {
         if request["service"] != json!("timelineContext") {
             return Err(BridgeError::value(format!(
@@ -341,9 +290,6 @@ impl FakeSessions {
             retire: write["blocks"][0]["retire"] == json!(true),
         };
         let inner = self.inner.clone();
-        // Recorded at arrival, before any gate: the order of the recorded
-        // inputs is the order the writes were made, not the order they
-        // finished (design §3.3's race).
         let code = inner
             .failures
             .lock()
@@ -410,9 +356,7 @@ impl FakeSessions {
     }
 }
 
-/// The gate the fake service holds its input calls behind.
 pub struct Gate {
-    /// Hold guide writes only; retires pass.
     live_only: bool,
     in_flight: AtomicUsize,
     max: AtomicUsize,
@@ -469,10 +413,6 @@ impl Gate {
     }
 }
 
-/// The fixture producer's own state: its row's context and the key it reads
-/// `eventHub` with on every call (design Appendix F: a producer reads the
-/// service per call), the declaration it makes whenever it finds the service
-/// (design §2.1), and how many times it declared.
 #[derive(Default)]
 pub struct ProducerState {
     installed: Mutex<Option<(Ctx, Key<EventHub>)>>,
@@ -481,7 +421,6 @@ pub struct ProducerState {
 }
 
 impl ProducerState {
-    /// The declaration this producer makes whenever it finds the service.
     pub fn declare_on_find(&self, declaration: DeclareRequest) {
         *self.declaration.lock().unwrap() = Some(declaration);
     }
@@ -494,14 +433,11 @@ impl ProducerState {
     pub fn ctx(&self) -> Ctx {
         self.installed.lock().unwrap().as_ref().unwrap().0.clone()
     }
-    /// The service as the row reads it now: absent while EventHub is off or
-    /// reloading (design §2.1, Appendix F).
     pub fn hub(&self) -> Option<Arc<EventHub>> {
         let installed = self.installed.lock().unwrap();
         let (ctx, key) = installed.as_ref()?;
         ctx.get_at(key)
     }
-    /// How many declarations this producer made.
     pub fn declares(&self) -> usize {
         self.declares.load(Ordering::SeqCst)
     }
@@ -524,8 +460,6 @@ impl ProducerState {
             .ok_or_else(|| EventHubError::new("no_caller_row", "eventHub is not installed"))?;
         let ctx = self.ctx();
         match hub.publish(&ctx, request.clone()).await {
-            // A publish that answers `unknown_source` declares again and
-            // retries once (design §2.1's producer pattern).
             Err(error) if error.code == "unknown_source" => {
                 let Some(declaration) = self.declaration() else {
                     return Err(error);
@@ -549,17 +483,12 @@ impl DynPlugin for ProducerPart {
         &self.name
     }
     fn injects(&self) -> Vec<TypeKey> {
-        // No injected dependency: a producer reads `eventHub` optionally with
-        // `get_at`, so nothing reapplies it when EventHub does (design §2.1).
         Vec::new()
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let state = self.state.clone();
             let key = self.hub.clone();
-            // Register the notice listener first, then read the service: a
-            // service provided between the two steps is not missed (design
-            // §2.1).
             {
                 let state = state.clone();
                 let key = key.clone();
@@ -590,8 +519,6 @@ impl DynPlugin for ProducerPart {
     }
 }
 
-/// The declaration the fixture producer makes when it is mounted before
-/// EventHub: `im` with `im.message`, delivered `queue` (design A.1).
 pub fn im_declaration() -> DeclareRequest {
     DeclareRequest {
         source: "im".into(),
@@ -604,14 +531,12 @@ pub fn im_declaration() -> DeclareRequest {
     }
 }
 
-/// A mounted root and the handles a test drives it with.
 pub struct Fixture {
     pub root: Ctx,
     pub dir: PathBuf,
     pub sessions: FakeSessions,
     pub producer: Arc<ProducerState>,
     pub management: Arc<ManagementMethods>,
-    /// The `eventhub` row, kept so a test can restart it (design §2.1).
     hub: FiberView,
     hub_key: Key<EventHub>,
 }
@@ -621,20 +546,12 @@ impl Fixture {
         Self::mount_with(dir, false).await
     }
 
-    /// [`mount`](Self::mount), with the fixture producer mounted before
-    /// EventHub: it applies with no service, reads none, and declares on
-    /// `eventhub/ready` (design §2.1, Appendix D item 12).
     pub async fn mount_producer_first(dir: &Path) -> Self {
         Self::mount_with(dir, true).await
     }
 
     async fn mount_with(dir: &Path, producer_first: bool) -> Self {
-        // The authorized root is opened component by component without
-        // following links, so it must be the canonical path (`/private/var`
-        // on macOS, not `/var`).
         let dir = dir.canonicalize().unwrap();
-        // The host creates the plugin-files directory it authorizes
-        // (`crates/dim-app-server/src/cli.rs` does this for the product).
         std::fs::create_dir_all(dir.join("eventhub")).unwrap();
         let root = Ctx::root().unwrap();
         (&root.plugin(FileStoragePlugin::new(vec![dir.clone()])))
@@ -661,8 +578,6 @@ impl Fixture {
         let state = Arc::new(InstanceState::default());
         let hub_key = names.key().unwrap();
         let hub = if producer_first {
-            // The producer applies while EventHub provides nothing: its
-            // optional read finds no service, and it declares on the notice.
             producer.declare_on_find(im_declaration());
             (&root.plugin(ProducerPart {
                 name: "EventHubFixtureProducer".into(),
@@ -712,15 +627,10 @@ impl Fixture {
         }
     }
 
-    /// Restarts the `eventhub` row, as a reload of Agents, `pluginFiles`,
-    /// `managementMethods` or `partRegistry` does: the plugin instance
-    /// survives and `apply` runs again (design §2.1).
     pub async fn restart_hub(&self) {
         self.hub.restart().await.unwrap();
     }
 
-    /// Mounts another producer row, whose context and declaration live until
-    /// the returned view is shut down (design §2.1's row lifetime).
     pub async fn producer_row(&self, name: &str) -> (Arc<ProducerState>, rutis::host::FiberView) {
         let state = Arc::new(ProducerState::default());
         let view = self.root.plugin(ProducerPart {
@@ -732,7 +642,6 @@ impl Fixture {
         (state, view)
     }
 
-    /// Calls one `eventhub.*` method through its provider, the way Rpc does.
     pub async fn call(&self, method: &str, params: Json) -> Result<Json, RpcError> {
         let provider = match self.management.owner(method) {
             Owner::Active(provider) => provider,
@@ -752,7 +661,6 @@ impl Fixture {
         reply
     }
 
-    /// The `eventhub.subscriptions` list.
     pub async fn subscriptions(&self, session: Option<&str>) -> Vec<Json> {
         let params = match session {
             Some(session) => json!({ "sessionId": session }),
@@ -781,7 +689,6 @@ impl Fixture {
         Ok(reply["subscriptionId"].as_str().unwrap().to_owned())
     }
 
-    /// Removes one subscription through its management method.
     pub async fn unsubscribe(&self, subscription_id: &str) -> Result<(), RpcError> {
         self.call(
             "eventhub.unsubscribe",
@@ -791,14 +698,10 @@ impl Fixture {
         Ok(())
     }
 
-    /// The subscription file's path on disk.
     pub fn file(&self) -> PathBuf {
         self.dir.join("eventhub/subscriptions.json")
     }
 
-    /// Makes the next subscription-file write fail and returns the undo: the
-    /// `eventhub` directory loses its write bit, and its bytes stay as they
-    /// are (design A.5's storage failure).
     pub fn block_writes(&self) -> BlockedWrites {
         let directory = self.dir.join("eventhub");
         std::fs::create_dir_all(&directory).unwrap();
@@ -828,7 +731,6 @@ impl Drop for BlockedWrites {
     }
 }
 
-/// A disposable plugin-files directory.
 pub fn directory() -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
     #[cfg(unix)]
@@ -839,10 +741,6 @@ pub fn directory() -> tempfile::TempDir {
     directory
 }
 
-/// The product's assembly in a minimal host: the row builder builds EventHub
-/// from its factory on every generation, so the state the factory captured is
-/// the install's (design §2.1), while the `sessions` service is the fixture's
-/// fake, so a test can gate, refuse and look up every input.
 pub struct LoaderFixture {
     pub host: MinimalHost,
     pub sessions: FakeSessions,
@@ -852,13 +750,10 @@ pub struct LoaderFixture {
 }
 
 impl LoaderFixture {
-    /// Starts the host, with EventHub built by its factory.
     pub async fn mount() -> Self {
         Self::mount_with_session_files(None).await
     }
 
-    /// [`mount`](Self::mount) with a `sessionFiles` service, whose puts a test
-    /// controls (design §3.2).
     pub async fn mount_with_session_files(
         session_files: Option<Arc<dyn SessionFilesService>>,
     ) -> Self {
@@ -866,8 +761,6 @@ impl LoaderFixture {
         let path = dir.path().canonicalize().unwrap();
         std::fs::create_dir_all(path.join("eventhub")).unwrap();
         let mut builder = AgentBuilder::new(AgentConfig::default());
-        // The product's catalog registers the names these rows build with
-        // (`crates/dim-app-server/src/lib.rs`).
         *builder.catalog_mut() = dim_app_server::catalog();
         builder
             .plugin(|names| Ok(Box::new(PluginFilesPlugin::new(names, 0)?) as Box<dyn DynPlugin>));
@@ -912,7 +805,6 @@ impl LoaderFixture {
         }
     }
 
-    /// Calls one `eventhub.*` method through its provider, the way Rpc does.
     pub async fn call(&self, method: &str, params: Json) -> Result<Json, RpcError> {
         let provider = match self.management.owner(method) {
             Owner::Active(provider) => provider,
@@ -969,8 +861,6 @@ impl LoaderFixture {
             .unwrap_or_default()
     }
 
-    /// Emits the process notice a successful delete emits, from the host's
-    /// root as Agents does (design §9.1).
     pub async fn session_deleted(&self, session: &str) {
         self.host
             .root()
@@ -982,14 +872,11 @@ impl LoaderFixture {
             .unwrap();
     }
 
-    /// The subscription file's path on disk.
     pub fn file(&self) -> PathBuf {
         self.dir.path().join("eventhub/subscriptions.json")
     }
 }
 
-/// A `sessionFiles` service whose every put fails: the marker keeps
-/// `truncated="true"` and the receipt `truncated: true` (design §3.2).
 pub struct FailingSessionFiles;
 
 fn failed() -> SessionFileError {
@@ -1043,15 +930,12 @@ impl SessionFilesService for FailingSessionFiles {
     }
 }
 
-/// A `sessionFiles` service that records every put and stores nothing: the
-/// retry test counts the one put a body over the limit makes (design §3.2).
 #[derive(Default)]
 pub struct CountingSessionFiles {
     puts: Mutex<Vec<(String, String)>>,
 }
 
 impl CountingSessionFiles {
-    /// The puts recorded so far, as `(session, name)`, in order.
     pub fn puts(&self) -> Vec<(String, String)> {
         self.puts.lock().unwrap().clone()
     }

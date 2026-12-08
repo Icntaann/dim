@@ -1,9 +1,3 @@
-//! Owner initialization of an Agents generation (#318) through `serve`, as
-//! process owners see it through `sessions`. No public flow can call
-//! `sessions` at a chosen point of that initialization, so these tests hold a
-//! stored Agent's instance creation inside its creation timeout, as a slow
-//! Agent would. The hold exists only in this crate's unit tests, like the
-//! title-write hold of the storage flow tests.
 use super::{AgentDirectory, AgentIndex, Inner, SessionRestored, sessions::LaunchRequest};
 use crate::ServerConfig;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
@@ -24,7 +18,6 @@ mod slots;
 type Hold = (String, oneshot::Sender<Ctx>, oneshot::Receiver<()>);
 static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
 
-/// Holds the next instance creation of one Agent until it is dropped.
 struct HeldCreation {
     arrived: oneshot::Receiver<Ctx>,
     _release: oneshot::Sender<()>,
@@ -42,7 +35,6 @@ impl HeldCreation {
             _release: release,
         }
     }
-    /// The process root, once the held creation has started.
     async fn arrived(&mut self) -> Ctx {
         tokio::time::timeout(Duration::from_secs(10), &mut self.arrived)
             .await
@@ -50,7 +42,6 @@ impl HeldCreation {
             .unwrap()
     }
 }
-/// Called by `AgentIndex::load` inside the creation timeout.
 pub(super) async fn creation_held(agent_id: &str, root: &Ctx) {
     let hold = {
         let mut holds = HOLDS.lock().unwrap();
@@ -81,8 +72,6 @@ fn config(directory: &Path) -> ServerConfig {
         ..Default::default()
     }
 }
-/// A configuration whose process carries the Settings service, so loading a
-/// Session authorizes and owns the project of its cwd as the product does.
 fn product_config(directory: &Path) -> ServerConfig {
     let models = dim_agent_aimux::AimuxModels::from_config(
         serde_json::from_value::<dim_agent_aimux::config::ModelConfigFile>(json!({
@@ -172,7 +161,6 @@ async fn process_startup_and_restart_follow_rows_becoming_active() {
     server.join().await.unwrap();
 }
 
-/// One `sessions` call as a process owner makes it: the reply envelope.
 pub(super) async fn call(root: &Ctx, method: &str, request: Value) -> Value {
     let service = root
         .get_at::<dyn HostDispatch>(&host_key("sessions"))
@@ -184,7 +172,6 @@ pub(super) async fn call(root: &Ctx, method: &str, request: Value) -> Value {
         reply => panic!("sessions replies asynchronously: {:?}", reply.json()),
     }
 }
-/// The routed call that asks the line for the input `SUBMISSION` names.
 pub(super) fn lookup(session: &str) -> Value {
     json!({
         "sessionId": session,
@@ -195,7 +182,6 @@ pub(super) fn lookup(session: &str) -> Value {
     })
 }
 
-/// The routed call that writes the stored input.
 pub(super) fn stored_input(session: &str) -> Value {
     json!({
         "sessionId": session,
@@ -230,8 +216,6 @@ async fn launch(index: &Arc<AgentIndex>, agent: Option<String>, cwd: &Path) -> S
         .unwrap()
         .session_id
 }
-/// A new peer Agent. Closing it keeps its record: a stored Agent that is not
-/// running, which the next generation creates again.
 async fn peer(index: &AgentIndex) -> String {
     let host = index
         .create(uuid::Uuid::new_v4(), None, None)
@@ -240,12 +224,10 @@ async fn peer(index: &AgentIndex) -> String {
     host.agent_id.clone()
 }
 
-/// A native store whose default Agent owns a Session with one input.
 struct Stored {
     directory: PathBuf,
     default_agent: String,
     session: String,
-    /// The `lookup` reply for the input.
     accepted: Value,
 }
 async fn stored() -> Stored {
@@ -270,9 +252,6 @@ async fn stored() -> Stored {
     }
 }
 
-/// A process owner that looks up a committed input while the host starts
-/// gets `reloading` until the stored owners are installed, then the input;
-/// never a permanent `failed` for a healthy stored Session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sessions_never_fails_a_stored_session_while_its_owner_installs() {
     let stored = stored().await;
@@ -345,8 +324,6 @@ async fn a_stored_agent_creation_timeout_settles_during_progressing_startup() {
     std::fs::remove_dir_all(stored.directory).unwrap();
 }
 
-/// An execution-disabled host keeps its gate: it loads neither the default
-/// nor a stored Agent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn execution_disabled_hosts_load_no_stored_agent() {
     let stored = stored().await;
@@ -371,9 +348,6 @@ async fn execution_disabled_hosts_load_no_stored_agent() {
     std::fs::remove_dir_all(stored.directory).unwrap();
 }
 
-/// A failure reading the stored Agents is a returned initialization error:
-/// startup fails with it and cleans up, and is not recorded as an unavailable
-/// Agent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_owner_read_fails_startup_and_cleans_up() {
     let stored = stored().await;
@@ -410,12 +384,6 @@ async fn a_failed_owner_read_fails_startup_and_cleans_up() {
     std::fs::remove_dir_all(stored.directory).unwrap();
 }
 
-/// `restart("Agents")` keeps the per-Agent creation timeout and no overall
-/// deadline: a stored Agent whose creation times out is recorded
-/// unavailable, initialization continues, loaded Sessions stay loaded and
-/// the unavailable owner's Sessions keep their real error. A read on a
-/// Session that stays loaded is served by the directory while the next
-/// generation initializes ([#2227](https://github.com/arcships/dim/pull/2227)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agents_restart_records_a_creation_timeout_and_keeps_loaded_sessions() {
     let stored = stored().await;
@@ -436,8 +404,6 @@ async fn agents_restart_records_a_creation_timeout_and_keeps_loaded_sessions() {
         let root = held.arrived().await;
         let reply = call(&root, "call", lookup(&stored.session)).await;
         assert_eq!(reply, stored.accepted, "a loaded Session answers its read");
-        // A write is not served meanwhile: `timeline.append` answers the
-        // reload result and appends nothing.
         let before = dim_agent_runtime::testing::SessionLines::sequence(&loaded, "main").unwrap();
         let append = call(
             &root,
@@ -546,7 +512,6 @@ async fn agent_creation_waits_for_its_scope_dependency_before_publication() {
     server.join().await.unwrap();
 }
 
-/// A dependency-driven Agents reload initializes owners as a restart does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dependency_reload_records_a_creation_timeout_and_continues() {
     let home = std::env::temp_dir().join(format!("dim-owners-{}", uuid::Uuid::new_v4()));
@@ -585,9 +550,6 @@ async fn a_dependency_reload_records_a_creation_timeout_and_continues() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A settlement ends only its own Session's ownership, and an Agent's close
-/// ends every ownership it registered: another Session of the same cwd keeps
-/// the project in use, and only the last settlement frees its root.
 #[test]
 fn settlements_end_only_the_ownership_they_name() {
     let directory = Arc::new(AgentDirectory {
@@ -632,10 +594,6 @@ fn settlements_end_only_the_ownership_they_name() {
     );
 }
 
-/// A guard settles only the ownership of the load that registered it. The
-/// runtime's fault supervisor closes a Session without the slot's close flag,
-/// so the same ID can load again before the guard the first load handed to its
-/// close is dropped; that guard must leave the later load's ownership.
 #[test]
 fn a_guard_dropped_after_a_later_load_keeps_that_loads_ownership() {
     let directory = Arc::new(AgentDirectory {
@@ -663,8 +621,6 @@ fn a_guard_dropped_after_a_later_load_keeps_that_loads_ownership() {
     );
 }
 
-/// Refuses the announcement of every restored Session, as a listener that
-/// cannot accept the load would.
 struct RefusesSessionRestored;
 impl rutis::host::DynPlugin for RefusesSessionRestored {
     fn name(&self) -> &str {
@@ -685,10 +641,6 @@ impl rutis::host::DynPlugin for RefusesSessionRestored {
     }
 }
 
-/// A restore that loaded the Session keeps the project ownership it registered
-/// when announcing that load fails: the Session is live and still uses the
-/// project, so its ownership ends with its close, not with the failed
-/// announcement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_loaded_session_keeps_its_project_when_its_announcement_fails() {
     use crate::settings::Settings;
@@ -743,9 +695,6 @@ async fn a_loaded_session_keeps_its_project_when_its_announcement_fails() {
     std::fs::remove_dir_all(stored.directory).unwrap();
 }
 
-/// A Session the runtime closes on its own, as the fault supervisor does, ends
-/// its project ownership and releases the project's root, without the App
-/// Server closing it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_runtime_close_ends_the_project_ownership_it_did_not_start() {
     use crate::settings::Settings;
@@ -775,10 +724,6 @@ async fn a_runtime_close_ends_the_project_ownership_it_did_not_start() {
     let (_, session) = index
         .session(&stored.session)
         .expect("the Session is loaded");
-    // The guard the load registered is watched by its close, which this test
-    // cannot await directly. Registering the same Session again under the same
-    // agent and cwd gives this test the same guard, and joining its close with
-    // the Session's close settles the ownership before the assertions run.
     let ownership = index.directory.own(
         &stored.session,
         index.default_agent_id(),
@@ -807,13 +752,6 @@ async fn a_runtime_close_ends_the_project_ownership_it_did_not_start() {
     std::fs::remove_dir_all(stored.directory).unwrap();
 }
 
-/// A load's ownership ends only with the load that registered it. One close has
-/// two settlements: the idle pass settles the Session it unloaded under its
-/// admission gate, and the guard the load registered waits in a detached task
-/// for the same close. Here that watcher reaches its awaited close only after
-/// the pass unloaded the Session and a second load of the same ID registered a
-/// new ownership, so a settlement that names only the Session would end the
-/// load that replaced it and release the root it holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delayed_close_watcher_keeps_the_ownership_of_the_load_after_it() {
     use crate::settings::Settings;
@@ -848,10 +786,6 @@ async fn a_delayed_close_watcher_keeps_the_ownership_of_the_load_after_it() {
     let (_, session) = index
         .session(&stored.session)
         .expect("the Session is loaded");
-    // The guard the first load registered is watched by its close, which this
-    // test cannot await directly. Registering the same Session again under the
-    // same agent and cwd gives this test the same guard, and the test keeps its
-    // watcher unawaited across the unload and the next load.
     let watcher = index
         .directory
         .own(

@@ -37,8 +37,6 @@ fn input(sequence: u64, content: Vec<ContentBlock>) -> StoredEvent {
     )
 }
 
-/// The catalog preview a Session's first user input decides (#1378): the
-/// operator's text alone, never the context a capability appended after it.
 #[tokio::test]
 async fn catalog_preview_skips_appended_context_after_the_operators_text() {
     let database = Database::new();
@@ -57,7 +55,6 @@ async fn catalog_preview_skips_appended_context_after_the_operators_text() {
                 ContentBlock::Text { text: hook.into() },
             ],
         ),
-        // The first block is the operator's, whatever it opens with.
         ("typed", vec![ContentBlock::Text { text: typed.into() }]),
         (
             "plain",
@@ -334,11 +331,6 @@ async fn catalog_projection_preserves_the_preview_window_and_commits_atomically(
     db.close().await.unwrap();
 }
 
-/// #1099: the v34 data-only step rewrites `session_catalog.updated_at_ms`
-/// as the newest activity event on `main`. A store whose row was inflated by
-/// a trailing `branch/resume` is recomputed to the last activity event, a
-/// Session with no activity at all lands on its creation time, and every
-/// other column of both rows stays as stored.
 #[tokio::test]
 async fn a_v33_store_recomputes_the_catalog_activity_time_on_upgrade() {
     let database = Database::new();
@@ -396,9 +388,6 @@ async fn a_v33_store_recomputes_the_catalog_activity_time_on_upgrade() {
             ],
         )
         .unwrap();
-    // The v33 writer gave both rows the trailing resume's time. `inflated`
-    // carries its first user text as the preview, as a v33 row of a Session
-    // with a user message does.
     connection
         .execute(
             "INSERT INTO session_catalog VALUES ('inflated', 9000, 'Hi', '/w'), ('quiet', 9000, NULL, '/w')",

@@ -164,8 +164,6 @@ impl DynPlugin for Capture {
         })
     }
 }
-/// One call of a host port's face under its own name, as a caller of another
-/// language makes it.
 async fn face_call(root: &Ctx, port: &str, method: &str, args: Vec<RpcValue>) -> Value {
     let dispatch = root
         .get_at::<dyn HostDispatch>(&host_key(port))
@@ -178,14 +176,11 @@ async fn face_call(root: &Ctx, port: &str, method: &str, args: Vec<RpcValue>) ->
     }
 }
 
-/// Process-level names from the App Server's catalog, for parts mounted on a
-/// test root.
 fn names() -> Names<'static> {
     static CATALOG: LazyLock<ServiceCatalog> = LazyLock::new(dim_app_server::catalog);
     static BUILD: LazyLock<Build> = LazyLock::new(Build::default);
     Names::copy(&CATALOG, &BUILD)
 }
-/// Provider keyed from the App Server's catalog, mounted on a test root.
 fn provider_part(make: fn(&Names<'_>) -> rutis::Result<ProviderPlugin>) -> ProviderPlugin {
     make(&names()).unwrap()
 }
@@ -282,8 +277,6 @@ fn stored_record(home: &Path, provider_id: &str) -> StaticProviderRecord {
         .unwrap()
 }
 
-/// One stored record's own JSON, for the fields the record owner keeps
-/// private to its module.
 fn stored_record_json(home: &Path, provider_id: &str) -> String {
     let db = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
     serde_json::to_string(
@@ -294,8 +287,6 @@ fn stored_record_json(home: &Path, provider_id: &str) -> String {
     .unwrap()
 }
 
-/// The prefix a stored record carries, read from the record's own JSON: the
-/// field is the record owner's, and the store is where the statement lives.
 fn stored_prefix(home: &Path, provider_id: &str) -> Option<String> {
     let db = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
     let body: String = provider_body(&db, provider_id).unwrap();
@@ -303,9 +294,6 @@ fn stored_prefix(home: &Path, provider_id: &str) -> Option<String> {
     value["gluedPrefix"].as_str().map(str::to_owned)
 }
 
-/// A Provider record's own `User-Agent`, `X-Title` and `HTTP-Referer` win over
-/// dim's built-in identity, which a record that names none carries
-/// (`docs/design/appserver/provider-management.md` §2, Model request identity).
 #[tokio::test]
 async fn a_provider_records_own_identity_headers_win_over_dims() {
     use axum::{
@@ -628,8 +616,6 @@ async fn provider_network_is_request_local_and_covers_catalogs_and_stream_bodies
             let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let dead = format!("http://user:private-proxy@{}", unused.local_addr().unwrap());
             drop(unused);
-            // A network-only change saves alone: a dead proxy must not make it
-            // unsavable.
             let saved = provider
                 .update(PROXY.into(), version, serde_json::from_value(json!({"network":{"proxy":{"action":"set","value":dead},"timeoutMs":{"action":"set","value":500}}})).unwrap(), &cancel)
                 .await
@@ -668,8 +654,6 @@ async fn provider_network_is_request_local_and_covers_catalogs_and_stream_bodies
                     .is_err(),
                 "a listing that outlives the catalog timeout fails the update"
             );
-            // Re-point while the record is disabled: an enabled custom record
-            // lists the new endpoint, and this one never answers a listing.
             version = provider
                 .update(PROXY.into(), version, serde_json::from_value(json!({"baseUrl":format!("http://{}/slow/v1", addresses[0]),"network":{"timeoutMs":{"action":"set","value":500}},"enabled":false})).unwrap(), &cancel)
                 .await
@@ -687,8 +671,6 @@ async fn provider_network_is_request_local_and_covers_catalogs_and_stream_bodies
                 .info
                 .version
                 .unwrap();
-            // The re-point dropped the old endpoint's models, so the model
-            // the request below names is added back as a user model.
             version = provider
                 .create_model(PROXY.into(), version, model("same", 21), &cancel)
                 .await
@@ -773,8 +755,6 @@ async fn provider_network_is_request_local_and_covers_catalogs_and_stream_bodies
                 )
                 .await
                 .unwrap();
-            // A same-origin 307 is followed on the request's own network, and
-            // the target serves the stream.
             let before = direct.lock().unwrap().len();
             let before_proxied = proxied.lock().unwrap().len();
             let connection = resolver
@@ -1229,7 +1209,6 @@ async fn an_undeclared_model_limit_is_refused_until_a_source_declares_it() {
         provider_id: NARROW.into(),
         model_id: "narrow".into(),
     };
-    // Selecting it fails, and the message names the missing limits.
     let error = provider
         .select(None, narrow(), None, &cancel)
         .await
@@ -1240,14 +1219,12 @@ async fn an_undeclared_model_limit_is_refused_until_a_source_declares_it() {
             if message.contains("contextWindow") && message.contains("maxOutputTokens")),
         "{error:?}"
     );
-    // An explicit adoption target is unavailable.
     let error = provider
         .configuration(Some(narrow()), None, ModelPreferences::default(), &cancel)
         .await
         .err()
         .unwrap();
     assert_eq!(error.to_string(), "Explicit model is unavailable");
-    // A preference patch is refused at the conversion, before it is saved.
     let error = provider
         .update_preferences(
             NARROW.into(),
@@ -1265,8 +1242,6 @@ async fn an_undeclared_model_limit_is_refused_until_a_source_declares_it() {
             if message.contains("contextWindow") && message.contains("maxOutputTokens")),
         "{error:?}"
     );
-    // Declaring both limits makes the model selectable, and the adopted
-    // snapshot carries exactly those values.
     let declared = provider
         .update_model_config(
             NARROW.into(),
@@ -1288,10 +1263,6 @@ async fn an_undeclared_model_limit_is_refused_until_a_source_declares_it() {
     assert_eq!(snapshot.capabilities.context_window, 64000);
     assert_eq!(snapshot.capabilities.max_output_tokens, 8000);
     assert_eq!(selection.config.unwrap().max_tokens, Some(8000.0));
-    // The Session keeps the adopted snapshot. Resetting the descriptor
-    // override that declared the limits puts the model back to its discovery
-    // result, which declares nothing, and the next request fails naming what
-    // the model lost, before credentials or the network.
     let reset = provider
         .update_model_config(
             NARROW.into(),
@@ -1325,7 +1296,6 @@ async fn an_undeclared_model_limit_is_refused_until_a_source_declares_it() {
         ),
         "{error:?}"
     );
-    // Declaring both again lets the next selection adopt them.
     let redeclared = provider
         .update_model_config(
             NARROW.into(),
@@ -1354,8 +1324,6 @@ async fn an_undeclared_model_limit_is_refused_until_a_source_declares_it() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The effort list a model's metadata declares, as stated: `None` when it
-/// states no list, `Some([])` when it declares an empty one.
 fn declared_efforts(
     metadata: Option<&dim_app_server::model_catalog::ModelMetadata>,
 ) -> Option<Vec<String>> {
@@ -1364,15 +1332,12 @@ fn declared_efforts(
         .and_then(|reasoning| reasoning.effort_options.clone())
 }
 
-/// A model's service-tier capability as a client reads it, in the shape the
-/// public reply carries.
 fn published_tier(
     metadata: Option<&dim_app_server::model_catalog::ModelMetadata>,
 ) -> Option<Value> {
     Some(serde_json::to_value(metadata?.service_tier.as_ref()?).unwrap())
 }
 
-/// The effort list one bundled row declares for `id`.
 fn bundled_efforts(catalog: &BundledCatalog, provider_id: &str, id: &str) -> Vec<String> {
     catalog
         .bundled_models(provider_id)
@@ -1385,14 +1350,11 @@ fn bundled_efforts(catalog: &BundledCatalog, provider_id: &str, id: &str) -> Vec
 
 const LISTED: &str = "00000000-0000-4000-8000-000000000022";
 
-/// One listing request a served fixture answers: the request and where its
-/// reply goes.
 type ListingRequest = (
     axum::http::Uri,
     tokio::sync::oneshot::Sender<(axum::http::StatusCode, Json<Value>)>,
 );
 
-/// One served listing and the Provider that listed it, closed by the case.
 struct ServedListing {
     provider: Arc<ProviderService>,
     catalog: dim_app_server::provider::ProviderCatalog,
@@ -1405,8 +1367,6 @@ struct ServedListing {
 }
 
 impl ServedListing {
-    /// Serves `models` at `/v1/models`, refreshes the Provider, and keeps the
-    /// catalog the refresh wrote.
     async fn refreshed(models: Value) -> Self {
         use axum::{
             http::{StatusCode, Uri},
@@ -1489,8 +1449,6 @@ impl ServedListing {
         }
     }
 
-    /// Answers one more listing the Provider asks for after the refresh, such
-    /// as a probe.
     async fn serve(&mut self, models: Value) {
         self.requests
             .recv()
@@ -1501,7 +1459,6 @@ impl ServedListing {
             .unwrap();
     }
 
-    /// The efforts `id` offers, as the refresh reply reports them.
     fn served(&self, id: &str) -> Option<Vec<String>> {
         declared_efforts(
             self.catalog
@@ -1514,7 +1471,6 @@ impl ServedListing {
         )
     }
 
-    /// The same, as `provider.management` reports them from the stored record.
     async fn read_back(&self, id: &str) -> Option<Vec<String>> {
         let management = self
             .provider
@@ -1533,7 +1489,6 @@ impl ServedListing {
         )
     }
 
-    /// The service tier `id` publishes, as the refresh reply reports it.
     fn served_tier(&self, id: &str) -> Option<Value> {
         published_tier(
             self.catalog
@@ -1546,7 +1501,6 @@ impl ServedListing {
         )
     }
 
-    /// The same, as `provider.management` reports it from the stored record.
     async fn tier_read_back(&self, id: &str) -> Option<Value> {
         let management = self
             .provider
@@ -1572,10 +1526,6 @@ impl ServedListing {
     }
 }
 
-/// A listing's `reasoning_levels` is the model's effort list, in the listing's
-/// order, even where its id identifies at a bundled row that declares a
-/// different one: `gpt-5.5` identifies at `openai`, whose row declares
-/// `effortOptions` without `max`.
 #[tokio::test]
 async fn a_listings_reasoning_levels_become_the_models_efforts() {
     let listing = ServedListing::refreshed(json!([
@@ -1610,8 +1560,6 @@ async fn a_listings_reasoning_levels_become_the_models_efforts() {
         listing.served("gpt-5.5").unwrap(),
         ["low", "medium", "high", "xhigh", "max"].map(str::to_owned)
     );
-    // Trimmed, a non-string and an empty string dropped, a repeated value kept
-    // once in its first position.
     assert_eq!(
         listing.served("devin/swe-2").unwrap(),
         ["medium", "high"].map(str::to_owned)
@@ -1619,9 +1567,6 @@ async fn a_listings_reasoning_levels_become_the_models_efforts() {
     listing.close().await;
 }
 
-/// A listing that writes an empty `modalities.input` states nothing about the
-/// model's input, so the row the id identifies keeps its declaration instead
-/// of the empty array overwriting it (#1980).
 #[tokio::test]
 async fn an_empty_listing_modalities_input_keeps_the_identified_rows_declaration() {
     let listing = ServedListing::refreshed(json!([
@@ -1640,21 +1585,13 @@ async fn an_empty_listing_modalities_input_keeps_the_identified_rows_declaration
     };
     assert!(model("gpt-5.5").capabilities.vision);
     assert_eq!(model("gpt-5.5").capabilities.modalities, ["text", "image"]);
-    // No row declares this one, so it reads as the text-only model it is.
     assert_eq!(model("zzzz-unlisted").capabilities.modalities, ["text"]);
     assert!(!model("zzzz-unlisted").capabilities.vision);
-    // An explicit non-empty array stays authoritative.
     assert_eq!(model("zzzz-listed-text").capabilities.modalities, ["text"]);
     assert!(!model("zzzz-listed-text").capabilities.vision);
     listing.close().await;
 }
 
-/// A stored catalog written before #1980 keeps the empty array the old
-/// projection saved for a live descriptor. Every read resolves it the way a
-/// fresh projection does — the identified row's set, else the stored `vision`
-/// flag — so a Provider that cannot refresh stops reporting a vision model with
-/// no input modality, which `chat_only_unavailable` refuses for conversation
-/// (#1980).
 #[tokio::test]
 async fn a_stored_empty_modalities_array_is_resolved_on_the_read() {
     let listing = ServedListing::refreshed(json!([
@@ -1710,8 +1647,6 @@ async fn a_stored_empty_modalities_array_is_resolved_on_the_read() {
     listing.close().await;
 }
 
-/// A listing's `supported_reasoning_levels` is the model's effort list the
-/// same way, from each item's `effort`.
 #[tokio::test]
 async fn a_listings_supported_reasoning_levels_become_the_models_efforts() {
     let listing = ServedListing::refreshed(json!([
@@ -1732,9 +1667,6 @@ async fn a_listings_supported_reasoning_levels_become_the_models_efforts() {
     listing.close().await;
 }
 
-/// A listing that states several shapes is read in the order the document
-/// names: `reasoning_options` first, as it was already read, then
-/// `supported_reasoning_levels` before `reasoning_levels`.
 #[tokio::test]
 async fn supported_reasoning_levels_win_over_reasoning_levels() {
     let listing = ServedListing::refreshed(json!([
@@ -1757,9 +1689,6 @@ async fn supported_reasoning_levels_win_over_reasoning_levels() {
     listing.close().await;
 }
 
-/// An explicitly empty list is a declaration: the model offers no effort
-/// choice, and the row it identifies at does not fill one. The stored record
-/// keeps the empty list, so the declaration survives a later read.
 #[tokio::test]
 async fn an_empty_declared_list_is_not_filled_from_the_identified_row() {
     let listing = ServedListing::refreshed(json!([
@@ -1786,12 +1715,6 @@ async fn an_empty_declared_list_is_not_filled_from_the_identified_row() {
     listing.close().await;
 }
 
-/// A listing that declares no effort keeps today's behaviour: the identified
-/// row's list fills the descriptor, on the refresh reply and on a later read
-/// of the stored entry. The fill's limits are pinned with the bundled rows
-/// that supply them by `a_bundled_match_declares_both_limits_and_an_unmatched_descriptor_has_none`
-/// for the numbers and by `an_undeclared_model_limit_is_refused_until_a_source_declares_it`
-/// for the limits; no existing test pins the efforts alone.
 #[tokio::test]
 async fn an_undeclared_list_keeps_the_identified_rows_efforts() {
     let listing = ServedListing::refreshed(json!([
@@ -1816,9 +1739,6 @@ async fn an_undeclared_list_keeps_the_identified_rows_efforts() {
     listing.close().await;
 }
 
-/// A saved effort is validated against the model's declared list, so a level
-/// only the listing states is accepted. The rejection of an undeclared level
-/// is pinned by `public_static_provider_selection_resolution_execution_and_lifecycle_flow`.
 #[tokio::test]
 async fn a_saved_effort_is_validated_against_the_listings_levels() {
     let listing = ServedListing::refreshed(json!([
@@ -1860,10 +1780,6 @@ async fn a_saved_effort_is_validated_against_the_listings_levels() {
     listing.close().await;
 }
 
-/// A service-tier declaration is a capability, not a hint: `supported: true`
-/// states a usable set, and a declaration whose options nothing enumerates is
-/// unavailable, so a client never offers a tier the model does not accept
-/// (#2248).
 #[tokio::test]
 async fn a_service_tier_declaration_states_only_a_usable_set() {
     let function = |id: &str, service_tier: Value| {
@@ -2081,10 +1997,6 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
         "a probe reply states only what the connection's route accepts"
     );
 
-    // The Web form sends the probe's models into create. The declaration the
-    // listing made is recovered from the item the entry was projected from, so
-    // a route that can send it serves the choices and one that cannot keeps
-    // them for a later route instead of storing a denial.
     let mut capable = input(
         "00000000-0000-4000-8000-0000000000a3",
         &format!("{}/v1", listing.base),
@@ -2231,8 +2143,6 @@ async fn a_declared_output_limit_at_or_above_the_window_adopts_a_derived_allowan
         )
         .await
         .unwrap();
-    // A declared output above the window is accepted and the adopted
-    // configuration carries the derived allowance, not the declaration.
     let above = provider
         .update_model_config(
             PROVIDER.into(),
@@ -2259,7 +2169,6 @@ async fn a_declared_output_limit_at_or_above_the_window_adopts_a_derived_allowan
     assert_eq!(snapshot.capabilities.context_window, 32_000);
     assert_eq!(snapshot.capabilities.max_output_tokens, 40_000);
     assert_eq!(selection.config.unwrap().max_tokens, Some(16_000.0));
-    // Equal limits are accepted too, and the allowance follows the window.
     let equal = provider
         .update_model_config(
             PROVIDER.into(),
@@ -2561,7 +2470,6 @@ async fn selectable_models_match_execution_and_hide_unavailable_models() {
         requests.try_recv().is_err(),
         "the read made a provider request"
     );
-    // The view offers a toggle only where the set governs the entry.
     let view = provider
         .management(MINE.into(), None, &cancel)
         .await
@@ -2584,10 +2492,11 @@ async fn selectable_models_match_execution_and_hide_unavailable_models() {
         .set_enabled_models(MINE.into(), updated.version, vec!["text".into()], &cancel)
         .await
         .unwrap();
-    // The set governs only the entries the provider can use: the unavailable
-    // entries it omits keep the enablement they have, so naming `text` alone
-    // disables the served model and nothing else.
-    assert_eq!(enabled_text.disabled_model_ids, ["served"]);
+    assert_eq!(
+        enabled_text.disabled_model_ids,
+        ["served"],
+        "unavailable omitted entries must keep their existing enablement"
+    );
     let second = selectable
         .selectable_models(cancel.clone())
         .await
@@ -2620,11 +2529,6 @@ async fn selectable_models_match_execution_and_hide_unavailable_models() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The bundled route states which of its rows it does not serve for chat. Those
-/// rows stay discoverable, the picker omits them and an explicit chat id is
-/// refused, while the provider's default and any unsuffixed counterpart stay
-/// selectable. The statement belongs to the bundled route: a separately
-/// configured route can still select the same id.
 #[tokio::test]
 async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_one() {
     let home = std::env::temp_dir().join(format!(
@@ -2844,9 +2748,6 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
             .unwrap();
     }
 
-    // A builtin record re-pointed at another destination is that route: the
-    // bundled statement no longer applies, and catalog, picker and offline
-    // reads accept the id there.
     const FIREWORKS: &str = "fireworks";
     const NEMOTRON: &str = "accounts/fireworks/models/nemotron-3-ultra-nvfp4";
     let normal_startup = provider
@@ -2959,10 +2860,6 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
         "offline selection accepts a re-pointed route"
     );
 
-    // A stored temporary binding is the route the user configured, whatever
-    // its base URL: the official URL may serve a dedicated deployment. Both
-    // resolve; the bundled destination is refused at selection and normal
-    // startup instead.
     let bundled_fireworks = bundled
         .provider(FIREWORKS)
         .unwrap()
@@ -3023,10 +2920,6 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The non-conversational read lists models execution rejects (text modality,
-/// chat kind, text limits) when they declare a modality operation, and keeps
-/// every other selectability rule: provider enablement, model enablement,
-/// credential, account and cancellation.
 #[tokio::test]
 async fn selectable_modality_models_carry_declared_operations_without_chat_rules() {
     let home = std::env::temp_dir().join(format!("provider-modality-{}", uuid::Uuid::new_v4()));
@@ -3128,9 +3021,6 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
     );
     nocred.models = vec![media()];
     provider.create(nocred, &cancel).await.unwrap();
-    // Clear the credential while the provider stays enabled: the persisted
-    // record then reads as unavailable, like one written before the
-    // credential requirement existed.
     let database = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
     let (version, body): (u32, String) = provider_row(&database, NOCRED).unwrap();
     let mut body: Value = serde_json::from_str(&body).unwrap();
@@ -3205,8 +3095,6 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
             .any(|model| model.target.provider_id == "openai-codex"),
         "an unauthenticated managed account is not selectable"
     );
-    // The same two reads through the faces other languages call: the models
-    // the Rust consumer sees, in its order.
     let listed = face_call(
         &root,
         "selectableModelsHost",
@@ -3332,17 +3220,6 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Entries without an explicit `modalityCapabilities` list are recognized for
-/// video, speech and transcription by their kind — normalized as the catalog
-/// normalizes it, so `video_generation` is `video-generation` and `model` is
-/// unspecified — or, when the kind is conversational or absent, by a
-/// video-only or audio-only output or a whole-word `seedance`/`minimax-h3`
-/// id. An explicit generation kind wins over the output and id guesses and
-/// answers by its own rule alone: a malformed row like the zenmux video
-/// entries declares `image-generation` with a video output and serves
-/// nothing, a stale image marker adds no image operation to a transcription
-/// entry, and `imageGeneration: false` wins over every inferred image
-/// operation, an `image-edit` kind's included.
 #[tokio::test]
 async fn selectable_modality_models_recognize_video_speech_and_transcription() {
     let home =
@@ -3385,10 +3262,7 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
         "modality-video",
         1000,
     );
-    // One row per recognition rule; the `modalities` object is the
-    // entry's declared inputs and outputs, not a capability of its own.
     mine.models = vec![
-        // Kind rules, each in every spelling dim's catalogs carry.
         undeclared(
             "video-kind",
             json!({"type":"video","modalities":{"input":["text","image"],"output":["video"]}}),
@@ -3406,13 +3280,10 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
             json!({"type":"speech-transcription"}),
         ),
         undeclared("stt-kind", json!({"type":"stt"})),
-        // A kind alone answers, whatever the output says.
         undeclared(
             "video-kind-text-output",
             json!({"type":"video-generation","modalities":{"input":["text"],"output":["text"]}}),
         ),
-        // Neutral rows: no kind or a conversational kind leaves the output
-        // and the id to speak.
         undeclared(
             "video-output-only",
             json!({"modalities":{"input":["text"],"output":["video"]}}),
@@ -3437,28 +3308,20 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
             "bytedance/seedance-2.0",
             json!({"type":"chat","modalities":{"input":["text","image"]}}),
         ),
-        // `imageGeneration: false` negates the image operations alone,
-        // never the video, speech or transcription ones.
         undeclared(
             "video-with-image-off",
             json!({"type":"video-generation","imageGeneration":false,
                 "modalities":{"input":["text"],"output":["video"]}}),
         ),
-        // The id rule stops at the image variants, which the output rule
-        // recognizes as image models instead.
         undeclared(
             "minimax-h3-image-free",
             json!({"modalities":{"input":["text","image"],"output":["image"]}}),
         ),
-        // An explicit declaration is the whole answer even when it is empty.
         undeclared(
             "declared-empty-video-kind",
             json!({"type":"video-generation","modalityCapabilities":[],
                 "modalities":{"input":["text"],"output":["video"]}}),
         ),
-        // A declared generation kind wins over the output and the id: the
-        // zenmux video rows state `image-generation` with a video output,
-        // and no rule infers a use that contradicts the row's own kind.
         undeclared(
             "zenmux-malformed",
             json!({"type":"image-generation","modalities":{"input":["text","image","audio","video"],"output":["video"]}}),
@@ -3475,8 +3338,6 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
             "plain-chat",
             json!({"type":"chat","modalities":{"input":["text"],"output":["text"]}}),
         ),
-        // The catalog's kind normalization (`_` as `-`, `model` as
-        // unspecified) answers for the recognizer too.
         undeclared(
             "video-underscore-kind",
             json!({"type":"video_generation","modalities":{"input":["text"],"output":["video"]}}),
@@ -3493,9 +3354,6 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
             "model-kind-video-output",
             json!({"type":"model","modalities":{"input":["text"],"output":["video"]}}),
         ),
-        // `imageGeneration: false` opts the entry out of image generation:
-        // it wins over the inferred image operations of a declared image
-        // kind, an `image-edit` one included.
         undeclared(
             "image-edit-kind",
             json!({"type":"image-edit","modalities":{"input":["image","text"],"output":["image"]}}),
@@ -3515,8 +3373,6 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
             json!({"type":"image-generation","imageGeneration":false,
                 "modalities":{"input":["text","image"],"output":["image"]}}),
         ),
-        // A declared non-image kind answers by its own rule alone: a stale
-        // image marker adds no image operation to it.
         undeclared(
             "stt-stale-image-flag",
             json!({"type":"stt","imageGeneration":true,
@@ -3531,8 +3387,6 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
             json!({"type":"stt","imageGeneration":false,
                 "modalities":{"input":["audio"],"output":["text"]}}),
         ),
-        // The id rules read whole words: `seedancechat` and `minimax-h3max`
-        // name no family, while the catalog's alias spellings do.
         undeclared(
             "seedancechat",
             json!({"type":"chat","modalities":{"input":["text"],"output":["text"]}}),
@@ -3541,7 +3395,6 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
             "minimax-h3max",
             json!({"type":"chat","modalities":{"input":["text"],"output":["text"]}}),
         ),
-        // An explicit non-empty declaration is the whole answer too.
         undeclared(
             "video-kind-declares-transcribe",
             json!({"type":"video-generation","modalityCapabilities":["speech.transcribe"],
@@ -3618,9 +3471,6 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A process adapter resolves one modality model's connection and reaches the
-/// stub with the resolved base URL and credential; a model the modality read
-/// would not serve fails before any request.
 #[tokio::test]
 async fn modality_connection_resolution_reaches_the_stub_and_refuses_unselectable_models() {
     use axum::http::{HeaderMap, StatusCode, Uri};
@@ -3695,8 +3545,6 @@ async fn modality_connection_resolution_reaches_the_stub_and_refuses_unselectabl
         "metadata":{"raw":{"type":"image-generation","modalityCapabilities":["image.edit"]}}
     }))
     .unwrap();
-    // A chat-selectable model that also declares an image operation, so the
-    // enabled-model set can disable it.
     let disabled: ModelEntry = serde_json::from_value(json!({
         "modelId":"disabled", "displayName":"disabled", "status":"active",
         "capabilities":{"modalities":["text","image"],"toolCalling":true,"streaming":true,
@@ -3805,9 +3653,6 @@ async fn modality_connection_resolution_reaches_the_stub_and_refuses_unselectabl
         );
         assert_eq!(header("x-marker"), Some("modality-connection"));
     }
-    // A realtime operation carries the entry's declared transport; every other
-    // operation of the same model carries none, and a declaration that does
-    // not parse is refused rather than silently absent.
     let voice = modality
         .0
         .resolve_for_modality(modality_target("voice", "realtime.voice"), cancel.clone())
@@ -4748,11 +4593,6 @@ async fn remote_catalog_refresh_preserves_edits_and_rejects_stale_or_partial_res
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A patch that changes a connection field follows the record's models: a
-/// custom provider lists the new endpoint and stores that listing in the same
-/// compare-and-set write, a failed listing fails the update and writes
-/// nothing, a builtin keeps its bundled models without a request, and a
-/// driver that cannot list saves the connection alone.
 #[tokio::test]
 async fn connection_updates_list_the_new_endpoint_and_keep_bundled_models() {
     use axum::{
@@ -4890,8 +4730,6 @@ async fn connection_updates_list_the_new_endpoint_and_keep_bundled_models() {
         ["new-model", "second-model"]
     );
 
-    // A network-only patch changes how the endpoint is reached, not what it
-    // serves: it saves alone, without a listing.
     let timed = {
         let provider = provider.clone();
         let cancel = cancel.clone();
@@ -4919,8 +4757,6 @@ async fn connection_updates_list_the_new_endpoint_and_keep_bundled_models() {
         "a network-only patch sends no listing request"
     );
 
-    // A kept credential is no change: it saves with the name and lists
-    // nothing, and on its own it is the empty patch.
     let renamed = {
         let provider = provider.clone();
         let cancel = cancel.clone();
@@ -4972,7 +4808,6 @@ async fn connection_updates_list_the_new_endpoint_and_keep_bundled_models() {
         "a keep-only patch sends no listing request"
     );
 
-    // An invalid patch is reported with its reason, not as a generic failure.
     let invalid = provider
         .update(
             REMOTE.into(),
@@ -5384,9 +5219,6 @@ async fn connection_updates_list_the_new_endpoint_and_keep_bundled_models() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A listing that collides with a user model fails the update and the refresh
-/// with one message that names every colliding ID and the fix, writes nothing,
-/// and the same update lists those IDs as defaults once they are deleted.
 #[tokio::test]
 async fn a_listing_that_collides_with_a_user_model_names_it_and_writes_nothing() {
     use axum::{
@@ -5569,7 +5401,6 @@ async fn a_listing_that_collides_with_a_user_model_names_it_and_writes_nothing()
         "the deleted user models are the endpoint's defaults now"
     );
 
-    // The refresh path answers the same message.
     version = provider
         .create_model(REMOTE.into(), catalog.version, model("k", 51), &cancel)
         .await
@@ -5870,7 +5701,6 @@ async fn a_disabled_provider_can_refresh_its_catalog_after_a_connection_change()
     assert_eq!(catalog.models[0].capabilities.context_window, Some(262144));
     assert!(catalog.models[0].missing_limits.is_empty());
 
-    // A driver that cannot list keeps what the user declared.
     let mut azure = input(
         INVALID_AZURE,
         "https://fixture.services.ai.azure.com/openai/",
@@ -5920,10 +5750,6 @@ async fn a_disabled_provider_can_refresh_its_catalog_after_a_connection_change()
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A listing item's `type: "model"` names the object, not a model kind: an
-/// OpenAI-compatible provider lists those models available and a Session
-/// adopts one, an already stored catalog keeps them available without a
-/// refresh, and an `embedding` item stays unavailable.
 #[tokio::test]
 async fn object_kind_listings_classify_their_models_as_chat() {
     use axum::{
@@ -6596,10 +6422,6 @@ async fn vendor_routes_agree_across_selection_and_actual_http_execution() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The built-in `xai` catalog entry is an xAI destination served over the
-/// compatible protocol: its connection names the `xai` vendor package, a GIF in
-/// a conversation becomes its reference, and a standalone call refuses it before
-/// sending anything.
 #[tokio::test]
 async fn the_builtin_xai_route_takes_only_the_native_xai_image_formats() {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -7378,10 +7200,6 @@ async fn public_static_provider_selection_resolution_execution_and_lifecycle_flo
             Some(1)
         );
     }
-    // The connection edit runs on a disabled record: an enabled custom
-    // record lists the new endpoint, and this fixture answers completions
-    // only. The edit drops the endpoint's own models, so the model the rest
-    // of the flow selects is added back as a user model.
     let disabled = provider
         .update(
             managed_id.into(),
@@ -8811,11 +8629,6 @@ async fn legacy_import_preserves_sources_model_origins_and_scoped_choices() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// #522: a legacy limit that equals the assumed pair and carries no
-/// declaration imports as undeclared, while a typed or `metadata.raw`-declared
-/// value imports as a declaration; the `models` of a `bundled` or `remote` row
-/// are listing output, so an unmarked limit no raw item declares is dropped
-/// whatever its value.
 #[tokio::test]
 async fn legacy_import_declares_only_the_limits_the_source_does() {
     let home =
@@ -8863,9 +8676,6 @@ async fn legacy_import_declares_only_the_limits_the_source_does() {
         for (id, source) in [("legacy-remote", "remote"), ("legacy-bundled", "bundled")] {
             db.execute("INSERT INTO providers (providerId,source,displayName,driverKind,baseUrl,auth,credential,models,modelsSource,enabled,version) VALUES (?1,'custom',?2,'openai-responses','https://model.example/v1',?3,?4,?5,?6,1,1)", rusqlite::params![id, format!("Legacy {source}"), json!({"type":"bearer"}).to_string(), json!({"type":"bearer","token":"import-secret"}).to_string(), listing.to_string(), source]).unwrap();
         }
-        // A builtin `user` row starts from the seeded builtin: the seed's
-        // entries stay as the record has them, while the row's own model and
-        // override still declare their limits.
         let user = json!([{"modelId":"user-model","displayName":"User model","status":"active",
              "capabilities":limits(64_000, 4_000)}]);
         let overrides = json!([{"modelId":"override-model","displayName":"Override model",
@@ -8923,8 +8733,6 @@ async fn legacy_import_declares_only_the_limits_the_source_does() {
         .iter()
         .find(|model| model["modelId"] == "whisper-1")
         .unwrap();
-    // The bundle declares no limit for `whisper-1`, so neither the seed nor
-    // the import carries one.
     assert!(whisper["capabilities"].get("contextWindow").is_none());
     assert!(whisper["capabilities"].get("maxOutputTokens").is_none());
     assert!(
@@ -9001,9 +8809,6 @@ async fn legacy_import_declares_only_the_limits_the_source_does() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Never answers, so a call stays in flight until it is cancelled. Each
-/// request it receives is announced on the router's extension channel, so a
-/// test waits for the request to enter instead of for a fixed sleep.
 async fn hang(
     Extension(entered): Extension<tokio::sync::mpsc::UnboundedSender<Value>>,
     Json(body): Json<Value>,
@@ -9012,9 +8817,6 @@ async fn hang(
     std::future::pending().await
 }
 
-/// A listing entry that declares its own limits: `modelsSource: remote` takes
-/// the strict rule, which keeps an unmarked limit only when `metadata.raw`
-/// states it.
 fn legacy_model(id: &str) -> Value {
     json!({"modelId":id,"displayName":id,"status":"active","capabilities":serde_json::to_value(dim_agent_types::ModelCapabilities::with_limits(128_000, 16_384)).unwrap(),"metadata":{"raw":{"inputTokenLimit":128_000,"outputTokenLimit":16_384}}})
 }
@@ -9266,8 +9068,6 @@ async fn legacy_import_applies_one_frozen_rule_to_omitted_fields_builtins_and_sc
         "Legacy builtin definition differs from the current definition"
     );
     assert_eq!(item("openai")["status"], "rejected");
-    // The bundled identity reports before the seeded target rule, so the
-    // reason is the same as Migration's fresh target (migration_flow.rs).
     assert_eq!(
         item("openai")["reason"],
         "Builtin identity cannot be imported as custom"
@@ -9442,10 +9242,6 @@ async fn legacy_import_applies_one_frozen_rule_to_omitted_fields_builtins_and_sc
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A builtin row's name is the bundled definition's, not the legacy row's: a
-/// catalog rename is what the row now carries, so a source that states an older
-/// name still imports. The driver and auth it states must still match, because
-/// those decide what the record reaches.
 #[test]
 fn legacy_builtin_rows_take_the_bundled_name_not_the_source_one() {
     let bundled = BundledCatalog::load().unwrap();
@@ -9490,8 +9286,6 @@ fn legacy_builtin_rows_take_the_bundled_name_not_the_source_one() {
         .into_iter()
         .collect(),
     };
-    // A source row written before a catalog rename still imports, and carries
-    // the name the catalog states now.
     let renamed = row("deepseek", "An Older Name", "openai-compatible");
     let conversion = convert_legacy_provider(&renamed, None, &bundled).unwrap();
     let stored = serde_json::to_value(&conversion.record).unwrap();
@@ -9500,8 +9294,6 @@ fn legacy_builtin_rows_take_the_bundled_name_not_the_source_one() {
         json!(bundled.provider("deepseek").unwrap().display_name.as_str()),
         "the builtin row states the catalog's name, not the source's"
     );
-    // A source row that states another driver reaches another endpoint, so it
-    // is still not the definition the catalog describes.
     let other_driver = row("deepseek", "DeepSeek", "anthropic");
     assert!(
         convert_legacy_provider(&other_driver, None, &bundled).is_err(),
@@ -9739,15 +9531,11 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         )
         .await
         .unwrap();
-    // Every call names its own user text, so the request that reached the
-    // hanging route is identified by content, not by arrival order.
     let request = |text: &str, max_output_tokens| AuxiliaryRequest {
         system: Some("Title this conversation".into()),
         messages: vec![Message::text(Role::User, text)],
         max_output_tokens,
     };
-    /// Waits until the request whose body carries `text` reached the hanging
-    /// route, skipping the ones another step sent.
     async fn entered(requests: &mut tokio::sync::mpsc::UnboundedReceiver<Value>, text: &str) {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
@@ -9885,8 +9673,6 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         .unwrap_err();
     assert_eq!(error.code, AuxiliaryErrorCode::Cancelled);
     assert!(!error.message.contains("secret"));
-    // No reply within 100 ms is the assertion: a hanging provider has no
-    // completion to await, and this window is its own bound.
     assert!(
         tokio::time::timeout(
             std::time::Duration::from_millis(100),
@@ -9895,7 +9681,8 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
                 .complete(target(HANG), request("second", None), cancel.clone()),
         )
         .await
-        .is_err()
+        .is_err(),
+        "hanging provider must stay pending past 100ms"
     );
 
     let disabled = provider
@@ -9947,11 +9734,6 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// #522: with `modelsSource: user`, `models` is the seed the record starts
-/// from — the previous record's or, without a target, the bundled
-/// definition's — not the row's input, so the per-field rule leaves it as the
-/// seed states it. The row's own models and overrides still declare their
-/// limits.
 #[test]
 fn legacy_import_leaves_the_builtin_seed_as_the_record_has_it() {
     let bundled = BundledCatalog::load().unwrap();
@@ -10046,9 +9828,6 @@ fn legacy_import_leaves_the_builtin_seed_as_the_record_has_it() {
             "{case}"
         );
     };
-    // Without a target the seed is the bundled definition; it holds entries
-    // that declare their limits in `metadata.raw` and entries the bundle
-    // declares nothing for, which keep no limit.
     let seeded = convert_legacy_provider(&row(), None, &bundled).unwrap();
     let record = stored(&seeded);
     assert_eq!(
@@ -10065,7 +9844,6 @@ fn legacy_import_leaves_the_builtin_seed_as_the_record_has_it() {
     assert!(whisper["capabilities"].get("maxOutputTokens").is_none());
     assert!(declared(whisper).is_null());
     check_row_entries(&record, "no target");
-    // Over a pristine target the seed is that record's models, unchanged.
     let mut pristine = record.clone();
     pristine["version"] = json!(1);
     let pristine =
@@ -10077,10 +9855,6 @@ fn legacy_import_leaves_the_builtin_seed_as_the_record_has_it() {
     check_row_entries(&record, "pristine target");
 }
 
-/// #2189: a written file never states the completion flag — it is the
-/// server's own record of a normalized override — so the conversion clears it
-/// out of the row's models, the user models they seed and the overrides, and
-/// out of the seed the record adopts.
 #[test]
 fn legacy_import_clears_the_completion_flag_from_every_list() {
     let bundled = BundledCatalog::load().unwrap();
@@ -10171,12 +9945,9 @@ fn legacy_import_clears_the_completion_flag_from_every_list() {
             }
         }
     };
-    // Without a target the row's inputs are the only flagged entries.
     let seeded = convert_legacy_provider(&row(), None, &bundled).unwrap();
     let record = stored(&seeded);
     check_flag_free(&record, "no target");
-    // Over a pristine target the seed is that record's models; the flag is
-    // cleared out of the seed the conversion adopts too.
     let mut pristine = record.clone();
     pristine["version"] = json!(1);
     for entry in pristine["models"].as_array_mut().unwrap() {
@@ -10197,10 +9968,6 @@ fn legacy_import_clears_the_completion_flag_from_every_list() {
     check_flag_free(&record, "pristine target");
 }
 
-/// #522: a builtin `user` row's `models` is the store's own seed — the
-/// previous record's models or, without a target, the bundled definition's.
-/// The import keeps it exactly as the store states it, and the next start
-/// neither rewrites nor re-versions the record.
 #[tokio::test]
 async fn legacy_import_keeps_the_builtin_seed_through_a_restart() {
     let home = std::env::temp_dir().join(format!("provider-seed-restart-{}", uuid::Uuid::new_v4()));
@@ -10268,9 +10035,6 @@ async fn legacy_import_keeps_the_builtin_seed_through_a_restart() {
     let native = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
     let record =
         |id: &str| -> Value { serde_json::from_str(&provider_body(&native, id).unwrap()).unwrap() };
-    // The store's own seed for each id, captured before the import replaces
-    // it; `deepseek` is removed so the row has no target and goes through
-    // `bundled_seed_for`.
     let seeded_openai = record("openai");
     let seeded_deepseek = record("deepseek");
     native
@@ -10352,11 +10116,6 @@ async fn legacy_import_keeps_the_builtin_seed_through_a_restart() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// #522: the bundle is a listing, so an entry declares a limit only where its
-/// `metadata.raw` does, and the 128000/16384 pair earlier formats assumed for
-/// the entries that declare nothing is not a declaration. Such an entry takes
-/// the numbers of the row its id identifies; an entry whose identified row
-/// declares nothing keeps both limits missing and cannot be selected.
 #[tokio::test]
 async fn a_bundled_entry_without_limits_takes_the_identified_numbers_or_reports_them_missing() {
     const QWEN: &str = "Qwen/Qwen3-VL-235B-A22B-Instruct";
@@ -10400,9 +10159,6 @@ async fn a_bundled_entry_without_limits_takes_the_identified_numbers_or_reports_
         .await
         .unwrap();
 
-    // The row declares nothing and the catalog does know the model, so the
-    // numbers are the identified entry's own declaration rather than the pair
-    // the earlier format assumed for it.
     let catalog = provider
         .catalog_for("siliconflow".into(), &cancel)
         .await
@@ -10476,9 +10232,6 @@ async fn a_bundled_entry_without_limits_takes_the_identified_numbers_or_reports_
         .await
         .expect("a filled entry is selectable");
 
-    // #522's other half: a listed row that declares nothing and whose
-    // identified entry, its own row, declares nothing either keeps both limits
-    // missing, so it cannot be selected.
     let catalog = provider
         .catalog_for("openai".into(), &cancel)
         .await
@@ -10524,9 +10277,6 @@ async fn a_bundled_entry_without_limits_takes_the_identified_numbers_or_reports_
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An id several rows still disagree on is refused, and the refusal names the
-/// rows rather than leaving the client to find them. A relay's own list names
-/// nothing, so the catalog's own ambiguous id reaches the refusal.
 #[tokio::test]
 async fn a_refused_ambiguity_names_the_rows_that_disagree() {
     let home = std::env::temp_dir().join(format!("provider-ambiguous-{}", uuid::Uuid::new_v4()));
@@ -10561,8 +10311,6 @@ async fn a_refused_ambiguity_names_the_rows_that_disagree() {
         "ambiguous",
         1,
     );
-    // The relay lists the id and declares nothing for it, which is the entry a
-    // gateway that ships no list of its own gives the catalog to identify.
     relay.models = vec![
         serde_json::from_value(json!({
             "modelId":AMBIGUOUS, "displayName":AMBIGUOUS, "status":"active",
@@ -10624,10 +10372,6 @@ async fn a_refused_ambiguity_names_the_rows_that_disagree() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A provider states the prefix its ids carry, and the statement is what makes
-/// a prefixed id resolve: the stripped id answers through the same steps, the
-/// reply carries the statement back, and clearing it puts the id back where it
-/// was.
 #[tokio::test]
 async fn a_provider_states_the_prefix_its_ids_carry_and_that_statement_resolves_them() {
     let home = std::env::temp_dir().join(format!("provider-prefix-{}", uuid::Uuid::new_v4()));
@@ -10671,8 +10415,6 @@ async fn a_provider_states_the_prefix_its_ids_carry_and_that_statement_resolves_
         .unwrap(),
     ];
     provider.create(relay, &cancel).await.unwrap();
-    // Without the statement the prefixed id names nothing, which is the entry
-    // a relay's own spelling gives the catalog today.
     let catalog = provider
         .catalog_for(PREFIXED.into(), &cancel)
         .await
@@ -10692,7 +10434,6 @@ async fn a_provider_states_the_prefix_its_ids_carry_and_that_statement_resolves_
         model.metadata.as_ref().unwrap().identification.is_none(),
         "nothing named the model"
     );
-    // The statement is one write, and the reply carries it back.
     let stated = provider
         .update(
             PREFIXED.into(),
@@ -10717,8 +10458,6 @@ async fn a_provider_states_the_prefix_its_ids_carry_and_that_statement_resolves_
         Some("auto"),
         "the statement is in the record, not only in the reply"
     );
-    // The stored id is what the provider lists, and the entry now names the
-    // model it stands for with that model's own numbers.
     let catalog = provider
         .catalog_for(PREFIXED.into(), &cancel)
         .await
@@ -10744,8 +10483,6 @@ async fn a_provider_states_the_prefix_its_ids_carry_and_that_statement_resolves_
         model.metadata.as_ref().unwrap().matched_model_id.as_deref(),
         Some("kimi-k3")
     );
-    // Clearing the statement is one write too, and puts the id back where it
-    // was rather than leaving the record in a shape no client can undo.
     let cleared = provider
         .update(
             PREFIXED.into(),
@@ -10769,11 +10506,6 @@ async fn a_provider_states_the_prefix_its_ids_carry_and_that_statement_resolves_
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The prefix is one statement about a provider's ids, so creation accepts it
-/// on the same terms as the partial update: the created record stores it,
-/// `provider.list` and `provider.management` read it back, and the id it
-/// prefixes is identified from the first read rather than after a second
-/// write.
 #[tokio::test]
 async fn a_created_provider_states_the_prefix_its_ids_carry() {
     let home = std::env::temp_dir().join(format!("provider-created-{}", uuid::Uuid::new_v4()));
@@ -10855,8 +10587,6 @@ async fn a_created_provider_states_the_prefix_its_ids_carry() {
             .as_deref(),
         Some("auto")
     );
-    // The statement is in force from the creation: the model the id names
-    // answers with that row's numbers without a second write.
     let catalog = provider
         .catalog_for(CREATED.into(), &cancel)
         .await
@@ -10872,7 +10602,6 @@ async fn a_created_provider_states_the_prefix_its_ids_carry() {
         model.metadata.as_ref().unwrap().matched_model_id.as_deref(),
         Some("kimi-k3")
     );
-    // A blank statement is no statement, the same as the patch's empty one.
     let mut blank = input(
         "00000000-0000-4000-8000-000000000053",
         "http://127.0.0.1:1/v1",
@@ -10892,8 +10621,6 @@ async fn a_created_provider_states_the_prefix_its_ids_carry() {
             .glued_prefix,
         None
     );
-    // A padded statement is the statement it surrounds, as the alias edit
-    // stores it: the record keeps `auto`, not the padding it arrived in.
     const PADDED: &str = "00000000-0000-4000-8000-000000000054";
     let mut padded = input(
         PADDED,
@@ -10921,13 +10648,6 @@ async fn a_created_provider_states_the_prefix_its_ids_carry() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// `provider.models.edit` sets and clears a model's alias on the record, and an
-/// alias is not a descriptor override: the edit writes none, so the reset path
-/// has nothing to leave behind and the id becomes selectable while the alias
-/// stands.
-///
-/// The reply is the target's rule and numbers, because the alias resolves
-/// through the pipeline rather than beside it.
 #[tokio::test]
 async fn a_model_edit_sets_an_alias_on_the_record_and_creates_no_override() {
     let home = std::env::temp_dir().join(format!("provider-alias-{}", uuid::Uuid::new_v4()));
@@ -10981,8 +10701,6 @@ async fn a_model_edit_sets_an_alias_on_the_record_and_creates_no_override() {
         ["contextWindow", "maxOutputTokens"],
         "the rows that name the id disagree, so none supplies numbers"
     );
-    // Setting the alias is one edit, and it writes the record's map rather
-    // than a descriptor override.
     let aliased = provider
         .update_model_config(
             ALIASED.into(),
@@ -11018,7 +10736,6 @@ async fn a_model_edit_sets_an_alias_on_the_record_and_creates_no_override() {
         json!([]),
         "an alias edit writes no override for the reset path to leave behind"
     );
-    // The id is selectable now, with the target's own numbers and rule.
     let model = &aliased.models[0];
     assert!(model.missing_limits.is_empty(), "{model:?}");
     assert_eq!(model.capabilities.context_window, Some(204_800));
@@ -11043,8 +10760,6 @@ async fn a_model_edit_sets_an_alias_on_the_record_and_creates_no_override() {
         )
         .await
         .expect("the aliased id is selectable");
-    // Clearing it is one edit too, and the id goes back to the ambiguity it
-    // had, with the candidates it named.
     let cleared = provider
         .update_model_config(
             ALIASED.into(),
@@ -11073,10 +10788,6 @@ async fn a_model_edit_sets_an_alias_on_the_record_and_creates_no_override() {
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
-/// #522: a v25 store holds the seed with the assumed pair, because its daemon
-/// copied the bundle as it was. The v26 upgrade and the next start's reseed
-/// leave the same record a fresh home seeds: the bundle's current models and
-/// its definition fingerprint, once.
 #[tokio::test]
 async fn a_v25_seed_upgrades_to_the_fresh_bundle_record() {
     let home = std::env::temp_dir().join(format!("provider-v25-seed-{}", uuid::Uuid::new_v4()));
@@ -11111,9 +10822,6 @@ async fn a_v25_seed_upgrades_to_the_fresh_bundle_record() {
     }
     let fresh = record("openai");
     root.shutdown().await.unwrap();
-    // A v25 daemon wrote its seed from the bundle as it was: the entries with
-    // no `metadata.raw` limit carry the assumed pair, and the definition
-    // fingerprint predates the bundle that declares nothing for them.
     {
         let native = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
         let mut v25 = fresh.clone();
@@ -11225,7 +10933,6 @@ async fn a_v25_seed_upgrades_to_the_fresh_bundle_record() {
         upgraded["definitionFingerprint"],
         fresh["definitionFingerprint"]
     );
-    // And the record both homes hold declares no limit the bundle does not.
     let whisper = upgraded["models"]
         .as_array()
         .unwrap()
@@ -11238,14 +10945,6 @@ async fn a_v25_seed_upgrades_to_the_fresh_bundle_record() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The premise the upgrade inference relies on (#2189): an override's
-/// difference from the row it cloned reads as the user's edit only because
-/// every write that replaces the rows rebases the clone first. A reseed is
-/// such a write, so it must compare the clone against the rows the record
-/// served, not against the bundle it admits: a record whose rows predate the
-/// vision declaration keeps its pinned limits while the capability the user
-/// never edited follows the reseeding bundle, instead of the bundle's own
-/// change freezing as the user's edit.
 #[tokio::test]
 async fn a_reseed_does_not_pin_the_bundles_own_capability_changes() {
     let home = std::env::temp_dir().join(format!("provider-reseed-pin-{}", uuid::Uuid::new_v4()));
@@ -11282,9 +10981,6 @@ async fn a_reseed_does_not_pin_the_bundles_own_capability_changes() {
         .unwrap()
         .unwrap();
     let version = catalog.version;
-    // Rewrite the rows to the shape a bundle before the vision declaration
-    // wrote them: the capabilities the current bundle declares for `gpt-5.5`
-    // are exactly what a reseed must not mistake for the user's edits.
     {
         let db = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
         let mut record: Value = serde_json::from_str(&stored_record_json(&home, "openai")).unwrap();
@@ -11304,8 +11000,6 @@ async fn a_reseed_does_not_pin_the_bundles_own_capability_changes() {
         )
         .unwrap();
     }
-    // The user edits only the limits, through the same path a client edit
-    // takes, against the rows the record serves now.
     let edited = provider
         .update_model_config(
             "openai".into(),
@@ -11323,8 +11017,6 @@ async fn a_reseed_does_not_pin_the_bundles_own_capability_changes() {
         .unwrap();
     assert_eq!(edited.models[at].capabilities.context_window, Some(100000));
     root.shutdown().await.unwrap();
-    // The upgrade arrives with a bundle whose declaration of the same model
-    // has moved on, so the next start reseeds the record's rows.
     {
         let db = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
         db.execute_batch("DELETE FROM provider_catalog_revision; DELETE FROM provider_bundle")
@@ -11388,11 +11080,6 @@ async fn a_reseed_does_not_pin_the_bundles_own_capability_changes() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The invariant the static edit path owes the normalization (#2189): the
-/// clone an edit stores may be declared normalized only because its pin set
-/// is complete. The static path clones the effective entry, which the read
-/// has already pinned, so an edit that starts from a legacy clone fastens
-/// every pin the clone carries before the record says so.
 #[tokio::test]
 async fn a_static_edit_marks_every_pin_before_declaring_the_set_complete() {
     let home = std::env::temp_dir().join(format!("provider-edit-pin-{}", uuid::Uuid::new_v4()));
@@ -11423,8 +11110,6 @@ async fn a_static_edit_marks_every_pin_before_declaring_the_set_complete() {
         .unwrap()
         .unwrap();
     let version = catalog.version;
-    // The pre-upgrade user pins reasoning off on `gpt-5.5`; the edit path of
-    // that era wrote the same clone without the capability marks.
     provider
         .update_model_config(
             "openai".into(),
@@ -11435,9 +11120,6 @@ async fn a_static_edit_marks_every_pin_before_declaring_the_set_complete() {
         )
         .await
         .unwrap();
-    // Rewriting the stored override without the capability marks and without
-    // the normalization record reproduces exactly the shape an upgrade
-    // reads.
     {
         let db = rusqlite::Connection::open(home.join("native.sqlite")).unwrap();
         let mut record: Value = serde_json::from_str(&stored_record_json(&home, "openai")).unwrap();
@@ -11470,8 +11152,6 @@ async fn a_static_edit_marks_every_pin_before_declaring_the_set_complete() {
         )
         .unwrap();
     }
-    // The first operation after the upgrade is another edit on the same
-    // model, before any row-replacing write could normalize the legacy clone.
     let edited = provider
         .update_model_config(
             "openai".into(),
@@ -11496,9 +11176,6 @@ async fn a_static_edit_marks_every_pin_before_declaring_the_set_complete() {
         Some(100000),
         "the edit itself lands beside the pin"
     );
-    // The override the edit stores names every pin it carries, including the
-    // one the legacy clone never marked, and only then records the pin set
-    // as complete.
     let record: Value = serde_json::from_str(&stored_record_json(&home, "openai")).unwrap();
     let clone = record["modelConfigOverrides"]
         .as_array()
@@ -11532,9 +11209,6 @@ async fn a_static_edit_marks_every_pin_before_declaring_the_set_complete() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A recorded protocol that is present but does not parse still rejects a
-/// preference update: the route guard compares the recorded value itself, not
-/// the readable readback. An absent record passes as before.
 #[tokio::test]
 async fn an_unreadable_recorded_protocol_rejects_a_preference_update() {
     let home = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -11615,11 +11289,6 @@ async fn an_unreadable_recorded_protocol_rejects_a_preference_update() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A merged row is editable: the merge supplies numbers the row declares
-/// nowhere, and an edit declares one of them, so the edited value answers the
-/// catalog and a selection while the other limit keeps the merged value. The
-/// edit drops the record of the limit it declares, and the other limit still
-/// names the seller the merge adopted it from.
 #[tokio::test]
 async fn an_edited_merged_limit_stays_edited() {
     const ID: &str = "openai/gpt-oss-20b";
@@ -11654,8 +11323,6 @@ async fn an_edited_merged_limit_stays_edited() {
         "merged",
         1,
     );
-    // The relay lists the id and declares no limit for it, so its numbers are
-    // the merge an aggregator-only id gets.
     relay.models = vec![
         serde_json::from_value(json!({
             "modelId":ID, "displayName":ID, "status":"active",
@@ -11665,8 +11332,6 @@ async fn an_edited_merged_limit_stays_edited() {
         .unwrap(),
     ];
     provider.create(relay, &cancel).await.unwrap();
-    // What a relay outside the catalog projects for the same id: the merge,
-    // read from the catalog rather than restated here.
     let merged = BundledCatalog::load()
         .unwrap()
         .fallback(&Default::default(), ID, None)
@@ -11719,8 +11384,6 @@ async fn an_edited_merged_limit_stays_edited() {
         "{ID}: the merge names the seller of each limit"
     );
 
-    // A window the merge never supplied, so the assertion separates an edit
-    // from the merged value.
     let edited = merged.0.unwrap() + 1_000;
     let catalog = provider
         .update_model_config(
@@ -11776,8 +11439,6 @@ async fn an_edited_merged_limit_stays_edited() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An endpoint that serves one listing body on every path, so a run of refreshes
-/// reads the same listing.
 async fn listing_server(body: Value) -> (String, tokio::task::JoinHandle<()>) {
     use axum::{
         http::{StatusCode, Uri},
@@ -11802,7 +11463,6 @@ fn temp_home(prefix: &str) -> PathBuf {
     home.canonicalize().unwrap()
 }
 
-/// The Provider owner over a store of the test's own.
 async fn provider_root(home: &Path) -> (Ctx, Arc<ProviderService>) {
     let root = Ctx::root().unwrap();
     root.plugin(
@@ -11823,8 +11483,6 @@ async fn provider_root(home: &Path) -> (Ctx, Arc<ProviderService>) {
     (root, provider)
 }
 
-/// Connects the empty-bundle builtin to a listing endpoint so the next refresh
-/// reads a catalog already populated by discovery.
 async fn listed_provider(
     provider: &Arc<ProviderService>,
     endpoint: &str,
@@ -11856,9 +11514,6 @@ async fn listed_provider(
     assert_eq!(updated.models.unwrap()[0].model.model_id, LISTED_ID);
 }
 
-/// One stored model row, by id, read from the record's own JSON: the record
-/// owner keeps the field private to its module, and the store is where a refresh
-/// writes what discovery projected.
 fn stored_row(home: &Path, provider_id: &str, id: &str) -> Value {
     let record: Value = serde_json::from_str(&stored_record_json(home, provider_id)).unwrap();
     record["models"]
@@ -11870,9 +11525,6 @@ fn stored_row(home: &Path, provider_id: &str, id: &str) -> Value {
         .clone()
 }
 
-/// The bundled vendor row an id names, found by its exact id, so the expected
-/// provider, row, efforts and limits are the catalog's own values rather than
-/// literals.
 fn vendor_row(id: &str) -> (String, ModelEntry) {
     let catalog = BundledCatalog::load().unwrap();
     catalog
@@ -11943,8 +11595,6 @@ fn served_limits(model: &ProviderModel) -> (Option<u64>, Option<u64>) {
     )
 }
 
-/// The rule and the row `provider.management` names, whose reply carries the
-/// `ModelEntry` rather than the served model.
 fn entry_answer(entry: &ModelEntry) -> (String, String, String) {
     let metadata = entry.metadata.as_ref().expect("the entry carries metadata");
     (
@@ -11967,9 +11617,6 @@ fn entry_answer(entry: &ModelEntry) -> (String, String, String) {
 const LISTED_PROVIDER: &str = "ollama";
 const LISTED_ID: &str = "claude-opus-5-5";
 
-/// A listed id on a provider whose bundled entry is empty is identified against
-/// the catalog, never against the row an earlier listing wrote: on refresh and
-/// on a later read.
 #[tokio::test]
 async fn a_listed_id_is_identified_against_the_catalog_on_a_refresh_and_a_read() {
     let (endpoint, server) = listing_server(json!({"data":[{"id": LISTED_ID}]})).await;
@@ -11990,9 +11637,6 @@ async fn a_listed_id_is_identified_against_the_catalog_on_a_refresh_and_a_read()
         .await
         .unwrap();
 
-    // What discovery wrote on refresh is the vendor's answer, so the
-    // row a later refresh reads carries no identity of its own. This is the
-    // discovery half of the answer: it reads only what `discover` projected.
     let written = stored_row(&home, LISTED_PROVIDER, LISTED_ID);
     let written = &written["metadata"];
     assert_ne!(
@@ -12011,8 +11655,6 @@ async fn a_listed_id_is_identified_against_the_catalog_on_a_refresh_and_a_read()
         "{LISTED_ID}"
     );
 
-    // The read half: a later read of the stored list answers the same, not from
-    // the row the listing left.
     let catalog = provider
         .catalog_for(LISTED_PROVIDER.into(), &cancel)
         .await
@@ -12028,7 +11670,6 @@ async fn a_listed_id_is_identified_against_the_catalog_on_a_refresh_and_a_read()
     assert_eq!(served_efforts(read), efforts, "{LISTED_ID}");
     assert_eq!(served_limits(read), entry_limits(&vendor), "{LISTED_ID}");
 
-    // The refresh's own reply says the same.
     let answered = served(&refreshed.models, LISTED_ID);
     assert_ne!(
         served_rule(answered),
@@ -12047,7 +11688,6 @@ async fn a_listed_id_is_identified_against_the_catalog_on_a_refresh_and_a_read()
         "{LISTED_ID}"
     );
 
-    // The picker reads provider.management, which answers the same.
     let managed = provider
         .management(LISTED_PROVIDER.into(), None, &cancel)
         .await
@@ -12074,8 +11714,6 @@ async fn a_listed_id_is_identified_against_the_catalog_on_a_refresh_and_a_read()
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A builtin provider declares its bundled rows and the models the user added,
-/// so both still answer at step 1 for themselves.
 #[tokio::test]
 async fn a_builtin_bundle_and_a_user_model_still_answer_for_themselves() {
     const BUNDLED: &str = "gpt-5.6";
@@ -12121,8 +11759,6 @@ async fn a_builtin_bundle_and_a_user_model_still_answer_for_themselves() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A custom provider declares nothing at step 1, so every id it lists, including
-/// the one the user added, is identified by the later steps.
 #[tokio::test]
 async fn a_custom_providers_ids_are_identified_through_the_later_steps() {
     const CUSTOM: &str = "00000000-0000-4000-8000-000000000071";
@@ -12188,9 +11824,6 @@ async fn a_custom_providers_ids_are_identified_through_the_later_steps() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A limit the user declared on a listed id keeps its value: the answering row
-/// supplies the limit the entry leaves undeclared, and the mark the edit writes
-/// keeps the one it declared, through a refresh too.
 #[tokio::test]
 async fn an_edited_limit_on_a_listed_id_survives_the_answer_and_a_refresh() {
     let (endpoint, server) = listing_server(json!({"data":[{"id": LISTED_ID}]})).await;
@@ -12230,8 +11863,6 @@ async fn an_edited_limit_on_a_listed_id_survives_the_answer_and_a_refresh() {
         (Some(declared), output),
         "{LISTED_ID}: the declared window stands and the answer supplies the other limit"
     );
-    // The declaration is the user's, so it lives on the record beside the
-    // listing and the refresh replaces only the listing.
     let record: Value = serde_json::from_str(&stored_record_json(&home, LISTED_PROVIDER)).unwrap();
     let declared_row = record["modelConfigOverrides"]
         .as_array()
@@ -12256,9 +11887,6 @@ async fn an_edited_limit_on_a_listed_id_survives_the_answer_and_a_refresh() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The listing a gateway returns for one model it serves over three channels:
-/// the group it builds over them, then one row per channel, all named alike and
-/// each labelled with where it comes from.
 fn gateway_listing() -> Value {
     let row = |id: &str, channel: &str| {
         json!({
@@ -12279,8 +11907,6 @@ fn gateway_listing() -> Value {
 
 const GATEWAY: &str = "00000000-0000-4000-8000-00000000d0d0";
 
-/// A custom provider over a store of the test's own, created with no rows of its
-/// own and pointed at a listing endpoint.
 struct Gateway {
     root: Ctx,
     provider: Arc<ProviderService>,
@@ -12321,7 +11947,6 @@ impl Gateway {
             .unwrap()
     }
 
-    /// The names the catalog publishes, in the order it lists its rows.
     fn names(catalog: &ProviderCatalog) -> Vec<&str> {
         catalog
             .models
@@ -12338,9 +11963,6 @@ impl Gateway {
     }
 }
 
-/// The four rows a gateway lists for one model it serves over three channels
-/// publish four names, so a client that reads only `name` shows one row for each
-/// channel and one for the group.
 #[tokio::test]
 async fn a_gateways_rows_reach_the_catalog_under_distinct_names() {
     let gateway = Gateway::serving(gateway_listing()).await;
@@ -12357,7 +11979,6 @@ async fn a_gateways_rows_reach_the_catalog_under_distinct_names() {
     gateway.close().await;
 }
 
-/// A listing whose rows already state distinct names reaches a client unchanged.
 #[tokio::test]
 async fn a_listing_without_duplicates_keeps_its_names() {
     let gateway = Gateway::serving(json!({"data":[
@@ -12373,8 +11994,6 @@ async fn a_listing_without_duplicates_keeps_its_names() {
     gateway.close().await;
 }
 
-/// A row nothing can choose still decides the names beside it: the rule reads
-/// the provider's complete list, so disabling one row never renames another.
 #[tokio::test]
 async fn a_disabled_row_still_counts_as_a_duplicate() {
     let gateway = Gateway::serving(gateway_listing()).await;
@@ -12407,9 +12026,6 @@ async fn a_disabled_row_still_counts_as_a_duplicate() {
     gateway.close().await;
 }
 
-/// `provider.management` names its rows what `provider.catalog` names them, in
-/// `catalogName`, and keeps the name the provider or the user stated on the
-/// descriptor it edits.
 #[tokio::test]
 async fn a_management_row_carries_the_name_the_catalog_publishes() {
     let gateway = Gateway::serving(gateway_listing()).await;
@@ -12447,8 +12063,6 @@ async fn a_management_row_carries_the_name_the_catalog_publishes() {
     gateway.close().await;
 }
 
-/// A provider without duplicates carries no `catalogName`: an absent field is
-/// the display name already being the one to show.
 #[tokio::test]
 async fn a_management_row_without_a_duplicate_carries_no_catalog_name() {
     let gateway = Gateway::serving(json!({"data":[
@@ -12474,8 +12088,6 @@ async fn a_management_row_without_a_duplicate_carries_no_catalog_name() {
     gateway.close().await;
 }
 
-/// A rename through management stores the name alone. The suffix a collision
-/// would add is computed on read, so it never reaches the record.
 #[tokio::test]
 async fn a_rename_through_management_stores_no_suffix() {
     let gateway = Gateway::serving(gateway_listing()).await;
@@ -12878,10 +12490,6 @@ async fn model_page_keeps_magpie_visible_without_the_dim_account_plugin() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The completion flag is the server's own normalization record: it is never
-/// the client's to set, so neither input that adopts client descriptors keeps
-/// it, and neither the stored user model nor the management echo carries it
-/// (#2189).
 #[tokio::test]
 async fn a_client_written_completion_flag_neither_stores_nor_echoes() {
     const FLAGGED: &str = "00000000-0000-4000-8000-000000000099";
@@ -12950,8 +12558,6 @@ async fn a_client_written_completion_flag_neither_stores_nor_echoes() {
         "the management read publishes no completion flag: {view}"
     );
 
-    // Control: the server's own write does record the flag, so the stripping
-    // assertions above cannot pass by the write path never writing it.
     provider
         .update_model_config(
             FLAGGED.into(),
@@ -13061,10 +12667,6 @@ mod route_context;
 #[path = "provider_flow/identity.rs"]
 mod identity;
 
-/// #1928: the bundled catalog's MiniMax H3 entries carry an explicit
-/// `modalityCapabilities` declaration, so the recognition reads it as the
-/// whole answer; the legacy media ids declare their own narrower list, and
-/// none of them gains an operation through the id or output guesses.
 #[tokio::test]
 async fn selectable_modality_models_read_the_minimax_h3_catalog_entries() {
     let home = std::env::temp_dir().join(format!("provider-modality-h3-{}", uuid::Uuid::new_v4()));
@@ -13133,8 +12735,6 @@ async fn selectable_modality_models_read_the_minimax_h3_catalog_entries() {
             .map(|model| model.operations.clone())
     };
     let video = ["video.generate".to_owned()];
-    // The H3 image models read no input file, so their entries declare
-    // generate alone and image.edit never joins the list.
     let image = ["image.generate".to_owned()];
     for provider_id in [
         "minimax",
@@ -13161,10 +12761,6 @@ async fn selectable_modality_models_read_the_minimax_h3_catalog_entries() {
                 "{provider_id}/{model_id} declares the image operations alone"
             );
         }
-        // The legacy ids keep the declarations their entries carry — the
-        // catalog states what the model serves, and the binding narrowing
-        // that makes them unusable is pinned by the adapter and the
-        // capabilities tests.
         if provider_id == "minimax" {
             assert_eq!(
                 operations_of(provider_id, "image-01"),
@@ -13179,4 +12775,111 @@ async fn selectable_modality_models_read_the_minimax_h3_catalog_entries() {
         }
     }
     cancel.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn targeted_provider_read_adopts_only_requested_provider() {
+    use dim_app_server::provider::ManagementPageRequest;
+    let home = temp_home("provider-targeted-adoption");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    for id in ["openai", "anthropic", "deepseek"] {
+        let detail = provider.management(id.into(), None, &cancel).await.unwrap();
+        let version = detail.providers[0].info.version.unwrap();
+        provider
+            .update(
+                id.into(),
+                version,
+                serde_json::from_value(json!({
+                    "credential": {"action": "set", "value": "fixture-key"},
+                    "enabled": true
+                }))
+                .unwrap(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+    let db_path = home.join("native.sqlite");
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "DELETE FROM provider_bundle; \
+                 CREATE TABLE adoption_audit (provider_id TEXT NOT NULL); \
+                 CREATE TRIGGER adoption_audit_trigger AFTER INSERT ON provider_bundle \
+                 BEGIN INSERT INTO adoption_audit VALUES (NEW.provider_id); END;",
+            )
+            .unwrap();
+    }
+
+    let page = provider
+        .management_page(
+            ManagementPageRequest {
+                provider_id: Some("openai".into()),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.providers.len(), 1);
+    assert_eq!(page.providers[0].provider_id, "openai");
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        let adopted: Vec<String> = connection
+            .prepare("SELECT provider_id FROM provider_bundle ORDER BY provider_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            adopted,
+            vec!["openai".to_owned()],
+            "targeted management_page adopts only the requested provider"
+        );
+        let writes: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM adoption_audit WHERE provider_id='openai'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(writes, 1);
+    }
+
+    let models = provider
+        .query_models(
+            ModelQuery {
+                limit: Some(128),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(!models.models.is_empty());
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        let adopted: Vec<String> = connection
+            .prepare("SELECT provider_id FROM provider_bundle ORDER BY provider_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            adopted,
+            vec![
+                "anthropic".to_owned(),
+                "deepseek".to_owned(),
+                "openai".to_owned(),
+            ],
+            "untargeted query_models adopts every pending enabled provider in one batch"
+        );
+    }
+
+    root.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
 }

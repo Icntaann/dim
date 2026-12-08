@@ -32,7 +32,6 @@ pub use dim_client::{
     Client, ConnectionConfig, DaemonProfile, Message, RequestTooLarge, RpcError, Server, app_error,
 };
 
-/// The App Server the CLI runs: `--server`, or this executable's own.
 pub fn server(options: &Options) -> Result<Server> {
     let Some(path) = &options.server else {
         return Ok(Server {
@@ -58,8 +57,6 @@ fn is_this_executable(path: &Path) -> bool {
     std::env::current_exe().is_ok_and(|executable| same_file(path, &executable))
 }
 
-/// Whether `a` and `b` name the same file: links and symlinks included on
-/// Unix, symlinks included elsewhere.
 fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -78,12 +75,6 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Where the Web workspace's files are, when they are installed: the
-/// `DIMCODE_WEB_ASSETS` directory (the npm wrapper names the installed
-/// `dimcode-web` package's, `./dev` and frontend development name their
-/// own), else `web/` beside the executable's `bin/` (a native archive
-/// unpacked next to it), else `web/` in the product home. A directory
-/// counts when it holds `index.html`.
 pub fn web_assets(executable: &Path, home: &Path) -> Option<PathBuf> {
     web_assets_in(std::env::var_os("DIMCODE_WEB_ASSETS"), executable, home)
 }
@@ -103,9 +94,6 @@ fn web_assets_in(configured: Option<OsString>, executable: &Path, home: &Path) -
         .find(|directory| directory.join("index.html").is_file())
 }
 
-/// The default plugin configuration file (PluginManager §2.3):
-/// `DIMCODE_DEFAULT_PLUGINS`, else `default-plugins.json` beside the
-/// executable's `bin/`, next to the `plugins/` directory it lists.
 fn default_plugins(executable: &Path) -> Option<PathBuf> {
     [
         std::env::var_os("DIMCODE_DEFAULT_PLUGINS").map(PathBuf::from),
@@ -119,13 +107,6 @@ fn default_plugins(executable: &Path) -> Option<PathBuf> {
     .find(|file| file.is_file())
 }
 
-/// What to tell the user when the daemon cannot serve the Web workspace, as
-/// two sentences without their full stops; `None` for any other failure. A
-/// daemon started with no frontend while the CLI now finds one beside the
-/// executable or in `DIMCODE_WEB_ASSETS` keeps serving without it until it
-/// restarts; otherwise a released build installs this version's with
-/// `dimcode web install`, while a build from source, which has none
-/// published, is pointed at `DIMCODE_WEB_ASSETS` or the embedded-web build.
 pub fn web_hint(error: &crate::Error, executable: &Path, home: &Path) -> Option<(String, String)> {
     let install = if dim_agent_capabilities::build::release() {
         "Install it with `dimcode web install`".to_owned()
@@ -149,11 +130,6 @@ pub fn web_hint(error: &crate::Error, executable: &Path, home: &Path) -> Option<
     }
 }
 
-/// Why a startup step of a resumed Session failed. A Session the daemon
-/// refuses for its protocol version is returned unchanged: its text names the
-/// recorded and the connection's versions when both are known, and no startup
-/// step is what refused it. Every other failure keeps `context` before the
-/// daemon's text.
 pub fn resume_failure(context: &str, error: crate::Error) -> crate::Error {
     match app_error(&error) {
         Some("session_protocol_version") => error,
@@ -161,54 +137,32 @@ pub fn resume_failure(context: &str, error: crate::Error) -> crate::Error {
     }
 }
 
-/// Whether running the same command again could open the resumed Session:
-/// false when the daemon refuses it for its protocol version, which fails the
-/// same way for as long as the Session exists. The refusal arrives both
-/// through [`resume_failure`] and directly from `session.attach`.
 pub fn resume_can_succeed(error: &crate::Error) -> bool {
     app_error(error) != Some("session_protocol_version")
 }
 
-/// The name the daemon shows in process lists.
 pub const SERVER_NAME: &str = if cfg!(windows) {
     "dimcode-server.exe"
 } else {
     "dimcode-server"
 };
 
-/// How long a spawned daemon may take to answer `hello` without reporting
-/// progress.
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a verified `daemon.shutdown` may take to settle.
 const DAEMON_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a client waits on another client's start decision without a
-/// progress report. The holder may spend a verified shutdown and a startup
-/// before it releases the lock, plus a margin for the handshakes and the
-/// Session check between them; it is derived from the two budgets so the
-/// three cannot drift apart. Like the spawn wait, this is a bound on
-/// inactivity: a holder whose daemon reports startup progress moves it
-/// forward.
 const START_LOCK_TIMEOUT: Duration =
     Duration::from_secs(DAEMON_SHUTDOWN_TIMEOUT.as_secs() + DAEMON_START_TIMEOUT.as_secs() + 10);
-/// The bypass note a starting daemon writes beside its store.
 const STARTUP_NOTE: &str = "dimcode.sqlite.startup";
 const STARTUP_POLL: Duration = Duration::from_millis(50);
-/// The oldest protocol this client can hand-shake with. A daemon's `hello`
-/// reply below v3 carries no `features` at all, and this client requires
-/// `session.create` and `session.history` from it.
 const CLIENT_PROTOCOL_FLOOR: u32 = 3;
 
-/// The startup bound a spawned daemon is given.
 fn daemon_start_timeout() -> Duration {
     test_timeout("DIM_TEST_DAEMON_START_TIMEOUT_MS").unwrap_or(DAEMON_START_TIMEOUT)
 }
 
-/// The bound a client waiting on the start lock is given.
 fn start_lock_timeout() -> Duration {
     test_timeout("DIM_TEST_START_LOCK_TIMEOUT_MS").unwrap_or(START_LOCK_TIMEOUT)
 }
 
-/// A flow test's shortened bound; a release build ignores the variable.
 fn test_timeout(name: &str) -> Option<Duration> {
     #[cfg(debug_assertions)]
     if let Some(millis) = std::env::var(name)
@@ -222,10 +176,6 @@ fn test_timeout(name: &str) -> Option<Duration> {
     None
 }
 
-/// The file one client at a time holds to decide reuse, replacement or a
-/// start: `<native_home>/daemon.start.lock`, a private file owned by the
-/// current user like the daemon log and never a link. The OS releases the
-/// lock when its holder exits.
 fn open_start_lock(native_home: &Path) -> io::Result<std::fs::File> {
     let path = native_home.join("daemon.start.lock");
     let mut options = std::fs::OpenOptions::new();
@@ -253,20 +203,14 @@ fn open_start_lock(native_home: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// A store upgrade a daemon reports while starting, as its precise kind
-/// calls it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoreUpgrade {
     pub from: u32,
     pub to: u32,
-    /// The stage the upgrade reported, when it reported one; a daemon from
-    /// before stages reports none.
     pub stage: Option<UpgradeStage>,
-    /// How long the upgrade has been running, from the first note read.
     pub elapsed: Duration,
 }
 
-/// The stage of a store upgrade a progress note names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpgradeStage {
     Images,
@@ -274,8 +218,6 @@ pub enum UpgradeStage {
     Verify,
 }
 impl UpgradeStage {
-    /// The stage a note names, `None` for a name this client does not know:
-    /// a stage is worth naming only when it can be shown.
     fn parse(name: &str) -> Option<Self> {
         match name {
             "images" => Some(Self::Images),
@@ -286,38 +228,27 @@ impl UpgradeStage {
     }
 }
 
-/// What a startup progress note reports.
 struct ProgressNote {
-    /// The daemon that wrote it.
     pid: u32,
-    /// Rises with each rewrite; a reader counts only increases.
     counter: u64,
     kind: ProgressKind,
 }
 
-/// The kind of startup a progress note reports, and the fields only one kind
-/// carries.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProgressKind {
-    /// A store format upgrade.
     StoreUpgrade {
         from: u32,
         to: u32,
         stage: Option<UpgradeStage>,
     },
-    /// The daemon's ordinary assembly after its store opened.
     Assembly,
 }
 impl ProgressKind {
-    /// Whether both notes count one series: the kind, never the fields a
-    /// stage or a format moves.
     fn same_series(self, other: Self) -> bool {
         std::mem::discriminant(&self) == std::mem::discriminant(&other)
     }
 }
 
-/// The note's text when it is a regular file of a bounded size, owned by the
-/// current user and private on Unix, as the daemon writes it.
 fn read_note(path: &Path) -> Option<String> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > 16 * 1024 {
@@ -333,7 +264,6 @@ fn read_note(path: &Path) -> Option<String> {
     String::from_utf8(std::fs::read(path).ok()?).ok()
 }
 
-/// The startup progress a daemon's note announces, when the note is one.
 fn read_progress_note(path: &Path) -> Option<ProgressNote> {
     let text = read_note(path)?;
     let (header, body) = text.split_once('\n')?;
@@ -351,8 +281,6 @@ fn read_progress_note(path: &Path) -> Option<ProgressNote> {
             "to" => to = Some(u32::try_from(value.parse::<u64>().ok()?).ok()?),
             "progress" => counter = Some(value.parse().ok()?),
             "stage" => stage = UpgradeStage::parse(value),
-            // A later kind may add fields; an older client ignores them,
-            // whatever their values, as the daemon's own reader does.
             _ => {}
         }
     }
@@ -372,42 +300,22 @@ fn read_progress_note(path: &Path) -> Option<ProgressNote> {
     })
 }
 
-/// Extends a startup wait while its daemon reports real progress. A note for
-/// another pid is ignored when `pid` names the child being waited on; a lock
-/// waiter passes `None`, because it does not know the holder's child. A note
-/// from another pid than the series being counted starts a new series, whose
-/// first note counts even when its counter is lower: a new daemon begins at
-/// one, while a daemon killed mid-upgrade may have left a higher counter. A
-/// note of another kind starts a new series too: an assembly's counter begins
-/// at one after the store's upgrade reached a higher count. A note of the same
-/// kind continues the series, even when an upgrade moves to another stage.
 #[derive(Default)]
 struct ProgressWatch {
-    /// The pid whose note series is being counted.
     pid: Option<u32>,
-    /// The kind of note the series counts.
     kind: Option<ProgressKind>,
     counter: u64,
-    /// The upgrade line has been printed.
     reported: bool,
-    /// When the first note of the series was read, so later reports can say
-    /// how long the upgrade has been running.
     started: Option<std::time::Instant>,
-    /// Where the upgrade line goes; a redrawn line replaces the last one.
     line: crate::UpgradeLine,
 }
 
-/// What one new progress counter reports to a wait.
 enum ProgressReport {
-    /// A store upgrade, which is shown.
     StoreUpgrade(StoreUpgrade),
-    /// An ordinary assembly, which is not shown.
     Assembly,
 }
 
 impl ProgressWatch {
-    /// `None` when the note is absent, for another pid, or not a new report;
-    /// otherwise what the note reports and a deadline one `timeout` away.
     fn observe(
         &mut self,
         path: &Path,
@@ -425,8 +333,6 @@ impl ProgressWatch {
             self.started = None;
             self.line = crate::UpgradeLine::default();
         } else if self.kind.is_some_and(|kind| !kind.same_series(note.kind)) {
-            // Keep the upgrade line: it is still the one on screen, and a
-            // change of kind does not print another.
             self.counter = 0;
             self.started = None;
         }
@@ -449,7 +355,6 @@ impl ProgressWatch {
             ProgressKind::Assembly => ProgressReport::Assembly,
         })
     }
-    /// Starts counting again for a child whose notes begin at one.
     fn reset(&mut self) {
         self.pid = None;
         self.kind = None;
@@ -457,54 +362,37 @@ impl ProgressWatch {
         self.started = None;
         self.line = crate::UpgradeLine::default();
     }
-    /// Prints the upgrade's first line and then the progress of it, in
-    /// `locale`: one line on a terminal that shows the elapsed time and the
-    /// stage again each time a note reports, and one line per note otherwise.
     fn announce(&mut self, locale: crate::locale::Locale, upgrade: StoreUpgrade) {
         let text = match (self.reported, upgrade.stage) {
             (false, _) => crate::store_upgrade_line(locale, &upgrade),
             (true, Some(stage)) => {
                 crate::store_upgrade_progress_line(locale, stage, upgrade.elapsed)
             }
-            // A daemon that reports no stage leaves the first line as the
-            // whole report, as it always did.
             (true, None) => return,
         };
         self.reported = true;
         self.line.write(&text);
     }
-    /// Ends the redrawn line, if one is on screen, so the lines after it do
-    /// not share it.
     fn finish(&mut self) {
         self.line.finish();
     }
 }
 
 impl Drop for StartupWait<'_> {
-    /// The redrawn upgrade line belongs to this wait's screen area: leaving it
-    /// drawn would let the next output share its line.
     fn drop(&mut self) {
         self.watch.finish();
     }
 }
 
-/// Whether a process with this pid exists and this user may signal it. The
-/// note lives in this user's private home, so the daemon that wrote it runs
-/// as this user: a pid this user cannot signal is not that daemon.
 fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
     #[cfg(unix)]
     {
-        // A pid that does not fit `pid_t` is not one to ask about; `kill`
-        // would read a wrapped value as a process group.
         let Ok(pid) = libc::pid_t::try_from(pid) else {
             return false;
         };
-        // Signal 0 only checks that the process exists. `EPERM` means it
-        // belongs to another user, and the daemon that wrote the note cannot
-        // as the note is in this user's home, so it counts as gone.
         unsafe { libc::kill(pid, 0) == 0 }
     }
     #[cfg(windows)]
@@ -522,21 +410,11 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-/// The pid a progress note names, when it names another process: a daemon
-/// another client started owns the store and has no socket until its upgrade
-/// or assembly finishes (#1335). A note that names this client is stale,
-/// because a client never starts a daemon itself, so its pid has been reused.
-/// Whether the pid is still alive is the wait's question, which asks again on
-/// every poll.
 fn another_daemon_starting(note: &Path) -> Option<u32> {
     let note = read_progress_note(note)?;
     (note.pid != std::process::id()).then_some(note.pid)
 }
 
-/// A startup wait bounded by inactivity: each new progress counter the daemon
-/// reports moves the bound one `timeout` forward. The start-lock wait, the
-/// wait for a daemon another client started, and the spawn wait all use this
-/// one path.
 struct StartupWait<'a> {
     note: &'a Path,
     watch: ProgressWatch,
@@ -556,9 +434,6 @@ impl<'a> StartupWait<'a> {
         }
     }
 
-    /// Reads the note, moves the bound and prints what it reports: a store
-    /// upgrade says which upgrade is running, each later report redraws it, and
-    /// an assembly note only moves the bound.
     fn observe(&mut self, pid: Option<u32>) {
         match self
             .watch
@@ -571,7 +446,6 @@ impl<'a> StartupWait<'a> {
         }
     }
 
-    /// Starts another phase: its own bound and a new counter series.
     fn rebind(&mut self, timeout: Duration) {
         self.timeout = timeout;
         self.deadline = tokio::time::Instant::now() + timeout;
@@ -582,11 +456,6 @@ impl<'a> StartupWait<'a> {
     fn expired(&self) -> bool {
         tokio::time::Instant::now() >= self.deadline
     }
-    /// Takes the reply to a `hello` this client sent under this wait's own
-    /// inactivity bound. A server that is bound but not yet open answers
-    /// nothing yet, and its startup progress moves the bound forward like any
-    /// other phase's. The note's pid is not compared: the server that accepted
-    /// this connection is the one being waited for.
     async fn reply(&mut self, client: &mut Client, id: u64) -> Result<Value> {
         let reply = client.response(id);
         tokio::pin!(reply);
@@ -608,12 +477,6 @@ impl<'a> StartupWait<'a> {
     }
 }
 
-/// Waits for the start lock, polling every `STARTUP_POLL` as the spawn wait
-/// does. The bound is inactivity: the holder's fixed budget covers a verified
-/// shutdown, a startup and a margin, and a progress note in the home moves it
-/// forward, whatever pid it names, because the holder's child may be
-/// upgrading the store. A waiter that outlasts the bound fails and names the
-/// daemon log; it never spawns without the lock.
 async fn start_lock(native_home: &Path, wait: &mut StartupWait<'_>) -> Result<std::fs::File> {
     let file = open_start_lock(native_home)?;
     loop {
@@ -634,11 +497,6 @@ async fn start_lock(native_home: &Path, wait: &mut StartupWait<'_>) -> Result<st
     }
 }
 
-/// `<native_home>/dimcode-server`, a link to `exe`, kept pointing at the
-/// executable that starts the daemon: a hard link, whose name the kernel
-/// takes as the process name, else a symbolic one, which still names the
-/// command line; `exe` itself when neither can be made (the name is
-/// cosmetic, the daemon runs either way).
 fn server_link(native_home: &Path, exe: &Path) -> PathBuf {
     let link = native_home.join(SERVER_NAME);
     if same_file(&link, exe) {
@@ -658,8 +516,6 @@ fn server_link(native_home: &Path, exe: &Path) -> PathBuf {
     }
 }
 
-/// Stops the daemon `client` is connected to and waits for it to close;
-/// `None` means no daemon runs.
 pub async fn stop(client: Option<Client>) -> Result<i32> {
     let Some(client) = client else {
         println!("Daemon is not running.");
@@ -670,7 +526,6 @@ pub async fn stop(client: Option<Client>) -> Result<i32> {
     Ok(0)
 }
 
-/// Stops the daemon behind `client` and waits until it has settled.
 pub async fn shutdown(mut client: Client) -> Result<()> {
     if !client.offers("daemon.shutdown.completed") {
         return Err("Daemon does not support verified shutdown completion; stop the older daemon with its matching CLI before restarting".into());
@@ -685,44 +540,29 @@ pub async fn shutdown(mut client: Client) -> Result<()> {
     Ok(())
 }
 
-/// A connection the daemon decision produced, with the notice a reused
-/// daemon of another build produces.
 pub struct Link {
     pub client: Client,
     pub notice: Option<DaemonNotice>,
 }
 
-/// A kept daemon of another build, as its client reports it.
 pub enum DaemonNotice {
-    /// A daemon of another version, or of a lower protocol, that stayed in use
-    /// because its clients are not done with it.
     Kept {
-        /// The daemon's version, from `hello`.
         server: String,
-        /// The counts a `daemon_busy` refusal carried, when it sent them.
         counts: Option<BusyCounts>,
     },
-    /// A daemon of this same version and protocol whose artifact stamp says
-    /// another build, or none.
     Build {
-        /// The version both report: the same on both sides, from `hello`.
         server: String,
         kind: BuildKind,
-        /// The command that stops this home's daemon, for the user's shell.
         command: String,
     },
 }
 
-/// How the daemon's stamp compares with this client's.
 #[derive(Clone, Copy)]
 pub enum BuildKind {
-    /// Both are known and they differ.
     Different,
-    /// The daemon reported no stamp, so nothing proves it is this build.
     Unverified,
 }
 
-/// What a refused `daemon.shutdown {ifIdle}` reported in use.
 #[derive(Clone, Copy, Default)]
 pub struct BusyCounts {
     pub connections: u64,
@@ -730,15 +570,11 @@ pub struct BusyCounts {
     pub running: u64,
 }
 
-/// What `daemon.shutdown {ifIdle: true}` decided.
 enum IdleShutdown {
-    /// The daemon was idle and is closing; its successor can be spawned.
     Stopped,
-    /// The daemon is in use and stays; the counts it reported, when sent.
     Busy(Option<BusyCounts>),
 }
 
-/// The counts a `daemon_busy` refusal carries, when the daemon sent them.
 fn busy_counts(error: &crate::Error) -> Option<BusyCounts> {
     let error = error.downcast_ref::<RpcError>()?;
     let data = error.data.as_ref()?;
@@ -750,8 +586,6 @@ fn busy_counts(error: &crate::Error) -> Option<BusyCounts> {
     })
 }
 
-/// Asks the daemon to stop only if it is idle and waits for it to settle. A
-/// `daemon_busy` refusal keeps the connection for reuse.
 async fn shutdown_if_idle(client: &mut Client) -> Result<IdleShutdown> {
     tokio::time::timeout(DAEMON_SHUTDOWN_TIMEOUT, async {
         match client.rpc("daemon.shutdown", json!({"ifIdle": true})).await {
@@ -769,11 +603,6 @@ async fn shutdown_if_idle(client: &mut Client) -> Result<IdleShutdown> {
     .map_err(|_| "Daemon shutdown timed out; it is still settling and was not force-killed")?
 }
 
-/// Stops this home's daemon for an update, only while it is idle: no client,
-/// attached Session, running turn or accepted work. A client that has just
-/// disconnected may still be counted for a moment, so a refusal is asked
-/// again for a short while. `Err` names what keeps the daemon and the next
-/// step; nothing is stopped then.
 pub async fn stop_idle_for_update(options: &Options, locale: crate::locale::Locale) -> Result<()> {
     let command = invocation(options);
     let mut options = options.clone();
@@ -810,13 +639,6 @@ pub async fn stop_idle_for_update(options: &Options, locale: crate::locale::Loca
     }
 }
 
-/// Whether an older daemon's `session.summaries` reports a client attached to
-/// a Session or a running turn. The call is advertised together with
-/// `daemon.shutdown.completed`; a failed call or an unexpected answer counts
-/// as busy, so an unknown state never replaces a daemon that may be in use.
-/// The read and the shutdown that follows are separate requests, so an attach
-/// landing between them is not seen: that window is the cost of supporting a
-/// daemon that predates `daemon.shutdown.ifIdle`.
 async fn daemon_in_use(client: &mut Client) -> bool {
     let Ok(summaries) = client.rpc("session.summaries", json!({})).await else {
         return true;
@@ -836,15 +658,6 @@ async fn daemon_in_use(client: &mut Client) -> bool {
     })
 }
 
-/// Uses the daemon behind `client` when it is this build at this protocol,
-/// stops it when it is another version or a lower protocol and idle, and keeps
-/// it with a notice when it is in use. A daemon of this version and protocol
-/// whose stamp names another build is kept too, whatever it is doing: the
-/// client reports the difference and the user decides when to switch builds.
-/// `None` means the daemon stopped and the caller may start its own. Every
-/// client that reaches a serving daemon goes through here, whether the first
-/// attempt found it or a startup wait connected to it, and it has already
-/// greeted the daemon.
 async fn adopt(
     mut client: Client,
     start: bool,
@@ -865,9 +678,6 @@ async fn adopt(
     }
     if version == env!("CARGO_PKG_VERSION") && protocol >= desired {
         let _ = std::fs::remove_file(startup_note);
-        // One version and one protocol: only the artifact stamp tells two
-        // builds apart. A client without one of its own has nothing to compare,
-        // and a source build names its tree in the version it reports already.
         let kind = match (dim_agent_capabilities::build::build_id(), client.build_id()) {
             (Some(ours), Some(daemon)) if ours == daemon => {
                 return Ok(Some(Link {
@@ -893,11 +703,6 @@ async fn adopt(
             }),
         }));
     }
-    // A daemon of another version or of a lower protocol is replaced only while
-    // it is idle: one that serves other clients is kept, and the client says
-    // so. `hello` proved that this negotiated version is usable and offered
-    // the required methods, which is not the same as the daemon being ours;
-    // the restart happens on a later start that finds it idle.
     let counts = if client.offers("daemon.shutdown.ifIdle") {
         match shutdown_if_idle(&mut client).await? {
             IdleShutdown::Busy(counts) => counts,
@@ -906,16 +711,10 @@ async fn adopt(
     } else if client.offers("daemon.shutdown.completed") && daemon_in_use(&mut client).await {
         None
     } else {
-        // A daemon without verified shutdown is reported by `shutdown` as
-        // before.
         shutdown(client).await?;
         return Ok(None);
     };
     let _ = std::fs::remove_file(startup_note);
-    // The daemon is still there: it refused the idle replacement, or it cannot
-    // be asked as well as this client needs. A Session created over it would
-    // be stored at its protocol and hidden from builds of this one, so a start
-    // that agreed on a lower protocol ends here instead.
     if protocol < desired {
         return Err(crate::daemon_too_old(locale, &version, counts, protocol).into());
     }
@@ -928,9 +727,6 @@ async fn adopt(
     }))
 }
 
-/// The command word that runs this CLI on the selected home, for a POSIX
-/// shell: `--home` follows the entry point only when the invocation named
-/// one, since `DIMCODE_HOME` reaches a command run from the same shell.
 pub fn invocation(options: &Options) -> String {
     let program = shell_word(&crate::update::entry_command());
     if options.home_explicit {
@@ -943,14 +739,12 @@ pub fn invocation(options: &Options) -> String {
     }
 }
 
-/// The command that stops the selected home's daemon in a POSIX shell.
 fn daemon_stop_command(executable: &Path, home: &Path) -> String {
     let program = shell_word(&crate::update::entry(executable));
     let home = shell_word(&home.display().to_string());
     format!("{program} --home {home} daemon stop")
 }
 
-/// `word` as a POSIX shell takes it whole.
 pub(crate) fn shell_word(word: &str) -> String {
     if !word.is_empty()
         && word
@@ -963,13 +757,6 @@ pub(crate) fn shell_word(word: &str) -> String {
     }
 }
 
-/// Opens the endpoint and greets the daemon; `None` when no daemon answers at
-/// the endpoint, which `WouldBlock` counts as only during the startup wait.
-/// With `negotiate`, a typed `protocol_version` refusal steps one version
-/// down, no lower than [`CLIENT_PROTOCOL_FLOOR`], and every attempt opens a
-/// new connection; any other failure is final, as is a refusal at the floor.
-/// The greeting's reply is taken under `wait`, so a daemon that accepted the
-/// connection before it finished opening is a startup phase like the rest.
 async fn connect_negotiating(
     config: &ConnectionConfig,
     starting: bool,
@@ -977,9 +764,6 @@ async fn connect_negotiating(
     wait: &mut StartupWait<'_>,
 ) -> Result<Option<Client>> {
     let mut config = config.clone();
-    // One discarded connection per version from this client's protocol down to
-    // CLIENT_PROTOCOL_FLOOR, each only after the daemon's typed refusal, so the
-    // floor sets the bound.
     loop {
         let mut client = match Client::open(&config, starting).await {
             Ok(client) => client,
@@ -991,10 +775,6 @@ async fn connect_negotiating(
             }
             Err(error) => return Err(error.into()),
         };
-        // A server that is bound but not open has accepted this connection and
-        // answers nothing yet. Its reply is a startup phase, never a request
-        // with a bound of its own (#1620). A refusal arrives as an error, so the
-        // step-down keeps the greeting as one result beside the reply check.
         let id = client.greet().await?;
         let greeting = wait.reply(&mut client, id).await;
         let greeting = match greeting.and_then(|reply| client.complete_hello(reply)) {
@@ -1020,8 +800,6 @@ async fn connect_negotiating(
     }
 }
 
-/// Whether a `hello` failure is the daemon's typed refusal of this client's
-/// protocol version: the only failure another version may answer.
 fn protocol_refused(error: &crate::Error) -> bool {
     error
         .downcast_ref::<RpcError>()
@@ -1064,13 +842,6 @@ fn connection_config(
     }
 }
 
-/// The connection to the daemon of `options.home` after `hello`. Without a
-/// daemon, starts one when `start` and waits for it; else `None`. With
-/// `start`, one client at a time decides under `<native_home>/daemon.start.lock`
-/// whether to reuse the daemon, replace it, or start one. A daemon that
-/// reports a store upgrade while it starts is waited for, and the line is
-/// printed once in `locale`; every wait is bounded by inactivity, not by
-/// total time.
 pub async fn connect_inner(
     options: &Options,
     start: bool,
@@ -1141,21 +912,11 @@ pub(crate) async fn connect_local(
     let server = server(options)?;
     let binary = &server.program;
     let connection = connection_config(options, endpoint.clone(), server.clone(), profile);
-    // `daemon stop` addresses the home's daemon whatever binary runs it, and a
-    // start reuses a `--server` daemon as it is and never replaces it, so it
-    // greets that daemon once.
     let desired = connection.protocol_version;
     let negotiate = match options.action {
         crate::args::Action::DaemonStop => true,
         _ => start && server.embedded,
     };
-    // One client at a time decides whether to reuse, replace or start the
-    // daemon; everyone else waits here and then runs the same decision, which
-    // normally finds the successor at its own version. `--server` daemons are
-    // never started or replaced, so they take no lock. The connect below meets a
-    // daemon that may still be starting, so it is bounded like the spawn wait;
-    // only the lock has the wider bound, because its holder may shut one down
-    // first.
     let mut wait = StartupWait::new(&startup_note, daemon_start_timeout(), locale);
     let _start_lock = if start && server.embedded {
         wait.rebind(start_lock_timeout());
@@ -1258,8 +1019,6 @@ pub(crate) async fn connect_local(
         let product_home = std::fs::canonicalize(&options.home)?;
         command.arg("--product-home").arg(&product_home);
     }
-    // The Web workspace is a separate artifact the daemon serves from a
-    // directory (web-workspace.md §2.4).
     if let Some(path) = web_assets(binary, &options.home) {
         command.arg("--web-assets").arg(path);
     }
@@ -1284,12 +1043,6 @@ pub(crate) async fn connect_local(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000 | 0x00000200);
     }
-    // A daemon another client started may already own the store: its upgrade
-    // or assembly runs before it serves, so it has no socket yet. Its progress
-    // note, from a pid that is still alive, says so, and this client waits
-    // for that daemon instead of spawning a second one that would fail
-    // admission (#1335). The note belongs to that daemon, so this client
-    // removes it only when it starts its own.
     let mut waiting = another_daemon_starting(&startup_note);
     wait.rebind(daemon_start_timeout());
     let mut child: Option<std::process::Child> = None;
@@ -1308,10 +1061,6 @@ pub(crate) async fn connect_local(
             .await?
             {
                 Some(link) => return Ok(Some(link)),
-                // The daemon behind the endpoint was another build's; it is
-                // stopped now. A child this client already spawned may have
-                // lost the store or the endpoint to it, so it is reaped, and
-                // the loop starts this client's own.
                 None => {
                     if let Some(mut child) = child.take() {
                         let _ = child.kill();
@@ -1328,8 +1077,6 @@ pub(crate) async fn connect_local(
                     tokio::time::sleep(STARTUP_POLL).await;
                     continue;
                 }
-                // The daemon went quiet; whatever store ownership it still
-                // holds is a spawned child's to report.
             }
             waiting = None;
         }
@@ -1382,8 +1129,6 @@ pub(crate) async fn connect_local(
     }
 }
 
-/// The storage startup note this child left, if it is a private file owned by
-/// the current user and the header names this child.
 fn startup_failure(path: &Path, pid: u32) -> Option<(String, Option<u32>)> {
     let text = read_note(path)?;
     let (header, body) = text.split_once('\n')?;
@@ -1424,10 +1169,6 @@ mod starting_note_tests {
     use super::another_daemon_starting;
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    /// A progress note names the daemon to wait for, unless it names this
-    /// client; a missing note names nothing. A store upgrade and an assembly
-    /// are both progress a starting daemon reports. The failed-note and
-    /// permission cases live in the startup flow tests, where the client runs.
     #[test]
     fn a_progress_note_names_another_process() {
         let dir = tempfile::tempdir().unwrap();
@@ -1454,8 +1195,6 @@ mod starting_note_tests {
 mod web_assets_tests {
     use super::web_assets_in;
 
-    /// The configured directory wins, then the one beside `bin/`, then the
-    /// product home's; a directory without `index.html` does not count.
     #[test]
     fn the_frontend_is_found_in_order() {
         let root = std::env::temp_dir().join(format!("dim-web-lookup-{}", std::process::id()));
@@ -1490,8 +1229,6 @@ mod same_file_tests {
     use super::same_file;
     use std::fs;
 
-    /// A file, a hard link and a symlink to it are the same file; a copy
-    /// and a missing path are not.
     #[test]
     fn links_name_the_same_file() {
         let root = tempfile::tempdir().unwrap();
@@ -1536,8 +1273,6 @@ mod progress_note_tests {
         root.join("dimcode.sqlite.startup")
     }
 
-    /// Writes a note as the daemon writes it: the header binds the note to a
-    /// pid.
     fn write(path: &Path, body: &str) {
         std::fs::write(
             path,
@@ -1554,8 +1289,6 @@ mod progress_note_tests {
         }
     }
 
-    /// Writes a note as the daemon writes it and reads it back: a client that
-    /// knows fewer fields than the note carries reads the ones it knows.
     fn note(name: &str, body: &str) -> Option<ProgressNote> {
         let path = note_path(name);
         write(&path, body);
@@ -1571,8 +1304,6 @@ mod progress_note_tests {
         }
     }
 
-    /// A note that names a known stage is read with it, and one that names a
-    /// stage this client does not know keeps every field it does know.
     #[test]
     fn a_progress_note_reads_the_stage_it_knows_and_ignores_the_rest() {
         let known = note(
@@ -1613,8 +1344,6 @@ mod progress_note_tests {
         assert!(note("broken", "store-upgrade from=49 to=50").is_none());
     }
 
-    /// An assembly note needs only its counter: the formats and the stage
-    /// belong to a store upgrade.
     #[test]
     fn a_progress_note_reads_assembly_progress_without_upgrade_fields() {
         let assembly = note("assembly", "assembly progress=7 future=value").unwrap();
@@ -1623,8 +1352,6 @@ mod progress_note_tests {
         assert!(note("assembly-without-counter", "assembly").is_none());
     }
 
-    /// A daemon that switches from an upgrade to its assembly begins a new
-    /// counter series at one, so the assembly's lower counter still counts.
     #[test]
     fn a_new_note_kind_starts_a_new_counter_series() {
         let path = note_path("kind-change");
@@ -1653,8 +1380,6 @@ mod progress_note_tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
-    /// A stage change inside one upgrade continues its counter series, so the
-    /// elapsed time keeps running from the first note.
     #[test]
     fn a_stage_change_keeps_the_upgrade_series() {
         let path = note_path("stage-change-series");
@@ -1682,8 +1407,6 @@ mod progress_note_tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
-    /// A note the daemon writes without a counter, or with an unknown header,
-    /// is not a progress note at all.
     #[test]
     fn a_note_that_is_not_a_progress_note_is_no_report() {
         assert!(note("no-counter", "store-upgrade from=49 to=50").is_none());

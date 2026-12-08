@@ -11,9 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Arc};
 
-/// Serialized UTF-8 JSON byte threshold above which SQLite externalizes a
-/// `ProviderResponseOutput` into `timeline_content` (`kind = 'response-output'`).
-pub(super) const RESPONSE_OUTPUT_THRESHOLD: usize = 1024;
+pub(super) const RESPONSE_OUTPUT_THRESHOLD_BYTES: usize = 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,7 +26,6 @@ pub(super) struct WireEvent<T = WireTrace> {
     pub batch_end: u64,
 }
 impl WireEvent<serde::de::IgnoredAny> {
-    /// The record with the fields a query read consumes and no before trace.
     pub(super) fn into_wire(self) -> WireEvent {
         WireEvent {
             event: self.event,
@@ -40,8 +37,6 @@ impl WireEvent<serde::de::IgnoredAny> {
         }
     }
 }
-/// The content a request record references: one reference per message
-/// (format v16, still read) or its message list (v17, written).
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Refs {
@@ -54,9 +49,6 @@ struct References {
     tools: Option<String>,
     system: Option<String>,
 }
-/// A request's messages as the list ending at node `list`, `length` nodes
-/// long, `None` exactly when it has no message; `tools` and `system` as in
-/// `References`.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ListReferences {
@@ -67,8 +59,6 @@ pub(super) struct ListReferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_snapshot: Option<String>,
 }
-/// A `node` content row: one message and the address of the node of the
-/// message before it, `None` for a first message.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Node<P = String, M = Arc<Message>> {
@@ -101,9 +91,6 @@ struct WireStep {
     result: Option<WireDraft>,
 }
 
-/// The fields present tell the two shapes apart, and each rejects the
-/// other's and unknown fields. Written by hand because an untagged enum
-/// would copy every reference of a v16 row to try its variants.
 impl<'de> Deserialize<'de> for Refs {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
@@ -192,9 +179,6 @@ impl<'de> Deserialize<'de> for Refs {
 }
 
 impl Refs {
-    /// The content rows these references name directly, paired with each edge's
-    /// expected `timeline_content.kind`; a list names its last node, which
-    /// reaches the others.
     fn hashes(&self) -> Vec<(&'static str, &str)> {
         let mut out = Vec::new();
         match self {
@@ -245,7 +229,7 @@ fn encode_response_output(
         return Ok(None);
     };
     let body = serde_json::to_string(output).map_err(error)?;
-    if body.len() <= RESPONSE_OUTPUT_THRESHOLD {
+    if body.len() <= RESPONSE_OUTPUT_THRESHOLD_BYTES {
         return Ok(None);
     }
     let reference = hash("response-output", &body);
@@ -360,7 +344,6 @@ impl WireEvent {
     pub(super) fn array_references(&self) -> impl Iterator<Item = &arrays::Reference> {
         self.parts().filter_map(|(_, _, changes, _)| changes)
     }
-    /// The list a stored request row references, `None` for a v16 row.
     pub(super) fn list(&self) -> Result<Option<&ListReferences>> {
         match &self.refs {
             Some(Refs::List(refs)) => Ok(Some(refs)),
@@ -368,8 +351,6 @@ impl WireEvent {
             None => Err(error("event request references do not match event kind")),
         }
     }
-    /// The content rows this event and its before trace reference directly,
-    /// paired with each edge's expected `timeline_content.kind`.
     pub(super) fn references(&self) -> impl Iterator<Item = (&'static str, &str)> {
         self.parts().flat_map(|(_, refs, _, response_output)| {
             refs.into_iter()
@@ -433,7 +414,6 @@ pub(super) fn request_mut(kind: &mut EventKind) -> Option<&mut Arc<ModelRequest>
         _ => None,
     }
 }
-/// The drafts of a before trace, in the order their references are stored.
 pub(super) fn drafts(trace: &Option<TimelineTrace>) -> impl Iterator<Item = &EventDraft> {
     trace.iter().flat_map(|trace| {
         std::iter::once(&trace.original)
@@ -441,15 +421,11 @@ pub(super) fn drafts(trace: &Option<TimelineTrace>) -> impl Iterator<Item = &Eve
     })
 }
 
-/// A content row a record adds, written with `INSERT OR IGNORE`.
 pub(super) struct ContentRow {
     pub hash: String,
     pub kind: &'static str,
     pub body: String,
 }
-/// A request a list is encoded against (§6.1 of the request storage
-/// design): the previous request in the logical history of a record's
-/// branch, or a draft's record request.
 #[derive(Clone)]
 pub(super) struct Previous {
     pub sequence: u64,
@@ -458,10 +434,7 @@ pub(super) struct Previous {
 }
 #[derive(Clone)]
 pub(super) enum Values {
-    /// Known values of the previous prefix, written in this round, held by
-    /// the writer memo, or proved from the current request's addresses.
     Written(Arc<ModelRequest>),
-    /// Rebuilt from its stored list.
     Stored(Arc<Rebuilt>),
 }
 impl Values {
@@ -490,8 +463,6 @@ impl Values {
         }
     }
 }
-/// The length of the common prefix of the previous request's messages and
-/// `request`'s, by pointer and then by value.
 pub(super) fn prefix(previous: &Previous, request: &ModelRequest) -> usize {
     previous
         .values
@@ -511,7 +482,7 @@ fn node_body_sqlite(
     let stripped;
     let stored_message = if let Some(output) = &message.response_output {
         let output_body = serde_json::to_string(output).map_err(error)?;
-        if output_body.len() > RESPONSE_OUTPUT_THRESHOLD {
+        if output_body.len() > RESPONSE_OUTPUT_THRESHOLD_BYTES {
             let output_hash = hash("response-output", &output_body);
             on_output(output_hash.clone(), output_body);
             response_output = Some(output_hash);
@@ -536,9 +507,6 @@ fn node_body_sqlite(
     let node_hash = hash("node", &body);
     Ok((node_hash, body))
 }
-/// Whether `request` proves the complete stored prefix and fixed values
-/// by their content addresses. A different address still requires value
-/// comparison because serialization order need not define value equality.
 pub(super) fn matches_list(request: &ModelRequest, refs: &ListReferences) -> Result<bool> {
     if request.messages.len() < refs.length {
         return Ok(false);
@@ -579,8 +547,6 @@ pub(super) fn matches_list(request: &ModelRequest, refs: &ListReferences) -> Res
         .map_err(error)?;
     Ok(capability_snapshot == refs.capability_snapshot)
 }
-/// `value`'s address: the previous request's when equal, without
-/// serializing; otherwise a content row of `kind`.
 fn reuse<T: PartialEq + Serialize>(
     value: Option<&T>,
     previous: Option<(&T, &String)>,
@@ -686,10 +652,6 @@ fn encode_list_with(
         },
     })
 }
-/// Encodes `request` as a list that keeps the first `keep` messages of
-/// `previous`, whose node at `keep - 1` is `parent`: a node for each later
-/// message, and `tools` and `system` reused when equal. Used by the PostgreSQL
-/// backend, whose physical format stays independent of SQLite v60.
 pub(super) fn encode_list(
     request: &Arc<ModelRequest>,
     keep: usize,
@@ -700,9 +662,6 @@ pub(super) fn encode_list(
 ) -> Result<ListReferences> {
     encode_list_with(request, keep, parent, previous, false, content, fresh)
 }
-/// SQLite v60 request encoder: externalizes `capability_snapshot` and any
-/// `Message.response_output` above `RESPONSE_OUTPUT_THRESHOLD` alongside the
-/// message node chain, `tools`, and `system`.
 pub(super) fn encode_list_sqlite(
     request: &Arc<ModelRequest>,
     keep: usize,
@@ -733,17 +692,12 @@ fn bare_with_snapshot(kind: &EventKind, keep_snapshot: bool) -> Option<EventKind
     });
     Some(kind)
 }
-/// A copy of `kind` whose request carries no content, so that the rest of
-/// its event serializes without copying messages, `tools` or `system`;
-/// `None` for a kind without a request. Used by the PostgreSQL backend.
 pub(super) fn bare(kind: &EventKind) -> Option<EventKind> {
     bare_with_snapshot(kind, true)
 }
 fn bare_sqlite(kind: &EventKind) -> Option<EventKind> {
     bare_with_snapshot(kind, false)
 }
-/// The stored form of an event or draft, serialized from its `bare_sqlite` copy:
-/// its request moves to `refs`.
 fn strip(kind: &EventKind, mut event: Value, refs: Option<ListReferences>) -> Result<WireDraft> {
     let refs = match (request(kind), refs) {
         (Some(request), Some(refs)) => {
@@ -769,9 +723,6 @@ fn strip(kind: &EventKind, mut event: Value, refs: Option<ListReferences>) -> Re
         response_output: None,
     })
 }
-/// The stored form of `record`, with `lists` holding the list of its event
-/// request and of each request draft of its trace, in `drafts` order, and
-/// `None` for an event or draft without a request.
 pub(super) fn encode(
     record: &StoredEvent,
     mut lists: impl Iterator<Item = Option<ListReferences>>,
@@ -844,15 +795,7 @@ enum Content {
     ResponseOutput(Arc<ProviderResponseOutput>),
     Element(Arc<arrays::Element>),
 }
-/// Bytes of content bodies one read keeps decoded. Each
-/// request repeats the content of the one before, so the budget must hold
-/// one request's distinct content, or every request evicts what the next
-/// one needs; 64 MiB is many times a 1M-token context.
-pub(super) const CONTENT_BUDGET: usize = 64 << 20;
-/// Decoded request content of one read, by reference. A
-/// miss that would take the bodies past the budget first drops every entry,
-/// which also drops content no later request references, such as content a
-/// compaction replaced; a body larger than the budget is not kept.
+pub(super) const CONTENT_BUDGET_BYTES: usize = 64 << 20;
 struct ContentCache {
     entries: foldhash::HashMap<String, Content>,
     bytes: usize,
@@ -877,7 +820,6 @@ impl ContentCache {
         }
         self.fetch(connection, session, reference)
     }
-    /// Loads and checks `reference`'s row and keeps it decoded.
     fn fetch(
         &mut self,
         connection: &Connection,
@@ -943,23 +885,14 @@ impl ContentCache {
     }
 }
 
-/// Node loads one connection hold makes at most: a list walk then releases
-/// the connection and continues in the next hold (§7.2 of the request
-/// storage design).
 pub(super) const NODE_LOADS_PER_HOLD: usize = 256;
-/// Node rows readers loaded from SQLite and how they were spread over
-/// connection holds, and the nodes the writer encoded. Feature `testing`
-/// only.
 #[cfg(feature = "testing")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NodeLoads {
     pub loads: usize,
-    /// Holds that loaded at least one node.
     pub holds: usize,
     pub max_per_hold: usize,
-    /// Loads made inside a write transaction.
     pub in_transaction: usize,
-    /// Nodes the writer serialized and hashed for new lists.
     pub encoded: usize,
 }
 #[cfg(feature = "testing")]
@@ -972,17 +905,12 @@ impl NodeLoads {
         self.max_per_hold = self.max_per_hold.max(other.max_per_hold);
     }
 }
-/// A request's messages, tools, system prompt and capability snapshot, rebuilt
-/// from its row.
 pub(super) struct Rebuilt {
     messages: Vec<Arc<Message>>,
     tools: Option<Arc<Vec<ToolDefinition>>>,
     system: Option<Arc<SystemPrompt>>,
     capability_snapshot: Option<Arc<ModelCapabilitySnapshot>>,
 }
-/// A list walk that ran out of node loads in its hold: the list, the next
-/// node to load and its position, and the messages loaded so far, last
-/// first.
 struct Walk {
     list: String,
     next: String,
@@ -994,40 +922,26 @@ struct ArrayWalk {
     id: String,
     values: Vec<Value>,
 }
-/// Whether a read rebuilds the request bodies it returns: the `request` of
-/// `context/prepare` and `model/call` records.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum RequestBodies {
-    /// Rebuild every request from its references (§7 of the request storage
-    /// design).
     Rebuild,
-    /// Leave every request as its record holds it: no messages and, where
-    /// the record has them, no `tools` or `system`. For readers that discard
-    /// these records or use only their other fields (§7.5).
     Unused,
 }
-/// The decoding state of one read call, carried across
-/// its connection holds: what it does with request bodies, the content cache, the
-/// last event request rebuilt from a list with its node addresses (§7.1 of
-/// the request storage design), and, when a hold ran out of node loads, the
-/// record being decoded and its interrupted walk.
 pub(super) struct Reader {
     request_bodies: RequestBodies,
     cache: ContentCache,
     kept: Vec<Arc<Message>>,
     kept_nodes: Vec<String>,
     walk: Option<Walk>,
-    /// The requests of the record being decoded rebuilt so far.
     rebuilt: Vec<ResolvedDraft>,
     array_walk: Option<ArrayWalk>,
-    /// Node loads in the current hold.
     hold: usize,
     #[cfg(feature = "testing")]
     loads: NodeLoads,
 }
 impl Default for Reader {
     fn default() -> Self {
-        Self::new(CONTENT_BUDGET)
+        Self::new(CONTENT_BUDGET_BYTES)
     }
 }
 impl Reader {
@@ -1054,7 +968,6 @@ impl Reader {
             loads: NodeLoads::default(),
         }
     }
-    /// Starts a connection hold with a full allowance of node loads.
     pub(super) fn begin_hold(&mut self) {
         #[cfg(feature = "testing")]
         if self.hold > 0 {
@@ -1063,13 +976,11 @@ impl Reader {
         }
         self.hold = 0;
     }
-    /// The node loads of this reader's holds so far.
     #[cfg(feature = "testing")]
     pub(super) fn loads(&mut self) -> NodeLoads {
         self.begin_hold();
         self.loads
     }
-    /// Node `address`, or `None` when this hold has no node load left.
     fn node(
         &mut self,
         connection: &Connection,
@@ -1156,8 +1067,6 @@ impl Reader {
         }
         Ok(Some(Value::Array(walk.values)))
     }
-    /// The parent of node `address`, or `None` when this hold has no node
-    /// load left; for stepping back through a list.
     pub(super) fn parent(
         &mut self,
         connection: &Connection,
@@ -1173,12 +1082,6 @@ impl Reader {
             None => None,
         })
     }
-    /// The messages of the list ending at `list`, `length` long. The walk
-    /// goes from the last node towards the first and stops at the first
-    /// node the kept request has at the same position: content addresses
-    /// make the rest of the list the kept request's. An event request
-    /// becomes the kept request. `None` when this hold ran out of node
-    /// loads; the next call with the same list continues the walk.
     fn messages(
         &mut self,
         connection: &Connection,
@@ -1306,8 +1209,6 @@ impl Reader {
             _ => Err(error("response_output references wrong content kind")),
         }
     }
-    /// Projects an event property, resolving only the referenced request fields it uses.
-    /// `None` resumes the same projection after the next node-load allowance begins.
     pub(super) fn property(
         &mut self,
         connection: &Connection,
@@ -1531,9 +1432,6 @@ impl Reader {
         };
         Ok(Some(value))
     }
-    /// Rebuilds the request `refs` reference, or `None` when this hold ran
-    /// out of node loads. A v16 row resolves each reference through the
-    /// cache, and leaves no kept request.
     fn rebuild(
         &mut self,
         connection: &Connection,
@@ -1587,8 +1485,6 @@ impl Reader {
                 .transpose()?,
         }))
     }
-    /// Rebuilds the request a stored request row references, as the writer
-    /// encodes against it; `Ok(None)` when this hold ran out of node loads.
     pub(super) fn previous(
         &mut self,
         connection: &Connection,
@@ -1624,12 +1520,6 @@ impl Reader {
             refs: refs.clone(),
         }))
     }
-    /// Decodes `wire`, or hands it back when a list walk ran out of this
-    /// hold's node loads: the next call with the same record continues
-    /// where it stopped. The event request is rebuilt first and becomes
-    /// the kept request; each draft is rebuilt against it. A reader that
-    /// does not rebuild requests loads no content and leaves each request
-    /// as its record holds it.
     pub(super) fn decode(
         &mut self,
         connection: &Connection,
@@ -1693,14 +1583,9 @@ impl Reader {
         Ok(Ok(finish(wire, rebuilt.into_iter())?))
     }
 }
-/// What a read made of one stored request.
 enum Request {
-    /// Rebuilt from its references.
     Rebuilt(Rebuilt),
-    /// Present in the record, not rebuilt because the read does not use
-    /// request bodies.
     Unused,
-    /// The record or draft is not a request.
     None,
 }
 
@@ -1709,8 +1594,6 @@ struct ResolvedDraft {
     changes: Option<Value>,
     response_output: Option<Arc<ProviderResponseOutput>>,
 }
-/// The record of `wire` with each request settled in order: the event's,
-/// then each draft's of its trace.
 fn finish(
     mut wire: WireEvent,
     mut rebuilt: impl Iterator<Item = ResolvedDraft>,

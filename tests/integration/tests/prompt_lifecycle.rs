@@ -21,8 +21,6 @@ use std::{
 use tokio::sync::Notify;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-/// Bounds a flow step that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 const FLOW_GUARD: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
@@ -401,7 +399,7 @@ fn builder_with_context(host: Arc<Prompts>, prepare: Arc<dyn PrepareContext>) ->
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(prepare)))
         .session_value(Arc::new(ContextModelHost(None)))
         .session_value(Arc::new(CompactionStrategyHost(None)))
@@ -738,10 +736,6 @@ async fn prepared_model_call_keeps_its_configuration_while_later_turn_uses_refre
     }
 }
 
-/// A line sends the System its configuration holds. The parent block reaches
-/// the line between two of its turns; each request sends the System its
-/// `configuration` reference holds, and each reference resolves in the line's
-/// chain, which holds the configuration the line inherited.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_line_records_the_system_it_sends_across_a_parent_block() {
     let host = Arc::new(Prompts(Mutex::new(BTreeMap::new())));
@@ -855,7 +849,6 @@ async fn a_line_records_the_system_it_sends_across_a_parent_block() {
     agent.close().await.unwrap();
 }
 
-/// The `<dim-branch-parent>` block on the line: its sequence and text.
 fn parent_block(events: &[Arc<AgentEvent>]) -> Option<(u64, String)> {
     events.iter().find_map(|event| match &event.kind {
         EventKind::InputMessage(data) => data.blocks.iter().find_map(|block| match block {
@@ -1182,8 +1175,6 @@ async fn overlapping_load_is_superseded_and_close_joins_cancellation() {
                 }
             }
         });
-        // The window both polls the first load and gives the replacement time
-        // to supersede it before the held host reply is released.
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut first)
                 .await
@@ -1605,8 +1596,6 @@ async fn opening_failure_is_not_hidden_by_an_earlier_pending_receipt() {
     agent.close().await.unwrap();
 }
 
-/// One still-in-flight opening receipt whose work its effect cleanup settles,
-/// and a sibling receipt that refuses the opening once the first is running.
 struct OpeningRefusal {
     dispatcher: Key<Dispatcher>,
     opening: Key<BranchOpening>,
@@ -1724,9 +1713,6 @@ async fn a_refused_opening_settles_in_flight_receipts_before_create_session_retu
     agent.close().await.unwrap();
 }
 
-/// The same in-flight receipt and refusing sibling as `OpeningRefusal`,
-/// registered only when the opening is a child line's start: every other line
-/// opens cleanly, so a Session can be created before the child is cut.
 struct ChildOpeningRefusal {
     dispatcher: Key<Dispatcher>,
     opening: Key<BranchOpening>,
@@ -2503,8 +2489,6 @@ async fn an_undelivered_initial_context_prompt_is_adopted_again_in_a_child() {
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    // `main` runs no turn, so the block that delivers the initial entry is
-    // never consumed: the entry is in force but the model never received it.
     let undelivered = chain_events(&session, "main", ..).await.unwrap();
     let main_change = undelivered
         .iter()
@@ -2544,9 +2528,6 @@ async fn an_undelivered_initial_context_prompt_is_adopted_again_in_a_child() {
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    // The child's prefix never consumed the delivery block, so it does not
-    // inherit the change as delivered: it adopts the source itself, and its
-    // own change names its own delivery input.
     let events = branch_events(&session, &child, ..).await.unwrap();
     let changes: Vec<_> = events
         .iter()
@@ -2594,8 +2575,6 @@ async fn an_undelivered_initial_context_prompt_is_adopted_again_in_a_child() {
     agent.close().await.unwrap();
 }
 
-/// The companion: when `main` consumed the initial block, the child inherits
-/// the change as delivered and records none of its own.
 #[tokio::test]
 async fn a_delivered_initial_context_prompt_is_inherited_and_unchanged_in_a_child() {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -2622,7 +2601,6 @@ async fn a_delivered_initial_context_prompt_is_inherited_and_unchanged_in_a_chil
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    // One turn consumes the initial delivery block.
     session
         .submit("first".into(), InputMode::Queue, "main")
         .await
@@ -3050,10 +3028,6 @@ async fn frozen_configuration_rejects_mismatched_identity_and_nonbranch_system_e
     agent.close().await.unwrap();
 }
 
-/// A before-commit hook that narrows the declaration decides what may
-/// execute: the committed `model/call` carries the narrowed list, and the
-/// call to the removed tool settles as its own error result instead of
-/// running.
 #[tokio::test]
 async fn a_call_a_before_hook_removed_is_refused() {
     struct NarrowTools {

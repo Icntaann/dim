@@ -1,12 +1,7 @@
-//! Automatic input a branch capability appends to its own branch. The
-//! producer guarantees the input is valid; whether it starts a turn is
-//! Loop's decision at dispatch.
 use dim_agent_runtime::{AgentError, Dispatcher, Result, Timeline};
 use dim_agent_types::{AgentEvent, EventDraft, EventKind, InputMessageData};
 use std::sync::Arc;
 
-/// Appends `data` with `tags` to the capability's own Timeline, at load or
-/// from its tasks afterwards.
 pub(crate) fn append_own(
     timeline: &Timeline,
     data: InputMessageData,
@@ -19,12 +14,6 @@ pub(crate) fn append_own(
     timeline.append(draft)
 }
 
-/// Appends `data` after `admit` accepted it under the commit lock: a producer
-/// that must refuse a write once the line ended checks it inside the commit
-/// that writes the input, so nothing lands after the end that committed first.
-///
-/// A caller already inside that commit cannot use this: entering it again
-/// waits for itself.
 #[allow(
     dead_code,
     reason = "kept for the note path once it owns the end handle"
@@ -41,9 +30,6 @@ pub(crate) fn append_checked(
         .ok_or_else(|| AgentError::Closed("branch input".into()))
 }
 
-/// [`append_own`] without tags, held until the branch dispatched the input:
-/// the input queue has written its `input/applied` by then, so a branch
-/// opening receipt that waits for this call seals after both.
 pub(crate) async fn append_own_dispatched(
     timeline: &Timeline,
     dispatcher: &Dispatcher,
@@ -67,9 +53,6 @@ mod tests {
     use rutis::host::CtxHost;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// The admission runs inside the commit that writes the note: a note that
-    /// committed first stands, and one that arrives after the end committed is
-    /// refused and leaves nothing behind.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_end_that_committed_first_refuses_the_note() {
         let store: Arc<dyn TimelineStore> = Arc::new(MemoryTimelineStore::default());

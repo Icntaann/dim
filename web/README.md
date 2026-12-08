@@ -1,6 +1,6 @@
 # Web workspace frontend
 
-The browser frontend that `dimcode web` opens: a Vue 3 + Vite app that speaks App Server protocol v3 (JSON-RPC over the web entry's `/ws`). The design is [docs/design/web-workspace.md](../docs/design/web-workspace.md) §4.
+The browser frontend that `dimcode web` opens: a Vue 3 + Vite app that speaks App Server protocol v3 (JSON-RPC over the web entry's `/ws`). See [clients and interaction requirements](../docs/requirements/clients-and-interaction.md#2-web-workspace-timeline-ui-and-client-ui-extensions) for the Web workspace product contract.
 
 Use the Node version in [`.node-version`](../.node-version) and npm.
 

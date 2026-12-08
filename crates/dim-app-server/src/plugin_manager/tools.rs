@@ -1,6 +1,3 @@
-//! `PluginTools` (PluginManager §6): the Session part that gives the agent
-//! the `plugin` tool. A command goes to PluginManager's methods, or to
-//! Settings for `config`; Permission decides each call like any tool call.
 use super::{Manager, PluginError};
 use crate::settings::SettingsScope;
 use dim_agent_capabilities::{
@@ -32,7 +29,6 @@ impl PluginTools {
     }
 }
 
-/// Each command: its name, usage line and details.
 const COMMANDS: [(&str, &str, &str); 9] = [
     (
         "list",
@@ -101,16 +97,12 @@ enum Command {
     Help(Option<String>),
 }
 
-/// Why a command was not run: one command's usage, or the command list.
 #[derive(Clone, Copy)]
 enum Malformed {
     Usage(&'static str),
     Unknown,
 }
 
-/// Splits a command into words: whitespace separates them and a pair of
-/// single or double quotes groups one. A backslash is an ordinary character,
-/// so a Windows path needs no quoting. An unclosed quote is `None`.
 fn words(command: &str) -> Option<Vec<String>> {
     let (mut words, mut word, mut quote) = (Vec::new(), None::<String>, None);
     for ch in command.chars() {

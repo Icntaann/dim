@@ -1,5 +1,3 @@
-//! The OCR helper subcommand through a confined spawn: the process contract
-//! a Modality host task relies on.
 #![cfg(target_os = "macos")]
 use dim_agent_capabilities::host_platform::{
     ConfinedError, ConfinedOutput, ConfinedSpec, Confinement, ShellStatus, SystemServices,
@@ -10,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// A fresh directory for one call.
 fn scratch() -> PathBuf {
     let path =
         std::env::temp_dir().join(format!("dim-ocr-helper-{}", uuid::Uuid::new_v4().simple()));
@@ -18,14 +15,12 @@ fn scratch() -> PathBuf {
     path
 }
 
-/// The checked-in fixtures.
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../dim-ocr/tests/fixtures")
         .join(name)
 }
 
-/// Runs `dimcode ocr-helper` under its confinement.
 async fn run(
     base: &Path,
     input: &Path,
@@ -79,7 +74,6 @@ async fn run(
         .await
 }
 
-/// One JSON line on stdout, parsed.
 fn line(output: &ConfinedOutput) -> Value {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let lines: Vec<&str> = stdout.lines().collect();

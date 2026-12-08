@@ -161,9 +161,9 @@ impl InputQueue {
                 if sequence > boundary {
                     boundary = sequence;
                     state.turn = if kind == "turn/start" {
-                        Some(decode(turn)?)
+                        TurnSlot::Open(decode(turn)?)
                     } else {
-                        None
+                        TurnSlot::Idle
                     };
                 }
             }
@@ -352,7 +352,7 @@ impl InputQueue {
                     }
                     if handover {
                         let turn_id: String = decode(target)?;
-                        if withdraw.is_some() || state.turn.as_ref() != Some(&turn_id) {
+                        if withdraw.is_some() || !state.turn.is_open_id(&turn_id) {
                             decisions.push((
                                 withdraw.as_ref().map_or(boundary, |(at, _)| *at),
                                 Decision::Delete(id, steer),
@@ -421,7 +421,7 @@ impl InputQueue {
                 request.page.as_mut().unwrap().after = Some(next);
             }
         }
-        if state.turn.is_none() && latest_driver > boundary {
+        if state.turn.is_idle() && latest_driver > boundary {
             let interrupted = match self
                 .last(query(through, &["stop/interrupt"], &["position.sequence"]))
                 .await?
@@ -432,7 +432,9 @@ impl InputQueue {
                 }
                 None => 0,
             };
-            state.starting = latest_driver > interrupted;
+            if latest_driver > interrupted {
+                state.turn = TurnSlot::Starting;
+            }
         }
         entries.sort_by_key(|(sequence, _)| *sequence);
         state.entries = entries.into_iter().map(|(_, entry)| entry).collect();
@@ -449,7 +451,7 @@ impl InputQueue {
                     return None;
                 };
                 if mode == InputMode::Queue {
-                    if state.turn.is_some() || state.starting || held {
+                    if !state.turn.is_idle() || held {
                         return None;
                     }
                     held = true;

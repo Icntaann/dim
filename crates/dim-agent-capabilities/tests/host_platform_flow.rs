@@ -1,4 +1,3 @@
-//! HostPlatform acceptance on Unix (`docs/architecture/rust-agent/plugins/HostPlatform.md`).
 use base64::Engine;
 use dim_agent_capabilities::execution_settings::{ExecutionSettings, Switches};
 use dim_agent_capabilities::host_platform::*;
@@ -28,10 +27,6 @@ fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-/// A FIFO every confined script opens and every descendant inherits: its pid
-/// line proves the grandchild was forked, and EOF proves the last writer ended.
-/// The read end is nonblocking and every read is bounded, so a writer that
-/// never opens or never closes fails the test without an outer timeout.
 const FIXTURE_BOUND: Duration = Duration::from_secs(5);
 struct Health {
     fifo: PathBuf,
@@ -85,14 +80,12 @@ impl Health {
     fn path(&self) -> &std::path::Path {
         &self.fifo
     }
-    /// The grandchild's pid, once the script wrote it.
     async fn spawned(&mut self) -> i32 {
         (&mut self.pid)
             .await
             .expect("the health reader ended")
             .unwrap_or_else(|error| panic!("{error}"))
     }
-    /// EOF: every writer of the channel ended.
     async fn ended(self) {
         self.ended
             .await
@@ -101,8 +94,6 @@ impl Health {
     }
 }
 
-/// Opens the FIFO's nonblocking read end and a writer that keeps it open until
-/// the pid line arrives, so a writerless FIFO cannot look like an early EOF.
 fn open_channel(path: &std::path::Path) -> Result<(std::fs::File, std::fs::File), String> {
     let reader = open_fifo(path, libc::O_RDONLY | libc::O_NONBLOCK)?;
     let keep = open_fifo(path, libc::O_WRONLY | libc::O_NONBLOCK)?;
@@ -124,8 +115,6 @@ fn open_fifo(path: &std::path::Path, flags: libc::c_int) -> Result<std::fs::File
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
-/// Whether `fd` is readable within `remaining`; poll has no `FD_SETSIZE`
-/// limit, while macOS keeps the `select` the confined helper tests rely on.
 fn ready_before(fd: std::os::fd::RawFd, remaining: std::time::Duration) -> libc::c_int {
     #[cfg(target_os = "macos")]
     {
@@ -160,7 +149,6 @@ fn ready_before(fd: std::os::fd::RawFd, remaining: std::time::Duration) -> libc:
     }
 }
 
-/// Whether the descriptor is readable before `deadline`.
 fn readable(file: &std::fs::File, deadline: std::time::Instant) -> bool {
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -230,7 +218,6 @@ fn read_eof(file: &mut std::fs::File, path: &std::path::Path) -> Result<(), Stri
     }
 }
 
-/// Waits for the pipe's EOF, which arrives only when its last writer ended.
 async fn drained(stdout: &mut (impl tokio::io::AsyncRead + Unpin), pid: i32) {
     let started = std::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -486,7 +473,6 @@ async fn unchanged_shell_preferences_reuse_detection_and_edits_recover() {
     root.shutdown().await.unwrap();
 }
 
-/// A start whose stdin carries the payload and then closes it.
 #[tokio::test]
 async fn spawn_with_stdin_delivers_the_bytes_and_closes_the_pipe() {
     let platform = testing::current(ShellStatus::Unavailable {
@@ -555,8 +541,6 @@ async fn sandbox_backend_reports_the_bubblewrap_preparation_uses() {
     std::fs::remove_dir_all(base).unwrap();
 }
 
-/// The host-owned helper is always confined where the platform can confine,
-/// whatever the Process isolation switch says.
 fn confined_facts(settings: Switches) -> HostFacts {
     let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
         code: "test",
@@ -570,7 +554,6 @@ fn confined_platform(settings: Switches) -> HostPlatform {
     testing::platform_with(confined_facts(settings))
 }
 
-/// The user's Process isolation switch, off.
 fn switch_off() -> Switches {
     Switches {
         sandbox: false,
@@ -586,9 +569,6 @@ fn unique(name: &str) -> String {
     format!("{name}-{}", uuid::Uuid::new_v4().simple())
 }
 
-/// A bash for the `/dev/tcp` loopback probe, which is not a POSIX feature:
-/// `/bin/bash`, or `bash` on the captured `PATH`. A host without one skips
-/// that probe.
 fn bash() -> Option<PathBuf> {
     let bash = PathBuf::from("/bin/bash");
     if bash.is_file() {
@@ -601,8 +581,6 @@ fn bash() -> Option<PathBuf> {
     })
 }
 
-/// A perl for the `setpgrp` probe, from the captured `PATH`. A host without
-/// one skips that probe.
 fn perl() -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|entries| {
         std::env::split_paths(&entries)
@@ -1082,8 +1060,6 @@ async fn a_confined_helper_leaves_no_process_after_it_exits() {
     std::fs::remove_dir_all(&base).unwrap();
 }
 
-/// A descendant that keeps the write ends of both pipes must not keep a
-/// finished helper waiting until its timeout.
 #[tokio::test]
 async fn a_confined_helper_returns_when_its_root_exits_with_a_descendant_on_its_pipes() {
     let base = std::env::temp_dir().join(unique("dim-confined-drain"));
@@ -1315,8 +1291,6 @@ async fn a_confined_helper_gets_the_allowlist_plus_its_own_environment() {
     std::fs::remove_dir_all(&base).unwrap();
 }
 
-/// The directory an installed runtime lives in, from one `fixturetool` a test
-/// writes there.
 fn runtime_fixture(base: &std::path::Path, name: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let bin = base.join(name);
@@ -1327,8 +1301,6 @@ fn runtime_fixture(base: &std::path::Path, name: &str) -> PathBuf {
     bin
 }
 
-/// A platform whose shell is `/bin/sh` and whose captured environment is
-/// `env`, with `toolchains` as the runtimes Dim downloaded.
 fn toolchain_platform(pairs: &[(&str, &str)], toolchains: Vec<InstalledToolchain>) -> HostPlatform {
     let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
         executable_path: "/bin/sh".into(),
@@ -1342,9 +1314,6 @@ fn toolchain_platform(pairs: &[(&str, &str)], toolchains: Vec<InstalledToolchain
     testing::platform_with(facts)
 }
 
-/// An exec resolves a command only the toolchain source provides, and a
-/// command already on the base PATH wins: the directories are appended after
-/// it, never before.
 #[tokio::test]
 async fn an_exec_resolves_a_command_only_the_toolchain_source_provides() {
     let base = std::env::temp_dir().join(unique("dim-toolchain"));
@@ -2619,8 +2588,6 @@ async fn a_job_write_terminalizes_and_reads_its_output() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A job whose pid never arrives answers a bounded `task_running` and keeps its
-/// record running; the shell's sweep writes its terminal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_job_without_a_pid_stays_running_until_the_shell_sweep() {
     let dir = std::env::temp_dir().join(unique("dim-host-job-pid"));
@@ -4130,11 +4097,6 @@ async fn a_removed_path_skips_the_shell_prelude() {
     std::fs::remove_dir_all(base).unwrap();
 }
 
-/// A started process reads the product home the daemon serves as
-/// `DIMCODE_HOME`, so `dimcode` from an `exec` command reaches this daemon
-/// rather than another home ([#2242]).
-///
-/// [#2242]: https://github.com/arcships/dim/issues/2242
 #[tokio::test]
 async fn a_started_process_reads_the_product_home_as_dimcode_home() {
     let home = std::env::temp_dir().join(unique("dim-product-home"));

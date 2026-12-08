@@ -18,25 +18,13 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// The native store format this daemon creates and opens.
 pub const FORMAT: u32 = 62;
-/// The latest legacy format that offline migration reads directly without
-/// staging pre-v61 structural upgrades first.
 pub(super) const LEGACY_V61_FORMAT: u32 = 61;
-/// The oldest legacy schema recognized for offline migration and read-only
-/// export: the first step of `UPGRADES`, which is ordered oldest first.
 const MIN_FORMAT: u32 = UPGRADES[0].0;
-/// WAL bytes after which the writer checkpoints, outside its commit. This is
-/// SQLite's own automatic threshold (1000 pages of 4 KiB) moved off the
-/// commit path.
 const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
-/// The WAL file is truncated to this size when a checkpoint restarts it.
 pub(super) const WAL_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
-// #1673
 const WRITER_CACHE_KIB: i64 = 512;
 const READER_CACHE_KIB: i64 = 256;
-/// Indexes a format range had and the current schema no longer creates, with
-/// the first and last format that had them.
 const LEGACY_INDEXES: &[(&str, &str, u32, u32)] = &[
     (
         "timeline_events_by_end",
@@ -318,9 +306,6 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     ),
 ];
 
-/// Table and index definitions used by legacy v13..=v61 stores that differ from
-/// v62, retained for exact format recognition during offline migration and
-/// read-only export/import.
 const LEGACY_V61_OVERRIDES: &[(&str, &str)] = &[
     (
         "timeline_content",
@@ -371,27 +356,12 @@ const LEGACY_V61_OVERRIDES: &[(&str, &str)] = &[
         "CREATE INDEX timeline_events_source_positions ON timeline_events(session_id,branch_id,kind,json_extract(body,'$.record.event.data.epoch'),json_extract(body,'$.record.event.data.current.at.branch'),json_extract(body,'$.record.event.data.current.at.sequence'),sequence) WHERE kind='context-usage/recovered'",
     ),
 ];
-/// The text of a table before v27 adds a column to it; `schema_of` uses it
-/// to recognize a store older than v27.
 const AGENT_SESSIONS_BEFORE_V27: &str = "CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0))";
 const AGENTS_BEFORE_V27: &str = "CREATE TABLE agents(agent_id TEXT PRIMARY KEY, profile TEXT NOT NULL, is_default INTEGER NOT NULL CHECK(is_default IN (0, 1)))";
 const SESSION_OWNERS_BEFORE_V38: &str = "CREATE TABLE session_owners(session_id TEXT PRIMARY KEY REFERENCES agent_sessions(session_id), agent_id TEXT NOT NULL REFERENCES agents(agent_id), protocol_version INTEGER NOT NULL CHECK(protocol_version IN (1, 2, 3)))";
 const V38_SESSION_OWNERS: &str = "DROP INDEX session_owners_by_agent;\nALTER TABLE session_owners RENAME TO session_owners_v37;\nCREATE TABLE session_owners(session_id TEXT PRIMARY KEY REFERENCES agent_sessions(session_id), agent_id TEXT NOT NULL REFERENCES agents(agent_id), protocol_version INTEGER NOT NULL CHECK(protocol_version IN (1, 2, 3, 4)));\nINSERT INTO session_owners SELECT session_id, agent_id, protocol_version FROM session_owners_v37;\nDROP TABLE session_owners_v37;\nCREATE INDEX session_owners_by_agent ON session_owners(agent_id, protocol_version, session_id);";
-/// The text of `agent_sessions` from v27 through v29; `schema_of` uses it to
-/// recognize a store older than v30.
 const AGENT_SESSIONS_BEFORE_V30: &str = "CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id))";
-/// The text of `agent_sessions` from v30 through v41; `schema_of` uses it to
-/// recognize a store older than v42.
 const AGENT_SESSIONS_BEFORE_V42: &str = "CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown')))";
-/// v42 rebuilds `agent_sessions` so its `CHECK` accepts `automation`, the
-/// origin of a Session a saved configuration launched (#1421). A `CHECK` set
-/// cannot be widened in place, so the table is recreated, with the one index
-/// `SCHEMA` places on it. Unlike v38's rebuild of `session_owners`, other
-/// tables reference `agent_sessions`, and a rename rewrites those references
-/// unless the connection runs with `legacy_alter_table` on and foreign keys
-/// off; the startup transaction does both. Creating the table under its final
-/// name, rather than renaming it in, keeps its statement free of the quotes a
-/// rename adds.
 const V42_AGENT_SESSIONS: &str = "DROP INDEX agent_sessions_by_leader;
 PRAGMA legacy_alter_table=ON;
 ALTER TABLE agent_sessions RENAME TO agent_sessions_v41;
@@ -400,41 +370,18 @@ INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_sess
 DROP TABLE agent_sessions_v41;
 CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
 PRAGMA legacy_alter_table=OFF;";
-/// The text of `timeline_events` before v31 adds the two reading switches.
 const TIMELINE_EVENTS_BEFORE_V31: &str = "CREATE TABLE timeline_events (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= sequence), kind TEXT NOT NULL, body TEXT NOT NULL, event_id TEXT, PRIMARY KEY (session_id, branch_id, sequence), FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id))";
-/// v27 adds a column to two tables, which `SCHEMA` cannot express as a new
-/// entry: the upgrade alters them before it creates the indexes on them.
 const V27_COLUMNS: &str = "ALTER TABLE agent_sessions ADD COLUMN leader_session_id TEXT REFERENCES agent_sessions(session_id);
 ALTER TABLE agents ADD COLUMN owner_session_id TEXT REFERENCES agent_sessions(session_id);";
-/// v30 adds one column to `agent_sessions` and backfills the rows whose leader
-/// link already records an internal Session. The `ALTER` text must reproduce
-/// `SCHEMA`'s column definition exactly: the startup gate compares the stored
-/// statement character by character.
 const V30_COLUMNS: &str = "ALTER TABLE agent_sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown'));
 UPDATE agent_sessions SET origin='internal' WHERE leader_session_id IS NOT NULL;";
-/// v31 adds the two reading switches; the upgrade alters the table before it
-/// creates the partial indexes on them.
 const V31_COLUMNS: &str =
     "ALTER TABLE timeline_events ADD COLUMN context_render INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE timeline_events ADD COLUMN context_state INTEGER NOT NULL DEFAULT 0;";
-/// The text of `worktree_directories` before v45 adds the last-used time;
-/// `schema_of` uses it to recognize a store older than v45.
 const WORKTREE_DIRECTORIES_BEFORE_V45: &str = "CREATE TABLE worktree_directories (repository TEXT NOT NULL, root TEXT NOT NULL, PRIMARY KEY (repository, root))";
-/// v45 adds the directory's last-used time, written by the association's
-/// write and removal: an upgrade cannot fill the rows it never recorded, so
-/// the column is nullable and a `NULL` time is unknown.
 const V45_COLUMNS: &str = "ALTER TABLE worktree_directories ADD COLUMN last_used_at_ms INTEGER";
-/// The text of `session_worktrees` before v55 records the source workspace;
-/// `schema_of` uses it to recognize a store older than v55.
 const SESSION_WORKTREES_BEFORE_V55: &str = "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))";
-/// v55 adds the canonical source workspace a managed creation started from.
-/// Only creation writes it; an upgrade cannot recover it for the rows it never
-/// recorded, so the column is nullable and `NULL` means no recorded source.
 const V55_COLUMNS: &str = "ALTER TABLE session_worktrees ADD COLUMN source_cwd TEXT";
-/// The one-way upgrade steps, oldest first: the format a step starts from
-/// and the schema entries it adds, from `SCHEMA` or, when the step predates a
-/// retirement, from `LEGACY_INDEXES`. They are created in that order, tables
-/// before their indexes. An upgrade also replaces the marker table.
 const UPGRADES: [(u32, &[&str]); 47] = [
     (
         13,
@@ -445,20 +392,11 @@ const UPGRADES: [(u32, &[&str]); 47] = [
         ],
     ),
     (15, &["session_metadata"]),
-    // #193: request messages as lists of `node` content rows; the marker
-    // only.
     (16, &[]),
-    // #2: extension event rows, which a v17 daemon cannot decode; the
-    // marker only.
     (17, &[]),
-    // #364: Session configurations and Agent profiles without a mount list
-    // omit `tools`, which a v18 daemon cannot decode; the marker only.
     (18, &[]),
     (19, &[]),
-    // #527: a tool result's `effects` and a completed compaction's
-    // `digest_entries`, which a v20 daemon cannot decode; the marker only.
     (20, &[]),
-    // #580: typeless tool schemas, unreadable by v21.
     (21, &[]),
     (
         22,
@@ -468,31 +406,17 @@ const UPGRADES: [(u32, &[&str]); 47] = [
             "session_catalog_with_preview",
         ],
     ),
-    // #555: a configuration's `system_source`, which a v23 daemon cannot
-    // decode; the marker only.
     (23, &[]),
     (24, &[]),
-    // #522: model limits that only a declaration writes, which a v25
-    // daemon cannot decode; the marker only, and the Provider-owned
-    // rewriter runs at this step.
     (25, &[]),
-    // #593: a delegation's owner and a member Session's leader.
     (26, &["agents_by_owner", "agent_sessions_by_leader"]),
     (27, &["session_grants"]),
-    // ADR 013: output ownership, copied by a fork and read by the
-    // `session-owned` fact.
     (
         28,
         &["session_output_owners", "session_output_owners_by_path"],
     ),
-    // #557: a Session's creation origin; the column only, and the step fills
-    // in the rows whose leader link already records one.
     (29, &[]),
-    // #708: the two reading switches on timeline events; v32 keeps the
-    // switch columns and the position index, and replaces the two
-    // reading-switch indexes with one.
     (30, &["timeline_events_positions"]),
-    // #605: one partial index over both reading switches replaces the two.
     (31, &["timeline_events_context"]),
     (
         32,
@@ -502,9 +426,6 @@ const UPGRADES: [(u32, &[&str]); 47] = [
             "session_worktrees_by_directory",
         ],
     ),
-    // #1099: a Session's activity time is the newest activity event on
-    // `main`, and the step recomputes the derived `session_catalog`
-    // column; the marker only.
     (33, &[]),
     (34, &["timeline_input_submissions"]),
     (
@@ -543,26 +464,11 @@ const UPGRADES: [(u32, &[&str]); 47] = [
     ),
     (40, &[]),
     (41, &[]),
-    // #1413: checked withdrawal candidates, unreadable by v42.
     (42, &[]),
-    // v44: one optional field on one event kind (`prompt/changed` names its
-    // delivery inputs); the marker only. A daemon from before this format does
-    // not decode stored events at startup, so it would accept a store holding
-    // the field and fail on the first `prompt/changed` it decodes; the marker
-    // makes it refuse the store at open instead.
     (43, &[]),
-    // #1451: the managed worktree's last-used time; the column only, and a
-    // store this daemon rewrites keeps `NULL` for rows it never recorded.
     (44, &[]),
-    // #1477: one optional field on one event (`model/usage` counts its
-    // reasoning tokens); the marker only. `Usage` denies unknown fields and
-    // startup does not decode stored events, so a daemon from before this
-    // format would accept a store holding the field and fail on the first
-    // `model/usage` it decodes; the marker makes it refuse the store at open
-    // instead.
     (45, &[]),
     (46, &["timeline_events_branch_interrupts"]),
-    // #1496: task titles in strict exec/started and collaboration/request payloads.
     (47, &[]),
     (48, &[]),
     (49, &[]),
@@ -589,48 +495,14 @@ const UPGRADES: [(u32, &[&str]); 47] = [
             "provider_models_by_position",
         ],
     ),
-    // #427: the `branch/default` event kind and the `BranchSource` variant a
-    // line the user opened records, which a v52 daemon cannot decode; the
-    // marker only. Startup decodes no stored event, so without this a v52
-    // daemon would accept the store and fail on the first row of either.
     (52, &[]),
-    // #2235 PR 1b: the `auto_compact_window_explicit` startup marker a
-    // `context/configured` event carries for an explicit `--autocompact
-    // auto`, which a v53 daemon cannot decode; the marker only. The same
-    // field enters `agent_sessions.config` and the strict `context/prepare`
-    // and `model/call` records, so without this a v53 daemon accepts the
-    // store and fails on the first decode of either.
     (53, &[]),
-    // #1956: the source workspace a managed worktree creation started from.
-    // Only creation records it; a store from before this format keeps `NULL`
-    // because the source cannot be recovered, and the index covers the rows
-    // that recorded one.
     (54, &["session_worktrees_origins"]),
-    // #2245: the workspace aggregate reads one workspace's catalog rows at a
-    // time; the index only, no row is rewritten.
     (55, &["session_catalog_by_workspace"]),
-    // #2417: durable idempotency keys for sessions.launch.
     (56, &["session_launch_keys"]),
-    // #1835: two model-output event kinds (`step/provider-tool`, `step/source`)
-    // and optional fields (`input/message.web_search`, `step/model-content`'s
-    // provider response record) that a v57 daemon cannot decode; the marker
-    // only. Startup decodes no stored event, so without this a v57 daemon
-    // would accept the store and fail on the first such row it decodes.
     (57, &[]),
-    // #2000: the optional `title` on `branch/create`, which a v58 daemon
-    // cannot decode; the marker only.
     (58, &[]),
-    // #2403: top-level SQLite content addressing for `capability-snapshot`
-    // (`refs.capability_snapshot`) and `response-output` (`WireEvent`/`WireDraft`
-    // and `Node.response_output`), which a v59 daemon rejects as unknown fields;
-    // the marker only, with zero rewrite of existing rows.
     (59, &[]),
-    // #2400 A4: the four read indexes no query names are retired in one step.
-    // `timeline_events_positions` and `timeline_tool_use_starts` used to be
-    // part of the schema and move to `LEGACY_INDEXES`; the derived
-    // `timeline_history_anchors` and `timeline_policy_turns` leave
-    // `DERIVED_INDEXES`, and the step drops the definitions an older store
-    // still holds, so no store at this format carries them.
     (60, &[]),
 ];
 
@@ -645,8 +517,6 @@ fn legacy_v61_sql(name: &str, current: &'static str) -> &'static str {
         .find(|(override_name, _)| *override_name == name)
         .map_or(current, |(_, sql)| *sql)
 }
-/// The exact schema of a format this daemon opens, exports or migrates:
-/// `FORMAT` (v62) or any legacy v13..=v61 schema without later additions.
 fn schema_of(version: u32) -> Vec<(&'static str, String)> {
     if version == FORMAT {
         return SCHEMA
@@ -751,8 +621,11 @@ fn resume_schema(version: u32) -> Vec<(&'static str, String)> {
         .collect()
 }
 
-/// Whether `actual`, sorted by name, is exactly `expected`.
 fn same_schema(actual: &[(String, String)], mut expected: Vec<(&str, String)>) -> bool {
+    debug_assert!(
+        actual.is_sorted_by(|a, b| a.0 <= b.0),
+        "actual schema must be sorted by name"
+    );
     expected.sort_unstable();
     actual.len() == expected.len()
         && actual
@@ -762,13 +635,6 @@ fn same_schema(actual: &[(String, String)], mut expected: Vec<(&str, String)>) -
                 name == expected_name && *sql == expected_sql
             })
 }
-/// The read indexes the daemon creates at open: the event query's by kind,
-/// which carries the event id so a kind read needs no table body for it (ADR 019
-/// D4), the case-insensitive Session id lookup the creation collision checks
-/// run, and the stored ids outside the newly admitted alphabet, which the
-/// output-directory conflict lookup reads (#2204). They carry no data and no
-/// decode rule, so they are not part of the format: `schema` and the format
-/// gate ignore them, and every open recreates them.
 pub(super) const DERIVED_INDEXES: &[(&str, &str)] = &[
     (
         "timeline_events_by_kind",
@@ -797,12 +663,7 @@ const LEGACY_DERIVED_INDEXES: &[(&str, &str)] = &[
         "CREATE INDEX IF NOT EXISTS agent_sessions_session_id_non_ascii_word ON agent_sessions(session_id) WHERE session_id GLOB '*[^0-9A-Za-z_-]*'",
     ),
 ];
-/// Derived indexes an earlier daemon created at every open and this one no
-/// longer creates. `schema` still ignores a store's residual definition, and
-/// the format step that retires them drops it.
 const RETIRED_DERIVED_INDEXES: &[&str] = &["timeline_history_anchors", "timeline_policy_turns"];
-/// The schema objects of `connection`'s database that belong to the format,
-/// sorted by name.
 pub(super) fn schema(connection: &Connection) -> Result<Vec<(String, String)>> {
     let derived = DERIVED_INDEXES
         .iter()
@@ -826,13 +687,8 @@ pub(super) fn schema(connection: &Connection) -> Result<Vec<(String, String)>> {
         .map_err(storage)?;
     Ok(objects)
 }
-/// The format whose exact schema `actual` is: the current format, v61, or an
-/// older legacy format recognized for offline migration and read-only export.
 pub(super) fn known_format(actual: &[(String, String)], marker: Option<i64>) -> Option<u32> {
     let matches = |version: u32| same_schema(actual, schema_of(version));
-    // A marker-only step shares the schema of the step before it (v42 and
-    // v43 differ only in the event encoding). The marker decides the version
-    // the schema cannot.
     if let Some(marker) = marker
         .and_then(|value| u32::try_from(value).ok())
         .filter(|value| *value <= FORMAT)
@@ -855,7 +711,6 @@ pub(super) fn known_format(actual: &[(String, String)], marker: Option<i64>) -> 
                 .find(|version| same_schema(actual, main_schema(*version)))
         })
 }
-/// The rows of the format marker table.
 pub(super) fn markers(connection: &Connection) -> Result<Vec<i64>> {
     connection
         .prepare("SELECT version FROM agent_store_format")
@@ -876,9 +731,6 @@ pub(super) fn storage(error: impl std::fmt::Display + 'static) -> AgentError {
     }
 }
 
-/// The rows `PRAGMA foreign_key_check` reports, counted by `(table, parent)`.
-/// It returns one row per offending row, so the count needs no ordering and no
-/// second pass: the reference counts are what an upgrade compares.
 pub(super) fn violations(connection: &Connection) -> Result<BTreeMap<(String, String), i64>> {
     let mut counts = BTreeMap::new();
     let mut check = connection
@@ -893,9 +745,6 @@ pub(super) fn violations(connection: &Connection) -> Result<BTreeMap<(String, St
     Ok(counts)
 }
 
-/// The first `(table, parent)` pair an upgrade left with more violations than
-/// it found, with both counts. A pair that is unchanged or smaller is a state
-/// the store already documented, which a retry converges.
 pub(super) fn grew(
     after: BTreeMap<(String, String), i64>,
     before: &BTreeMap<(String, String), i64>,
@@ -906,9 +755,6 @@ pub(super) fn grew(
     })
 }
 
-/// The store upgrade a running daemon reports beside the store, when the note
-/// there is that kind: the process to wait for and the formats it moves
-/// between.
 struct UpgradeNote {
     pid: u32,
     from: u32,
@@ -916,31 +762,15 @@ struct UpgradeNote {
 }
 
 enum StartupFailure {
-    Newer {
-        marker: i64,
-    },
-    NeedsMigration {
-        found: u32,
-    },
+    Newer { marker: i64 },
+    NeedsMigration { found: u32 },
     InterruptedMigration,
-    Mismatched {
-        schema: u32,
-        marker: Option<i64>,
-    },
-    Unrecognized {
-        marker: Option<i64>,
-    },
-    TooOld {
-        marker: i64,
-    },
-    /// Another process holds the store's admission lease.
-    Owned {
-        upgrade: Option<UpgradeNote>,
-    },
+    Mismatched { schema: u32, marker: Option<i64> },
+    Unrecognized { marker: Option<i64> },
+    TooOld { marker: i64 },
+    Owned { upgrade: Option<UpgradeNote> },
 }
 impl StartupFailure {
-    /// The note a CLI-started daemon leaves for its client; the first line
-    /// binds it to the process that wrote it.
     fn note(&self, path: &std::path::Path) -> String {
         let path = path.display();
         let body = match self {
@@ -1006,9 +836,6 @@ pub(super) fn single_marker(markers: &[i64]) -> Option<i64> {
     (markers.len() == 1).then(|| markers[0])
 }
 
-/// The note's body is written beside it and renamed over it, so a reader sees
-/// one complete note, or none while Windows replaces it. Best effort: the
-/// caller's error does not depend on it.
 fn write_note(target: &Path, note: &str) {
     let temp = target.with_file_name(format!(
         "{}.{}.tmp",
@@ -1028,10 +855,6 @@ fn write_note(target: &Path, note: &str) {
     let written = options.open(&temp).and_then(|mut file| {
         file.write_all(note.as_bytes())?;
         drop(file);
-        // Unix replaces the target in the rename itself, so a reader never
-        // sees the note missing. Windows removes it first, as this writer
-        // always has, so the replace does not depend on how another process
-        // opened the note.
         #[cfg(windows)]
         let _ = std::fs::remove_file(target);
         std::fs::rename(&temp, target)
@@ -1041,20 +864,14 @@ fn write_note(target: &Path, note: &str) {
     }
 }
 
-/// Best effort: the rejection and its error text do not depend on the note.
 fn write_startup_failure(path: &std::path::Path, failure: StartupFailure) {
     write_note(&startup_note_path(path), &failure.note(path));
 }
 
-/// The stage of a store format upgrade a progress note reports, so a waiting
-/// client shows what is running and not only that something is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum UpgradeStage {
-    /// Converting retained inline images into Session files.
     Images,
-    /// Deriving the text index of the rows the conversion rewrote.
     Index,
-    /// Checking the upgraded store's references and committing.
     Verify,
 }
 impl UpgradeStage {
@@ -1067,10 +884,6 @@ impl UpgradeStage {
     }
 }
 
-/// The note a running store upgrade leaves for the CLI waiting on its daemon:
-/// the phase, the formats, a counter that rises with each rewrite, and the
-/// stage the upgrade is in. The first line binds it to the process that wrote
-/// it, like the failure note.
 pub(super) fn write_startup_progress(
     path: &std::path::Path,
     from: u32,
@@ -1088,34 +901,29 @@ pub(super) fn write_startup_progress(
     );
 }
 
-/// Reports a normal daemon assembly to the CLI waiting on it. From the store's
-/// opening until the listeners open, the App Server owns the startup note and
-/// rewrites this body whenever the opening records progress; the store removes
-/// its own upgrade note before [`Self::store_opened`], so the two writers never
-/// share the note.
 pub(crate) struct AssemblyProgress {
     note: PathBuf,
-    /// The runtime that owns the trailing writes; the progress handler is
-    /// synchronous and runs in it.
     handle: tokio::runtime::Handle,
     state: Mutex<AssemblyNote>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssemblyPhase {
+    Pending,
+    Active,
+    Stopped,
+}
+
 struct AssemblyNote {
-    opened: bool,
-    finished: bool,
+    phase: AssemblyPhase,
     counter: u64,
-    /// The counter the note carries, which is at most `counter`.
     written: u64,
     last_write: Option<Instant>,
-    /// A trailing write waits for the interval to end.
     trailing: bool,
 }
 
-/// At most one assembly note per this interval, plus the first one at once.
 const ASSEMBLY_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 
-/// The coalescing interval an assembly note observes. Feature `testing` only.
 #[cfg(feature = "testing")]
 pub fn assembly_report_interval() -> Duration {
     ASSEMBLY_REPORT_INTERVAL
@@ -1127,8 +935,7 @@ impl AssemblyProgress {
             note: startup_note_path(database),
             handle,
             state: Mutex::new(AssemblyNote {
-                opened: false,
-                finished: false,
+                phase: AssemblyPhase::Pending,
                 counter: 0,
                 written: 0,
                 last_write: None,
@@ -1137,25 +944,17 @@ impl AssemblyProgress {
         }
     }
 
-    /// The store is open: progress recorded from now on is the assembly's.
     pub(crate) fn store_opened(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .opened = true;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.phase == AssemblyPhase::Pending {
+            state.phase = AssemblyPhase::Active;
+        }
     }
 
-    /// Records one progress. The first note after the store opens writes at
-    /// once; a later one writes at once only when the interval has passed, and
-    /// otherwise schedules one write for when it does, so the note is never
-    /// more than one interval behind the recorded progress. Best effort, like
-    /// the store's own progress note.
     pub(crate) fn progress(self: &Arc<Self>) {
         let now = Instant::now();
-        // Held across the write so `finish` cannot remove the note between
-        // deciding to write and writing it, and only one write runs at a time.
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if !state.opened || state.finished {
+        if state.phase != AssemblyPhase::Active {
             return;
         }
         state.counter += 1;
@@ -1176,13 +975,11 @@ impl AssemblyProgress {
         }
     }
 
-    /// Writes the counter recorded after the last note once the interval ends,
-    /// and never after [`Self::finish`] or [`Self::stop`].
     async fn trailing_write(self: Arc<Self>, mut wake: Instant) {
         loop {
             tokio::time::sleep_until(wake.into()).await;
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if !state.opened || state.finished {
+            if state.phase != AssemblyPhase::Active {
                 state.trailing = false;
                 return;
             }
@@ -1192,7 +989,6 @@ impl AssemblyProgress {
             };
             let due = last + ASSEMBLY_REPORT_INTERVAL;
             if Instant::now() < due {
-                // An immediate write moved the interval forward.
                 wake = due;
                 drop(state);
                 continue;
@@ -1207,22 +1003,17 @@ impl AssemblyProgress {
         }
     }
 
-    /// Stops writing and removes the note when the listeners open.
     pub(crate) fn finish(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.finished = true;
+        state.phase = AssemblyPhase::Stopped;
         let _ = std::fs::remove_file(&self.note);
     }
 
-    /// Stops writing without removing the note. A client waiting on this pid
-    /// keeps waiting while the failing process is alive, instead of spawning
-    /// a daemon that would find the store owned. Once the process exits, the
-    /// pid is dead and the note is stale; the next start's store removes it.
     pub(crate) fn stop(&self) {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .finished = true;
+            .phase = AssemblyPhase::Stopped;
     }
 }
 
@@ -1236,9 +1027,6 @@ fn write_assembly_note(path: &Path, counter: u64) {
     );
 }
 
-/// The text of a note written as this program writes it: a regular file of a
-/// bounded size, owned by the current user and private on Unix, like the CLI
-/// reads it (`crates/dim-cli/src/client.rs`).
 fn read_note(path: &std::path::Path) -> Option<String> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > 16 * 1024 {
@@ -1254,10 +1042,6 @@ fn read_note(path: &std::path::Path) -> Option<String> {
     String::from_utf8(std::fs::read(path).ok()?).ok()
 }
 
-/// The upgrade a running daemon reports beside `path`, when the note there is
-/// a progress note: the process that owns the store and the formats it moves
-/// between. That note is the only channel that names a live owner (#1335); a
-/// body that does not parse is no note.
 fn upgrade_note(path: &std::path::Path) -> Option<UpgradeNote> {
     let text = read_note(&startup_note_path(path))?;
     let (header, body) = text.split_once('\n')?;
@@ -1275,7 +1059,6 @@ fn upgrade_note(path: &std::path::Path) -> Option<UpgradeNote> {
         match name {
             "from" => from = Some(value.parse().ok()?),
             "to" => to = Some(value.parse().ok()?),
-            // `progress` and any field a later kind adds do not matter here.
             _ => {}
         }
     }
@@ -1286,8 +1069,6 @@ fn upgrade_note(path: &std::path::Path) -> Option<UpgradeNote> {
     })
 }
 
-/// One durable `sessions.launch` idempotency record. `session_id` is absent
-/// while a launch owns the reservation but has not committed its Session.
 #[derive(Clone)]
 pub(crate) struct LaunchKeyInput {
     pub launch_id: String,
@@ -1347,8 +1128,6 @@ pub(super) fn record_launch_key(
     Ok(())
 }
 
-/// The process connection and maintenance admission. Business modules never
-/// open a second connection to this database.
 pub struct SqliteStorage {
     pub(super) defaults: Mutex<std::collections::BTreeMap<String, String>>,
     pub(super) timeline_memo: Mutex<super::timeline::Memo>,
@@ -1358,18 +1137,9 @@ pub struct SqliteStorage {
     idle: tokio::sync::Notify,
     pub(super) path: PathBuf,
     pub(super) launch_flights: Arc<Mutex<HashMap<String, u64>>>,
-    /// The root Session output directories join under (session files §3.1):
-    /// `<database directory>/command-output`, or the root an embedding host
-    /// names through [`SqliteStorage::open_with_output_root`] when its
-    /// command-output layout differs. The Session-id admission compares a
-    /// stored id's resolved output directory against this root (#2204).
     pub(super) output_root: PathBuf,
     pub(super) format: u32,
 }
-/// The read-only connections that serve reads while the writer keeps its own
-/// (#599). Up to four let a catalog scan, a history page and the settings,
-/// provider and Session-file reads run together. A reader is opened by the read
-/// that needs it, never at open, and idle holds at most one (#1673).
 const READ_CONNECTIONS: usize = 4;
 pub(super) struct Readers {
     state: Mutex<ReaderState>,
@@ -1406,7 +1176,6 @@ impl Drop for ReaderLease<'_> {
     }
 }
 impl Readers {
-    /// Readers for the daemon store, created on demand.
     fn demand() -> Self {
         Self {
             state: Mutex::new(ReaderState {
@@ -1418,7 +1187,6 @@ impl Readers {
             demand: true,
         }
     }
-    /// The read-only export opens one connection that serves its reads.
     fn none() -> Self {
         Self {
             state: Mutex::new(ReaderState {
@@ -1430,7 +1198,6 @@ impl Readers {
             demand: false,
         }
     }
-    /// Runs `operation` on a reader.
     fn run<T>(
         &self,
         path: &Path,
@@ -1448,8 +1215,6 @@ impl Readers {
                 .expect("a reader was acquired above"),
         )
     }
-    /// An idle reader, a new one while below `READ_CONNECTIONS`, or a sleeping
-    /// wait for one to return.
     fn acquire(&self, path: &Path) -> Result<Connection> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.running += 1;
@@ -1475,15 +1240,12 @@ impl Readers {
                 .unwrap_or_else(PoisonError::into_inner);
         }
     }
-    /// Read-only connections currently open. Feature `testing` only.
     #[cfg(feature = "testing")]
     fn live(&self) -> usize {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.open
     }
 }
-/// Opens one read-only reader (#599). It sets only the read path's pragmas and
-/// the query functions, not the writer's journal, sync or WAL settings.
 fn reader_connection(path: &Path) -> Result<Connection> {
     let connection = Connection::open_with_flags(
         path,
@@ -1504,9 +1266,6 @@ fn close_reader(connection: Connection) {
         tracing::error!(phase = "reader", %failure, "storage.transaction");
     }
 }
-/// SQLite's busy handler for the writer and a copy connection (#599): retry
-/// once a millisecond for about five seconds, so one lock holder never waits
-/// out the other's backoff while the two take turns on the write lock.
 fn busy(retries: i32) -> bool {
     if retries >= 5000 {
         return false;
@@ -1568,10 +1327,6 @@ impl Drop for Operation {
         }
     }
 }
-/// Upgrades a staging copy of a recognized pre-v61 (`v13..=v60`) database to
-/// `LEGACY_V61_FORMAT` inside an active `BEGIN IMMEDIATE` transaction with
-/// `foreign_keys = OFF`, so offline migration can stream v61 data into a fresh
-/// v62 database without mutating the source store.
 pub(super) fn upgrade_legacy_to_v61(
     connection: &Connection,
     actual: &[(String, String)],
@@ -1796,10 +1551,6 @@ impl SqliteStorage {
     pub fn open(path: PathBuf) -> Result<Arc<Self>> {
         Self::open_reporting(path, None, None, None)
     }
-    /// Opens the store with the output root its Sessions write under, when
-    /// the host's command-output layout is not `<database directory>/command-output`.
-    /// The admission boundary compares resolved output directories against
-    /// this root (#2204); every write path of the store shares it.
     pub fn open_with_output_root(path: PathBuf, output_root: PathBuf) -> Result<Arc<Self>> {
         Self::open_reporting(path, None, Some(output_root), None)
     }
@@ -1838,9 +1589,6 @@ impl SqliteStorage {
         let admission = match try_lock_database(&path)? {
             Ok(lease) => lease,
             Err(()) => {
-                // The store belongs to a process that is serving it or is
-                // migrating/starting it; its progress note names the owner
-                // while a migration runs (#1335).
                 write_startup_failure(
                     &path,
                     StartupFailure::Owned {
@@ -1867,7 +1615,6 @@ impl SqliteStorage {
         connection
             .pragma_update(None, "foreign_keys", false)
             .map_err(storage)?;
-        // This opening owns the connection, so dropping it before COMMIT rolls back the transaction.
         connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(storage)?;
@@ -1939,7 +1686,6 @@ impl SqliteStorage {
         if needs_binding {
             super::binding::require_empty_sessions(&connection)?;
         }
-        // The native lease spans qualification, target admission and the local claim.
         admit_target()?;
         connection.execute_batch("COMMIT").map_err(storage)?;
         if let Some(id) = session_postgres_store.filter(|_| needs_binding) {
@@ -1990,11 +1736,6 @@ impl SqliteStorage {
             format: FORMAT,
         }))
     }
-    /// Opens an existing database for one read pass of the Timeline export
-    /// (ADR 005 D3), with the format it is in. It takes no lease and runs no
-    /// schema statement or upgrade: a daemon may own the database meanwhile.
-    /// The pass is one read transaction, so it reads one snapshot; closing
-    /// the connection ends it.
     pub fn open_read_only(path: PathBuf) -> Result<(Arc<Self>, u32)> {
         if super::migrate::has_pending_cutover(&path)
             || path
@@ -2059,21 +1800,12 @@ impl SqliteStorage {
             format,
         ))
     }
-    /// Runs `operation` on the writer's connection. Only writes, checkpoints
-    /// and reads that must follow them run here; business reads use
-    /// [`Self::run_read`].
     pub(crate) async fn run<T: Send + 'static>(
         self: &Arc<Self>,
         operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.run_connection(false, operation).await
     }
-    /// Runs a read on a read-only connection (#599), opening a reader when the
-    /// read needs one. A read sees the last commit when its statement starts
-    /// and does not wait for the writer's transaction or fsync. An available
-    /// reader is reused before waiting for a busy reader; sequential reads
-    /// reuse its page cache. The read-only export store reads on its one
-    /// connection.
     pub(crate) async fn run_read<T: Send + 'static>(
         self: &Arc<Self>,
         operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
@@ -2130,7 +1862,6 @@ impl SqliteStorage {
         .await
         .map_err(storage)?
     }
-    /// Read-only connections currently open. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub fn reader_connections(&self) -> usize {
         self.readers.live()
@@ -2335,12 +2066,6 @@ impl SqliteStorage {
         .await
     }
 
-    /// Runs a copy or cleanup on its own write connection (#599). The chunks
-    /// of such an operation commit one transaction at a time, so the writer's
-    /// commits and publications run between them, and foreign keys stay off
-    /// because a fork writes a Session's rows before its session row. The
-    /// connection is not the writer's: it waits for SQLite's write lock, like
-    /// any second connection, and never holds the process connection mutex.
     pub(crate) async fn run_copy<T: Send + 'static>(
         self: &Arc<Self>,
         operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
@@ -2399,11 +2124,6 @@ impl SqliteStorage {
         .await
     }
 
-    /// Checkpoints the WAL once it passes `CHECKPOINT_BYTES`. The writer
-    /// calls this after a round committed and published, so the copy runs
-    /// outside the commit path (#600). A passive checkpoint leaves readers
-    /// alone: a read snapshot, such as an export's, keeps the WAL growing
-    /// until it ends, and the next call then copies and restarts it.
     pub(super) fn checkpoint(&self) {
         if self.wal_bytes() < CHECKPOINT_BYTES {
             return;
@@ -2423,8 +2143,6 @@ impl SqliteStorage {
         file_bytes(&wal_path(&self.path))
     }
 
-    /// The bytes of the store's own files, and the space an offline `VACUUM`
-    /// returns: the free pages of the database as it was last committed.
     pub async fn storage_report(self: &Arc<Self>) -> Result<StorageReport> {
         let (page_size, free_pages) = self
             .run_read(|connection| {
@@ -2504,8 +2222,6 @@ impl SqliteStorage {
     }
 }
 
-/// Runs `operation` on a connection and rolls back a panic so the connection
-/// returns to the writer or the reader pool usable.
 fn guarded<T>(
     connection: &mut Connection,
     operation: impl FnOnce(&mut Connection) -> Result<T>,
@@ -2513,8 +2229,6 @@ fn guarded<T>(
     let result = catch_unwind(AssertUnwindSafe(|| operation(connection)));
     outcome(connection, result)
 }
-/// The result of a connection call, with a panic rolled back so the
-/// connection stays usable.
 fn outcome<T>(connection: &Connection, result: std::thread::Result<Result<T>>) -> Result<T> {
     match result {
         Ok(result) => result,
@@ -2651,8 +2365,6 @@ async fn saturated_reads_drain_errors_panics_and_cancellation_before_close() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// What `vacuum_store` reclaimed, as bytes on disk before and after, and the
-/// obsolete content rows it removed before rewriting.
 #[derive(Debug)]
 pub struct Vacuumed {
     pub before: u64,
@@ -2660,8 +2372,6 @@ pub struct Vacuumed {
     pub reclaimed: Reclaimed,
 }
 
-/// What `storage.report` answers (`native-storage-format.md`): the store's own
-/// files and the space an offline `VACUUM` returns.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageReport {
@@ -2679,9 +2389,6 @@ pub(super) fn validate_backup_schema(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Whether `connection`'s database is exactly the current [`FORMAT`]'s schema
-/// with its marker: what an offline tool requires before it touches a store it
-/// did not create.
 pub(super) fn is_current_format(connection: &Connection) -> Result<bool> {
     Ok(
         known_format(&schema(connection)?, Some(i64::from(FORMAT))) == Some(FORMAT)
@@ -2689,16 +2396,6 @@ pub(super) fn is_current_format(connection: &Connection) -> Result<bool> {
     )
 }
 
-/// Reclaims free pages in an existing store by rewriting it with `VACUUM`
-/// (#600), after removing the content rows no reference reaches (#1697). Those
-/// rows are what an already-upgraded store still holds: the v50 conversion
-/// removes them in its own transaction from now on, but a store that committed
-/// it earlier keeps the base64 payload of every image it externalized, and only
-/// `VACUUM` returns the pages the removal frees. It takes the same lease as
-/// `open`, so a running daemon makes it fail, and it requires the current
-/// format's exact schema: it never creates a store, upgrades one or touches an
-/// unsupported format. `VACUUM` rewrites the whole database, so it needs free
-/// space about the store's size.
 pub fn vacuum_store(path: PathBuf) -> Result<Vacuumed> {
     if !path.is_file() {
         return Err(storage(format!(
@@ -2976,16 +2673,10 @@ impl SqliteStoragePlugin {
         self.session_postgres_store = Some(store);
         self
     }
-    /// The output root the host's Sessions write under, when it is not
-    /// `<database directory>/command-output` (#2204): the admission boundary
-    /// compares resolved output directories against the root the writing
-    /// side actually uses.
     pub fn with_output_root(mut self, output_root: PathBuf) -> Self {
         self.output_root = Some(output_root);
         self
     }
-    /// Reports the opening's progress in the startup note after this store's
-    /// own note is gone; the host removes it when its listeners open.
     pub(crate) fn with_assembly_progress(mut self, assembly: Arc<AssemblyProgress>) -> Self {
         self.assembly = Some(assembly);
         self
@@ -3014,8 +2705,6 @@ impl Plugin for SqliteStoragePlugin {
         })
         .await
         .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))??;
-        // The store removed its own startup note before returning; every
-        // note this opening writes from here on is the assembly's.
         if let Some(assembly) = &self.assembly {
             assembly.store_opened();
         }

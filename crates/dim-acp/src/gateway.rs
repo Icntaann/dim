@@ -31,12 +31,8 @@ pub(crate) enum Incoming {
     Work(u64, Box<Work>),
 }
 
-/// A configuration re-read while a write was in flight: the line it belongs
-/// to and, when the line's model was read, the cutoff that read answered at.
 pub(crate) struct Refreshed {
     branch: String,
-    /// The line's model cutoff; `None` when the refresh kept the model the
-    /// write started from instead of reading the line's.
     model_through: Option<u64>,
     config: Config,
 }
@@ -143,8 +139,6 @@ pub(crate) struct SessionInfo {
     updated_at: Option<u64>,
 }
 
-/// What `_lody/session/history/read` answers: the window's committed head, the
-/// cursor the client continues from, and whether that window ended.
 #[derive(serde::Serialize)]
 pub(crate) struct HistoryPage {
     through: u64,
@@ -152,8 +146,6 @@ pub(crate) struct HistoryPage {
     complete: bool,
 }
 
-/// How long a recovering Session waits between lookups of the input a client
-/// submitted before the connection was lost.
 const RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
 pub(crate) struct RecoveredSession {
@@ -163,7 +155,6 @@ pub(crate) struct RecoveredSession {
 }
 
 pub(crate) struct Prepared {
-    /// The branch whose conversation this recovery read.
     branch: String,
     history: Vec<Event>,
     before: Option<u64>,
@@ -235,9 +226,6 @@ fn prompt_outcome(cancelled: bool, outcome: &TurnOutcome) -> Result<acp::PromptR
     if cancelled {
         return Ok(acp::PromptResponse::new(acp::StopReason::Cancelled));
     }
-    // The turn's own end decides: an output-limit stop completes with that
-    // reason, and a turn whose earlier step hit the limit but then continued
-    // to a normal end did not stop at its limit.
     match outcome {
         TurnOutcome::Completed { reason } if reason == "output_limit" => {
             Ok(acp::PromptResponse::new(acp::StopReason::MaxTokens))
@@ -250,8 +238,6 @@ fn prompt_outcome(cancelled: bool, outcome: &TurnOutcome) -> Result<acp::PromptR
     }
 }
 
-/// A prompt that ends because the client cancelled it; `unconfirmed` says the
-/// App Server did not confirm the stop, so the client must not assume it did.
 fn cancelled_prompt(unconfirmed: bool) -> acp::PromptResponse {
     let response = acp::PromptResponse::new(acp::StopReason::Cancelled);
     if unconfirmed {
@@ -265,7 +251,6 @@ fn cancelled_prompt(unconfirmed: bool) -> acp::PromptResponse {
     }
 }
 
-/// The reply for a submitted prompt whose outcome this connection cannot read.
 fn submission_unknown(session: &str, submission: &str) -> Error {
     Error::new(
         -32001,
@@ -350,9 +335,6 @@ fn params<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Error> {
     serde_json::from_value(value).map_err(|_| Error::invalid_params())
 }
 
-/// The bounded history a session response or a configuration update states in
-/// its `_meta["dim/history"]`: the branch's committed head, the cursor the
-/// client continues from, and whether the client replaces what it holds.
 fn history(through: u64, before: Option<u64>, replace: bool) -> acp::Meta {
     let mut history = serde_json::Map::new();
     history.insert("through".into(), json!(through));
@@ -383,9 +365,6 @@ fn establishment(cwd: &Path, roots: usize) -> Result<(), Error> {
 }
 
 impl Gateway {
-    /// What this build advertises at initialize: the session lifecycle it
-    /// implements, the prompt content it accepts, and the `lody` extensions the
-    /// connected App Server supports.
     fn capabilities(&self) -> acp::AgentCapabilities {
         let fork = self.rpc.supports("session.fork") && self.rpc.supports("session.turn.get");
         let mut lody = acp::Meta::new();
@@ -418,7 +397,6 @@ impl Gateway {
             .meta(lody)
     }
 
-    // Keep the owned connection, task and host inputs explicit at composition.
     #[expect(
         clippy::too_many_arguments,
         reason = "one parameter per handle the gateway is composed from"
@@ -487,8 +465,6 @@ impl Gateway {
         });
     }
 
-    /// Sends one `session/update` for `id`, reading every image the session keeps
-    /// as an attachment into the block that carries it.
     async fn update(&self, id: &str, update: acp::SessionUpdate) -> Result<(), Error> {
         let update = match update {
             acp::SessionUpdate::UserMessageChunk(mut chunk) => {
@@ -535,7 +511,6 @@ impl Gateway {
         Ok(())
     }
 
-    /// An update carrying the Session's whole configuration.
     async fn update_configured(
         &self,
         id: &str,
@@ -548,8 +523,6 @@ impl Gateway {
         .await
     }
 
-    /// An image block naming an attachment: its bytes replace the empty `data`,
-    /// and the id it named is dropped from the block's `_meta`.
     async fn attach(&self, id: &str, block: &mut acp::ContentBlock) -> Result<(), Error> {
         let acp::ContentBlock::Image(image) = block else {
             return Ok(());
@@ -1175,8 +1148,6 @@ impl Gateway {
                         {
                             return Err(Error::invalid_params());
                         }
-                        // The fork copies the source's root, so its cut is a
-                        // root position whatever line that Session shows.
                         let mut params = json!({"sessionId":source,"branchId":ROOT_BRANCH_ID});
                         if let Some(turn) = &controls.fork_turn {
                             params["turnId"] = json!(turn);
@@ -1482,10 +1453,6 @@ impl Gateway {
                                         params
                                     })
                                     .await?;
-                                // The reply's model is the root's; the line being
-                                // configured takes its own configuration at the
-                                // line's head, re-read after the change it reported
-                                // (design §14).
                                 let (model, model_through) = if conversation == ROOT_BRANCH_ID
                                     || attached.default_branch.is_none()
                                 {
@@ -2083,8 +2050,6 @@ impl Gateway {
                                 .as_ref()
                                 .is_some_and(|data| data["nativeAppError"] == "input_blocked")
                             {
-                                // A submit check's block is a refusal, and its
-                                // message is the reason the user sees.
                                 let message =
                                     crate::projection::notice_id("refusal", &prompt.submission);
                                 let chunk = acp::ContentChunk::new(acp::ContentBlock::Text(
@@ -2187,7 +2152,6 @@ impl Gateway {
                     Ok(mut config) => {
                         if revision != session.config_revision {
                             config.model.clone_from(&session.config.model);
-                            // A fresh version is still read before the next policy mutation.
                             if let (Some(policy), Some(current)) =
                                 (&mut config.policy, &session.config.policy)
                             {
@@ -2370,9 +2334,6 @@ impl Gateway {
                         input,
                         prompt_turn,
                     }) => {
-                        // The reattach follows the Session's default branch: a
-                        // history watermark is one line's, so another line's
-                        // events are all news to this session (design §14).
                         let moved = session.projection.branch != prepared.branch;
                         let previous_through = if moved { 0 } else { session.projection.through };
                         let branch = prepared.branch;
@@ -2437,10 +2398,6 @@ impl Gateway {
                                 }
                             }
                         }
-                        // An accepted prompt stays on the line that accepted it,
-                        // and this session now follows another: its outcome is
-                        // not readable here, so the recovery answers it
-                        // explicitly instead of leaving it open (design §14).
                         if moved
                             && let Some(prompt) = &mut session.prompt
                             && prompt.terminal.is_none()
@@ -2854,7 +2811,6 @@ impl Gateway {
                 }
             }
         }
-        // The SDK drops queued replies when its foreground task returns an error.
         let _ =
             tokio::time::timeout(std::time::Duration::from_secs(5), self.outbox.drained()).await;
         Err(rpc::unavailable())
@@ -3011,10 +2967,6 @@ impl Gateway {
                         .as_ref()
                         .map(|event| event.id.clone())
                         .or(accepted_input);
-                    // The prompt is on the branch that accepted it, and the
-                    // reattach follows the Session's default branch: another
-                    // line's cut and history cannot answer for it, so the
-                    // recovery settles the prompt instead (design §14).
                     let kept = conversation == prepared.branch;
                     let prompt_turn = if kept && (turn_id.is_some() || input_id.is_some()) {
                         let mut query =
@@ -3316,10 +3268,6 @@ impl Gateway {
                     Some(Incoming::Request(request, reply)) => self.request(request, *reply)?,
                     Some(Incoming::Notification(notification)) => self.cancel(notification)?,
                     Some(Incoming::Work(generation,work)) => {
-                        // The App Server publishes a command's facts before it
-                        // replies, so a notice queued here happened first.
-                        // Applying the result before it would read a
-                        // configuration the owner has already replaced.
                         for _ in 0..native.len() {
                             let Ok(message) = native.try_recv() else { break };
                             if self.handle_native(Some(message)).await? {
@@ -3339,7 +3287,6 @@ impl Gateway {
         }
     }
 
-    /// Handles one native message, and reports whether the connection ends.
     async fn handle_native(&mut self, message: Option<Native>) -> Result<bool, Error> {
         match message {
             Some(Native::Notice { method, params }) => self.notice(method, params).await?,
@@ -3406,9 +3353,6 @@ async fn read_history(
                 .data(json!({"code":"checked_attach_unavailable"})),
         );
     }
-    // The whole recovery reads one branch's conversation: the history window
-    // that yields the cutoff, the pending requests read from that cutoff, and
-    // the reply check.
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Attach<'a> {
@@ -3445,9 +3389,6 @@ async fn read_history(
             }
         })?;
     drop(route_admission);
-    // The attach reply names the conversation's line, and the directory answers
-    // only for a server that predates the field, whose Session is on its root
-    // (design §4, §14).
     let directory: Option<dim_client::wire::BranchDirectory> = if rpc.supports("session.branches") {
         Some(
             rpc.typed("session.branches", json!({"sessionId":id}))
@@ -3466,10 +3407,6 @@ async fn read_history(
                 .and_then(|directory| directory.default_branch_id.clone())
         })
         .unwrap_or_else(|| ROOT_BRANCH_ID.to_owned());
-    // The reply's configuration is the root's (design §14): a conversation on
-    // a line takes that line's own, through `session.model.get` below. A reply
-    // that names no line comes from a server that cannot move the default
-    // branch, so its model is the Session's.
     let seeded = attached.default_branch.is_none() || conversation == ROOT_BRANCH_ID;
     let model = if seeded {
         attached.configuration()
@@ -3508,11 +3445,6 @@ async fn read_history(
         )
     };
     let mut config = Config::read(rpc, id, &conversation, model).await?;
-    // A line's configuration is the one it adopted at its own cutoff. A
-    // display transcript omits `context/configured` and a bounded window can
-    // start after the adoption, so the line's own read answers it; a server
-    // without that read cannot name this line's, and the attach reply is the
-    // root's (design §14).
     let mut model_through = if seeded {
         dim_client::wire::resume_cursor(
             attached.default_branch.as_ref(),
@@ -3622,9 +3554,6 @@ async fn read_history(
         .turn
         .filter(|turn| !turn.ended)
         .map(|turn| turn.turn_id);
-    // The attach reply's `defaultBranch` is this conversation's own cursor;
-    // its `sequence` stays the root's (design §14). A line's configuration was
-    // read from its own history, so only a later fact may replace it.
     Ok(Prepared {
         branch: conversation.to_owned(),
         history,

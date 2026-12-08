@@ -16,6 +16,7 @@ import type {
   MemberApprovalDetail,
   BranchCreateResult,
   BranchSource,
+  BranchSummary,
   CreateResult,
   EventContent,
   HelloResult,
@@ -265,6 +266,16 @@ function readSessionTitle(source: Json, at: string): SessionTitle {
   return { title, titleSource, titleRevision: num(source, "titleRevision", at) }
 }
 
+function readBranchSummary(value: unknown, at: string): BranchSummary {
+  const source = obj(value, at)
+  return {
+    defaultBranchId: str(source, "defaultBranchId", at),
+    branchCount: num(source, "branchCount", at),
+    openBranchCount: num(source, "openBranchCount", at),
+    hasBranches: bool(source, "hasBranches", at),
+  }
+}
+
 export function readSummaries(value: unknown): SessionSummary[] {
   return arr(value, "session.summaries").map((item, index) => {
     const at = `session.summaries[${index}]`
@@ -279,6 +290,7 @@ export function readSummaries(value: unknown): SessionSummary[] {
     const closed = source.closed
     if (closed !== undefined && typeof closed !== "boolean") fail(`${at}.closed`, "a boolean")
     const sourceCwd = optStr(source, "sourceCwd", at)
+    const branches = source.branches === undefined ? undefined : readBranchSummary(source.branches, `${at}.branches`)
     return {
       ...readSessionTitle(source, at),
       sessionId: str(source, "sessionId", at),
@@ -295,6 +307,7 @@ export function readSummaries(value: unknown): SessionSummary[] {
       ...(parentSessionId === undefined ? {} : { parentSessionId }),
       ...(closed === undefined ? {} : { closed: closed as boolean }),
       ...(sourceCwd === undefined ? {} : { sourceCwd }),
+      ...(branches === undefined ? {} : { branches }),
       updatedAt: num(source, "updatedAt", at),
     }
   })

@@ -1540,6 +1540,10 @@ const scenarios = [
       mouse(0, alpha);
       mouse(0, beta, true);
       click({col: 1, row: alpha.row});
+      const alphaLine = terminal.capture({join: false}).split('\n')[alpha.row - 1];
+      const alphaBorder = alphaLine.lastIndexOf('│');
+      assert(alphaLine[alphaBorder - 1] === ' ', 'the session row has interior padding');
+      click({col: alphaBorder, row: alpha.row});
       click({col: alpha.col, row: cellOf('╭─ Sessions').row + 1});
       mouse(0, alpha);
       mouse(65, alpha);
@@ -2884,8 +2888,12 @@ const scenarios = [
       click(cellOf('╭─ Background tasks'));
       click({col: a.col, row: a.row - 1});
       click({col: 1, row: a.row});
+      const taskLine = full.capture({join: false}).split('\n')[b.row - 1];
+      const taskBorder = taskLine.lastIndexOf('│');
+      assert(taskLine[taskBorder - 1] === ' ', 'the task row has interior padding');
+      click({col: taskBorder, row: b.row});
       await sleep(150);
-      assert(full.capture().includes('╭─ Background tasks'), 'drag, mismatched release, border and blank rows do not open details');
+      assert(full.capture().includes('╭─ Background tasks'), 'drag, mismatched release, border, blank rows and same-row padding do not open details');
       click(b);
       await full.waitFor('╭─ Ticker B');
       await full.waitFor(/tick-b-\d+/);

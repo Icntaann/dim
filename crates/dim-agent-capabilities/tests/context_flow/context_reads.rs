@@ -11,54 +11,33 @@ type HeldModelRecovery = (
     tokio::sync::oneshot::Receiver<Result<()>>,
 );
 
-/// A memory store that counts by-id queries, records the range of every query
-/// read and can fail, pause or defer chosen calls.
 #[derive(Default)]
 pub(super) struct CountContextReads {
     memory: MemoryTimelineStore,
     model_recovery: std::sync::Mutex<Option<HeldModelRecovery>>,
-    /// By-id queries: the policy path looks up a compaction cut's position,
-    /// and the streaming path does not.
     pub(super) positions: AtomicUsize,
     attempts: AtomicUsize,
-    /// The branch and bounds of every query read, in call order.
     pub(super) queries: std::sync::Mutex<Vec<(String, RangeInclusive<u64>)>>,
-    /// The branch, bounds and page limit of every `QuerySelect::Events` query.
     pub(super) event_queries: std::sync::Mutex<Vec<EventQuery>>,
-    /// The kinds of every query, in call order.
     pub(super) query_kinds: std::sync::Mutex<Vec<Vec<String>>>,
     pub(super) property_queries: std::sync::Mutex<Vec<QuerySpec>>,
-    /// Fails the given occurrence of a read of this branch and range with a
-    /// storage error, counted from when it is set.
     pub(super) fail_range: std::sync::Mutex<Option<ReadOccurrence>>,
-    /// Holds the given occurrence of a read of this branch and range:
-    /// signals `entered`, then waits for `release`.
     pub(super) hold_range: std::sync::Mutex<Option<ReadOccurrence>>,
-    /// Every page a context fold read, in call order.
     pub(super) context_pages: std::sync::Mutex<Vec<ContextPageRead>>,
-    /// Input ids whose `input/consumed` rows this store hides from a query
-    /// that asks for `data.input_id`: a partial prefix, which no public writer
-    /// produces because a request consumes every pending input when it starts.
     pub(super) hidden_consumptions: std::sync::Mutex<Vec<String>>,
     fail_at: AtomicUsize,
     fail_configuration: std::sync::atomic::AtomicBool,
     reject_at: AtomicUsize,
     pause_at: AtomicUsize,
     fail_snapshot: bool,
-    /// Pauses the first context read cut at a `step/model-start`: Loop's
-    /// preparation read, whatever other reads run around it.
     pause_preparation: std::sync::atomic::AtomicBool,
     pub(super) entered: tokio::sync::Notify,
     pub(super) release: tokio::sync::Notify,
     publication: Option<tokio::sync::mpsc::UnboundedSender<DeferredPublication>>,
 }
-/// A branch, a range and which read of it, counted from 1.
 pub(super) type ReadOccurrence = (String, RangeInclusive<u64>, usize);
-/// A branch, a range and the page limit of one `QuerySelect::Events` query.
 pub(super) type EventQuery = (String, RangeInclusive<u64>, Option<u64>);
 
-/// One page a context fold read: the branch it read, where it began, the skip
-/// it asked for, and where it ended.
 #[derive(Clone, Debug)]
 pub(super) struct ContextPageRead {
     pub branch: String,
@@ -69,16 +48,12 @@ pub(super) struct ContextPageRead {
 }
 
 tokio::task_local! {
-    /// While set, also receives each segment that a read made by the task
-    /// sets it around reads from the store.
     pub(super) static TASK_READS: std::cell::RefCell<Vec<(String, RangeInclusive<u64>)>>;
 }
 
 #[derive(Clone, Default)]
 struct ModelReload(Arc<std::sync::Mutex<Vec<rutis::host::FiberView>>>);
 impl ModelReload {
-    /// `model` is the process ModelHost; restarting the Session's context
-    /// hosts reloads ContextPreparation, and so ModelProvider, and Loop.
     fn install(&self, builder: &mut AgentBuilder, model: Arc<CancelThenEcho>) {
         let views = self.0.clone();
         builder.process_value(Arc::new(ModelHost(model.clone())));
@@ -100,7 +75,6 @@ impl ModelReload {
     }
 }
 
-/// Where the Session's context hosts are provided.
 type HostKeys = (
     rutis::host::Key<PrepareContextHost>,
     rutis::host::Key<ContextModelHost>,
@@ -185,7 +159,6 @@ impl ModelDriver for CancelThenEcho {
     }
 }
 impl CountContextReads {
-    /// Fails or holds the occurrence set for a read of `range` of `branch`.
     async fn gate(&self, branch: &str, range: &RangeInclusive<u64>) -> Result<()> {
         let due = |slot: &std::sync::Mutex<Option<ReadOccurrence>>| {
             let mut slot = slot.lock().unwrap();
@@ -212,10 +185,6 @@ impl CountContextReads {
         Ok(())
     }
 }
-/// `result` without the `input/consumed` rows whose `data.input_id` is one of
-/// `hidden`, and without those rows' page cursor positions. A page that hid
-/// every row it had is not empty in the reply: the store's cursor still moves
-/// past it, so the remainder of the chain is still read.
 fn hide_consumptions(
     result: dim_agent_runtime::QueryResult,
     hidden: &[String],
@@ -1086,7 +1055,7 @@ fn builder_with_usage_resolver(resolver: Arc<dyn ResolveContextModel>) -> AgentB
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(resolver))))
@@ -1406,9 +1375,6 @@ async fn unconfigured_usage_does_not_project_legacy_messages() {
     agent.close().await.unwrap();
 }
 
-/// `/usage` reads what the branch has published: a fact that holds its
-/// sequence but is not published yet is not a read point the policy refuses,
-/// and the usage is answered while it is in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn usage_reads_the_published_head_while_a_fact_is_in_flight() {
     let (publication, mut publications) =
@@ -1581,7 +1547,7 @@ async fn model_reload_recovers_the_old_terminal_before_its_publication() {
         let reload = ModelReload::default();
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder
-            .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+            .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
             .session_value(Arc::new(HistoryRenderer::default()))
             .require_feature(
                 Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
@@ -1706,7 +1672,7 @@ async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
         let reload = ModelReload::default();
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder
-            .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+            .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
             .session_value(Arc::new(HistoryRenderer::default()))
             .require_feature(
                 Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
@@ -1984,9 +1950,6 @@ async fn each_model_step_reads_full_context_for_policy_and_streams_otherwise() {
     }
 }
 
-/// A compaction prepared from the streamed context saves the snapshot for its
-/// own cut, so the snapshot after a second compaction still decodes and a
-/// restored Timeline resumes from it.
 #[tokio::test]
 async fn a_second_compaction_saves_a_snapshot_that_decodes() {
     let store = Arc::new(CountContextReads::default());
@@ -2446,11 +2409,6 @@ impl DynPlugin for InterruptGatePlugin {
     }
 }
 
-/// The gate must be registered before the default capabilities;
-/// ContextPreparation's service publication and Loop's subscription need not
-/// complete in that order. Listener order among concurrently loading
-/// capabilities is not fixed, so the gate holds Loop's interrupt only when its
-/// listener comes first and the test retries Sessions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_written_after_an_interrupt_loop_has_not_handled_does_not_run() {
     let store = Arc::new(CountContextReads::default());
@@ -2458,7 +2416,7 @@ async fn a_request_written_after_an_interrupt_loop_has_not_handled_does_not_run(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(
@@ -2561,7 +2519,6 @@ async fn a_request_written_after_an_interrupt_loop_has_not_handled_does_not_run(
     agent.close().await.unwrap();
 }
 
-/// Streams one text block, then holds the message open until released.
 struct HeldTextModel(Arc<tokio::sync::Notify>);
 impl ModelDriver for HeldTextModel {
     fn invoke(
@@ -2591,8 +2548,6 @@ impl ModelDriver for HeldTextModel {
     }
 }
 
-/// Committed output stays in the progress until its event is published, so a
-/// client always sees it in one of the two (ADR agent-029, decision 2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn progress_keeps_committed_output_until_it_is_published() {
     tokio::time::timeout(FLOW_GUARD, async {
@@ -2622,7 +2577,7 @@ async fn progress_keeps_committed_output_until_it_is_published() {
         let end = Arc::new(tokio::sync::Notify::new());
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder
-            .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+            .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
             .session_value(Arc::new(HistoryRenderer::default()))
             .process_value(Arc::new(ModelHost(Arc::new(HeldTextModel(end.clone())))))
             .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
@@ -2686,10 +2641,6 @@ async fn progress_keeps_committed_output_until_it_is_published() {
     .unwrap();
 }
 
-/// A steer consumed while Loop still reads the request's context replaces
-/// the request before it is handed over: no `context/prepare` is written for
-/// it, it ends Cancelled, and the next request of the same turn carries the
-/// steer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_during_the_context_read_ends_the_request_before_it_is_handed_over() {
     let store = Arc::new(CountContextReads::default());
@@ -2752,21 +2703,10 @@ async fn a_steer_during_the_context_read_ends_the_request_before_it_is_handed_ov
     agent.close().await.unwrap();
 }
 
-/// Whether `kinds` is the `branch/create` existence read BranchLine's
-/// `roster_state` issues when the line becomes active. It filters that one
-/// kind and selects `Exists`; no branch is created in this test, so no other
-/// read here filters that kind alone.
 fn is_roster_read(kinds: &[String]) -> bool {
     kinds.len() == 1 && kinds[0] == "branch/create"
 }
 
-/// A preparation that stays below the threshold reads no turn order and no
-/// cut window: its estimate takes one page per fact it compares against, so
-/// what it reads does not grow with the stored history (#914).
-///
-/// BranchLine's roster read is the one read that is not per turn: it runs
-/// once, when the branch and Session are active, which may fall before any
-/// turn's window or inside one.
 #[tokio::test]
 async fn a_below_threshold_preparation_reads_no_growing_turn_order() {
     let store = Arc::new(CountContextReads::default());
@@ -2968,10 +2908,6 @@ async fn an_ancestor_fold_continues_without_duplicate_events_at_a_fixed_cutoff()
         .unwrap();
 }
 
-/// A streamed context resumes at the event its checkpoint names
-/// ([ADR 020](../../../../docs/adr/020-timeline-read-convergence.md) D5): the
-/// fold reads the chain from that event, never from the chain's start, and its
-/// projection is the one the full render gives.
 #[tokio::test]
 async fn a_streamed_context_resumes_at_the_event_its_checkpoint_names() {
     use super::checkpoint_projection::completed;
@@ -3054,10 +2990,6 @@ async fn a_streamed_context_resumes_at_the_event_its_checkpoint_names() {
     );
 }
 
-/// A boundary check after a completed compaction folds only the events after
-/// its cut, and its verdict is the one the whole prefix gives. A cut whose
-/// tail cannot start the state fold (a consumed input's event) falls back to
-/// the segment start, and a cut inside an atomic batch is still refused.
 #[tokio::test]
 async fn a_cut_after_a_compaction_reads_only_its_tail_and_keeps_the_verdict() {
     use super::checkpoint_projection::completed;
@@ -3206,9 +3138,6 @@ async fn a_cut_after_a_compaction_reads_only_its_tail_and_keeps_the_verdict() {
         Ok(())
     );
 
-    // A completed compaction whose cut replaced the input a later
-    // `input/consumed` names cannot start the state fold; the check falls back
-    // to the segment start and still gives the verdict.
     let fallback = append(completed(&consumed.id, "second", end.sequence, vec![]));
     store.context_pages.lock().unwrap().clear();
     assert_eq!(
@@ -3253,9 +3182,6 @@ async fn a_cut_after_a_compaction_reads_only_its_tail_and_keeps_the_verdict() {
     );
 }
 
-/// A stored cut that names a later event, or lies beyond `through`, is ignored:
-/// the check replays the segment instead of accepting the empty state of a tail
-/// it never read.
 #[tokio::test]
 async fn a_malformed_compaction_cut_replays_the_segment_and_keeps_the_verdict() {
     use super::checkpoint_projection::completed;
@@ -4538,16 +4464,10 @@ async fn legacy_prompt_references_migrate_explicitly_and_preserve_domain_task_st
     agent.close().await.unwrap();
 }
 
-/// A restore asks for consumptions only for the inputs it adopts: none when the
-/// entry it adopts comes from a change that names no input, and exactly one
-/// filtered to those ids when it does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
     use dim_agent_capabilities::prompt::Prompt;
 
-    // A System entry is delivered by the prefix's configuration, so its change
-    // names no input; a Context entry is delivered by a block, so its change
-    // names one.
     for delivery in [PromptDelivery::System, PromptDelivery::Context] {
         let store = Arc::new(CountContextReads::default());
         let mut profile = builder_with_context(
@@ -4608,8 +4528,6 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
             delivery == PromptDelivery::System,
             "only a block-delivered change names an input"
         );
-        // A child's state is restored from the chain, which is where it adopts
-        // the change.
         let child = session
             .branch(
                 "main".into(),
@@ -4639,8 +4557,6 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
             .restore_session(id.clone(), Default::default())
             .await
             .unwrap();
-        // The checkpoint rows the walk read: one per query whose kind is the
-        // recovery key. Read them before anything else queries the store.
         let rows = store
             .property_queries
             .lock()
@@ -4705,10 +4621,6 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
                 (kinds == ["input/consumed"]).then_some(ids)
             })
             .collect();
-        // The line's own scope has no checkpoint, so the chain's newest row is
-        // read. When the change was never received the row is read again
-        // positioned before it, and the read after that settles; when the
-        // prefix delivered it the newest row is taken outright.
         assert_eq!(
             rows,
             if change.inputs.is_empty() { 3 } else { 2 },
@@ -4723,11 +4635,6 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
                 .is_some(),
             "the child has a prompt state"
         );
-        // One consumption query, over exactly the union of the inputs the
-        // inherited changes after the last request start name: not one per
-        // candidate, and nothing wider than those ids. A System change names no
-        // input, so it contributes nothing and, when it is the only change, no
-        // query is issued at all.
         if change.inputs.is_empty() {
             assert!(
                 asked.is_empty(),
@@ -4749,15 +4656,10 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
     }
 }
 
-/// A change that names two delivery inputs applies only once both were consumed
-/// in the inherited prefix: hiding either one's consumption leaves it
-/// undelivered, so neither "only the first gates" nor "only the last" survives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_naming_two_inputs_waits_for_both() {
     use dim_agent_capabilities::prompt::Prompt;
 
-    // `hidden` names the input whose consumption the store withholds from the
-    // child's read: none, the first, the second.
     for hidden in [None, Some(0usize), Some(1usize)] {
         let store = Arc::new(CountContextReads::default());
         let mut profile = builder_with_context(
@@ -4783,8 +4685,6 @@ async fn a_change_naming_two_inputs_waits_for_both() {
             delivery: PromptDelivery::Context,
             order: 0,
         };
-        // Two Context-delivered sources in one adoption: one change naming the
-        // two blocks that deliver them.
         dim_agent_capabilities::prompt::configure_loaded(
             session
                 .line("main")
@@ -4831,8 +4731,6 @@ async fn a_change_naming_two_inputs_waits_for_both() {
             "one change names both delivery inputs: {:?}",
             change.inputs
         );
-        // One turn consumes both blocks, so both consumptions are in the
-        // history the child inherits.
         session
             .submit("first".into(), InputMode::Queue, "main")
             .await
@@ -4849,8 +4747,6 @@ async fn a_change_naming_two_inputs_waits_for_both() {
             );
         }
         let cut = session.sequence("main").unwrap();
-        // The child is cut after the consumption and adopts the change from the
-        // chain, which is where the gate runs.
         let child = session
             .branch(
                 "main".into(),
@@ -4906,9 +4802,6 @@ async fn a_change_naming_two_inputs_waits_for_both() {
     }
 }
 
-/// A restore whose newest Prompt checkpoint is a `prompt-state/v1` row reads its
-/// boundary from `source_through`, as that schema wrote it, rather than failing
-/// on the `changed_through` field v1 never had.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
     use dim_agent_capabilities::prompt::Prompt;
@@ -4926,7 +4819,6 @@ async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
         .await
         .unwrap();
     let id = session.id().to_owned();
-    // One adoption writes a change, so the chain has a boundary to name.
     let scope = PromptScope::Branch {
         timeline: "main".into(),
     };
@@ -4956,9 +4848,6 @@ async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
     agent.close().await.unwrap();
     drop(session);
 
-    // The checkpoint this branch wrote is `prompt-state/v2`; rewrite it as the
-    // shape `prompt-state/v1` wrote - `source_through`, no `changed_through` -
-    // so restore has to derive the boundary the way the v1 arm does.
     let key = dim_agent_runtime::TimelineKey {
         session_id: id.clone(),
         branch_id: "main".into(),
@@ -4981,8 +4870,6 @@ async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
             "the checkpoint v2 wrote"
         );
         saved["schema"] = "prompt-state/v1".into();
-        // v1 named its boundary by the sequence it had read through, in the
-        // line's own numbering; the v2 field is a position object instead.
         saved["source_through"] = head.into();
         saved.as_object_mut().unwrap().remove("changed_through");
         drafts.push(EventDraft::new(EventKind::Extension(
@@ -5028,16 +4915,6 @@ async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
     agent.close().await.unwrap();
 }
 
-/// A checkpoint's boundary being delivered does not mean everything it covers
-/// was: a System-delivered change has no inputs, so it is delivered wherever it
-/// is found, and a checkpoint written at it can still cover an earlier removal
-/// the line never received. The line must start from a row positioned before
-/// that removal.
-///
-/// The bundled System sources (`dim/base`, the Session entry) do not change
-/// while a session runs, so the sequence is seeded into the store rather than
-/// driven through a flow. A plugin may declare a source delivered as System, and
-/// such a source can change while main is idle; that is the case this pins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change() {
     let store = Arc::new(CountContextReads::default());
@@ -5071,7 +4948,6 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
     )
     .await
     .unwrap();
-    // (1) main adopts the rule A, delivered by the block `i1`.
     let adopted = timeline
         .append_batch_registered(
             vec![
@@ -5102,7 +4978,6 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
         )
         .unwrap();
     let adopted = adopted.last().expect("the adoption").sequence;
-    // A request consumes `i1`, so the adoption was delivered on this prefix.
     timeline
         .append(
             EventKind::TurnStart(TurnStartData {
@@ -5119,7 +4994,6 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
             .into(),
         )
         .unwrap();
-    // A checkpoint at the adoption: the rule is live and delivered.
     let first = timeline
         .append(
             EventKind::Extension(
@@ -5163,7 +5037,6 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
         )
         .unwrap()
         .sequence;
-    // (2) main revokes A, and the retirement input `i2` stays pending.
     timeline
         .append_batch_registered(
             vec![
@@ -5187,7 +5060,6 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
             |_| Ok(()),
         )
         .unwrap();
-    // (3) main writes a System-only change B: no inputs, a later revision.
     let system = timeline
         .append(
             EventKind::PromptChanged(PromptChangedData {
@@ -5211,7 +5083,6 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
         )
         .unwrap()
         .sequence;
-    // (4) main writes its checkpoint at B, with A already gone.
     timeline
         .append(
             EventKind::Extension(
@@ -5248,7 +5119,6 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
         .await
         .unwrap();
 
-    // (5) the child is cut at main's head and restores.
     let mut profile = builder_with_context(
         Arc::new(EchoModel),
         HistoryRenderer::default(),
@@ -5276,8 +5146,6 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
         .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
         .unwrap()
         .unwrap();
-    // The child's prefix never delivered the removal, so the rule is still live
-    // there: its state carries A, and it does not carry B's checkpoint view.
     assert!(
         state.entries.values().any(|entry| entry.body == "kept"),
         "the rule the removal never delivered is still live: {:?}",
@@ -5287,9 +5155,6 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
             .map(|entry| (&entry.source, &entry.body))
             .collect::<Vec<_>>()
     );
-    // The gated suffix replay drops the removal it never received and applies
-    // what it did, including the System change's entry, which a configuration
-    // delivers wherever it is found.
     assert!(
         state
             .entries
@@ -5301,8 +5166,6 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
     agent.close().await.unwrap();
 }
 
-/// The shape `prompt-state/v2` writes, restated here so the test seeds the same
-/// row a real checkpoint does.
 #[derive(serde::Serialize)]
 struct RecoveredSeed {
     schema: String,
@@ -5325,16 +5188,8 @@ struct EntryReferenceSeed {
     element_index: u64,
 }
 
-/// A long turn keeps every refresh made since its `turn/start`, including ones
-/// mid-turn requests already consumed, because no `turn/start` is written per
-/// model request; an idle parent can do the same with plain refreshes. The
-/// suffix after that start can therefore span many pages of changes, and each
-/// change can name more than one input. Every consumption query Prompt issues
-/// stays bounded, whichever page it is judging.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_inherited_suffix_keeps_each_consumption_query_bounded() {
-    // More than a thousand refreshes after S: the suffix a long turn or an
-    // idle parent can leave, and far more than one page of `prompt/changed`.
     const REFRESHES: u32 = 1_200;
 
     let store = Arc::new(CountContextReads::default());
@@ -5368,7 +5223,6 @@ async fn a_long_inherited_suffix_keeps_each_consumption_query_bounded() {
     )
     .await
     .unwrap();
-    // S: a request start whose turn stays open, as a long turn's does.
     timeline
         .append(
             EventKind::TurnStart(TurnStartData {
@@ -5377,8 +5231,6 @@ async fn a_long_inherited_suffix_keeps_each_consumption_query_bounded() {
             .into(),
         )
         .unwrap();
-    // After S, refreshes that were consumed, standing for mid-turn requests.
-    // Each names two inputs and both are consumed.
     for n in 0..REFRESHES {
         let first = format!("a{n}");
         let second = format!("b{n}");
@@ -5423,7 +5275,6 @@ async fn a_long_inherited_suffix_keeps_each_consumption_query_bounded() {
             )
             .unwrap();
     }
-    // The last refresh names two inputs that are never consumed: it is E.
     timeline
         .append_batch_registered(
             vec![
@@ -5472,11 +5323,6 @@ async fn a_long_inherited_suffix_keeps_each_consumption_query_bounded() {
         HistoryRenderer::default(),
         Context::default(),
     );
-    // The branch's Prompt restore pages through the 1,200 refreshes this
-    // test wrote and reports no progress to `startup_timeout` while it does,
-    // so the default 10 s no-progress bound expires under load. This profile
-    // asserts the width of each consumption query, not how fast startup is;
-    // 120 s is ten times the 12 s one local run spent paging the suffix.
     profile.startup_timeout(std::time::Duration::from_secs(120));
     profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&profile).await.unwrap();
@@ -5503,8 +5349,6 @@ async fn a_long_inherited_suffix_keeps_each_consumption_query_bounded() {
         .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
         .unwrap()
         .unwrap();
-    // The gate found E past the first page: the entries are the ones the
-    // refreshes up to 199 wrote, and the pending one is not among them.
     let bodies: Vec<&str> = state
         .entries
         .values()
@@ -5515,8 +5359,6 @@ async fn a_long_inherited_suffix_keeps_each_consumption_query_bounded() {
         vec![format!("value {}", REFRESHES - 1).as_str()],
         "the state carries the last delivered refresh, not the pending one"
     );
-    // Every consumption query Prompt issued is bounded. Collected first,
-    // because the guard must not be held across the close below.
     let widths: Vec<usize> = {
         let property_queries = store.property_queries.lock().unwrap();
         let mut widths = Vec::new();
@@ -6083,7 +5925,7 @@ async fn multi_step_turn_folds_incrementally_and_releases_projection_on_idle() {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(None)))

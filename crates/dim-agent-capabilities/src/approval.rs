@@ -1,13 +1,3 @@
-//! Branch approval: asks the user when Permission decides a call needs
-//! approval. Writes `approval/*` events and waits for this branch's dispatched
-//! `approval/respond`. Interrupts arrive through the caller's cancellation
-//! token; branch close and reload settle what remains.
-//!
-//! Pending requests are replayed under the lock that removes them, so an end
-//! notification follows any replay that included the request. Requests end through
-//! a consumed `approval/respond` or an `approval/cancelled` terminal; automatic
-//! policy settlement registers removal with its terminal. A removed request is
-//! not replayed.
 use crate::{
     host::HostError,
     mcp_names::LegacyAlias,
@@ -37,31 +27,21 @@ use tokio_util::sync::CancellationToken;
 
 const CANCELLED: &str = "Tool execution cancelled";
 
-/// How many settled approvals keep their tool identity for a broadcast that
-/// reads them after settlement. Pending approvals are never evicted.
 const SETTLED_TOOL_META: usize = 64;
 
 pub struct AdmitCall {
     pub source: BranchSource,
     pub call: ApprovalCallData,
     pub mcp_origin: Option<McpToolOrigin>,
-    /// The temporary binding's supplying connection, when the origin is a
-    /// temporary entry.
     pub mcp_owner: Option<McpBindingOwner>,
 }
 
-/// One approval's structured tool identity and, for a temporary MCP entry,
-/// the binding connection that supplied it. The meta records what the tool is;
-/// the owner answers who supplied it, which depends on the connection reading
-/// the approval.
 #[derive(Clone)]
 pub struct ApprovalToolIdentity {
     meta: ApprovalToolMeta,
     owner: Option<McpBindingOwner>,
 }
 impl ApprovalToolIdentity {
-    /// The identity as `recipient` reads it: a temporary entry carries the
-    /// owner relative to that connection; every other entry carries none.
     pub fn for_reader(&self, recipient: &str) -> ApprovalToolMeta {
         let mut meta = self.meta.clone();
         if let Some(mcp) = meta.mcp.as_mut()
@@ -75,14 +55,11 @@ impl ApprovalToolIdentity {
         }
         meta
     }
-    /// The recorded identity, without a reading connection.
     pub fn meta(&self) -> &ApprovalToolMeta {
         &self.meta
     }
 }
 
-/// The tool identity recorded for each approval: still present while the
-/// request is pending, and for a bounded recent history after it settled.
 #[derive(Clone, Default)]
 pub struct ApprovalToolMetas(BTreeMap<String, ApprovalToolIdentity>);
 impl ApprovalToolMetas {
@@ -112,20 +89,14 @@ struct Pending {
     started_at: u64,
     request: ApprovalRequestData,
     cancel: CancellationToken,
-    /// `None`: a response arrived after the caller's batch was cancelled.
-    /// A dropped sender means branch close or reload.
     response: oneshot::Sender<Option<ApprovalDecision>>,
 }
 
 #[derive(Default)]
 struct Inner {
     closed: bool,
-    /// Committed requests not yet ended, in request order.
     pending: Vec<Pending>,
-    /// `respond` waiters by event id, released when the event is dispatched.
     responses: HashMap<String, oneshot::Sender<Result<(), ApprovalRespondError>>>,
-    /// Settled approval ids in settlement order; the oldest leaves the
-    /// published tool identities once `SETTLED_TOOL_META` is exceeded.
     settled: VecDeque<String>,
 }
 
@@ -140,8 +111,6 @@ pub struct Approval {
 }
 #[rutis::service]
 impl Approval {
-    /// The committed requests no answer or cancellation ended, in request
-    /// order: what the `approval` face's `pending` reads.
     pub fn pending(&self) -> Vec<ApprovalRequestData> {
         self.inner
             .lock()
@@ -151,7 +120,6 @@ impl Approval {
             .map(|item| item.request.clone())
             .collect()
     }
-    /// Counts published, unanswered requests on this branch, with their oldest creation time.
     pub fn pending_summary(&self) -> PendingRequestSummary {
         let inner = self.inner.lock().unwrap();
         let published = self.timeline.sequence();
@@ -163,9 +131,6 @@ impl Approval {
                 .map(|request| request.started_at),
         )
     }
-    /// Answers request `request_id` with `decision`: what the `approval`
-    /// face's `decide` calls, and answered once the branch dispatched the
-    /// answer.
     pub async fn decide(
         &self,
         request_id: String,
@@ -173,9 +138,6 @@ impl Approval {
     ) -> std::result::Result<(), ApprovalRespondError> {
         self.respond(&request_id, decision).await
     }
-    /// Calls `notify` with each pending request and its tool identity, in
-    /// request order, under the Approval lock; see the module documentation
-    /// for the ordering.
     #[service(skip)]
     pub fn replay(
         &self,
@@ -187,10 +149,6 @@ impl Approval {
             notify(&item.request, metas.get(&item.request.approval_id));
         }
     }
-    /// `Ok` means the call may start. `cancel` is the caller's batch token;
-    /// the last cancellation check before the start happens here. The
-    /// admission decision asks Permission's advisors with the call's source
-    /// (Hooks A.6.1); subsequent rechecks are plain decisions without advisors.
     #[service(skip)]
     pub async fn admit(
         &self,
@@ -201,12 +159,6 @@ impl Approval {
         self.admit_inner(call, risk, cancel, None).await
     }
 
-    /// `admit` for a call whose tool contribution the executor pinned when
-    /// its request was bound: `pinned_legacy` is the former spelling the
-    /// request's own declarations derive (or `LegacyAlias::None` when the
-    /// contribution has no MCP binding), so the decision chain never reads the
-    /// registry again — a rotation during admission or while approval is
-    /// pending cannot unbind a saved rule from the registration it governs.
     pub(crate) async fn admit_pinned(
         &self,
         call: AdmitCall,
@@ -453,8 +405,6 @@ impl Approval {
             }
         }
     }
-    /// `Ok` means the decision was dispatched and accepted, not that the tool
-    /// started.
     #[service(skip)]
     pub async fn respond(
         &self,
@@ -632,8 +582,6 @@ impl Approval {
             self.cancelled(approval_id, CANCELLED);
         }
     }
-    /// Ends a request. Call without the lock: Timeline registration callbacks
-    /// take it under the commit lock. A closed branch no longer records it.
     fn cancelled(&self, approval_id: &str, reason: &str) {
         let _ = self.timeline.append(
             EventKind::ApprovalCancelled(ApprovalCancelledData {
@@ -643,8 +591,6 @@ impl Approval {
             .into(),
         );
     }
-    /// Settles every pending request as the branch closes or the capability
-    /// reloads.
     fn close(&self) {
         let pending: Vec<_> = {
             let mut inner = self.inner.lock().unwrap();
@@ -664,8 +610,6 @@ impl Approval {
     }
 }
 
-/// Removes a pending request when its admission future is dropped, so a
-/// cancelled child does not leave a prompt that can authorize nothing.
 struct PendingDrop<'a> {
     approval: &'a Approval,
     approval_id: String,

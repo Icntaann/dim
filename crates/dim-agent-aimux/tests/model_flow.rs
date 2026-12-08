@@ -79,7 +79,6 @@ fn frame(delta: Value, finish: Value) -> String {
         json!({"id":"remote-id","choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
     )
 }
-/// The prompt text of a request body, whichever `input` shape its protocol uses.
 fn requested_text(request: &Value) -> String {
     request["messages"]
         .as_array()
@@ -105,7 +104,6 @@ fn requested_text(request: &Value) -> String {
         .to_owned()
 }
 
-/// SSE framing of `events`, one `data:` line each.
 fn sse_value(events: &[Value]) -> String {
     let mut body = String::new();
     for event in events {
@@ -114,8 +112,6 @@ fn sse_value(events: &[Value]) -> String {
     body
 }
 
-/// Responses replies whose usage follows the prompt: one carries
-/// `output_tokens_details` with a reasoning count of `0`, the other omits it.
 async fn respond_responses(
     State(endpoint): State<Endpoint>,
     Json(request): Json<Value>,
@@ -142,9 +138,6 @@ async fn respond_responses(
         .unwrap()
 }
 
-/// The `<thinking>` scenarios' own Responses route: each reply is the
-/// literal script its prompt names, and the shared route keeps answering
-/// the other flows unchanged.
 async fn respond_tags(State(endpoint): State<Endpoint>, Json(request): Json<Value>) -> Response {
     endpoint.requests.lock().unwrap().push(request.clone());
     let usage = json!({"input_tokens":3,"output_tokens":6,"total_tokens":9,
@@ -159,8 +152,6 @@ async fn respond_tags(State(endpoint): State<Endpoint>, Json(request): Json<Valu
         .unwrap()
 }
 
-/// One Responses text reply of streamed deltas, in the SSE framing the real
-/// provider sends.
 fn responses_text_events(deltas: &[&str], usage: Value) -> String {
     let mut events = vec![json!({"type":"response.output_item.added","output_index":0,
         "item":{"type":"message","id":"msg-1","role":"assistant","content":[]}})];
@@ -178,8 +169,6 @@ fn responses_text_events(deltas: &[&str], usage: Value) -> String {
     sse_value(&events)
 }
 
-/// The replies of the `<thinking>` scenarios: the close tag of `convert` is
-/// split across two deltas, as the provider fragments them on the wire.
 fn responses_tag_script(scenario: &str, usage: Value) -> String {
     let deltas: &[&str] = match scenario {
         "convert" => &["<thinking>\nINNER-THOUGHT\n</think", "ing>\n\nFINAL-ANSWER"],
@@ -192,8 +181,6 @@ fn responses_tag_script(scenario: &str, usage: Value) -> String {
     responses_text_events(deltas, usage)
 }
 
-/// Gemini replies in its own SSE framing: `thoughtsTokenCount` appears only
-/// for the prompt that asks to think.
 async fn respond_gemini(State(endpoint): State<Endpoint>, Json(request): Json<Value>) -> Response {
     endpoint.requests.lock().unwrap().push(request.clone());
     let mut usage = json!({"promptTokenCount":3,"candidatesTokenCount":6,"totalTokenCount":9});
@@ -328,11 +315,10 @@ fn builder(models: Arc<AimuxModels>, tools: Arc<dyn ToolDriver>) -> AgentBuilder
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(None)))
         .session_value(Arc::new(CompactionStrategyHost(None)))
-        .session_value(Arc::new(ToolHost(tools)));
+        .session_value(Arc::new(ToolHost::new(tools)));
     dim_agent_aimux::install(&mut builder);
     builder
 }
-/// The host's model plugins are process rows of its loader.
 async fn model_agent(models: Arc<AimuxModels>, custom: Option<AgentBuilder>) -> MinimalHost {
     let mut builder = custom.unwrap_or_else(|| builder(models.clone(), Arc::new(MockTools)));
     builder
@@ -341,8 +327,6 @@ async fn model_agent(models: Arc<AimuxModels>, custom: Option<AgentBuilder>) -> 
     MinimalHost::start(&builder).await.unwrap()
 }
 
-/// The configured model profile declares no modality operation, so its
-/// connection port refuses every target before building one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_configured_profile_resolves_no_modality_connection() {
     let server = TestServer::start().await;
@@ -607,8 +591,6 @@ async fn chat_usage_without_details_records_cache_read_as_unknown() {
             .unwrap();
         session.idle("main").await.unwrap();
         let events = chain_events(&session, "main", ..).await.unwrap();
-        // The provider reported no prompt_tokens_details, so the cache read
-        // count is unknown; reporting 0 would claim a 0% cache hit rate.
         assert!(
             events
                 .iter()
@@ -624,9 +606,6 @@ async fn chat_usage_without_details_records_cache_read_as_unknown() {
     .unwrap();
 }
 
-/// A recorded Chat Completions reply whose `usage` carries
-/// `completion_tokens_details.reasoning_tokens` records that reasoning share
-/// on the Session's `model/usage` fact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_reasoning_tokens_reach_the_recorded_usage() {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -662,14 +641,10 @@ async fn chat_reasoning_tokens_reach_the_recorded_usage() {
     .unwrap();
 }
 
-/// The same local provider on another protocol; `base` is the server root the
-/// protocol's own path hangs off.
 fn configuration_of(base: &str, kind: &str) -> ModelConfigFile {
     serde_json::from_value(json!({"defaultModel":{"providerId":"local","modelId":"test-model"},"providers":[{"id":"local","kind":kind,"baseUrl":base,"models":[{"id":"test-model","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":4096,"temperature":0}}]}]})).unwrap()
 }
 
-/// A Session on `kind`, with the server serving that protocol's path: Gemini
-/// under `/v1beta`, Responses under `/v1`.
 async fn protocol_session(
     server: &TestServer,
     kind: &str,
@@ -688,8 +663,6 @@ async fn protocol_session(
     (agent, session)
 }
 
-/// A Session whose Responses route is the `<thinking>` scenarios' own: the
-/// shared route keeps serving the other flows' replies unchanged.
 async fn tagged_session(server: &TestServer) -> (MinimalHost, dim_agent_runtime::Session) {
     let base = format!("{}/tags", server.url);
     let models =
@@ -702,7 +675,6 @@ async fn tagged_session(server: &TestServer) -> (MinimalHost, dim_agent_runtime:
     (agent, session)
 }
 
-/// The `model/usage` fact a Session recorded, as the wire value.
 async fn recorded_usage(session: &dim_agent_runtime::Session) -> Value {
     let events = chain_events(session, "main", ..).await.unwrap();
     events
@@ -714,7 +686,6 @@ async fn recorded_usage(session: &dim_agent_runtime::Session) -> Value {
         .unwrap_or_else(|| panic!("the reply's usage fact: {events:?}"))
 }
 
-/// A Chat reply with no `completion_tokens_details` records no reasoning count.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_without_details_records_no_reasoning_count() {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -739,7 +710,6 @@ async fn chat_without_details_records_no_reasoning_count() {
     .unwrap();
 }
 
-/// A Chat reply that reports `reasoning_tokens: 0` records a zero.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_with_a_zero_reasoning_count_records_zero() {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -764,9 +734,6 @@ async fn chat_with_a_zero_reasoning_count_records_zero() {
     .unwrap();
 }
 
-/// A Gemini reply without `thoughtsTokenCount` records zero. The Gemini API is
-/// proto3, whose JSON mapping omits a field holding its default value, so a
-/// reply that did not think cannot report the zero any other way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gemini_without_a_thoughts_count_records_zero() {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -787,10 +754,6 @@ async fn gemini_without_a_thoughts_count_records_zero() {
     .unwrap();
 }
 
-/// A Responses reply without `output_tokens_details` records zero: the
-/// Responses usage schema lists `output_tokens_details` and its
-/// `reasoning_tokens` among the required keys, so a missing object is read as
-/// zero rather than as an unknown count.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn responses_without_output_details_records_zero() {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -818,7 +781,6 @@ async fn interrupt_releases_native_request_and_keeps_other_branches_usable() {
         let agent = model_agent(server.models(), None).await;
         let session = agent.create_session(session_config(), Default::default()).await.unwrap();
         session.submit("wait".into(), InputMode::Queue, "main").await.unwrap();
-        // Streaming text is progress until its block ends (agent-029).
         while !session.line("main").map(|owner| owner.get::<dim_agent_runtime::ModelProgress>()).unwrap().is_some_and(|progress| !progress.text.is_empty()) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -844,13 +806,9 @@ async fn failed_native_outputs_do_not_execute_tools_or_invent_usage() {
             session.idle("main").await.unwrap();
             let events = chain_events(&session, "main", ..).await.unwrap();
             assert!(events.iter().any(|e| matches!(&e.kind, EventKind::ModelOutputEnd(data) if matches!(data.outcome, ModelOutputOutcome::Failed { .. }))), "{prompt}: {events:?}");
-            // Calls a failed output started are closed, never dispatched (agent-029).
             assert!(!events.iter().any(|e| matches!(&e.kind, EventKind::ToolCall(_) | EventKind::ModelUsage(_)) || matches!(&e.kind, EventKind::ToolResult(data) if data.call_event_id.is_some())), "{prompt}: {events:?}");
             session.close().await.unwrap();
         }
-        // A call to a tool the request never offered is not a failed output:
-        // it is refused without execution, answered with an error result and
-        // the same turn recovers (#2407).
         let session = agent.create_session(session_config(), Default::default()).await.unwrap();
         session.submit("unauthorized".into(), InputMode::Queue, "main").await.unwrap();
         session.idle("main").await.unwrap();
@@ -886,8 +844,6 @@ async fn failed_native_outputs_do_not_execute_tools_or_invent_usage() {
             other => panic!("the refusal result is text: {other:?}"),
         };
         assert!(text.starts_with("Unknown tool: forbidden"), "{text:?}");
-        // Refusals settle before dispatch, so no failed-output usage rule
-        // applies here either: the outputs of this turn carry no usage frames.
         assert!(!events.iter().any(|e| matches!(&e.kind, EventKind::ModelUsage(_))), "{events:?}");
         assert!(matches!(
             events.iter().rfind(|event| matches!(event.kind, EventKind::TurnEnd(_))).unwrap().kind,
@@ -966,8 +922,6 @@ fn a_compatible_preset_is_one_the_adapter_builds() {
         }))
         .unwrap()
     };
-    // A vendor package the adapter does not handle would be built as a generic
-    // Chat endpoint with none of its own request rules.
     let error = AimuxModels::from_config(configuration("anthropic"))
         .expect_err("anthropic is not a compatible preset");
     assert!(
@@ -976,7 +930,6 @@ fn a_compatible_preset_is_one_the_adapter_builds() {
             .contains("Unknown compatible preset: anthropic"),
         "{error}"
     );
-    // The registry rows and the packages the adapter maps by name load.
     for preset in ["deepseek", "xai", "moonshotai", "aihubmix", "zenmux"] {
         AimuxModels::from_config(configuration(preset))
             .unwrap_or_else(|error| panic!("{preset}: {error}"));
@@ -999,20 +952,15 @@ fn configured_top_k_on_the_openai_chat_protocol_names_the_setting_and_the_altern
         }
         serde_json::from_value::<ModelConfigFile>(config).unwrap()
     };
-    // The OpenAI Chat protocol warns `topK` unsupported, which a strict stream
-    // fails the call on, so the setting is refused where it is stated.
     let error = AimuxModels::from_config(configuration("openai-chat", Some(1.0)))
         .expect_err("the OpenAI Chat protocol does not send top_k");
     let message = error.to_string();
     assert!(message.contains("config.topK"), "{message}");
     assert!(message.contains("openai-compatible"), "{message}");
-    // Without the setting, and on the protocol that sends it, the profile loads.
     AimuxModels::from_config(configuration("openai-chat", None)).unwrap();
     AimuxModels::from_config(configuration("openai-compatible", Some(1.0))).unwrap();
 }
 
-/// The development file's `network` block states the same connection facts a
-/// product record does, and refuses the values the transport cannot use.
 #[test]
 fn a_network_block_refuses_values_the_transport_cannot_use() {
     let configuration = |network: Value| {
@@ -1060,8 +1008,6 @@ fn a_network_block_refuses_values_the_transport_cannot_use() {
     }
 }
 
-/// The block reaches the connection every request of the provider resolves, so
-/// a development configuration can set the connection's proxy and timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_network_block_reaches_the_connection_a_request_resolves() {
     let server = TestServer::start().await;
@@ -1098,8 +1044,6 @@ async fn the_network_block_reaches_the_connection_a_request_resolves() {
     server.close().await;
 }
 
-/// MockTools plus an execution count, for assertions that a refused call
-/// never reached the handler.
 struct CountingTools {
     inner: MockTools,
     executions: Arc<std::sync::atomic::AtomicUsize>,
@@ -1198,9 +1142,6 @@ async fn before_committed_request_controls_model_settings_and_tool_admission() {
             session.idle("main").await.unwrap();
             let events = chain_events(&session, "main", ..).await.unwrap();
             if remove_tools {
-                // The committed declaration is empty, so the echo call is
-                // not executable: it settles as its own error result without
-                // reaching the handler, and the turn recovers (#2407).
                 let call_event = events
                     .iter()
                     .find_map(|event| match &event.kind {
@@ -1253,8 +1194,6 @@ async fn before_committed_request_controls_model_settings_and_tool_admission() {
                 assert!(events.iter().any(|event| matches!(&event.kind, EventKind::Text(text) if text.delta == "tool completed")));
             }
             let requests = std::mem::take(&mut *selected.endpoint.requests.lock().unwrap());
-            // The refused call is answered with a tool result and the model
-            // is asked again in both cases (#2407).
             assert_eq!(requests.len(), 2);
             for request in requests {
                 assert_eq!(request["model"], "selected-model");
@@ -1272,8 +1211,6 @@ async fn before_committed_request_controls_model_settings_and_tool_admission() {
 
 static RECORDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Holds the process recorder for one test, resets it and removes the file
-/// afterwards.
 struct Recording {
     directory: std::path::PathBuf,
     _lock: tokio::sync::MutexGuard<'static, ()>,
@@ -1424,7 +1361,6 @@ fn a_repeated_transport_close_does_not_append_an_incomplete_line() {
         },
     );
     recorder.record_transport_closed("call-1");
-    // The outcome wrapper and the HTTP layer both declare closure.
     recorder.record_transport_closed("call-1");
     recorder.try_flush().unwrap();
     drop(recorder);
@@ -1518,8 +1454,6 @@ async fn recorded_requests_write_their_wire_exchange() {
     .unwrap();
 }
 
-/// Connection headers with credential names are redacted in the recorded
-/// call options; an ordinary header stays readable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recorded_connection_headers_redact_sensitive_names() {
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -1895,8 +1829,6 @@ async fn a_cross_origin_redirect_is_not_followed_and_names_its_target() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let other = RedirectServer::serving().await;
         let moved = format!("{}/chat/completions", other.url);
-        // A 301 or 302 to another origin says the origin is the reason, not
-        // the method change; a 307 says it too.
         let server = RedirectServer::start(StatusCode::TEMPORARY_REDIRECT, &moved).await;
         let error = redirect_failure(&server.url, "cross-origin-secret").await;
         let message = error.to_string();
@@ -1954,9 +1886,6 @@ async fn a_same_origin_redirect_chain_stops_at_the_limit() {
     .unwrap();
 }
 
-/// A provider that accepts the request and never sends the response headers
-/// fails as a network failure once the idle allowance has passed, like a
-/// stream that stops delivering parts.
 #[tokio::test]
 async fn a_wait_for_response_headers_past_the_idle_allowance_fails_as_a_network_failure() {
     use tokio::io::AsyncReadExt;
@@ -2027,7 +1956,6 @@ async fn a_wait_for_response_headers_past_the_idle_allowance_fails_as_a_network_
     root.shutdown().await.unwrap();
 }
 
-/// The flattened thinking and text deltas of the main branch, in order.
 async fn thinking_text_flow(session: &dim_agent_runtime::Session) -> Vec<(String, String)> {
     chain_events(session, "main", ..)
         .await
@@ -2041,9 +1969,6 @@ async fn thinking_text_flow(session: &dim_agent_runtime::Session) -> Vec<(String
         .collect()
 }
 
-/// A reply that opens with `<thinking>` stays the text it is on the wire:
-/// the recorded step/text holds the original bytes, and the next request
-/// carries the same bytes as its assistant message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tagged_replies_stream_verbatim_and_reach_the_next_request() {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -2110,9 +2035,6 @@ async fn tagged_replies_stream_verbatim_and_reach_the_next_request() {
     .unwrap();
 }
 
-/// Incomplete tags stay the literal text they are: the split open token of
-/// `<thin` and a `<thinking>` section the reply never closes both reach the
-/// Timeline unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incomplete_tag_replies_stream_verbatim() {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -2152,8 +2074,6 @@ async fn incomplete_tag_replies_stream_verbatim() {
     .unwrap();
 }
 
-/// A reply that is nothing but the tag is still a text answer: the turn
-/// completes on the first reply and the whole literal text is recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tag_only_replies_complete_as_their_verbatim_text() {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -2201,8 +2121,6 @@ async fn tag_only_replies_complete_as_their_verbatim_text() {
 #[path = "model_flow/native.rs"]
 mod native;
 
-/// A catalog of two models whose catalog defaults differ, so a request shows
-/// which one supplied them.
 fn two_model_configuration(url: &str) -> ModelConfigFile {
     serde_json::from_value(json!({
         "defaultModel": {"providerId": "local", "modelId": "agent-model"},
@@ -2219,8 +2137,6 @@ fn two_model_configuration(url: &str) -> ModelConfigFile {
     .unwrap()
 }
 
-/// The prepared request takes its defaults from the Session's own model, not
-/// from the owning Agent's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_session_models_defaults_prepare_its_request() {
     let server = TestServer::start().await;
@@ -2261,8 +2177,6 @@ async fn the_session_models_defaults_prepare_its_request() {
     server.close().await;
 }
 
-/// A model the catalog does not know is refused instead of falling back to the
-/// Agent's model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_session_model_is_refused() {
     let server = TestServer::start().await;

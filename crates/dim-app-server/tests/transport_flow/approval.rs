@@ -16,11 +16,8 @@ use tokio::sync::Notify;
 
 const GATE_INPUT: &str = "approval dispatch gate";
 
-/// Bounds a flow step that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 const SETTLE: Duration = Duration::from_secs(30);
 
-/// Waits for `notify` and fails the flow naming the event it never saw.
 async fn reached(notify: &Notify, what: &str) {
     tokio::time::timeout(SETTLE, notify.notified())
         .await

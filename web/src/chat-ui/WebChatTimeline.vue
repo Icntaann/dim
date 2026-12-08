@@ -412,7 +412,6 @@ const surfaceProps = computed<Omit<ChatUiPlainTimelineSurfaceProps, "window">>((
       loadedMarkers: markers.value,
       rowDomSignature: `${surfaceWindow.value.start}:${surfaceWindow.value.end}`,
     },
-    // The retry countdown is not a live region (docs/design/model-failures.md §3).
     activity: {
       visible: props.running && props.retry === undefined,
       text: t("work.processing"),

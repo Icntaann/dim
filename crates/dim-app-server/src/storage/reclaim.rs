@@ -1,36 +1,3 @@
-//! Reclaims `timeline_content` rows no stored reference reaches any more
-//! (#1697). The v50 image conversion rewrote inline image bytes into Session
-//! files and gave the rewritten requests content addresses of their own, but
-//! the rows holding the old addresses stayed, so the store kept the base64
-//! payload beside the file. Removing such a row deletes only content nothing
-//! reaches: it rewrites no fact, keeps every live address and changes no
-//! format.
-//!
-//! Content is shared only inside one Session, so reachability is per Session
-//! and is computed by this module's single entrypoint (shared with fork):
-//!
-//! ```text
-//!  timeline_events.body
-//!    WireEvent.refs  --------------------------> list / messages / tools / system / capability-snapshot
-//!    WireEvent.response_output  ---------------> response-output
-//!    WireEvent.changes  -----------------------> timeline_array_elements -> array-element
-//!      (record, trace.original, trace.steps[].result, output records)
-//!
-//!  node content row $.parent  ---------------> the node of the message before it
-//!  node content row $.response_output  ------> response-output attached to that message
-//! ```
-//!
-//! Deleting is safe because a content row is derived and re-creatable: a
-//! writer inserts content before the rows that name it, in the same
-//! transaction, and never rewrites it in place. A row no reference reaches
-//! cannot become reachable later, and a writer that needs the same bytes again
-//! inserts them under the same address.
-//!
-//! The offline repair reads every Session before it deletes anything, so a
-//! Session whose rows name missing or corrupted content refuses the whole
-//! run rather than being shrunk into looking healthy. The image conversion
-//! deletes inside the transaction of its own rewrites instead, and removes only
-//! the rows whose addresses that rewrite replaced.
 use super::{
     arrays, codec,
     compact::{blob32_to_hex, decode_hex32},
@@ -41,25 +8,13 @@ use dim_agent_runtime::Result;
 use rusqlite::{Connection, TransactionBehavior, params};
 use std::collections::BTreeMap;
 
-/// The top-level content kinds eligible for unreachable reclamation. An
-/// `array-element` row remains owned by its `timeline_array_elements` locator
-/// and two-phase Session deletion.
 const CANDIDATE_KINDS: &str =
     "'node','message','tools','system','capability-snapshot','response-output'";
-/// Rows read per statement while the roots are collected, so a long history
-/// never holds more than one page of bodies.
-const PAGE: usize = 256;
+const ROWS_PER_PAGE: usize = 256;
 
-/// What one repair removed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Reclaimed {
-    /// Content rows removed.
     pub rows: u64,
-    /// The UTF-8 bytes those rows held in their bodies. This is what the store
-    /// no longer holds; it is not space returned to the file system. A delete
-    /// returns the rows' pages to the store's freelist, and only a `VACUUM`
-    /// gives them back, so this count and the database file's size answer
-    /// different questions.
     pub bytes: u64,
 }
 impl Reclaimed {
@@ -69,8 +24,6 @@ impl Reclaimed {
     }
 }
 
-/// Sessions with stored events or content, including events whose content
-/// rows are all missing and content left by an interrupted Session deletion.
 fn sessions(connection: &Connection) -> Result<Vec<String>> {
     let mut query = connection
         .prepare(
@@ -85,8 +38,6 @@ fn sessions(connection: &Connection) -> Result<Vec<String>> {
         .map_err(error)
 }
 
-/// Records an expected `(hash, kind)` edge, rejecting conflicting expectations
-/// for the same content address.
 pub(super) fn insert_expected(
     roots: &mut BTreeMap<String, &'static str>,
     hash: String,
@@ -102,9 +53,6 @@ pub(super) fn insert_expected(
     Ok(())
 }
 
-/// Collects direct content roots (with each edge's expected kind) and array
-/// locators from one stored `Row`, shared by fork and reclamation so both
-/// traverse identical edges.
 pub(super) fn collect_row_roots(
     row: &Row,
     roots: &mut BTreeMap<String, &'static str>,
@@ -126,7 +74,6 @@ pub(super) fn collect_row_roots(
     Ok(())
 }
 
-/// Reads the `content_ref` hashes of `array_id`'s elements in `[start, end)`.
 pub(super) fn array_element_refs_chunk(
     connection: &Connection,
     session: &str,
@@ -183,9 +130,6 @@ fn array_element_refs_chunk_with_format(
     Ok(hashes)
 }
 
-/// The content addresses `session`'s rows reach (paired with each address's
-/// expected `timeline_content.kind`), directly, through array locators, or
-/// through a node's `parent` and `response_output`.
 fn reachable_with_format(
     connection: &Connection,
     session: &str,
@@ -195,15 +139,13 @@ fn reachable_with_format(
     let mut array_refs = BTreeMap::new();
     let mut after = 0i64;
     loop {
-        // `rowid` orders one Session's rows uniquely; `sequence` does not, because
-        // every branch numbers its own.
         let rows: Vec<(i64, String)> = connection
             .prepare_cached(
                 "SELECT rowid, body FROM timeline_events \
                  WHERE session_id = ?1 AND rowid > ?2 ORDER BY rowid LIMIT ?3",
             )
             .map_err(error)?
-            .query_map(params![session, after, PAGE as i64], |row| {
+            .query_map(params![session, after, ROWS_PER_PAGE as i64], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .map_err(error)?
@@ -230,7 +172,7 @@ fn reachable_with_format(
         arrays::check(connection, session, &array, binary_hashes)?;
         let mut index = 0;
         while index < *length {
-            let end = index.saturating_add(PAGE as u64).min(*length);
+            let end = index.saturating_add(ROWS_PER_PAGE as u64).min(*length);
             for hash in array_element_refs_chunk_with_format(
                 connection,
                 session,
@@ -247,9 +189,6 @@ fn reachable_with_format(
     closure_with_format(connection, session, &roots, binary_hashes)
 }
 
-/// The roots, every node `parent` reached from `"node"` roots, and every
-/// `response_output` referenced by a reached node, preserving expected kinds.
-/// Shared by fork and reclamation.
 pub(super) fn closure(
     connection: &Connection,
     session: &str,
@@ -309,8 +248,6 @@ fn closure_with_format(
     Ok(reached)
 }
 
-/// Fails when `session`'s rows name content the store does not hold or whose
-/// stored row fails expected-kind, hash, or node-shape integrity checks.
 fn assert_held(
     connection: &Connection,
     session: &str,
@@ -331,7 +268,7 @@ fn assert_held(
              LEFT JOIN timeline_content c ON c.session_id = ?1 AND c.hash = unhex(j.value)",
         )
         .map_err(error)?;
-    for chunk in hashes.chunks(PAGE) {
+    for chunk in hashes.chunks(ROWS_PER_PAGE) {
         let names = serde_json::to_string(chunk).map_err(error)?;
         let mut rows = statement.query(params![session, names]).map_err(error)?;
         while let Some(row) = rows.next().map_err(error)? {
@@ -364,9 +301,6 @@ fn assert_held(
     Ok(())
 }
 
-/// The content rows of `session` that nothing reaches, with the bytes of each.
-/// Empty when the Session has nothing to remove, which is what makes a repeated
-/// repair write nothing.
 fn unreached_with_format(
     connection: &Connection,
     session: &str,
@@ -403,7 +337,6 @@ fn unreached_with_format(
         .collect()
 }
 
-/// Legacy v49→v50 staging helper using TEXT hex hashes on the staging DB.
 pub(super) fn replaced_legacy(
     connection: &Connection,
     session: &str,
@@ -418,7 +351,6 @@ pub(super) fn replaced_legacy(
         .collect())
 }
 
-/// Removes exactly `rows` from `session` on the caller's transaction.
 pub(super) fn remove_legacy(
     connection: &Connection,
     session: &str,
@@ -480,8 +412,6 @@ fn obsolete(
     Ok(removed)
 }
 
-/// Verifies content reachability, expected kinds, hashes, and array locators
-/// across every Session in a v62 database without deleting anything.
 pub(super) fn verify_all_sessions(connection: &Connection) -> Result<()> {
     for session in sessions(connection)? {
         let reachable = reachable_with_format(connection, &session, true)?;
@@ -490,8 +420,6 @@ pub(super) fn verify_all_sessions(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Removes every content row of the store that nothing reaches, as
-/// `dimcode daemon vacuum` does before `VACUUM`.
 pub(super) fn obsolete_content(connection: &mut Connection) -> Result<Reclaimed> {
     let mut plan = Vec::new();
     for session in sessions(connection)? {

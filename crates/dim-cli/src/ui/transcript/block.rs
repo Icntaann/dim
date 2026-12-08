@@ -1,12 +1,3 @@
-//! The scrollback block model: what one committed or retained row of the
-//! transcript is, as data.
-//!
-//! A settled view row is projected into a [`Block`] once ([`project_row`]);
-//! the commit path and the reflow path both draw a block through the same
-//! renderer, so a row cannot look different when it is redrawn after a
-//! resize. Blocks carry semantic [`Tone`]s, never colours: the palette is
-//! applied at draw time.
-
 use std::sync::Arc;
 
 use crate::model::shell::ShellRun;
@@ -15,17 +6,12 @@ use crate::model::view::{
 };
 use crate::ui::transcript::tool_group::{Detail, ToolGroup, project_group};
 
-/// Which runtime block a hook row names: the two say different things and no
-/// more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookRow {
-    /// Context the hook appended after the operator's words.
     Context,
-    /// The input a `Stop` hook wrote to continue the conversation.
     FollowUp,
 }
 
-/// How a status line is coloured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Muted,
@@ -35,35 +21,25 @@ pub enum Tone {
 
 #[derive(Debug, Clone)]
 pub enum Block {
-    /// The startup banner. Drawn at the terminal's full width, not from a row.
     Banner,
-    /// A user message; `cut` is where a line or fork opened from it cuts, and
-    /// `pending` is that the model has not consumed it yet (timeline UI §4.8).
     User {
         text: String,
         display: Option<String>,
         cut: Option<u64>,
         pending: bool,
     },
-    /// A shell-mode run: recorded (`!`) from the transcript, private (`!!`)
-    /// from the terminal alone.
     Shell(ShellRun),
-    /// A runtime block a hook wrote: one muted row, and its body when the
-    /// detail setting is expanded.
     Hook {
         row: HookRow,
         body: String,
         expanded: bool,
     },
     Assistant(String),
-    /// A member's completed result: its header, and its Markdown body as a
-    /// preview, or whole when expanded.
     MemberResult {
         label: Option<String>,
         body: String,
         expanded: bool,
     },
-    /// A settled thought: one summary row, or the whole text when expanded.
     Thinking {
         source_id: String,
         text: String,
@@ -72,10 +48,7 @@ pub enum Block {
         expanded: bool,
         streamed: bool,
     },
-    /// The calls of one model request.
     ToolGroup(ToolGroup),
-    /// A context compaction: running, then its outcome; a completed one's
-    /// summary is shown when expanded.
     Compaction {
         state: CompactionState,
         text: std::sync::Arc<str>,
@@ -84,8 +57,6 @@ pub enum Block {
         insufficient: Vec<CompactionPartSize>,
         expanded: bool,
     },
-    /// A model failure or a turn failure: the one line, with the model
-    /// failure's details behind the details cycle.
     Error {
         text: String,
         details: Option<crate::model::view::FailureDetail>,
@@ -99,25 +70,15 @@ pub enum Block {
     },
     AccountUsage(crate::model::session::Usage),
     Failure(String),
-    /// A centred rule with a label (session switches).
     Boundary(String),
-    /// One muted line (earlier-history page header).
     Note(String),
-    /// Fullscreen's first block while this many messages before it are not
-    /// drawn; a pick or a click draws the previous page.
     LoadMore(usize),
-    /// Where a line opened on the shown line; a pick enters it.
     Line {
         id: String,
         text: String,
     },
 }
 
-/// The block the settled view row at `index` draws as. A tool call draws
-/// its whole group (see [`group_rows`]).
-///
-/// Assistant text is not projected here: a finished answer may already be
-/// laid out by the stream planner, which the caller decides.
 pub fn project_row(
     rows: &[Arc<ViewRow>],
     index: usize,
@@ -265,8 +226,6 @@ pub(crate) fn plan_links(plan: PlanRecovery, issuer: Option<&str>) -> Vec<(&'sta
         .collect()
 }
 
-/// Whether the call at `index` opens a group: the calls of one model
-/// request are consecutive rows, and only the first stands for the group.
 pub fn opens_group(rows: &[Arc<ViewRow>], index: usize) -> bool {
     let row = &rows[index];
     row.kind == RowKind::ToolCall
@@ -276,7 +235,6 @@ pub fn opens_group(rows: &[Arc<ViewRow>], index: usize) -> bool {
         })
 }
 
-/// The calls of the group that opens at `index`.
 pub fn group_rows(rows: &[Arc<ViewRow>], index: usize) -> Vec<&ViewRow> {
     let batch = &rows[index].batch;
     std::iter::once(&*rows[index])
@@ -360,7 +318,6 @@ mod tests {
         ));
     }
 
-    /// Rows as a snapshot publishes them.
     fn shared(rows: &[ViewRow]) -> Vec<Arc<ViewRow>> {
         rows.iter().cloned().map(Arc::new).collect()
     }
@@ -375,7 +332,6 @@ mod tests {
         call
     }
 
-    /// The committed text of a transcript's first group, as the terminal shows it.
     fn drawn(rows: &[ViewRow], detail: Detail, width: usize) -> Vec<String> {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
         let Block::ToolGroup(group) = project_row(&shared(rows), 0, detail, None) else {
@@ -399,7 +355,6 @@ mod tests {
             .collect()
     }
 
-    /// The same group as fullscreen projects it, with its disclosure arrows.
     fn drawn_fullscreen(rows: &[ViewRow], detail: Detail, width: usize) -> Vec<String> {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
         let rows: Vec<&ViewRow> = rows.iter().collect();
@@ -1138,7 +1093,6 @@ mod tests {
         }
     }
 
-    /// The rows a compaction row draws at `detail`, without escape sequences.
     fn compaction_rows(rows: &[Arc<ViewRow>], detail: Detail) -> Vec<String> {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
         let markdown = MarkdownRenderer::new(&theme);

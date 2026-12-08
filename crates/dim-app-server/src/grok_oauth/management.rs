@@ -1,4 +1,3 @@
-//! Grok OAuth account wire boundary.
 use super::GrokOAuthService;
 use crate::{
     managed_provider::management::{

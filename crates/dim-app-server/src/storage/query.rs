@@ -22,23 +22,16 @@ use tokio_util::sync::CancellationToken;
 pub struct QueryStatementStats {
     pub stage: &'static str,
     pub plan: Vec<String>,
-    /// Placeholders the statement declares. The compiler numbers every parameter
-    /// it binds, so this counts the roles that reached the SQL.
     pub parameters: usize,
-    /// Rows the statement returned, when the caller records them.
     pub rows: usize,
     pub full_scan_steps: i32,
     pub vm_steps: i32,
     pub sorts: i32,
     pub automatic_index_rows: i32,
-    /// Process-wide SQLite allocation after execution, before plan diagnostics.
     pub sqlite_bytes: i64,
-    /// Process-wide high-water mark since the last explicit reset, not an isolated statement peak.
     pub sqlite_peak_bytes: i64,
 }
 
-/// SQLite's process-wide allocated bytes and high-water mark. Feature `testing` only.
-/// `reset_peak` resets the global high-water mark after reading it.
 #[cfg(feature = "testing")]
 pub fn sqlite_memory(reset_peak: bool) -> (i64, i64) {
     let (mut current, mut peak) = (0, 0);
@@ -108,8 +101,6 @@ fn record_statement_with_rows(
     Ok(())
 }
 
-/// Joins `parts` as a balanced binary tree, so the parser's depth grows with
-/// the logarithm of the count instead of the count.
 fn balanced(mut parts: Vec<String>, operator: &str) -> String {
     if parts.is_empty() {
         return "0".into();
@@ -128,8 +119,6 @@ fn balanced(mut parts: Vec<String>, operator: &str) -> String {
     format!("({})", parts.remove(0))
 }
 
-/// The set key a member binds, or `None` when it is not a scalar and so can
-/// never match.
 fn match_key(value: &Value) -> Option<Vec<u8>> {
     let value = QueryValue::Value {
         value: value.clone(),
@@ -139,8 +128,6 @@ fn match_key(value: &Value) -> Option<Vec<u8>> {
         .flatten()
 }
 
-/// The widest physical `IN` list bound one parameter per member. A longer list
-/// contributes no physical clause and the filter still decides the row.
 const PHYSICAL_MEMBERS: usize = 1000;
 
 fn property(text: Option<String>) -> rusqlite::Result<QueryValue> {
@@ -982,10 +969,6 @@ impl<'a> Compiler<'a> {
         self.physical_filter_for(filter, partial, None)
     }
 
-    /// Compiles a physical form only to learn whether one exists. Its result is
-    /// dropped, so the parameters it bound are dropped with it: a discarded
-    /// check leaves the binder exactly as it found it, both the vector and the
-    /// numbering of the parameters that follow.
     fn physical_form_exists(&mut self, filter: &QueryFilter, partial: bool) -> bool {
         let bound = self.parameters.len();
         let form = self.physical_filter(filter, partial);
@@ -1012,7 +995,6 @@ impl<'a> Compiler<'a> {
             "data.submission_id" if is_kind("input/message") => Some("e.submission_id"),
             _ => None,
         };
-        // Returns `(sql_expr, is_boolean, is_hot_column)`.
         let column = |field: &str| {
             let fixed = match field {
                 "kind" => Some(("e.kind", false, true)),
@@ -1949,8 +1931,6 @@ enum QueryEncoding {
     Output,
 }
 
-/// Borrow record slices directly from SQLite's JSON text. An internally tagged
-/// enum would buffer every nested value (including traces) to choose its variant.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QueryBody<'a> {
@@ -2008,8 +1988,6 @@ fn selected_wires(
             .collect::<Vec<_>>(),
     )
     .expect("selected positions are JSON values");
-    // Group only integer rowids and result slots. Fetch the body after grouping
-    // so SQLite's sorter never holds copies of large unselected traces.
     let sql = "WITH wanted(slot,branch,seq) AS (
            SELECT key,json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?2)
          ), covering AS MATERIALIZED (

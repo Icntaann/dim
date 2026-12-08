@@ -7,8 +7,6 @@ const TAG_RAW: u8 = 0x00;
 const TAG_UUID: u8 = 0x01;
 const TAG_EVENT_SEQUENCE: u8 = 0x02;
 
-/// Encodes an event ID losslessly: canonical lowercase hyphenated UUIDs store
-/// `(1, 16-byte big-endian)`; every other spelling stores `(0, raw UTF-8 bytes)`.
 pub(super) fn encode_event_id(id: &str) -> (i64, Vec<u8>) {
     if id.len() == 36
         && let Ok(parsed) = uuid::Uuid::parse_str(id)
@@ -35,9 +33,6 @@ pub(super) fn decode_event_id(uuid_id: i64, bytes: &[u8]) -> Result<String> {
     }
 }
 
-/// Encodes a string identifier into a single collision-free BLOB column:
-/// `0x01 || 16-byte UUID` for canonical lowercase hyphenated UUIDs,
-/// `0x00 || raw UTF-8 bytes` for all other strings.
 pub(super) fn encode_tagged_id(id: &str) -> Vec<u8> {
     if id.len() == 36
         && let Ok(parsed) = uuid::Uuid::parse_str(id)
@@ -66,7 +61,6 @@ pub(super) fn decode_tagged_id(bytes: &[u8]) -> Result<String> {
     }
 }
 
-/// Partition key for an FTS document without a `request_id`.
 pub(super) fn encode_event_partition_key(sequence: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(9);
     out.push(TAG_EVENT_SEQUENCE);
@@ -112,7 +106,6 @@ pub(super) fn blob32_to_hex(bytes: &[u8]) -> Result<String> {
     Ok(encode_hex(&raw))
 }
 
-/// Extracted hot columns for one physical `timeline_events` row (v62).
 pub(super) struct EventColumns {
     pub batch_end: u64,
     pub uuid_id: i64,

@@ -1,9 +1,3 @@
-//! Model-facing execution settings: snapshots and the one `settings` tool.
-//!
-//! The App Server's `executionSettings` owner holds the Settings document and
-//! serves its read. This module appends a snapshot of the
-//! effective switches and registers the single `settings` tool. It does not
-//! register a Prompt source.
 use super::{ExecutionSettings, SOURCE, Switches};
 use crate::{
     branch_input::{append_own, append_own_dispatched},
@@ -25,23 +19,12 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-/// The snapshot source name.
 pub const SNAPSHOT_SOURCE: &str = "dim/settings/execution";
-/// One retry interval of the snapshot: the published branch's loop waits this
-/// long before asking a source again. The opening read is bounded by this and
-/// by half the branch's own opening budget, so a source that misses it leaves
-/// `pending` set and the loop appends the snapshot after activation instead of
-/// holding the opening.
 const RETRY: std::time::Duration = std::time::Duration::from_secs(1);
-/// The tool name.
 const TOOL: &str = "settings";
-/// The Session plugin name.
 pub const SESSION_PART: &str = "SettingsTool";
-/// The branch plugin name.
 pub const BRANCH_PART: &str = "SettingsSnapshotBranch";
 
-/// Registers the one settings tool and the settings snapshot branch for the
-/// process plugin that owns `executionSettings`.
 pub fn register_parts(ctx: &Ctx, parts: &Arc<PartRegistry>) -> Result<(), Error> {
     parts.register(ctx, PartScope::Session, SESSION_PART, |mount| {
         Ok(Some(Box::new(SettingsTool::new(mount.names)?)))
@@ -141,7 +124,6 @@ impl SettingsHandler {
     }
 }
 impl ToolHandler for SettingsHandler {
-    /// Both operations read the user's settings.
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
         ToolConcurrency::Concurrent
     }
@@ -277,22 +259,12 @@ impl DynPlugin for SettingsSnapshotBranch {
                 let shared = shared.clone();
                 let registered = opening.admit_with(Box::new(move |kind| {
                     Box::pin(async move {
-                        // A child line's identity input is written after the
-                        // opening seals, so this receipt leaves the snapshot to
-                        // the published line instead of appending ahead of it.
                         if kind == OpeningKind::Child {
                             return Ok(());
                         }
-                        // A retired part's receipt stays registered while the
-                        // opening still collects receipts, so it checks its own
-                        // generation before reading and again before the
-                        // append.
                         if lifecycle.is_cancelled() {
                             return Ok(());
                         }
-                        // An opening fails after its inactivity budget passes
-                        // without progress; half of it leaves the receipt room
-                        // to append and dispatch what it read.
                         let bound = RETRY.min(opening_budget / 2);
                         let read =
                             tokio::time::timeout(bound, host.read(cancelled_on(&lifecycle))).await;

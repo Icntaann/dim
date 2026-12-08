@@ -1,4 +1,3 @@
-//! Independent review through the public Agent and host extension contracts.
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin, defaults, host::*, tool_registry::definition,
@@ -31,7 +30,7 @@ fn builder(model: Arc<dyn ModelDriver>, tools: Arc<dyn ToolDriver>) -> AgentBuil
     )));
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(tools)))
+        .session_value(Arc::new(ToolHost::new(tools)))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -274,18 +273,11 @@ async fn a_branch_failing_after_its_root_is_built_rolls_it_back_before_releasing
     assert_eq!(live.load(Ordering::SeqCst), 0);
 }
 
-/// One batch of calls, each name answered by the same fixture driver. The
-/// read sets `read_saw_it` when it enters before the exclusive call before it
-/// returned.
 #[derive(Default)]
 struct Segmented {
-    /// Calls in the order they started.
     started: std::sync::Mutex<Vec<String>>,
-    /// Set by each call after it yields a few times, by its own name.
     returned: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    /// The call each name must not enter before, from `preceded_by`.
     preceded_by: Vec<(&'static str, &'static str)>,
-    /// Names that entered before the call they follow returned.
     early: Arc<std::sync::Mutex<Vec<String>>>,
 }
 impl Segmented {
@@ -322,7 +314,6 @@ impl ToolDriver for Segmented {
         _: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
         self.started.lock().unwrap().push(call.name.clone());
-        // A call that must follow another asserts that it did, on entry.
         if let Some((_, before)) = self.preceded_by.iter().find(|(name, _)| *name == call.name)
             && !self.returned(before)
         {
@@ -331,8 +322,6 @@ impl ToolDriver for Segmented {
         let name = call.name.clone();
         let returned = self.returned.clone();
         Box::pin(async move {
-            // Yield several times before releasing the step, so a call that
-            // follows under a plain `join_all` would enter first.
             for _ in 0..8 {
                 tokio::task::yield_now().await;
             }
@@ -342,7 +331,6 @@ impl ToolDriver for Segmented {
     }
 }
 
-/// One request carrying `names` as one batch, then text.
 struct BatchModel(&'static [&'static str]);
 impl ModelDriver for BatchModel {
     fn invoke(
@@ -390,8 +378,6 @@ impl ModelDriver for BatchModel {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_of_a_batch_does_not_start_before_the_exclusive_call_before_it_returns() {
-    // `[x0, c1]`: c1 must not start before x0 returns. x0 yields before
-    // releasing its step, so a plain `join_all` would let c1 enter first.
     let tools = Arc::new(Segmented {
         preceded_by: vec![("c1", "x0")],
         ..Default::default()
@@ -428,10 +414,6 @@ async fn a_read_of_a_batch_does_not_start_before_the_exclusive_call_before_it_re
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_starts_after_the_step_before_it_and_before_the_step_after() {
-    // `[c0, x1, c2]`: c0 is a read of its own step, x1 orders, and c2 is a
-    // read of the step after it. Each call asserts on entry that the call it
-    // follows returned, and each yields before releasing, so a plain
-    // `join_all` lets both later calls enter first.
     let tools = Arc::new(Segmented {
         preceded_by: vec![("x1", "c0"), ("c2", "x1")],
         ..Default::default()
@@ -469,7 +451,6 @@ async fn a_read_starts_after_the_step_before_it_and_before_the_step_after() {
     let _ = agent.close().await;
 }
 
-/// Two reads of one batch, each of which needs an approval question.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn both_calls_of_one_batch_ask_before_either_is_answered() {
     let tools = Arc::new(Segmented::default());
@@ -482,7 +463,6 @@ async fn both_calls_of_one_batch_ask_before_either_is_answered() {
     let session = soon(agent.create_session(
         SessionConfig {
             tools: Some(vec!["ask0".into(), "ask1".into()]),
-            // Under workspace-write, an unclassified risk asks.
             permission_policy: PermissionPolicy {
                 preset: PermissionPreset::WorkspaceWrite,
                 ..Default::default()
@@ -501,8 +481,6 @@ async fn both_calls_of_one_batch_ask_before_either_is_answered() {
         .line("main")
         .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap();
-    // Both questions are pending at the same time: admission of the whole
-    // batch runs before any call's step does.
     soon(async {
         loop {
             let mut pending = Vec::new();
@@ -526,7 +504,6 @@ async fn both_calls_of_one_batch_ask_before_either_is_answered() {
     let _ = agent.close().await;
 }
 
-/// An approved read runs while its sibling of the same step still waits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_approved_concurrent_call_runs_while_its_sibling_still_waits() {
     let tools = Arc::new(Segmented::default());
@@ -557,8 +534,6 @@ async fn an_approved_concurrent_call_runs_while_its_sibling_still_waits() {
         .line("main")
         .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap();
-    // Answer only the later call, then require the earlier one to be pending
-    // and the later one to have run.
     let second = soon(async {
         loop {
             let mut pending = Vec::new();
@@ -605,16 +580,10 @@ async fn an_approved_concurrent_call_runs_while_its_sibling_still_waits() {
     let _ = agent.close().await;
 }
 
-/// A batch `[x0, x1, x2, x3]` where `x2` is denied during admission. Its
-/// step settles while `x0` still runs, and the settled-prefix rule must keep
-/// the calls after `x0` from starting early.
 struct DeniedStep {
-    /// Reaches while `x0` is inside the handler.
     entered: Arc<Notify>,
     returned: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    /// Calls that entered before the call they follow returned.
     early: Arc<std::sync::Mutex<Vec<String>>>,
-    /// Calls in the order they started.
     started: Arc<std::sync::Mutex<Vec<String>>>,
 }
 impl DeniedStep {
@@ -661,8 +630,6 @@ impl ToolDriver for DeniedStep {
             let returned = self.returned.clone();
             return Box::pin(async move {
                 entered.notify_one();
-                // Long enough that the later call's admission, including its
-                // denial, is finished well before `x0` returns.
                 for _ in 0..32 {
                     tokio::task::yield_now().await;
                 }
@@ -682,7 +649,6 @@ impl ToolDriver for DeniedStep {
     }
 }
 
-/// One request carrying `names` as one batch, then text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_denied_step_settles_first_without_starting_the_steps_after_it() {
     let tools = DeniedStep::new();
@@ -695,8 +661,6 @@ async fn a_denied_step_settles_first_without_starting_the_steps_after_it() {
         SessionConfig {
             tools: Some(vec!["x0".into(), "x1".into(), "x2".into(), "x3".into()]),
             permission_policy: PermissionPolicy {
-                // `x2` is unclassified, so it asks; the test denies it at
-                // admission, which settles its own step while `x0` runs.
                 preset: PermissionPreset::WorkspaceWrite,
                 allowed_tools: vec!["x0".into(), "x1".into(), "x3".into()],
                 ..Default::default()
@@ -711,14 +675,7 @@ async fn a_denied_step_settles_first_without_starting_the_steps_after_it() {
         .submit("go".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    // `x0` holds the batch. `x2` asks for approval and the test denies it, so
-    // its step settles while `x0` still runs; the calls after `x0` must wait.
-    // The denial is a fact only after Approval recorded it, so the test waits
-    // for that request and never for a timer.
     soon(tools.entered.notified()).await;
-    // `x2` asks for approval and is denied. Its step settles while `x0` still
-    // runs, because `x0` yields before returning, so a prefix rule that counts
-    // any settled step lets `x1` start early.
     let approval = session
         .line("main")
         .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())

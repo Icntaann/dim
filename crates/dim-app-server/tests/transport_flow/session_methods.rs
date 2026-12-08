@@ -4,8 +4,6 @@ use dim_agent_runtime::SessionLines;
 use dim_agent_types::InputMode;
 use rutis::host::CtxHost;
 
-/// Registers one Session namespace with the Session's method table and
-/// records what the table answered: "" when it took the registration.
 struct Claim {
     namespace: &'static str,
     answer: Arc<std::sync::Mutex<Option<String>>>,
@@ -65,10 +63,6 @@ impl rutis::host::DynPlugin for Claim {
     }
 }
 
-/// Methods contract A.1: a Session namespace that equals, contains or lies
-/// inside a built-in, or lies in a reserved root, is refused when it
-/// registers; one under `session` that does neither registers and serves.
-/// (Management precedence: `management.rs`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_namespace_registers_unless_it_overlaps_a_builtin() {
     for (namespace, refused) in [
@@ -119,9 +113,6 @@ async fn a_session_namespace_registers_unless_it_overlaps_a_builtin() {
     }
 }
 
-/// Methods contract A.1: a name a management namespace holds is management's
-/// even when its params name a Session, so `session.methods` does not list
-/// it from a Session namespace whose calls would never reach that namespace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_methods_does_not_list_a_name_management_holds() {
     use std::os::unix::fs::PermissionsExt;
@@ -212,26 +203,16 @@ async fn session_methods_does_not_list_a_name_management_holds() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Contributes the `notes` Session methods from outside App Server, as any
-/// plugin does: a child plugin registers the namespace with the Session's
-/// method table, and a test restarts the child to reload the provider alone.
-/// Rpc never names it.
 #[derive(Clone, Default)]
 struct Notes(Arc<NotesState>);
 #[derive(Default)]
 struct NotesState {
-    /// The provider of each Session, most recent last.
     views: std::sync::Mutex<Vec<rutis::host::FiberView>>,
-    /// Holds the next provider start until notified.
     hold: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
-    /// `notes.wait` started, and later settled after its token fired.
     entered: tokio::sync::Notify,
     settled: tokio::sync::Notify,
-    /// Releases a held `notes.stream`; then it reports whether its token
-    /// fired.
     release: tokio::sync::Notify,
     streamed: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
-    /// `notes.flood` sent all its progress.
     flooded: tokio::sync::Notify,
 }
 impl Notes {
@@ -243,13 +224,11 @@ impl Notes {
             }),
         );
     }
-    /// The next provider start waits until the returned gate is notified.
     fn hold_next(&self) -> Arc<tokio::sync::Notify> {
         let gate = Arc::new(tokio::sync::Notify::new());
         *self.0.hold.lock().unwrap() = Some(gate.clone());
         gate
     }
-    /// Restarts the provider of the most recently created Session.
     async fn restart(&self) {
         let view = self.0.views.lock().unwrap().last().cloned().unwrap();
         view.restart().await.unwrap();
@@ -372,9 +351,6 @@ fn app_error(reply: &Value) -> &str {
         .unwrap_or_default()
 }
 
-/// Methods contract A.1 and Appendix C: Rpc routes a name that names a
-/// Session through that Session, which answers from the namespaces
-/// registered in it; a name that names no Session is `unknown_method`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contributed_session_methods_dispatch_through_the_session_they_name() {
     let notes = Notes::default();
@@ -461,9 +437,6 @@ async fn contributed_session_methods_dispatch_through_the_session_they_name() {
         let reply = v2.rpc(method, json!({"sessionId": sid})).await;
         assert_eq!(app_error(&reply), "unknown_method", "{method}");
     }
-    // A Session recorded at an older version passes the version check from a
-    // newer connection, so the method dispatches through it. That is the
-    // direction a v2 connection could not reach before.
     let created = v2.rpc("session.create", create(json!([]))).await;
     let other = created["result"]["sessionId"].as_str().unwrap();
     let reply = client.rpc("notes.echo", json!({"sessionId": other})).await;
@@ -483,10 +456,6 @@ async fn contributed_session_methods_dispatch_through_the_session_they_name() {
     server.join().await.unwrap();
 }
 
-/// A reloading provider affects only its namespace: admitted `Report` calls
-/// are interrupted, and a withdrawn namespace is retryable until the next
-/// generation registers it again. Closing the Session
-/// interrupts its calls the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reloading_or_closed_session_namespace_answers_as_specified() {
     let notes = Notes::default();
@@ -554,8 +523,6 @@ async fn a_reloading_or_closed_session_namespace_answers_as_specified() {
     server.join().await.unwrap();
 }
 
-/// Rpc acquires the Session through the index, which restores one that is
-/// not loaded, before it dispatches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_method_restores_an_unloaded_session() {
     let directory = std::env::temp_dir().join(format!("dim-methods-{}", uuid::Uuid::new_v4()));
@@ -589,8 +556,6 @@ async fn a_session_method_restores_an_unloaded_session() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// Reads frames until the reply to `id`, returning the progress of `id`
-/// received before it.
 async fn progress_until_reply(client: &mut Client, id: u64) -> (Vec<Value>, Value) {
     let mut progress = vec![];
     loop {
@@ -607,10 +572,6 @@ async fn progress_until_reply(client: &mut Client, id: u64) -> (Vec<Value>, Valu
     }
 }
 
-/// Methods contract A.2 `progress`: a method that declares it sends progress
-/// on its call, which reaches the calling connection only and before the
-/// reply. Undeclared progress and progress after a disconnect are dropped,
-/// and a disconnect cancels nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_progress_reaches_only_the_caller_before_its_reply() {
     let notes = Notes::default();
@@ -677,10 +638,6 @@ async fn call_progress_reaches_only_the_caller_before_its_reply() {
     server.join().await.unwrap();
 }
 
-/// Methods contract A.2: progress is best effort. A caller that reads nothing
-/// while its call floods progress keeps its connection: the progress the
-/// connection cannot queue is dropped, what arrives keeps its order before the
-/// reply, and the reply arrives. A notice over the frame limit is dropped too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn progress_a_caller_cannot_take_is_dropped_and_its_reply_arrives() {
     let notes = Notes::default();
@@ -729,9 +686,6 @@ async fn progress_a_caller_cannot_take_is_dropped_and_its_reply_arrives() {
     server.join().await.unwrap();
 }
 
-/// Session access A.4: InputQueue serves `session.input.withdraw` through
-/// `sessionMethods`; an applied or unknown input is `notHeld` and nothing
-/// is written, and v3 history shows the command.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn input_withdraw_answers_through_the_session_and_writes_only_commands() {
     let (server, _) = launch_with(Arc::new(MockTools), ServerConfig::default(), |_| {}).await;

@@ -138,7 +138,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Diese Nachricht ist nicht mehr in der Warteschlange."
         }
         "Exported {format}: {path}" => "{format} exportiert: {path}",
-        // tui.rs
         "Enter output / interrupt member · x stop command · Esc close" => {
             "Enter Ausgabe/Mitglied unterbrechen · x Befehl stoppen · Esc schließen"
         }
@@ -503,7 +502,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Feedback or ideas? Join us on Discord:" => "Feedback oder Ideen? Komm zu uns auf Discord:",
         "To resume this session:" => "Diese Session fortsetzen:",
 
-        // commands.rs: descriptions
         "start a new session" => "neue Session starten",
         "show or set the reasoning effort" => "Denkaufwand anzeigen/setzen",
         "show or set the priority service tier (on|off)" => {
@@ -538,7 +536,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "open settings" => "Einstellungen öffnen",
         "exit" => "beenden",
 
-        // composer/palette.rs
         "Default for new sessions in {folder}: {model}" => {
             "Standardmodell für neue Sitzungen in {folder}: {model}"
         }
@@ -557,14 +554,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No matches" => "Keine Treffer",
         " (unavailable)" => " (nicht verfügbar)",
 
-        // composer/mod.rs
         "[Text: {preview} ({count} chars)]" => "[Text: {preview} ({count} Zeichen)]",
         "[... {count} lines]" => "[... {count} Zeilen]",
         "pasted text" => "eingefügter Text",
 
-        // list_panel.rs
-
-        // settings_panel.rs
         "on" => "an",
         "off" => "aus",
         "Interface" => "Oberfläche",
@@ -588,20 +581,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "↑↓ bewegen · Enter wählen · ←→/Space ändern · Esc schließen"
         }
 
-        // language_panel.rs
         "↑↓ preview · Enter save · Esc restore" => {
             "↑↓ Vorschau · Enter speichern · Esc wiederherstellen"
         }
         "System default ({locale})" => "Systemstandard ({locale})",
 
-        // theme_panel.rs
         "↑↓ preview · Enter apply · Esc cancel" => {
             "↑↓ Vorschau · Enter anwenden · Esc abbrechen"
         }
         "System" => "System",
         "Could not save the theme: {error}" => "Theme nicht gespeichert: {error}",
 
-        // sessions_panel.rs
         "Sessions" => "Sessions",
         "Recent sessions unavailable: {error}" => "Letzte Sessions nicht verfügbar: {error}",
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
@@ -627,7 +617,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count}h ago" => "vor {count} Std.",
         "{count}d ago" => "vor {count} T.",
 
-        // models_panel.rs
         "Select a model" => "Modell wählen",
         "Loading models..." => "Lade Modelle…",
         "No models available. Connect a provider first." => {
@@ -728,7 +717,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Subagent model policy: {error}" => "Subagent-Modellrichtlinie: {error}",
         "drawing diagram… {count} lines" => "zeichne Diagramm… {count} Zeilen",
-        // notify.rs
         "Task complete" => "Aufgabe erledigt",
         "Background task finished: {label}" => "Hintergrundaufgabe beendet: {label}",
         "Background task failed: {label}" => "Hintergrundaufgabe fehlgeschlagen: {label}",
@@ -745,7 +733,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Suggestions are paused in this session because offers went unused. Turn them off and on in /settings to resume." => {
             "Prompthinweise sind in dieser Sitzung pausiert, weil Vorschläge ungenutzt blieben. Zum Fortsetzen in /settings aus- und wieder einschalten."
         }
-        // keys.rs
         "show the key bindings" => "Tastenbelegung anzeigen",
         "check for a newer version" => "nach einer neueren Version suchen",
         "Application keys" => "Anwendungstasten",
