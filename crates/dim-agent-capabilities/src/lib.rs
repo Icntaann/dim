@@ -104,8 +104,6 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared(name_of::<execution_settings::ExecutionSettings>());
     register::<prompt_settings::PromptSettings>(catalog, None);
     catalog.register_shared(name_of::<prompt_settings::PromptSettings>());
-    register::<prompt_suggestion::PromptSuggestionSettings>(catalog, None);
-    catalog.register_shared(name_of::<prompt_suggestion::PromptSuggestionSettings>());
     register::<hooks::HookSourcesHost>(catalog, session);
     register::<hooks::HooksRuntime>(catalog, session);
     register::<input_queue::SubmitChecks>(catalog, session);

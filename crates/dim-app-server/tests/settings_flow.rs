@@ -914,8 +914,8 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
         tokio::pin!(update);
         tokio::select! { result = &mut update => panic!("unexpected {result:?}"), _ = tokio::time::sleep(Duration::from_millis(50)) => {} }
     }
-    lock.abort();
     views[1].dispose().await.unwrap();
+    lock.abort();
     assert!(matches!(
         dim_app_server::settings::replace_typed(
             &settings,
@@ -1959,11 +1959,31 @@ async fn client_settings_sources_root_write_only_hints_without_hiding() {
     assert_eq!(item["source"], "sealed", "{reply}");
     assert_eq!(item["writeOnly"], true, "{reply}");
     assert_eq!(item["userOnly"], json!([]), "{reply}");
-    let document = json!({"token": "t"});
-    let shown = document.clone();
-    let set: Vec<String> = Vec::new();
-    assert_eq!(shown, document);
-    assert!(set.is_empty(), "{set:?}");
+    let settings = root.get::<Settings>().unwrap();
+    settings
+        .replace_user(
+            ReplaceUser {
+                source: "sealed".into(),
+                scope: SettingsScope::User,
+                expected_revision: "missing".into(),
+                document: json!({"token": "t"}),
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .unwrap();
+    let view = settings
+        .agent_read(
+            ReadUser {
+                source: "sealed".into(),
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .unwrap();
+    assert_eq!(view.document, json!({"token": "t"}));
+    assert!(view.write_only.is_empty(), "{:?}", view.write_only);
     root.shutdown().await.unwrap();
     fs::remove_dir_all(home).unwrap();
 }
@@ -2375,6 +2395,132 @@ async fn client_settings_read_reports_settings_failed_on_damaged_file() {
             invalid_input.data.unwrap().app_error,
             "invalid_params",
             "native={native}"
+        );
+
+        root.shutdown().await.unwrap();
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
+/// Both file-backed and native SQLite profiles report damaged stored documents
+/// (whose `decode` fails with `DocumentShape` or `Document`) as storage errors
+/// on `replace_typed`, while still refusing invalid caller-submitted documents
+/// with their validation error.
+#[tokio::test]
+async fn typed_replace_reports_storage_error_on_damaged_document_in_file_and_native_profiles() {
+    #[derive(Clone, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct ValidatedDoc {
+        count: u32,
+    }
+    impl BusinessDocument for ValidatedDoc {
+        const NAMESPACE: &'static str = "validated";
+        const USER_FILE: &'static str = "validated.json";
+        fn decode(bytes: &[u8]) -> dim_app_server::settings::Result<Self> {
+            let doc: Self = serde_json::from_slice(bytes)
+                .map_err(|_| SettingsError::Document("bad validated json".into()))?;
+            doc.validate()?;
+            Ok(doc)
+        }
+        fn validate(&self) -> dim_app_server::settings::Result<()> {
+            if self.count == 0 {
+                return Err(SettingsError::Document("count must be positive".into()));
+            }
+            Ok(())
+        }
+    }
+
+    for native in [false, true] {
+        let home = home();
+        let root = Ctx::root().unwrap();
+        let mut views = vec![root.plugin(FileStoragePlugin::new(vec![home.clone()]))];
+        if native {
+            views.push(root.plugin(SqliteStoragePlugin::new(home.join("settings.sqlite"))));
+            views.push(root.plugin(native_settings_part(0, vec![])));
+        } else {
+            views.push(root.plugin(settings_part(0, vec![])));
+        }
+        views.push(root.plugin(owner("test.damaged-typed", |settings, ctx| {
+            dim_app_server::settings::register_typed::<dim_app_server::mcp::config::McpSettings>(
+                settings, ctx,
+            )?;
+            dim_app_server::settings::register_typed::<ValidatedDoc>(settings, ctx)?;
+            Ok(())
+        })));
+        let cancel = CancellationToken::new();
+        wait_active(&root, &views, Duration::from_secs(5), &cancel)
+            .await
+            .unwrap();
+        let settings = root.get::<Settings>().unwrap();
+
+        fs::write(home.join("mcp.json"), b"{}").unwrap();
+        let mcp_damaged = match dim_app_server::settings::replace_typed(
+            &settings,
+            SettingsScope::User,
+            "missing",
+            dim_app_server::mcp::config::McpSettings::default(),
+            &cancel,
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("native={native}: expected Storage for damaged mcp.json"),
+        };
+        assert!(
+            matches!(mcp_damaged, SettingsError::Storage(_)),
+            "native={native}: expected Storage for damaged mcp.json, got {mcp_damaged:?}"
+        );
+
+        let valid_mcp = dim_app_server::mcp::config::McpSettings::from_value(
+            json!({"mcpServers": {"ok": {"command": "echo"}}}),
+        )
+        .unwrap();
+        let entry = valid_mcp.get("ok").unwrap().clone();
+        let mut bad_mcp = dim_app_server::mcp::config::McpSettings::default();
+        bad_mcp.insert("", entry);
+        let mcp_invalid = match dim_app_server::settings::replace_typed(
+            &settings,
+            SettingsScope::User,
+            "missing",
+            bad_mcp,
+            &cancel,
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("native={native}: expected DocumentShape for invalid MCP doc"),
+        };
+        assert!(
+            matches!(mcp_invalid, SettingsError::DocumentShape { .. }),
+            "native={native}: expected DocumentShape for invalid submitted MCP doc, got {mcp_invalid:?}"
+        );
+
+        fs::write(home.join("validated.json"), br#"{"count": 0}"#).unwrap();
+        let doc_damaged = dim_app_server::settings::replace_typed(
+            &settings,
+            SettingsScope::User,
+            "missing",
+            ValidatedDoc { count: 1 },
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(doc_damaged, SettingsError::Storage(_)),
+            "native={native}: expected Storage for damaged validated.json, got {doc_damaged:?}"
+        );
+
+        let doc_invalid = dim_app_server::settings::replace_typed(
+            &settings,
+            SettingsScope::User,
+            "missing",
+            ValidatedDoc { count: 0 },
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(doc_invalid, SettingsError::Document(_)),
+            "native={native}: expected Document for invalid submitted ValidatedDoc, got {doc_invalid:?}"
         );
 
         root.shutdown().await.unwrap();

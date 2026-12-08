@@ -540,7 +540,7 @@ F2 left open whether to fold its methods into `settings.read/update`. They stay:
 | §4 rule 5 (batches) | No Timeline writes |
 | §4 rule 6 (context) | Nothing enters model context. A tool's view of settings is its owner's business |
 | §4 rule 7 (public interfaces only) | Owners use the `settings` service; clients use management methods, and read the declarations through `settings.sources`, never from a plugin package |
-| §4 rule 8 (infrastructure unchanged) | No change to Timeline, Dispatcher, event envelope, rutis, loader, Agent assembly or Session facade. Existing `HostDispatch`, `ServiceCatalog`, `managementMethods` and rutis events are used as they are |
+| §4 rule 8 (infrastructure unchanged) | No change to Timeline, Dispatcher, event envelope, rutis, loader, Agent assembly or Session facade. Existing `#[rutis::service]`, `ServiceCatalog`, `managementMethods` and rutis events are used as they are |
 | §4 rule 9 (only needed facts in Timeline) | No event is added; settings are not Timeline facts |
 | ADR 002 D1 (scope) | Settings is a process plugin; the sources outlive Sessions |
 | ADR 002 D2 (no wiring modules) | No new plugin. The service and methods live in Settings, the owner of the data |
@@ -626,11 +626,13 @@ Corrections made against the code (reflected in §4.3 and §4.5):
   can tell invalid params from a persisted failure; `reason()` reports the static message
   behind `Invalid` and `DocumentShape`, and `DocumentShape`'s `Display` stays byte for
   byte what `Document` printed.
-- The service reply envelope is the one of `sessions`.
+- Historically, S8b-1 used `sessions`'s `{ok, value}` reply envelope and a hand-written
+  `HostDispatch`; both have since been superseded by the `#[rutis::service(name = "settings")]`
+  data face and `SettingsFaceErrorThrown` (§4.2, §4.5).
 
-Acceptance (§11) covered by Rust flow tests, with the owner calling the `settings` service through
-its `HostDispatch`: items 1–5 and 9 in `settings_flow.rs`, and items 7–8 in
-`transport_flow/settings_methods.rs` on its paired-device and Web entry connections.
+Acceptance (§11) covered by Rust flow tests, originally written against S8b-1's `HostDispatch` and
+now exercised through the `settings` data face: items 1–5 and 9 in `settings_flow.rs`, and items
+7–8 in `transport_flow/settings_methods.rs` on its paired-device and Web entry connections.
 
 **Part 2 (S8b-2).** Implemented on C4's path:
 

@@ -1192,7 +1192,9 @@ pub struct ModelHost(pub Arc<dyn ModelDriver>);
 /// takes it in ([service faces §1](../../../docs/design/service-faces.md#1-规则)):
 /// it completes when the caller cancels the call, and the result the call
 /// produces after observing it stands.
-pub use dim_agent_runtime::{CancelledFn, call_until_cancelled, cancelled_on};
+pub use dim_agent_runtime::{
+    CancelledFn, call_until_cancelled, cancelled_on, read_until_cancelled,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

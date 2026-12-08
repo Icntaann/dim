@@ -325,100 +325,189 @@ fn the_port_errors_cross_as_code_and_message() {
 }
 
 #[tokio::test]
-async fn command_rule_reads_carry_the_callers_cancellation_to_the_owner() {
+async fn read_faces_obey_pre_cancel_non_cooperative_cancel_and_drop_cancel() {
     use dim_agent_capabilities::{
+        execution_settings::{ExecutionSettings, ExecutionSettingsRead, Switches},
         host::{HostFuture, cancelled_on},
         permission::{PermissionRules, PermissionRulesError, ReadCommandRules},
+        prompt_settings::{PromptSettings, PromptSettingsError, PromptSettingsRead},
+        prompt_suggestion::{
+            PromptSuggestionConfig, PromptSuggestionSettings, PromptSuggestionSettingsRead,
+        },
     };
     use dim_agent_types::CommandRule;
-    struct Rules(tokio::sync::mpsc::UnboundedSender<CancellationToken>);
-    impl ReadCommandRules for Rules {
-        fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
-            if cancel.is_cancelled() {
-                return Box::pin(async {
-                    Err(dim_agent_capabilities::host::HostError::Cancelled(
-                        "command rules read cancelled".into(),
-                    ))
-                });
-            }
-            self.0.send(cancel.clone()).unwrap();
-            Box::pin(async move {
-                cancel.cancelled().await;
-                Err(dim_agent_capabilities::host::HostError::Cancelled(
-                    "command rules read cancelled".into(),
-                ))
-            })
-        }
-    }
-    let (started, mut reads) = tokio::sync::mpsc::unbounded_channel();
-    let binding = Arc::new(PermissionRules::new(Arc::new(Rules(started))));
-    let caller = CancellationToken::new();
-    let owner = binding.clone();
-    let cancel = caller.clone();
-    let task = tokio::spawn(async move { owner.rules(cancelled_on(&cancel)).await });
-    let owner_cancel = tokio::time::timeout(std::time::Duration::from_secs(5), reads.recv())
-        .await
-        .expect("the command rules owner receives the read")
-        .unwrap();
-    assert!(!owner_cancel.is_cancelled());
-    caller.cancel();
-    assert!(matches!(
-        task.await.unwrap(),
-        Err(PermissionRulesError::Cancelled { .. })
-    ));
-    let cancelled = CancellationToken::new();
-    cancelled.cancel();
-    assert!(matches!(
-        binding.rules(cancelled_on(&cancelled)).await,
-        Err(PermissionRulesError::Cancelled { .. })
-    ));
-}
+    use std::time::Duration;
 
-#[tokio::test]
-async fn execution_settings_reads_carry_the_callers_cancellation_to_the_owner() {
-    use dim_agent_capabilities::execution_settings::{
-        ExecutionSettings, ExecutionSettingsRead, Switches,
-    };
-    struct SwitchesRead(tokio::sync::mpsc::UnboundedSender<CancellationToken>);
-    impl ExecutionSettingsRead for SwitchesRead {
-        fn read(
-            &self,
-            cancel: CancellationToken,
-        ) -> dim_agent_capabilities::host::HostFuture<'_, Switches> {
-            if cancel.is_cancelled() {
-                return Box::pin(async {
-                    Err(HostError::Cancelled("execution settings cancelled".into()))
-                });
-            }
-            self.0.send(cancel.clone()).unwrap();
-            Box::pin(async move {
-                cancel.cancelled().await;
-                Err(HostError::Cancelled("execution settings cancelled".into()))
+    struct Hung<T>(
+        tokio::sync::mpsc::UnboundedSender<CancellationToken>,
+        std::marker::PhantomData<T>,
+    );
+    impl<T> Hung<T> {
+        fn new(tx: tokio::sync::mpsc::UnboundedSender<CancellationToken>) -> Arc<Self> {
+            Arc::new(Self(tx, std::marker::PhantomData))
+        }
+        fn hang(&self, cancel: CancellationToken) -> HostFuture<'_, T> {
+            self.0.send(cancel).unwrap();
+            Box::pin(async {
+                std::future::pending::<()>().await;
+                unreachable!()
             })
         }
     }
-    let (started, mut reads) = tokio::sync::mpsc::unbounded_channel();
-    let binding = Arc::new(ExecutionSettings::new(Arc::new(SwitchesRead(started))));
-    let caller = CancellationToken::new();
-    let owner = binding.clone();
-    let cancel = caller.clone();
-    let task = tokio::spawn(async move { owner.read(cancelled_on(&cancel)).await });
-    let owner_cancel = tokio::time::timeout(std::time::Duration::from_secs(5), reads.recv())
-        .await
-        .expect("the execution settings owner receives the read")
-        .unwrap();
-    assert!(!owner_cancel.is_cancelled());
-    caller.cancel();
-    assert!(matches!(
-        task.await.unwrap(),
-        Err(ExecutionSettingsError::Cancelled { .. })
-    ));
-    let cancelled = CancellationToken::new();
-    cancelled.cancel();
-    assert!(matches!(
-        binding.read(cancelled_on(&cancelled)).await,
-        Err(ExecutionSettingsError::Cancelled { .. })
-    ));
+    impl ReadCommandRules for Hung<Vec<CommandRule>> {
+        fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
+            self.hang(cancel)
+        }
+    }
+    impl ExecutionSettingsRead for Hung<Switches> {
+        fn read(&self, cancel: CancellationToken) -> HostFuture<'_, Switches> {
+            self.hang(cancel)
+        }
+    }
+    impl PromptSettingsRead for Hung<Option<String>> {
+        fn base(&self, cancel: CancellationToken) -> HostFuture<'_, Option<String>> {
+            self.hang(cancel)
+        }
+        fn summary(&self, cancel: CancellationToken) -> HostFuture<'_, Option<String>> {
+            self.hang(cancel)
+        }
+        fn skills(&self, cancel: CancellationToken) -> HostFuture<'_, Option<String>> {
+            self.hang(cancel)
+        }
+    }
+    impl PromptSuggestionSettingsRead for Hung<PromptSuggestionConfig> {
+        fn read(&self, cancel: CancellationToken) -> HostFuture<'_, PromptSuggestionConfig> {
+            self.hang(cancel)
+        }
+    }
+
+    async fn check<T, E, F, Fut>(
+        label: &str,
+        reads: &mut tokio::sync::mpsc::UnboundedReceiver<CancellationToken>,
+        is_cancelled: fn(&Result<T, E>) -> bool,
+        invoke: F,
+    ) where
+        T: std::fmt::Debug + Send + 'static,
+        E: std::fmt::Debug + Send + 'static,
+        F: Fn(CancellationToken) -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>> + Send + 'static,
+    {
+        let precancelled = CancellationToken::new();
+        precancelled.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(1), invoke(precancelled))
+            .await
+            .unwrap_or_else(|_| panic!("{label}: pre-cancelled read hung"));
+        assert!(is_cancelled(&outcome), "{label}: {outcome:?}");
+        assert!(
+            reads.try_recv().is_err(),
+            "{label}: pre-cancelled read entered the owner"
+        );
+
+        let caller = CancellationToken::new();
+        let task = tokio::spawn(invoke(caller.clone()));
+        let owner_cancel = tokio::time::timeout(Duration::from_secs(1), reads.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{label}: owner did not start"))
+            .unwrap();
+        assert!(!owner_cancel.is_cancelled(), "{label}");
+        caller.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap_or_else(|_| panic!("{label}: cancelling non-cooperative owner hung"))
+            .unwrap();
+        assert!(is_cancelled(&outcome), "{label}: {outcome:?}");
+        assert!(
+            owner_cancel.is_cancelled(),
+            "{label}: owner token was not cancelled"
+        );
+
+        let caller = CancellationToken::new();
+        let mut inflight = Box::pin(invoke(caller));
+        tokio::select! {
+            _ = &mut inflight => panic!("{label}: hung owner unexpectedly returned"),
+            owner_cancel = reads.recv() => {
+                let owner_cancel = owner_cancel.unwrap();
+                assert!(!owner_cancel.is_cancelled(), "{label}");
+                drop(inflight);
+                assert!(
+                    owner_cancel.is_cancelled(),
+                    "{label}: dropping read future did not cancel owner token"
+                );
+            }
+        }
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rules = Arc::new(PermissionRules::new(Hung::new(tx)));
+    check(
+        "permissionRules.rules",
+        &mut rx,
+        |r| matches!(r, Err(PermissionRulesError::Cancelled { .. })),
+        |c| {
+            let rules = rules.clone();
+            async move { rules.rules(cancelled_on(&c)).await }
+        },
+    )
+    .await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let execution = Arc::new(ExecutionSettings::new(Hung::new(tx)));
+    check(
+        "executionSettings.read",
+        &mut rx,
+        |r| matches!(r, Err(ExecutionSettingsError::Cancelled { .. })),
+        |c| {
+            let execution = execution.clone();
+            async move { execution.read(cancelled_on(&c)).await }
+        },
+    )
+    .await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let prompt = Arc::new(PromptSettings::new(Hung::new(tx)));
+    check(
+        "promptSettings.base",
+        &mut rx,
+        |r| matches!(r, Err(PromptSettingsError::Cancelled { .. })),
+        |c| {
+            let prompt = prompt.clone();
+            async move { prompt.base(cancelled_on(&c)).await }
+        },
+    )
+    .await;
+    check(
+        "promptSettings.summary",
+        &mut rx,
+        |r| matches!(r, Err(PromptSettingsError::Cancelled { .. })),
+        |c| {
+            let prompt = prompt.clone();
+            async move { prompt.summary(cancelled_on(&c)).await }
+        },
+    )
+    .await;
+    check(
+        "promptSettings.skills",
+        &mut rx,
+        |r| matches!(r, Err(PromptSettingsError::Cancelled { .. })),
+        |c| {
+            let prompt = prompt.clone();
+            async move { prompt.skills(cancelled_on(&c)).await }
+        },
+    )
+    .await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let suggestion = Arc::new(PromptSuggestionSettings::new(Hung::new(tx)));
+    check(
+        "promptSuggestionSettings.read",
+        &mut rx,
+        |r| matches!(r, Err(PromptSuggestionSettingsError::Cancelled { .. })),
+        |c| {
+            let suggestion = suggestion.clone();
+            async move { suggestion.read(cancelled_on(&c)).await }
+        },
+    )
+    .await;
 }
 
 struct PromptRead {

@@ -1268,6 +1268,14 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 names,
             )?))
         })?);
+        dim_agent_runtime::names::register::<
+            dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettings,
+        >(builder.catalog_mut(), None);
+        builder
+            .catalog_mut()
+            .register_shared(dim_agent_runtime::names::name_of::<
+                dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettings,
+            >());
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(
                 prompt_suggestion_settings::PromptSuggestionSettingsPlugin::new(names)?,

@@ -14,7 +14,7 @@
 use crate::history::fold_output_parts;
 use crate::host::{
     CancelledFn, HostError, HostFuture, ModelChunk, ModelConnection, ModelHost, ModelStream,
-    ProviderConnectionResolver, ResolvedModelConnection, call_until_cancelled, cancelled_on,
+    ProviderConnectionResolver, ResolvedModelConnection, cancelled_on, read_until_cancelled,
 };
 use crate::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply,
@@ -117,11 +117,13 @@ impl PromptSuggestionSettings {
         &self,
         cancelled: CancelledFn,
     ) -> Result<PromptSuggestionConfig, PromptSuggestionSettingsError> {
-        let cancel = CancellationToken::new();
-        let _dropped = cancel.clone().drop_guard();
-        call_until_cancelled(cancelled, cancel.clone(), self.0.read(cancel))
-            .await
-            .map_err(PromptSuggestionSettingsError::from)
+        read_until_cancelled(
+            cancelled,
+            || HostError::Cancelled("prompt suggestion settings read cancelled".into()),
+            |cancel| self.0.read(cancel),
+        )
+        .await
+        .map_err(PromptSuggestionSettingsError::from)
     }
 }
 
@@ -521,6 +523,7 @@ impl DynPlugin for PromptSuggestionPlugin {
             self.model.erase(),
         ];
         deps.extend(self.resolver.iter().map(Key::erase));
+        deps.extend(self.settings.iter().map(Key::erase));
         deps
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -543,7 +546,7 @@ impl DynPlugin for PromptSuggestionPlugin {
                 None => None,
             };
             let settings = match &self.settings {
-                Some(key) => ctx.get_at(key),
+                Some(key) => Some(ctx.require_at(key)?),
                 None => None,
             };
             let part = Arc::new(Part {

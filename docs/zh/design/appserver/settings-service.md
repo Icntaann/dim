@@ -357,9 +357,8 @@ impl Settings {
   其余变体（包括 `Document`）返回 `None`，因为它们的文本是任意文本。客户端路径把 `Document`
   和 `DocumentShape` 都映射为参数无效。已持久化的文档违反 schema 时仍为 `Invalid`
   （`invalid_document` / `settings_failed`）。
-- `settings` 服务是 `host_key("settings")` 下的 `HostDispatch`，装配把 `settings`
-  登记到 `ServiceCatalog`，与现在的 `pluginFiles` 相同。回复使用 `sessions` 的
-  信封：`{ok: true, value}` 或 `{ok: false, error: {code, message}}`。
+- `settings` 服务是 `#[rutis::service(name = "settings")]` 数据面，在 `ServiceCatalog` 中
+  登记为共享服务。失败时抛出 `SettingsFaceErrorThrown`（`{code, message, data}`）。
 - `settings` 的 `ManagementMethods` 由 `SettingsMethods` 提供，它是依赖 Settings 的进程部分
   （模块 `settings_methods`），与 PermissionRules 拥有 `permission` 的方式相同。Settings 本身不能
   拥有命名空间：Rpc 经 Agents 依赖 Settings，而 Rpc 不得依赖管理方法所有者（方法契约 §3.2），
@@ -483,7 +482,7 @@ F2 留待决定是否把它的方法并入 `settings.read/update`。决定保留
 | §4 第 5 条（批次） | 没有 Timeline 写入 |
 | §4 第 6 条（上下文） | 不进入模型上下文。工具看到哪些设置由其所有者决定 |
 | §4 第 7 条（只经公开接口） | 所有者用 `settings` 服务；客户端用管理方法，且经 `settings.sources` 读声明，从不读插件包 |
-| §4 第 8 条（基础设施不变） | 不改 Timeline、Dispatcher、事件信封、rutis、loader、Agent 装配或 Session 门面。按现状使用现有的 `HostDispatch`、`ServiceCatalog`、`managementMethods` 和 rutis 事件 |
+| §4 第 8 条（基础设施不变） | 不改 Timeline、Dispatcher、事件信封、rutis、loader、Agent 装配或 Session 门面。按现状使用现有的 `#[rutis::service]`、`ServiceCatalog`、`managementMethods` 和 rutis 事件 |
 | §4 第 9 条（只有需要的事实进 Timeline） | 不新增事件；设置不是 Timeline 事实 |
 | ADR 002 D1（作用域） | Settings 是进程插件；来源的生命周期长于 Session |
 | ADR 002 D2（无接线模块） | 不新增插件。服务和方法放在数据的所有者 Settings 内 |
@@ -557,9 +556,10 @@ TypeScript 行）：
   `DocumentShape { reason, position }`，使客户端路径能区分参数无效与已持久化文档的失败；
   `reason()` 报告 `Invalid` 与 `DocumentShape` 背后的静态消息，`DocumentShape` 的 `Display`
   仍是 `Document` 打印的逐字节文本。
-- 服务回复的信封与 `sessions` 相同。
+- 历史上 S8b-1 曾使用 `sessions` 的 `{ok, value}` 回复信封和手写 `HostDispatch`；两者均已由
+  `#[rutis::service(name = "settings")]` 数据面和 `SettingsFaceErrorThrown` 取代（§4.2、§4.5）。
 
-§11 验收中由 Rust 流程测试覆盖的部分，所有者经 `settings` 服务的 `HostDispatch` 调用：第 1–5 条和第 9 条在
+§11 验收中由 Rust 流程测试覆盖的部分，最初经 S8b-1 的 `HostDispatch` 编写，现改经 `settings` 数据面调用：第 1–5 条和第 9 条在
 `settings_flow.rs`，第 7–8 条在 `transport_flow/settings_methods.rs`，即已配对设备连接与 Web 入口连接。
 
 **第 2 部分（S8b-2）。** 已在 C4 路径上实现：

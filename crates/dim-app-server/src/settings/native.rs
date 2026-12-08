@@ -103,8 +103,10 @@ impl SettingsEngine {
             .native_read(format.clone(), path, cancel)
             .await
             .map_err(|error| match error {
-                SettingsError::Invalid(reason) => {
-                    SettingsError::Storage(FileError::rejected("invalid", reason))
+                SettingsError::Invalid(_)
+                | SettingsError::Document(_)
+                | SettingsError::DocumentShape { .. } => {
+                    SettingsError::Storage(FileError::rejected("invalid", error.to_string()))
                 }
                 other => other,
             })?;

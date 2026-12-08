@@ -692,7 +692,7 @@ pub fn register_typed<D: BusinessDocument>(
     settings
         .0
         .register::<D>(ctx)
-        .map_err(|error| registration_failed(D::NAMESPACE, error.to_string()))
+        .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.to_string().into())))
 }
 
 /// [`Settings::register`] with the owner's rule beyond the schema, which runs
@@ -703,11 +703,10 @@ pub fn register_declared_checked(
     declaration: SourceDeclaration,
     check: DocumentCheck,
 ) -> rutis::Result<SourceId> {
-    let source = declaration.source.clone();
     settings
         .0
         .register_declared_checked(ctx, declaration, Some(check))
-        .map_err(|error| registration_failed(&source, error.to_string()))
+        .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.to_string().into())))
 }
 
 /// The owner's read of its own typed document, without a revision.
@@ -750,11 +749,6 @@ pub(crate) fn release_project(settings: &Settings, cwd: &Path) {
     settings.0.release_project(cwd);
 }
 
-fn registration_failed(source: &str, reason: String) -> rutis::Error {
-    rutis::Error::from(ErrorKind::PluginFailed(
-        format!("settings source {source}: {reason}").into(),
-    ))
-}
 fn validate_namespace(value: &str) -> Result<()> {
     if value.is_empty()
         || !value

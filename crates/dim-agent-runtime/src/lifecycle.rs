@@ -102,6 +102,41 @@ where
     }
 }
 
+/// Runs a read with a fresh [`CancellationToken`]. A pre-cancelled caller
+/// returns `on_cancel()` without invoking `read`; cancelling or dropping the
+/// call cancels the token and returns `on_cancel()` without waiting for a
+/// non-cooperative owner.
+pub async fn read_until_cancelled<'a, T, E, F>(
+    cancelled: CancelledFn,
+    on_cancel: impl FnOnce() -> E,
+    read: impl FnOnce(CancellationToken) -> F,
+) -> std::result::Result<T, E>
+where
+    F: Future<Output = std::result::Result<T, E>> + Send + 'a,
+{
+    let mut wait = cancelled();
+    let already_cancelled =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(wait.as_mut().poll(cx).is_ready())).await;
+    if already_cancelled {
+        return Err(on_cancel());
+    }
+    let cancel = CancellationToken::new();
+    let abandoned = cancel.clone().drop_guard();
+    let call = read(cancel.clone());
+    tokio::pin!(call);
+    tokio::select! {
+        biased;
+        _ = &mut wait => {
+            cancel.cancel();
+            Err(on_cancel())
+        }
+        result = &mut call => {
+            abandoned.disarm();
+            result
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct FaultReporter(Arc<Faults>);
 /// The fault this reporter holds. `report` takes `current` and then the

@@ -2,7 +2,7 @@
 //! the owner's JSON Schema, the `settings` face owners register and use, and
 //! the client's `settings.*` management methods.
 use super::*;
-use dim_agent_runtime::{CancelledFn, call_until_cancelled};
+use dim_agent_runtime::{CancelledFn, call_until_cancelled, read_until_cancelled};
 use serde_json::{Value, json};
 
 /// A JSON Schema source an owner registers (§3.1).
@@ -405,17 +405,19 @@ impl Settings {
         request: ReadSettings,
         cancelled: CancelledFn,
     ) -> std::result::Result<Value, SettingsFaceError> {
-        let cancel = CancellationToken::new();
-        let _cancel = cancel.clone().drop_guard();
-        call_until_cancelled(cancelled, cancel.clone(), async {
-            self.0.check_open(&cancel)?;
-            let (declared, path) = self.0.declared_of(&request.source, request.scope)?;
-            let snapshot = self
-                .0
-                .read_source(declared, path, request.scope, &cancel)
-                .await?;
-            Ok(snapshot.document)
-        })
+        read_until_cancelled(
+            cancelled,
+            || SettingsFaceError::Cancelled,
+            |cancel| async move {
+                self.0.check_open(&cancel)?;
+                let (declared, path) = self.0.declared_of(&request.source, request.scope)?;
+                let snapshot = self
+                    .0
+                    .read_source(declared, path, request.scope, &cancel)
+                    .await?;
+                Ok(snapshot.document)
+            },
+        )
         .await
     }
 
@@ -453,14 +455,16 @@ impl Settings {
         request: ReadUser,
         cancelled: CancelledFn,
     ) -> std::result::Result<SettingsSnapshot<Value>, SettingsFaceError> {
-        let cancel = CancellationToken::new();
-        let _cancel = cancel.clone().drop_guard();
-        call_until_cancelled(cancelled, cancel.clone(), async {
-            Ok(self
-                .0
-                .read_user(&request.source, request.scope, &cancel)
-                .await?)
-        })
+        read_until_cancelled(
+            cancelled,
+            || SettingsFaceError::Cancelled,
+            |cancel| async move {
+                Ok(self
+                    .0
+                    .read_user(&request.source, request.scope, &cancel)
+                    .await?)
+            },
+        )
         .await
     }
 
@@ -494,14 +498,16 @@ impl Settings {
         request: ReadUser,
         cancelled: CancelledFn,
     ) -> std::result::Result<AgentDocument, SettingsFaceError> {
-        let cancel = CancellationToken::new();
-        let _cancel = cancel.clone().drop_guard();
-        call_until_cancelled(cancelled, cancel.clone(), async {
-            Ok(self
-                .0
-                .agent_read(&request.source, request.scope, &cancel)
-                .await?)
-        })
+        read_until_cancelled(
+            cancelled,
+            || SettingsFaceError::Cancelled,
+            |cancel| async move {
+                Ok(self
+                    .0
+                    .agent_read(&request.source, request.scope, &cancel)
+                    .await?)
+            },
+        )
         .await
     }
 

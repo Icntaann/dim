@@ -13,7 +13,7 @@
 //! [`Permission::decide`] evaluates current policy without asking advisors.
 use crate::{
     file_access::FileAccessFacts,
-    host::{CancelledFn, HostError, HostFuture, call_until_cancelled},
+    host::{CancelledFn, HostError, HostFuture, call_until_cancelled, read_until_cancelled},
     host_platform::HostPlatform,
     mcp_names::LegacyAlias,
     tool_binding::ToolBinding,
@@ -175,11 +175,13 @@ impl PermissionRules {
         &self,
         cancelled: CancelledFn,
     ) -> std::result::Result<PermissionRulesReply, PermissionRulesError> {
-        let cancel = CancellationToken::new();
-        let _dropped = cancel.clone().drop_guard();
-        let rules = call_until_cancelled(cancelled, cancel.clone(), self.0.rules(cancel))
-            .await
-            .map_err(PermissionRulesError::from)?;
+        let rules = read_until_cancelled(
+            cancelled,
+            || HostError::Cancelled("command rules read cancelled".into()),
+            |cancel| self.0.rules(cancel),
+        )
+        .await
+        .map_err(PermissionRulesError::from)?;
         Ok(PermissionRulesReply { rules })
     }
 }

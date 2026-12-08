@@ -2,7 +2,7 @@
 //! Settings source owned by the App Server, which serves it as
 //! `executionSettings`; this module holds the value and the `executionSettings`
 //! data face, and has no settings or file dependency.
-use crate::host::{CancelledFn, HostError, HostFuture, call_until_cancelled};
+use crate::host::{CancelledFn, HostError, HostFuture, read_until_cancelled};
 use dim_agent_runtime::PublicService;
 use rutis::host::BoxFuture;
 use std::sync::Arc;
@@ -109,10 +109,12 @@ impl ExecutionSettings {
         &self,
         cancelled: CancelledFn,
     ) -> std::result::Result<Switches, ExecutionSettingsError> {
-        let cancel = CancellationToken::new();
-        let _dropped = cancel.clone().drop_guard();
-        call_until_cancelled(cancelled, cancel.clone(), self.0.read(cancel))
-            .await
-            .map_err(ExecutionSettingsError::from)
+        read_until_cancelled(
+            cancelled,
+            || HostError::Cancelled("execution settings read cancelled".into()),
+            |cancel| self.0.read(cancel),
+        )
+        .await
+        .map_err(ExecutionSettingsError::from)
     }
 }

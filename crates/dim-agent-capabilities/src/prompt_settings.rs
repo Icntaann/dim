@@ -1,7 +1,7 @@
 //! User overrides of built-in model-facing prompt texts (`prompts` Settings
 //! source). The App Server owns the document and serves this `promptSettings`
 //! data face; capabilities read only their own text through it.
-use crate::host::{CancelledFn, HostError, HostFuture, call_until_cancelled};
+use crate::host::{CancelledFn, HostError, HostFuture, read_until_cancelled};
 use dim_agent_runtime::PublicService;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -94,11 +94,13 @@ impl PromptSettings {
         &self,
         cancelled: CancelledFn,
     ) -> std::result::Result<PromptText, PromptSettingsError> {
-        let cancel = CancellationToken::new();
-        let _dropped = cancel.clone().drop_guard();
-        let text = call_until_cancelled(cancelled, cancel.clone(), self.0.base(cancel))
-            .await
-            .map_err(PromptSettingsError::from)?;
+        let text = read_until_cancelled(
+            cancelled,
+            || HostError::Cancelled("prompt settings read cancelled".into()),
+            |cancel| self.0.base(cancel),
+        )
+        .await
+        .map_err(PromptSettingsError::from)?;
         Ok(PromptText { text })
     }
 
@@ -107,11 +109,13 @@ impl PromptSettings {
         &self,
         cancelled: CancelledFn,
     ) -> std::result::Result<PromptText, PromptSettingsError> {
-        let cancel = CancellationToken::new();
-        let _dropped = cancel.clone().drop_guard();
-        let text = call_until_cancelled(cancelled, cancel.clone(), self.0.summary(cancel))
-            .await
-            .map_err(PromptSettingsError::from)?;
+        let text = read_until_cancelled(
+            cancelled,
+            || HostError::Cancelled("prompt settings read cancelled".into()),
+            |cancel| self.0.summary(cancel),
+        )
+        .await
+        .map_err(PromptSettingsError::from)?;
         Ok(PromptText { text })
     }
 
@@ -120,11 +124,13 @@ impl PromptSettings {
         &self,
         cancelled: CancelledFn,
     ) -> std::result::Result<PromptText, PromptSettingsError> {
-        let cancel = CancellationToken::new();
-        let _dropped = cancel.clone().drop_guard();
-        let text = call_until_cancelled(cancelled, cancel.clone(), self.0.skills(cancel))
-            .await
-            .map_err(PromptSettingsError::from)?;
+        let text = read_until_cancelled(
+            cancelled,
+            || HostError::Cancelled("prompt settings read cancelled".into()),
+            |cancel| self.0.skills(cancel),
+        )
+        .await
+        .map_err(PromptSettingsError::from)?;
         Ok(PromptText { text })
     }
 }
