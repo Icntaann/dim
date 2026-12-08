@@ -206,7 +206,7 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
       const Icon = "prompt" in task ? Bot : Terminal
       return <li key={`${"prompt" in task}:${task.branchId}:${task.id}`}>
         <button className="rw-delegation-row" type="button" onClick={() => setPanel({ area, task })}>
-          <Icon size={15} aria-hidden="true" /><span>{task.title || text.task}{task.line && <small>{task.line}</small>}</span>
+          <Icon size={15} aria-hidden="true" /><span title={area === "history" ? task.title || text.task : undefined}>{task.title || text.task}{task.line && <small>{task.line}</small>}</span>
           <small data-live={isLive(task) || undefined}>{text[task.state]}</small><ChevronRight size={14} aria-hidden="true" />
         </button>
       </li>

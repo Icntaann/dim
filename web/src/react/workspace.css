@@ -1113,16 +1113,6 @@ a.rw-centered-line:is(:hover, :focus-visible) span { text-decoration: underline;
 .rw-parent-session { margin-inline-end: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--primary-ink); font-size: .85rem; }
 .rw-parent-session:hover { text-decoration: underline; }
 
-.rw-session[data-details="true"] { --rw-details-width: clamp(14rem, 21vw, 18rem); }
-.rw-session[data-details="true"] > .rw-conversation { margin-inline-end: calc(var(--rw-details-width) + .75rem); }
-.rw-session-details-toggle {
-  position: absolute;
-  z-index: 4;
-  inset-block-start: .35rem;
-  inset-inline-end: .75rem;
-}
-.rw-session-details-toggle[aria-expanded="true"] { background: var(--rw-wash); }
-.rw-session:has(> .rw-session-details-toggle[aria-expanded="false"]) .rw-session-heading { padding-inline-end: 3rem; }
 .rw-session-details, .rw-session-details-sheet {
   min-height: 0;
   min-width: 0;
@@ -1133,10 +1123,10 @@ a.rw-centered-line:is(:hover, :focus-visible) span { text-decoration: underline;
 .rw-session-details {
   position: absolute;
   z-index: 4;
-  inset-block-start: 2.85rem;
+  inset-block-start: .75rem;
   inset-inline-end: .75rem;
-  width: var(--rw-details-width);
-  max-height: calc(100% - 3.6rem);
+  width: clamp(14rem, calc((100% - var(--rw-column)) / 2 - 1rem), 18rem);
+  max-height: calc(100% - 1.5rem);
   padding: .4rem .55rem;
   border: 1px solid var(--rw-line);
   border-radius: 1rem;
@@ -1191,6 +1181,9 @@ a.rw-centered-line:is(:hover, :focus-visible) span { text-decoration: underline;
 .rw-delegation-row :is(svg, small) { color: var(--rw-muted); }
 .rw-delegation-row small { display: block; }
 .rw-delegation-row small[data-live] { color: var(--primary-ink); }
+.rw-details-section .rw-delegation-row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rw-details-section .rw-delegation-row > span small { display: inline; margin-inline-start: .35rem; }
+.rw-details-section .rw-delegation-row > small { white-space: nowrap; }
 .rw-dock-chip[aria-expanded="true"] .rw-dock-chip-caret > svg { transform: rotate(180deg); }
 .rw-task-reference { display: inline; color: var(--primary-ink); text-align: start; text-decoration: underline; text-underline-offset: .2em; overflow-wrap: anywhere; }
 .rw-task-reference > svg { display: inline; vertical-align: -.16em; margin-inline-start: .15em; }

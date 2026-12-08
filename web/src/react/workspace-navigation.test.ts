@@ -807,7 +807,6 @@ test("live work has its own chips, then settles into history while reminders sta
   try {
     await withSettings(`/chat/${id}`, async host => {
       const panel = (label: string) => document.querySelector<HTMLElement>(`[role="dialog"][aria-label="${label}"]`)
-      const toggle = host.querySelector<HTMLButtonElement>('button[aria-label="Session details"]')!
       const details = () => host.querySelector<HTMLElement>('aside[aria-label="Session details"]')
       const shortcuts = () => details()!.querySelectorAll<HTMLElement>("section")[0]!
       const delegationHistory = () => [...details()!.querySelectorAll<HTMLElement>("section")].find(
@@ -818,6 +817,7 @@ test("live work has its own chips, then settles into history while reminders sta
       await waitForInventory(2)
       const dock = () => host.querySelector<HTMLElement>(".rw-composer-chips")!
       expect(dock().textContent).toBe("Subagents1Background tasks1Scheduled reminders1")
+      expect(host.querySelector('button[aria-label="Session details"]')).toBeNull()
       expect(shortcuts().querySelector("h2")?.textContent).toBe("Branches")
       expect(shortcuts().querySelector('[aria-current="page"]')?.textContent).toBe("Root branch")
       expect(shortcuts().textContent).not.toContain("Archived branch")
@@ -828,9 +828,6 @@ test("live work has its own chips, then settles into history while reminders sta
       await press(shortcuts(), "Root branch")
       expect(location.search).toBe("?branch=main")
       expect(delegationHistory().textContent).toContain("No recent delegations.")
-      await act(async () => toggle.click())
-      expect(toggle.getAttribute("aria-expanded")).toBe("false")
-      expect(details()).toBeNull()
       await press(dock(), "Background tasks1")
       const task = [...panel("Background tasks")!.querySelectorAll("button")].find(button => button.textContent === "Check importsReview branchRunning")
       expect(task).toBeDefined()
@@ -840,7 +837,7 @@ test("live work has its own chips, then settles into history while reminders sta
       await act(async () => { chat.views[id] = { ...session, delegationRevision: 1 } })
       await waitForInventory(4)
       expect(dock().textContent).toBe("Subagents1Scheduled reminders1")
-      expect(toggle.getAttribute("aria-expanded")).toBe("true")
+      expect(details()).not.toBeNull()
       expect(panel("Delegation history")).toBeNull()
       expect(delegationHistory().textContent).toContain("Import check failed")
       await press(delegationHistory(), "Back")

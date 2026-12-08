@@ -45,7 +45,6 @@ const readSidebarCollapsed = () => ui.sidebarCollapsed
 const readExtensionSelection = () => ui.detailOpen ? ui.extension : undefined
 const readDetailWidth = () => ui.detailWidth
 const readHiddenBranches = () => archive.hiddenBranches
-const compactDetailsQuery = "(max-width: 959px)"
 
 const settingsPages = [
   { id: "account", en: "Account", zh: "账户" },
@@ -617,23 +616,26 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   const delegations = useDelegations({ sessionId: id, session: view, active: active && view?.status !== "closed", connected, openMember, openSettings })
   const hiddenBranches = useStoreValue(readHiddenBranches)
   const branchHeading = useId()
-  const detailsId = useId()
-  const [cardOpen, setCardOpen] = useState(true)
+  const sessionPane = useRef<HTMLDivElement>(null)
   const [sheet, setSheet] = useState(false)
-  const [compactDetails, setCompactDetails] = useState(() => matchMedia(compactDetailsQuery).matches)
+  const [compactDetails, setCompactDetails] = useState(false)
   const historySelected = delegations.historyTask !== undefined
   useEffect(() => {
-    const media = matchMedia(compactDetailsQuery)
-    const update = () => setCompactDetails(media.matches)
-    media.addEventListener("change", update)
-    return () => media.removeEventListener("change", update)
+    const pane = sessionPane.current!
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(([entry]) => {
+      if (!entry) return
+      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize)
+      setCompactDetails(entry.contentRect.width < 79 * rem)
+    })
+    observer.observe(pane)
+    return () => observer.disconnect()
   }, [])
   useEffect(() => {
     if (!active || !compactDetails) setSheet(false)
     if (active && historySelected) {
       ui.closeDetail()
       if (compactDetails) setSheet(true)
-      else setCardOpen(true)
     }
   }, [active, historySelected, compactDetails])
 
@@ -642,13 +644,13 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   const hasBranches = visibleLines.some(({ id }) => id !== ROOT_BRANCH_ID)
   const hasDetails = hasBranches || delegations.history !== undefined
   const showDetails = hasDetails && !showExtension
-  const showCard = showDetails && !compactDetails && cardOpen
   const detailsLabel = text("Session details", "会话详情")
   const details = <>
     {hasBranches && !historySelected && <section className="rw-details-section" aria-labelledby={branchHeading}>
       <h2 id={branchHeading}>{text("Branches", "分支")}</h2>
       <ul>{visibleLines.map((line) => <li key={line.id}>
         <button type="button" className="rw-branch-shortcut" aria-current={line.id === center ? "page" : undefined}
+          title={line.id === ROOT_BRANCH_ID ? translate("lines.rootBranch") : line.purpose || translate("lines.untitledBranch")}
           disabled={line.state.kind === "creation-failed"} onClick={() => { setSheet(false); openBranch(line.id) }}>
           <GitBranch size={15} aria-hidden="true" />
           <span>{line.id === ROOT_BRANCH_ID ? translate("lines.rootBranch") : line.purpose || translate("lines.untitledBranch")}</span>
@@ -658,17 +660,11 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
     </section>}
     {delegations.history}
   </>
-  return <div className="rw-session" data-active={active} data-extension={showExtension}
-    data-details={showCard} inert={!active}
+  return <div ref={sessionPane} className="rw-session" data-active={active} data-extension={showExtension} inert={!active}
     style={showExtension ? { "--rw-extension-width": `${width}px` } as CSSProperties : undefined}>
     {view !== undefined && view.status !== "closed"
       ? <>
-          {!compactDetails && showDetails && <Button className="rw-session-details-toggle" size="sm" variant="tertiary" isIconOnly
-            aria-label={detailsLabel} aria-expanded={cardOpen} aria-controls={showCard ? detailsId : undefined} onPress={() => {
-              setCardOpen(!cardOpen)
-              if (cardOpen) delegations.closeHistoryTask()
-            }}><PanelRight size={16} aria-hidden="true" /></Button>}
-          {showCard && <aside id={detailsId} className="rw-session-details" aria-label={detailsLabel}>{details}</aside>}
+          {showDetails && !compactDetails && <aside className="rw-session-details" aria-label={detailsLabel}>{details}</aside>}
           <div className="rw-conversation">
             <header className="rw-session-heading">
               {centerName && (parentBranch != null ? <a className="rw-centered-line" href={sessionPath(id, parentBranch)}

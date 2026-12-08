@@ -124,7 +124,7 @@ Compatibility: the bare `/ws` keeps today's rules (`hello` and `daemon.ping` onl
 
 ## 3. CLI
 
-`dimcode web [--port N] [--no-open]` connects to (or spawns) the daemon, calls `web.open`, prints where the workspace is in the welcome panel's box and opens the sign-in URL with `browser::open`. With `--no-open`, `DIMCODE_OAUTH_MANUAL=1` or no browser, it prints the full sign-in URL under the box instead; it is the local user's own terminal. It then stays in the foreground holding the entry until Ctrl+C or SIGTERM; its exit removes that holder and closes the entry only when the daemon switch is also off (§2.1). If the daemon stops first, it reports that and exits. Piped output is plain lines. `dimcode web --off` clears the daemon switch and exits; it does not disconnect a foreground holder.
+`dimcode web [--port N] [--no-open]` connects to (or spawns) the daemon, calls `web.open`, prints where the workspace is in the welcome panel's box and opens the sign-in URL with `browser::open`. Both links point to `/chat/new`, the Home page, so the command does not select or resume a Session. With `--no-open`, `DIMCODE_OAUTH_MANUAL=1` or no browser, it prints the full sign-in URL under the box instead; it is the local user's own terminal. It then stays in the foreground holding the entry until Ctrl+C or SIGTERM; its exit removes that holder and closes the entry only when the daemon switch is also off (§2.1). If the daemon stops first, it reports that and exits. Piped output is plain lines. `dimcode web --off` clears the daemon switch and exits; it does not disconnect a foreground holder.
 
 `/web` in the TUI toggles the daemon switch and stays in the terminal. The command menu describes this as turning the Web interface on or off. Enabling the entry opens the browser and reports its URL without the sign-in fragment; when no browser took the sign-in link, it prints that full link instead. The Session keeps running. `/web` again turns the switch off, leaving the entry open if `dimcode web` is still holding it. This works in the daemon-owned leaf because the TUI is not the holder and does not hand the terminal to another process.
 
@@ -136,8 +136,7 @@ Compatibility: the bare `/ws` keeps today's rules (`hello` and `daemon.ping` onl
 │ ██████╔╝██║██║╚██╔╝██║                                       │
 │ ╚═════╝ ╚═╝╚═╝ ╚═╝ ╚═╝                                       │
 │                                                              │
-│ Web     http://127.0.0.1:43201/chat/<sessionId>              │
-│ Resume  dimcode --resume <sessionId>                         │
+│ Web     http://127.0.0.1:43201/chat/new                      │
 │                                                              │
 │ Press Ctrl+C to stop the Web workspace.                      │
 ╰──────────────────────────────────────────────────────────────╯
@@ -236,11 +235,14 @@ Keep the sidebar tree for branches only. Split live work from history in the
 conversation. Like PinaCode's thread details, use a floating card near the
 upper-right corner with compact, directly clickable rows under muted headings.
 The card has inset edges and fits its contents up to the available height.
-The details button toggles the whole card; when closed, the chat takes back
-the space beside it. The card is not a full-height sidebar.
+When the space beside the centered transcript can fit the card, the card stays
+visible there without shifting the transcript or adding a sidebar column. Only
+when there is too little space does the details button open a sheet instead.
+Shortcut titles in the card and sheet stay on one line; long titles truncate
+without pushing the status or navigation icon out of view.
 
 ```text
-Session title bar                                     [Details]
+Session title bar
 Transcript                            ╭─────────────────────────╮
   Started [Review cache]              │ Branches                │
                                       │   [Root branch       →] │
