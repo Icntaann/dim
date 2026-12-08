@@ -375,5 +375,5 @@ session_content_roots(conn, session_id, branch_cut?)
 
 （注：双后端物理格式独立演进、`TextCandidate` 维持公开超集合同以及统一可达性下 `CANDIDATE_KINDS` 覆盖新增顶层内容种类已确认，不再列为待决项。）
 
-1. **模型 2 整数代理键（§9）**：在模型 2 离线重写中，是否仍不引入 `sessions(sid)` / `branches(bid)` / `kinds(kind#)` 整数代理键（保持 15+ 张业务表的 `TEXT` 外键简洁），待二进制 UUID/哈希 + 热列落地后视剩余体积再定？
-2. **模型 2 关联列紧凑编码（§4.2）**：`request_id`/`turn_id`/`input_id`/`submission_id` 列采用 1 字节标签编码（`0x01 || 16B UUID` / `0x00 || raw UTF-8`）还是直接存原样 UTF-8 `BLOB`（更简单，但索引宽约 20 B）？
+1. **模型 2 整数代理键（§9）**：在模型 2 离线重写中，是否仍不引入 `sessions(sid)` / `branches(bid)` / `kinds(kind#)` 整数代理键（保持 15+ 张业务表的 `TEXT` 外键简洁），待二进制 UUID/哈希 + 热列落地后视剩余体积再定？（当前 v62 实现提案按“不引入整数代理键”编写，待维护者在实现 PR 中确认。）
+2. **模型 2 关联列紧凑编码（§4.2）**：`request_id`/`turn_id`/`input_id`/`submission_id` 列采用 1 字节标签编码（`0x01 || 16B UUID` / `0x00 || raw UTF-8`）还是直接存原样 UTF-8 `BLOB`（更简单，但索引宽约 20 B）？（当前 v62 实现提案采用 1 字节标签编码，待维护者在实现 PR 中确认。）

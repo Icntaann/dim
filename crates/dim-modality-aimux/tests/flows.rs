@@ -735,13 +735,17 @@ async fn a_restart_interrupts_a_blocking_task() {
     )
     .await;
     wait_state(&mut client, &task_id, &["running"]).await;
+    // `running` is written before the adapter's blocking call starts (A.6
+    // Start), so this unload can land in the submit phase. A.6 Unload still
+    // owns the terminal fact: every provider task without a handle is
+    // `interrupted`, whatever a service withdrawn during the unload answers.
     server.shutdown();
     server.join().await.unwrap();
 
     let restarted = start_in(home.clone()).await;
     let mut client = Client::new(&restarted).await;
     let task = status(&mut client, &task_id).await;
-    assert_eq!(state_of(&task), "interrupted");
+    assert_eq!(state_of(&task), "interrupted", "{task}");
 
     restarted.shutdown();
     restarted.join().await.unwrap();

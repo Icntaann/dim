@@ -1336,8 +1336,8 @@ fn commit_winner_when_copy_writes(connection: &Connection, into: &str, fork: &st
                      VALUES ('{winner}', 1, 'winner-preview', '/winner');
                  INSERT OR IGNORE INTO session_metadata (session_id, revision, title, title_source)
                      VALUES ('{winner}', 1, 'winner-title', 'manual');
-                 INSERT OR IGNORE INTO timeline_events (session_id, branch_id, sequence, last_sequence, kind, body, event_id)
-                     VALUES ('{winner}', 'main', 99, 99, 'winner-kind', '{{\"winner\":true}}', 'winner-marker');
+                 INSERT OR IGNORE INTO timeline_events (session_id, branch_id, sequence, last_sequence, batch_end, kind, body, uuid_id, event_id)
+                     VALUES ('{winner}', 'main', 99, 99, 99, 'winner-kind', '{{\"winner\":true}}', 0, CAST('winner-marker' AS BLOB));
              END;"
         ))
         .unwrap();

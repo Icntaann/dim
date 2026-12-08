@@ -10,13 +10,13 @@ Issue: [#1320](https://github.com/arcships/dim/issues/1320)。
 | 请求 | 已有代码/索引 | 决定 |
 | --- | --- | --- |
 | kind+位置Last、新源后缀 | timeline_events_by_kind(session,branch,kind,sequence,event_id) | 复用；多kind分别seek，不扫大OR范围 |
-| 已知input_id的applied/withdraw | timeline_events_inputs的JSON表达式索引 | 复用，SQL必须约束kind、input_id及位置；不是只用kind前缀 |
-| request_id输出控制 | timeline_events_requests | 复用request表达式及位置范围；最后content后只读剩余delta |
+| 已知input_id的applied/withdraw | `timeline_events_inputs`（v62 起为 `input_id` 标签 BLOB 热列索引，替换原 JSON 表达式索引） | 复用，SQL必须约束kind、input_id及位置；不是只用kind前缀 |
+| request_id输出控制 | `timeline_events_requests`（v62 起为 `request_id` 标签 BLOB 热列索引） | 复用request热列及位置范围；最后content后只读剩余delta |
 | 当前普通输入 | members.rs的input/v1，handover缺失组 | 复用；不加mode/user等残余筛选破坏匹配 |
 | 当前handover | Presence分组当前只登记缺失值；matcher也只支持缺失 | v40补存在组与Present匹配；不能从全部input反关联后筛选 |
-| 指定turn的start/end | 当前只有kind位置索引，turn_id是残余JSON条件 | v40增加turn_id表达式键；没有该键时Last仍可能查完该kind |
-| 指定完整task scope的started/ended | 当前无scope复合键 | v40增加scope.kind/timeline/id/status表达式键；不能按context/scope全历史分组 |
-| Usage累计值在源位置前的最后结果 | 原kind索引排序的是提交位置，source_through为残余条件 | v40增加epoch+current.at.branch+current.at.sequence表达式键；Field排序直接使用数值键 |
+| 指定turn的start/end | 当前只有kind位置索引，turn_id是残余JSON条件 | v40增加turn_id键（v62 起为 `turn_id` 标签 BLOB 热列索引 `timeline_events_turns`）；没有该键时Last仍可能查完该kind |
+| 指定完整task scope的started/ended | 当前无scope复合键 | v40增加scope.kind/timeline/id/status键（v62 起为 `scope_kind`/`scope_timeline`/`scope_id`/`scope_status` 热列索引 `timeline_events_scopes`）；不能按context/scope全历史分组 |
+| Usage累计值在源位置前的最后结果 | 原kind索引排序的是提交位置，source_through为残余条件 | v40增加epoch+current.at.branch+current.at.sequence键（v62 起为 `epoch`/`source_branch`/`source_sequence` 热列索引 `timeline_events_source_positions`）；Field排序直接使用数值列 |
 | Prompt原changes下标 | 现有Fields可表达；大内联JSON仍解析整数组 | 保留已选v39数组locator编码，按事件ID+下标寻址 |
 
 这些是新增索引和执行匹配，不是新增查询API。当前QuerySpec.rows分支不属于需求，不能顺带保留。成员定位固定单个分支段和through，支持from下界、发布中尾部、组合关系OR及pick First/Last。附加残余筛选只检查当前成员，不能先截断再筛选；终态复合键必须完整匹配。group/聚合不声明自动使用成员根。Exists/Count不在该快路，不能宣传自动复用成员根。
@@ -27,41 +27,41 @@ Issue: [#1320](https://github.com/arcships/dim/issues/1320)。
 
 InputQueue当前集合按member_roots主键固定through定位根，再按节点主键取得当前K项。普通组与handover组分别查，不给查询追加mode过滤。每页当前ID的applied/withdraw合并为一个按kind/input_id分组的查询；SQL对本页每个ID使用输入键seek；缺失即结束，不扫描其它input_id。模式默认的user存在性也是ID驱动；可能解析该选中内联记录，计入字节，不能称为零正文IO。
 
-指定turn的边界SQL形状：
+指定turn的边界SQL形状（v62 使用热列 `turn_id` 的 1 字节标签 BLOB 绑定值）：
 
 ```sql
-SELECT sequence,event_id FROM timeline_events
+SELECT sequence,uuid_id,event_id FROM timeline_events
 WHERE session_id=:s AND branch_id=:b AND kind=:kind
-  AND coalesce(json_extract(body,'$.record.event.data.turn_id'),json_extract(body,'$.turn_id'))=:turn
+  AND turn_id=:turn_tagged_blob
   AND sequence<=:head
 ORDER BY sequence DESC LIMIT 1;
 ```
 
-scope边界SQL形状（按实际需要的status定位）：
+scope边界SQL形状（按实际需要的status定位，v62 使用热列）：
 
 ```sql
-SELECT sequence,event_id FROM timeline_events
+SELECT sequence,uuid_id,event_id FROM timeline_events
 WHERE session_id=:s AND branch_id=:b AND kind='context/scope'
-  AND json_extract(body,'$.record.event.data.scope.kind')=:scope_kind
-  AND json_extract(body,'$.record.event.data.scope.timeline')=:origin
-  AND json_extract(body,'$.record.event.data.scope.id')=:scope_id
-  AND json_extract(body,'$.record.event.data.status')=:status
+  AND scope_kind=:scope_kind
+  AND scope_timeline=:origin
+  AND scope_id=:scope_id
+  AND scope_status=:status
   AND sequence<=:head
 ORDER BY sequence DESC LIMIT 1;
 ```
 
 完整scope键不能只用id，避免不同来源分支/种类冲突。再次started不抹掉上次ended。正常恢复已采用Set时，采用事实已经证明写入时scope活动，只查其后的ended及branch重置边界；不重复查询started。新配置采用尚未采用的scope时才按业务合同定位必要状态边界。branch/start重置另用原kind位置索引，Store不判断条目有效性。
 
-Usage前驱SQL形状：
+Usage前驱SQL形状（v62 使用热列）：
 
 ```sql
-SELECT sequence,event_id FROM timeline_events
+SELECT sequence,uuid_id,event_id FROM timeline_events
 WHERE session_id=:s AND branch_id=:b AND kind='context-usage/recovered'
-  AND json_extract(body,'$.record.event.data.epoch')=:epoch
-  AND json_extract(body,'$.record.event.data.current.at.branch')=:branch_ordinal
-  AND json_extract(body,'$.record.event.data.current.at.sequence')<:cut
+  AND epoch=:epoch
+  AND source_branch=:branch_ordinal
+  AND source_sequence<:cut
   AND sequence<=:visible_head
-ORDER BY json_extract(body,'$.record.event.data.current.at.sequence') DESC,
+ORDER BY source_sequence DESC,
          sequence DESC
 LIMIT 1;
 ```

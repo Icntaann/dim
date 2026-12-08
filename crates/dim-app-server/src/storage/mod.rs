@@ -3,6 +3,7 @@ mod backup;
 mod binding;
 mod catalog;
 mod codec;
+mod compact;
 mod export;
 mod face;
 mod files;
@@ -11,6 +12,7 @@ mod identities;
 mod image_upgrade;
 mod members;
 mod metadata;
+mod migrate;
 pub mod postgres;
 pub use postgres::{PostgresStorage, PostgresTimelineStore};
 mod prompt_migration;
@@ -32,11 +34,16 @@ pub use members::initialize_session_member_index;
 #[cfg(feature = "testing")]
 pub use metadata::testing;
 pub use metadata::{MetadataError, SessionMetadata, Title, TitleFields, TitleSource};
+#[cfg(feature = "testing")]
+pub use migrate::migrate_store_with_fault;
+pub use migrate::{MigratedStore, migrate_store};
 pub use prompt_migration::{Migrated, migrate_prompt_references};
 #[cfg(feature = "testing")]
 pub use query::{QueryStatementStats, sqlite_memory};
 pub use reclaim::Reclaimed;
 pub(crate) use sqlite::AssemblyProgress;
+#[cfg(feature = "testing")]
+pub use sqlite::assembly_report_interval;
 pub use sqlite::{
     FORMAT as STORE_FORMAT, SqliteStorage, SqliteStoragePlugin, StorageReport, Vacuumed,
     vacuum_store,
@@ -45,8 +52,6 @@ pub(crate) use sqlite::{
     ImportUser, LaunchKeyInput, LaunchKeyRecord, ReplaceUser, UserDecision, UserDocument,
     UserWriteError,
 };
-#[cfg(feature = "testing")]
-pub use sqlite::{assembly_report_interval, set_upgrade_report_delay, take_upgrade_steps};
 pub use text::initialize_session_text_index;
 #[cfg(feature = "testing")]
 pub use timeline::testing as timeline_testing;
@@ -60,7 +65,7 @@ pub fn rebuild_text_index(connection: &rusqlite::Connection) -> dim_agent_runtim
 pub(crate) use timeline::RemovalError;
 pub use timeline::{
     PreparedWorktree, SessionStore, SessionStorePlugin, SqliteTimelineStore, TurnWindow,
-    WorktreeDirectoryRecord, WorktreeOrigin, WorktreeUsage,
+    WorktreeDirectoryRecord, WorktreeOrigin, WorktreeUsage, insert_imported_event,
 };
 
 /// The directory below the database directory where WorkspaceTools keeps each
