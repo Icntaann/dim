@@ -1,5 +1,3 @@
-//! The process owner: the `schedule` management namespace over the `schedule`
-//! settings document and the delivery history file ([design §1.3, A.3](../../../docs/design/plugins/Scheduler.md)).
 use crate::{
     clock::Clock,
     document::{Job, MAX_TOOL_JOBS_PER_SESSION, Mode, Origin, Schedule, Target, canonical_instant},
@@ -39,7 +37,6 @@ const MAX_HISTORY_LIMIT: u32 = 50;
 pub(crate) type DeliveryHolds =
     Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<dim_app_server::ProcessHold>>>>;
 
-/// Process owner of the `schedule` namespace.
 pub struct SchedulerPlugin {
     activity: Key<ProcessActivity>,
     pub(crate) deliveries: DeliveryHolds,
@@ -71,8 +68,6 @@ impl SchedulerPlugin {
         })
     }
 
-    /// [`SchedulerPlugin::new`] with the flow tests' seams and clock (feature
-    /// `testing`).
     #[cfg(feature = "testing")]
     pub fn new_with_testing(
         names: &Names<'_>,
@@ -145,9 +140,6 @@ impl DynPlugin for SchedulerPlugin {
                 cleanup.tasks.wait().await;
                 Ok(())
             })?;
-            // A committed `schedule` settings write is the jobs source
-            // (design §11.2). The listener is withdrawn with this generation,
-            // like every registration made from its apply.
             {
                 let shared = shared.clone();
                 ctx.listen::<SettingsChanged>()
@@ -213,19 +205,12 @@ impl DynPlugin for SchedulerPlugin {
                         .or_insert_with(|| startup.clone());
                 }
             }
-            // An invalid loop file fails the row and leaves its bytes unchanged.
-            // A daemon whose file holds no live loop takes no loop work.
             let looped = crate::loops::read(&shared.files).await.map_err(|error| {
                 rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
                     format!("scheduler loops: {error}").into(),
                 ))
             })?;
             loops.note_live(&looped);
-            // A delivery still in flight when the previous process stopped
-            // keeps its record; only a launch record this design wrote has a
-            // stop timer to resume (§3.2). A record written by an earlier
-            // build in `launching`, `submitted` or `running` is left as
-            // written (A.7).
             crate::engine::recover(
                 &shared,
                 active
@@ -234,11 +219,6 @@ impl DynPlugin for SchedulerPlugin {
                     .cloned()
                     .collect(),
             );
-            // Every `delivering` record is settled by lookup at the next
-            // start, before any window writes again (A.6). A lookup that
-            // answers nothing leaves the round unsettled for as long as the
-            // answer is missing, so the timer repeats the pass on its next
-            // tick rather than waiting for the minute-long one (§12.1).
             {
                 let startup = shared.clone();
                 let loops_startup = loops.clone();
@@ -283,9 +263,6 @@ impl DynPlugin for SchedulerPlugin {
                 let mut ticks = 0u32;
                 loop {
                     let until = timer.now() + std::time::Duration::from_secs(1);
-                    // A flow test's `step` advances the clock to the instant the
-                    // timer is about to wait for, so the timer publishes that
-                    // instant before it waits. Feature `testing` only.
                     #[cfg(feature = "testing")]
                     if let Some(signals) = &timer.signals {
                         signals.timer_wait(u64::from(ticks), until);
@@ -310,9 +287,6 @@ impl DynPlugin for SchedulerPlugin {
                     if minute && timer.retention_pending() {
                         crate::engine::prune(timer.clone()).await;
                     }
-                    // A flow test that crosses a tick waits on the whole
-                    // pass, not on the tick that started it. Feature
-                    // `testing` only.
                     #[cfg(feature = "testing")]
                     if let Some(signals) = &timer.signals {
                         signals.tick();
@@ -325,62 +299,29 @@ impl DynPlugin for SchedulerPlugin {
 }
 
 pub(crate) struct Shared {
-    /// This generation's context, used to announce committed changes on a
-    /// Session's channel (design §11).
     pub(crate) ctx: Ctx,
     pub(crate) activity: Arc<ProcessActivity>,
-    /// The instant this generation reads and the waits it crosses (#1536).
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) deliveries: DeliveryHolds,
     pub(crate) sessions: Arc<dyn HostDispatch>,
     pub(crate) settings: Arc<Settings>,
     pub(crate) files: Arc<PluginFiles>,
-    /// Serializes retention passes, so a pass never deletes what another reads.
     pub(crate) pruning: tokio::sync::Mutex<()>,
-    /// Serializes lookup passes over `delivering` records (A.6).
     pub(crate) settling: tokio::sync::Mutex<()>,
-    /// Serializes every read-modify-write of the loop records and every
-    /// refresh of `live_loops`: the timer pass, recovery, `start` and `change`
-    /// for `next` and `stop` hold it for the whole operation, so they are one
-    /// serial order at the record level (design §12.3), and the flag can only
-    /// ever store a snapshot no later write has superseded.
-    ///
-    /// A holder may await only these external calls, and none of them takes
-    /// this lock: `inputQueue.pending` reads the branch's InputQueue,
-    /// `timelineContext.lookup` reads the Timeline by submission id, and
-    /// `timelineContext.input` in queue mode returns once the input is published.
-    /// Reads and writes of the loop file through `pluginFiles` never take it
-    /// either. A holder must never await a round's turn, or anything else
-    /// that can take this lock; a new external call under it joins this list
-    /// first.
     pub(crate) loops: tokio::sync::Mutex<()>,
-    /// Whether any live loop exists. A daemon with none does no loop work, so
-    /// the pass takes no process hold and reads no file (design 12.2). Every
-    /// write under `loops` recomputes it.
     pub(crate) live_loops: std::sync::atomic::AtomicBool,
-    /// Whether the last loop lookup pass left a round whose answer says the
-    /// service is not ready yet. While it holds, the timer runs the pass again
-    /// on its next tick instead of a minute later (§12.1).
     pub(crate) loop_lookup: std::sync::atomic::AtomicBool,
-    /// Cancelled when this generation starts to unload.
     pub(crate) stop: CancellationToken,
-    /// The timer, delivery tasks and retention passes; cleanup waits for them.
     pub(crate) tasks: TaskTracker,
-    /// Whether the last retention pass left expired records or could not
-    /// read; the timer retries it once a minute (A.7).
     pub(crate) retention: std::sync::atomic::AtomicBool,
-    /// The open `schedule.watch` calls of this generation (design §11.2).
     pub(crate) watch: crate::watch::Watchers,
-    /// The flow tests' holds (feature `testing`).
     #[cfg(feature = "testing")]
     pub(crate) holds: Option<Arc<crate::testing::Holds>>,
-    /// The flow tests' pass signals (feature `testing`).
     #[cfg(feature = "testing")]
     pub(crate) signals: Option<Arc<crate::testing::Signals>>,
 }
 
 impl Shared {
-    /// Starts owned background work, unless the owner is unloading.
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         if !self.stop.is_cancelled() {
             self.tasks.spawn(task);
@@ -391,15 +332,10 @@ impl Shared {
         self.retention.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Whether the last loop lookup pass settled on [`Lookup::NextTick`], so the
-    /// timer repeats it on its next tick instead of a minute later.
     pub(crate) fn loop_lookup_pending(&self) -> bool {
         self.loop_lookup.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The branch a request that names none reaches: the line the Session's
-    /// conversation is on, read once through the `sessions` data face
-    /// (timeline branches §20.22).
     pub(crate) async fn default_branch(&self, session_id: &str) -> Result<String, SchedulerError> {
         let answer = crate::engine::sessions(
             self.sessions.as_ref(),
@@ -435,16 +371,11 @@ impl Shared {
             })
     }
 
-    /// Waits `delay`; `false` once the owner is unloading, when the caller
-    /// stops and leaves an unsettled delivery to the next generation's
-    /// recovery.
     pub(crate) async fn pause(&self, delay: std::time::Duration) -> bool {
         self.pause_until(self.now() + SignedDuration::try_from(delay).unwrap())
             .await
     }
 
-    /// Waits until `until`, so a caller that holds a deadline waits for that
-    /// deadline and no other; `false` once the owner is unloading.
     pub(crate) async fn pause_until(&self, until: Timestamp) -> bool {
         self.clock.wait_until(until, &self.stop).await
     }
@@ -453,8 +384,6 @@ impl Shared {
         self.clock.now()
     }
 
-    /// True once the host has published the process; false when this
-    /// generation unloads or the host shuts down before that observation.
     pub(crate) async fn activated(&self) -> bool {
         tokio::select! {
             biased;
@@ -464,9 +393,6 @@ impl Shared {
     }
 }
 
-/// A `sessions` error as the Scheduler answers it: the Session lifecycle
-/// codes keep their names, and a reload reads as this owner's
-/// `service_reloading`.
 fn sessions_code(code: &str) -> &'static str {
     match code {
         "session_closed" | "no_session" => "session_closed",
@@ -475,11 +401,6 @@ fn sessions_code(code: &str) -> &'static str {
     }
 }
 
-/// Records the cadence the loop lookup pass settled on: only a round whose
-/// answer says the service is not ready yet keeps the retry pending, so the
-/// timer runs the pass on its next tick instead of a minute later (§12.1). Any
-/// other unresolved answer waits for the minute pass, and a pass that failed as
-/// a whole does the same.
 fn note_loop_lookup(shared: &Shared, answer: Result<Lookup, SchedulerError>) {
     let tick = match answer {
         Ok(Lookup::NextTick) => true,
@@ -518,8 +439,6 @@ impl From<SchedulerError> for RpcError {
     }
 }
 
-/// A settings read failure. A document that does not validate is stored
-/// data, so it is `invalid_data`.
 fn read_failure(error: SettingsError) -> SchedulerError {
     match error {
         SettingsError::Invalid(_)
@@ -529,8 +448,6 @@ fn read_failure(error: SettingsError) -> SchedulerError {
     }
 }
 
-/// A settings write failure: a stale document is `schedule_conflict`, and a
-/// rejected document is the request's own error.
 fn write_failure(error: SettingsError) -> SchedulerError {
     match error {
         SettingsError::Conflict => SchedulerError::new("schedule_conflict", error.to_string()),
@@ -616,10 +533,6 @@ struct SaveParams {
     revision: Option<u64>,
 }
 
-/// A management save: a partial job, with the `id` of the job it updates.
-/// An omitted field keeps the stored value; a new job needs a name, schedule,
-/// prompt and target (A.3). `target` replaces the stored target whole when
-/// present.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManagementPatch {
@@ -637,8 +550,6 @@ struct ManagementPatch {
     target: Option<TargetInput>,
 }
 
-/// A management save's target (design §2.1): the stored shape, except that an
-/// omitted session `branch_id` is resolved when the save commits.
 #[derive(Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum TargetInput {
@@ -665,10 +576,6 @@ enum TargetInput {
 }
 
 impl TargetInput {
-    /// The stored target. A session target that omits `branch_id` records the
-    /// Session's current default branch now (timeline branches §20.22); a
-    /// stored row that omits it keeps meaning the root in
-    /// [`Job::effective_target`].
     async fn resolve(self, shared: &Shared) -> Result<Target, SchedulerError> {
         Ok(match self {
             Self::Session {
@@ -707,13 +614,10 @@ impl TargetInput {
     }
 }
 
-/// The fields of a job a save writes. The server owns `created_by`,
-/// `disabled_reason`, `enabled_at`, `revision` and the job id.
 struct JobInput {
     name: String,
     schedule: Schedule,
     prompt: String,
-    /// `None` keeps the stored target (a legacy job stays legacy).
     target: Option<Target>,
     enabled: Option<bool>,
 }
@@ -749,10 +653,6 @@ fn not_found(job_id: &str) -> SchedulerError {
     SchedulerError::new("schedule_not_found", format!("no job {job_id}"))
 }
 
-/// The last window of a job's deliveries, or the enable anchor before its
-/// first window: the first window after it is the job's next window. An `at`
-/// job with no delivery has an open start, so a past instant is recorded
-/// `missed`.
 pub(crate) fn window_after(shared: &Shared, job: &Job, runs: &[Delivery]) -> Timestamp {
     let last = runs
         .iter()
@@ -803,9 +703,6 @@ async fn list(shared: &Shared, cancel: &CancellationToken) -> Result<Value, Sche
     Ok(json!({ "jobs": jobs, "launch_model_overrides": true }))
 }
 
-/// Builds the job a save stores. The server sets the target, the origin and
-/// the enable anchor; a save preserves the legacy fields of the job it
-/// replaces and clears its disabled reason. No save captures authority.
 fn build_job(
     input: JobInput,
     previous: Option<&Job>,
@@ -815,8 +712,6 @@ fn build_job(
     let target = input
         .target
         .or_else(|| previous.and_then(|before| before.target.clone()));
-    // `policy_cap` is a legacy field no save writes: the launch route applies
-    // the live host bound, so nothing is captured at save (§3.3, A.1).
     let policy_cap = previous.and_then(|before| before.policy_cap.clone());
     let enabled = input
         .enabled
@@ -855,11 +750,6 @@ fn build_job(
     Ok(job)
 }
 
-/// A save that replaces a legacy `reuse` job's target, or the deletion of a
-/// job whose target replaced that binding, releases the Session the binding
-/// launched (§2.3, A.7): the job's compatibility field keeps its bytes, and
-/// every delivery record keeps its place, with only the launch ownership
-/// retired so retention never deletes the released Session.
 async fn release_owned_runs(shared: &Shared, job: &Job) -> Result<(), SchedulerError> {
     if job.mode != Some(Mode::Reuse) {
         return Ok(());
@@ -892,10 +782,6 @@ async fn release_owned_runs(shared: &Shared, job: &Job) -> Result<(), SchedulerE
     Ok(())
 }
 
-/// Writes a job as one authorizing save. `admit` runs on the document the
-/// write is based on, so an admission bound and the write share one read.
-/// `make` builds the saved input from the job it replaces, if any. Returns
-/// the saved job and the one it replaced.
 async fn save_job(
     shared: &Shared,
     cancel: &CancellationToken,
@@ -1002,12 +888,6 @@ async fn save(
         move |previous| merge(previous, input.job, target),
     )
     .await?;
-    // Only the save that replaced the binding releases it: a later save that
-    // keeps the stored target has nothing to retire, so it does not read the
-    // delivery file or risk a release failure (A.7). A release that fails on
-    // the replacing save still wakes a retention pass, which re-derives it
-    // from the saved document. The settings write has committed, so the reply
-    // reports that save even when the release fails.
     if job.replaced_reuse_binding()
         && previous
             .as_ref()
@@ -1020,9 +900,6 @@ async fn save(
     Ok(json!({ "job": job.reported() }))
 }
 
-/// The saved input of a management save: an omitted field keeps the stored
-/// value, and a new job needs a name, schedule, prompt and target (A.3).
-/// `target` is the patch's target with any omitted session branch resolved.
 fn merge(
     previous: Option<&Job>,
     patch: ManagementPatch,
@@ -1062,9 +939,6 @@ fn merge(
     }
 }
 
-/// Removes the job; its terminal history and owned Sessions are retired by
-/// the retention pass that follows (A.7), which deletes an owned Session
-/// before the last record naming it.
 async fn delete(
     shared: &Arc<Shared>,
     input: DeleteParams,
@@ -1078,10 +952,6 @@ async fn delete(
         .position(|job| job.id == input.job_id)
         .ok_or_else(|| not_found(&input.job_id))?;
     let job = document.jobs[index].clone();
-    // A job whose target replaced its legacy reuse binding no longer owns
-    // the Session that binding launched; releasing before the document goes
-    // is correct even when this delete fails, since the target already
-    // released the binding.
     if job.replaced_reuse_binding() {
         release_owned_runs(shared, &job).await?;
     }
@@ -1159,12 +1029,10 @@ async fn history(shared: &Shared, input: HistoryParams) -> Result<Value, Schedul
     Ok(json!({ "runs": own }))
 }
 
-/// The `scheduleJobs` service the Session tool calls (design §1.1, A.2).
 pub struct ScheduleJobs {
     shared: Arc<Shared>,
 }
 
-/// The Session tool's arguments, as the model writes them.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolRequest {
@@ -1192,9 +1060,6 @@ enum ToolAction {
     History,
 }
 
-/// The fields a tool `create` or `update` may write (A.2): no target, cwd,
-/// model, Agent or policy. A create fills the target from the calling
-/// Session and branch.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JobPatch {
@@ -1208,7 +1073,6 @@ struct JobPatch {
     input_mode: Option<InputMode>,
 }
 
-/// The saving branch: the target a tool create saves (A.2, §2.1).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Caller {
@@ -1217,7 +1081,6 @@ pub struct Caller {
     pub cwd: String,
 }
 
-/// What the model reads (`content`) and what the Session keeps (`records`).
 pub struct JobReply {
     pub content: String,
     pub records: Value,
@@ -1231,9 +1094,6 @@ fn invalid(message: &str) -> SchedulerError {
     SchedulerError::new("schedule_invalid", message)
 }
 
-/// The saved input of a tool create or update: a create targets the calling
-/// Session and branch; an update keeps the stored target and may change a
-/// session target's `input_mode` (A.2).
 fn tool_merge(
     previous: Option<&Job>,
     patch: JobPatch,
@@ -1289,7 +1149,6 @@ fn tool_merge(
     }
 }
 
-/// A delivery as the model reads it: the reason bounded (A.2).
 fn run_preview(run: &Value) -> Value {
     let mut run = run.clone();
     if let Some(detail) = run["detail"].as_str() {
@@ -1298,8 +1157,6 @@ fn run_preview(run: &Value) -> Value {
     run
 }
 
-/// A job as the model reads it: the name and prompt bounded, no legacy
-/// fields (A.2).
 fn job_preview(job: &Job) -> Value {
     let mut value = job.reported();
     let prompt = truncate(&job.prompt, PROMPT_PREVIEW_BYTES);
@@ -1310,7 +1167,6 @@ fn job_preview(job: &Job) -> Value {
 }
 
 impl ScheduleJobs {
-    /// Serves one tool call from the Session `caller` names.
     pub async fn call(
         &self,
         request: ToolRequest,

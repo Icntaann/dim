@@ -1,9 +1,3 @@
-//! SessionLifecycle follows publication and close admission (AGENTS rule 1,
-//! lifecycle §3): Session parts start deferred work only for a published
-//! Session and end it as soon as close starts. Its activity holds veto an idle
-//! release, never a close (idle unload §5.1, R1). A fault it records before the
-//! Session publishes fails startup; one recorded after publication closes the
-//! Session (#1955).
 use crate::local_support;
 
 use dim_agent_runtime::*;
@@ -39,7 +33,6 @@ async fn agent_close_during_assembly_never_activates_the_session() {
         .await
         .expect("assembly reached the hold");
     probe.wait_for("applied", 1).await;
-    // The Agent's close starts at the call; the host's close is a future.
     let closing = env.agent.agent().close();
     hold.release.notify_one();
     assert!(matches!(
@@ -82,7 +75,6 @@ async fn agent_close_reports_closing_to_every_session_at_once() {
     env.agent.close().await.unwrap();
 }
 
-/// An Agent whose Sessions an idle release can unload: an explicit store.
 async fn releasable(dirs: &Dirs, probe: &Arc<LifecycleProbe>) -> Env {
     env(
         dirs,
@@ -95,7 +87,6 @@ async fn releasable(dirs: &Dirs, probe: &Arc<LifecycleProbe>) -> Env {
     .await
 }
 
-/// A published, idle Session.
 async fn idle_session(env: &Env, dirs: &Dirs) -> Session {
     let session = env.session(&dirs.dir("work"), "").await.unwrap();
     session.idle("main").await.unwrap();
@@ -225,9 +216,6 @@ async fn close_ignores_holds_and_refuses_new_ones() {
     env.agent.close().await.unwrap();
 }
 
-/// The hold check and the release decision are one step: while an owner keeps
-/// taking and dropping holds, a racing release never starts under a hold, and
-/// once it starts no hold is taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn holds_racing_an_idle_release_never_overlap_it() {
     const ROUNDS: usize = 10;
@@ -263,9 +251,6 @@ async fn holds_racing_an_idle_release_never_overlap_it() {
     env.agent.close().await.unwrap();
 }
 
-/// A branch closed on its own ends only itself (lifecycle §5). While its close
-/// still settles it keeps the Session from an idle release; once closed it
-/// has nothing left to release, and the idle Session unloads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_child_branch_no_longer_refuses_an_idle_release() {
     let dirs = Dirs::new();
@@ -306,10 +291,6 @@ async fn a_closed_child_branch_no_longer_refuses_an_idle_release() {
     env.agent.close().await.unwrap();
 }
 
-/// A fault a required part reports while its Session assembles is settled by
-/// creation, not by the published Session's supervisor: the reply is the
-/// fault, nothing is published, and what creation wrote is rolled back
-/// (#1955).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fault_reported_during_assembly_fails_creation_and_rolls_back() {
     let dirs = Dirs::new();
@@ -345,8 +326,6 @@ async fn a_fault_reported_during_assembly_fails_creation_and_rolls_back() {
     env.agent.close().await.unwrap();
 }
 
-/// A restore that ends on the same fault releases its stored Session instead
-/// of rolling it back (#1955).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fault_during_a_restore_releases_the_stored_session() {
     let dirs = Dirs::new();
@@ -390,8 +369,6 @@ async fn a_fault_during_a_restore_releases_the_stored_session() {
     env.agent.close().await.unwrap();
 }
 
-/// A fault reported once the Session is published keeps its current behavior:
-/// creation returns the Session, which records the fault and closes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fault_reported_after_publication_closes_the_published_session() {
     let dirs = Dirs::new();
@@ -415,9 +392,6 @@ async fn a_fault_reported_after_publication_closes_the_published_session() {
     env.agent.close().await.unwrap();
 }
 
-/// Ready is decided at publication, not at the end of assembly: a fault the
-/// Session records after its assembly returned and before it publishes is a
-/// startup failure — no Session, and its new store row rolled back (#1955).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fault_recorded_before_ready_keeps_the_session_from_publishing() {
     let dirs = Dirs::new();
@@ -481,9 +455,6 @@ async fn a_fault_recorded_before_ready_keeps_the_session_from_publishing() {
     env.agent.close().await.unwrap();
 }
 
-/// A fault recorded while the Session assembles survives an initialization
-/// that times out: the caller hears the component that failed, not only the
-/// timeout (#1955).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recorded_fault_survives_an_initialization_timeout() {
     let dirs = Dirs::new();
@@ -514,8 +485,6 @@ async fn a_recorded_fault_survives_an_initialization_timeout() {
     env.agent.close().await.unwrap();
 }
 
-/// A storage fault recorded before publication still supersedes a component
-/// fault when initialization later times out (#1955).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_storage_fault_still_supersedes_a_component_fault_on_timeout() {
     let dirs = Dirs::new();
@@ -553,8 +522,6 @@ async fn a_storage_fault_still_supersedes_a_component_fault_on_timeout() {
     env.agent.close().await.unwrap();
 }
 
-/// Releases `hold` once `delay` passed, so a creation that waits for the held
-/// assembly can finish after its startup bound expired.
 fn release_later(hold: &Arc<BranchHold>, delay: Duration) -> tokio::task::JoinHandle<()> {
     let hold = hold.clone();
     tokio::spawn(async move {
@@ -574,7 +541,6 @@ async fn session_scope_keep_releases_on_value_error_panic_drop_and_refuses_when_
     let row = probe.row(session.id());
     let lifecycle = probe.lifecycle(session.id());
 
-    // Normal return: holds during work, returns value, releases before return.
     let session_for_work = session.clone();
     let value = scope
         .keep(&row, move || {
@@ -592,7 +558,6 @@ async fn session_scope_keep_releases_on_value_error_panic_drop_and_refuses_when_
             .expect("hold released before return"),
     );
 
-    // Error return: releases hold before propagating error.
     let session_for_work = session.clone();
     let err = scope
         .keep(&row, move || {
@@ -606,7 +571,6 @@ async fn session_scope_keep_releases_on_value_error_panic_drop_and_refuses_when_
     assert!(matches!(err, AgentError::InvalidInput(message) if message == "boom"));
     drop(session.pause_if_idle().expect("hold released on error"));
 
-    // Panic unwind: releases hold without leaking.
     let panic_task = tokio::spawn({
         let (scope, row, session) = (scope.clone(), row.clone(), session.clone());
         async move {
@@ -623,7 +587,6 @@ async fn session_scope_keep_releases_on_value_error_panic_drop_and_refuses_when_
     assert!(panic_task.await.unwrap_err().is_panic());
     drop(session.pause_if_idle().expect("hold released on panic"));
 
-    // Dropped call future: releases hold as soon as future is dropped.
     let entered = Arc::new(tokio::sync::Notify::new());
     let entered_work = entered.clone();
     let mut kept = Box::pin(scope.keep(&row, move || {
@@ -640,7 +603,6 @@ async fn session_scope_keep_releases_on_value_error_panic_drop_and_refuses_when_
     drop(kept);
     drop(session.pause_if_idle().expect("hold released on drop"));
 
-    // Refusal while idle pause is active: returns Closed and calls work 0 times.
     let paused = session.pause_if_idle().expect("idle Session pauses");
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_ref = calls.clone();
@@ -655,7 +617,6 @@ async fn session_scope_keep_releases_on_value_error_panic_drop_and_refuses_when_
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     drop(paused);
 
-    // Fault observation stays independent of activity holds and does not block idle unload.
     let obs = lifecycle
         .observe_fault(&row, Arc::new(|_| Box::pin(async { Ok(()) })))
         .unwrap();
@@ -663,7 +624,6 @@ async fn session_scope_keep_releases_on_value_error_panic_drop_and_refuses_when_
     within("release", session.closed()).await.unwrap();
     let _ = lifecycle.release(obs).await;
 
-    // Refusal after release/close: returns Closed and calls work 0 times.
     let calls_ref = calls.clone();
     let refused = scope
         .keep(&row, move || {
@@ -795,9 +755,6 @@ async fn bridge_call_interruption_releases_session_scope_keep_while_caller_row_s
         "in-flight bridge keep blocks idle unload"
     );
 
-    // Interrupt only this single bridge call (sends Cancel + Release so the
-    // host drops AsyncResult and aborts SessionScope::keep) while the calling
-    // row stays alive.
     awaiting.abort();
     let _ = awaiting.await;
 

@@ -1,4 +1,3 @@
-//! Web through actual C4, Settings, Permission and ToolExecutor boundaries.
 use super::*;
 use dim_agent_capabilities::tool_registry::{ToolProvider, ToolRegistry, ToolSourceSet};
 use dim_agent_runtime::Names;
@@ -21,14 +20,9 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
 struct SearchProvider {
-    /// The account the owner stores; the test moves it directly, as a login
-    /// completing without its client does.
     signed_in: watch::Sender<Option<bool>>,
-    /// Account observations, which the assembly and reconciliation count.
     observations: Arc<AtomicUsize>,
-    /// Account reads, which an installed watch must make unnecessary.
     reads: Arc<AtomicUsize>,
-    /// Makes the next account read fail, as a transient store error does.
     fail_status: Arc<AtomicBool>,
 }
 fn unused<T: Send + 'static>() -> ManagedFuture<T> {
@@ -173,7 +167,6 @@ impl SearchProviderPlugin {
             fail_status: Arc::new(AtomicBool::new(false)),
         }
     }
-    /// Also counts `observe_account` calls on `observations`.
     fn observing(mut self, observations: Arc<AtomicUsize>) -> Self {
         self.observations = observations;
         self
@@ -199,9 +192,6 @@ impl Plugin for SearchProviderPlugin {
     }
 }
 
-/// A process row that installs a managed provider and its binding, as the
-/// product profile does, and exposes both so a test can replace the binding
-/// with one that already stores a signed-in account.
 struct ProviderRow {
     slot: Arc<OnceLock<(Ctx, FiberView, FiberView)>>,
     signed_in: watch::Sender<Option<bool>>,
@@ -225,11 +215,6 @@ impl DynPlugin for ProviderRow {
     }
 }
 
-/// A Session tool source that withholds every `sets()` read while armed.
-///
-/// The registry refreshes its sources, and the branch adopts them, from the
-/// last read: a held read holds the adoption, so a test can write the `web`
-/// source and still bind a request to the declaration from before it.
 struct AdoptionGate {
     armed: AtomicBool,
     reads: watch::Sender<u64>,
@@ -247,8 +232,6 @@ impl Default for AdoptionGate {
     }
 }
 impl AdoptionGate {
-    /// Holds every read from here on, and answers how many it held so far so
-    /// the caller can wait for the next one.
     fn arm(&self) -> u64 {
         *self.open.lock().unwrap() = false;
         self.armed.store(true, Ordering::SeqCst);
@@ -271,8 +254,6 @@ impl AdoptionGate {
             drop(self.opened.wait_while(open, |open| !*open).unwrap());
         });
     }
-    /// Waits until the registry read the held source after `since`: every
-    /// earlier source change was announced, and none of them is applied yet.
     async fn reached(&self, since: u64) {
         let mut reads = self.reads.subscribe();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -293,8 +274,6 @@ impl ToolProvider for GatedSource {
     }
 }
 
-/// Releases the gate it holds when it goes out of scope: a failed assertion
-/// must not leave a held read waiting for the runtime to shut down.
 struct ReleaseOnDrop(Arc<AdoptionGate>);
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
@@ -331,7 +310,6 @@ impl DynPlugin for GatedSourcePlugin {
     }
 }
 
-/// The fixtures never inherit the host's own proxy settings.
 fn disable_system_proxy() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe { std::env::set_var("DIM_WEB_SYSTEM_PROXY", "off") });
@@ -470,9 +448,6 @@ async fn create_with_tools(client: &mut Client, tools: Option<Value>) -> String 
     id
 }
 
-/// Waits for the branch's adopted tool part to state whether `web_search` is
-/// declared. Adoption runs in its own task; yielding lets it finish, so the
-/// test never depends on a sleep.
 async fn await_search_declared(session: &dim_agent_runtime::Session, present: bool) {
     use dim_agent_capabilities::tool_registry::ToolSourcesView;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -505,7 +480,6 @@ async fn await_search_declared(session: &dim_agent_runtime::Session, present: bo
     }
 }
 
-/// Every committed tool result on the main branch, oldest first.
 async fn tool_results(session: &dim_agent_runtime::Session) -> Vec<ToolResult> {
     chain_events(session, "main", ..)
         .await
@@ -518,7 +492,6 @@ async fn tool_results(session: &dim_agent_runtime::Session) -> Vec<ToolResult> {
         .collect()
 }
 
-/// Waits for the result after `before` committed results.
 async fn next_tool_result(session: &dim_agent_runtime::Session, before: usize) -> ToolResult {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -535,8 +508,6 @@ async fn next_tool_result(session: &dim_agent_runtime::Session, before: usize) -
     }
 }
 
-/// A text turn: its first request's declarations, once the turn and any later
-/// request are drained.
 async fn text_turn(
     client: &mut Client,
     id: &str,
@@ -550,7 +521,6 @@ async fn text_turn(
     names
 }
 
-/// A tool turn: its first request's declarations and its result.
 async fn tool_turn(
     client: &mut Client,
     session: &dim_agent_runtime::Session,
@@ -688,8 +658,6 @@ async fn web_search_is_declared_only_while_a_search_service_is_usable() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A Brave-compatible search endpoint, its base URL, and the stop that ends
-/// it.
 async fn brave_fixture() -> (String, CancellationToken, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -723,8 +691,6 @@ async fn brave_fixture() -> (String, CancellationToken, tokio::task::JoinHandle<
     (base, stop, http)
 }
 
-/// A fixture model provider selected for the process and a Session that mounts
-/// both Web tools.
 async fn provider_ready(client: &mut Client) {
     assert_ok(&client.rpc("provider.create", json!({"providerId":"018ec73f-0000-7000-8000-000000000011","displayName":"Fixture","connection":{"driverKind":"openai-compatible","baseUrl":"http://localhost/v1","auth":{"type":"anonymous"}},"models":[{"modelId":"fixture","displayName":"fixture","status":"active",
             "capabilities":dim_agent_types::CatalogCapabilities::with_limits(128_000, 16_384)}],"enabled":true})).await);
@@ -742,9 +708,6 @@ async fn provider_session(client: &mut Client) -> String {
     create_with_tools(client, Some(json!(["web_search", "web_fetch"]))).await
 }
 
-/// Adding a service changes the declaration at the request the branch adopts
-/// it for: a request bound before that adoption does not see `web_search`, and
-/// the next one declares it and calls it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn web_search_is_declared_at_the_next_request_after_the_added_service_is_adopted() {
     disable_system_proxy();
@@ -775,9 +738,6 @@ async fn web_search_is_declared_at_the_next_request_after_the_added_service_is_a
     let names = text_turn(&mut client, &id, &mut requests, "hello").await;
     assert!(!names.iter().any(|name| name == "web_search"), "{names:?}");
 
-    // The request after the first adopted source change carries a tool part;
-    // from then on a declaration follows the branch's adoption, not a read of
-    // the registry, which is what the gate below holds.
     configure(
         &mut client,
         json!({"searchService":{"kind":"brave","endpoint":format!("{base}/search"),"apiKey":"fixture-web-key"}}),
@@ -824,9 +784,6 @@ async fn web_search_is_declared_at_the_next_request_after_the_added_service_is_a
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Removing a service changes the declaration at the request the branch adopts
-/// it for: a request bound before that adoption still declares `web_search`,
-/// its call finds no service, and the next request does not declare it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn web_search_stays_declared_with_a_failing_call_until_the_removed_service_is_adopted() {
     disable_system_proxy();
@@ -955,9 +912,6 @@ async fn web_search_stays_declared_with_a_failing_call_until_the_removed_service
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An account transition the provider reports by itself reaches an open
-/// Session's next request: nothing reads the account or a login attempt after
-/// the owner changes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn web_search_follows_an_owner_account_transition_without_an_account_read() {
     disable_system_proxy();
@@ -1032,9 +986,6 @@ async fn web_search_follows_an_owner_account_transition_without_an_account_read(
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Replacing the bound provider with one that already stores a signed-in
-/// account publishes that account at install: an open Session's next adopted
-/// request declares and calls `web_search`, with no account read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn web_search_is_declared_after_a_signed_in_binding_replaces_a_signed_out_one() {
     disable_system_proxy();
@@ -1106,9 +1057,6 @@ async fn web_search_is_declared_after_a_signed_in_binding_replaces_a_signed_out_
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Replacing the bound provider with one that has not read its account yet
-/// withdraws the declaration the retired binding published, and only the new
-/// binding's own watch decides the declaration afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn web_search_is_withdrawn_when_a_replacement_binding_has_not_observed_its_account() {
     disable_system_proxy();
@@ -1188,9 +1136,6 @@ async fn web_search_is_withdrawn_when_a_replacement_binding_has_not_observed_its
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A replacement binding whose first account observation fails still does not
-/// inherit the retired binding's signed-in state; its own watch alone decides
-/// the declaration afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_initial_account_observation_does_not_inherit_the_previous_binding() {
     disable_system_proxy();
@@ -1265,9 +1210,6 @@ async fn a_failed_initial_account_observation_does_not_inherit_the_previous_bind
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An open Session that switches from an explicit adapter to the default
-/// managed search observes the account once, so a signed-in account keeps the
-/// declaration instead of being hidden until another Session reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn switching_an_open_session_to_managed_search_observes_the_account() {
     disable_system_proxy();
@@ -1356,9 +1298,6 @@ async fn await_reads(reads: &AtomicUsize, expected: usize) {
     .expect("the account was not read");
 }
 
-/// A Session's assembly reads the account only when its declaration depends on
-/// it: a fetch-only Session and a Session with an explicit search adapter do
-/// not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_web_assembly_reads_the_account_only_when_managed_search_is_needed() {
     disable_system_proxy();
@@ -1432,8 +1371,6 @@ async fn the_web_assembly_reads_the_account_only_when_managed_search_is_needed()
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A failed account read leaves the last observation: a second Session's
-/// transient failure must not withdraw an open Session's search.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_account_read_keeps_an_open_session_search_declared() {
     disable_system_proxy();
@@ -2031,8 +1968,6 @@ async fn boot_web() -> (
         target_home: Some(home.join("rust")),
         ..Default::default()
     };
-    // The fixture model reports each request on this channel. Dropping the
-    // receiver makes the next turn fail before the tool runs.
     disable_system_proxy();
     let (server, model_requests, _) = super::session_typescript::start(config).await;
     let mut client = Client::new_version(&server, false, 3).await;
@@ -2153,8 +2088,6 @@ async fn web_fetch_blocks_untrusted_targets_and_follows_same_host_redirects() {
                         let mut parts = request_line.split_whitespace();
                         let method = parts.next().unwrap_or("");
                         let raw = parts.next().unwrap_or("");
-                        // CONNECT names the authority; an absolute-form request
-                        // names a URL. Record the authority for both.
                         let (target, path) = if method == "CONNECT" {
                             (raw.to_owned(), None)
                         } else {
@@ -2306,8 +2239,6 @@ async fn web_fetch_blocks_untrusted_targets_and_follows_same_host_redirects() {
     assert!(text(&result(&session).await).contains("blocked_address"));
     assert_eq!(tunnels.lock().unwrap().len(), 1);
 
-    // A bare `proxyDns` no longer demands a configured proxy: without one,
-    // Web keeps the host's own resolution and connects directly.
     configure(
         &mut client,
         json!({

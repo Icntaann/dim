@@ -1,5 +1,3 @@
-//! A native process plugin outside App Server reads `sessionPermissions` by
-//! its service name, the way the TypeScript Scheduler does.
 use dim_agent_capabilities::defaults;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_app_server::{ServerConfig, serve};

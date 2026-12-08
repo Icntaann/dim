@@ -5,7 +5,7 @@ all-features = true
 unmaintained = "all"
 unsound = "all"
 unused-ignored-advisory = "deny"
-# See docs/release/README.md for the maintenance and unreachable-API decisions.
+# Each ignored advisory carries its own compatibility or upstream-upgrade reason below.
 ignore = [
     { id = "RUSTSEC-2025-0141", reason = "Syntect 5.3's syntax-set format uses bincode 1; no maintained compatible release exists." },
     { id = "RUSTSEC-2024-0320", reason = "Syntect 5.3's syntax definition loader uses yaml-rust; replacement belongs with the vendored highlighter update." },

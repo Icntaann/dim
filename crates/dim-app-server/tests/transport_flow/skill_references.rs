@@ -1,6 +1,3 @@
-//! An operator's `/skill:<name>` token loads that Skill with the same input,
-//! before the model is asked; `$skill: <name>` still loads for input written
-//! before the token (`docs/design/plugins/Skills.md` §9).
 use super::*;
 use dim_agent_capabilities::adapters::EchoModel;
 use dim_agent_capabilities::{
@@ -19,8 +16,6 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, DynPlugin, Effect, Key, TypeKey};
 use std::sync::Mutex;
 
-/// Mounts the Skills catalog in the test host, which has no home plugins,
-/// and keeps it so a test can change enablement.
 struct CatalogHost {
     platform: Arc<dim_agent_capabilities::host_platform::HostPlatform>,
     settings: Arc<dyn SkillSettings>,
@@ -62,7 +57,6 @@ impl DynPlugin for CatalogHost {
     }
 }
 
-/// Answers like the mock model and keeps each request for inspection.
 #[derive(Default)]
 struct Recording(
     Mutex<Vec<Arc<ModelRequest>>>,
@@ -91,8 +85,6 @@ impl ModelDriver for Recording {
     }
 }
 impl Recording {
-    /// The texts of the last user message of the last request, skipping
-    /// runtime state and rules appended after it.
     fn last_user_texts(&self) -> Vec<String> {
         let requests = self.0.lock().unwrap();
         let request = requests.last().expect("a model request");
@@ -113,8 +105,6 @@ impl Recording {
     }
 }
 
-/// A home the product server can own: a canonical native home and its rust
-/// root, so a Skill's file path is the one the test wrote.
 fn home(name: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let home = std::path::PathBuf::from("/tmp")
@@ -124,7 +114,6 @@ fn home(name: &str) -> std::path::PathBuf {
     home.canonicalize().unwrap()
 }
 
-/// Writes the project Skill `name` and returns the project directory.
 fn project_skill(
     home: &std::path::Path,
     name: &str,
@@ -215,7 +204,6 @@ async fn launch(
     (server, catalog)
 }
 
-/// A server that keeps its Sessions in `database`, for a restart.
 async fn launch_in_database(
     home: &std::path::Path,
     model: Arc<Recording>,
@@ -230,8 +218,6 @@ async fn launch_in_database(
     (server, catalog)
 }
 
-/// Creates a Session in `cwd`, returning the client, its id and the runtime
-/// Session.
 async fn session(
     server: &RunningServer,
     cwd: &std::path::Path,
@@ -254,7 +240,6 @@ async fn session(
     (client, id, session)
 }
 
-/// The operator inputs of `main`, oldest first.
 async fn operator_inputs(session: &dim_agent_runtime::Session) -> Vec<InputMessageData> {
     branch_events(session, "main", ..)
         .await
@@ -278,7 +263,6 @@ fn texts(input: &InputMessageData) -> Vec<String> {
         .collect()
 }
 
-/// The text of a Skill block the test wrote.
 fn block(name: &str, description: &str, body: &str, file: &std::path::Path) -> String {
     format!(
         "<dim-skill name=\"{name}\">\nSkill: {name}\nDescription: {description}\nFile: {}\n\nInstructions:\n{body}\n</dim-skill>",
@@ -295,8 +279,6 @@ fn listed_skills(session: &dim_agent_runtime::Session) -> Vec<skills::SkillSumma
         .unwrap()
 }
 
-/// The names of the Skills the input's blocks loaded, in order: the operator's
-/// text comes first and every block after it names its Skill.
 fn loaded(input: &InputMessageData) -> Vec<String> {
     texts(input)
         .into_iter()
@@ -308,7 +290,6 @@ fn loaded(input: &InputMessageData) -> Vec<String> {
         .collect()
 }
 
-/// Submits `text` and returns the input the server wrote for it.
 async fn submitted(
     client: &mut Client,
     id: &str,
@@ -475,8 +456,6 @@ async fn a_branch_prompt_gets_no_block() {
         )
         .await;
     assert_ok(&submitted);
-    // The branch position is read from the settled branch, so the turn's
-    // model output cannot still be streaming over it.
     let idle = client
         .rpc("session.idle", json!({"sessionId": id, "branchId": "main"}))
         .await;
@@ -710,7 +689,6 @@ async fn steering_a_queued_reference_keeps_one_block() {
         texts(&recorded)
     );
 
-    // A queued input is steered with the content it was submitted with.
     let withdrawn = client
         .rpc(
             "session.input.withdraw",

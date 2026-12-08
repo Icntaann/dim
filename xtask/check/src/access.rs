@@ -1,34 +1,3 @@
-//! The access-layer rules of [#2015 §5](https://github.com/arcships/dim/issues/2015)
-//! and the list that admits the violations still in the tree.
-//!
-//! A violation is one of:
-//!
-//! - `#[service(skip)]` on a method of a `#[rutis::service]` block;
-//! - a method of a service type that takes `self` and is `pub` or
-//!   `pub(crate)`, written outside its `#[rutis::service]` blocks, or such a
-//!   field of a service type: Rust callers can use what other languages cannot,
-//!   which is what `#[service(skip)]` does. A constructor takes no `self` and
-//!   is not one of these, and a type that serializes has fields of data, the
-//!   payload a face carries, so its fields are not either. The runtime part
-//!   registry's native generator registration is an assembly entry;
-//! - a hand-written `HostDispatch` implementation;
-//! - a `Session` method that takes a line's name, the forwarding shape the
-//!   refactor removes. It reads the parameter's name (heuristic: the tree's
-//!   forwarding methods name it `branch`), so a method that takes a line under
-//!   another name is not found;
-//! - the outward `Branch` type.
-//!
-//! The scan reads the product sources (`crates/*/src`) only: a test fixture is
-//! not a public face.
-//!
-//! The allowlist (`xtask/access-layer.json`) names every violation the tree
-//! still has. `check` fails when a violation is not listed, and when a listed
-//! entry matches fewer occurrences than it is listed for; it cannot see a
-//! violation that arrives together with its own entry. Keeping the list from
-//! growing is a review rule: a change deletes the entries for what it removes
-//! and adds none, so the list empties when the refactor ends. The same file's
-//! `removed` list names catalog services a change deleted; the runtime catalog
-//! check in `xtask` fails when one comes back.
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,39 +6,24 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// The file holding the allowlist and the removed names, from the workspace
-/// root.
 pub const FILE: &str = "xtask/access-layer.json";
 
-/// What kind of access-layer violation a rule names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
-    /// A service method kept out of the face with `#[service(skip)]`.
     ServiceSkip,
-    /// A `pub`/`pub(crate)` method that takes `self` on a service type,
-    /// outside its `#[rutis::service]` blocks.
     RustOnlyMethod,
-    /// A `pub`/`pub(crate)` field of a service type.
     RustOnlyField,
-    /// A `HostDispatch` implementation written by hand instead of a
-    /// `#[rutis::service]` block.
     HostDispatch,
-    /// A `Session` method that forwards to a line named by an argument.
     SessionForwarding,
-    /// The outward `Branch` type.
     BranchType,
 }
 
-/// One violation, identified by what it is and where it lives, not by line
-/// numbers.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     pub kind: Kind,
-    /// The source file, from the workspace root.
     pub file: String,
-    /// The item: `Type::method` for a method or field, the type for a type.
     pub item: String,
 }
 
@@ -96,19 +50,15 @@ fn kind_name(kind: Kind) -> &'static str {
     }
 }
 
-/// The allowlist and the removed names.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccessLayer {
-    /// Violations the tree still has, one entry per occurrence.
     #[serde(default)]
     pub allow: Vec<Rule>,
-    /// Catalog services a change deleted. Empty until the first face goes.
     #[serde(default)]
     pub removed: Vec<String>,
 }
 
-/// Reads the file at `root`; a missing file admits nothing.
 pub fn load(root: &Path) -> Result<AccessLayer> {
     let path = root.join(FILE);
     match std::fs::read_to_string(&path) {
@@ -121,8 +71,6 @@ pub fn load(root: &Path) -> Result<AccessLayer> {
     }
 }
 
-/// Fails when a violation is not allowed, or an entry matches fewer
-/// occurrences than it is listed for.
 pub fn check(root: &Path) -> Result<()> {
     let mut found: BTreeMap<Rule, usize> = BTreeMap::new();
     for rule in violations(root)? {
@@ -168,7 +116,6 @@ pub fn check(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Every violation in the product sources under `root`.
 pub fn violations(root: &Path) -> Result<Vec<Rule>> {
     let mut parsed = Vec::new();
     for file in sources(root)? {
@@ -193,8 +140,6 @@ pub fn violations(root: &Path) -> Result<Vec<Rule>> {
     Ok(found)
 }
 
-/// The types that have a `#[rutis::service]` block, by crate: what they offer
-/// other languages is that block, and nothing else.
 fn service_types(crate_name: &str, items: &[syn::Item], services: &mut BTreeSet<(String, String)>) {
     for item in items {
         match item {
@@ -211,7 +156,6 @@ fn service_types(crate_name: &str, items: &[syn::Item], services: &mut BTreeSet<
     }
 }
 
-/// The product source files: every `.rs` under `crates/*/src`.
 fn sources(root: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let crates = root.join("crates");
@@ -344,7 +288,6 @@ fn scan(
     }
 }
 
-/// The runtime's Rust assembly entry takes a generator that receives the mount.
 fn installs_part_generator(file: &str, ty: &str, method: &syn::Signature) -> bool {
     if file != "crates/dim-agent-runtime/src/parts.rs"
         || ty != "PartRegistry"
@@ -363,7 +306,6 @@ fn installs_part_generator(file: &str, ty: &str, method: &syn::Signature) -> boo
     generator.bounds.iter().any(|bound| *bound == creates_part)
 }
 
-/// The crate a product source file belongs to, as its directory name.
 fn crate_name(file: &str) -> &str {
     file.strip_prefix("crates/")
         .and_then(|rest| rest.split_once('/'))
@@ -371,8 +313,6 @@ fn crate_name(file: &str) -> &str {
         .unwrap_or(file)
 }
 
-/// Whether a type serializes: its fields are the data a face carries, which
-/// other languages read and write, not state a caller reaches around the face.
 fn serializes(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         attr.path().is_ident("derive")
@@ -391,8 +331,6 @@ fn serializes(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-/// Whether a visibility lets a caller in another module of this crate use the
-/// item: `pub` or `pub(crate)`.
 fn outward(visibility: &syn::Visibility) -> bool {
     match visibility {
         syn::Visibility::Public(_) => true,
@@ -401,7 +339,6 @@ fn outward(visibility: &syn::Visibility) -> bool {
     }
 }
 
-/// `#[service]`, `#[service(skip)]` or their `rutis::` spellings.
 fn is_service_attribute(attr: &syn::Attribute) -> bool {
     path_is_service(attr.path())
 }
@@ -421,7 +358,6 @@ fn skips(attr: &syn::Attribute) -> bool {
         .is_ok_and(|argument| argument == "skip")
 }
 
-/// The last path segment of a type, `Branch` for `crate::Branch`.
 fn type_name(ty: &syn::Type) -> String {
     match ty {
         syn::Type::Path(path) => path

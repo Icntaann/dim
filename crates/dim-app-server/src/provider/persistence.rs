@@ -645,7 +645,6 @@ fn write_names(
     Ok(())
 }
 
-/// Writes one model row, keeping its position when the row exists.
 pub(super) fn write_model_row(
     connection: &rusqlite::Connection,
     id: &str,
@@ -738,8 +737,6 @@ pub(super) fn delete_state(
     Ok(())
 }
 
-/// Writes the header, admitting the source base on the first configuration
-/// exactly as `write_inner` does for a full record.
 pub(super) fn write_scoped_header(
     connection: &rusqlite::Connection,
     id: &str,
@@ -761,8 +758,6 @@ pub(super) fn write_scoped_header(
     Ok(())
 }
 
-/// Updates the bundle bookkeeping a full write performs after its model and
-/// name rows.
 pub(super) fn finish_scoped_write(
     connection: &rusqlite::Connection,
     id: &str,
@@ -782,9 +777,6 @@ pub(super) fn finish_scoped_write(
     Ok(())
 }
 
-/// Replaces one target's name rows, leaving every other node and edge of the
-/// naming graph untouched. Readers recompute the collision component from that
-/// graph, so this is the same result a full rebuild produces for the target.
 pub(super) fn write_target_name(
     connection: &rusqlite::Connection,
     id: &str,
@@ -839,8 +831,6 @@ pub(super) fn write_target_name(
     write_name_rows(connection, id, &name, zdr)
 }
 
-/// Whether the target has a stored default or user row, or a base-image entry,
-/// without decoding a model payload.
 pub(super) fn model_indexed(
     connection: &rusqlite::Connection,
     id: &str,
@@ -1263,12 +1253,6 @@ pub(super) fn adopt(
             read_stored_static(connection, id)?.ok_or_else(|| storage("Provider disappeared"))?;
         let mut record = if let Some(definition) = definition {
             let mut record = reseed_candidate(&previous, definition);
-            // The reseed replaces the rows the overrides were written against,
-            // so they are normalized the way every other row-replacing write
-            // normalizes them (#2189): an edit the clone cannot mark is pinned
-            // against the rows the record served, not against the bundle the
-            // reseed admits, and what the user never edited follows the rows
-            // the reseed writes.
             record.model_config_overrides =
                 normalize_static_overrides(bundled, id, &previous, &record);
             record

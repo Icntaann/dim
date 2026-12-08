@@ -15,7 +15,7 @@ Use `dim --help` for configuration and session commands. Platform packages are b
 
 TypeScript plugins can import named-service types with
 `import type { PluginFiles, Settings, Sessions, AuxiliaryModel, ToolRegistry, SessionMethods, GuideEntries } from 'dimcode/plugin'`.
-See the [plugin author's guide](https://github.com/arcships/dim/blob/main/docs/typescript-plugin-authoring.md).
+See the [plugin authoring skill](https://github.com/arcships/dim/blob/main/runtime/plugins/plugin-authoring/skills/plugin-authoring/SKILL.md).
 The type-only entry adds no runtime code or plugin registration.
 
 Dim's original source uses MIT. See `NOTICE` for distribution attribution. Native platform packages include `licenses/RUST-THIRD-PARTY-NOTICES.txt`, terminal library licenses under `licenses/grok-build/`, and Aimux's own MIT license under `licenses/aimux/`. The optional `dimcode-web` package includes `web/THIRD-PARTY-NOTICES.txt`, covering its JavaScript dependencies and Geist fonts under their own licenses. Bundled plugins retain the license files supplied by their npm packages.
@@ -25,5 +25,5 @@ Dim's original source uses MIT. See `NOTICE` for distribution attribution. Nativ
 `dimcode/ui` exports browser types only. UI packages bundle their own runtime and
 export `mount(ShadowRoot, context)` with a cleanup function. The host supplies
 only declared capabilities and Session methods bound to the selected Session and
-branch. See the [contract](../docs/design/client-ui-extensions.md) and
+branch. See [Clients and interaction](../docs/requirements/clients-and-interaction.md#2-web-workspace-timeline-ui-and-client-ui-extensions) and
 [HTML, CSS and JavaScript example](../examples/ui-extensions/README.md).

@@ -43,10 +43,6 @@ pub enum AutoCompactWindow {
     Tokens(u64),
 }
 
-/// The shaping floor's effect on a startup's auto-compaction window, on the
-/// replies of the operations that adopted it (#2235): the startup parameter
-/// as it was requested — `auto`, a percentage or the resolved token count —
-/// and the tokens in force after the floor.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoCompactWindowElevation {
@@ -70,8 +66,6 @@ pub enum AutoWindow {
     Auto,
 }
 
-/// A compaction window given as a percentage of the model's adopted context
-/// capacity, such as `"40%"` (#2235). Zero and values above 100 are invalid.
 #[derive(Clone, Copy, Debug)]
 pub struct CompactPercent(f64);
 
@@ -107,7 +101,6 @@ impl<'de> Deserialize<'de> for CompactPercent {
 
 use dim_agent_types::compaction_settings::{compact_window_floor, compact_window_percent_tokens};
 
-/// The tokens a compaction window of `percent` of the capacity is.
 fn compact_window_tokens(percent: CompactPercent, context_window: u64) -> u64 {
     compact_window_percent_tokens(percent.0, context_window)
 }
@@ -133,14 +126,10 @@ pub(super) struct StartupBindings {
     watched: HashMap<String, uuid::Uuid>,
 }
 
-/// Holds an unclaimed binding until Session creation or adoption succeeds.
 pub struct StartupSelection {
     pub model: ModelSelection,
     pub(super) owner: Arc<ProviderService>,
     pub(super) pending: Option<String>,
-    /// The shaping floor's raise of the startup's auto-compaction window,
-    /// when it applied; absent when the window was at or above the floor or
-    /// the startup carried none (#2235).
     pub auto_compact_window_elevation: Option<AutoCompactWindowElevation>,
 }
 
@@ -246,11 +235,6 @@ impl StartupConnectionInput {
 }
 
 impl ProviderService {
-    /// Resolves a startup model and validates its Session-only declarations.
-    /// No Provider, preference or credential record is written. A startup
-    /// without a direct connection binds the connection's configured temporary
-    /// route, so the first request uses the route the selection was admitted
-    /// on.
     #[expect(
         clippy::too_many_arguments,
         reason = "a startup call carries its target, limits, current configuration and route together"
@@ -355,8 +339,6 @@ impl ProviderService {
                 Some(model) => model.capability_snapshot.clone().ok_or_else(|| failure("Model capabilities are not adopted"))?,
                 None => ModelCapabilitySnapshot {
                 target: ModelId { provider_id: source.id.clone(), model_id: model_id.clone() },
-                // A temporary connection has no Provider record to edit, so the
-                // declare path is the one this admission itself reads.
                 capabilities: entry.capabilities.declared()
                     .ok_or_else(|| failure(format!("Model {model_id} declares no {}; supply DIM_MAX_CONTEXT_TOKENS and DIM_MAX_OUTPUT_TOKENS or configure the model descriptor", entry.capabilities.missing_limits().join(" or "))))?,
                 reasoning: entry.metadata.as_ref().and_then(|metadata| metadata.reasoning.clone()),
@@ -472,12 +454,6 @@ impl ProviderService {
         let metadata = model.metadata.get_or_insert_default();
         let startup = metadata.startup.get_or_insert_default();
         let capacity = snapshot.capabilities.context_window;
-        // A resume or a model-only startup adoption names no window: the
-        // adopted configuration's own choice carries over (#2235 PR 1b), so
-        // `--resume <id> --model B` without `--autocompact` keeps the
-        // explicit value or explicit auto the session already ran with. A
-        // startup without either gains no fields here, and the window input
-        // below overwrites whatever carried over.
         if input.auto_compact_window.is_none()
             && let Some(adopted) = current
                 .and_then(|model| model.metadata.as_ref())
@@ -489,9 +465,6 @@ impl ProviderService {
         }
         match input.auto_compact_window {
             Some(AutoCompactWindow::Auto(_)) => {
-                // An explicit `auto` holds no window, yet it is a choice: the
-                // explicit fact keeps persisted compaction settings off this
-                // session (#2235 PR 1b).
                 startup.auto_compact_window = None;
                 startup.auto_compact_window_explicit = true;
             }
@@ -518,9 +491,6 @@ impl ProviderService {
                 "Auto-compaction window exceeds the adopted context capacity",
             ));
         }
-        // The shaping floor keeps a narrow window off the resident parts
-        // (#2235): a window below min(32k, 10% of the capacity) rises to it,
-        // and the reply carries the raise (#2235).
         let mut elevation = None;
         if let Some(window) = startup.auto_compact_window {
             let floor = compact_window_floor(capacity);

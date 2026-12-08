@@ -1,5 +1,3 @@
-//! `dimcode daemon vacuum` and `dimcode daemon migrate`: one-shot offline
-//! maintenance via the App Server binary, without starting a daemon (#600, #2403).
 use crate::{Result, args::Options, client};
 use std::{path::Path, process::Stdio};
 

@@ -41,18 +41,10 @@ struct Request {
     call_event_id: Option<String>,
     source: Option<ContextPrepareData>,
     preparation: Option<CancellationToken>,
-    /// Calls of this request in the order they started (`step/tool-use-start`).
     started: Vec<String>,
-    /// A steer was consumed while this Loop still owned the request, before
-    /// its `context/prepare`: it ends Cancelled instead of being handed over.
     replaced: bool,
-    /// The failed request this one continues, when it is the turn's one
-    /// continuation: its `context/prepare` carries the attempts and the wait
-    /// already spent, so both requests share one retry budget
-    /// (model-retry-recovery §6.2).
     chain: Option<FailureChain>,
 }
-/// The work one `step/model-start` hands to the preparation task.
 struct Preparation {
     through: u64,
     turn_start: u64,
@@ -64,41 +56,18 @@ struct Preparation {
 }
 struct Turn {
     id: String,
-    /// `turn/start` was dispatched; before that the turn only guards
-    /// against a second start and is not published as running.
     opened_at: Option<u64>,
     request: Option<Request>,
     ending: bool,
     interrupted: Option<String>,
-    /// Set for a turn rebuilt after a reload: it ends Failed once its
-    /// outstanding operations have terminals, and starts no new work.
     failed: Option<String>,
-    /// The turn's one automatic continuation is spent. ModelRecovery's
-    /// handover continuation and this Loop's continuation for calls that
-    /// were never executed are both §6.2 continuations, so they spend the
-    /// same slot (model-retry-recovery §6.2). Budget recovery is a separate
-    /// contract and does not read it.
     continued: bool,
-    /// The chain of a continuation that yielded to a compaction step: the
-    /// step's resumption passes it to the request it starts, so the request
-    /// the step deferred still spends one retry budget with the request that
-    /// failed.
     deferred: Option<FailureChain>,
-    /// Calls this turn made to names its requests never offered, counted
-    /// where each batch commits; past `MAX_UNOFFERED_CALLS_PER_TURN` the turn
-    /// fails instead of burning more requests on a name the model cannot
-    /// correct.
     unoffered_calls: u32,
-    /// The turn's provider web-search switch, adopted from the inputs it
-    /// consumed and kept for every request until `turn/end`.
     web_search: bool,
 }
-/// Calls to names the request's committed declaration never offered that one
-/// turn may recover from; the next such batch fails the turn instead.
 const MAX_UNOFFERED_CALLS_PER_TURN: u32 = 3;
 
-/// The terminal a reload writes for a request it cut off, in either shape
-/// (`capability reloading`); live terminals never carry this reason.
 fn reload_settlement(outcome: &ModelOutputOutcome) -> bool {
     match outcome {
         ModelOutputOutcome::Failed { error, .. } => error == CAPABILITY_RELOADING,
@@ -107,10 +76,8 @@ fn reload_settlement(outcome: &ModelOutputOutcome) -> bool {
     }
 }
 
-/// An applied input waiting for this Loop to consume it.
 struct Applied {
     id: String,
-    /// Sequence of its `input/applied`.
     sequence: u64,
     mode: InputMode,
 }
@@ -123,20 +90,14 @@ impl Applied {
         }
     }
 }
-/// The one outstanding manual compaction command: written and without a
-/// result. Repeated requests join it (`AgentLoop::compact`); deduplication
-/// belongs to the interaction boundary, not to a queue of commands.
 struct Command {
     sequence: u64,
-    /// The Loop has consumed the command; it starts at the next boundary.
     consumed: bool,
-    /// The running step's cancellation.
     running: Option<CancellationToken>,
 }
 #[derive(Default)]
 struct CompactionSlot {
     command: Option<Command>,
-    /// Why an interrupt cancelled the running step.
     stop_reason: Option<String>,
 }
 impl CompactionSlot {
@@ -145,47 +106,29 @@ impl CompactionSlot {
             .as_ref()
             .is_some_and(|command| command.running.is_some())
     }
-    /// Consumed and waiting for a boundary.
     fn waiting(&self) -> bool {
         self.command
             .as_ref()
             .is_some_and(|command| command.consumed && command.running.is_none())
     }
 }
-/// The reason a `context/compact` consumed while another command is
-/// outstanding is skipped.
 pub const ALREADY_IN_PROGRESS: &str = "a compaction is already in progress";
 pub struct AgentLoop {
     turn: Mutex<Option<Turn>>,
-    /// Locked after `turn`.
     compaction: Mutex<CompactionSlot>,
-    /// Incremental context fold retained across steps of the active turn only;
-    /// cleared on turn end, interrupt, compaction, rebuild, and unload. Locked
-    /// after `turn`.
     projection: Mutex<Option<StreamedFold>>,
     observable: Arc<StateCell<LoopSnapshot>>,
     timeline: Arc<Timeline>,
-    /// Sequence of the last `stop/interrupt`. Inputs applied before it that
-    /// were not consumed no longer drive a turn by themselves; they join the
-    /// next turn that a later input starts.
     interrupted_at: AtomicU64,
-    /// Applied inputs not yet consumed, in order. Folded from this Loop's
-    /// own events.
     pending: Mutex<Vec<Applied>>,
-    /// Inputs this Loop wrote `input/consumed` for, until that event is dispatched.
     claimed: Mutex<HashSet<String>>,
     prepare: Arc<PrepareModelHost>,
-    /// Fixes each request's tools; released when its calls settle or its
-    /// turn ends.
     binding: Arc<ToolBinding>,
     history: Arc<HistoryRenderer>,
     preparation: Arc<crate::context_preparation::ContextPreparation>,
-    /// The Session's guide entries, for the host-prepared path.
     guide: Arc<crate::prompt_guide::GuideEntries>,
-    /// This branch's timeline id, which selects the entries in force.
     branch: String,
     session_id: String,
-    /// Compaction is bound: budget recovery and manual steps run.
     policy: Option<ContextPolicy>,
     tasks: TaskTracker,
     lifecycle: CancellationToken,
@@ -193,7 +136,6 @@ pub struct AgentLoop {
 }
 #[rutis::service]
 impl AgentLoop {
-    /// [`Self::compact`] for a caller that reaches this line by id.
     pub fn compact_command(&self) -> Result<u64> {
         self.compact_inner()
     }
@@ -215,9 +157,6 @@ impl AgentLoop {
             turn_id: open.map(|turn| turn.id.clone()),
         });
     }
-    /// Whether an unclaimed applied input asks to run: a steer or queue
-    /// input applied after the last interrupt. Append inputs never drive;
-    /// they join whatever request is built next.
     fn driven(&self) -> bool {
         let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
         let claimed = self.claimed.lock().unwrap();
@@ -227,10 +166,6 @@ impl AgentLoop {
                 && !claimed.contains(&input.id)
         })
     }
-    /// The only writer of `context/compact`. With a command outstanding
-    /// (written and without a result) it writes nothing and returns that
-    /// command's sequence, so every caller waits for the same result;
-    /// otherwise it appends the command and returns its sequence.
     fn compact_inner(&self) -> Result<u64> {
         let mut compaction = self.compaction.lock().unwrap();
         if let Some(command) = &compaction.command {
@@ -247,11 +182,6 @@ impl AgentLoop {
         });
         Ok(sequence)
     }
-    /// Stops one turn if it is still the open one: commits the same
-    /// `stop/interrupt` a stop of the running turn writes, with the same
-    /// scope and effect, decided under the lock that opens and closes turns.
-    /// A turn that already ended, or an id that is not the open turn's,
-    /// writes nothing and answers `None`.
     fn stop_turn_inner(&self, turn_id: &str, reason: String) -> Result<Option<u64>> {
         let slot = self.turn.lock().unwrap();
         if !slot
@@ -269,8 +199,6 @@ impl AgentLoop {
         )?;
         Ok(Some(interrupt.sequence))
     }
-    /// Starts a turn when idle and an applied input drives one; nothing
-    /// starts while a compaction step runs.
     fn try_start(&self, slot: &mut Option<Turn>) -> Result<()> {
         if slot.is_some() || self.compaction.lock().unwrap().running() {
             return Ok(());
@@ -361,9 +289,6 @@ impl AgentLoop {
         self.timeline.append_batch_registered(events, |_| Ok(()))?;
         Ok(())
     }
-    /// A step boundary unless `source` retries a request: a pending
-    /// compaction step runs before the next request, which waits for it and
-    /// keeps the chain it was started with.
     fn next_model(
         self: &Arc<Self>,
         turn: &mut Turn,
@@ -398,7 +323,6 @@ impl AgentLoop {
         }
         self.start_request(turn, source, chain)
     }
-    /// Starts the waiting step in a tracked task; its result resumes the Loop.
     fn start_step(
         self: &Arc<Self>,
         compaction: &mut CompactionSlot,
@@ -426,8 +350,6 @@ impl AgentLoop {
             }
         });
     }
-    /// Builds the request as a preparation would and runs the one compaction
-    /// path. A request that cannot be built ends the command without a start.
     async fn run_step(
         &self,
         turn_id: Option<String>,
@@ -528,7 +450,6 @@ impl AgentLoop {
             })?;
         Ok(())
     }
-    /// Writes the inputs the next request consumes, then its `step/model-start`.
     fn start_request(
         &self,
         turn: &mut Turn,
@@ -582,12 +503,6 @@ impl AgentLoop {
         });
         Ok(())
     }
-    /// An input applied while a turn runs joins it as soon as the request
-    /// allows. Every case waits for the request's terminal: a request this
-    /// Loop still owns (not yet handed over with `context/prepare`) ends
-    /// Cancelled now; one handed over is replaced by its current owner unless
-    /// it already received model output; a tool batch carries the input with
-    /// its results (ADR agent-029 decision 5).
     fn steer(&self, turn: &mut Turn) {
         if turn.opened_at.is_none()
             || turn.ending
@@ -1645,21 +1560,13 @@ impl AgentLoop {
                     None => self.try_start(&mut slot),
                 };
             }
-            // Results closing calls that were never dispatched settle no batch
-            // (ADR agent-029); Loop writes some of them with its turn end.
             EventKind::ToolResult(data) if data.call_event_id.is_none() => return Ok(()),
-            // A request cut off by a reload settles with this terminal even
-            // when its turn never opened — a restored history may carry model
-            // calls outside any turn, and their recovery terminals reach this
-            // generation live. They commit no batch and open no turn.
             EventKind::ModelOutputEnd(data)
                 if reload_settlement(&data.outcome)
                     && slot.as_ref().is_none_or(|turn| turn.id != data.turn_id) =>
             {
                 return Ok(());
             }
-            // The prepared request states the switch its consumed inputs
-            // chose; every later request of the turn keeps it.
             EventKind::ContextPrepare(data) => {
                 if let Some(turn) = slot.as_mut().filter(|turn| turn.id == data.turn_id) {
                     turn.web_search = data
@@ -1749,20 +1656,9 @@ impl AgentLoop {
                         failure,
                         ..
                     } => {
-                        // In order: the context-budget recovery keeps its own
-                        // contract and reads neither the turn's continuation nor
-                        // its slot; then one §6.2 continuation for a step whose
-                        // calls were announced and never executed, when a new
-                        // request can settle the failure at all; then an
-                        // output-limit stop, which ends the turn Completed because
-                        // no answer can be completed rather than because one
-                        // failed; then a failure.
                         let limit = failure
                             .as_deref()
                             .is_some_and(|failure| failure.kind == ModelFailureKind::OutputLimit);
-                        // A continuation is worth one request only when the
-                        // provider did not veto retrying the failure and a new
-                        // request can settle it at all.
                         let continues = failure.as_deref().is_some_and(|failure| {
                             !failure.retry_forbidden && a_new_request_can_help(failure.kind)
                         });
@@ -1828,12 +1724,6 @@ impl AgentLoop {
                         } else if let Some(reason) = turn.interrupted.clone() {
                             self.end(turn, TurnOutcome::Cancelled { reason })?;
                         } else if !request.calls.is_empty() {
-                            // Counting applies to live commits only: a replayed
-                            // generation has no active binding for its requests,
-                            // and its turns must reproduce the history they ran
-                            // under. A live request carries its constrained
-                            // declaration in the snapshot; a binding failure
-                            // reads as no binding, not as an empty one.
                             let unoffered = match self.binding.definitions(&request.id) {
                                 Ok(definitions) => {
                                     let offered: std::collections::HashSet<String> =
@@ -1847,10 +1737,6 @@ impl AgentLoop {
                                 Err(_) => 0,
                             };
                             if turn.unoffered_calls + unoffered > MAX_UNOFFERED_CALLS_PER_TURN {
-                                // The batch is never committed: a turn this far
-                                // into miscopied names gains nothing from the
-                                // batch's valid calls, and their effects would
-                                // land in a turn that already failed.
                                 self.end(
                                     turn,
                                     TurnOutcome::Failed {
@@ -1861,7 +1747,6 @@ impl AgentLoop {
                                 )?;
                             } else {
                                 turn.unoffered_calls += unoffered;
-                                // Claims must precede the append.
                                 let publication = self.binding.claim(
                                     &request.id,
                                     &request.calls,
@@ -2079,9 +1964,6 @@ impl DynPlugin for LoopPlugin {
                 )
                 .await?;
             ctx.provide_at(self.state.clone(), service.observable.clone())?;
-            // The same face in the instance this copy runs in: the exposer
-            // serves a service type there as its name, which a `lineCall`
-            // reaches.
             ctx.provide_at(
                 rutis::host::Key::<AgentLoop>::of().instance(rutis::host::CtxHost::instance(ctx)),
                 service.clone(),
@@ -2093,10 +1975,6 @@ impl DynPlugin for LoopPlugin {
     }
 }
 
-/// Whether a new request can settle a failure that announced calls. The kinds
-/// that need the user or the provider's owner to act first are excluded: the
-/// same context fails the same way, and an unrecoverable rejection is not
-/// repeated behind the user's back.
 fn a_new_request_can_help(kind: ModelFailureKind) -> bool {
     match kind {
         ModelFailureKind::Network
@@ -2114,13 +1992,10 @@ fn a_new_request_can_help(kind: ModelFailureKind) -> bool {
     }
 }
 
-/// [`AgentLoop`]'s compaction command, for a caller that reaches the line by
-/// id.
 pub fn compact(agent: &AgentLoop) -> Result<u64> {
     agent.compact_inner()
 }
 
-/// [`AgentLoop`]'s interrupt of one turn, for a caller outside its module.
 pub fn stop_turn(agent: &AgentLoop, turn_id: &str, reason: String) -> Result<Option<u64>> {
     agent.stop_turn_inner(turn_id, reason)
 }

@@ -1,5 +1,3 @@
-//! Follows one branch the way a host does: listen on the Session broadcast
-//! first, then read the Timeline history and drop what the broadcast repeats.
 use dim_agent_capabilities::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, session_channel,
 };
@@ -11,7 +9,6 @@ use rutis::Disposer;
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::mpsc;
 
-/// Waits until every line in `lines` has a writer stopped at the test seam.
 pub async fn held_writers(
     held: &mut dim_agent_capabilities::timeline_tree::testing::HeldWriters,
     lines: &[&str],
@@ -34,7 +31,6 @@ pub struct Events {
     _listener: Disposer,
 }
 impl Events {
-    /// Events of `branch` after `after`, then each one as it is dispatched.
     pub async fn follow(ctx: &Ctx, session: &Session, branch: &str, after: u64) -> Self {
         let (sender, live) = mpsc::unbounded_channel();
         let branch = branch.to_owned();
@@ -74,7 +70,6 @@ impl Events {
             _listener: listener,
         }
     }
-    /// `None` once the Session channel has ended.
     pub async fn next(&mut self) -> Option<Arc<AgentEvent>> {
         loop {
             let event = match self.history.pop_front() {
@@ -96,7 +91,6 @@ impl Events {
     }
 }
 
-/// Reads committed events while dispatch may still be held by a test handler.
 pub struct Committed {
     session: Session,
     branch: String,
@@ -126,7 +120,6 @@ impl Committed {
     }
 }
 
-/// Every record of one Session channel; `None` is the end record.
 pub type Record = Option<(String, Arc<AgentEvent>)>;
 pub struct Broadcast {
     records: Arc<std::sync::Mutex<Vec<Record>>>,
@@ -166,7 +159,6 @@ impl Broadcast {
             _listener: listener,
         }
     }
-    /// Every record up to and including the end record.
     pub async fn ended(&self) -> Vec<Record> {
         loop {
             let notified = self.changed.notified();

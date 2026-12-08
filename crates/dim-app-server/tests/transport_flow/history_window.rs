@@ -441,8 +441,6 @@ async fn hidden_model_requests_are_not_rebuilt_for_windows_or_forward_pages() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// What one model invocation streams: `chunks` thinking fragments, which are
-/// one durable event each, or one text fragment of `bytes`.
 #[derive(Clone, Copy)]
 pub(super) enum Plan {
     Chunks(usize),
@@ -450,7 +448,6 @@ pub(super) enum Plan {
     ToolCall { chunks: usize, id: usize },
 }
 
-/// Streams the next queued plan; a turn without a plan streams one chunk.
 #[derive(Default)]
 pub(super) struct StreamingModel(std::sync::Mutex<std::collections::VecDeque<Plan>>);
 
@@ -526,8 +523,6 @@ impl dim_agent_capabilities::host::ModelDriver for StreamingModel {
     }
 }
 
-/// Captures the current branch's Timeline for atomic batches and can hold
-/// the next thinking fact before dispatch completes.
 #[derive(Default)]
 pub(super) struct BatchProbe {
     timeline: std::sync::Mutex<Option<Arc<dim_agent_runtime::Timeline>>>,
@@ -635,8 +630,6 @@ pub(super) async fn serve_streaming(
     (server, batch)
 }
 
-/// A short path under `/tmp`: a socket path must stay below `SUN_LEN`, which a
-/// runner's `temp_dir` can exceed.
 pub(super) fn new_directory(name: &str) -> std::path::PathBuf {
     std::path::PathBuf::from("/tmp").join(format!("dim-hw-{name}-{}", uuid::Uuid::new_v4()))
 }
@@ -687,8 +680,6 @@ pub(super) async fn turn(
     );
 }
 
-/// Pages a whole window with `latestTurn` and returns the reply sequence and
-/// the number of requests, encoded bytes and elapsed milliseconds.
 async fn read_window(client: &mut Client, id: &str) -> (Vec<Value>, usize, usize, u128) {
     let started = std::time::Instant::now();
     let mut requests = 0;
@@ -1033,7 +1024,6 @@ async fn the_latest_turn_window_bounds_a_large_turn_and_continues_with_before() 
     let created = client.rpc("session.create", create(json!([]))).await;
     assert_ok(&created);
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    // The turn holds more than one page; its first page has no turn/start.
     turn(
         &mut client,
         &model,
@@ -1239,8 +1229,6 @@ async fn a_branch_without_a_turn_returns_its_newest_events() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// A pinned `through` must end a batch: the window read answers the storage
-/// error the forward read gives, not a page that stops below the pin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_latest_turn_window_rejects_a_through_inside_a_batch() {
     let directory = new_directory("batch");

@@ -1,6 +1,3 @@
-//! A connection's subscription to one Session: a listener on the Session
-//! broadcast channel, pending approval replay, branch states, owners' notices
-//! and the end.
 use super::*;
 use crate::session_tree::ended_head;
 use crate::session_tree::lines;
@@ -22,28 +19,16 @@ use std::{collections::HashMap, sync::atomic::AtomicBool};
 use tokio::sync::{mpsc, watch};
 use tokio_util::task::TaskTracker;
 
-/// Replacing, detaching or closing ends the subscription and its listener.
 pub(super) struct Attachment {
     pub generation: u64,
-    /// Released when the attachment is dropped, after `retire` awaited the
-    /// work below.
     pub _usage: crate::agents::SessionUse,
     pub cancel: CancellationToken,
     pub listener: Option<Disposer>,
-    /// v3: signals plugin activation, so a reloaded progress cell is reacquired.
     pub availability: Option<Disposer>,
-    /// The `follow` and `follow_mcp` tasks this subscription spawned.
     pub tasks: TaskTracker,
     pub delivery: Arc<Delivery>,
 }
 impl Attachment {
-    /// Ends the subscription and waits until nothing of it remains: the
-    /// listeners are disposed, the tasks it spawned have returned, and the
-    /// usage is released last, so a later attach, detach or finish starts
-    /// from none of it. Disposal errors are logged, never dropped. When the
-    /// follow task ends the Session itself it removes its own attachment and
-    /// this value is dropped instead; that runs off-thread, so `finish`
-    /// settles such a subscription by its absence from the map.
     pub(super) async fn retire(mut self) {
         self.cancel.cancel();
         for disposer in [self.listener.take(), self.availability.take()]
@@ -59,9 +44,6 @@ impl Attachment {
     }
 }
 impl Drop for Attachment {
-    /// The fallback that cannot wait: the Session ended and the follow task
-    /// removed its own attachment, or the attach reply could not be sent.
-    /// Cancels and runs the listener disposal off-thread.
     fn drop(&mut self) {
         self.cancel.cancel();
         for listener in [self.listener.take(), self.availability.take()]
@@ -73,7 +55,6 @@ impl Drop for Attachment {
     }
 }
 
-/// Changes within this interval reach a connection as one progress notice.
 const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 type ProgressChange = Pending<'static, (String, Option<watch::Receiver<ModelProgress>>)>;
@@ -87,19 +68,13 @@ fn progress_change(branch: String, mut receiver: watch::Receiver<ModelProgress>)
     })
 }
 
-/// v3 model progress of the watched branches (ADR agent-029). ModelProvider
-/// owns the cell and a reload replaces it, so every branch's current cell is
-/// looked up again when a plugin becomes active.
 #[derive(Default)]
 struct Progress {
     changes: FuturesUnordered<ProgressChange>,
-    /// Watched branches and the cell each currently follows, if any.
     cells: HashMap<String, Option<watch::Receiver<ModelProgress>>>,
     sent: HashMap<String, ModelProgress>,
 }
 impl Progress {
-    /// Follows the branch's current cell, reporting its snapshot when the
-    /// cell is new; false once the subscription is gone.
     fn follow(
         &mut self,
         connection: &Connection,
@@ -128,7 +103,6 @@ impl Progress {
         self.changes.push(progress_change(branch.clone(), receiver));
         self.report(connection, session, generation, branch, snapshot)
     }
-    /// Reports a change of a followed cell; a replaced cell's change is dropped.
     fn changed(
         &mut self,
         connection: &Connection,
@@ -151,7 +125,6 @@ impl Progress {
         self.changes.push(progress_change(branch.clone(), receiver));
         self.report(connection, session, generation, branch, snapshot)
     }
-    /// A plugin became active: a reloaded ModelProvider has a new cell.
     fn reacquire(&mut self, connection: &Connection, session: &Session, generation: u64) -> bool {
         let branches: Vec<_> = self.cells.keys().cloned().collect();
         branches
@@ -189,13 +162,10 @@ impl Progress {
 }
 
 enum Signal {
-    /// A v2 branch without a state watch produced an event.
     Branch(String),
-    /// The Session channel ended: every broadcast event was delivered.
     Closed,
 }
 
-/// One subscription's observation progress, independent of Session execution.
 pub(super) struct Delivery {
     ctx: Ctx,
     session_id: String,
@@ -251,15 +221,12 @@ fn subscription_changed() -> RpcError {
     )
 }
 
-/// Projects broadcast records to this connection's notifications; never waits.
 struct Forward {
     connection: Weak<Connection>,
     session: Session,
     session_id: String,
     generation: u64,
     display: bool,
-    /// `Closed` was seen: the subscription forwards no later notice, so
-    /// `session.closed` stays its last Session notification.
     ended: AtomicBool,
     watched: Arc<Mutex<HashSet<String>>>,
     signals: mpsc::UnboundedSender<Signal>,
@@ -273,7 +240,6 @@ impl Forward {
                 self.acknowledge(u64::MAX);
                 let _ = self.signals.send(Signal::Closed);
             }
-            // v3 only: the v1 and v2 notification sets are frozen (#278).
             SessionBroadcastEvent::Notice(notice) => {
                 if !self.ended.load(Ordering::Relaxed)
                     && let Some(connection) = self.connection.upgrade()
@@ -363,9 +329,6 @@ impl Forward {
     }
 }
 
-/// v1 carries main business events; approvals of every branch keep their
-/// v1 notifications. v2 carries every branch. `identities` is present only
-/// for a `v3+` event whose projection can name a tool.
 struct Projection {
     identities: Option<Arc<ToolIdentities>>,
     mcp_identity: bool,
@@ -417,7 +380,6 @@ fn project(
                 reason: data.reason.clone(),
             },
         )),
-        // v3 only: the v1 and v2 notification sets are frozen (#278).
         EventKind::ApprovalRespond(data) if version >= 3 => {
             Some(Notification::TreeApprovalResolved(wire::ApprovalResolved {
                 session_id: session_id.to_owned(),
@@ -492,7 +454,6 @@ fn approval_request(
     }
 }
 
-/// Whether a `v3+` event projection can name a tool.
 fn names_identity(kind: &EventKind) -> bool {
     matches!(
         kind,
@@ -532,15 +493,6 @@ fn state_notice(
     }
 }
 
-/// One branch's next state, or `None` for its receiver, which means the line
-/// is gone: it is reported once as ended instead of being dropped unread
-/// ([#2027]).
-/// A watched line's next status change. The selected [`Line`] travels with
-/// its receiver, so a change is read from the line that was watched, also
-/// while that line is closing, instead of selecting it again by id ([#2227]).
-///
-/// [`Line`]: dim_agent_runtime::Line
-/// [#2227]: https://github.com/arcships/dim/pull/2227
 type StateChange = Pending<
     'static,
     Option<(
@@ -555,7 +507,6 @@ fn state_change(
 ) -> StateChange {
     Box::pin(async move {
         match receiver.changed().await {
-            // The status sender went with the line: report that it ended.
             Err(_) => Some((id, None)),
             Ok(()) => Some((id, Some((line, receiver)))),
         }
@@ -563,9 +514,6 @@ fn state_change(
 }
 
 impl Connection {
-    /// Replies the attached Session's directory record, then forwards the
-    /// Session broadcast from this point on. Events before the listener are
-    /// not replayed; pending approvals are.
     #[tracing::instrument(parent = None, target = "dim_app_server::startup_timing", level = "trace", name = "session.attach", skip_all)]
     pub(super) async fn attach(
         self: &Arc<Self>,
@@ -592,17 +540,7 @@ impl Connection {
             .session_record(&host, &session, version)
             .await
             .map_err(RpcError::from_session_read)?;
-        // The transition lock keeps one attach, detach or finish in flight per
-        // connection. When this attach replaces an existing attachment, the new
-        // one is in place before the previous retires, so every event committed
-        // after this reply's pin has a listener: the previous one until the map
-        // changes, this one after. With no previous attachment — a first
-        // attach, or a detach that completed first — events committed between
-        // the pin and the new listener have none.
         if let Some(expected) = &params.expected_config {
-            // Feature `testing`: a test holds the check after this record is
-            // captured, moves the default away and ends the former default,
-            // then releases it.
             #[cfg(feature = "testing")]
             if let Some(hold) = self.hub.take_attach_check_hold() {
                 hold.entered.notify_one();
@@ -710,10 +648,6 @@ impl Connection {
         if self.hub.take_attach_failure_before_registration() {
             return Err(RpcError::closed());
         }
-        // An idle shutdown that has decided to close the daemon refuses the
-        // attach; before that decision, the attachment below is registered
-        // and counted. The guard covers the registration only, so it is
-        // dropped before the previous subscription settles.
         let admitted = self.hub.admit()?;
         let listener = host
             .ctx
@@ -746,9 +680,6 @@ impl Connection {
         let (availability, active) = availability.unzip();
         let ended = session.is_closing();
         let tasks = TaskTracker::new();
-        // The reply carries the count this attach produces. The hub reads every
-        // connection's attachment map, including this one's, and the reply must
-        // be sent under that same map so no notice precedes it.
         let attached_clients =
             self.hub.attached_clients(&session_id) + usize::from(!self.is_attached(&session_id));
         let previous = {
@@ -771,10 +702,6 @@ impl Connection {
                 .ok()
                 .flatten()
                 .and_then(|snapshot| snapshot.configuration);
-            // The adopted startup compaction choice (#2235 PR 1b), copied
-            // out before the configuration is destructured: the wire view
-            // carries the two fields clients resolve the effective window
-            // from.
             let compaction_window = match adopted
                 .as_ref()
                 .map(|configuration| &configuration.metadata)
@@ -847,9 +774,6 @@ impl Connection {
         };
         drop(admitted);
         drop(scoped_admission);
-        // The previous subscription settles before this attach returns, but
-        // after the new one is in place: its own listeners and tasks cannot
-        // strand an event committed from now on.
         if let Some(previous) = previous {
             previous.retire().await;
         }
@@ -903,11 +827,6 @@ impl Connection {
         Ok(())
     }
 
-    /// The line `session` names, through the current holder's index: a
-    /// reloaded handler is read again, so a following connection sees the
-    /// generation that holds the Session now.
-    /// The line `session` names, answering `branch_ended` for a line the tree
-    /// has ended: a read or write on it is the one the facade refused before.
     pub(super) fn line_ended_aware(
         &self,
         session: &Session,
@@ -932,8 +851,6 @@ impl Connection {
             .map_err(RpcError::from)
     }
 
-    /// Branch states (v3: and model progress) until the Session channel
-    /// ends, then `session.closed`.
     #[expect(
         clippy::too_many_arguments,
         reason = "one parameter per part of the follow loop's state"
@@ -1043,9 +960,6 @@ impl Connection {
                         continue;
                     };
                     let Some((line, mut receiver)) = receiver else {
-                        // The line's status sender went with it: the branch
-                        // ended, and a client attached to it still needs that
-                        // answer ([#2027]).
                         let gone = BranchStatus {
                             closed: true,
                             ..Default::default()
@@ -1073,15 +987,9 @@ impl Connection {
                                 watches.push(state_change(branch, line, receiver));
                             }
                         }
-                        // The owner reloads under the line: the next change
-                        // reads it again.
                         Err(dim_agent_runtime::AgentError::Reloading(_)) => {
                             watches.push(state_change(branch, line, receiver));
                         }
-                        // The line's state is no longer readable: it ended, or
-                        // it went with its Session. A client that was watching
-                        // it still needs that answer, so it is reported as
-                        // ended rather than dropped unread ([#2027]).
                         Err(_) => {
                             let closed = BranchStatus {
                                 closed: true,
@@ -1144,9 +1052,6 @@ impl Connection {
                 .collect()
         };
         for branch in branches {
-            // A line that went with the Session reads closed: the client still
-            // needs the notice that ends its branch, and the Session's own
-            // `closed` notice follows.
             let status = self
                 .line(&session, &branch)
                 .and_then(|line| line.context().state().map_err(RpcError::from))

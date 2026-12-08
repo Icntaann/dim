@@ -1,7 +1,3 @@
-//! The local web entry: a loopback listener that serves the Web workspace
-//! assets and admits browsers holding a token issued to the local user. See
-//! `docs/design/web-workspace.md` §2.
-
 mod resources;
 mod uploads;
 
@@ -39,10 +35,6 @@ const FREE_FAILURES: u32 = 5;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'";
 
-/// Process-wide owner of the entry; at most one is open. The daemon-owned
-/// `enabled` switch and the local connections that called `web.open` (the
-/// holders) are independent reasons to keep it open. `dimcode web` is a
-/// holder; the TUI toggles the switch.
 pub(crate) struct WebEntry {
     assets: Option<PathBuf>,
     state: tokio::sync::Mutex<Lifecycle>,
@@ -53,9 +45,7 @@ struct Lifecycle {
 }
 struct Open {
     address: SocketAddr,
-    /// Kept so that `web.open` stays idempotent; only in this process.
     bootstrap: String,
-    /// Ids of the local connections holding the entry open.
     holders: HashSet<String>,
     stop: CancellationToken,
     task: JoinHandle<()>,
@@ -72,8 +62,6 @@ impl WebEntry {
         }
     }
 
-    /// Adds a holder. The calling connection keeps the entry open until it
-    /// disconnects, even when the TUI switch is off.
     pub async fn open(
         &self,
         hub: &Arc<ConnectionHub>,
@@ -94,8 +82,6 @@ impl WebEntry {
         Ok(reply)
     }
 
-    /// Flips the daemon switch without changing holders. Turning it off
-    /// leaves the entry open while a foreground `dimcode web` still holds it.
     pub async fn toggle(
         &self,
         hub: &Arc<ConnectionHub>,
@@ -125,8 +111,6 @@ impl WebEntry {
         Ok(toggled(&state))
     }
 
-    /// `dimcode web --off`: turn the switch off without disconnecting a
-    /// foreground holder.
     pub async fn disable(&self, hub: &Arc<ConnectionHub>) -> WebStatus {
         let mut state = self.state.lock().await;
         state.enabled = false;
@@ -138,9 +122,6 @@ impl WebEntry {
         status(hub, &*self.state.lock().await)
     }
 
-    /// Called as a local connection ends. When it was the last holder and
-    /// the switch is off, the listener closes, every token is dropped and
-    /// web connections detach.
     pub async fn release(&self, holder: &str) {
         let mut state = self.state.lock().await;
         let Some(open) = state.open.as_mut() else {
@@ -339,20 +320,14 @@ fn digest(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-/// The built frontend `build.rs` embedded (feature `embedded-web`): request
-/// path, gzip-compressed, bytes. Empty without the feature.
 static EMBEDDED: &[(&str, bool, &[u8])] = include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 
-/// What `scripts/stage-web.mjs` writes beside a built frontend.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WebManifest {
     protocol_version: u32,
 }
 
-/// A frontend directory that records the protocol it was built for must
-/// match this server's; one without the record (a development build) is
-/// served as it is.
 fn check_protocol(root: &Path) -> Result<(), RpcError> {
     let Some(file) = confined(root, "/dimcode-web.json") else {
         return Ok(());
@@ -375,17 +350,14 @@ fn check_protocol(root: &Path) -> Result<(), RpcError> {
     Ok(())
 }
 
-/// Where the entry reads the frontend: the embedded build, or a directory
-/// given with `--web-assets` (development against a live `vite build --watch`).
 enum Assets {
     Embedded,
     Directory(PathBuf),
 }
 
-/// One asset, gzip-compressed when `gzip` is set.
-struct Asset {
-    bytes: std::borrow::Cow<'static, [u8]>,
-    gzip: bool,
+enum Asset {
+    Plain(std::borrow::Cow<'static, [u8]>),
+    Gzip(std::borrow::Cow<'static, [u8]>),
 }
 
 impl Assets {
@@ -394,17 +366,17 @@ impl Assets {
             Self::Embedded => EMBEDDED
                 .iter()
                 .find(|(embedded, ..)| *embedded == path)
-                .map(|(_, gzip, bytes)| Asset {
-                    bytes: (*bytes).into(),
-                    gzip: *gzip,
+                .map(|(_, gzip, bytes)| {
+                    if *gzip {
+                        Asset::Gzip((*bytes).into())
+                    } else {
+                        Asset::Plain((*bytes).into())
+                    }
                 }),
             Self::Directory(root) => {
                 let file = confined(root, path)?;
                 let bytes = tokio::fs::read(file).await.ok()?;
-                Some(Asset {
-                    bytes: bytes.into(),
-                    gzip: false,
-                })
+                Some(Asset::Plain(bytes.into()))
             }
         }
     }
@@ -417,7 +389,6 @@ struct Site {
     assets: Assets,
     port: u16,
     bootstrap: [u8; 32],
-    /// Hashes of access tokens issued by `exchange`.
     access: Mutex<HashSet<[u8; 32]>>,
     throttle: Mutex<Throttle>,
 }
@@ -429,8 +400,6 @@ struct Throttle {
 }
 
 impl Site {
-    /// Requests must come from the page this entry served; `guard_host`
-    /// already confined `Host` to the bound address.
     fn origin_allowed(&self, headers: &HeaderMap) -> bool {
         let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
         let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
@@ -576,7 +545,6 @@ async fn exchange(State(site): State<Arc<Site>>, headers: HeaderMap, body: Bytes
         .into_response()
 }
 
-/// Lets the page tell a revoked sign-in from an entry that is down.
 async fn session(State(site): State<Arc<Site>>, headers: HeaderMap) -> Response {
     if site.authenticated(&headers) {
         StatusCode::NO_CONTENT.into_response()
@@ -636,8 +604,6 @@ async fn api_not_found() -> Response {
     error(StatusCode::NOT_FOUND, "not_found", "Unknown endpoint")
 }
 
-/// Serves a frontend file, falling back to `index.html` for application
-/// routes.
 async fn asset(
     State(site): State<Arc<Site>>,
     method: Method,
@@ -673,34 +639,33 @@ fn send(path: &str, asset: Asset, cache: &'static str, request: &HeaderMap) -> R
                 .split(',')
                 .any(|coding| coding.trim().starts_with("gzip"))
         });
+    let (body, content_encoding) = match asset {
+        Asset::Gzip(bytes) if accepts_gzip => (Body::from(bytes), Some("gzip")),
+        Asset::Gzip(bytes) => {
+            let mut decoded = Vec::new();
+            std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut decoded)
+                .expect("build.rs embeds valid gzip");
+            (Body::from(decoded), None)
+        }
+        Asset::Plain(bytes) => (Body::from(bytes), None),
+    };
     let mut response = (
         [
             (header::CONTENT_TYPE, content_type(Path::new(path))),
             (header::CACHE_CONTROL, cache),
             (header::VARY, "Accept-Encoding"),
         ],
-        Body::from(if asset.gzip && !accepts_gzip {
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(
-                &mut flate2::read::GzDecoder::new(&asset.bytes[..]),
-                &mut bytes,
-            )
-            .expect("build.rs embeds valid gzip");
-            bytes.into()
-        } else {
-            asset.bytes
-        }),
+        body,
     )
         .into_response();
-    if asset.gzip && accepts_gzip {
+    if let Some(encoding) = content_encoding {
         response
             .headers_mut()
-            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
     }
     response
 }
 
-/// Resolves a request path to a regular file inside `root`, or `None`.
 fn confined(root: &Path, path: &str) -> Option<PathBuf> {
     let relative = Path::new(path.trim_start_matches('/'));
     if path.contains('\\')

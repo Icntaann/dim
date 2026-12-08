@@ -24,7 +24,6 @@ async fn frame(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Value {
     read_frame(reader).await.expect("the peer stays open")
 }
 
-/// The reply to `id`, skipping the notifications that may come first.
 async fn reply(reader: &mut (impl AsyncBufReadExt + Unpin), id: u64) -> Value {
     loop {
         let frame = frame(reader).await;
@@ -42,8 +41,6 @@ async fn send(writer: &mut (impl AsyncWriteExt + Unpin), value: Value) {
     writer.flush().await.unwrap();
 }
 
-/// An ACP call names no line: the gateway reads the Session's default branch
-/// once and every call it makes reaches it (design §4, §9, §14).
 #[tokio::test]
 async fn a_gateway_call_without_a_line_targets_the_default_branch() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -203,8 +200,6 @@ async fn a_gateway_call_without_a_line_targets_the_default_branch() {
         .await
         .unwrap()
         .unwrap();
-    // The prompt is answered on the line the default branch names; the reply
-    // itself is not this test's subject.
     drop(read);
     let _ = write.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(5), finished).await;
@@ -213,7 +208,6 @@ async fn a_gateway_call_without_a_line_targets_the_default_branch() {
     server.await.unwrap();
 }
 
-/// The option a session reply or a config update states for `id`.
 fn option<'a>(value: &'a Value, id: &str) -> &'a Value {
     value
         .pointer("/result/configOptions")
@@ -225,7 +219,6 @@ fn option<'a>(value: &'a Value, id: &str) -> &'a Value {
         .expect("the named option")
 }
 
-/// The next `session/update` that carries config options.
 async fn config_update(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Value {
     loop {
         let frame = frame(reader).await;
@@ -235,11 +228,6 @@ async fn config_update(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Value {
     }
 }
 
-/// The model is the loaded line's own, at or below its cursor: the attach
-/// reply's model is the root's (design §14), so a Session whose conversation is
-/// on a line shows the configuration that line adopted, and only the root takes
-/// the reply's. The reply names the line and the directory only answers for a
-/// server that does not carry the field (design §14).
 #[tokio::test]
 async fn a_gateway_load_folds_the_default_branchs_cursor() {
     for (line, cursor, listed_line) in [
@@ -375,8 +363,6 @@ async fn a_gateway_load_folds_the_default_branchs_cursor() {
         send(&mut write,json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"session","cwd":cwd,"mcpServers":[]}})).await;
         let loaded = reply(&mut read, 2).await;
         assert!(loaded["error"].is_null(), "{loaded}");
-        // The reply's model is the root's, so only the root shows it; a line
-        // shows the configuration its own window adopted at or below the cursor.
         assert_eq!(
             option(&loaded, "model")["currentValue"],
             json!(if line == "main" { "A" } else { "B" }),
@@ -402,10 +388,6 @@ async fn a_gateway_load_folds_the_default_branchs_cursor() {
     }
 }
 
-/// The production display transcript omits `context/configured`: a line's
-/// adopted model comes from `session.model.get` at the cursor its attach
-/// reply names, and a superseded model update refreshes from the same read
-/// rather than the reply's root configuration.
 #[tokio::test]
 async fn a_gateway_line_reads_its_model_when_display_omits_the_configuration() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -565,9 +547,6 @@ async fn a_gateway_line_reads_its_model_when_display_omits_the_configuration() {
     server.await.unwrap();
 }
 
-/// A superseded refresh re-reads the line's configuration at its own cutoff:
-/// a configuration older than that cutoff arrives late and must not replace
-/// the refreshed model.
 #[tokio::test]
 async fn a_gateway_refresh_keeps_its_cutoff_against_a_delayed_configuration() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -743,8 +722,6 @@ async fn a_gateway_refresh_keeps_its_cutoff_against_a_delayed_configuration() {
     server.await.unwrap();
 }
 
-/// The requests a recovered Session makes, answered as a Session on `line`
-/// would answer them.
 async fn serve_recovery(
     read: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     write: &mut tokio::net::unix::OwnedWriteHalf,
@@ -825,8 +802,6 @@ async fn serve_recovery(
                     .as_object()
                     .is_some_and(|params| params.contains_key("inputId"))
                 {
-                    // The moved default holds no such input: a real server
-                    // answers nothing for it, and this fixture says so.
                     send(
                         write,
                         json!({"jsonrpc":"2.0","id":id,"error":{
@@ -852,10 +827,6 @@ async fn serve_recovery(
     }
 }
 
-/// A prompt in flight when the default branch moved is settled on the line that
-/// accepted it: the reattach follows the new default, so this connection can no
-/// longer carry the old line's turn, and the prompt is answered instead of
-/// reading the new line for the old input (design §14).
 #[tokio::test]
 async fn a_recovery_settles_the_prompt_the_moved_default_left_behind() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -965,8 +936,6 @@ async fn a_recovery_settles_the_prompt_the_moved_default_left_behind() {
         }
         drop(write);
         drop(read);
-        // The client reconnects and recovers; the default moved to `line-1`
-        // while it was away.
         let (stream, _) = listener.accept().await.unwrap();
         let (read, mut write) = stream.into_split();
         let mut read = BufReader::new(read);
@@ -1024,11 +993,6 @@ async fn a_recovery_settles_the_prompt_the_moved_default_left_behind() {
     server.await.unwrap();
 }
 
-/// A load whose default branch is a line hands the request's `expectedConfig`
-/// to the checked attach, reads the directory only after the attach passed,
-/// and shows that line's own model instead of the attach reply's root model.
-/// Writing the model afterwards targets the line, and a temporary route keeps
-/// the catalog provider the model was chosen under (design §14).
 #[tokio::test]
 async fn a_gateway_load_keeps_the_default_line_apart_from_the_root() {
     let home = tempfile::tempdir_in("/tmp").unwrap();

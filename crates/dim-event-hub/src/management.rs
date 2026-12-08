@@ -1,6 +1,3 @@
-//! The `eventhub` management namespace (design §6, A.3), registered the way
-//! Scheduler registers `schedule`: servers of protected-local connections
-//! only.
 use crate::{
     hub::Shared,
     model::{ListRequest, Origin, SubscribeRequest, UnsubscribeRequest},
@@ -13,7 +10,6 @@ use std::sync::Arc;
 
 pub(crate) const NAMESPACE: &str = "eventhub";
 
-/// The namespace's methods, in the design's order (design A.3).
 pub(crate) fn declarations() -> Vec<MethodDecl> {
     vec![
         MethodDecl::new("eventhub.sources", false, Interruption::Report),

@@ -1,6 +1,3 @@
-//! Hooks configuration: the `hooks`, `hooks-projects` and `hooks-plugins`
-//! Settings sources, the project file `.dimcode/hooks.json` and the `hooks.*`
-//! management methods (Hooks design A.1, A.2, A.7, appendix D item 8).
 use dim_agent_capabilities::{file_storage::FileStoragePlugin, methods::Owner};
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
@@ -56,7 +53,6 @@ impl Fixture {
         }
     }
 
-    /// One `hooks.*` call, as the RPC layer makes it.
     async fn call(
         &self,
         method: &str,
@@ -116,7 +112,6 @@ async fn catalog_reports_sources_states_and_never_reads_foreign_hook_files() {
     assert_eq!(catalog["sources"][0]["state"], "missing");
     assert_eq!(catalog["hooks"], json!([]));
 
-    // A Claude or Codex file in the workspace and in the home is not a source.
     for path in [
         fixture.project.join(".claude/settings.json"),
         fixture.home.join(".claude/settings.json"),
@@ -175,7 +170,6 @@ async fn catalog_reports_sources_states_and_never_reads_foreign_hook_files() {
     assert_eq!(by_event("PreToolUse")["state"], "ok");
     assert_eq!(by_event("UnknownEvent")["state"], "unsupported");
 
-    // An invalid document is a source state, not a failed call.
     fs::write(fixture.project.join(".dimcode/hooks.json"), b"{ nope").unwrap();
     let catalog = fixture
         .call(
@@ -219,8 +213,6 @@ async fn project_hooks_stay_disabled_until_the_user_enables_them_and_edits_apply
         .unwrap();
     assert_eq!(catalog["sources"][1]["enabled"], true);
 
-    // A stale revision is a conflict; the workspace's own document cannot
-    // change its enablement.
     let stale = fixture
         .call(
             "hooks.set_enabled",
@@ -237,7 +229,6 @@ async fn project_hooks_stay_disabled_until_the_user_enables_them_and_edits_apply
         true
     );
 
-    // A later edit is read by the next catalog call: nothing is cached.
     fixture.write_project(documents(json!({
         "Stop": [{"hooks": [handler("second")]}],
     })));
@@ -248,7 +239,6 @@ async fn project_hooks_stay_disabled_until_the_user_enables_them_and_edits_apply
     assert_eq!(catalog["hooks"][0]["command"], "second");
     assert_eq!(catalog["sources"][1]["enabled"], true);
 
-    // Disabling again keeps the file and stops the source.
     let disabled = fixture
         .call(
             "hooks.set_enabled",
@@ -297,8 +287,6 @@ async fn a_user_document_is_saved_with_revisions_and_reports_disable_all_hooks()
     assert_eq!(catalog["sources"][0]["state"], "ok");
     assert_eq!(catalog["hooks"].as_array().unwrap().len(), 2);
     assert_eq!(catalog["disableAllHooks"], false);
-    // The reply carries the document a client edits: reading it and writing
-    // it back is the client's whole edit path, with no second source.
     assert_eq!(
         catalog["userDocument"]["hooks"]["SessionStart"][0]["hooks"][0]["command"],
         "welcome"
@@ -317,7 +305,6 @@ async fn a_user_document_is_saved_with_revisions_and_reports_disable_all_hooks()
     let catalog = fixture.call("hooks.catalog", json!({})).await.unwrap();
     assert_eq!(catalog["hooks"].as_array().unwrap().len(), 2);
 
-    // A document that does not parse is refused without writing.
     let rejected = fixture
         .call(
             "hooks.save",
@@ -331,10 +318,7 @@ async fn a_user_document_is_saved_with_revisions_and_reports_disable_all_hooks()
         revision
     );
 
-    // The revision from before the update is stale: the CAS refuses it and
-    // writes nothing.
     let previous = revision.clone();
-    // disableAllHooks is reported and does not change the catalog.
     let updated = fixture
         .call(
             "hooks.save",
@@ -368,9 +352,6 @@ async fn a_user_document_is_saved_with_revisions_and_reports_disable_all_hooks()
     fs::remove_dir_all(&fixture.home).unwrap();
 }
 
-/// A.2 and PluginManager §3.7: Hooks' owner operations keep a plugin's
-/// document in `hooks-plugins`, list it as the source `plugin:<id>`, report a
-/// document they refuse, and are the only writers of that source.
 #[tokio::test]
 async fn plugin_documents_are_registered_listed_and_kept_by_their_owner() {
     let fixture = Fixture::new().await;
@@ -414,8 +395,6 @@ async fn plugin_documents_are_registered_listed_and_kept_by_their_owner() {
         "{stored}"
     );
 
-    // The source is listed after the user's, enabled without any workspace
-    // enablement, with the plugin directory as its path.
     let cwd = fixture.project.to_str().unwrap().to_owned();
     let catalog = fixture
         .call("hooks.catalog", json!({"cwd": cwd}))
@@ -434,7 +413,6 @@ async fn plugin_documents_are_registered_listed_and_kept_by_their_owner() {
     assert_eq!(catalog["hooks"][0]["event"], "Stop");
     assert_eq!(catalog["hooks"][0]["state"], "ok");
 
-    // No `hooks.*` method writes the registrations.
     let kept = fs::read(fixture.home.join("hooks-plugins.json")).unwrap();
     let user_revision = catalog["userRevision"].as_str().unwrap().to_owned();
     fixture
@@ -459,8 +437,6 @@ async fn plugin_documents_are_registered_listed_and_kept_by_their_owner() {
         "a hooks.* method wrote hooks-plugins"
     );
 
-    // A document that does not parse is refused, leaves no entry, and is
-    // remembered for PluginManager.
     let refused = service
         .register_plugin(
             "broken".into(),
@@ -512,7 +488,6 @@ async fn plugin_documents_are_registered_listed_and_kept_by_their_owner() {
 
     assert_eq!(service.plugins(&fixture.cancel).await.unwrap(), ["kit"]);
 
-    // A second registration replaces the first, and withdrawal removes it.
     service
         .register_plugin(
             "kit".into(),

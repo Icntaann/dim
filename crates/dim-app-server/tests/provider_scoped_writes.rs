@@ -79,8 +79,6 @@ async fn rpc(
         .unwrap()
 }
 
-/// A summary reply returns the committed version without building the catalog
-/// or management view it would discard; a full reply still builds its catalog.
 async fn summary_model_and_preference_replies_build_no_discarded_projection() {
     let cancel = CancellationToken::new();
     let home = temp_home("provider-summary-reply");
@@ -228,9 +226,6 @@ async fn assert_known_target_decodes(
     root.shutdown().await.unwrap();
 }
 
-/// At one and 4096 models, a known-target summary write decodes only the
-/// target's own descriptor rows: its default row when it has one and its
-/// override when it has one.
 async fn summary_writes_decode_only_the_target_at_one_and_4096_models() {
     let cancel = CancellationToken::new();
     for size in [1, 4096] {
@@ -280,9 +275,6 @@ async fn summary_writes_scope_their_replies_and_payloads() {
     an_enabled_static_provider_without_a_credential_requires_auth().await;
 }
 
-/// The static write guard keeps its typed error: enabling a non-anonymous
-/// Provider with no credential is refused as auth-required, not as a storage
-/// validation failure.
 async fn an_enabled_static_provider_without_a_credential_requires_auth() {
     let cancel = CancellationToken::new();
     let home = temp_home("provider-auth-required");

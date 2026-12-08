@@ -1,7 +1,3 @@
-//! Branch TypeScript parts on the exported branch services
-//! (branch-typescript.md): a row that injects `dispatcher` runs in every
-//! branch, follows its committed events in order and writes input through
-//! `timelineTree`.
 use super::*;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::SessionLines;
@@ -35,7 +31,6 @@ fn branch_part() -> SessionTypeScriptConfig {
     }
 }
 
-/// The first input owned by `branch` whose raw block starts with `prefix`.
 pub(super) async fn marked(
     agent: &dim_agent_runtime::Agent,
     session: &str,
@@ -61,7 +56,6 @@ pub(super) async fn marked(
     .await
     .expect("the branch part writes its marker")
 }
-/// How many inputs owned by `branch` carry a raw block starting with `prefix`.
 pub(super) async fn count(
     agent: &dim_agent_runtime::Agent,
     session: &str,
@@ -116,7 +110,6 @@ async fn assert_line_state(
     assert_eq!(state["cursor"], serde_json::Value::Null);
 }
 
-/// A server on persistent storage, so a restart restores the Sessions.
 pub(super) async fn launch_stored(
     config: ServerConfig,
 ) -> (RunningServer, dim_agent_runtime::Agent) {
@@ -129,7 +122,6 @@ pub(super) async fn launch_stored(
     (server, agent)
 }
 
-/// Waits until `expected` copies of the registered part `part` are Active.
 async fn loaded(server: &RunningServer, part: &str, expected: usize) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -291,7 +283,6 @@ async fn node_branch_typescript_part_follows_events_and_writes_input() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// While armed, holds each new branch's build in `apply` until released.
 #[derive(Default)]
 struct BuildHold {
     armed: AtomicBool,
@@ -323,10 +314,6 @@ impl rutis::host::DynPlugin for HoldBuild {
     }
 }
 
-/// `timelineTree.create` takes the caller's cancellation as an explicit
-/// argument, as C4's `cancelled` does: one that never completes lets the
-/// child be created; one that has completed ends the call `Cancelled`. A
-/// creation already committed is a fact TimelineTree finishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_branch_typescript_create_takes_explicit_cancellation() {
@@ -421,11 +408,6 @@ async fn node_branch_typescript_create_takes_explicit_cancellation() {
     server.join().await.unwrap();
 }
 
-/// Extension events (ADR 001, issue #2): a TypeScript branch part appends an
-/// event of its own domain through the exported branch `timeline` and
-/// subscribes to it by key like any other event. An event in a core domain
-/// that matches no core contract is rejected when decoded and commits
-/// nothing. The event persists and restores; v3 clients do not receive it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_branch_typescript_writes_and_follows_extension_events() {

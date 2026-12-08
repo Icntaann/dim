@@ -1,8 +1,3 @@
-//! The reply-language carrier ([PromptSources §3]): `session.language.get` and
-//! `.update` over public RPC on an App Server with native storage and
-//! PromptSources, and the `dim/language` state it feeds.
-//!
-//! [PromptSources §3]: ../../../docs/design/plugins/PromptSources.md
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
     adapters::MockTools, defaults, model_provider::ModelProviderPlugin,
@@ -24,8 +19,6 @@ use tokio::{
 
 const BLOCK: &str = "The operator set this session's reply language to ";
 
-/// A disposable home: the database directory, a working directory and the
-/// socket. Never the product home.
 struct Home(PathBuf);
 impl Home {
     fn new() -> Self {
@@ -68,8 +61,6 @@ fn builder(with_sources: bool) -> AgentBuilder {
     builder
 }
 
-/// Serves from `home`; `prompt_sources` selects an assembly with the
-/// `dim/language` source or one without it.
 async fn launch(home: &Home, with_sources: bool) -> RunningServer {
     let models = AimuxModels::from_config(
         serde_json::from_value::<ModelConfigFile>(json!({
@@ -93,8 +84,6 @@ struct Client {
     stream: BufReader<UnixStream>,
     id: u64,
     hello: Value,
-    /// Replies that arrived before the call that waits for them: two
-    /// concurrent calls may answer in either order.
     early: std::collections::BTreeMap<u64, Value>,
 }
 impl Client {
@@ -118,12 +107,10 @@ impl Client {
         client.hello = hello;
         client
     }
-    /// The response to one request; notifications in between are skipped.
     async fn rpc(&mut self, method: &str, params: Value) -> Value {
         let id = self.send(method, params).await;
         self.reply(id).await
     }
-    /// Writes one request without waiting for its reply.
     async fn send(&mut self, method: &str, params: Value) -> u64 {
         self.id += 1;
         let request = json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params});
@@ -181,7 +168,6 @@ impl Client {
         assert!(submitted.get("error").is_none(), "{submitted}");
         self.idle(session, branch).await;
     }
-    /// Waits until `branch` has no turn running.
     async fn idle(&mut self, session: &str, branch: &str) {
         let idle = self
             .rpc(
@@ -204,7 +190,6 @@ impl Client {
     }
 }
 
-/// `(JSON-RPC code, appError)` of a failed reply.
 fn failure(reply: &Value) -> (i64, &str) {
     (
         reply["error"]["code"]
@@ -229,8 +214,6 @@ async fn events_on(session: &Session, branch: &str) -> Vec<Arc<dim_agent_types::
     chain_events(session, branch, ..).await.unwrap()
 }
 
-/// Every reply-language block of `main`, oldest first: its text and whether
-/// it retires the state.
 async fn language_blocks(session: &Session) -> Vec<(String, bool)> {
     language_blocks_on(session, "main").await
 }
@@ -255,7 +238,6 @@ async fn language_blocks_on(session: &Session, branch: &str) -> Vec<(String, boo
         .collect()
 }
 
-/// The mode each reply-language input was written with.
 async fn language_modes(session: &Session) -> Vec<Option<dim_agent_types::InputMode>> {
     events(session)
         .await
@@ -324,7 +306,6 @@ fn turn_starts(events: &[Arc<dim_agent_types::AgentEvent>]) -> usize {
         .count()
 }
 
-/// The stored `language` member of the Session record, read around the daemon.
 fn stored_language(home: &Home, session: &str) -> Option<String> {
     let config: String = Connection::open(home.database())
         .unwrap()
@@ -534,7 +515,6 @@ async fn restore_reads_the_record() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // The first restore path: the record the update wrote.
     let server = launch(&home, true).await;
     let mut client = Client::connect(&server).await;
     let read = client.get(&sid).await;
@@ -552,7 +532,6 @@ async fn restore_reads_the_record() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // The second: a write made around the daemon.
     set_stored_language(&home, &sid, "de");
     let server = launch(&home, true).await;
     let mut client = Client::connect(&server).await;
@@ -578,7 +557,6 @@ async fn a_client_that_never_selects_keeps_the_base_rule() {
     let home = Home::new();
     let server = launch(&home, true).await;
     let mut client = Client::connect(&server).await;
-    // An older client sends neither the create member nor the methods.
     let sid = client.create(&home, json!({})).await;
     client.submit(&sid, "hello").await;
     let session = live_session(&server, &sid);
@@ -589,8 +567,6 @@ async fn a_client_that_never_selects_keeps_the_base_rule() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // An assembly without PromptSources answers explicitly: no default, no
-    // block, and the record keeps whatever the client declared.
     let server = launch(&home, false).await;
     let mut client = Client::connect(&server).await;
     let sid = client.create(&home, json!({"language": "fr"})).await;
@@ -616,7 +592,6 @@ async fn through(client: &mut Client, session: &str, branch: &str) -> u64 {
     page["result"]["through"].as_u64().unwrap()
 }
 
-/// Opens a child of `parent` at its last rest point.
 async fn open_line(client: &mut Client, session: &str, parent: &str, prompt: &str) -> String {
     let at = through(client, session, parent).await;
     let created = client
@@ -647,9 +622,6 @@ async fn a_loaded_side_branch_adopts_an_update_without_a_wake() {
     let sent = requests_on(&session, &side).await.len();
     let changed = client.update(&sid, json!("fr")).await;
     assert_eq!(changed["result"]["outcome"], "adopted", "{changed}");
-    // The reply waits for the branch's adoption: the update itself starts no
-    // turn, so the single request that follows belongs to the submission and
-    // must already carry the value.
     assert_eq!(
         turn_starts(&events_on(&session, &side).await),
         turns,
@@ -680,8 +652,6 @@ async fn a_loaded_side_branch_adopts_an_update_without_a_wake() {
     server.join().await.unwrap();
 }
 
-/// Waits twenty checks (the fixture's 10 ms period) and then asserts the
-/// branch stayed asleep and its next request carries exactly one block.
 async fn a_branch_keeps_one_block(
     client: &mut Client,
     session: &Session,
@@ -706,9 +676,6 @@ async fn a_branch_keeps_one_block(
     );
 }
 
-/// A branch whose history already carries the value holds exactly one
-/// block: its check compares the loaded entry with the one its snapshot
-/// replayed under the same key and starts no turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_branch_opened_after_the_value_was_applied_holds_one_block() {
     let home = Home::new();
@@ -720,12 +687,9 @@ async fn a_branch_opened_after_the_value_was_applied_holds_one_block() {
     client.submit(&sid, "first").await;
     let session = live_session(&server, &sid);
 
-    // (a) Chosen at creation: the branch replays main's opening block.
     let first = open_line(&mut client, &sid, "main", "side work").await;
     a_branch_keeps_one_block(&mut client, &session, &sid, &first, "Japanese").await;
 
-    // (b) Changed, applied by a main turn, then the branch opens: it
-    // replays the update's block from main's history.
     let changed = client.update(&sid, json!("ko")).await;
     assert_eq!(changed["result"]["outcome"], "adopted", "{changed}");
     client.submit(&sid, "after the update").await;
@@ -763,13 +727,11 @@ async fn a_fork_inherits_the_value_it_was_created_with() {
         1
     );
 
-    // A change on main does not rewrite the fork it was cut from.
     let changed = client.update(&sid, json!("de")).await;
     assert_eq!(changed["result"]["outcome"], "adopted", "{changed}");
     assert_eq!(language_of(&client.get(&sid).await), Some("de".into()));
     assert_eq!(language_of(&client.get(&fork).await), Some("zh-CN".into()));
 
-    // A fork cut after the update carries the updated value.
     let later = client
         .rpc("session.fork", json!({"sessionId": sid, "at": 0}))
         .await;

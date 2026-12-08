@@ -1,4 +1,3 @@
-//! Disposable Session bindings; configured MCP sources and their publisher are unchanged.
 use super::{
     McpConnection,
     config::{self, McpServerSettings},
@@ -36,9 +35,6 @@ use tokio_util::task::TaskTracker;
 pub(super) const LEASE: Duration = Duration::from_secs(30);
 const NAMESPACE: &str = "session.mcp_temporary";
 
-/// A temporary binding is the client's own document, so every reference
-/// expands with `Origin::User`: no field is guarded and no credential names
-/// are needed.
 fn temporary_expansion(configuration: &McpServerSettings) -> McpServerSettings {
     config::expand(
         configuration,
@@ -69,8 +65,6 @@ struct Binding {
     view: FiberView,
     deadline: Mutex<Instant>,
     ready: watch::Receiver<Option<Result<(), RpcError>>>,
-    /// The connection that supplied this binding, adopted only while none is
-    /// recorded or the recorded one has closed.
     owner: McpBindingOwner,
 }
 type Bindings = Arc<Mutex<BTreeMap<uuid::Uuid, Arc<Binding>>>>;
@@ -80,8 +74,6 @@ fn failed() -> RpcError {
         "Temporary MCP server initialization or connection failed",
     )
 }
-/// The same refusal with the server's cause appended, so a refused tool list
-/// names the tool and the schema path.
 fn failed_because(error: &McpServerError) -> RpcError {
     RpcError::service(
         "mcp_binding_failed",

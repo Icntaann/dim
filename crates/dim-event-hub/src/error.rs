@@ -1,14 +1,7 @@
-//! The codes EventHub answers, and the translation of the `sessions` codes
-//! it passes through (design A.1–A.3, Appendix C).
 use dim_app_server::plugin_files::PluginFileError;
 
-/// A `sessions` call whose outcome is unknown: the call failed or its reply
-/// could not be read, so whether the write happened is not known (design
-/// §2.3, Appendix C).
 pub const TRANSPORT: &str = "transport";
 
-/// A refused EventHub call: the code of Appendix C and the message its caller
-/// reads.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct EventHubError {
@@ -55,14 +48,10 @@ impl EventHubError {
 
 impl From<PluginFileError> for EventHubError {
     fn from(error: PluginFileError) -> Self {
-        // The change did not happen and the in-memory set is unchanged
-        // (Appendix C's `storage`).
         Self::storage(error.to_string())
     }
 }
 
-/// A `sessions` error code as EventHub answers it. A code the design does not
-/// name is `failed`, which is what every other refused input is.
 pub fn sessions_code(code: &str) -> &'static str {
     match code {
         "session_closed" | "no_session" | "Closed" => "session_closed",
@@ -77,7 +66,6 @@ pub fn sessions_code(code: &str) -> &'static str {
     }
 }
 
-/// The message text of a `sessions` error envelope.
 pub struct SessionsFailure {
     pub code: String,
     pub message: String,

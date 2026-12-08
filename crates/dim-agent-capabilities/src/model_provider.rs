@@ -28,31 +28,21 @@ use std::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-/// The running request.
 struct Current {
     request_id: String,
     cancel: CancellationToken,
-    /// Decides a steer consumed while it runs against its received output.
     gate: Arc<OutputGate>,
 }
 
 #[derive(Default)]
 struct ModelState {
     current: Option<Current>,
-    /// A call handed over after a steer of its request was applied is
-    /// cancelled without running (ADR agent-029 decision 5).
     steer: SteerMark,
-    /// Set by `stop/interrupt` until the interrupted turn ends or the next
-    /// one starts: requests that still arrive belong to the interrupted turn
-    /// and are cancelled. Folded from consumed events, so rebuilt on load.
     interrupted: Option<String>,
-    /// Why the current operation was cancelled by an interrupt.
     stop_reason: Option<String>,
     closed: bool,
 }
 
-/// The terminal fact's durable failure: the host facts, including the attempt
-/// count the recovery loop recorded, and this attempt's retry boundary.
 fn model_failure(
     facts: ModelFailureFacts,
     retried: bool,
@@ -76,13 +66,9 @@ fn model_failure(
     }
 }
 
-/// What one request's output leaves for its terminal fact.
 struct Terminal<'a> {
-    /// Calls a failed terminal closes in the same batch.
     started: &'a [StartedCall],
-    /// Whether a retry replaced an earlier attempt of this request.
     retried: bool,
-    /// The thinking block the final attempt left open, when it showed one.
     shown_thinking_part_id: Option<String>,
 }
 
@@ -100,8 +86,6 @@ struct ModelProvider {
     progress: Arc<StateCell<ModelProgress>>,
 }
 impl ModelProvider {
-    /// Writes the request's terminal; an output that did not complete closes
-    /// its started calls in the same batch, before the terminal.
     fn complete(
         &self,
         turn_id: &str,
@@ -495,10 +479,6 @@ impl ModelProvider {
             request_id = %call.request_id,
             outcome = tracing::field::Empty,
         );
-        // The committed `model/call` carries the final declaration: before
-        // hooks may have narrowed or replaced it after the snapshot was taken.
-        // Only what the model was finally offered may execute, and nothing can
-        // have committed a tool batch before this request produces output.
         self.binding.constrain(
             &call.request_id,
             call.request.tools.as_deref().map(Vec::as_slice),
@@ -567,10 +547,6 @@ impl ModelProvider {
                 }
             }
         };
-        // The final recheck, the terminal and releasing the request are one
-        // step under the state lock the steer handler takes: a steer consumed
-        // before it replaces a request without output, one consumed after it
-        // finds no running request (time-bus §4).
         let (outcome, submitted) = {
             let mut state = self.state.lock().unwrap();
             let result = match result {
@@ -627,20 +603,14 @@ pub struct ModelProviderPlugin {
     binding: Key<crate::tool_binding::ToolBinding>,
     context: Key<ContextPreparation>,
     host: Key<ModelHost>,
-    /// Each request's connection comes from the process
-    /// `ProviderConnectionResolver`; otherwise it is local.
     resolver: Option<Key<ProviderConnectionResolver>>,
-    /// Optional process service, read at load without gating standalone hosts.
     files: Option<Key<SessionFiles>>,
     lifecycle: Key<BranchLifecycle>,
 }
 impl ModelProviderPlugin {
-    /// Requests run on the local connection.
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Self::with(names, false)
     }
-    /// The network profile resolves each request's connection through the
-    /// process `ProviderConnectionResolver`.
     pub fn process(names: &Names<'_>) -> rutis::Result<Self> {
         Self::with(names, true)
     }

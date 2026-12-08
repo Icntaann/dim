@@ -1,13 +1,3 @@
-//! The tool calls of one model response drawn as one group (port of
-//! `blocks/tool-group.ts` and `tool-group-render.ts`).
-//!
-//! Collapsed, the default, keeps the group header and member cards. Summary
-//! adds one truncated row per call, without output, diffs or script bodies.
-//! Expanded adds the full calls, command output and edit diffs. `/tools`
-//! cycles these forms. The live region and the committed block both draw
-//! through [`render_group`], so a group that settles lands on exactly the rows
-//! it occupied while it ran.
-
 use std::collections::HashMap;
 
 use serde_json::Value;
@@ -19,16 +9,11 @@ use crate::ui::text::{DONE_MARK, FAILED_MARK, RUNNING_MARK, SHELL_MARK, display_
 use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::{Paint, fg, paint};
 
-/// Source lines of one edit's diff before the rest is counted, not shown.
 const DIFF_MAX_LINES: usize = 40;
-/// Line numbers take at least this many columns.
 const LINE_NUMBER_MIN_WIDTH: usize = 3;
-/// Rows one wrapped line may take before the rest is cut.
 const WRAP_MAX_ROWS: usize = 4;
-/// Screen rows of a command's output: its end, unmarked.
 const TAIL_MAX_ROWS: usize = 15;
 
-/// How much of a group is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Detail {
     Collapsed,
@@ -43,8 +28,6 @@ pub enum State {
     Failed,
 }
 
-/// Roles a span is painted in. Command roles follow a shell highlighter: the
-/// program bold, flags and quoted strings coloured, operators dimmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tone {
     Text,
@@ -77,8 +60,6 @@ fn span(text: impl Into<String>, tone: Tone) -> Span {
     }
 }
 
-/// What sits in front of a row; the `*Muted` outcomes are a child call's,
-/// recessive under its header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
     Running,
@@ -90,11 +71,6 @@ enum Mark {
     CommandFailed,
 }
 
-/// `Truncate` keeps one row. `Wrap` continues under the text column and keeps
-/// the text's own line breaks, up to [`WRAP_MAX_ROWS`] (`Rows` up to its
-/// own count), ending the last in `…`; `Whole` keeps every row, however long the command.
-/// `Tail` keeps the last [`TAIL_MAX_ROWS`] rows, as a command's output is
-/// shown, under a `… +N lines` row when there are more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Overflow {
     Truncate,
@@ -106,14 +82,11 @@ enum Overflow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Line {
-    /// Columns before the mark (or before the text when there is none).
     indent: usize,
     mark: Option<Mark>,
     spans: Vec<Span>,
     overflow: Overflow,
-    /// Wrapped rows start this many columns further in than `indent`.
     hang: usize,
-    /// A member card's line: the delegation (request event id) it opens.
     action: Option<String>,
     disclosure: Option<(String, bool)>,
     body_of: Option<String>,
@@ -145,14 +118,12 @@ fn body_line(indent: usize, text: impl Into<String>, tone: Tone, overflow: Overf
     }
 }
 
-/// A tool batch in collapsed, summary and expanded forms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolGroup {
     pub state: State,
     pub detail: Detail,
     pub id: String,
     interactive: bool,
-    /// The delegations its member cards show, by request event id.
     pub cards: Vec<String>,
     pub(crate) source: String,
     pub(crate) awaiting_origins: bool,
@@ -208,7 +179,6 @@ impl Detail {
     }
 }
 
-/// The fields of a call row the group reads.
 struct Call<'a> {
     name: String,
     input: Option<&'a Value>,
@@ -245,8 +215,6 @@ impl<'a> Call<'a> {
         self.input?.get(key)?.as_str().filter(|s| !s.is_empty())
     }
 
-    /// The model-written title, first line only and trimmed; `None` when the
-    /// call has no title or only whitespace.
     fn title(&self) -> Option<String> {
         let title = first_line(self.string("title"));
         let title = title.trim();
@@ -307,7 +275,6 @@ enum Item<'a> {
     Check {
         call: Call<'a>,
     },
-    /// The `agent` tool: delegating, messaging or looking at a member.
     Agent {
         call: Call<'a>,
         detail: String,
@@ -349,19 +316,15 @@ impl<'a> Item<'a> {
         }
     }
 
-    /// A `request` the server refused before a member Session existed.
     fn rejected(&self) -> bool {
         self.call().member.is_some_and(rejected)
     }
 }
 
-/// A delegation the server refused before a member Session existed: its
-/// delivery carries an error and its target never became a member.
 fn rejected(card: &MemberCard) -> bool {
     card.task.finished.is_some() && card.task.kind == TaskKind::Member(MemberTarget::Starting)
 }
 
-/// One batch of calls as a group.
 pub fn project_group(rows: &[&ViewRow], detail: Detail) -> ToolGroup {
     project(rows, detail, None, false)
 }
@@ -999,10 +962,6 @@ fn classify(call: Call<'_>) -> Item<'_> {
     }
 }
 
-/// A plain read-only command reads as the exploring it is, counting
-/// `ls`, `wc` and `git log` among the files and searches. Anything with shell
-/// operators, redirection, substitution or a second line stays a command:
-/// what it does is no longer one program's.
 fn explore_command(
     command: &str,
     result: Option<&str>,
@@ -1107,7 +1066,6 @@ fn running(members: &[&Item<'_>]) -> bool {
         .any(|item| item.call().state == State::Running)
 }
 
-/// `ran 2 commands`: the verb in the progressive while any member runs.
 fn phrase(key: PhraseKey, members: &[&Item<'_>]) -> Vec<Span> {
     let verb = |past: &'static str, progressive: &'static str| {
         t(if running(members) { progressive } else { past })
@@ -1174,7 +1132,6 @@ fn phrase(key: PhraseKey, members: &[&Item<'_>]) -> Vec<Span> {
     vec![span(text, Tone::Text)]
 }
 
-/// `Explored 2 files, 2 searches`: the verb, then the counts muted.
 fn explore_header(members: &[&Item<'_>]) -> Vec<Span> {
     let count = |kind| {
         members
@@ -1203,7 +1160,6 @@ fn explore_header(members: &[&Item<'_>]) -> Vec<Span> {
     ]
 }
 
-/// File paths and total line changes, using `changed` when a write is among them.
 fn edit_header(members: &[&Item<'_>]) -> Vec<Span> {
     let verb = match (all_edits(members), running(members)) {
         (true, false) => "edited",
@@ -1336,8 +1292,6 @@ fn append_section(lines: &mut Vec<Line>, section: Section, items: &[&Item<'_>], 
     }
 }
 
-/// A call to the team: the action and its words; a failure's first line.
-/// A request that started a delegation is drawn as its card.
 fn append_agent(lines: &mut Vec<Line>, call: &Call<'_>, detail: &str) {
     if call.member.is_some() {
         append_card(lines, call, now_ms(), Detail::Expanded);
@@ -1360,7 +1314,6 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// `<1s`, `42s`, `3m07s`.
 fn elapsed_text(ms: u64) -> String {
     match ms {
         0..1000 => "<1s".to_owned(),
@@ -1369,11 +1322,6 @@ fn elapsed_text(ms: u64) -> String {
     }
 }
 
-/// A delegation card: who took the task, the task, the member's observed
-/// model and activity, the delegation's own state and time, and its result —
-/// or, for a request the server refused before a member existed, that
-/// refusal's own text as the reason. Externally supplied text is sanitized
-/// before it is styled.
 fn append_card(lines: &mut Vec<Line>, call: &Call<'_>, now: u64, detail: Detail) {
     use crate::sanitize::safe;
     let Some(card) = call.member else {
@@ -1605,7 +1553,6 @@ fn append_edit(lines: &mut Vec<Line>, call: &Call<'_>, write: bool, single: bool
     }
 }
 
-/// `Checked on background task` and how the wait ended.
 fn append_check(lines: &mut Vec<Line>, call: &Call<'_>) {
     lines.push(header_line(
         2,
@@ -1622,7 +1569,6 @@ fn append_check(lines: &mut Vec<Line>, call: &Call<'_>) {
     }
 }
 
-/// A tool without a phrase of its own: its label and first argument.
 fn append_tool(lines: &mut Vec<Line>, call: &Call<'_>) {
     let detail = summarize_input(call.input);
     let mut spans = vec![span(capitalize(&call.name), Tone::Text)];
@@ -1635,8 +1581,6 @@ fn append_tool(lines: &mut Vec<Line>, call: &Call<'_>) {
     }
 }
 
-/// The failure's first line under the call. A call the run ended on top of
-/// has no result to quote; its `✗` says enough.
 fn append_error(lines: &mut Vec<Line>, call: &Call<'_>, indent: usize) {
     let text = first_line(call.result);
     if !text.is_empty() {
@@ -1646,7 +1590,6 @@ fn append_error(lines: &mut Vec<Line>, call: &Call<'_>, indent: usize) {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DiffLine {
-    /// The unchanged stretch a hunk skips.
     Gap(usize),
     Line {
         marker: char,
@@ -1656,8 +1599,6 @@ enum DiffLine {
     },
 }
 
-/// The diff as printed: `...` for each skipped stretch, then every hunk
-/// line behind its file line number, changes coloured whole, context plain.
 fn append_diff(lines: &mut Vec<Line>, diff: &[DiffLine], compare: bool) {
     let shown = if diff.len() <= DIFF_MAX_LINES + 1 {
         diff
@@ -1772,9 +1713,6 @@ fn append_diff(lines: &mut Vec<Line>, diff: &[DiffLine], compare: bool) {
     }
 }
 
-/// Every hunk line, context included, each behind its file line number; a gap
-/// opens every hunk. Only hunk bodies are read, so `---`/`+++` inside one are
-/// content.
 fn read_diff_lines(diff: &str) -> Vec<DiffLine> {
     let mut lines = Vec::new();
     let mut numbers: Option<(usize, usize)> = None;
@@ -1812,7 +1750,6 @@ fn post_increment(value: &mut usize) -> usize {
     *value - 1
 }
 
-/// `@@ -a[,b] +c[,d] @@`: the old and new start lines.
 fn hunk_header(line: &str) -> Option<(usize, usize)> {
     let rest = line.strip_prefix("@@ -")?;
     let (old, rest) = rest.split_once(" +")?;
@@ -1887,7 +1824,6 @@ fn section_runs<'b, 'a>(items: &[&'b Item<'a>]) -> Vec<Vec<&'b Item<'a>>> {
     runs
 }
 
-/// A counted noun's `(one, other)` forms, English keys of [`t`].
 type Noun = (&'static str, &'static str);
 
 const FILE: Noun = ("1 file", "{count} files");
@@ -1942,8 +1878,6 @@ fn command_program(command: &str) -> Option<String> {
     }
 }
 
-/// The title that stands for a batch of one card: a command with no child
-/// calls, or a program over the children it collects.
 fn single_card_title(roots: &[&Item<'_>], children: &[&Item<'_>]) -> Option<String> {
     let [item] = roots else {
         return None;
@@ -1955,16 +1889,12 @@ fn single_card_title(roots: &[&Item<'_>], children: &[&Item<'_>]) -> Option<Stri
     }
 }
 
-/// The title in place of the phrase, keeping the counts that follow it.
 fn titled_header(title: &str, header: &[Span]) -> Vec<Span> {
     let mut spans = vec![span(title.to_owned(), Tone::Text)];
     spans.extend(header.iter().skip(1).cloned());
     spans
 }
 
-/// Shell words in the roles a highlighter gives them: the program after every
-/// operator bold, flags and quoted strings coloured, operators recessive.
-/// Every character of the command lands in some span.
 fn highlight_command(command: &str) -> Vec<Span> {
     let mut spans = Vec::new();
     let mut expect_program = true;
@@ -2020,8 +1950,6 @@ fn highlight_command(command: &str) -> Vec<Span> {
     spans
 }
 
-/// Length of the shell operator `text` starts with: `2>&1`, `&&`, `||`, `|`,
-/// `;`, `&`, `>`, `>>`, `2>`, `<`.
 fn operator_len(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let digit = bytes[0].is_ascii_digit();
@@ -2041,8 +1969,6 @@ fn normalize(text: &str) -> String {
     crate::sanitize::safe(&text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
-/// The text's lines, trailing blanks trimmed and blank lines at either end
-/// dropped.
 fn output_lines(text: Option<&str>) -> Vec<String> {
     let Some(text) = text else {
         return Vec::new();
@@ -2083,8 +2009,6 @@ fn grep_matches(result: Option<&str>) -> impl Iterator<Item = &str> {
         .map(str::trim)
 }
 
-/// First string among the well-known input keys, else the first string
-/// value, whitespace collapsed.
 fn summarize_input(input: Option<&Value>) -> String {
     let Some(object) = input.and_then(Value::as_object) else {
         return String::new();
@@ -2133,10 +2057,6 @@ fn capitalize(text: &str) -> String {
     }
 }
 
-/// The group's rows at `width`. `spinner` is the glyph of running marks.
-///
-/// Interactive headers show `▸` (collapsed) or `▾` (expanded). Non-interactive
-/// groups have no disclosure markers in any detail mode.
 pub fn render_group(group: &ToolGroup, width: usize, p: &Palette, spinner: &str) -> Vec<String> {
     lay_out_group(group, width, p, spinner).0
 }
@@ -2164,8 +2084,6 @@ pub fn disclosure_rows(group: &ToolGroup, width: usize, p: &Palette) -> Vec<usiz
         .collect()
 }
 
-/// The nearest enclosing open node and its header row (in group coordinates)
-/// for a detail/body row of an interactive group.
 pub fn body_disclosure_at<'a>(
     group: &'a ToolGroup,
     width: usize,
@@ -2187,7 +2105,6 @@ pub fn body_disclosure_at<'a>(
     Some((node, starts[header]))
 }
 
-/// The delegation a row of the drawn group opens: a member card's line.
 pub fn action_at<'a>(
     group: &'a ToolGroup,
     width: usize,
@@ -2204,7 +2121,6 @@ pub fn action_at<'a>(
     group.lines()[line].action.as_deref()
 }
 
-/// The Session cards a keyboard pick can stop on, in drawing order.
 pub fn card_actions(group: &ToolGroup) -> Vec<&str> {
     let mut actions: Vec<&str> = Vec::new();
     for action in group
@@ -2219,7 +2135,6 @@ pub fn card_actions(group: &ToolGroup) -> Vec<&str> {
     actions
 }
 
-/// Rows `[start, end)` of the drawn group that a card's lines take.
 pub fn card_rows(
     group: &ToolGroup,
     width: usize,
@@ -2238,7 +2153,6 @@ pub fn card_rows(
     Some((starts[first], end))
 }
 
-/// The group's rows and the first row of each of its lines.
 fn lay_out_group(
     group: &ToolGroup,
     width: usize,
@@ -2320,7 +2234,6 @@ fn mark_text(mark: Mark, spinner: &str, p: &Palette) -> String {
     )
 }
 
-/// One grapheme of a row with its tone and width.
 type Cell = (String, Tone, usize);
 
 fn paint_cells(cells: &[Cell], p: &Palette) -> String {
@@ -2362,9 +2275,6 @@ fn paint_cells(cells: &[Cell], p: &Palette) -> String {
     out
 }
 
-/// Spans cut into rows by cell width, laid out only as far as the rows that
-/// will be shown: a command's output can run to megabytes, and its budget is
-/// fifteen rows.
 fn layout(
     spans: &[Span],
     first_width: usize,
@@ -2528,9 +2438,6 @@ fn layout_paths(spans: &[Span], width: usize) -> Vec<Cell> {
     row
 }
 
-/// Source lines of the spans wholly above the last [`TAIL_MAX_ROWS`] rows at
-/// `width`, without laying them out: each line takes its width over the row,
-/// at least one.
 fn hidden_lines(spans: &[Span], width: usize) -> usize {
     let text: String = spans.iter().map(|s| s.text.as_str()).collect();
     let text = normalize(&text);
@@ -2552,7 +2459,6 @@ fn cells_of(text: &str, tone: Tone) -> Vec<Cell> {
         .collect()
 }
 
-/// The row cut to fit `width` with a closing `…`, on grapheme boundaries.
 fn ellipsize(cells: &[Cell], width: usize) -> Vec<Cell> {
     let budget = width.saturating_sub(1);
     let mut used = 0;
@@ -2569,9 +2475,6 @@ fn ellipsize(cells: &[Cell], width: usize) -> Vec<Cell> {
     row
 }
 
-/// Rows of one line: a row breaks at its last space when it has one — the
-/// space itself is dropped — and mid-word only when a word is wider than the
-/// row.
 fn wrap(cells: &[Cell], first_width: usize, rest_width: usize) -> Vec<Vec<Cell>> {
     let mut rows = Vec::new();
     let mut start = 0;

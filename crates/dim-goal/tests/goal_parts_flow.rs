@@ -1,7 +1,3 @@
-//! Goal's cases over the no-Loop part harness: the real Dispatcher,
-//! Timeline, TimelineTree, SessionMethods, ToolRegistry, PromptGuide,
-//! storage and Settings, with the facts the Loop would write supplied by the
-//! test. Every expectation is a literal text or a written input.
 use crate::support;
 use dim_agent_runtime::{LineCall, RouteError, SessionLines};
 
@@ -9,8 +5,6 @@ use dim_agent_types::{BranchSource, EventKind, InputBlock, InputMode, ToolConten
 use serde_json::json;
 use support::parts::*;
 
-/// The quiet window a negative gate-arrival assertion samples. The producing
-/// task has not been proven to have ended, so a late take-up is a false pass.
 const NEGATIVE: std::time::Duration = std::time::Duration::from_millis(750);
 use support::texts;
 
@@ -38,7 +32,6 @@ async fn goal_reads_current_settings_and_stops_decisions_on_read_failure() {
         "the set trigger, its state record and one continuation"
     );
 
-    // An unreadable document produces no automatic input.
     std::fs::write(env.home().join("goal.json"), r#"{"maxContinuations":0}"#).unwrap();
     env.turn("main", &[&continuation]);
     assert_eq!(
@@ -47,7 +40,6 @@ async fn goal_reads_current_settings_and_stops_decisions_on_read_failure() {
         "an unreadable limit must not produce an automatic input"
     );
 
-    // An explicit null is not a value either (A4).
     std::fs::write(env.home().join("goal.json"), r#"{"maxContinuations":null}"#).unwrap();
     env.turn("main", &[]);
     assert_eq!(
@@ -284,7 +276,6 @@ async fn three_continued_text_only_turns_pause_no_progress() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_call_or_operator_input_resets_the_streak() {
-    // A tool call in a continued turn resets the streak.
     let env = Env::start().await;
     let set = env.set("ship it").await;
     env.turn("main", &[&set]);
@@ -301,8 +292,6 @@ async fn a_tool_call_or_operator_input_resets_the_streak() {
     );
     env.close().await;
 
-    // An operator input restarts the streak: without it the third continued
-    // turn would pause.
     let env = Env::start().await;
     let set = env.set("ship it").await;
     env.turn("main", &[&set]);
@@ -438,8 +427,6 @@ async fn a_reload_drops_the_streak_and_explicit_resume_starts_at_zero() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_background_task_defers_the_turn_end_until_its_end() {
-    // A completed background end does not wake in this harness; its wake is a
-    // separate input whose turn end decides.
     let env = Env::start().await;
     let set = env.set("ship it").await;
     env.turn("main", &[&set]);
@@ -655,9 +642,6 @@ async fn set_reopens_the_goal_and_the_count_restarts() {
     env.close().await;
 }
 
-/// A Queue that commits while the continuation's submission lookup runs
-/// leaves the decision's head behind it: the append refuses the stale
-/// continuation, and the Queue's own turn decides (#1989).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queue_committed_during_the_submission_lookup_holds_the_continuation() {
     let env = Env::start_gated().await;
@@ -712,8 +696,6 @@ async fn a_queue_committed_during_the_submission_lookup_holds_the_continuation()
     env.close().await;
 }
 
-/// Control for the case above: the same Queue, committed before the turn end
-/// decides, holds the continuation. Only the commit point differs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queue_committed_before_the_decision_holds_the_continuation() {
     let env = Env::start_gated().await;
@@ -744,10 +726,6 @@ async fn a_queue_committed_before_the_decision_holds_the_continuation() {
     env.close().await;
 }
 
-/// The pause a turn end decides is stated at the fold the record writer
-/// composes from: a Queue that commits in the settlement window is still
-/// pending there, so the pause waits for that Queue's own turn end instead of
-/// stating the state it already replaced (#2119, C4, C5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queue_committed_before_the_pause_record_holds_the_pause() {
     let env = Env::start_gated().await;
@@ -758,8 +736,6 @@ async fn a_queue_committed_before_the_pause_record_holds_the_pause() {
         .wait_for("main", r#"kind="continuation" count="1""#)
         .await;
 
-    // The limit is reached, so this turn end decides a pause. Its record
-    // writer is held where it settles the decisions and composes the record.
     let mut held = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -775,9 +751,6 @@ async fn a_queue_committed_before_the_pause_record_holds_the_pause() {
         second_end.sequence
     );
 
-    // A driving input commits and folds behind it, and the goal's decisions
-    // are settled, so nothing else states the state that input opens. It is no
-    // operator input, so the count that reached the limit stands.
     let queued = env.emit(
         "main",
         message(vec![raw("keep going", None, false)], InputMode::Queue),
@@ -838,10 +811,6 @@ async fn a_queue_committed_before_the_pause_record_holds_the_pause() {
     env.close().await;
 }
 
-/// The pause record's append is as atomic as its decision: a Queue that
-/// commits after the writer read the fold but before the append commits makes
-/// the append write nothing, and the Queue's own turn end decides the pause
-/// (#2119, C4, C5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queue_committed_before_the_pause_append_holds_the_pause() {
     let env = Env::start_gated().await;
@@ -852,8 +821,6 @@ async fn a_queue_committed_before_the_pause_append_holds_the_pause() {
         .wait_for("main", r#"kind="continuation" count="1""#)
         .await;
 
-    // The limit is reached, so this turn end decides a pause. Its record
-    // writer is held after it read the fold and before its append commits.
     let mut held = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -869,8 +836,6 @@ async fn a_queue_committed_before_the_pause_append_holds_the_pause() {
         second_end.sequence
     );
 
-    // A driving input commits in that window. The append commits only while
-    // the head it composed from stands, so it writes nothing.
     let queued = env.emit(
         "main",
         message(vec![raw("keep going", None, false)], InputMode::Queue),
@@ -901,9 +866,6 @@ async fn a_queue_committed_before_the_pause_append_holds_the_pause() {
     env.close().await;
 }
 
-/// An operator interrupt that folds in a turn-end pause's write window follows
-/// the ended turn: the interrupt's own pause states the fact, and the turn end
-/// states no pause of its own (#2119, Pursuit §4.1, C4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_end_pause_does_not_answer_a_later_interrupt() {
     let env = Env::start_gated().await;
@@ -914,8 +876,6 @@ async fn a_turn_end_pause_does_not_answer_a_later_interrupt() {
         .wait_for("main", r#"kind="continuation" count="1""#)
         .await;
 
-    // The limit is reached, so this turn end decides a pause. Its record writer
-    // is held after it settled the decisions, before it composes.
     let mut held = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -931,13 +891,10 @@ async fn a_turn_end_pause_does_not_answer_a_later_interrupt() {
         second_end.sequence
     );
 
-    // An operator interrupt commits in that window and folds before the writer
-    // reads its cutoff again.
     let interrupt = env.interrupt("main");
     env.dispatched("main", interrupt.sequence).await;
     held.release();
 
-    // The interrupt states the pause; the ended turn states none.
     let pause = env.wait_for("main", r#"status="paused""#).await;
     assert!(
         pause.marker.contains(r#"reason="interrupted""#),
@@ -966,9 +923,6 @@ async fn a_turn_end_pause_does_not_answer_a_later_interrupt() {
     env.close().await;
 }
 
-/// A state record whose append fails is reported to its caller: the writer
-/// does not resume the decisions it settled, so the same pause is not decided
-/// again without a new fact (#2119).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_state_record_takes_no_second_decision() {
     let env = Env::start_gated().await;
@@ -979,8 +933,6 @@ async fn a_failed_state_record_takes_no_second_decision() {
         .wait_for("main", r#"kind="continuation" count="1""#)
         .await;
 
-    // The decision and any second one it may take are held where they read
-    // the fold, so the case sees each of them.
     let mut decision = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -996,8 +948,6 @@ async fn a_failed_state_record_takes_no_second_decision() {
         None,
     );
 
-    // The pause's append fails: its published status no longer matches the
-    // state its writer states, which the writer checks under the commit.
     let failure = env.probe.fail_next_state();
     let second_end = env.tool_turn("main", &[&first]);
     assert_eq!(
@@ -1021,7 +971,6 @@ async fn a_failed_state_record_takes_no_second_decision() {
         "a refused record writes nothing"
     );
 
-    // The failed decision is not taken again while no fact moves the fold.
     let retried = tokio::time::timeout(NEGATIVE, second.arrived()).await;
     assert!(
         retried.is_err(),
@@ -1031,10 +980,6 @@ async fn a_failed_state_record_takes_no_second_decision() {
     env.close().await;
 }
 
-/// A state record whose append fails releases the settlement it held without
-/// taking up the interrupt that settlement deferred: no new fact, so the
-/// interrupt states no pause of its own, and the branch reports the failure to
-/// a read because the settlement cancelled the writer's caller (#2119).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_state_record_takes_up_no_interrupt_it_deferred() {
     let env = Env::start().await;
@@ -1053,8 +998,6 @@ async fn a_failed_state_record_takes_up_no_interrupt_it_deferred() {
     env.dispatched("main", env.timeline("main").committed())
         .await;
 
-    // The failure report's record writer is held where it settled the
-    // decisions, before it composes its record.
     let mut record = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -1084,17 +1027,9 @@ async fn a_failed_state_record_takes_up_no_interrupt_it_deferred() {
         "the failure report's record writer answers the conclusion at {conclusion}"
     );
 
-    // An operator interrupt commits in that window: task admission is
-    // suspended, so its decision waits in the fold.
     let interrupt = env.interrupt("main");
     env.dispatched("main", interrupt.sequence).await;
 
-    // The failure report's append fails. The interrupt's own record is held
-    // where it would state its pause, so the case sees whether it is taken up,
-    // and the writer that failed is held after it released the settlement and
-    // before it answers its caller, so the interrupt's record has every chance
-    // to run while nothing says the writer failed yet. The bound only keeps the
-    // case from waiting forever: reaching either hold is what it must not do.
     let mut again = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -1153,11 +1088,6 @@ async fn a_failed_state_record_takes_up_no_interrupt_it_deferred() {
         "a failed record states no pause of its own, yet it wrote {pauses:?}"
     );
 
-    // The settlement cancelled the writer's caller, so the branch publishes the
-    // failure as it does for any write whose caller is gone: a live read
-    // reports it instead of a state the branch could not state. Releasing the
-    // writer does not wait for the publication, so the read waits on the held
-    // step it follows (#2199).
     assert_eq!(
         tokio::time::timeout(std::time::Duration::from_secs(10), published.arrived())
             .await
@@ -1182,10 +1112,6 @@ async fn a_failed_state_record_takes_up_no_interrupt_it_deferred() {
     env.close().await;
 }
 
-/// A change whose state record fails reports the failure to its caller and
-/// releases the settlement it held without taking up the interrupt that
-/// settlement deferred: the interrupt reaches no append, and a live read still
-/// answers the goal the branch holds in memory (#2119).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_change_takes_up_no_interrupt_it_deferred() {
     let env = Env::start().await;
@@ -1195,8 +1121,6 @@ async fn a_failed_change_takes_up_no_interrupt_it_deferred() {
     let head = env.timeline("main").committed();
     env.dispatched("main", head).await;
 
-    // The pause's writer is held where it settled the decisions, before it
-    // composes its record.
     let mut change = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -1212,9 +1136,6 @@ async fn a_failed_change_takes_up_no_interrupt_it_deferred() {
             "the pause's writer is held at the cutoff it read"
         );
 
-        // An operator interrupt commits in that window: task admission is
-        // suspended, so its decision waits in the fold, and its own record is
-        // held where it would state its pause.
         let interrupt = env.interrupt("main");
         env.dispatched("main", interrupt.sequence).await;
         let mut again = dim_goal::testing::hold_stage(
@@ -1225,13 +1146,9 @@ async fn a_failed_change_takes_up_no_interrupt_it_deferred() {
             Some(interrupt.sequence),
         );
 
-        // The pause's append fails: its published status no longer matches the
-        // state its writer states, which the writer checks under the commit.
         let failure = env.probe.fail_next_state();
         change.release();
         failure.await.expect("the writer refuses the pause");
-        // The bound only keeps the case from waiting forever: reaching the hold
-        // is what the writer that failed must not do.
         tokio::time::timeout(NEGATIVE, again.arrived()).await.ok()
     });
     assert!(
@@ -1259,8 +1176,6 @@ async fn a_failed_change_takes_up_no_interrupt_it_deferred() {
         "a failed change states no pause, yet it wrote {pauses:?}"
     );
 
-    // The failure is the caller's, not the branch's: a live read answers the
-    // goal in memory.
     let read = env
         .goal("get", json!({}))
         .await
@@ -1272,10 +1187,6 @@ async fn a_failed_change_takes_up_no_interrupt_it_deferred() {
     env.close().await;
 }
 
-/// A state record queued behind a change whose append fails returns before the
-/// settlement that change took, so it takes up no interrupt: nothing new moved
-/// the fold after the failed write, and the pause the interrupt states waits
-/// for a later settlement (#2119).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_record_takes_up_no_interrupt_a_failed_change_deferred() {
     let env = Env::start().await;
@@ -1286,9 +1197,6 @@ async fn a_queued_record_takes_up_no_interrupt_a_failed_change_deferred() {
         .wait_for("main", r#"kind="continuation" count="1""#)
         .await;
 
-    // The second turn end decides the limit pause, and its record waits for the
-    // writer before it takes the write guard: the change below writes first and
-    // the record queues behind it.
     let mut writer = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -1306,10 +1214,6 @@ async fn a_queued_record_takes_up_no_interrupt_a_failed_change_deferred() {
         end.sequence
     );
 
-    // The pause's writer holds the guard where it settled the decisions, and an
-    // operator interrupt commits in that window: it supersedes the pause the
-    // turn end decided and waits in the fold, because the settlement holds task
-    // admission.
     let mut change = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -1331,15 +1235,10 @@ async fn a_queued_record_takes_up_no_interrupt_a_failed_change_deferred() {
             Some(interrupt.sequence),
         );
 
-        // The change's append fails, so it states nothing and leaves the
-        // interrupt its settlement deferred with the fold.
         let failure = env.probe.fail_next_state();
         change.release();
         failure.await.expect("the writer refuses the pause");
 
-        // The queued record now takes the guard it waited for. The bound only
-        // keeps the case from waiting forever: reaching the hold is what it must
-        // not do.
         writer.release();
         tokio::time::timeout(NEGATIVE, again.arrived()).await.ok()
     });
@@ -1370,10 +1269,6 @@ async fn a_queued_record_takes_up_no_interrupt_a_failed_change_deferred() {
     env.close().await;
 }
 
-/// A record whose fact a newer change already answered reports that answer
-/// instead of deciding again: the turn end the edit moved states no pause, the
-/// continuation count the edit kept still stands, and the next turn end pauses
-/// at the limit (#2119).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_end_answered_by_a_newer_change_states_no_pause() {
     let env = Env::start().await;
@@ -1384,8 +1279,6 @@ async fn a_turn_end_answered_by_a_newer_change_states_no_pause() {
         .wait_for("main", r#"kind="continuation" count="1""#)
         .await;
 
-    // The second turn end decides the limit pause, and its record waits for the
-    // writer before it takes the write guard.
     let mut writer = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -1401,8 +1294,6 @@ async fn a_turn_end_answered_by_a_newer_change_states_no_pause() {
         end.sequence
     );
 
-    // The edit commits while the record waits: the goal stays active with the
-    // new objective, and the count the limit pause read still stands.
     env.goal("edit", json!({"objective": "ship the fix"}))
         .await
         .expect("the edit writes");
@@ -1423,8 +1314,6 @@ async fn a_turn_end_answered_by_a_newer_change_states_no_pause() {
     );
     released.release();
 
-    // The edit's state is the newest one, and the answered record wrote no
-    // pause over it.
     let writes = env.writes("main").await;
     let states: Vec<String> = writes
         .iter()
@@ -1448,8 +1337,6 @@ async fn a_turn_end_answered_by_a_newer_change_states_no_pause() {
         "the edit states the newest goal"
     );
 
-    // The count still stands at the limit the edit did not reset: the next turn
-    // end pauses there instead of continuing.
     let next = env.tool_turn("main", &[]);
     let pause = env
         .wait_for("main", r#"kind="state" status="paused""#)
@@ -1469,11 +1356,6 @@ async fn a_turn_end_answered_by_a_newer_change_states_no_pause() {
     env.close().await;
 }
 
-/// A turn end whose fact a newer change answered answers its live caller
-/// instead of deciding again: an input deletion takes the deferred decision
-/// once more, and that caller must stop at the answered record rather than
-/// loop between a decision that still pauses and a fold that still calls the
-/// fact stale (#2119).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_turn_end_whose_fact_a_newer_change_answered_decides_once() {
     let env = Env::start().await;
@@ -1504,8 +1386,6 @@ async fn a_live_turn_end_whose_fact_a_newer_change_answered_decides_once() {
         .expect("the edit writes");
     env.wait_for("main", r#"op="edit""#).await;
 
-    // Deleting an ordinary input takes the deferred turn-end decision again,
-    // so the answered fact reaches a caller that is still alive.
     let note = env.emit(
         "main",
         message(vec![raw("a note", None, false)], InputMode::Append),
@@ -1554,9 +1434,6 @@ async fn a_live_turn_end_whose_fact_a_newer_change_answered_decides_once() {
     env.close().await;
 }
 
-/// An ordinary Append that commits between the turn-end decision and the
-/// record's own cutoff leaves the pause unwritten, and the turn end the caller
-/// still owns states its continuation (#2119).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_appended_note_before_the_pause_record_returns_the_turn_end_to_its_continuation() {
     let env = Env::start().await;
@@ -1567,8 +1444,6 @@ async fn an_appended_note_before_the_pause_record_returns_the_turn_end_to_its_co
         .wait_for("main", r#"kind="continuation" count="1""#)
         .await;
 
-    // The second turn end decides the limit pause, and its record waits for the
-    // writer before it takes the write guard.
     let mut writer = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -1586,9 +1461,6 @@ async fn an_appended_note_before_the_pause_record_returns_the_turn_end_to_its_co
         end.sequence
     );
 
-    // An ordinary Append commits before the record takes the guard: the fold
-    // resets the continuation count without a driving input, so no limit pause
-    // is due.
     let note = env.emit("main", user("a note", InputMode::Append));
     env.dispatched("main", note.sequence).await;
     let mut pause = dim_goal::testing::hold_stage(
@@ -1624,9 +1496,6 @@ async fn an_appended_note_before_the_pause_record_returns_the_turn_end_to_its_co
     env.close().await;
 }
 
-/// The pause a turn end decides is stated with the reason the fold gives at
-/// the record's own cutoff: an ordinary Append resets the continuation count
-/// without opening a turn, so the limit pause is no longer the answer (#2119).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_appended_note_returns_the_turn_end_to_its_continuation() {
     let env = Env::start_gated().await;
@@ -1637,8 +1506,6 @@ async fn an_appended_note_returns_the_turn_end_to_its_continuation() {
         .wait_for("main", r#"kind="continuation" count="1""#)
         .await;
 
-    // The second turn end decides the limit pause, and its record writer is
-    // held where it settled the decisions, before it composes the record.
     let mut record = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -1654,8 +1521,6 @@ async fn an_appended_note_returns_the_turn_end_to_its_continuation() {
         end.sequence
     );
 
-    // An ordinary Append commits in the settlement window: the fold resets the
-    // continuation count without a driving input, so no limit pause is due.
     let note = env.emit("main", user("a note", InputMode::Append));
     env.dispatched("main", note.sequence).await;
     let mut pause = dim_goal::testing::hold_stage(
@@ -1708,16 +1573,11 @@ async fn an_appended_note_returns_the_turn_end_to_its_continuation() {
     env.close().await;
 }
 
-/// The closing pause is stated at the fold, not at the snapshot the close
-/// started from: a change that committed before it and is still waiting for the
-/// fold wins, and no record is written while the fold is behind (#2119).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_closing_pause_writes_nothing_while_a_committed_change_is_unfolded() {
     let env = Env::start_gated().await;
     env.set("ship it").await;
 
-    // The clear commits, and its record's publication is held: the fold has
-    // not seen the branch lose its goal when the close starts.
     let (written, release) = env.gated().hold_state(None);
     env.goal("clear", json!({})).await.expect("clear writes");
     tokio::time::timeout(std::time::Duration::from_secs(15), written)
@@ -1725,8 +1585,6 @@ async fn the_closing_pause_writes_nothing_while_a_committed_change_is_unfolded()
         .expect("the clear's record commits")
         .expect("the held record is the clear's");
 
-    // The publication is released once the close has had its chance to state
-    // the pause: whichever way its catch-up ends, the clear is what stands.
     let (env, ()) = tokio::join!(env.restore(), async {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         release.send(()).expect("the record publishes");
@@ -1750,9 +1608,6 @@ async fn the_closing_pause_writes_nothing_while_a_committed_change_is_unfolded()
     env.close().await;
 }
 
-/// The closing pause states the fold its snapshot was taken from and commits
-/// only while that fold is still the branch's head: a fact that commits after
-/// the close caught up leaves no pause labeled with the newer sequence (#2119).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_committed_after_the_close_caught_up_leaves_no_pause() {
     let env = Env::start_gated().await;
@@ -1760,8 +1615,6 @@ async fn a_change_committed_after_the_close_caught_up_leaves_no_pause() {
     let head = env.timeline("main").committed();
     env.dispatched("main", head).await;
 
-    // The close catches up, reads the fold it states and is held before its
-    // append.
     let timeline = env.timeline("main");
     let mut closing = dim_goal::testing::hold_stage(
         env.session_id(),
@@ -1792,9 +1645,6 @@ async fn a_change_committed_after_the_close_caught_up_leaves_no_pause() {
     env.close().await;
 }
 
-/// A creation that folds after the evaluation it belongs to was answered is
-/// ended by the settlement that holds task admission, with no later input to
-/// wake it (#2119, Pursuit §13 E2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_creation_that_folds_while_the_settlement_holds_admission_is_ended() {
     let env = Env::start().await;
@@ -1813,8 +1663,6 @@ async fn a_creation_that_folds_while_the_settlement_holds_admission_is_ended() {
     env.dispatched("main", env.timeline("main").committed())
         .await;
 
-    // The conclusion's record writer is held where it settled the decisions,
-    // before it composes its record.
     let mut record = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -1836,9 +1684,6 @@ async fn a_creation_that_folds_while_the_settlement_holds_admission_is_ended() {
         "the conclusion's record writer answers the conclusion at {conclusion}"
     );
 
-    // A creation for the evaluation the conclusion already answered commits its
-    // `branch/create` while admission is suspended: nothing evaluates it any
-    // more, and its cleanup is owed.
     let evaluator = env
         .open_branch(
             "main",
@@ -1851,16 +1696,12 @@ async fn a_creation_that_folds_while_the_settlement_holds_admission_is_ended() {
     env.dispatched("main", env.timeline("main").committed())
         .await;
 
-    // The record's own fold is held too, so no later fact takes the cleanup up:
-    // only the settlement that suspended admission owes it.
     let written = dim_goal::testing::hold_input(env.session_id(), "main", conclusion);
     let mut ended = dim_agent_capabilities::timeline_tree::testing::hold_end_record(
         env.session_id(),
         &evaluator,
     );
     record.release();
-    // Reaching the held end is the assertion: the case has no earlier fact to
-    // wait for, so a regression hangs here instead of failing one.
     ended.arrived().await;
     ended.release();
     written.release();
@@ -1928,9 +1769,6 @@ async fn a_get_caught_by_its_lines_end_reads_the_committed_goal() {
     .await
     .unwrap();
 
-    // The routed lookup of this call's line is held inside published_result:
-    // the call has already read its line as open, and answers the lineEnded it
-    // meets after the end commits with the committed Goal.
     let mut held = dim_agent_runtime::testing::hold_lifecycle(env.session_id(), &line);
     let session = env.session.clone();
     let id = line.clone();
@@ -1973,10 +1811,6 @@ async fn a_get_caught_by_its_lines_end_reads_the_committed_goal() {
     env.close().await;
 }
 
-/// The routed change boundary enforces the command's text contract: an
-/// invalid Set, Edit or Report is refused by the owner and leaves no record,
-/// trigger or business event; a valid command still writes the three as one
-/// batch (#2607).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_goal_line_refuses_invalid_change_text_and_writes_nothing() {
     let env = Env::start().await;
@@ -2093,9 +1927,6 @@ async fn the_goal_line_refuses_invalid_change_text_and_writes_nothing() {
     env.close().await;
 }
 
-/// The Session method keeps its own answers for a changed command: the
-/// objective is checked before the judge, the code stays `invalid_params`, and
-/// a refused command writes nothing (#2607).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_goal_keeps_its_invalid_parameter_answers() {
     let env = Env::start().await;
@@ -2140,9 +1971,6 @@ async fn session_goal_keeps_its_invalid_parameter_answers() {
     env.close().await;
 }
 
-/// A state record whose append fails is published as the branch's write
-/// failure; a read, a `session.goal.*` write and the `goal_update` tool all
-/// answer the owner's message with one prefix (#2607).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_state_record_answers_its_owner_message_once() {
     let env = Env::start().await;
@@ -2161,8 +1989,6 @@ async fn a_failed_state_record_answers_its_owner_message_once() {
     env.dispatched("main", env.timeline("main").committed())
         .await;
 
-    // The failure report's record writer is held where it settled the
-    // decisions, before it composes its record.
     let mut record = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -2192,15 +2018,9 @@ async fn a_failed_state_record_answers_its_owner_message_once() {
         "the failure report's record writer answers the conclusion at {conclusion}"
     );
 
-    // An operator interrupt commits in that window: task admission is
-    // suspended, so its decision waits in the fold.
     let interrupt = env.interrupt("main");
     env.dispatched("main", interrupt.sequence).await;
 
-    // The failure report's append fails. The writer that failed is held after
-    // it released the settlement and before it answers its caller, so the
-    // interrupt's record has every chance to run while nothing says the
-    // writer failed yet.
     let mut again = dim_goal::testing::hold_stage(
         env.session_id(),
         "main",
@@ -2297,8 +2117,6 @@ async fn a_failed_state_record_answers_its_owner_message_once() {
     env.close().await;
 }
 
-/// A store's one-time append failure reaches the `goal_update` tool as the
-/// owner's storage failure, with the message the owner wrote (#2607).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_storage_failure_keeps_its_owner_message_on_the_tool_path() {
     let store = std::sync::Arc::new(FailingStore::default());
@@ -2326,8 +2144,6 @@ async fn a_storage_failure_keeps_its_owner_message_on_the_tool_path() {
     env.close_failed().await;
 }
 
-/// A write whose current-work read fails with the owner's storage failure
-/// answers the code and message origin/main answers (#2607).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_storage_failure_keeps_its_owner_answer_on_the_write_path() {
     let store = std::sync::Arc::new(FailingStore::default());
@@ -2359,8 +2175,6 @@ async fn a_storage_failure_keeps_its_owner_answer_on_the_write_path() {
     env.close().await;
 }
 
-/// A write whose current-work read fails with the owner's fault answers the
-/// code and message origin/main answers (#2607).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fault_keeps_its_owner_answer_on_the_write_path() {
     let store = std::sync::Arc::new(FailingStore::default());
@@ -2393,8 +2207,6 @@ async fn a_fault_keeps_its_owner_answer_on_the_write_path() {
     env.close().await;
 }
 
-/// A store's one-time append failure reaches the `goal_update` tool as the
-/// owner's fault, with the message the owner wrote (#2607).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fault_keeps_its_owner_message_on_the_tool_path() {
     let store = std::sync::Arc::new(FailingStore::default());
@@ -2423,8 +2235,6 @@ async fn a_fault_keeps_its_owner_message_on_the_tool_path() {
     env.close_failed().await;
 }
 
-/// A write whose current-work read fails with the owner's build failure answers
-/// its RPC with the code and message origin/main answers (#2607).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_build_failure_keeps_its_owner_answer() {
     let store = std::sync::Arc::new(FailingStore::default());
@@ -2457,8 +2267,6 @@ async fn a_build_failure_keeps_its_owner_answer() {
     env.close().await;
 }
 
-/// A write whose current-work read fails with a tree refusal answers its RPC
-/// with the refusal's code and message, as origin/main answers (#2607).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_branch_refusal_keeps_its_owner_code_and_message() {
     let store = std::sync::Arc::new(FailingStore::default());
@@ -2492,9 +2300,6 @@ async fn a_branch_refusal_keeps_its_owner_code_and_message() {
     env.close().await;
 }
 
-/// A store's one-time in-use failure crosses `goalLine` as data: the write RPC
-/// answers the code and message origin/main answers, and the `goal_update`
-/// tool states the owner's message (#2607).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_in_use_failure_keeps_its_owner_answer_on_both_paths() {
     let store = std::sync::Arc::new(FailingStore::default());

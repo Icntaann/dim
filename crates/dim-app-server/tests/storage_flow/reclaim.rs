@@ -1,14 +1,3 @@
-//! #1697: the content rows the v50 image conversion replaces are removed once
-//! no reference reaches them. The conversion removes them in the transaction
-//! that rewrites the facts, for the Sessions it rewrote; a store that committed
-//! the conversion before that step keeps them until `dimcode daemon vacuum`
-//! runs the same repair offline over every Session.
-//!
-//! Both paths must keep every live address: a node a request still walks, a
-//! node a `parent` chain reaches, a row a *before* trace or an output row
-//! names. Only content nothing reaches may go, and only the kinds the
-//! conversion rewrites (`node`, `message`).
-
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
@@ -83,7 +72,6 @@ fn insert_event(
     }
 }
 
-/// Every content row of `session`, as `hash|kind|body`.
 fn content_rows(connection: &Connection, session: &str) -> Vec<String> {
     connection
         .prepare(
@@ -98,10 +86,6 @@ fn content_rows(connection: &Connection, session: &str) -> Vec<String> {
         .unwrap()
 }
 
-/// The addresses `session`'s stored rows reach, read straight from the rows
-/// with the edges the storage contract states: every `refs` member's `list`,
-/// `tools`, `system` and `messages`, plus the `parent` chain of a node. It is
-/// the test's own reading, not a call into the repair.
 fn reachable(connection: &Connection, session: &str) -> std::collections::BTreeSet<String> {
     let mut roots = std::collections::BTreeSet::new();
     let mut statement = connection
@@ -165,10 +149,6 @@ fn reachable(connection: &Connection, session: &str) -> std::collections::BTreeS
     closure
 }
 
-/// Reads every event of `session` with its requests rebuilt, which fails when a
-/// fact names content the store does not hold. That is what every restore,
-/// replay and export does, so it is where "no live address was removed" is
-/// proved rather than inferred.
 async fn assert_every_fact_reads(database: &Database, session: &str) -> usize {
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
@@ -198,7 +178,6 @@ async fn assert_every_fact_reads(database: &Database, session: &str) -> usize {
     events
 }
 
-/// The external image files the store owns, by content.
 fn image_files(database: &Database) -> Vec<Vec<u8>> {
     let mut name = database.0.file_name().unwrap().to_os_string();
     name.push(".session-files");
@@ -217,19 +196,6 @@ fn payload() -> String {
     STANDARD.encode(IMAGE)
 }
 
-/// A v49-shaped store whose `converted` Session holds inline images the
-/// conversion externalizes:
-///
-/// - an `input/message` holding one image block;
-/// - a `model/call` whose node list is two messages, the first carrying the
-///   same bytes, so the conversion rewrites that node and leaves the old leaf
-///   and its parent unreachable;
-/// - a `tools` and a `system` row the request names, which must stay;
-/// - a node no reference reaches, which only the offline entry removes.
-///
-/// `shared` holds the same image bytes, so the two Sessions share one file and
-/// get an ownership row each. `untouched` holds no image: the conversion does
-/// not rewrite it, and only the offline entry reaches its unreachable node.
 fn v49_store_with_replaced_content(database: &Database) -> Connection {
     let connection = Connection::open(&database.0).unwrap();
     let mut statements = schema_of(49);
@@ -288,9 +254,6 @@ fn v49_store_with_replaced_content(database: &Database) -> Connection {
         "source": {"type": "base64", "mediaType": "image/png", "data": encoded}
     });
 
-    // A two-message list whose first node carries the image: the conversion
-    // rewrites that node's message, so the old node and its parent both stop
-    // being reachable.
     let first = insert_content(
         &connection,
         "converted",
@@ -363,8 +326,6 @@ fn v49_store_with_replaced_content(database: &Database) -> Connection {
         json!({"user": {"content": [image]}}),
     );
 
-    // A child branch of `converted` copies `main`'s events and the content
-    // rows they reach, so the same live address is referenced twice.
     connection
         .execute(
             "INSERT INTO timeline_branches (session_id, branch_id, info, sequence) \
@@ -386,7 +347,6 @@ fn v49_store_with_replaced_content(database: &Database) -> Connection {
             [],
         )
         .unwrap();
-    // A v16 row: one `message` content row per message, still read.
     let v16 = insert_content(
         &connection,
         "converted",
@@ -460,10 +420,6 @@ fn v49_store_with_replaced_content(database: &Database) -> Connection {
     connection
 }
 
-/// #1697: the v50 conversion removes the content rows whose addresses it replaced, in
-/// the same transaction as the rewrite. Every live address still resolves, an
-/// untouched Session keeps even its unreachable row, and the image bytes stay
-/// reachable through the file.
 #[tokio::test]
 async fn the_v50_conversion_removes_the_content_it_replaced() {
     let database = Database::new();
@@ -502,10 +458,6 @@ async fn the_v50_conversion_removes_the_content_it_replaced() {
         untouched_before,
         "the conversion rewrites no fact of a Session it never reached"
     );
-    // The rewrite rebuilds the recorded request's list, so the node holding the
-    // base64 image and the node whose `parent` named it stop being reachable.
-    // Both go, and the two nodes the rewrite wrote in their place arrive, so the
-    // Session's row count is unchanged while the payload is not.
     let image_row = converted_before
         .iter()
         .find(|row| row.contains(&payload()))
@@ -526,9 +478,6 @@ async fn the_v50_conversion_removes_the_content_it_replaced() {
         converted.iter().all(|row| !row.contains(&payload())),
         "the base64 payload is gone: {converted:?}"
     );
-    // A node no reference reaches but the rewrite did not replace stays: the
-    // conversion removes what its own rewrite orphaned and leaves the rest to
-    // the offline repair.
     let unreached = converted_before
         .iter()
         .find(|row| row.contains("unreachable"))
@@ -548,8 +497,6 @@ async fn the_v50_conversion_removes_the_content_it_replaced() {
     }
     drop(connection);
 
-    // The bytes moved into one external file the two Sessions own, so the
-    // conversion kept the image rather than dropping it.
     assert_eq!(
         image_files(&database),
         vec![IMAGE.to_vec()],
@@ -560,9 +507,6 @@ async fn the_v50_conversion_removes_the_content_it_replaced() {
     dim_app_server::storage::export_timeline(database.0.clone(), "converted", &mut exported_after)
         .await
         .unwrap();
-    // The conversion itself changes two facts: the image source moves from
-    // base64 to the file id the store now owns. Nothing else may move, so the
-    // exported event count is unchanged and the payload appears in no line.
     let before = String::from_utf8(exported_before).unwrap();
     let after = String::from_utf8(exported_after).unwrap();
     assert_eq!(
@@ -574,8 +518,6 @@ async fn the_v50_conversion_removes_the_content_it_replaced() {
         !after.contains(&payload()),
         "the export no longer carries the inline payload"
     );
-    // Each branch exports its own copy of the input and of the rebuilt
-    // request, so the two image sources appear once per branch.
     assert_eq!(
         after.matches("\"type\":\"file\"").count(),
         4,
@@ -583,10 +525,6 @@ async fn the_v50_conversion_removes_the_content_it_replaced() {
     );
 }
 
-/// #1697: a store that already committed the v50 conversion keeps the rows its
-/// replacement made unreachable, and `dimcode daemon vacuum` removes them over
-/// every Session. The removed payload is what the rewrite returns to space;
-/// the file size is what `VACUUM` returns, and the two are reported apart.
 #[tokio::test]
 async fn the_offline_entry_repairs_a_store_that_already_committed_v50() {
     let database = Database::new();
@@ -628,9 +566,6 @@ async fn the_offline_entry_repairs_a_store_that_already_committed_v50() {
     store.close().await.unwrap();
     db.close().await.unwrap();
 
-    // The state an earlier build committed: the facts name new addresses, and
-    // the rows holding the old image bytes are still there. Nothing reads them,
-    // so restoring them changes no fact.
     let stale = json!({
         "parent": null,
         "message": {"role": "user", "content": [{
@@ -658,9 +593,6 @@ async fn the_offline_entry_repairs_a_store_that_already_committed_v50() {
         .unwrap();
 
     let vacuumed = vacuum_store(database.0.clone()).unwrap();
-    // One stale node in each of the three Sessions, plus the node no reference
-    // reached in `converted` and the one in `untouched`: the offline entry
-    // covers the whole store, not one Session.
     assert_eq!(vacuumed.reclaimed.rows, 6, "{vacuumed:?}");
     assert!(
         vacuumed.reclaimed.bytes >= (stale.len() as u64) * 3,
@@ -709,8 +641,6 @@ async fn the_offline_entry_repairs_a_store_that_already_committed_v50() {
     );
     drop(connection);
 
-    // Repeating it removes nothing: the rows are gone, and the selection that
-    // removed them selects nothing.
     let again = vacuum_store(database.0.clone()).unwrap();
     assert_eq!(again.reclaimed.rows, 0, "a second run finds nothing");
 
@@ -758,9 +688,6 @@ async fn the_offline_entry_repairs_a_store_that_already_committed_v50() {
     db.close().await.unwrap();
 }
 
-/// #1697: the repair reports a Session whose facts name content the store lost
-/// instead of deleting around it, so a damaged store never shrinks into
-/// looking healthy.
 #[tokio::test]
 async fn a_repair_refuses_a_session_that_names_missing_content() {
     let database = Database::new();
@@ -801,9 +728,6 @@ async fn a_repair_refuses_a_session_that_names_missing_content() {
     );
 }
 
-/// #1697: the repair removes rows and no external file. A Session file is
-/// removed by the sweep that owns it, after its last ownership row is gone, so
-/// a conversion's image survives a reclaim that only deleted unreachable rows.
 #[tokio::test]
 async fn a_repair_removes_rows_and_no_external_file() {
     let database = Database::new();
@@ -819,9 +743,6 @@ async fn a_repair_removes_rows_and_no_external_file() {
         "the conversion wrote the image"
     );
 
-    // The conversion removed the rows its own rewrite replaced; what is left for
-    // the offline entry is `converted`'s unreachable node, the one `shared` was
-    // given, and `untouched`'s: three Sessions the fixture left one each.
     let vacuumed = vacuum_store(database.0.clone()).unwrap();
     assert_eq!(vacuumed.reclaimed.rows, 3, "{vacuumed:?}");
     assert_eq!(
@@ -838,10 +759,6 @@ async fn a_repair_removes_rows_and_no_external_file() {
     assert_eq!(owners, 2, "the shared image keeps an owner row per Session");
 }
 
-/// #1697: the repair reads every Session before it deletes anything, so a store
-/// holding one Session that names content it lost is refused as a whole: no
-/// Session is shrunk, and every fact of every Session still reads. Once the
-/// missing row is back the next run removes all the unreachable rows at once.
 #[tokio::test]
 async fn a_repair_refuses_the_whole_store_when_one_session_is_damaged() {
     let database = Database::new();
@@ -853,9 +770,6 @@ async fn a_repair_refuses_the_whole_store_when_one_session_is_damaged() {
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     db.close().await.unwrap();
 
-    // `shared` sorts after `converted`, so a per-Session repair would have
-    // deleted `converted`'s rows before reaching this damage. Its request names
-    // one `tools` row the test then removes.
     let tools = {
         let connection = Connection::open(&database.0).unwrap();
         insert_content(
@@ -888,8 +802,6 @@ async fn a_repair_refuses_the_whole_store_when_one_session_is_damaged() {
             .unwrap();
         tools
     };
-    // A stale row in the first Session, so a per-Session repair would have real
-    // work to commit before it reached the damaged one.
     let stale = json!({
         "parent": null,
         "message": {"role": "user", "content": [{
@@ -923,8 +835,6 @@ async fn a_repair_refuses_the_whole_store_when_one_session_is_damaged() {
         "the repair names the damage: {interrupted}"
     );
 
-    // No Session was touched, the first one included: the damage was found
-    // before the first delete, so the store is not partly shrunk around it.
     let connection = Connection::open(&database.0).unwrap();
     for (session, rows) in &stored_before {
         let expected: Vec<String> = rows
@@ -988,9 +898,6 @@ async fn a_repair_refuses_the_whole_store_when_one_session_is_damaged() {
         }
     }
     let finished = vacuum_store(database.0.clone()).unwrap();
-    // `converted` held the stale node and one unreachable node, `shared` the
-    // stale one and the node the test added, `untouched` its own: five rows, all
-    // in one run once the damage is gone.
     assert_eq!(finished.reclaimed.rows, 5, "{finished:?}");
     let connection = Connection::open(&database.0).unwrap();
     for session in ["converted", "shared", "untouched"] {
