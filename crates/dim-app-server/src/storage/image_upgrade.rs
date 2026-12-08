@@ -34,7 +34,7 @@ pub(super) fn upgrade(connection: &Connection, database: &Path) -> Result<()> {
     };
     let mut changed = Changed::default();
     let mut cursor = 0i64;
-    let mut reader = codec::Reader::with_binary_hashes(codec::CONTENT_BUDGET, false);
+    let mut reader = codec::Reader::with_format(codec::CONTENT_BUDGET, false, false);
     loop {
         let row = connection.query_row(
             "SELECT e.rowid, e.session_id, e.body FROM timeline_events e JOIN agent_sessions s ON s.session_id=e.session_id WHERE e.rowid > ?1 ORDER BY e.rowid LIMIT 1",

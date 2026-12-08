@@ -45,8 +45,8 @@ pub(crate) use sqlite::AssemblyProgress;
 #[cfg(feature = "testing")]
 pub use sqlite::assembly_report_interval;
 pub use sqlite::{
-    FORMAT as STORE_FORMAT, SqliteStorage, SqliteStoragePlugin, StorageReport, Vacuumed,
-    vacuum_store,
+    FORMAT as STORE_FORMAT, MODEL2_FORMAT, SqliteStorage, SqliteStoragePlugin, StorageReport,
+    Vacuumed, vacuum_store,
 };
 pub(crate) use sqlite::{
     ImportUser, LaunchKeyInput, LaunchKeyRecord, ReplaceUser, UserDecision, UserDocument,

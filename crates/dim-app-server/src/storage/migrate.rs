@@ -1,7 +1,7 @@
 //! Offline write-new-database migration for native SQLite stores (Model 2,
-//! format v62).
+//! format v62) and in-place Model 1 steps layered on it.
 //!
-//! Migrates any recognized pre-v62 (`v13..=v61`) store to `FORMAT` (v62) by
+//! Migrates any recognized pre-v62 (`v13..=v61`) store to `FORMAT` (v63) by
 //! building a fresh v62 database in a sibling staging file, verifying schema,
 //! integrity, foreign keys, content reachability, row counts, and binary ID
 //! decode round-trips, backing up the source store (and its `-wal` if present),
@@ -12,10 +12,10 @@ use super::{
     compact::{EventColumns, decode_hex32, encode_event_id},
     identities, members, reclaim,
     sqlite::{
-        DERIVED_INDEXES, FORMAT, LEGACY_V61_FORMAT, SCHEMA, UpgradeStage, WAL_LIMIT_BYTES, error,
-        functions, grew, known_format, markers, schema, single_marker, startup_note_path,
-        store_bytes, try_lock_database, upgrade_legacy_to_v61, violations, wal_path,
-        write_startup_progress,
+        DERIVED_INDEXES, FORMAT, LEGACY_V61_FORMAT, MODEL2_FORMAT, SCHEMA, UpgradeStage,
+        WAL_LIMIT_BYTES, error, functions, grew, known_format, markers, schema, single_marker,
+        startup_note_path, store_bytes, try_lock_database, upgrade_legacy_to_v61, upgrade_model1,
+        violations, wal_path, write_startup_progress,
     },
     text,
     timeline::{Row, insert_timeline_event_row, output_row, read_sequence, sql_sequence},
@@ -641,6 +641,29 @@ fn migrate_store_inner(
         (from, fk)
     };
 
+    // A Model 2 store (v62) takes the same in-place Model 1 step as the
+    // admission transaction: schema additions and the marker only, no new
+    // database and no FTS rebuild.
+    if from >= MODEL2_FORMAT {
+        let upgraded = Connection::open(&path).map_err(error)?;
+        functions(&upgraded)?;
+        upgraded
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(error)?;
+        upgraded.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
+        upgrade_model1(&upgraded, from)?;
+        upgraded.execute_batch("COMMIT").map_err(error)?;
+        let _ = upgraded.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        upgraded.close().map_err(|(_, failure)| error(failure))?;
+        return Ok(MigratedStore {
+            from,
+            to: FORMAT,
+            before_bytes,
+            after_bytes: store_bytes(&path),
+            backup: None,
+        });
+    }
+
     let staging_v61 = sibling_with_suffix(&path, ".migrate-v61");
     let staging_v62 = sibling_with_suffix(&path, ".migrate-staging");
     let commit_file = commit_path(&path);
@@ -770,7 +793,7 @@ fn migrate_store_inner(
     if known_format(&schema(&dest)?, Some(i64::from(FORMAT))) != Some(FORMAT)
         || markers(&dest)? != [i64::from(FORMAT)]
     {
-        return Err(error("migrated native store has an unexpected v62 schema"));
+        return Err(error("migrated native store has an unexpected schema"));
     }
     if table_count(&dest, "timeline_events")? != events_copied
         || table_count(&dest, "timeline_content")? != content_copied

@@ -249,21 +249,14 @@ fn encode_response_output(
         return Ok(None);
     }
     let reference = hash("response-output", &body);
-    let mut statement = connection
-        .prepare_cached(
-            "INSERT OR IGNORE INTO timeline_content(session_id,hash,kind,body) VALUES(?1,?2,'response-output',?3)",
-        )
-        .map_err(error)?;
-    if binary_hashes {
-        let hash_bytes = super::compact::decode_hex32(&reference)?;
-        statement
-            .execute(params![session, &hash_bytes[..], body])
-            .map_err(error)?;
-    } else {
-        statement
-            .execute(params![session, reference, body])
-            .map_err(error)?;
-    }
+    insert_content(
+        connection,
+        session,
+        &reference,
+        "response-output",
+        &body,
+        binary_hashes,
+    )?;
     event["data"]
         .as_object_mut()
         .expect("response_output belongs to data")
@@ -418,6 +411,169 @@ pub(super) fn hash(kind: &str, body: &str) -> String {
             .chain_update(body)
             .finalize()
     )
+}
+/// The encoding tag of a zstd-compressed content body; `0` is UTF-8 text.
+pub(super) const CONTENT_ENCODING_ZSTD: i64 = 1;
+/// Bodies above this many bytes are compressed, the same size at which a
+/// response output already leaves the event row.
+pub(super) const CONTENT_COMPRESSION_THRESHOLD: usize = RESPONSE_OUTPUT_THRESHOLD;
+/// The largest a stored content body may decode to. A frame that decodes past
+/// this is damage, not content.
+pub(super) const CONTENT_DECODED_LIMIT: usize = 16 << 20;
+
+/// A content body as it is bound: plain UTF-8 text, or a zstd frame.
+pub(super) enum StoredBody<'a> {
+    Text(&'a str),
+    Zstd(Vec<u8>),
+}
+/// A content row prepared for storage: its body, the links reclaim follows
+/// without decoding that body, and the body encoding.
+pub(super) struct StoredContent<'a> {
+    pub body: StoredBody<'a>,
+    pub refs: Option<String>,
+    pub encoding: i64,
+}
+
+fn stored_body<'a>(plain: &'a str, compressed: Option<Vec<u8>>) -> StoredBody<'a> {
+    match compressed {
+        Some(compressed) if compressed.len() < plain.len() => StoredBody::Zstd(compressed),
+        _ => StoredBody::Text(plain),
+    }
+}
+
+/// Prepares `kind`'s body for a store at the current format: a body above the
+/// threshold is compressed, and a node row also records its `parent` and
+/// `response_output` links so reclaim never decodes it.
+pub(super) fn store_content<'a>(kind: &str, body: &'a str) -> Result<StoredContent<'a>> {
+    let refs = Some(if kind == "node" {
+        let value: Value = serde_json::from_str(body).map_err(error)?;
+        serde_json::json!({
+            "parent": value.get("parent"),
+            "response_output": value.get("response_output"),
+        })
+        .to_string()
+    } else {
+        "{}".into()
+    });
+    let compressed = if body.len() > CONTENT_COMPRESSION_THRESHOLD {
+        Some(zstd::stream::encode_all(std::io::Cursor::new(body.as_bytes()), 3).map_err(error)?)
+    } else {
+        None
+    };
+    let body = stored_body(body, compressed);
+    Ok(StoredContent {
+        encoding: match body {
+            StoredBody::Text(_) => 0,
+            StoredBody::Zstd(_) => CONTENT_ENCODING_ZSTD,
+        },
+        body,
+        refs,
+    })
+}
+
+/// Writes one content row. `binary_hashes` is the store's addressing shape:
+/// a legacy store holds the four pre-v62 columns and plain text, while a
+/// current store adds the body encoding and the links reclaim reads.
+pub(super) fn insert_content(
+    connection: &Connection,
+    session: &str,
+    reference: &str,
+    kind: &str,
+    body: &str,
+    binary_hashes: bool,
+) -> Result<()> {
+    if !binary_hashes {
+        connection
+            .prepare_cached(
+                "INSERT OR IGNORE INTO timeline_content(session_id,hash,kind,body) VALUES(?1,?2,?3,?4)",
+            )
+            .map_err(error)?
+            .execute(params![session, reference, kind, body])
+            .map_err(error)?;
+        return Ok(());
+    }
+    let stored = store_content(kind, body)?;
+    let hash = super::compact::decode_hex32(reference)?;
+    let StoredContent {
+        body,
+        refs,
+        encoding,
+    } = stored;
+    match &body {
+        StoredBody::Text(text) => {
+            connection
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO timeline_content(session_id,hash,kind,body,refs,encoding) VALUES(?1,?2,?3,?4,?5,?6)",
+                )
+                .map_err(error)?
+                .execute(params![
+                    session,
+                    &hash[..],
+                    kind,
+                    text,
+                    refs,
+                    encoding
+                ])
+                .map_err(error)?;
+        }
+        StoredBody::Zstd(bytes) => {
+            connection
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO timeline_content(session_id,hash,kind,body,refs,encoding) VALUES(?1,?2,?3,?4,?5,?6)",
+                )
+                .map_err(error)?
+                .execute(params![
+                    session,
+                    &hash[..],
+                    kind,
+                    bytes,
+                    refs,
+                    encoding
+                ])
+                .map_err(error)?;
+        }
+    }
+    Ok(())
+}
+
+/// The UTF-8 body of a stored content row, decompressing it when it carries a
+/// zstd frame. A frame larger than [`CONTENT_DECODED_LIMIT`], one that is not
+/// a frame, and an unknown encoding are all damage.
+pub(super) fn decode_content(body: &[u8], encoding: i64) -> Result<String> {
+    use std::io::Read;
+    match encoding {
+        0 => String::from_utf8(body.to_vec()).map_err(error),
+        CONTENT_ENCODING_ZSTD => {
+            let mut decoder = zstd::stream::read::Decoder::new(body).map_err(error)?;
+            let mut decoded = Vec::new();
+            decoder
+                .by_ref()
+                .take((CONTENT_DECODED_LIMIT + 1) as u64)
+                .read_to_end(&mut decoded)
+                .map_err(error)?;
+            if decoded.len() > CONTENT_DECODED_LIMIT {
+                return Err(error(format!(
+                    "content body decodes past {CONTENT_DECODED_LIMIT} bytes"
+                )));
+            }
+            String::from_utf8(decoded).map_err(error)
+        }
+        other => Err(error(format!("unknown content encoding {other}"))),
+    }
+}
+
+/// One stored body read from its column, text or bytes.
+pub(super) fn content_body(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<u8>> {
+    use rusqlite::types::ValueRef;
+    match row.get_ref(index)? {
+        ValueRef::Text(text) => Ok(text.to_vec()),
+        ValueRef::Blob(blob) => Ok(blob.to_vec()),
+        other => Err(rusqlite::Error::InvalidColumnType(
+            index,
+            "body".into(),
+            other.data_type(),
+        )),
+    }
 }
 pub(super) fn request(kind: &EventKind) -> Option<&Arc<ModelRequest>> {
     match kind {
@@ -858,14 +1014,17 @@ struct ContentCache {
     bytes: usize,
     budget: usize,
     binary_hashes: bool,
+    /// Whether the store carries v63's body encoding column.
+    encoded: bool,
 }
 impl ContentCache {
-    fn new(budget: usize, binary_hashes: bool) -> Self {
+    fn new(budget: usize, binary_hashes: bool, encoded: bool) -> Self {
         Self {
             entries: Default::default(),
             bytes: 0,
             budget,
             binary_hashes,
+            encoded,
         }
     }
     fn get(&self, reference: &str) -> Option<Content> {
@@ -884,34 +1043,34 @@ impl ContentCache {
         session: &str,
         reference: &str,
     ) -> Result<Content> {
-        let row: Option<(String, String)> = if self.binary_hashes {
-            match super::compact::decode_hex32(reference) {
-                Ok(hash_bytes) => connection
-                    .prepare_cached(
-                        "SELECT kind, body FROM timeline_content WHERE session_id = ?1 AND hash = ?2",
-                    )
-                    .map_err(error)?
-                    .query_row(params![session, &hash_bytes[..]], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })
-                    .optional()
-                    .map_err(error)?,
-                Err(_) => None,
-            }
+        let lookup = if self.binary_hashes {
+            super::compact::decode_hex32(reference)
+                .ok()
+                .map(|hash_bytes| rusqlite::types::Value::Blob(hash_bytes.to_vec()))
         } else {
-            connection
-                .prepare_cached(
-                    "SELECT kind, body FROM timeline_content WHERE session_id = ?1 AND hash = ?2",
-                )
+            Some(rusqlite::types::Value::Text(reference.to_owned()))
+        };
+        let sql = if self.encoded {
+            "SELECT kind, body, encoding FROM timeline_content WHERE session_id = ?1 AND hash = ?2"
+        } else {
+            "SELECT kind, body FROM timeline_content WHERE session_id = ?1 AND hash = ?2"
+        };
+        let encoded = self.encoded;
+        let row: Option<(String, Vec<u8>, i64)> = match lookup {
+            Some(hash) => connection
+                .prepare_cached(sql)
                 .map_err(error)?
-                .query_row(params![session, reference], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
+                .query_row(params![session, hash], |row| {
+                    let encoding = if encoded { row.get(2)? } else { 0 };
+                    Ok((row.get(0)?, content_body(row, 1)?, encoding))
                 })
                 .optional()
-                .map_err(error)?
+                .map_err(error)?,
+            None => None,
         };
-        let (kind, body) =
+        let (kind, stored, encoding) =
             row.ok_or_else(|| error(format!("missing request content {reference}")))?;
+        let body = decode_content(&stored, encoding)?;
         if hash(&kind, &body) != reference {
             return Err(error(format!("request content hash mismatch {reference}")));
         }
@@ -1032,18 +1191,30 @@ impl Default for Reader {
 }
 impl Reader {
     pub(super) fn new(budget: usize) -> Self {
-        Self::with_options(budget, RequestBodies::Rebuild, true)
+        Self::with_options(budget, RequestBodies::Rebuild, true, true)
     }
-    pub(super) fn with_binary_hashes(budget: usize, binary_hashes: bool) -> Self {
-        Self::with_options(budget, RequestBodies::Rebuild, binary_hashes)
+    /// A reader of a store at `binary_hashes`/`encoded` ground: a v62 store
+    /// has binary hashes and no body encoding, while a legacy store has
+    /// neither.
+    pub(super) fn with_format(budget: usize, binary_hashes: bool, encoded: bool) -> Self {
+        Self::with_options(budget, RequestBodies::Rebuild, binary_hashes, encoded)
     }
-    pub(super) fn without_request_bodies_with_format(budget: usize, binary_hashes: bool) -> Self {
-        Self::with_options(budget, RequestBodies::Unused, binary_hashes)
+    pub(super) fn without_request_bodies_with_format(
+        budget: usize,
+        binary_hashes: bool,
+        encoded: bool,
+    ) -> Self {
+        Self::with_options(budget, RequestBodies::Unused, binary_hashes, encoded)
     }
-    fn with_options(budget: usize, request_bodies: RequestBodies, binary_hashes: bool) -> Self {
+    fn with_options(
+        budget: usize,
+        request_bodies: RequestBodies,
+        binary_hashes: bool,
+        encoded: bool,
+    ) -> Self {
         Self {
             request_bodies,
-            cache: ContentCache::new(budget, binary_hashes),
+            cache: ContentCache::new(budget, binary_hashes, encoded),
             kept: vec![],
             kept_nodes: vec![],
             walk: None,

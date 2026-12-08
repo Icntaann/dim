@@ -19,7 +19,11 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// The native store format this daemon creates and opens.
-pub const FORMAT: u32 = 62;
+pub const FORMAT: u32 = 63;
+/// The Model 2 format (#2664): binary hashes and IDs, hot event columns,
+/// typed partial indexes and watermark-driven FTS. `MODEL2_FORMAT..FORMAT`
+/// are the zero-rewrite, in-place Model 1 steps layered on top of it.
+pub const MODEL2_FORMAT: u32 = 62;
 /// The latest legacy format that offline migration reads directly without
 /// staging pre-v61 structural upgrades first.
 pub(super) const LEGACY_V61_FORMAT: u32 = 61;
@@ -110,7 +114,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 62))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 63))",
     ),
     (
         "settings_documents",
@@ -202,7 +206,7 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     ),
     (
         "timeline_content",
-        "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))",
+        "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, refs TEXT, encoding INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))",
     ),
     (
         "timeline_events",
@@ -634,6 +638,39 @@ const UPGRADES: [(u32, &[&str]); 47] = [
     (60, &[]),
 ];
 
+/// Applies the in-place Model 1 steps between `from` and `FORMAT` inside the
+/// caller's admission transaction: schema additions only, no row rewrite.
+/// The marker is replaced before the caller commits.
+pub(super) fn upgrade_model1(connection: &Connection, from: u32) -> Result<()> {
+    debug_assert!(from >= MODEL2_FORMAT && from < FORMAT);
+    let actual = schema(connection)?;
+    if actual
+        .iter()
+        .any(|(name, sql)| name == "timeline_content" && sql == TIMELINE_CONTENT_BEFORE_V63)
+    {
+        connection.execute_batch(V63_COLUMNS).map_err(storage)?;
+    }
+    connection
+        .execute_batch("DROP TABLE agent_store_format")
+        .map_err(storage)?;
+    connection
+        .execute_batch(&format_table(FORMAT))
+        .map_err(storage)?;
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (?1)", [FORMAT])
+        .map_err(storage)?;
+    Ok(())
+}
+
+/// The text of `timeline_content` at `MODEL2_FORMAT`: the binary address and
+/// body before v63 adds the stored links and the body encoding.
+pub(super) const TIMELINE_CONTENT_BEFORE_V63: &str = "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))";
+/// v63 adds the two columns a compressed content row needs. Old rows keep
+/// `refs` NULL and `encoding` 0: the step rewrites no row, and every reader
+/// falls back to the plain body for them.
+const V63_COLUMNS: &str = "ALTER TABLE timeline_content ADD COLUMN refs TEXT;
+ALTER TABLE timeline_content ADD COLUMN encoding INTEGER NOT NULL DEFAULT 0;";
+
 pub(super) fn format_table(version: u32) -> String {
     format!(
         "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {version}))"
@@ -646,16 +683,26 @@ fn legacy_v61_sql(name: &str, current: &'static str) -> &'static str {
         .map_or(current, |(_, sql)| *sql)
 }
 /// The exact schema of a format this daemon opens, exports or migrates:
-/// `FORMAT` (v62) or any legacy v13..=v61 schema without later additions.
+/// `FORMAT` (v63), `MODEL2_FORMAT` (v62), or any legacy v13..=v61 schema
+/// without later additions.
 fn schema_of(version: u32) -> Vec<(&'static str, String)> {
-    if version == FORMAT {
+    if version == FORMAT || version == MODEL2_FORMAT {
         return SCHEMA
             .iter()
             .chain(super::text::SCHEMA)
             .chain(super::members::SCHEMA)
             .chain(super::arrays::SCHEMA)
             .chain(super::identities::SCHEMA)
-            .map(|(name, sql)| (*name, (*sql).to_owned()))
+            .map(|(name, sql)| {
+                let sql = match *name {
+                    "agent_store_format" => format_table(version),
+                    "timeline_content" if version == MODEL2_FORMAT => {
+                        TIMELINE_CONTENT_BEFORE_V63.to_owned()
+                    }
+                    _ => (*sql).to_owned(),
+                };
+                (*name, sql)
+            })
             .collect();
     }
     SCHEMA
@@ -840,7 +887,7 @@ pub(super) fn known_format(actual: &[(String, String)], marker: Option<i64>) -> 
     {
         return Some(marker);
     }
-    [FORMAT, LEGACY_V61_FORMAT]
+    [FORMAT, MODEL2_FORMAT, LEGACY_V61_FORMAT]
         .into_iter()
         .chain(UPGRADES.iter().map(|(from, _)| *from))
         .find(|version| matches(*version))
@@ -1906,12 +1953,18 @@ impl SqliteStorage {
                 );
                 return Err(unsupported_version());
             }
-            if version != FORMAT {
+            if version < MODEL2_FORMAT {
                 write_startup_failure(&path, StartupFailure::NeedsMigration { found: version });
                 return Err(storage(format!(
                     "native store at {} is format v{version}, which requires offline migration to v{FORMAT}; the database was preserved. Run `dimcode daemon migrate` to migrate it, or choose a new database path for a fresh start.",
                     path.display()
                 )));
+            }
+            if version < FORMAT {
+                upgrade_model1(&connection, version)?;
+                if known_format(&schema(&connection)?, Some(i64::from(FORMAT))) != Some(FORMAT) {
+                    return Err(storage("upgraded native store has an unexpected schema"));
+                }
             }
         } else {
             let marker = markers(&connection)
