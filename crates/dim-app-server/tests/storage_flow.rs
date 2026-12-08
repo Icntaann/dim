@@ -72,6 +72,8 @@ mod admission;
 mod v60_content_addressing;
 #[path = "storage_flow/v62_format_evolution.rs"]
 mod v62_format_evolution;
+#[path = "storage_flow/fork_references_upgrade.rs"]
+mod fork_references_upgrade;
 
 const INTERPRETER: &str = "dim/context-projection/v4";
 fn snapshot(sequence: u64, checkpoint: &ProjectionCheckpoint) -> RecoverySnapshot {
