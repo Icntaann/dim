@@ -1,6 +1,3 @@
-//! The user's switch for recording model wire exchanges
-//! (`docs/design/appserver/model-log.md`). The recording itself is aimux's
-//! RFC-0023 format, written under the home root.
 use crate::settings::{
     ReadSettings, Settings, SettingsChanged, SettingsScope, SourceDeclaration, SourceId,
     settings_changes,
@@ -46,8 +43,6 @@ pub struct ModelLogPlugin {
     settings: Key<Settings>,
     files: Key<FileStorage>,
     home: usize,
-    /// Serializes the read and the recorder swap, so an older document
-    /// cannot be applied after a newer one.
     order: Arc<Mutex<()>>,
 }
 
@@ -109,8 +104,6 @@ impl DynPlugin for ModelLogPlugin {
     }
 }
 
-/// Reads the source and starts or stops the recorder. Off when the document
-/// is missing or disabled; the home root holds `model-log/recordings.jsonl`.
 async fn apply(
     settings: &Settings,
     source: &SourceId,

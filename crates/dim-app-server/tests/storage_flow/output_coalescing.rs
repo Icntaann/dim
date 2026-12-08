@@ -1,7 +1,3 @@
-//! The stored shape the writer keeps for output deltas: one physical write per output row per
-//! round, split boundaries identical to one round per delta, the first text insert without a
-//! delete, and no ghost text candidates after an overwrite or a row delete.
-
 use super::*;
 use dim_agent_runtime::{
     QueryFilter, QueryOutput, QueryPage, QuerySelect, QuerySpec, TimelineReadScope,
@@ -12,7 +8,6 @@ use std::num::NonZeroU64;
 
 const REQUEST: &str = "request";
 
-/// One `step/text` delta stamped at `create_at`, on `request`.
 fn delta(sequence: u64, request: &str, text: &str, create_at: u64) -> StoredEvent {
     delta_with_id(
         sequence,
@@ -23,8 +18,6 @@ fn delta(sequence: u64, request: &str, text: &str, create_at: u64) -> StoredEven
     )
 }
 
-/// One `step/text` delta with a chosen event id, for a Session whose lines reuse the same
-/// sequence numbers.
 fn delta_with_id(
     sequence: u64,
     request: &str,
@@ -46,8 +39,6 @@ fn delta_with_id(
     entry
 }
 
-/// The trigram expression a `MATCH` over the text index needs: `detail=none` rejects plain
-/// phrases, so each three-character window is its own quoted term.
 fn grams(term: &str) -> String {
     term.as_bytes()
         .windows(3)
@@ -66,7 +57,6 @@ fn text_matches(connection: &Connection, term: &str) -> i64 {
         .unwrap()
 }
 
-/// One `step/thinking` delta stamped at `create_at`, on `request`.
 fn thinking(sequence: u64, request: &str, text: &str, create_at: u64) -> StoredEvent {
     let mut entry = record(
         sequence,
@@ -167,9 +157,6 @@ fn watermark_rows(connection: &Connection, session: &str) -> Vec<(String, i64)> 
         .unwrap()
 }
 
-/// Counts every write of `timeline_events`, keyed by the row it wrote. The store's own
-/// statements fire these triggers: a trigger is a schema object of the file, not of the
-/// connection that created it.
 fn count_event_writes(connection: &Connection) {
     connection
         .execute_batch(
@@ -221,7 +208,6 @@ fn page(limit: u64) -> QueryPage {
     }
 }
 
-/// How many streams of `session` the text candidate for `term` reaches.
 async fn candidate_streams(
     store: &SqliteTimelineStore,
     session: &str,
@@ -251,8 +237,6 @@ async fn candidate_streams(
     rows.len()
 }
 
-/// Multi-frame `step/text` and `step/thinking` rounds whose encoded rows stay well under the
-/// 4096-byte split, so one round covers several deltas of one physical row.
 #[tokio::test]
 async fn same_round_output_deltas_write_each_physical_row_once() {
     let database = Database::new();
@@ -299,9 +283,6 @@ async fn same_round_output_deltas_write_each_physical_row_once() {
     db.close().await.unwrap();
 }
 
-/// The same record script written as one round and as one round per delta: a single-delta
-/// round is what every delta did before the round cache, so the two stored shapes have to be
-/// identical, byte for byte, across both split conditions.
 async fn split_run(
     per_frame: bool,
 ) -> (
@@ -342,8 +323,6 @@ async fn split_run(
     run
 }
 
-/// 45 deltas of about 200 bytes on one request: the encoded row passes 4096 bytes part way,
-/// two deltas spell one word across a split, and a 1500 ms gap starts a row on the time rule.
 fn split_script() -> Vec<StoredEvent> {
     let mut records = Vec::new();
     let mut create_at = 1_000;
@@ -417,10 +396,6 @@ fn user_input(sequence: u64, text: &str) -> StoredEvent {
     )
 }
 
-/// A child line has no row of its own when it opens, so the catalog dates it by its first stored
-/// row. A round that writes that row and moves the default to the line must flush the row before
-/// the catalog read inside the same transaction; otherwise the move dates the line by the
-/// Session's creation time.
 #[tokio::test]
 async fn a_branch_default_round_dates_the_line_from_the_rounded_up_output_row() {
     let database = Database::new();
@@ -587,8 +562,6 @@ fn stamp(connection: &Connection, session: &str) -> Stamp {
     }
 }
 
-/// Two rounds: the second would merge into the row the first one stored. With `inject` the
-/// second round is aborted by the test's trigger, released, and written again.
 async fn retry_run(inject: bool) -> Stamp {
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
@@ -646,10 +619,6 @@ async fn a_failed_round_leaves_no_row_behind_and_the_retry_matches_an_uninterrup
     );
 }
 
-/// A `DELETE` of a rowid the FTS table does not hold is invisible: it writes no frame and no
-/// shadow row. So the first insert is observed through a sentinel at the rowid the upcoming
-/// `timeline_text` row takes: the conflict path's `DELETE ... WHERE rowid = ?1` removes it, a
-/// first insert leaves it.
 #[tokio::test]
 async fn a_streaming_first_insert_runs_no_delete_on_the_text_index() {
     let database = Database::new();
@@ -726,9 +695,6 @@ async fn a_streaming_first_insert_runs_no_delete_on_the_text_index() {
     db.close().await.unwrap();
 }
 
-/// No live append reuses a text key, so the conflict path is reached through the import entry
-/// that reindexes stored rows. Changing the stored delta first makes a skipped `DELETE` visible:
-/// the word only the old body had would keep matching.
 #[tokio::test]
 async fn an_overwrite_or_a_row_delete_leaves_no_ghost_text_candidate() {
     let database = Database::new();

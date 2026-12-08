@@ -1,4 +1,3 @@
-//! Provider configuration wire boundary; accepted operations drain on unload.
 use super::ProviderService;
 use crate::{
     methods::{ManagementMethods, SelectionScope},

@@ -1,10 +1,3 @@
-//! The UI registry (Tui design §3.6): which interfaces are alive on which
-//! Session. A connection registration is a protocol v3 connection that
-//! registered itself; a leaf is an interactive `dimcode` process in session
-//! with the daemon, running its own `Tui` (`crate::ui_leaf`). A leaf lives as
-//! long as its session, and its state comes from facts that exist: whether
-//! its `Tui` has attached, and whether that closed what it replaces.
-
 use crate::{
     connection::{Connection, ConnectionHub, Entry},
     protocol::{
@@ -28,29 +21,41 @@ use std::{
 use tokio_util::task::TaskTracker;
 
 const LEAF_KIND: &str = "tui";
-/// How long a leaf may take from `ui.open`'s reply to its `ui.attach`.
-const START: Duration = Duration::from_secs(20);
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct Instance {
     session_id: String,
     kind: String,
     since: Instant,
     generation: u64,
-    /// The protocol v3 connection registered as this interface.
     connection: Option<String>,
     leaf: Option<Leaf>,
-    /// A replacement that claimed this registration before its own start,
-    /// so two callers observing the same generation cannot both win.
     replace_claim: Option<String>,
+}
+
+enum LeafPhase {
+    Starting { replaces: Option<String> },
+    Replacing { replaces: String },
+    Online,
+}
+
+impl LeafPhase {
+    fn is_starting(&self) -> bool {
+        matches!(self, Self::Starting { .. })
+    }
+
+    fn replaces(&self) -> Option<&str> {
+        match self {
+            Self::Starting { replaces } => replaces.as_deref(),
+            Self::Replacing { replaces } => Some(replaces.as_str()),
+            Self::Online => None,
+        }
+    }
 }
 
 struct Leaf {
     token: [u8; 32],
-    /// Its `Tui` has attached: it is no longer `starting`.
-    attached: bool,
-    /// The interface this leaf replaces, claimed until the leaf attaches
-    /// and closes it.
-    replaces: Option<String>,
+    phase: LeafPhase,
     view: Option<FiberView>,
 }
 
@@ -58,24 +63,20 @@ impl Instance {
     fn state(&self) -> &'static str {
         match &self.leaf {
             None => "online",
-            Some(leaf) if !leaf.attached => "starting",
-            Some(leaf) if leaf.replaces.is_some() => "replacing",
-            Some(_) => "online",
+            Some(leaf) => match &leaf.phase {
+                LeafPhase::Starting { .. } => "starting",
+                LeafPhase::Replacing { .. } => "replacing",
+                LeafPhase::Online => "online",
+            },
         }
     }
 }
 
-/// Process-wide registry, provided by `UiHostPlugin`.
 pub(crate) struct UiHost {
     leaves: UiLeaves,
     instances: Mutex<HashMap<String, Instance>>,
-    /// Leaf connections whose registration is gone but whose RPC connection
-    /// is still attached; presence must not report them under their declared
-    /// channel during that window.
     disposing: Mutex<HashSet<String>>,
     generations: AtomicU64,
-    /// Leaf disposals started outside a caller that awaits them (a session
-    /// that ended, a leaf that did not attach); `close_all` waits for them.
     closing: TaskTracker,
     this: Weak<UiHost>,
 }
@@ -96,9 +97,6 @@ impl UiHost {
         self.generations.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// Whether `connection_id` is the connection a registered UI leaf uses.
-    /// Presence uses it to count that connection as `tui` rather than its
-    /// declared `cli` kind.
     pub(crate) fn is_leaf_connection(&self, connection_id: &str) -> bool {
         self.instances
             .lock()
@@ -119,10 +117,6 @@ impl UiHost {
             .remove(connection_id);
     }
 
-    /// Opens a session with the leaf at `address` and returns the token its
-    /// `Tui` attaches with. With `replace`, the old interface is claimed
-    /// first and closed once the new leaf attaches; a failed start, or a
-    /// leaf that ends or does not attach within `START`, leaves it running.
     pub async fn open(
         &self,
         connection: &Connection,
@@ -202,7 +196,7 @@ impl UiHost {
         }
         let (host, ui_id) = (self.this.clone(), peer.clone());
         tokio::spawn(async move {
-            tokio::time::sleep(START).await;
+            tokio::time::sleep(ATTACH_TIMEOUT).await;
             if let Some(host) = host.upgrade() {
                 host.expire(&ui_id);
             }
@@ -214,8 +208,6 @@ impl UiHost {
         })
     }
 
-    /// Inserts the new leaf and, for a replacement, claims the old
-    /// registration under the same lock.
     fn reserve(
         &self,
         ui_id: &str,
@@ -243,8 +235,9 @@ impl UiHost {
                 connection: None,
                 leaf: Some(Leaf {
                     token,
-                    attached: false,
-                    replaces: replace.map(str::to_owned),
+                    phase: LeafPhase::Starting {
+                        replaces: replace.map(str::to_owned),
+                    },
                     view: None,
                 }),
                 replace_claim: None,
@@ -253,15 +246,13 @@ impl UiHost {
         Ok(generation)
     }
 
-    /// Removes a registration and releases the claim its leaf holds on the
-    /// interface it replaces, returning it.
     fn forget(&self, ui_id: &str) -> Option<Instance> {
         let mut instances = self.instances.lock().expect("ui registry");
         let instance = instances.remove(ui_id)?;
         if let Some(old) = instance
             .leaf
             .as_ref()
-            .and_then(|leaf| leaf.replaces.as_deref())
+            .and_then(|leaf| leaf.phase.replaces())
             .and_then(|old| instances.get_mut(old))
             && old.replace_claim.as_deref() == Some(ui_id)
         {
@@ -270,7 +261,6 @@ impl UiHost {
         Some(instance)
     }
 
-    /// The leaf's session ended: it is gone, and its `UiLeaf` with it.
     fn remove(&self, ui_id: &str) {
         let view = self
             .forget(ui_id)
@@ -283,8 +273,6 @@ impl UiHost {
         }
     }
 
-    /// `START` passed since `ui.open` replied: a leaf that has not attached
-    /// is closed as for `ui.close`. It has no connection to notify.
     fn expire(&self, ui_id: &str) {
         let starting = self
             .instances
@@ -292,17 +280,13 @@ impl UiHost {
             .expect("ui registry")
             .get(ui_id)
             .and_then(|instance| instance.leaf.as_ref())
-            .is_some_and(|leaf| !leaf.attached);
+            .is_some_and(|leaf| leaf.phase.is_starting());
         if starting {
             tracing::warn!(ui_id, "the UI leaf did not attach in time");
             self.remove(ui_id);
         }
     }
 
-    /// Registers `connection` as an interface of the Session it is attached
-    /// to. A leaf's `Tui` passes its `uiId` and token; an ordinary interface
-    /// neither, and registering again returns its id. A leaf's first attach
-    /// closes the interface it replaces.
     pub async fn attach(
         &self,
         hub: &ConnectionHub,
@@ -329,15 +313,13 @@ impl UiHost {
                 .get_mut(&attached.ui_id)
                 .and_then(|i| i.leaf.as_mut())
             {
-                leaf.replaces = None;
+                leaf.phase = LeafPhase::Online;
             }
         }
         hub.notify_clients(session_id);
         Ok(attached)
     }
 
-    /// `attach`'s registration, under the lock; with the interface a leaf
-    /// attaching for the first time now closes.
     fn register(
         &self,
         connection: &Connection,
@@ -372,8 +354,17 @@ impl UiHost {
                         "Another connection already is this UI leaf",
                     ));
                 }
-                let replaced = (!leaf.attached).then(|| leaf.replaces.clone()).flatten();
-                leaf.attached = true;
+                let replaced = match &leaf.phase {
+                    LeafPhase::Starting { replaces } => {
+                        let replaced = replaces.clone();
+                        leaf.phase = match replaces.clone() {
+                            Some(replaces) => LeafPhase::Replacing { replaces },
+                            None => LeafPhase::Online,
+                        };
+                        replaced
+                    }
+                    LeafPhase::Replacing { .. } | LeafPhase::Online => None,
+                };
                 instance.session_id = session_id.clone();
                 instance.connection = Some(connection.id.clone());
                 Ok((
@@ -421,8 +412,6 @@ impl UiHost {
         }
     }
 
-    /// For connection registrations: the caller registers anew and the old
-    /// interface is closed afterwards, under the same claim as `ui.open`.
     pub async fn replace(
         &self,
         hub: &ConnectionHub,
@@ -480,7 +469,6 @@ impl UiHost {
         }
     }
 
-    /// The advisory notification on the interface's connection.
     pub fn shutdown(
         &self,
         hub: &ConnectionHub,
@@ -502,8 +490,6 @@ impl UiHost {
         notify_shutdown(&connection, ui_id, reason)
     }
 
-    /// Removes a registration. Its connection gets the advisory notice; a
-    /// leaf's `UiLeaf` is disposed, which closes its session.
     pub async fn close(
         &self,
         hub: &ConnectionHub,
@@ -533,8 +519,6 @@ impl UiHost {
         Ok(())
     }
 
-    /// Closes every leaf and waits for disposals already under way; used as
-    /// the daemon disposes `UiHostPlugin`.
     pub async fn close_all(&self) {
         let views: Vec<FiberView> = self
             .instances
@@ -552,8 +536,6 @@ impl UiHost {
         self.closing.wait().await;
     }
 
-    /// `connection` stops viewing `session_id`: its connection registration
-    /// leaves; a leaf it is stays registered and reattaches.
     pub fn detach(&self, connection: &str, session_id: &str) {
         self.instances
             .lock()
@@ -569,8 +551,6 @@ impl UiHost {
             });
     }
 
-    /// `connection` ended: as `detach` for every Session. A leaf lives as
-    /// long as its session, not as any connection.
     pub fn release(&self, connection: &str) {
         self.instances
             .lock()
@@ -585,8 +565,6 @@ impl UiHost {
     }
 }
 
-/// Claims `old` for the replacement `by`, checking its Session and the
-/// generation the caller observed.
 fn claim(
     old: &mut Instance,
     by: &str,

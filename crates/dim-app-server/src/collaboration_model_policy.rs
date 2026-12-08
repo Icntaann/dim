@@ -1,6 +1,3 @@
-//! The user's subagent model policy (`docs/design/subagent-model-policy.md`):
-//! the `collaboration` Settings source Collaboration reads for each new member,
-//! and its process management owner.
 use crate::{
     methods::ManagementMethods,
     protocol::Empty,
@@ -16,14 +13,10 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
 
-/// Which model a new native Collaboration member uses. The document is the
-/// policy itself; user scope only, so no project file can set it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum ModelPolicy {
-    /// The requested profile's model, or the existing default.
     Agent {},
-    /// The model selection adopted by the requesting branch.
     Inherit {},
     Fixed {
         #[serde(deserialize_with = "closed_model")]
@@ -48,7 +41,6 @@ impl BusinessDocument for ModelPolicy {
     }
 }
 
-/// `ModelId` accepts unknown fields elsewhere; this closed source does not.
 fn closed_model<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ModelId, D::Error> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -92,8 +84,6 @@ fn error(error: SettingsError) -> RpcError {
     RpcError::app(-32000, kind, error.to_string())
 }
 
-/// Process owner of the `collaboration` source and its management methods,
-/// apart from Collaboration so it reloads without unloading Rpc.
 pub struct CollaborationModelPolicyPlugin {
     settings: Key<Settings>,
     methods: Key<ManagementMethods>,

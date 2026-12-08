@@ -136,8 +136,6 @@ fn source_repository(home: &std::path::Path) -> PathBuf {
     repo
 }
 
-/// A real Node plugin reads the same `storageReport` the public client gets
-/// from `storage.report` on one temporary database.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_storage_report_matches_the_plugin_face() {
@@ -160,9 +158,6 @@ async fn node_storage_report_matches_the_plugin_face() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
-
-/// A real Node process plugin returns the documented `{result, discard}` object
-/// through `managedWorktrees.create`; the result and branch cross back.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
@@ -194,11 +189,6 @@ async fn node_managed_worktree_callback_returns_result() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A caller that leaves after a real Node callback returned `{result,
-/// discard}` while the plugin stays reachable: the owner reads `discard` from
-/// the Node object and calls it, then removes the checkout and branch
-/// (#2018). A Node caller itself cannot give up its wait (a JS Promise is not
-/// cancelled), so the test makes the caller leave at the handoff hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_managed_worktree_discard_runs_when_the_caller_leaves() {
@@ -248,11 +238,6 @@ async fn node_managed_worktree_discard_runs_when_the_caller_leaves() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A real Node plugin calls the generated `store` service with its positional
-/// arguments (#2564, #2606): a catalog read selected by one workspace returns
-/// the Rust owner's page, a removal of a directory a Session uses is refused
-/// before its callback runs, and a removal of an unused one runs the plugin's
-/// callback on the checked path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_store_calls_the_generated_service() {
@@ -863,8 +848,6 @@ async fn node_process_typescript_owner_reload_keeps_native_session_work_running(
                 && result.result.is_error != Some(true)
         }))
     }), "the admitted native tool must finish across the optional owner's reload");
-    // The existing Session adopts the replacement owner's tool for its next
-    // request; only the retained old handler stays retired (#241).
     session_typescript::submit(
         &mut client,
         &sessions[0],
@@ -2027,11 +2010,6 @@ async fn node_hooks_registration_uses_the_native_content_owner() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// A TypeScript process part submits through `modalityTasks` (#1878): the one
-// 100 MiB raw-byte budget holds across the bridge, which chunks a large frame.
-// ---------------------------------------------------------------------------
-
 use dim_agent_capabilities::host::ModalityConnection;
 use dim_agent_types::{ModelId, ModelProtocol};
 use dim_modality::{
@@ -2043,8 +2021,6 @@ use rutis::Ctx;
 
 const MODALITY_PROVIDER: &str = "018ec73f-0000-7000-8000-0000000000dd";
 
-/// Serves `image.generate` for the fixture model and settles every job with no
-/// result file: the flow only reads the stored input and the terminal state.
 struct BudgetAdapter;
 
 impl ModalityAdapter for BudgetAdapter {

@@ -11,15 +11,9 @@ use std::{
     sync::Arc,
 };
 
-/// What the conversion rewrote, by the identity its derived rows are keyed
-/// by.
 #[derive(Default)]
 struct Changed {
-    /// Sessions holding a rewritten row: the conversion invalidated their
-    /// derived recovery snapshots. Sorted, so the rewrites are stable.
     sessions: BTreeSet<String>,
-    /// The content addresses the rewritten rows named before the rewrite, by
-    /// Session: the roots of what the rewrite may have replaced.
     replaced: BTreeMap<String, BTreeMap<String, &'static str>>,
 }
 
@@ -34,7 +28,7 @@ pub(super) fn upgrade(connection: &Connection, database: &Path) -> Result<()> {
     };
     let mut changed = Changed::default();
     let mut cursor = 0i64;
-    let mut reader = codec::Reader::with_binary_hashes(codec::CONTENT_BUDGET, false);
+    let mut reader = codec::Reader::with_binary_hashes(codec::CONTENT_BUDGET_BYTES, false);
     loop {
         let row = connection.query_row(
             "SELECT e.rowid, e.session_id, e.body FROM timeline_events e JOIN agent_sessions s ON s.session_id=e.session_id WHERE e.rowid > ?1 ORDER BY e.rowid LIMIT 1",
@@ -85,8 +79,6 @@ pub(super) fn upgrade(connection: &Connection, database: &Path) -> Result<()> {
         if importer.changes == before_changes {
             continue;
         }
-        // Only a row this conversion rewrote can have orphaned the nodes it
-        // named, so only its addresses seed the removal below.
         let replaced = changed.replaced.entry(session.clone()).or_default();
         for (hash, kind) in before {
             super::reclaim::insert_expected(replaced, hash, kind)?;

@@ -784,7 +784,6 @@ fn index_branch(
     Ok(true)
 }
 
-/// Bounded incremental catch-up used on normal non-output write commits.
 pub(super) fn catch_up_branch(
     connection: &Connection,
     session: &str,
@@ -794,7 +793,6 @@ pub(super) fn catch_up_branch(
     index_branch(connection, session, branch, Some(max_seqs))
 }
 
-/// Full catch-up to `W_closed` used by offline migration, Session import, and test rebuilds.
 pub(super) fn index_branch_to_closed_boundary(
     connection: &Connection,
     session: &str,
@@ -805,7 +803,6 @@ pub(super) fn index_branch_to_closed_boundary(
     Ok(())
 }
 
-/// Rebuilds the entire v62 FTS index up to `W_closed` for every branch in the database.
 pub(super) fn backfill(connection: &Connection) -> Result<()> {
     connection
         .execute_batch("DELETE FROM timeline_text; DELETE FROM timeline_text_watermarks;")
@@ -827,7 +824,6 @@ pub(super) fn backfill(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Builds text candidates up to `W_closed` for a newly imported, unindexed Session.
 pub fn initialize_session_text_index(connection: &Connection, session: &str) -> Result<()> {
     connection
         .execute(
@@ -852,8 +848,6 @@ pub fn initialize_session_text_index(connection: &Connection, session: &str) -> 
     Ok(())
 }
 
-/// Collects all distinct tagged `request_id`s of `step/text` events appearing in
-/// the unindexed stored tail `(max(lo - 1, w_eff), hi]` or in-memory `segment.tail`.
 pub(super) fn tail_request_ids(
     connection: &Connection,
     session: &str,
@@ -903,16 +897,6 @@ pub(super) fn tail_request_ids(
     Ok(ids.into_iter().collect())
 }
 
-/// Populates candidate physical/tail intervals `(ord, seq, last_seq)` into `table`
-/// for one `TextCandidate` filter, combining:
-/// 1. FTS hits in `[lo, min(hi, W_eff)]`,
-/// 2. Unconditional tail pass on `T = (max(lo - 1, W_eff), hi]`,
-/// 3. Partition-complete `request_id` extension for `data.delta` across both stored
-///    unindexed tail `T` and in-memory `segment.tail`,
-/// 4. In-memory `segment.tail` point rows.
-///
-/// Returns `Ok(false)` when the expression falls back to full scan (unsupported
-/// field/partition or no indexable trigrams).
 pub(super) fn populate_candidates(
     connection: &Connection,
     scope: &TimelineReadScope,

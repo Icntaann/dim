@@ -1706,7 +1706,6 @@ export interface TimelineStoreFace {
   latestSnapshot(request: Snapshot): Promise<import('./plugin.js').TimelineRecoverySnapshot | null>
 }
 
-/** A branch of a Session. */
 export type SessionRef = {
   sessionId: string
   branchId: string
@@ -1717,19 +1716,18 @@ export type PermissionState = {
   policy: import('./plugin.js').PermissionPolicy
 }
 
-/** A Session service failure; generated exports throw this serde value. */
 export type SessionsError =
   | { code: "rejected"; message: string }
-  | /** A routed call could not select its target. These are the same codes a Session's own scope answers: `no_session`, `session_closing`, `session_reloading` (retryable), `session_unavailable`, `no_line`, `no_service`, `not_data_face`, `method_not_routable` and `wrong_scope`. */ { code: "no_session"; message: string }
+  | { code: "no_session"; message: string }
   | { code: "session_closing"; message: string }
   | { code: "session_reloading"; message: string }
-  | /** The Session exists but cannot load; `reason` says why. */ { code: "session_unavailable"; message: string; reason: string }
-  | /** The line is not the Session's, or it is gone; `line` names it. */ { code: "no_line"; message: string; line: string }
-  | /** The target was selected but does not provide `service`. */ { code: "no_service"; message: string; service: string }
+  | { code: "session_unavailable"; message: string; reason: string }
+  | { code: "no_line"; message: string; line: string }
+  | { code: "no_service"; message: string; service: string }
   | { code: "not_data_face"; message: string; service: string }
   | { code: "method_not_routable"; message: string; service: string; method: string }
   | { code: "wrong_scope"; message: string; service: string; group: string }
-  | /** The target owner's own failure, with the name and message it wrote and whether the owner says it may be retried. */ { code: "routed"; name: string; owner_code?: string | null; message: string; data?: import('./plugin.js').BridgeJsonValue | null; retryable: boolean }
+  | { code: "routed"; name: string; owner_code?: string | null; message: string; data?: import('./plugin.js').BridgeJsonValue | null; retryable: boolean }
   | { code: "agent_unknown"; message: string }
   | { code: "session_closed"; message: string }
   | { code: "branch_missing"; message: string }
@@ -1743,76 +1741,39 @@ export type SessionsError =
 export type Empty2 = {
 }
 
-/** Read-only policy access through the stable Agents directory. */
 export interface SessionPermissions {
-  /**
-   * Reads the branch's dispatched policy while holding its Session lease.
-   * @throws {SessionsErrorThrown}
-   */
+  /** @throws {SessionsErrorThrown} */
   permission(request: SessionRef): Promise<PermissionState>
-  /**
-   * Reads the current host bound without creating or choosing a Session.
-   * @throws {SessionsErrorThrown}
-   */
+  /** @throws {SessionsErrorThrown} */
   permissionDefaults(request: Empty2): Promise<import('./plugin.js').PermissionPolicy>
 }
 
-/**
- * The `get` reply: each description text the assembly configured, or `null`
- * for the built-in one.
- */
 export type CollaborationConfigReply = {
   leaderDescription?: string | null
   memberDescription?: string | null
 }
 
-/**
- * Collaboration's factory configuration: the two `agent` descriptions, each
- * a whole text in place of its built-in one (Collaboration §3).
- */
 export interface CollaborationConfig {
-  /** The two `agent` descriptions the assembly configured, as data. */
   get(): Promise<CollaborationConfigReply>
 }
 
-/** One member relation as `collaborationDirectory.relations` answers it. */
 export type CollaborationRelation = {
   memberSessionId: string
   leaderSessionId: string
   memberAgentId: string
 }
 
-/** The `relations` reply: every member relation this process holds. */
 export type CollaborationRelationsReply = {
   relations: CollaborationRelation[]
 }
 
-/** Process-lifetime records, independent of reloadable AgentIndex logic. */
 export interface CollaborationDirectory {
-  /** Every member relation this process holds, by member Session id. */
   relations(): Promise<CollaborationRelationsReply>
 }
 
-/**
- * Admission for process-owned work, including work accepted before a Session
- * exists. A hold starts before acceptance and ends after the last owned effect.
- * It also observes the host's initial publication.
- */
 export interface ProcessActivity {
-  /**
-   * Resolves once the host has opened after every required process row
-   * became Active. Resolves false when startup fails or shutdown begins
-   * before that observation. A row reload does not reset it.
-   * Calls after shutdown begins return false, even after an earlier true.
-   */
   activated(): Promise<boolean>
-  /**
-   * Admits work unless admission is paused. Release the returned id after
-   * settlement. A lost owner leaves admission busy until process shutdown;
-   * an unload or crash is not evidence that its accepted work settled.
-   */
   hold(): Promise<number | bigint | null>
-  /** Releases a settled operation's hold. Already released holds return false. */
   release(id: number | bigint): Promise<boolean>
 }
 
@@ -1821,8 +1782,8 @@ export type McpSourceState =
   | { state: "connecting" }
   | { state: "ready"; version: string }
   | { state: "failed"; message: string }
-  | /** The transport is gone but the last tools stay published and callable. The reason is kept until a connection succeeds. */ { state: "disconnected"; message: string }
-  | /** The server needs the user to sign in; clears by itself once the server's credential changes. */ { state: "authRequired"; expired: boolean }
+  | { state: "disconnected"; message: string }
+  | { state: "authRequired"; expired: boolean }
 
 export type McpSessionState = {
   servers: Record<string, McpSourceState>
@@ -1830,10 +1791,6 @@ export type McpSessionState = {
   closed: boolean
 }
 
-/**
- * The mount read's reply (MCP Apps §4.1). `text` and `blob` are exclusive;
- * `app` is the document's own `_meta.ui`, which the host applies.
- */
 export type McpWidgetResult = {
   server: string
   name: string
@@ -1850,10 +1807,6 @@ export type ToolContentBlock = { type: "text"; text: string } | { type: "image";
 
 export type ToolContent = string | ToolContentBlock[]
 
-/**
- * A view's tool result (MCP Apps §4.2), `_meta` included. It is the reply to
- * the client that asked; the Timeline's `ToolResult` is never built from it.
- */
 export type McpAppCallResult = {
   content: ToolContent
   structuredContent?: import('./plugin.js').BridgeJsonObject | null
@@ -1861,36 +1814,13 @@ export type McpAppCallResult = {
   meta?: import('./plugin.js').BridgeJsonObject | null
 }
 
-/** Management view, without credentials, transport handles or registry access. */
 export interface McpSession {
-  /**
-   * This Session's entries and their states: what the `mcpSession`
-   * face's `state` reads.
-   */
   state(): Promise<McpSessionState>
-  /**
-   * Requests rediscovery, including external file edits and failed connections.
-   * Completion is reflected in state and B's ToolSourcesView, not this return.
-   * @throws {McpErrorThrown}
-   */
+  /** @throws {McpErrorThrown} */
   refresh(): Promise<void>
-  /**
-   * The widget a published tool declares (MCP Apps D4): its entry, the
-   * server's own tool name, the document that entry's connection serves,
-   * and the tool definition a host applies to the view. What the
-   * `mcpSession` face's `widget` answers; a dropped call cancels the
-   * document read.
-   * @throws {McpAppErrorThrown}
-   */
+  /** @throws {McpAppErrorThrown} */
   widget(published: string): Promise<McpWidgetResult>
-  /**
-   * One tool call on one entry of this Session, on that entry's own
-   * connection (MCP Apps D5). It is the user's action on an enabled entry,
-   * not an agent decision: no branch admits it and it writes no fact. What
-   * the `mcpSession` face's `call` answers; a dropped call cancels the
-   * server request.
-   * @throws {McpAppErrorThrown}
-   */
+  /** @throws {McpAppErrorThrown} */
   call(server: string, tool: string, arguments: import('./plugin.js').BridgeJsonObject): Promise<McpAppCallResult>
 }
 
@@ -1898,23 +1828,18 @@ export type WithLock = {
   name: string
 }
 
-/**
- * What one `withLock` change returns: the replacement text (`None` keeps the
- * file as it is) and the value the operation answers.
- */
 export type WithLockChange = {
   text?: string | null
   value: import('./plugin.js').BridgeJsonValue
 }
 
-/** Why a file operation did not run or did not commit. */
 export type PluginFileError =
   | { code: "closed" }
   | { code: "cancelled" }
   | { code: "invalid_path" }
-  | /** The file cannot be used by this operation and is left unchanged: not a version 1 text envelope for a text transaction, or larger than [`MAX_WHOLE_FILE_BYTES`] for a whole-buffer operation. */ { code: "invalid_data" }
-  | /** The change callback failed with `reason`; the file is unchanged. */ { code: "rejected"; message: { reason: string; message: string } }
-  | /** The change was applied and visible, but its durability could not be confirmed. */ { code: "unsynced"; message: string }
+  | { code: "invalid_data" }
+  | { code: "rejected"; message: { reason: string; message: string } }
+  | { code: "unsynced"; message: string }
   | { code: "io"; message: string }
 
 export type Read = {
@@ -1924,7 +1849,6 @@ export type Read = {
 }
 
 export type ReadReply2 = {
-  /** `None` when the file is absent. */
   data?: Bytes | null
   size: number | bigint
   eof: boolean
@@ -1943,99 +1867,43 @@ export type ListRequest = {
   prefix: string
 }
 
-/** One entry of a [`PluginFiles::list`] result. */
 export type PluginFileEntry = {
-  /**
-   * The entry's path relative to the authorized root, ready to pass to
-   * another operation.
-   */
   name: string
-  /** What the entry is, without following links. */
   kind: EntryKind
 }
 
-/** Plugin-owned files under the configured root. */
 export interface PluginFiles {
-  /**
-   * Runs `change` on the inner text of `name` under the file's key. A
-   * missing file passes `None`; the returned text replaces the record, and
-   * `None` keeps the file as it is. The answered value is the change's
-   * `value`.
-   * @throws {PluginFileErrorThrown}
-   */
+  /** @throws {PluginFileErrorThrown} */
   withLock(request: WithLock, change: (arg0: string | null) => WithLockChange | null | Promise<WithLockChange | null>): Promise<import('./plugin.js').BridgeJsonValue>
-  /**
-   * One page of `name`: at most 64 KiB from `offset`. An absent file
-   * answers `data: null`; `offset > size` is `invalid`.
-   * @throws {PluginFileErrorThrown}
-   */
+  /** @throws {PluginFileErrorThrown} */
   read(request: Read): Promise<ReadReply2>
-  /**
-   * The whole bytes of `name`, or `None` when it is absent. Over
-   * [`MAX_WHOLE_FILE_BYTES`] fails with [`PluginFileError::InvalidData`].
-   * @throws {PluginFileErrorThrown}
-   */
+  /** @throws {PluginFileErrorThrown} */
   readBytes(request: NameRequest): Promise<Bytes | null>
-  /**
-   * Replaces `name` with `bytes`, at most [`MAX_WHOLE_FILE_BYTES`],
-   * atomically under the file's key.
-   * @throws {PluginFileErrorThrown}
-   */
+  /** @throws {PluginFileErrorThrown} */
   replaceBytes(request: WriteRequestBytes): Promise<void>
-  /**
-   * Replaces `name` with the chunks `source` yields, one at a time, under
-   * the file's key. No text envelope is involved.
-   * @throws {PluginFileErrorThrown}
-   */
+  /** @throws {PluginFileErrorThrown} */
   write(request: NameRequest, source: () => Bytes | null | Promise<Bytes | null>): Promise<void>
-  /**
-   * Makes `name` an existing directory beneath the root, creating every
-   * missing parent, and answers its absolute path.
-   * @throws {PluginFileErrorThrown}
-   */
+  /** @throws {PluginFileErrorThrown} */
   createDirectory(request: NameRequest): Promise<string>
-  /**
-   * The entries directly under `prefix`, sorted by name and named relative
-   * to the root. One level; a directory entry is listed, not entered. An
-   * entry whose name is not UTF-8 is omitted, because these operations
-   * address names as strings.
-   * @throws {PluginFileErrorThrown}
-   */
+  /** @throws {PluginFileErrorThrown} */
   list(request: ListRequest): Promise<PluginFileEntry[]>
-  /**
-   * Removes `name`: a file, or a directory and everything beneath it.
-   * Waits for a writer's key until cancellation; an absent entry counts as
-   * removed.
-   * @throws {PluginFileErrorThrown}
-   */
+  /** @throws {PluginFileErrorThrown} */
   remove(request: NameRequest): Promise<void>
 }
 
-/** A JSON Schema source an owner registers (§3.1). */
 export type SourceDeclaration = {
   source: string
   userFile: string
-  /** Present when the source also has project scope. */
   projectFile?: string | null
-  /** JSON Schema (draft 2020-12) whose root is `type: object`. */
   schema: import('./plugin.js').BridgeJsonValue
-  /** JSON Pointers to members reachable through `properties`. */
   userOnly?: string[]
 }
 
-/**
- * A registered source as its owner names it: the row that registered it and
- * the source name. An id of another row is `invalid` to `read` and `change`.
- */
 export type SourceId = {
   instance: string
   source: string
 }
 
-/**
- * What `settings` fails with: `{code, message}` (§6). A refused change keeps
- * the fixed code `rejected` and carries the owner's own code in `reason`.
- */
 export type SettingsFaceError =
   | { code: "invalid" }
   | { code: "unknown_source" }
@@ -2051,22 +1919,16 @@ export type SettingsFaceError =
 
 export type SettingsScope = "user" | { project: number | bigint }
 
-/** `read` request: the owner's binding and the scope it reads. */
 export type ReadSettings = {
   source: SourceId
   scope: SettingsScope
 }
 
-/** `change` request: the owner's binding and the scope it changes. */
 export type Change = {
   source: SourceId
   scope: SettingsScope
 }
 
-/**
- * `read_user`, `replace_user` and `agent_read` requests: a source name, as a
- * client names it.
- */
 export type ReadUser = {
   source: string
   scope: SettingsScope
@@ -2077,10 +1939,6 @@ export type SettingsSnapshot<D> = {
   document: D
 }
 
-/**
- * `replace_user` request: the whole document under the revision the client
- * held when it edited it.
- */
 export type ReplaceUser = {
   source: string
   scope: SettingsScope
@@ -2088,16 +1946,11 @@ export type ReplaceUser = {
   document: import('./plugin.js').BridgeJsonValue
 }
 
-/**
- * The document an agent may read (§1.2): `write_only` names the pointers
- * whose member held a value and was hidden.
- */
 export type AgentDocument = {
   document: import('./plugin.js').BridgeJsonValue
   writeOnly: string[]
 }
 
-/** `agent_set` request: one member to set, by JSON Pointer. */
 export type AgentSet = {
   source: string
   scope: SettingsScope
@@ -2105,106 +1958,45 @@ export type AgentSet = {
   value: import('./plugin.js').BridgeJsonValue
 }
 
-/** `declared_sources` request: one row, or every row when absent. */
 export type DeclaredSources = {
   instance?: string | null
 }
 
-/**
- * One declared source as its registration row sees it: the id it reads and
- * changes by, the schema, the user-only pointers and whether any member is
- * hidden from agents.
- */
 export type DeclaredSource = {
   id: SourceId
   schema: import('./plugin.js').BridgeJsonValue
-  /** Whether the source also has project scope; never its file name. */
   project: boolean
   userOnly: string[]
   writeOnlyHint: boolean
 }
 
-/** `authorize_project` request: the working directory to admit. */
 export type AuthorizeProject = {
   cwd: string
 }
 
-/** A project directory newly authorized for project sources. */
 export type ProjectAuthorized = {
   root: number | bigint
   cwd: string
 }
 
-/**
- * The `settings` face over the owner's documents (§4.2). `SettingsEngine`
- * holds them; this type is the only way in, for this process and for every
- * other language. Only `register` reads the caller's row identity, to
- * withdraw the registration when that row unloads; `read` and `change` check
- * the `SourceId` the registering row received.
- */
 export interface Settings {
-  /**
-   * Registers a declared source until the calling row unloads, and answers
-   * the id its owner reads and changes it by. A gone caller row is
-   * refused; the row's `apply` fails.
-   * @throws {SettingsFaceErrorThrown}
-   */
+  /** @throws {SettingsFaceErrorThrown} */
   register(declaration: SourceDeclaration): Promise<SourceId>
-  /**
-   * The owner's document as it stands: no revision, because an owner
-   * states changes, not versions.
-   * @throws {SettingsFaceErrorThrown}
-   */
+  /** @throws {SettingsFaceErrorThrown} */
   read(request: ReadSettings, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
-  /**
-   * Applies one change to the owner's document. Settings serializes the
-   * writes, fills defaults, checks the schema and runs `change` again when
-   * the stored document moved; user-only members stay the user's.
-   * @throws {SettingsFaceErrorThrown}
-   */
+  /** @throws {SettingsFaceErrorThrown} */
   change(request: Change, change: (arg0: import('./plugin.js').BridgeJsonValue) => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
-  /**
-   * A client's draft read: the stored document and the revision it was
-   * read at. A write is accepted only at the revision the client held.
-   * @throws {SettingsFaceErrorThrown}
-   */
+  /** @throws {SettingsFaceErrorThrown} */
   readUser(request: ReadUser, cancelled: () => void | Promise<void>): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
-  /**
-   * A client's whole-document write at the revision it read; a stale
-   * revision is `conflict`, and a client may change user-only members.
-   * @throws {SettingsFaceErrorThrown}
-   */
+  /** @throws {SettingsFaceErrorThrown} */
   replaceUser(request: ReplaceUser, cancelled: () => void | Promise<void>): Promise<SettingsSnapshot<import('./plugin.js').BridgeJsonValue>>
-  /**
-   * The document an agent may read: every `writeOnly` member is hidden and
-   * its pointer listed.
-   * @throws {SettingsFaceErrorThrown}
-   */
+  /** @throws {SettingsFaceErrorThrown} */
   agentRead(request: ReadUser, cancelled: () => void | Promise<void>): Promise<AgentDocument>
-  /**
-   * Sets one member as an agent: user-only and `writeOnly` members are
-   * refused, and the answer is the document as `agent_read` returns it.
-   * @throws {SettingsFaceErrorThrown}
-   */
+  /** @throws {SettingsFaceErrorThrown} */
   agentSet(request: AgentSet, cancelled: () => void | Promise<void>): Promise<AgentDocument>
-  /**
-   * The declared sources the row `instance` registered and still holds,
-   * each with the id it reads and changes by. Without `instance`, every
-   * declared source of this process.
-   */
   declaredSources(request: DeclaredSources): Promise<DeclaredSource[]>
-  /**
-   * Admits `cwd` as a project root: opens the directory, records the root
-   * number and announces the authorization once. The same `cwd` answers the
-   * same number.
-   * @throws {SettingsFaceErrorThrown}
-   */
+  /** @throws {SettingsFaceErrorThrown} */
   authorizeProject(request: AuthorizeProject, cancelled: () => void | Promise<void>): Promise<number | bigint>
-  /**
-   * The authorized projects of this process generation, each with the number
-   * its scopes carry. The table only grows; a reload rebuilds it from the
-   * admissions.
-   */
   authorizedProjects(): Promise<ProjectAuthorized[]>
 }
 
@@ -2213,36 +2005,19 @@ export type CatalogResult = {
   nextCursor?: string | null
 }
 
-export type TitleSource =
-  | /** Generated by SessionTitle. */ "auto"
-  | /** Set through `session.rename`. */ "manual"
+export type TitleSource = "auto" | "manual"
 
-/**
- * A Session's title. SessionStore stores the text as given; the title rules
- * belong to its writer, SessionTitle.
- */
 export type Title = {
   text: string
   source: TitleSource
 }
 
-/**
- * The `read` reply: the count of committed title writes (0 when never
- * written) and the current title.
- */
 export type SessionMetadata = {
   revision: number | bigint
   title?: Title | null
 }
 
-/**
- * Serialized in snake case, so other languages see the codes `conflict`,
- * `not_found` and `storage`.
- */
-export type MetadataError =
-  | /** `expectedRevision` is not the current revision. */ "conflict"
-  | /** The store holds no record of the Session. */ "not_found"
-  | { storage: string }
+export type MetadataError = "conflict" | "not_found" | { storage: string }
 
 export type GrantKind = "file" | "dir"
 
@@ -2254,55 +2029,29 @@ export type SessionGrant = {
   mode: GrantMode
 }
 
-/** Who created a Session and why it exists (`session-classification.md` §3.1). */
-export type SessionOrigin =
-  | "client"
-  | "acp"
-  | "internal"
-  | "unknown"
-  | /** A Session `sessions.launch` created because its caller declared that a saved configuration runs the work, with no person present (#1421). */ "automation"
+export type SessionOrigin = "client" | "acp" | "internal" | "unknown" | "automation"
 
 export type WorktreeDirectory = {
   repository: string
   root: string
 }
 
-/**
- * The directory a Session creation records in its own transaction, with the
- * subtree the new Session starts in and the canonical source workspace the
- * creation started from.
- */
 export type PreparedWorktree = {
   directory: WorktreeDirectory
   subtree: string
   source: string
 }
 
-/**
- * A recorded worktree directory and the time its last association was
- * written or removed. `None` is a store that recorded the directory before
- * the column existed; the time is advisory, not a proof of use.
- */
 export type WorktreeDirectoryRecord = {
   directory: WorktreeDirectory
   lastUsedAtMs?: number | bigint | null
 }
 
-/**
- * A Session's verified subtree in one recorded worktree. The association
- * survives close, is removed by deletion, and is not copied by a fork.
- */
 export type WorktreeUsage = {
   sessionId: string
   subtree: string
 }
 
-/**
- * A Session's recorded managed-worktree creation: the directory's Git common
- * directory and root, and the canonical source workspace the creation started
- * from. Only a managed creation records a source; a discovery association
- * records none and has no origin.
- */
 export type WorktreeOrigin = {
   sessionId: string
   repository: string
@@ -2310,206 +2059,71 @@ export type WorktreeOrigin = {
   source: string
 }
 
-/** Session directory service; Agent hosting owns the profile and owner meaning. */
 export interface SessionStore {
-  /**
-   * One page of the Session catalog. `cancelled` is called once when the
-   * read starts; when what it returns settles, or fails, the SQL is
-   * interrupted and `Cancelled` returns once the SQL has ended (session
-   * catalog §3.6). A caller that never stops the read returns something
-   * that never settles. A dropped call stops the read too.
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   catalog(request: import('./plugin.js').StoreCatalogRequest, agent: string | null, version: number, hosts: string[], closed: string[], cancelled: () => void | Promise<void>): Promise<CatalogResult>
   /** @throws {AgentErrorThrown} */
   sessionConfig(sessionId: string): Promise<import('./plugin.js').SessionConfig | null>
   /** @throws {AgentErrorThrown} */
   query(scope: TimelineReadScope, query: QuerySpec, page?: QueryPage | null): Promise<QueryResult>
-  /**
-   * The Session's title and revision. Never loads the Session.
-   * @throws {MetadataErrorThrown}
-   */
+  /** @throws {MetadataErrorThrown} */
   metadata(sessionId: string): Promise<SessionMetadata>
-  /**
-   * Commits `title` as revision `expected_revision + 1` and announces it.
-   * The call is the handover: unless SessionStore is closing, it admits
-   * the write and starts it as SessionStore's own task before returning.
-   * The returned future only awaits that task, and dropping it detaches
-   * the reply, never the write.
-   * @throws {MetadataErrorThrown}
-   */
+  /** @throws {MetadataErrorThrown} */
   setTitle(sessionId: string, expectedRevision: number | bigint, title?: Title | null): Promise<number | bigint>
-  /**
-   * Adds a canonical user grant for `session_id`. The caller resolves
-   * `path`; a write grant is not downgraded by a later read grant, and a
-   * read grant may become write.
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   addGrant(sessionId: string, path: string, kind: GrantKind, mode: GrantMode): Promise<void>
-  /**
-   * Removes the grant at the canonical `path`; the caller resolves it the
-   * same way `add_grant` does.
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   removeGrant(sessionId: string, path: string): Promise<void>
   /** @throws {AgentErrorThrown} */
   setSessionLanguage(sessionId: string, language?: ReplyLanguage | null): Promise<void>
   /** @throws {AgentErrorThrown} */
   grants(sessionId: string): Promise<SessionGrant[]>
-  /**
-   * One Session's stored creation origin and leader link, for an attach
-   * reply (#557): one row of `agent_sessions`, no config decode, no history
-   * and no lease.
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   creationRecord(sessionId: string): Promise<[SessionOrigin, string | null]>
-  /**
-   * The Agent that owns a stored Session, read from `session_owners`,
-   * which its delete removes with the Session's other rows. Agents reads
-   * it before a delete, for the notice of a Session this process never
-   * loaded (EventHub §9.1).
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   owner(id: string): Promise<string | null>
   /** @throws {AgentErrorThrown} */
   hasRecords(id: string): Promise<boolean>
-  /**
-   * The storage steps of `session.delete` ([S5c §3.2](../../../../docs/design/appserver/session-deletion-and-fork.md#32-sequence)),
-   * once Agents has closed the Session: its output directories go first,
-   * durably (ADR 013 D4), then the rows that make it visible in one
-   * transaction and its Timeline rows in bounded ones, the operation a
-   * creation rollback runs, then the Session-file sweep is scheduled for
-   * the files it released. Nothing of the Session is read, so a damaged one
-   * goes too, and an unknown id has nothing to remove. A failure before the
-   * first commit leaves every row. The
-   * output removal's last-owner guard is scoped to this database: a
-   * directory another database's Session uses belongs to that database.
-   * Rejects an `id` that is not one path component (D3). Returns whether
-   * this database had rows of the id.
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   deleteSession(id: string): Promise<boolean>
-  /**
-   * The prepare step of `session.fork`; the ownership lock keeps this copy
-   * and a delete's output removal apart. [`SqliteTimelineStore::fork_session`]
-   * copies the rows and writes `config`, the source record's text the
-   * caller read, into the fork's record unchanged. A workspace the text
-   * names that is being removed refuses the fork.
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   forkSession(source: string, fork: string, at: number | bigint, config: string): Promise<void>
-  /**
-   * The source record's configuration text, for a caller that copies it
-   * into another record: parsing and re-serializing would change bytes.
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   sessionConfigText(sessionId: string): Promise<string | null>
   /** @throws {AgentErrorThrown} */
   createOwnedSession(sessionId: string, config: import('./plugin.js').SessionConfig, agentId: string, protocolVersion: number, leader: string | null, origin: SessionOrigin, worktree?: PreparedWorktree | null): Promise<void>
-  /**
-   * Atomically records a Git-verified directory and its Session association.
-   * Paths must be canonical absolute UTF-8 paths and `subtree` must be inside
-   * the root. Repeated calls replace this Session's subtree. A missing or
-   * deleted Session fails as Closed; failure changes neither record.
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   associateWorktree(sessionId: string, directory: WorktreeDirectory, subtree: string): Promise<void>
-  /**
-   * Lists recorded directories, including those with no Session association.
-   * The result is not a Git inventory or authority to delete any directory.
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   worktreeDirectories(): Promise<WorktreeDirectoryRecord[]>
-  /**
-   * The stored Sessions whose workspace is `root` or lies under it,
-   * including those that are not loaded. A management operation re-checks
-   * this under the ownership lock before it removes a directory.
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   sessionsUnderWorkspace(root: string): Promise<string[]>
-  /**
-   * Deletes a directory record after its worktree was removed, or after
-   * its root was verified missing. Refuses while any Session association
-   * remains, so the non-cascading foreign key stays satisfied, and while a
-   * removal is deleting the same path; the caller re-checks under the same
-   * ownership lock before its Git removal. Returns whether this database
-   * had the record.
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   removeWorktreeDirectory(directory: WorktreeDirectory): Promise<boolean>
-  /**
-   * Removes one worktree: the ownership lock is held for the association
-   * and Session-workspace checks and for registering `directory.root` as
-   * being deleted, then released for `remove` and reacquired to delete the
-   * record. A late association or Session creation fails the checks or
-   * meets the registered path instead of slipping in, and an unrelated
-   * operation proceeds while `remove` runs. The directory must have no
-   * association and no stored Session workspace at or under it; `remove`
-   * performs the Git removal and succeeds for a root already verified
-   * missing. Returns whether the record was removed.
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   removeWorktree(directory: WorktreeDirectory, remove: (arg0: string) => void | Promise<void>): Promise<boolean>
-  /**
-   * Removes an unregistered directory: the ownership lock is held for the
-   * final record and workspace checks and for registering `path` as being
-   * deleted, then released for `remove`. A Session created or a directory
-   * recorded after the check fails the checks or meets the registered path,
-   * and a creation after the removal re-checks its missing workspace. The
-   * work runs in its own task, so dropping the caller neither releases the
-   * registration nor stops the deletion. The path is a store path, absolute
-   * without relative components, and neither a recorded worktree directory
-   * nor a stored Session workspace may be at or under it; `remove` re-checks
-   * the unregistered facts and performs the deletion. Returns whether the
-   * directory was still present when the lock was acquired; `false` means
-   * another removal already finished.
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   removeUnregisteredDirectory(path: string, remove: (arg0: string) => void | Promise<void>): Promise<boolean>
-  /**
-   * Lists the Session associations of a recorded directory. An unknown
-   * directory or a candidate without remaining associations has no usages.
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   worktreeUsages(directory: WorktreeDirectory): Promise<WorktreeUsage[]>
-  /**
-   * The managed-worktree creation each of the given Sessions recorded: its
-   * directory and the canonical source workspace it started from. Only a
-   * managed creation records a source, so a Session without one has no
-   * origin. The read walks the partial index over recorded sources.
-   * `cancelled` is called once when the read starts; when what it returns
-   * settles, or fails, the SQL is interrupted and `Cancelled` returns once
-   * the SQL has ended. A caller that never stops the read returns something
-   * that never settles. A dropped call stops the read too.
-   * @throws {AgentErrorThrown}
-   */
+  /** @throws {AgentErrorThrown} */
   worktreeOrigins(sessions: string[], cancelled: () => void | Promise<void>): Promise<WorktreeOrigin[]>
 }
 
-/**
- * The `read` reply: the addresses as UTF-8 text, as every path that crosses
- * is ([service faces §1](../../../docs/design/service-faces.md#1-规则)).
- */
 export type BoundAddresses = {
   unixPath?: string | null
   pipeName?: string | null
   websocketAddress?: string | null
 }
 
-/** What `listenAddresses.read` fails with: `{code, message}`. */
 export type ListenAddressesError = { code: "invalid_path"; message: string }
 
-/** Addresses actually bound by the transport plugin. */
 export interface ListenAddresses {
-  /**
-   * The addresses this process bound, if any.
-   * @throws {ListenAddressesErrorThrown}
-   */
+  /** @throws {ListenAddressesErrorThrown} */
   read(): Promise<BoundAddresses>
 }
 
 export type PublishFile = {
-  /** Absolute host path inside an already authorized FileStorage root. */
   path: string
   mediaType: string
 }
@@ -2525,17 +2139,9 @@ export type ResourceError = {
 }
 
 export interface UiResources {
-  /**
-   * Publishes a finalized regular file at a canonical absolute host path
-   * inside an already authorized FileStorage root; relative paths are invalid.
-   * The calling part owns the reference until withdrawal or unload.
-   * @throws {ResourceErrorThrown}
-   */
+  /** @throws {ResourceErrorThrown} */
   publishFile(request: PublishFile): Promise<ResourceRef>
-  /**
-   * Withdraws only a reference this calling part published; waits for reads to end.
-   * @throws {ResourceErrorThrown}
-   */
+  /** @throws {ResourceErrorThrown} */
   withdraw(reference: ResourceRef): Promise<void>
 }
 

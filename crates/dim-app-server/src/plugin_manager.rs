@@ -1,8 +1,3 @@
-//! PluginManager (docs/design/plugins/PluginManager.md): the plugin
-//! configuration of a host, kept in `<home>/plugins.json`. It keeps no
-//! runtime state: rows are rutis-loader's, content is its owners'. It
-//! carries out a configuration change by giving the loader and the content
-//! owners (SkillsCatalog, Mcp, Hooks) commands.
 pub(crate) mod acquire;
 mod management;
 mod record;
@@ -35,10 +30,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// The editable loader layer PluginManager's rows and overrides live in.
 pub const LAYER: &str = "plugins";
 
-/// A refused call: its wire code (A.2) and message.
 #[derive(Clone, Debug)]
 pub struct PluginError {
     pub code: &'static str,
@@ -67,11 +60,6 @@ fn not_found(what: &str) -> PluginError {
     PluginError::new("plugin_not_found", format!("no plugin {what:?}"))
 }
 
-/// §3.2 step 3: RuntimeManager's dependency-install failure as the plugin
-/// call's error: `node_unavailable` when Node could not be supplied, and
-/// `dependencies_failed` with npm's message otherwise. A cancellation is
-/// the call's generation unloading, which the method framework answers
-/// itself with `operation_interrupted`.
 fn packages_error(error: crate::runtime_manager::PackagesError) -> PluginError {
     let code = match error.code {
         "node_unavailable" => "node_unavailable",
@@ -80,7 +68,6 @@ fn packages_error(error: crate::runtime_manager::PackagesError) -> PluginError {
     PluginError::new(code, error.message)
 }
 
-/// The plugin a name uses (§2.2 `names.<name>.use`, resolved).
 #[derive(Clone, Debug, PartialEq)]
 enum Use {
     Builtin,
@@ -97,13 +84,10 @@ impl Use {
     }
 }
 
-/// The row id of the plugin a name uses, other than its built-in.
 fn row_id(name: &str) -> String {
     format!("plugin:{name}")
 }
 
-/// The id a used plugin's own files are named by: its installed id, or a
-/// default plugin's name.
 fn own_id<'a>(name: &'a str, used: &'a Use) -> Option<&'a str> {
     match used {
         Use::Installed(id) => Some(id),
@@ -112,15 +96,10 @@ fn own_id<'a>(name: &'a str, used: &'a Use) -> Option<&'a str> {
     }
 }
 
-/// A Python plugin's package: its id with `-` as `_`.
 fn python_package(id: &str) -> String {
     id.replace('-', "_")
 }
 
-/// The loader module of a plugin's code. A Python entry is
-/// `py:<package>.<module>`, imported through the plugin's link under
-/// `<home>/plugins/.python/` (§2.5); another entry is its file, which the
-/// Node runtime loads.
 fn module(id: &str, dir: &Path, code: &record::Code) -> String {
     if code.entry.extension().and_then(|e| e.to_str()) != Some("py") {
         return code.entry.to_string_lossy().into_owned();
@@ -138,60 +117,31 @@ fn is_python(code: &record::Code) -> bool {
     code.entry.extension().and_then(|e| e.to_str()) == Some("py")
 }
 
-/// The configuration PluginManager works on; it outlives a generation of
-/// its row. What the assembly settles after reading it is set once, before
-/// the loader starts.
 pub(crate) struct State {
     record_path: PathBuf,
     dirs: PluginsDir,
-    /// The canonical `pluginFiles` root, when the host has one.
     files: Option<PathBuf>,
     defaults: Defaults,
-    /// The host's row-configuration patches by plugin name (§2.1),
-    /// deep-merged over each manifest's `config`.
     configs: BTreeMap<String, Value>,
     record: Mutex<Record>,
-    /// Content refusals PluginManager made itself, shared by the startup
-    /// owners and every generation of its row (§3.7). In memory only.
     pub(crate) refusals: Arc<Mutex<BTreeMap<(String, Kind), OwnRefusal>>>,
-    /// The built-in rows of the assembly.
     builtins: OnceLock<BTreeSet<String>>,
-    /// The catalog the runtime started with (§4 `instanceNames`).
     catalog: OnceLock<ServiceCatalog>,
-    /// Held while the layer is derived from the record and reconciled, so
-    /// the layer reconciled last is derived from the latest record.
     applying: tokio::sync::Mutex<()>,
-    /// §4: every file system change for a plugin — staging, clone, copy,
-    /// rename, dependency install and the startup cleanup — runs one at a
-    /// time, so the cleanup never runs between an acquisition's rename and
-    /// its record write, and no two acquisitions interleave.
     fs: tokio::sync::Mutex<()>,
-    /// §3.6: the last re-acquisition failure of each installed id, shown by
-    /// `plugin.list` as `update.error`. In memory only.
     update_errors: Mutex<BTreeMap<String, PluginError>>,
-    /// §3.1 step 4: whether startup content has run, and the signal the one
-    /// background re-acquisition waits on so it acts only after it.
     content_started: AtomicBool,
     content_ready: tokio::sync::Notify,
-    /// §3.1 step 4: whether this process's re-acquisition task has been
-    /// started. A reload of PluginManager's row does not start another one.
     reacquire_started: AtomicBool,
 }
 
-/// The `plugins` layer startup reconciles with (§3.1).
 pub(crate) struct StartupLayer {
     pub patches: Vec<Patch>,
-    /// Built-in rows that are off: startup does not require them.
     pub off: Vec<String>,
-    /// Rows of locked default plugins: startup requires them.
     pub locked: Vec<String>,
 }
 
 impl State {
-    /// Startup (§3.1), first part: reads `plugins.json` and the default
-    /// configuration file, deletes the copies no entry names (§7), and
-    /// registers the `instanceNames` and process names of the plugins that
-    /// may be used with the catalog. `home` is canonical.
     pub fn read(
         home: &Path,
         files: Option<&Path>,
@@ -210,13 +160,6 @@ impl State {
                 .map_err(|error| format!("default plugin {name} at {}: {error}", dir.display()))?;
         }
         let dirs = PluginsDir::new(home);
-        // The one cleanup of a process (§7): the directories of installed
-        // entries are kept and every other copy under `<home>/plugins/<id>/`
-        // is deleted here and nowhere else, so a task that read a
-        // description keeps a directory that exists until the process
-        // exits. Nothing acquires before this runs: no client is admitted
-        // until startup finishes, and a reload of this row acquires
-        // nothing.
         let keep: Vec<PathBuf> = record
             .installed
             .iter()
@@ -257,18 +200,11 @@ impl State {
         }))
     }
 
-    /// Startup, second part, once the assembly's rows are known: the
-    /// initial `plugins` layer, the built-in rows that are off, and the rows
-    /// of locked default plugins, which startup requires as it does the
-    /// built-in rows. Locked names must have a plugin.
     pub fn layer(
         &self,
         builtins: BTreeSet<String>,
         catalog: ServiceCatalog,
     ) -> Result<StartupLayer, String> {
-        // §2.3: an optional plugin's name cannot also be a built-in row's.
-        // The built-in names are known here, once the assembly's rows are
-        // built (`lib.rs` calls this with them).
         for name in self.defaults.optional.keys() {
             if builtins.contains(name) {
                 return Err(format!(
@@ -287,8 +223,6 @@ impl State {
         let _ = self.builtins.set(builtins);
         let _ = self.catalog.set(catalog);
         let record = self.record.lock().unwrap().clone();
-        // The content startup that follows reads every manifest again and
-        // withdraws there (§3.1), so the unreadable ids are not needed here.
         let (patches, off, _) = self.derive(&record);
         Ok(StartupLayer {
             patches,
@@ -297,9 +231,6 @@ impl State {
         })
     }
 
-    /// The row configuration of the plugin `name` uses: the manifest's
-    /// `config` with the host's patch for that name deep-merged over it
-    /// (§2.1).
     fn config_of(&self, name: &str, config: &Value) -> Value {
         let mut config = config.clone();
         if let Some(patch) = self.configs.get(name) {
@@ -308,11 +239,6 @@ impl State {
         config
     }
 
-    /// The `plugins` layer `record` implies (§3): a row for each name that
-    /// uses a default or installed plugin with code, and each built-in row
-    /// whose name is off or uses another plugin turned off; with those
-    /// built-in names and the ids of the used plugins whose manifest cannot
-    /// be read.
     fn derive(&self, record: &Record) -> (Vec<Patch>, Vec<String>, Vec<String>) {
         let builtins = self.builtins.get().expect("set at startup");
         let catalog = self.catalog.get().expect("set at startup");
@@ -373,17 +299,12 @@ impl State {
     }
 }
 impl State {
-    /// Startup (§3.1), last part, once the process rows are up: brings every
-    /// content owner to the record.
     pub(crate) async fn startup_content(&self, owners: &Owners) {
         self.reconcile_content(owners, &CONTENT).await;
-        // §3.1 step 4: the re-acquisition waits for this, so it acts only
-        // once every owner was brought to the record.
         self.content_started.store(true, Ordering::Release);
         self.content_ready.notify_one();
     }
 
-    /// Waits until startup content has run (§3.1 step 4).
     async fn after_content_start(&self) {
         loop {
             let ready = self.content_ready.notified();
@@ -394,10 +315,6 @@ impl State {
         }
     }
 
-    /// Brings what the present owners hold of `kinds` to the record (§3.7):
-    /// registers the content of every plugin in use and withdraws it for
-    /// every other plugin id an owner holds. Turning an owner's name on calls
-    /// it for that owner's kind.
     async fn reconcile_content(&self, owners: &Owners, kinds: &[Kind]) {
         let record = self.record.lock().unwrap().clone();
         let builtins = self.builtins.get().expect("set at startup");
@@ -434,10 +351,6 @@ impl State {
         }
     }
 
-    /// A plugin with code that is turned on gets `<pluginFiles root>/<id>/`
-    /// (§2.1): its installed id, or a default plugin's name. It is created
-    /// if missing and never deleted. An existing entry is used only if it
-    /// is a directory, not a symbolic link, inside the root.
     fn provide_data_dir(&self, name: &str, used: &Use) {
         let (Some(root), Some(id)) = (&self.files, own_id(name, used)) else {
             return;
@@ -466,7 +379,6 @@ impl State {
     }
 }
 
-/// Creates one directory (not its parents), owner-only on Unix.
 fn private_dir(dir: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -495,7 +407,6 @@ fn register_names(catalog: &mut ServiceCatalog, code: &record::Code) {
     }
 }
 
-/// `instanceNames` the running catalog does not hold in their group.
 fn missing_instance_names(catalog: &ServiceCatalog, code: &record::Code) -> Vec<String> {
     code.instance_names
         .iter()
@@ -510,8 +421,6 @@ fn missing_instance_names(catalog: &ServiceCatalog, code: &record::Code) -> Vec<
         .collect()
 }
 
-/// Deep-merges `patch` into `value`: objects merge member by member, and
-/// every other value is replaced.
 fn merge(value: &mut Value, patch: &Value) {
     match (value, patch) {
         (Value::Object(value), Value::Object(patch)) => {
@@ -537,8 +446,6 @@ fn row_value(name: &str, id: &str, dir: &Path, code: &record::Code, config: Valu
     })
 }
 
-/// Every name PluginManager knows: built-in, default, optional, installed,
-/// chosen.
 fn names(record: &Record, defaults: &Defaults, builtins: &BTreeSet<String>) -> BTreeSet<String> {
     builtins
         .iter()
@@ -550,7 +457,6 @@ fn names(record: &Record, defaults: &Defaults, builtins: &BTreeSet<String>) -> B
         .collect()
 }
 
-/// The plugin name shipped with: its built-in, else its default plugin.
 fn shipped(defaults: &Defaults, builtins: &BTreeSet<String>, name: &str) -> Option<Use> {
     if builtins.contains(name) {
         Some(Use::Builtin)
@@ -561,8 +467,6 @@ fn shipped(defaults: &Defaults, builtins: &BTreeSet<String>, name: &str) -> Opti
     }
 }
 
-/// The plugin `name` uses; `None` when it is off or uses nothing. A locked
-/// name always uses what it was shipped with.
 fn using(
     record: &Record,
     defaults: &Defaults,
@@ -601,8 +505,6 @@ fn dir_of(record: &Record, defaults: &Defaults, name: &str, used: &Use) -> Optio
     }
 }
 
-/// The name in the default configuration file's `optional` map that `used`
-/// was installed from, when it is an `{optional}` source.
 fn optional_source<'a>(record: &'a Record, used: &Use) -> Option<&'a str> {
     let Use::Installed(id) = used else {
         return None;
@@ -613,8 +515,6 @@ fn optional_source<'a>(record: &'a Record, used: &Use) -> Option<&'a str> {
     }
 }
 
-/// Reads the manifest of the plugin a name uses; an optional plugin's
-/// manifest must name its version (§2.1).
 fn manifest_used(record: &Record, used: &Use, dir: &Path) -> Result<Manifest, PluginError> {
     let manifest = Manifest::read(dir)?;
     match optional_source(record, used) {
@@ -623,12 +523,10 @@ fn manifest_used(record: &Record, used: &Use, dir: &Path) -> Result<Manifest, Pl
     }
 }
 
-/// What a command's loader and owner steps came to (A.1 results).
 #[derive(Default)]
 struct Outcome {
     status: Option<Value>,
     skipped: Vec<Kind>,
-    /// Content an owner refused or PluginManager could not read, by kind.
     refused: Vec<Refusal>,
     restart_required: bool,
 }
@@ -651,18 +549,13 @@ impl Outcome {
     }
 }
 
-/// What a name used before and after a change of the record.
 struct Change {
     before: Option<Use>,
     after: Option<Use>,
 }
 
-/// Logs each content refusal of a reconcile at `warn` (§3.7), with the
-/// plugin id, the kind and the error.
 fn log_refused(plugin: &str, outcome: &Outcome) {
     for (kind, error, _) in &outcome.refused {
-        // The kind's name as the replies show it: its `Serialize`, the one
-        // place the names are written.
         let name = serde_json::to_value(kind).unwrap_or_default();
         tracing::warn!(
             %plugin,
@@ -673,7 +566,6 @@ fn log_refused(plugin: &str, outcome: &Outcome) {
     }
 }
 
-/// The operations of one PluginManager generation.
 #[derive(Clone)]
 pub(crate) struct Manager {
     state: Arc<State>,
@@ -684,8 +576,6 @@ pub(crate) struct Manager {
     settings: Key<Settings>,
 }
 
-/// The content owners, read only if present (§1): an absent owner skips
-/// only its kind of content.
 #[derive(Clone)]
 pub(crate) struct Owners {
     ctx: Ctx,
@@ -693,12 +583,9 @@ pub(crate) struct Owners {
     mcp: Key<McpServiceBinding>,
     hooks: Key<HooksService>,
     ui: Key<UiExtensions>,
-    /// Content refusals PluginManager made itself, by plugin id and kind
-    /// (§3.7). In memory only.
     refusals: Arc<Mutex<BTreeMap<(String, Kind), OwnRefusal>>>,
 }
 
-/// The row names of the content owners and the kind each takes.
 const OWNERS: [(&str, Kind); 4] = [
     ("SkillsCatalog", Kind::Skills),
     ("Mcp", Kind::Mcp),
@@ -706,29 +593,15 @@ const OWNERS: [(&str, Kind); 4] = [
     ("UiExtensions", Kind::Ui),
 ];
 
-/// A content refusal: the kind, the error text its owner reported (§3.7),
-/// and the owner's static reason when the cause has one (A.2). The client
-/// projection reports the reason, or the generic message; the raw text is
-/// kept for logs and the `plugin` tool.
 type Refusal = (Kind, String, Option<&'static str>);
 
-/// PluginManager's own content refusal (§3.7): the raw detail, which names
-/// the path, kept for logs and the `plugin` tool, and the static reason a
-/// client may see (A.2).
 type OwnRefusal = (String, &'static str);
 
-/// Why PluginManager could not read a plugin's content file (§3.7): the
-/// raw detail for logs and the `plugin` tool, and the static reason a
-/// client may see (A.2).
 struct ContentError {
     detail: String,
     reason: &'static str,
 }
 
-/// What a reply's or `plugin.list`'s `refused` holds (A.1): `{kind, error}`,
-/// plus the owner's `reason` when the cause has one (A.2). The `reason`
-/// member is internal: the client projection turns it into the error, and
-/// the `plugin` tool drops it.
 fn refused_entries(refusals: &[Refusal]) -> Vec<Value> {
     refusals
         .iter()
@@ -743,23 +616,14 @@ fn refused(kind: Kind, error: impl std::fmt::Display) -> Refusal {
     (kind, error.to_string(), None)
 }
 
-/// A refusal an owner reported as a `SettingsError`: it carries the static
-/// reason of its cause when that cause has one (A.2).
 fn refused_settings(kind: Kind, error: &SettingsError) -> Refusal {
     (kind, error.to_string(), error.reason())
 }
 
-/// A content refusal PluginManager made itself: it carries the static reason
-/// its cause has (A.2).
 fn refused_content(kind: Kind, error: &ContentError) -> Refusal {
     (kind, error.detail.clone(), Some(error.reason))
 }
 
-/// A plugin's JSON content document at `path` (§3.7): the one read and parse
-/// for every kind whose owner takes one. The detail names the path; the
-/// reason is PluginManager's own wording and reaches a client (A.2). A
-/// missing file never gets here: `Manifest::read` resolves every content
-/// path and refuses it as `invalid_manifest` first.
 fn read_content(path: &Path) -> Result<Value, ContentError> {
     let bytes = std::fs::read(path).map_err(|error| ContentError {
         detail: format!("{}: {error}", path.display()),
@@ -789,8 +653,6 @@ fn skill_issues(issues: Vec<SkillIssue>) -> Option<String> {
 }
 
 impl Owners {
-    /// The owners as `ctx` reads them, keyed from `names`, keeping their
-    /// refusals in `refusals`.
     pub fn new(
         ctx: Ctx,
         names: &Names<'_>,
@@ -806,7 +668,6 @@ impl Owners {
         })
     }
 
-    /// The plugin ids the present owners hold content of `kinds` for.
     async fn held(&self, kinds: &[Kind]) -> BTreeSet<String> {
         let mut held = BTreeSet::new();
         if kinds.contains(&Kind::Skills)
@@ -841,9 +702,6 @@ impl Owners {
         held
     }
 
-    /// Registers each content kind `manifest` carries with its owner, and
-    /// withdraws the kinds it does not carry (§3.7). `kinds` limits the
-    /// owners called.
     async fn register(
         &self,
         plugin: &str,
@@ -889,11 +747,6 @@ impl Owners {
             }
         }
         if kinds.contains(&Kind::Mcp) {
-            // Only a failed read keeps PluginManager's refusal of the kind.
-            // Every other outcome clears it: the document read and handed
-            // over, the kind not carried by the manifest, and the kind
-            // skipped because its owner is absent, which read nothing
-            // (§3.7).
             self.clear_refusal(plugin, Kind::Mcp);
             match (self.ctx.get_at(&self.mcp), &manifest.mcp) {
                 (None, Some(_)) => outcome.skipped.push(Kind::Mcp),
@@ -924,11 +777,6 @@ impl Owners {
             }
         }
         if kinds.contains(&Kind::Hooks) {
-            // Only a failed read keeps PluginManager's refusal of the kind.
-            // Every other outcome clears it: the document read and handed
-            // over, the kind not carried by the manifest, and the kind
-            // skipped because its owner is absent, which read nothing
-            // (§3.7).
             self.clear_refusal(plugin, Kind::Hooks);
             match (self.ctx.get_at(&self.hooks), &manifest.hooks) {
                 (None, Some(_)) => outcome.skipped.push(Kind::Hooks),
@@ -957,8 +805,6 @@ impl Owners {
         }
     }
 
-    /// Withdraws `plugin`'s content of `kinds` from each present owner, and
-    /// the refusals that go with it.
     async fn withdraw(&self, plugin: &str, kinds: &[Kind]) {
         if kinds.contains(&Kind::Ui)
             && let Some(ui) = self.ctx.get_at(&self.ui)
@@ -989,8 +835,6 @@ impl Owners {
         }
     }
 
-    /// PluginManager's own refusal of `kind` for `plugin` (§3.7): the raw
-    /// detail and its static reason.
     fn keep_refusal(&self, plugin: &str, kind: Kind, error: &ContentError) {
         self.refusals.lock().unwrap().insert(
             (plugin.to_owned(), kind),
@@ -998,8 +842,6 @@ impl Owners {
         );
     }
 
-    /// Drops PluginManager's refusal of `kind` for `plugin`: its document
-    /// was handed over, the kind was withdrawn, or the plugin was removed.
     fn clear_refusal(&self, plugin: &str, kind: Kind) {
         self.refusals
             .lock()
@@ -1007,10 +849,6 @@ impl Owners {
             .remove(&(plugin.to_owned(), kind));
     }
 
-    /// What is refused for `plugin` now (§3.7): PluginManager's own refusal
-    /// of a kind it could not read, else what that kind's owner reports.
-    /// Nothing for a kind whose owner is absent, as turning it off runs no
-    /// `register`: its content is not there to be refused.
     async fn refused(&self, plugin: &str, manifest: &Manifest) -> Vec<Refusal> {
         let mut found = Vec::new();
         if let Some(ui) = self.ctx.get_at(&self.ui)
@@ -1084,8 +922,6 @@ enum SourceParams {
         #[serde(rename = "ref")]
         reference: Option<String>,
     },
-    /// A plugin the default configuration file ships optionally, by its
-    /// name there (§2.3, §3.2).
     Optional {
         optional: String,
     },
@@ -1113,7 +949,6 @@ fn decode<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, PluginError>
         .map_err(|error| PluginError::new("invalid_params", error.to_string()))
 }
 
-/// The methods of the `plugin` namespace (A.1), shared with the tools.
 pub(crate) const METHODS: [&str; 7] = [
     "plugin.list",
     "plugin.install",
@@ -1148,9 +983,6 @@ impl Manager {
         shipped(&self.state.defaults, self.builtins(), name)
     }
 
-    /// Changes the in-memory record with `change`, writes it, and returns
-    /// `change`'s value and what the name uses before and afterwards. A
-    /// failed write leaves the table as it was.
     fn commit<T>(
         &self,
         name: impl Fn(&Record, &T) -> String,
@@ -1217,7 +1049,6 @@ impl Manager {
         }
     }
 
-    /// `plugin.install` (§3.2).
     async fn install(
         &self,
         params: InstallParams,
@@ -1269,10 +1100,6 @@ impl Manager {
                     acquire::copy(shipped, &acquire::work_dir(&staging))?;
                     phase("check");
                     let manifest = acquire::manifest_of(&staging)?.require_version()?;
-                    // §3.2: an `{optional}` install is the plugin the
-                    // default configuration file ships under this name; a
-                    // manifest naming another would install under that name
-                    // and leave the entry uninstalled forever.
                     if manifest.name != optional {
                         return Err(PluginError::new(
                             "name_changed",
@@ -1384,10 +1211,6 @@ impl Manager {
         }
     }
 
-    /// The shipped directory of the optional plugin `name` (§2.3): a
-    /// name the default configuration file does not list is
-    /// `optional_not_found`. A listed name whose directory is missing is
-    /// `acquire_failed` from `acquire::copy`, naming the path.
     fn shipped_optional(&self, name: &str) -> Result<&Path, PluginError> {
         self.state
             .defaults
@@ -1402,11 +1225,6 @@ impl Manager {
             })
     }
 
-    /// §3.2 step 3: when the manifest declares dependencies, installs them
-    /// into the staging work tree through RuntimeManager, once and before
-    /// the rename; the `dependencies` phase is reported first, so a client
-    /// sees the wait for Node (§3.2). A failure deletes the staging
-    /// directory, which its drop does.
     async fn dependencies(
         &self,
         manifest: &Manifest,
@@ -1432,15 +1250,10 @@ impl Manager {
             .map_err(packages_error)
     }
 
-    /// Whether `name` is a name PluginManager knows.
     fn known(&self, record: &Record, name: &str) -> bool {
         self.shipped(name).is_some() || record.installed.iter().any(|entry| entry.name == name)
     }
 
-    /// `plugin_not_found` for a name with no candidate. An uninstalled
-    /// optional plugin's name names the install call in the message (§3.3):
-    /// the client boundary keeps one static description per code, so the
-    /// hint reaches the model-facing `plugin` tool and the log only.
     fn not_found(&self, name: &str) -> PluginError {
         if self.state.defaults.optional.contains_key(name) {
             return PluginError::new(
@@ -1453,7 +1266,6 @@ impl Manager {
         not_found(name)
     }
 
-    /// `plugin.enable` (§3.3).
     async fn enable(&self, params: NameParams) -> Result<Value, PluginError> {
         let NameParams { name, use_ } = params;
         if self.locked(&name) {
@@ -1501,7 +1313,6 @@ impl Manager {
         ))
     }
 
-    /// `plugin.disable` (§3.3).
     async fn disable(&self, name: &str) -> Result<Value, PluginError> {
         if self.locked(name) {
             return Err(PluginError::new(
@@ -1523,7 +1334,6 @@ impl Manager {
         Ok(json!({}))
     }
 
-    /// `plugin.remove` (§3.6).
     async fn remove(&self, id: &str) -> Result<Value, PluginError> {
         if id == "builtin" || id == "default" {
             return Err(PluginError::new(
@@ -1556,12 +1366,10 @@ impl Manager {
         self.state
             .dirs
             .remove_python_link(&python_package(&entry.id));
-        // §3.6: a removed plugin has no re-acquisition failure to show.
         self.state.update_errors.lock().unwrap().remove(&entry.id);
         Ok(json!({}))
     }
 
-    /// `plugin.reload` (§3.4).
     async fn reload(&self, name: &str) -> Result<Value, PluginError> {
         let used = {
             let record = self.state.record.lock().unwrap();
@@ -1667,7 +1475,6 @@ impl Manager {
         Ok(Value::Object(outcome.into_map()))
     }
 
-    /// `plugin.update` (§3.5).
     async fn update(
         &self,
         params: IdParams,
@@ -1696,11 +1503,6 @@ impl Manager {
         }
     }
 
-    /// §3.5 for a Git plugin: fetches the ref's commit into a new
-    /// `<commit>+<suffix>` directory, installs its declared dependencies
-    /// there before the record changes, and switches the record; a failed
-    /// dependency install deletes the new directory and keeps the old
-    /// commit.
     async fn update_git(
         &self,
         entry: Installed,
@@ -1795,12 +1597,6 @@ impl Manager {
         Ok(Value::Object(reply))
     }
 
-    /// §3.5 for an `{optional}` plugin: re-copies the shipped directory at
-    /// its current version into a new `<version>+<suffix>` directory,
-    /// installs its dependencies, and switches the record; the reply carries
-    /// `version`. At an unchanged version the new copy gets its own
-    /// directory, and a failure keeps the old copy. The outcome is kept for
-    /// `plugin.list`'s `update.error` (§3.6): a success clears it.
     async fn update_optional(
         &self,
         entry: Installed,
@@ -1817,8 +1613,6 @@ impl Manager {
             Ok(_) => {
                 errors.remove(&id);
             }
-            // §3.5: a cancelled attempt is not a failure — it says nothing
-            // about the plugin, so it neither records nor clears.
             Err(_) if cancel.is_cancelled() => {}
             Err(error) => {
                 errors.insert(id, error.clone());
@@ -1898,16 +1692,7 @@ impl Manager {
         Ok(Value::Object(reply))
     }
 
-    /// §3.1 step 4: once per process start, after content startup, brings an
-    /// installed `{optional}` plugin whose shipped version changed to the
-    /// shipped one through `plugin.update`'s path, one at a time. The old
-    /// copy keeps serving until the new one is recorded; a failure keeps it
-    /// and `plugin.list` shows `update.error` (§3.6). A reload of the row
-    /// does not start another one: the retry is the next start or
-    /// `plugin.update`.
     async fn reacquire_optional(&self, cancel: &CancellationToken) {
-        // §3.1 step 4: an unload before content startup ends the task, so
-        // it never outlives the row's generation.
         tokio::select! {
             () = self.state.after_content_start() => {}
             () = cancel.cancelled() => return,
@@ -1930,9 +1715,6 @@ impl Manager {
             if cancel.is_cancelled() {
                 return;
             }
-            // A client may have removed or updated the plugin, and the
-            // shipped directory may have changed, while this waited for the
-            // file system queue.
             let current = self
                 .state
                 .record
@@ -1961,13 +1743,7 @@ impl Manager {
         }
     }
 
-    /// §3.1 step 4, §2.3: whether the shipped manifest names a version other
-    /// than the installed one. A directory or manifest that cannot be read,
-    /// or one without a version, offers no update: it is logged and left
-    /// alone.
     fn optional_version_differs(&self, entry: &Installed, shipped: &Path) -> bool {
-        // §2.3: the map is not canonicalized at startup, so this is where
-        // the directory is resolved.
         let shipped = match std::fs::canonicalize(shipped) {
             Ok(dir) => dir,
             Err(error) => {
@@ -2005,11 +1781,6 @@ impl Manager {
         }
     }
 
-    /// Brings the loader to the record (§3): derives the `plugins` layer
-    /// from `plugins.json` and reconciles it. A row rutis refuses stays in
-    /// the loader with its reason, as after a restart. A used plugin whose
-    /// manifest cannot be read gets no row, so it runs none of its content
-    /// either (§3.1).
     async fn apply(&self) {
         let _applying = self.state.applying.lock().await;
         let record = self.state.record.lock().unwrap().clone();
@@ -2027,14 +1798,6 @@ impl Manager {
         }
     }
 
-    /// Applies the record, moves the name's content from the plugin it used
-    /// to the one it uses now (§3.7), and says what that came to: its row's
-    /// status, the content kinds skipped or refused, `restartRequired`. A
-    /// content owner's name turned on gets that kind of content of every
-    /// plugin. `request_runtime` is set by the client calls that turn a
-    /// plugin on (`install`, `enable` and `update`): only they ask
-    /// RuntimeManager for the runtime the plugin's code needs when it is off
-    /// (§2.5, §3.3). A reconcile, a reload and `remove` never do.
     async fn switch(&self, name: &str, change: Change, request_runtime: bool) -> Outcome {
         self.apply().await;
         let before = change.before.as_ref().and_then(|used| own_id(name, used));
@@ -2059,8 +1822,6 @@ impl Manager {
         };
         let manifest = match dir.as_deref().map(Manifest::read) {
             Some(Ok(manifest)) => manifest,
-            // `apply` above already withdrew a plugin whose manifest it could
-            // not read.
             Some(Err(error)) => {
                 return Outcome {
                     status: Some(json!({"status": "failed", "error": error.to_string()})),
@@ -2076,8 +1837,6 @@ impl Manager {
             .register(plugin, &dir, &manifest, &CONTENT, &mut outcome)
             .await;
         if let Some(code) = &manifest.code {
-            // RuntimeManager R1, §2.5: a client call that turns this plugin
-            // on asks for the runtime its code needs; nothing else does.
             if request_runtime && let Some(runtimes) = self.ctx.get_at(&self.runtimes) {
                 let runtime = if is_python(code) {
                     crate::runtime_manager::Kind::Python
@@ -2111,7 +1870,6 @@ impl Manager {
         }
     }
 
-    /// A row's status as A.1 shows it, read from the loader now.
     fn status(&self, row: &str) -> Value {
         let Some(entry) = self.loader.get(row) else {
             return json!({"status": "failed", "error": "the row is not loaded"});
@@ -2119,9 +1877,6 @@ impl Manager {
         status_value(&self.loader, &entry)
     }
 
-    /// Settings, if present, and the declared sources the plugin `name`
-    /// uses registered (§6 `config`, §9 R4); none when the name is off or
-    /// its row is not running.
     pub(crate) fn sources(
         &self,
         name: &str,
@@ -2151,22 +1906,14 @@ impl Manager {
         Ok((Some(settings), sources))
     }
 
-    /// `plugin.list` (§3.6).
     async fn list(&self) -> Value {
         let record = self.state.record.lock().unwrap().clone();
         let mut items = Vec::new();
         for name in names(&record, &self.state.defaults, self.builtins()) {
-            // §3.6: the marker is the plugin's provenance: the name is in
-            // the shipped `optional` map, or an installed entry of the name
-            // came from an `{optional}` source, so a copy keeps it after a
-            // later release drops the name from the map.
             let optional = self.state.defaults.optional.contains_key(&name)
                 || record.installed.iter().any(|entry| {
                     entry.name == name && matches!(entry.source, Source::Optional { .. })
                 });
-            // §3.6: an optional plugin that is not installed has its own
-            // item, so a client can offer it; `off` is a report, not a
-            // recorded state, and there is no status because nothing runs.
             if optional && !record.installed.iter().any(|entry| entry.name == name) {
                 items.push(json!({
                     "name": name,
@@ -2202,19 +1949,9 @@ impl Manager {
                     "candidates": candidates,
                 });
                 let fields = item.as_object_mut().unwrap();
-                // §2.3, §3.6: once installed, an optional plugin's item is
-                // like any installed name's; the marker is provenance.
                 if optional {
                     fields.insert("optional".into(), json!(true));
                 }
-                // §3.6: `update` follows the entry a re-acquisition would
-                // act on: the `{optional}` entry the name uses, else the
-                // name's last installed `{optional}` entry in record order,
-                // so an off name, or one using another candidate, still
-                // offers it. It appears only when the shipped version
-                // differs, never merely because a copy exists; a shipped
-                // manifest that cannot be read, or names no version,
-                // offers none (§2.3).
                 let update_entry = match &used {
                     Some(Use::Installed(id)) => record
                         .installed(id)
@@ -2244,9 +1981,6 @@ impl Manager {
                         .unwrap()
                         .get(entry.id.as_str())
                     {
-                        // §3.6, A.2: the message is the error's own, and the
-                        // code lets the client boundary replace it with the
-                        // static description.
                         update["error"] = json!(error.message);
                         update["reason"] = json!(error.code);
                     }
@@ -2295,7 +2029,6 @@ fn object(value: Value) -> Map<String, Value> {
     }
 }
 
-/// The content kinds PluginManager registers with owners.
 const CONTENT: [Kind; 4] = [Kind::Skills, Kind::Mcp, Kind::Hooks, Kind::Ui];
 
 fn status_value(loader: &Loader, entry: &EntryInfo) -> Value {
@@ -2324,14 +2057,8 @@ fn status_value(loader: &Loader, entry: &EntryInfo) -> Value {
     }
 }
 
-/// PluginManager's process row (§1): registers the `plugin` namespace and,
-/// unless the host turned `plugin_tools` off, the `PluginTools` Session part
-/// that gives a Session the `plugin` tool. It is locked.
 pub(crate) struct PluginManagerPlugin {
     state: Arc<State>,
-    /// Whether the `PluginTools` part is registered, which is what gives a
-    /// Session the `plugin` tool. `false` serves the process's plugins and
-    /// the `plugin.*` methods without that tool.
     plugin_tools: bool,
     loader: Key<Loader>,
     methods: Key<ManagementMethods>,
@@ -2424,10 +2151,6 @@ impl DynPlugin for PluginManagerPlugin {
                     )?)))
                 })?;
             }
-            // §3.1 step 4: the one background re-acquisition of this
-            // process. It waits for startup content, and the row's
-            // generation owns it: an unload cancels it, which also cancels
-            // npm through the cancellation `installPackages` takes.
             if !self.state.reacquire_started.swap(true, Ordering::AcqRel) {
                 let cancel = ctx.cancellation_token();
                 tokio::spawn(async move {

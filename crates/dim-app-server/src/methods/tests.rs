@@ -1,4 +1,3 @@
-//! Per-call lookup, provider-owned calls and namespace ownership contracts.
 use super::*;
 use dim_agent_capabilities::methods::{Handler, Interruption, MethodCall};
 use dim_agent_runtime::{Modules, Names, names::register, register_part, wait_active};
@@ -10,7 +9,6 @@ use std::{
     time::Duration,
 };
 
-/// Provides one namespace with a fixed handler.
 struct Owner {
     name: &'static str,
     namespace: &'static str,
@@ -58,7 +56,6 @@ impl DynPlugin for Owner {
     }
 }
 
-/// A provider that stays Pending on a service nobody provides.
 struct Missing;
 struct Waiting {
     missing: Key<Missing>,
@@ -93,7 +90,6 @@ impl DynPlugin for Waiting {
     }
 }
 
-/// A provider whose apply fails before it registers `broken`.
 struct Broken;
 impl Plugin for Broken {
     type Deps = ();
@@ -107,7 +103,6 @@ impl Plugin for Broken {
     }
 }
 
-/// Registers `make`'s part as a process row and returns its name.
 fn part<P: DynPlugin + 'static>(
     builtins: &mut Modules,
     make: impl Fn(&Names<'_>) -> rutis::Result<P> + Send + Sync + 'static,
@@ -130,16 +125,12 @@ fn rejected(result: Result<Accepted, RpcError>) -> String {
     result.err().unwrap().data.unwrap().app_error
 }
 
-/// Owner rows in a real loader, as the process assembles them, and the
-/// management table they register with.
 struct Assembly {
     root: Ctx,
     loader: Loader,
     table: Arc<ManagementMethods>,
 }
 impl Assembly {
-    /// `rows` registers each row and returns its loader rows; the table's
-    /// row comes first.
     async fn new(rows: impl FnOnce(&mut Modules) -> Vec<Value>) -> Self {
         let root = Ctx::root().unwrap();
         let mut builtins = Modules::new();
@@ -224,11 +215,8 @@ struct State {
     release: tokio::sync::Notify,
     cancelled: tokio::sync::Notify,
     cancelled_count: AtomicUsize,
-    /// Its next generations fail before registering.
     fail_again: std::sync::atomic::AtomicBool,
 }
-/// `fixture.*` with a blocking Drain write, a Report wait and a Drain read
-/// that returns the provider generation.
 struct Fixture {
     state: Arc<State>,
     methods: Key<ManagementMethods>,
@@ -540,7 +528,6 @@ async fn namespace_validation_and_nested_ownership_follow_the_longest_provided_n
     }
 }
 
-/// The reservation question for one method of a namespace.
 fn reserved_request(
     namespace: &str,
     name: &str,
@@ -556,9 +543,6 @@ fn reserved_request(
     }
 }
 
-/// Methods contract A.2: a contributed notification may not take a built-in
-/// notification's wire name, in either table, so a provider cannot
-/// impersonate a notification its connections already read.
 #[test]
 fn both_checks_refuse_a_built_in_notification_name() {
     let with = |name: &str, notification: &str| {

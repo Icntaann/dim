@@ -48,12 +48,8 @@ pub(crate) use upload_staging::UploadStaging;
 const MAX_REQUESTS: usize = 64;
 const CONTROL_RESERVE: usize = 8;
 
-/// How many times one storeless listing row re-reads its Session's default
-/// branch when a concurrent move ends the line it started on.
 const SUMMARY_READ_ATTEMPTS: usize = 2;
 
-/// The line `session` names, for a holder in this connection's code: the
-/// route's answer becomes the protocol's own failure.
 fn rpc_line(
     index: &crate::agents::AgentIndex,
     session: &str,
@@ -62,11 +58,6 @@ fn rpc_line(
     index.line(session, line).map_err(RpcError::from)
 }
 
-/// One storeless listing row's snapshot: the Session's default branch, its
-/// running state and the cutoffs both reads of the row use (session catalog
-/// §3.3). The line can end under the read, which only a move off it allows
-/// (timeline branches §10); the caller then reads the row from the Session's
-/// new default.
 fn summary_record(
     host: &crate::agents::AgentHost,
     session: &Session,
@@ -90,9 +81,6 @@ fn summary_record(
             },
             created_at: session.created_at(),
             running: status.running,
-            // The row's sequence stays the root's, as the stored catalog row
-            // reads it; the running state and the activity follow the line the
-            // conversation is on (design §14, §15).
             sequence: cutoff.preview_through,
             attached_clients: 0,
             agent_id: Some(host.agent_id.clone()),
@@ -104,33 +92,24 @@ fn summary_record(
     ))
 }
 
-/// The channel a connection declared at `hello`, for presence only.
 #[derive(Clone, Debug)]
 pub(crate) struct ClientIdentity {
     pub channel: dim_agent_capabilities::environment_clients::ClientChannel,
     pub label: Option<String>,
 }
 
-/// The entry a connection was accepted on; it decides which methods Rpc serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Entry {
-    /// Owner-only Unix socket or named pipe.
     Local,
-    /// The unauthenticated `/ws` of `--ws`.
     Bare,
-    /// The authenticated local web entry: Session methods and allowlisted
-    /// management methods.
     Web,
 }
 
 pub(crate) struct Connection {
     pub id: String,
     pub version: OnceLock<u32>,
-    /// The capabilities this connection declared in its hello.
     pub features: OnceLock<Vec<String>>,
-    /// The protocol instance this connection completed hello with.
     pub instance: OnceLock<String>,
-    /// The channel declared by `hello`; informational, never durable.
     pub client: OnceLock<ClientIdentity>,
     pub entry: Entry,
     hub: Arc<ConnectionHub>,
@@ -139,8 +118,6 @@ pub(crate) struct Connection {
     pub shutdown_reply: Mutex<Option<RequestId>>,
     ids: Mutex<HashMap<RequestId, Option<CancellationToken>>>,
     attachments: Mutex<HashMap<String, Attachment>>,
-    /// Serializes attach, detach and finish so one retirement per connection
-    /// is in flight and the window an attachment lives in is private.
     transitions: tokio::sync::Mutex<()>,
     next_attachment: AtomicU64,
     attention_watch: OnceLock<()>,
@@ -159,9 +136,6 @@ impl Drop for Inflight {
     }
 }
 
-/// The plain writer and close signal of one client connection (methods
-/// contract A.2): what a foreign notification whose call has finished uses.
-/// It holds the connection weakly, so a kept handle does not keep it alive.
 pub(crate) struct DirectConnection {
     id: String,
     features: Vec<String>,
@@ -179,9 +153,6 @@ impl DirectConnection {
             unloading: unloading.clone(),
         })
     }
-    /// The encoded frame, after the connection check and encoded once through
-    /// the sender's admission, without queueing it: a call's sink holds it
-    /// until its reply.
     fn frame(
         &self,
         method: &str,
@@ -240,25 +211,12 @@ impl CallerConnection for DirectConnection {
     }
 }
 
-/// The calling connection of one admitted call (methods contract A.2):
-/// `callChannel.notify` and `closed` for the provider that serves it.
-///
-/// Every notification is written after the reply of the call that produced
-/// its `Caller`: one sent while the call runs is encoded once and admitted by
-/// the connection's sender here, then goes out right after the reply, in
-/// order. It is a reliable frame: a call holding more than the connection's
-/// reliable allowance is a slow consumer and the connection closes, while a
-/// notification over the frame limit is `TooLarge` and the connection stays
-/// open.
 pub(crate) struct CallSink {
     direct: Arc<DirectConnection>,
     state: Mutex<CallState>,
 }
 enum CallState {
-    /// Frames sent before the reply was written, in order: encoded and
-    /// holding their room already.
     Held(Vec<Frame>),
-    /// The reply is written; later frames go straight to the connection.
     Released,
 }
 impl CallSink {
@@ -271,8 +229,6 @@ impl CallSink {
     fn direct(&self) -> Arc<DirectConnection> {
         self.direct.clone()
     }
-    /// The reply is written: everything held follows it, in order. A
-    /// notification sent from here on is written directly.
     fn release(&self) {
         let mut state = self.state.lock().expect("held notifications");
         if let CallState::Held(frames) = &mut *state {
@@ -368,8 +324,6 @@ impl Connection {
         if session.is_closing() || !usage.is_exclusive(self.is_attached(session.id())) {
             return Err(conflict());
         }
-        // A line that ended keeps no work: its history must not block a
-        // temporary route.
         for branch in lines(session)?
             .into_iter()
             .filter(|line| !ended_head(session, &line.id).unwrap_or(None).is_some())
@@ -387,8 +341,6 @@ impl Connection {
         }
         Ok(admission)
     }
-    /// The channel `hello` declared; `unknown` before hello or for an
-    /// unrecognized `other` client.
     pub fn channel(&self) -> dim_agent_capabilities::environment_clients::ClientChannel {
         self.client.get().map_or(
             dim_agent_capabilities::environment_clients::ClientChannel::Unknown,
@@ -402,7 +354,6 @@ impl Connection {
     }
     pub async fn finish(&self) {
         self.closed.cancel();
-        // The connection closed: no call of any row can name it again.
         let _ = self
             .hub
             .with_rpc(|rpc| rpc.callers.close_connection(&self.id));
@@ -411,9 +362,6 @@ impl Connection {
         }
         self.hub.ui.release(&self.id);
         self.hub.ui.finished(&self.id);
-        // Every attachment settles before the connection ends: a detached
-        // connection leaves no listener, task or usage behind for the
-        // Session's next attach.
         let _transition = self.transitions.lock().await;
         let (sessions, attachments): (Vec<String>, Vec<Attachment>) = {
             let mut attachments = self.attachments.lock().expect("attachments");
@@ -439,10 +387,6 @@ impl Connection {
             .expect("connection index")
             .remove(&self.id);
     }
-    /// Admits a request for the registered RPC service; none is registered
-    /// while that service reloads, which the client may retry. The command is
-    /// tracked before the handler lock is released, so an unloading service
-    /// drains every command it admitted.
     pub fn dispatch(self: &Arc<Self>, request: Request) {
         let id = request.id.clone();
         let admitted = self.hub.with_rpc(|rpc| {
@@ -547,11 +491,6 @@ impl Connection {
             let _ = self.sender.send(Outbound::result(id, Err(error)), false);
         }
     }
-    /// Sends an admitted contributed call's reply on this connection, then
-    /// releases the call's held notifications behind it. The id is the
-    /// client's again once answered. An interrupted operation may still
-    /// commit: the calling load's unload waits for it, so the next load reads
-    /// its outcome.
     async fn answer(
         self: Arc<Self>,
         id: RequestId,
@@ -570,18 +509,12 @@ impl Connection {
             .map(Reply::Contributed);
         let _ = self.sender.send(Outbound::result(id, result), false);
         sink.release();
-        // The reply is written: the foreign call no longer holds
-        // notifications, so its index entry ends here, not at handler return.
         if let Some(registration) = registration {
             registration.finish();
         }
         drop(guard);
         let _ = settled.await;
     }
-    /// The progress sink of contributed call `id` (methods contract A.2):
-    /// `management.progress {id, method, data}` on this connection only, best
-    /// effort. Progress the connection cannot take, also after a disconnect,
-    /// is dropped; it never closes the connection or holds back the reply.
     fn progress(
         self: &Arc<Self>,
         id: &RequestId,
@@ -598,11 +531,6 @@ impl Connection {
                 })));
         }
     }
-    /// Admits a Session method call (methods contract A.1): reads `sessionId`
-    /// from the raw params, authorizes it like a built-in, acquires the
-    /// Session (restoring an unloaded one) and hands the call to the provider
-    /// the Session's method table holds for it. The returned use holds the
-    /// Session for the duration of the call; `sessionId` stays in the params.
     async fn session_method(
         &self,
         rpc: &RpcService,
@@ -629,10 +557,6 @@ impl Connection {
             provider.accept(method, params, Some(site), rpc.unloading.clone(), progress)?;
         Ok((accepted, usage))
     }
-    /// The connection's entry decides what it may call before any method is
-    /// routed, for built-in and contributed methods alike: protected profiles
-    /// serve only `hello` and `daemon.ping` to the bare WebSocket, and the web
-    /// entry serves Session methods plus explicitly permitted management.
     fn admit_entry(&self, rpc: &RpcService, call: &Call) -> Result<(), RpcError> {
         if matches!(call, Call::Contributed { method, .. } if method == "attachment.import")
             && self.entry != Entry::Local
@@ -728,8 +652,6 @@ impl Connection {
     fn protocol_version(&self) -> u32 {
         *self.version.get().expect("handshake precedes requests")
     }
-    /// Whether this connection declared `feature` at hello. Without a hello
-    /// (in-process calls) no feature is declared.
     pub(crate) fn offers(&self, feature: &str) -> bool {
         self.features
             .get()
@@ -738,18 +660,9 @@ impl Connection {
     pub(crate) fn mcp_identity(&self) -> bool {
         self.offers(dim_agent_types::MCP_IDENTITY_FEATURE)
     }
-    /// Whether this connection declared the per-turn provider web-search
-    /// projection (`session.submit.webSearch`).
     pub(crate) fn web_search_input(&self) -> bool {
         self.offers(dim_agent_types::WEB_SEARCH_FEATURE)
     }
-    /// The line a call acts on when it omits `branchId`: the root while this
-    /// connection's event projection carries the root alone, the Session's
-    /// default branch otherwise (design §14, §15, §20.22). A v1 connection
-    /// receives no other line's turn events (`subscription::project`), so
-    /// routing its unnamed calls to the default branch would accept work whose
-    /// output that client cannot observe; the new meaning reaches clients that
-    /// can name a line, and v1 keeps the meaning it was built with.
     fn unnamed_branch(&self, session: &Session) -> Result<String, AgentError> {
         if self.projection_carries_the_root_alone() {
             Ok(ROOT_BRANCH_ID.to_owned())
@@ -757,9 +670,6 @@ impl Connection {
             default_line(session)
         }
     }
-    /// Whether this connection's negotiated protocol projects only the root's
-    /// events. v1 is the one: v2 carries every branch, and every later version
-    /// adds to v2's set.
     fn projection_carries_the_root_alone(&self) -> bool {
         self.protocol_version() == 1
     }
@@ -900,10 +810,6 @@ impl Connection {
                 }
                 (None, None)
             }
-            // The authenticated Web entry creates Sessions, so it may preview the
-            // model its own creation would adopt. The startup channel stays local:
-            // a browser holds no launch inputs, and it carries a connection
-            // admission.
             Call::ModelPreview(p) => {
                 if self.entry == Entry::Bare {
                     return Err(RpcError::app(
@@ -963,14 +869,6 @@ impl Connection {
                 }
                 (Some(&p.session_id), None)
             }
-            // A delete names rows the storage format defines and removes them
-            // by session id alone (`storage/timeline.rs` `drop_session`), and a
-            // daemon opens only a store format it knows: an unknown one is
-            // refused at open (`storage/sqlite.rs`). So every row this daemon
-            // can see, it understands and can remove, while the recorded
-            // protocol version only shapes projections. That is why it does not
-            // gate the delete. An empty id is still invalid input, as for every
-            // Session call.
             Call::Delete(p) => {
                 if p.session_id.is_empty() {
                     return Err(RpcError::invalid("sessionId must not be empty"));
@@ -1000,9 +898,6 @@ impl Connection {
             _ => (None, None),
         };
         if let Some(branch) = branch {
-            // A v3 caller may omit the line on the calls that act on the
-            // Session's default branch (design §9, §15, §20.22); every other
-            // call names one, and a v1 caller has none to name.
             match (self.protocol_version(), branch) {
                 (1, None) => {}
                 (2..=4, Some(id)) if !id.is_empty() => {}
@@ -1041,8 +936,6 @@ impl Connection {
         }
         Ok(())
     }
-    /// A Session belongs to the protocol version that created it, and one
-    /// whose storage is damaged is unavailable.
     pub(crate) fn authorize(&self, rpc: &RpcService, id: &str) -> Result<(), RpcError> {
         self.authorize_version(rpc, id)?;
         if let Some(reason) = rpc.index.unavailable_session(id) {
@@ -1050,13 +943,6 @@ impl Connection {
         }
         Ok(())
     }
-    /// A Session belongs to the protocol version that created it, and a
-    /// connection may use it from that version on: the recorded version is a
-    /// lower bound, not an equality. Only a Session recorded later than this
-    /// connection is refused, and the refusal names both versions so the
-    /// operator can tell the two builds apart. A Session without a readable
-    /// owner row has no recorded version and is refused without one. An empty
-    /// id names no Session at all: it is invalid input, not a closed Session.
     fn authorize_version(&self, rpc: &RpcService, id: &str) -> Result<(), RpcError> {
         if id.is_empty() {
             return Err(RpcError::invalid("sessionId must not be empty"));
@@ -1073,7 +959,6 @@ impl Connection {
         };
         Err(RpcError::app(-32000, "session_protocol_version", message))
     }
-    /// Execution owns the cutoff; this connection owns delivery to its subscriber.
     async fn barrier(
         &self,
         sequence: u64,
@@ -1101,8 +986,6 @@ impl Connection {
         id: RequestId,
         call: Call,
     ) -> Option<Result<Reply, RpcError>> {
-        // A cold acquisition can restore the Session. Only the subsequent
-        // read can promise a retry, even when restoration encountered a lock.
         let admission_error = |error: RpcError| match &call {
             Call::Attach(_)
             | Call::SessionMethods(_)
@@ -1208,10 +1091,6 @@ impl Connection {
             })),
             Call::Shutdown(params) => {
                 if params.if_idle && !params.force {
-                    // The decision is atomic with hello and attach admission:
-                    // an admission either ran before it and is counted or is
-                    // refused as shutting down, so no client joins a daemon
-                    // this call is closing.
                     let busy = {
                         let mut admission = self.hub.idle_decision();
                         if admission.closing_for_idle {
@@ -1471,7 +1350,6 @@ impl Connection {
                         session: record,
                         preview,
                         updated_at,
-                        // A daemon without a store has no association to read.
                         source_cwd: None,
                     });
                 }
@@ -1490,9 +1368,6 @@ impl Connection {
                     .map(Err);
             }
             Call::Detach(params) => {
-                // The attachment settles before the reply: its listener,
-                // tasks and usage are gone when the client learns the detach
-                // happened, so a count read now is the count after the work.
                 let _transition = self.transitions.lock().await;
                 let retired = self
                     .attachments
@@ -1570,8 +1445,6 @@ impl Connection {
                         _ = self.closed.cancelled() => return None,
                         _ = rpc.unloading.cancelled() => Err(RpcError::reloading()),
                         result = async {
-                            // A line the user ended has no idle to wait for:
-                            // the answer is the end itself ([#2227]).
                             if ended_head(&session, &branch).unwrap_or(None).is_some() {
                                 return Err(RpcError::from(
                                     dim_agent_runtime::AgentError::BranchEnded(branch.clone()),
@@ -1908,9 +1781,6 @@ impl Connection {
                 Reply::SessionSkills(SessionSkillsResult { skills })
             }
             Call::ModelUpdate(p) => {
-                // The update acts on the line it names, and on the default
-                // branch when it names none (design §20.23), instead of
-                // refusing every line but the root.
                 let branch = match p.branch_id {
                     Some(branch) => branch,
                     None => self.unnamed_branch(session).map_err(RpcError::from)?,
@@ -2065,13 +1935,6 @@ impl Connection {
                     model = admission.model.clone();
                     startup_admission = Some(admission);
                 }
-                // A model-only switch keeps the session's adopted startup
-                // compaction choice (#2235 PR 1b): the two window fields of
-                // the configuration it replaces carry over — nothing else of
-                // the startup does, and a configuration without either gains
-                // no startup record. A startup adoption of this same update
-                // already resolved its own window, so the carry-over stays
-                // out of its way.
                 if !startup_input
                     && let Some(startup) = current
                         .as_ref()
@@ -2085,9 +1948,6 @@ impl Connection {
                     inherited.auto_compact_window = startup.auto_compact_window;
                     inherited.auto_compact_window_explicit = startup.auto_compact_window_explicit;
                 }
-                // A model selection replaces the model, not the profile the
-                // branch adopted: the record names the profile whose prompt
-                // the branch runs, so it carries over until another adoption.
                 if let Some(agent_id) = session
                     .line(&branch)
                     .map(|owner| {
@@ -2401,8 +2261,6 @@ impl Connection {
         })
     }
 
-    /// The UI registry (Tui design §3.6): this connection registers itself,
-    /// lists interfaces, or asks one to leave.
     async fn ui(&self, call: Call) -> Result<Reply, RpcError> {
         let ui = &self.hub.ui;
         Ok(match call {
@@ -2439,7 +2297,6 @@ pub(crate) fn configuration_outcome(
     }
 }
 
-/// Session operations wait for the product execution profile.
 fn integration_pending() -> RpcError {
     RpcError::app(
         -32000,
@@ -2473,9 +2330,6 @@ fn model_selection_error(error: HostError, default_preview: bool) -> RpcError {
     error
 }
 
-/// A model port's failure as the client reads it: only a cancelled call is
-/// told apart from a failed one, as the owner's errors were before the port
-/// became data.
 pub(crate) fn port_error(error: ModelPortError) -> RpcError {
     let kind = match &error {
         ModelPortError::Cancelled { .. } => "provider_cancelled",
@@ -2484,16 +2338,11 @@ pub(crate) fn port_error(error: ModelPortError) -> RpcError {
     RpcError::app(-32000, kind, error.to_string())
 }
 
-/// Connection index, admission permits and connection tasks of the process.
 pub(crate) struct ConnectionHub {
     config: Arc<ServerConfig>,
     pub control: Arc<ServerControl>,
     connections: Mutex<HashMap<String, Weak<Connection>>>,
-    /// Serializes an idle-shutdown decision with hello and attach admission:
-    /// an admission runs before the decision and is counted, or sees it and
-    /// is refused as shutting down.
     admission: Mutex<IdleAdmission>,
-    /// Emits a client-change fact for a Session whose presence a branch observes.
     client_emitter: Mutex<Option<rutis::Ctx>>,
     pub tasks: TaskTracker,
     pub shutdown_requests: TaskTracker,
@@ -2503,24 +2352,15 @@ pub(crate) struct ConnectionHub {
     pub uploads: tokio::sync::Semaphore,
     staging: tokio::sync::OnceCell<Arc<UploadStaging>>,
     pub ui: Arc<crate::ui_host::UiHost>,
-    /// Feature `testing`: holds the next subscription's `follow` task.
     #[cfg(feature = "testing")]
     follow_hold: Mutex<Option<Arc<crate::FollowHold>>>,
-    /// Feature `testing`: holds the next `session.branches` before its tree
-    /// snapshot.
     #[cfg(feature = "testing")]
     branches_hold: Mutex<Option<Arc<crate::BranchesHold>>>,
-    /// Feature `testing`: holds the next attach's `expectedConfig` check after
-    /// its record is captured.
     #[cfg(feature = "testing")]
     attach_check_hold: Mutex<Option<Arc<crate::AttachCheckHold>>>,
-    /// Feature `testing`: fails the next attach before it registers its
-    /// listener.
     #[cfg(feature = "testing")]
     fail_attach_before_registration: std::sync::atomic::AtomicBool,
 }
-/// What [`ConnectionHub::admission`] serializes: once an idle shutdown has
-/// found the daemon idle, no hello or attach may join it.
 #[derive(Default)]
 pub(crate) struct IdleAdmission {
     closing_for_idle: bool,
@@ -2568,15 +2408,11 @@ impl ConnectionHub {
     pub fn config(&self) -> &ServerConfig {
         &self.config
     }
-    /// Runs `f` with the inbound handler held registered, or returns a
-    /// retryable rejection while it reloads.
     pub fn with_rpc<R>(&self, f: impl FnOnce(&Arc<RpcService>) -> R) -> Result<R, RpcError> {
         let handler = self.rpc.read().expect("inbound handler");
         let rpc = handler.as_ref().ok_or_else(RpcError::reloading)?;
         Ok(f(rpc))
     }
-    /// Registers a handler generation. Connections that completed hello with
-    /// another protocol instance close, so clients handshake with the new one.
     fn register(&self, rpc: Arc<RpcService>) {
         let mut handler = self.rpc.write().expect("inbound handler");
         for connection in self
@@ -2596,7 +2432,6 @@ impl ConnectionHub {
         }
         *handler = Some(rpc);
     }
-    /// Removes the handler; the caller drains its commands.
     pub fn take_rpc(&self) -> Option<Arc<RpcService>> {
         self.rpc.write().expect("inbound handler").take()
     }
@@ -2612,7 +2447,6 @@ impl ConnectionHub {
     pub fn entry_count(&self, entry: Entry) -> usize {
         self.entry_connections(entry).len()
     }
-    /// A live connection by id.
     pub fn connection(&self, id: &str) -> Option<Arc<Connection>> {
         self.connections
             .lock()
@@ -2620,14 +2454,12 @@ impl ConnectionHub {
             .get(id)
             .and_then(Weak::upgrade)
     }
-    /// A token cancelled when the hub closes; listeners it owns stop with it.
     pub fn closing(&self) -> CancellationToken {
         self.closing.clone()
     }
     fn count(&self) -> usize {
         self.connections.lock().expect("connection index").len()
     }
-    /// Live connections other than `requester`.
     pub(crate) fn count_except(&self, requester: &str) -> usize {
         self.connections
             .lock()
@@ -2636,9 +2468,6 @@ impl ConnectionHub {
             .filter(|id| id.as_str() != requester)
             .count()
     }
-    /// Sessions with a client attached, on any connection: the requester's
-    /// own attachment keeps the daemon too, because a concurrent attach is
-    /// either counted here or refused as shutting down.
     pub(crate) fn attached_sessions(&self) -> usize {
         let connections = self.connections.lock().expect("connection index");
         let mut sessions = std::collections::HashSet::new();
@@ -2657,9 +2486,6 @@ impl ConnectionHub {
         }
         sessions.len()
     }
-    /// Admits a hello or attach: refused once an idle shutdown has decided to
-    /// close the daemon. Holding the guard makes the admission and that
-    /// decision see each other.
     pub(crate) fn admit(&self) -> Result<std::sync::MutexGuard<'_, IdleAdmission>, RpcError> {
         let admission = self.admission.lock().expect("admission");
         if admission.closing_for_idle {
@@ -2667,8 +2493,6 @@ impl ConnectionHub {
         }
         Ok(admission)
     }
-    /// The idle-shutdown decision, with hello and attach admission held out
-    /// while it counts and commits.
     pub(crate) fn idle_decision(&self) -> std::sync::MutexGuard<'_, IdleAdmission> {
         self.admission.lock().expect("admission")
     }
@@ -2681,8 +2505,6 @@ impl ConnectionHub {
             .filter(|conn| conn.is_attached(session))
             .count()
     }
-    /// Holds the next subscription's `follow` task until `release`, so a test
-    /// can keep a retirement in flight. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub(crate) fn hold_next_follow(&self) -> Arc<crate::FollowHold> {
         let hold = Arc::new(crate::FollowHold::default());
@@ -2693,8 +2515,6 @@ impl ConnectionHub {
     pub(crate) fn take_follow_hold(&self) -> Option<Arc<crate::FollowHold>> {
         self.follow_hold.lock().expect("follow hold").take()
     }
-    /// Holds the next `session.branches` before its tree snapshot until
-    /// `release`. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub(crate) fn hold_next_branches(&self) -> Arc<crate::BranchesHold> {
         let hold = Arc::new(crate::BranchesHold::default());
@@ -2705,8 +2525,6 @@ impl ConnectionHub {
     pub(crate) fn take_branches_hold(&self) -> Option<Arc<crate::BranchesHold>> {
         self.branches_hold.lock().expect("branches hold").take()
     }
-    /// Holds the next attach's `expectedConfig` check after its record is
-    /// captured until `release`. Feature `testing` only.
     #[cfg(feature = "testing")]
     pub(crate) fn hold_next_attach_check(&self) -> Arc<crate::AttachCheckHold> {
         let hold = Arc::new(crate::AttachCheckHold::default());
@@ -2720,8 +2538,6 @@ impl ConnectionHub {
             .expect("attach check hold")
             .take()
     }
-    /// Feature `testing`: the next attach fails before it registers its
-    /// listener.
     #[cfg(feature = "testing")]
     pub(crate) fn fail_next_attach_before_registration(&self) {
         self.fail_attach_before_registration
@@ -2735,7 +2551,6 @@ impl ConnectionHub {
     fn set_client_emitter(&self, ctx: rutis::Ctx) {
         *self.client_emitter.lock().expect("client emitter") = Some(ctx);
     }
-    /// Announces that `session`'s client counts may have changed.
     pub(crate) fn notify_clients(&self, session: &str) {
         let emitter = self.client_emitter.lock().expect("client emitter").clone();
         let Some(ctx) = emitter else {
@@ -2748,8 +2563,6 @@ impl ConnectionHub {
             },
         );
     }
-    /// The attached connections of one Session. A UI leaf's own connection
-    /// is `tui`; it is not counted again under its declared kind.
     pub(crate) fn client_presences(
         &self,
         session: &str,
@@ -2779,8 +2592,6 @@ impl ConnectionHub {
             })
             .collect()
     }
-    /// Asks every connection to close and waits for its reader and writer.
-    /// Connections created after this call start already closed.
     pub async fn close(&self) {
         self.closing.cancel();
         self.tasks.close();
@@ -2806,7 +2617,6 @@ impl ConnectionPlugin {
         })
     }
 }
-/// The presence host over the connection and UI registries.
 fn hub_clients(
     hub: Arc<ConnectionHub>,
 ) -> dim_agent_capabilities::environment_clients::SessionClientsHost {
@@ -2851,33 +2661,17 @@ impl DynPlugin for ConnectionPlugin {
     }
 }
 
-/// Typed services behind protocol handlers; accepted commands belong to it.
 pub(crate) struct RpcService {
     pub index: Arc<AgentIndex>,
-    /// The process root, for per-call lookups of services Rpc does not depend
-    /// on: management method providers and, in the product profile, Provider.
-    /// This load's own context sees no provider once it starts unloading,
-    /// before `stopping` is cancelled.
     pub ctx: Ctx,
-    /// The process's management method table.
     pub management: Arc<crate::methods::ManagementMethods>,
-    /// Reads the status of the rows that registered a namespace; the loader
-    /// never reloads.
     pub loader: rutis_loader::Loader,
-    /// Cancelled when this load starts unloading, before its handler is
-    /// removed; it then admits no management call or `hello`.
     pub stopping: CancellationToken,
     pub control: Arc<ServerControl>,
     pub config: Arc<ServerConfig>,
-    /// The callers the providers of this process recorded, by row instance
-    /// and connection id: what `callChannel` serves to other languages.
     pub callers: Arc<Callers>,
-    /// Session MCP follow/refresh availability, not a host management service.
-    /// The actual owners are acquired from the Session and followed across reload.
     pub mcp: Option<()>,
     pub commands: TaskTracker,
-    /// Cancelled when this generation unloads: commands waiting on client
-    /// input end so that draining cannot wait for requests it rejects.
     pub unloading: CancellationToken,
 }
 
@@ -3136,8 +2930,6 @@ impl DynPlugin for RpcPlugin {
                 service.unloading.cancel();
                 service.commands.close();
                 service.commands.wait().await;
-                // This load admitted every call the index records; a new
-                // generation starts empty and records its own.
                 service.callers.clear();
                 Ok(())
             })?;
@@ -3147,19 +2939,12 @@ impl DynPlugin for RpcPlugin {
     }
 }
 
-/// Whether `method` is a Session method candidate (methods contract A.1):
-/// no management namespace holds it, it follows the declaration grammar, and
-/// its params name a Session.
 fn session_candidate(rpc: &RpcService, method: &str, params: &Value) -> bool {
     dim_agent_capabilities::methods::valid_name(method)
         && !rpc.management.holds(method)
         && params.get("sessionId").is_some()
 }
 
-/// The process row providing `callChannel` for parts of other languages
-/// (methods contract A.2) and the caller index Rpc records into. It depends
-/// on no other row, so a row that names `callChannel` does not reload when
-/// Rpc or the Agent index reloads.
 pub(crate) struct CallChannelPlugin;
 impl DynPlugin for CallChannelPlugin {
     fn name(&self) -> &str {
@@ -3183,10 +2968,6 @@ impl DynPlugin for CallChannelPlugin {
     }
 }
 
-/// The process service `callChannel` (methods contract A.2): the
-/// notifications a row sends to a connection that called one of its
-/// namespaces, and the wait for that connection to close. Its calls end in
-/// the same `Caller` a Rust provider sends through.
 pub(crate) struct ForeignCallChannel {
     pub callers: Arc<Callers>,
 }
@@ -3195,8 +2976,6 @@ impl HostDispatch for ForeignCallChannel {
         Some(serde_json::json!({ "notify": "async", "closed": "async" }))
     }
     fn invoke(&self, method: &str, args: BridgeValue) -> BridgeReply {
-        // Read the caller inside `invoke`: a future returned here runs later
-        // and no longer sees it.
         let row = caller_row().ok_or_else(|| {
             BridgeError::value(
                 "callChannel needs the calling row's context: only a row of a language runtime can call it",
@@ -3254,7 +3033,6 @@ struct ClosedRequest {
     connection_id: String,
 }
 
-/// One request object; anything else is the caller's programming error.
 fn request<T: DeserializeOwned>(args: BridgeValue) -> Result<T, BridgeError> {
     let invalid = |detail: String| {
         BridgeError::value(format!("expected one callChannel request object: {detail}"))
@@ -3267,7 +3045,6 @@ fn request<T: DeserializeOwned>(args: BridgeValue) -> Result<T, BridgeError> {
     serde_json::from_value(request).map_err(|error| invalid(error.to_string()))
 }
 
-/// The service error a caller reads, carrying the contract's code.
 fn failure(method: &str, connection: &str, error: NotifyError) -> BridgeError {
     BridgeError::binding(
         error.code(),
@@ -3275,8 +3052,6 @@ fn failure(method: &str, connection: &str, error: NotifyError) -> BridgeError {
             NotifyError::Undeclared => format!(
                 "notification {method} is not declared by a namespace the calling row registered"
             ),
-            // The index cannot tell a closed connection from one the row
-            // never received a call from: both leave no entry.
             NotifyError::Gone => {
                 format!("connection {connection} is closed or was not served by this row")
             }

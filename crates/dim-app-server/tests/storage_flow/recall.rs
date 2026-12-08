@@ -40,8 +40,6 @@ impl ModelDriver for SplitReply {
     }
 }
 
-/// Mock tools plus `touch`, whose result text is only `touched` and which
-/// declares writing the file its input names (session boundary A.6).
 struct Touch;
 impl ToolDriver for Touch {
     fn definitions(&self) -> Vec<ToolDefinition> {

@@ -1,11 +1,3 @@
-//! The sessionless workspace file search, `workspace.files.search`
-//! (WorkspaceTools §1). The row injects the process `MentionIndex` the
-//! WorkspaceTools owner provides, so the Session part that serves
-//! `session.files.search` reads the same walked index. It is assembled only
-//! where the profile requires the WorkspaceTools part. A local connection is
-//! the user: an absolute, canonical, readable directory is the whole
-//! authorization, as `skills.catalog` decides, and nothing is registered with
-//! Settings.
 use crate::methods::ManagementMethods;
 use dim_agent_capabilities::{
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
@@ -51,8 +43,6 @@ impl DynPlugin for WorkspaceFilesPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let methods = ctx.require_at(&self.methods)?;
-            // The owner's one index: the WorkspaceTools Session part reads the
-            // same service, so both entry points share one walk.
             let index = ctx.require_at(&self.index)?;
             methods.register(
                 ctx,
@@ -126,7 +116,6 @@ impl DynPlugin for WorkspaceFilesPlugin {
     }
 }
 
-/// `cwd` as the search root: absolute, canonical and an existing directory.
 fn canonical_cwd(cwd: &str) -> Result<PathBuf, RpcError> {
     let path = PathBuf::from(cwd);
     if !path.is_absolute() {

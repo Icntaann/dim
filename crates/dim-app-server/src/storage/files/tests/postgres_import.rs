@@ -223,7 +223,6 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
     fixture.timeline.close().await.unwrap();
     fixture.db.close().await.unwrap();
 
-    // An independent target record, even without a live Session, prevents import.
     client
         .batch_execute("INSERT INTO worktree_directories VALUES ('occupied','occupied',NULL)")
         .await
@@ -239,7 +238,6 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
         .batch_execute("DELETE FROM worktree_directories WHERE root='occupied'")
         .await
         .unwrap();
-    // Reject COMMIT after the local marker has been written.
     client
         .batch_execute(
             "CREATE FUNCTION reject_import_commit() RETURNS trigger LANGUAGE plpgsql AS
@@ -266,8 +264,6 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
         .batch_execute("DROP FUNCTION reject_import_commit() CASCADE")
         .await
         .unwrap();
-    // The retry proves there is no receipt, then fails before attempting another
-    // commit. Normal SQLite can reopen after that confirmed rollback.
     let native = fixture.connection();
     native
         .execute(
@@ -288,8 +284,6 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
             [],
         )
         .unwrap();
-    // Release the source lease immediately after the target commits, before the
-    // import command can finalize the local binding.
     {
         let path = database.canonicalize().unwrap();
         let _lease = lock_database(&path).unwrap();
@@ -959,17 +953,6 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
     drop(reopened);
 }
 
-/// #2550: a format 2 store, from before the request-content and title steps,
-/// opens on this daemon. The request-content migration and then the title
-/// column and its CHECK arrive, every child line is named from the creation a
-/// v2 daemon stored untitled, the #1835 events it holds read back unchanged,
-/// and a failed backfill leaves the store as it was, so the same store upgrades
-/// on the next open.
-///
-/// The fixture is a genuine format 2 store: it has no `request_refs` column, no
-/// `timeline_request_content` table and no `title` column, and records marker 2.
-/// The downgrade below removes exactly what the later steps add, so the upgrade
-/// runs the 2-to-3 request-content step and then the 3-to-4 title step.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
 async fn postgres_upgrades_a_format_two_store_written_before_the_title_step() {
@@ -1177,14 +1160,6 @@ async fn postgres_upgrades_a_format_two_store_written_before_the_title_step() {
     drop(reopened);
 }
 
-/// #2550: a format 3 store, as `main` wrote it after the request-content
-/// migration, opens on this daemon. The fixture matches `main` ae939032a:
-/// `target_format` admits `1..=3` (postgres.rs:65), a new store inserts 3
-/// (postgres.rs:189), and formats 1 and 2 run `request::upgrade`
-/// (postgres.rs:195, request.rs:234), which adds `timeline_events.request_refs`
-/// and `timeline_request_content` (request.sql:1-2). The downgrade below
-/// removes only the title column and the marker, so the upgrade runs the
-/// 3-to-4 title step over stored, deduplicated request content.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
 async fn postgres_upgrades_a_format_three_store_written_by_main_and_keeps_request_content() {
@@ -1493,7 +1468,6 @@ async fn title_column_count(client: &tokio_postgres::Client) -> i64 {
         .get(0)
 }
 
-/// The directory name of `line`, as a PostgreSQL store read it back.
 fn directory_title(lines: &[dim_agent_runtime::StoredBranch], line: &str) -> Option<String> {
     lines
         .iter()
@@ -1504,9 +1478,6 @@ fn directory_title(lines: &[dim_agent_runtime::StoredBranch], line: &str) -> Opt
         .clone()
 }
 
-/// #2550: a branch title is UTF-8 bytes, so an explicit title and a prompt
-/// fallback keep a `U+0000` through the format 1 upgrade, a new creation, both
-/// SQLite source formats and a fork.
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
 async fn postgres_keeps_nul_titles_across_upgrade_create_import_and_fork() {
@@ -1692,9 +1663,6 @@ async fn postgres_keeps_nul_titles_across_upgrade_create_import_and_fork() {
     fixture.close().await;
 }
 
-/// #2550: a format 1 store with many ended lines and large prompts upgrades in
-/// bounded batches; a failed backfill leaves the marker at 1, a completed one
-/// publishes it last, and a second open and cold restore read no creation body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
 async fn postgres_backfills_format_one_titles_in_batches_and_a_second_open_skips_them() {
@@ -2171,7 +2139,6 @@ async fn historical_sqlite_request_import_matches_direct_and_forks_own_their_cut
             .unwrap();
         for step in 0..4 {
             let mut batch = request_fixture::pair(step);
-            // v57 retains the first key order for equal values. Feed both writers that wire form.
             batch[0].trace.as_mut().unwrap().original.kind = batch[0].event.kind.clone();
             append_requests(fixture.timeline.as_ref(), &key, &batch).await;
             append_requests(direct_store.as_ref(), &key, &batch).await;
@@ -2190,7 +2157,6 @@ async fn historical_sqlite_request_import_matches_direct_and_forks_own_their_cut
         let (mut pg, schema, url) = isolated_schema().await;
         for attempt in 0..2 {
             if format == 58 && attempt == 1 {
-                // Keep a real import receipt and file binding across the v2 to v4 admission.
                 let client = pg.client().await.unwrap();
                 request_fixture::legacy_rows(&client, 2, &history).await;
                 drop(client);
