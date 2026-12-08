@@ -59,7 +59,7 @@ Session 创建时由 SessionScope 以 Session 名字 `timelineStore` 同时提�
 | 数据 | 编码 |
 | --- | --- |
 | 事件 | 一行一事件：分支、sequence、原子批次终点 `batch_end`、二进制事件 ID `(uuid_id, event_id BLOB)`、kind、热列（`request_id`/`turn_id`/`input_id`/`submission_id` 1 字节标签紧凑 BLOB、scope、源位置、中断与用户标记，v62）、正文、before 轨迹 |
-| 请求内容 | `context/prepare`、`model/call` 的 `request.messages` 存为 Session 内容表中按 32 字节二进制 SHA-256（v62）内容寻址的列表节点，每个节点是一条消息和前一条消息节点的地址，相邻请求共用相同前缀的节点；`tools`、`system`、`capability_snapshot`（v60）按内容哈希存入，每种内容一份；超过 1024 字节的 `ProviderResponseOutput`（`step/model-content` 的 `data.response_output` 与 `Message.response_output`，v60）共享 `'response-output'` 内容行去重；事件正文只保存顶层十六进制引用与列表长度 |
+| 请求内容 | `context/prepare`、`model/call` 的 `request.messages` 存为 Session 内容表中按 32 字节二进制 SHA-256（v62）内容寻址的列表节点，每个节点是一条消息和前一条消息节点的地址，相邻请求共用相同前缀的节点；`tools`、`system`、`capability_snapshot`（v60）按内容哈希存入，每种内容一份；超过 1024 字节的 `ProviderResponseOutput`（`step/model-content` 的 `data.response_output` 与 `Message.response_output`，v60）共享 `'response-output'` 内容行去重；事件正文只保存顶层十六进制引用与列表长度；v63 起超过 1024 字节的正文按 zstd level 3 单行压缩（`encoding = 1`），`refs` 记录 `node` 的父链与 `response_output` 边供 `reclaim` 零解压遍历 |
 | 模型输出 | 同一分支同一请求连续的 `step/thinking` 或 `step/text` 合并为一个输出行：行内按顺序保存各事件的 ID、sequence、`create_at`、`tags`、`delta`，共享 `turn_id`、`request_id`。追加条件与 1 秒/4 KB 阈值以[物理编码](../../design/appserver/native-storage-format.md#持久化-json-类型)为准；合并不改变逻辑事件与批次 |
 | 读取 | 还原为原事件；一次读取（`query`、内部 `read_stored_page` 与导出 `read_range`）的各页共用一个解码内容缓存，相同内容只解码一次，共享引用。缓存按内容正文计不超过 64 MiB，将超出时先清空，调用结束即释放。恢复只读取目录；导出在实际事件遍历中读取并复核所需请求正文 |
 
@@ -109,7 +109,7 @@ Session 创建时由 SessionScope 以 Session 名字 `timelineStore` 同时提�
 
 SQLite 的属性查询先按 v62 强类型热列索引与二进制身份索引缩小候选，再展开合并行上的逻辑位置，最后执行关联、分组和分页。事件 ID 直接取 `(uuid_id, event_id)` 索引列；只参与前缀判断的正文在物化前计算为布尔值，不把正文带入中间表。输入、请求、回合、作用域与源位置关联均使用热列局部索引，不再使用 JSON 表达式索引；逻辑关联仍按完整固定范围校验。
 
-v62 的文本候选索引由水位表 `timeline_text_watermarks` 驱动（替代 v36 的 `timeline_text_tails`）：`timeline_text` 以紧凑列 `(first_sequence, last_sequence, property INTEGER, partition_key BLOB)` 记录单事件 `data`（`property = 0`）与按闭合输出单元合并的 `data.delta`（`property = 1`），contentless `timeline_text_fts` 仅保存 trigram 倒排项。纯流式输出提交不写 FTS；非输出提交按分支在闭合边界 `W_closed` 前做有界补建（单次默认 `<= 256` 逻辑序号）；`fork` 仅播种水位 `0` 而不重建 FTS。查询对 `sequence > COALESCE(indexed_through, 0)` 与内存 `tail` 无条件放行，并在按 `request_id` 分区路径（含顶层与相关 `EXISTS`）补齐同一 `request_id` 位于已索引区间的其余成员，保持超集合同且无假阴性；删除元数据时触发器同步清理 postings。未索引属性、短词和非 ASCII 词保留候选。格式与维护规则见[存储格式 v62](../../design/appserver/native-storage-format.md#2403-2402-v62热列索引二进制-uuid哈希紧凑编码水位驱动-fts-与离线写新库迁移)。
+v62 的文本候选索引由水位表 `timeline_text_watermarks` 驱动（替代 v36 的 `timeline_text_tails`）：`timeline_text` 以紧凑列 `(first_sequence, last_sequence, property INTEGER, partition_key BLOB)` 记录单事件 `data`（`property = 0`）与按闭合输出单元合并的 `data.delta`（`property = 1`），contentless `timeline_text_fts` 仅保存 trigram 倒排项。纯流式输出提交不写 FTS；非输出提交按分支在闭合边界 `W_closed` 前做有界补建（单次默认 `<= 256` 逻辑序号）；`fork` 仅播种水位 `0` 而不重建 FTS。查询对 `sequence > COALESCE(indexed_through, 0)` 与内存 `tail` 无条件放行，并在按 `request_id` 分区路径（含顶层与相关 `EXISTS`）补齐同一 `request_id` 位于已索引区间的其余成员，保持超集合同且无假阴性；删除元数据时触发器同步清理 postings。未索引属性、短词和非 ASCII 词保留候选。格式与维护规则见[存储格式 v62](../../design/appserver/native-storage-format.md#2403-2402-v62热列索引二进制-uuid哈希紧凑编码水位驱动-fts-与离线写新库迁移)与 [v63](../../design/appserver/native-storage-format.md#2404-v63timeline_content-大内容行单行压缩)。
 
 ### 有界读取与恢复扫描
 

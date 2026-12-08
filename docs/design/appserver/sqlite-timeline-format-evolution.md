@@ -268,6 +268,8 @@ session_content_roots(conn, session_id, branch_cut?)
 | **模型 1：纯增量、零旧行改写格式步**（同 v17/v52 模式） | 仅新增顶层内容种类（`'capability-snapshot'`、`'response-output'`）+ 统一可达性入口 + 列头检查点锚点准备；**不改 FTS 表结构与文档粒度** | 启动准入事务内仅改 schema/标记，**不扫描、不改写业务行**；旧行按既有编码永久可读，单向升版本，旧 daemon 启动即拒读 | 毫秒级启动、零锁阻塞、零双表与零新旧 FTS 粒度混存；但**不能**把存量 `TEXT` ID/哈希原地变紧凑，也**不能**把存量行回填进新热列 |
 | **模型 2：离线写新库迁移**（`dimcode daemon migrate`） | 为全库引入 §4.1 全部热列 + 移除全部 9 个 JSON 表达式索引（8 个由热列索引替换，1 个 `timeline_tool_use_starts` 由 A4/本步退役）+ §4.2 16B 二进制 UUID + §4.3 32B 二进制哈希 + §6.2 完整 FTS 重组（按 output 建 doc、紧凑键、`timeline_text_watermarks` 与移除 `timeline_text_tails`） | 停机持有库租约，按 Session 分批流式写入临时新库文件（`<db>.migrate-staging`），对每个分支截至最新闭合分区边界 `W_closed` 重建完整按 output FTS 并写入 `indexed_through = W_closed`（未闭合流式尾部留在 `(W_closed, head]` 交由 §6.2 尾部与分区完备兜底）；写完执行全库校验（schema + 标记 + `integrity_check` + `foreign_key_check` + `assert_held` + 往返校验），通过后原子保留旧库备份并切换替换；中断可安全重试 | 保持 **100% 全库单一格式与单一 FTS 粒度门禁**、不锁活跃守护进程、迁移后起步即具备完整闭合前缀覆盖、输出即紧凑文件**无需再 `VACUUM`**、旧程序干净拒读；代价是迁移期间需停机与约 0.5–1× 临时磁盘余量 |
 
+**已落地的第一步**：`#2664` 以 v62 交付表内“模型 2”；`#2404` 的 v63 是叠在 v62 上的第一个“模型 1”步（`timeline_content` 原地加 `refs`/`encoding` 两列，0 行改写），证明两层可以相邻而不混编码。
+
 **实施建议**：
 - 将 FTS 按 output 重组与 `timeline_text_watermarks` 统一归入**模型 2**（不与旧逐 delta FTS 在模型 1 中混存），即可彻底避免跨升级边界的旧/新文档混查复杂度；若希望尽快先收割最安全、无停机的去重收益，可先交付**模型 1（顶层 `'capability-snapshot'`/`'response-output'` 去重 + 统一可达性 + F3 检查点列校验准备）**，再交付**模型 2（热列去全部 9 个 JSON 表达式索引 + 16B ID / 32B 哈希 + 完整按 output FTS 重建）**；或若希望用户只经历一次格式升级，则全部收敛进一次**模型 2 离线新库迁移**。
 - **格式版本号分配原则**：本文不预设具体整数版本号；实现 PR 在其实际父提交（协调 `#2550` 提议的 SQLite v59 与 A4 索引清理）上分配独立连续版本号，写入 [native-storage-format.md](native-storage-format.md)，绝不复用任何已提交版本号。

@@ -1,5 +1,21 @@
 # Rust 会话存储格式
 
+## #2404 v63：`timeline_content` 大内容行单行压缩
+
+v63 是叠在 v62（[Model 2](#2403-2402-v62热列索引二进制-uuid哈希紧凑编码水位驱动-fts-与离线写新库迁移)）上的 **Model 1** 格式步：只给 `timeline_content` 加两列，不改写任何已存业务行（[SQLite Timeline 存储格式演进设计](sqlite-timeline-format-evolution.md) §8.2）。
+
+- **物理 schema**：`timeline_content` 在 v62 的 `(session_id, hash BLOB, kind, body TEXT)` 之后追加
+  `refs TEXT`（可空）与 `encoding INTEGER NOT NULL DEFAULT 0`。旧行在升级后仍为 `refs IS NULL`、`encoding = 0`，只读路径把 `body` 当 UTF-8 直读，永久不回填。
+- **写入**：`body.len() > 1024`（`codec::CONTENT_COMPRESSION_THRESHOLD`，与 `RESPONSE_OUTPUT_THRESHOLD` 同值）且 zstd level 3 的帧严格小于原文时，存 `encoding = 1` 的 zstd BLOB；否则存 `encoding = 0` 的 UTF-8 TEXT。摘要仍按未压缩 UTF-8 计算 `SHA-256(kind || "\0" || plain)`，落库为 v62 的 32 字节 BLOB。`refs` 只对 `kind = 'node'` 写 `{"parent":…,"response_output":…}`（值是 wire 上的 64 字符十六进制引用），其他 kind 写 `{}`；回收闭包优先读 `refs`，只有旧行（`refs IS NULL`）才回退读 `body`。
+- **读取**：`codec::Reader` 按库格式选择列与哈希参数；`ContentCache::fetch` 在哈希校验前流式解压，解码上限 `16 MiB`（`CONTENT_DECODED_LIMIT`），未知 `encoding`、损坏/截断帧、超限帧、解压后摘要或 `kind` 不符都报 `AgentError::Storage`。`fork` 复制 `body, refs, encoding` 原字节；`export_timeline` 导出前解压；`postgres/import.rs` 的 `57..=STORE_FORMAT` 只读导入与指纹计算认压缩行。
+- **升级与迁移（§8.2 双层模型）**：
+  - `62 <= version < 63` 的 v62 库在启动准入事务内原地执行两条 `ALTER TABLE`、重写 `agent_store_format` 为 63；`dimcode daemon migrate` 对 v62 走同一原地 DDL（幂等通过，不写新库、不重建 FTS）。
+  - `<= v61` 的库仍由 `#2664` 的离线 `daemon migrate` 写 v63 新库：目标 schema 从当前 `SCHEMA` 建，内容行按四列复制并取两列默认值，随后照常校验、备份、原子切换。
+  - 旧 daemon（`<= v62`）打开 v63 库在准入阶段写 `store-newer` 诊断并拒读，保留原库；降级单向。
+- **兼容**：导出信封仍为 v1，头部写读取时的 `store_format`；`backup_store`/`restore_store` 按精确 `STORE_FORMAT = 63` 校验；`--import-postgres` 只读支持 v57–v63。
+
+**验证。** `storage_flow::content_compression` 核对六种顶层 `kind` 的压缩与解压读回、1024 B 边界与不可压缩回退、v62 原地升级的 0 行改写与新旧混合 `parent` 链、导出/备份恢复/PG 导入、损坏帧拒绝且不回收；`storage_flow::v62_format_evolution` 的 v62 断言保持不变，`transport_flow::timeline_export` 与 `postgres_import` 同步验收 v57–v63。
+
 ## #2403 #2402 v62：热列索引、二进制 UUID/哈希紧凑编码、水位驱动 FTS 与离线写新库迁移
 
 v62 是包 ⑥ 模型 2 的**离线写新库迁移**格式（对应 [SQLite Timeline 存储格式演进设计（包 ⑥）](sqlite-timeline-format-evolution.md) §§4.1–4.5、6.1–6.3、8.2）：不再在 daemon 启动事务里原地升级 `v13..=v61` 库，而是在启动准入时拒开旧库并指引用户通过 `dimcode daemon migrate [--database PATH]`（底层 `dim-app-server --migrate --database PATH`）离线写新库迁移。
