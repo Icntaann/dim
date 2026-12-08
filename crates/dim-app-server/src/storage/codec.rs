@@ -17,15 +17,28 @@ pub(super) const RESPONSE_OUTPUT_THRESHOLD: usize = 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WireEvent {
+pub(super) struct WireEvent<T = WireTrace> {
     pub event: Value,
     refs: Option<Refs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<arrays::Reference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_output: Option<String>,
-    trace: Option<WireTrace>,
+    trace: Option<T>,
     pub batch_end: u64,
+}
+impl WireEvent<serde::de::IgnoredAny> {
+    /// The record with the fields a query read consumes and no before trace.
+    pub(super) fn into_wire(self) -> WireEvent {
+        WireEvent {
+            event: self.event,
+            refs: self.refs,
+            changes: self.changes,
+            response_output: self.response_output,
+            trace: None,
+            batch_end: self.batch_end,
+        }
+    }
 }
 /// The content a request record references: one reference per message
 /// (format v16, still read) or its message list (v17, written).
@@ -76,7 +89,7 @@ struct WireDraft {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WireTrace {
+pub(super) struct WireTrace {
     event_id: String,
     original: WireDraft,
     steps: Vec<WireStep>,
