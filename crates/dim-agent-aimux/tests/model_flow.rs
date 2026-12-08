@@ -1292,9 +1292,9 @@ fn overlapping_recorders_append_complete_jsonl_lines() {
     let recorders: Vec<_> = (0..2)
         .map(|_| JsonlRecorder::try_new(&directory).unwrap())
         .collect();
-    let options = aimux_core::options::CallOptions::new(
-        aimux_core::language_model_message::convert_to_language_model_prompt(
-            &[aimux_core::message::ModelMessage::user("x".repeat(16_384))],
+    let options = aimux_provider::options::CallOptions::new(
+        aimux_core::prompt::convert_to_language_model_prompt(
+            &[aimux_provider_utils::message::ModelMessage::user("x".repeat(16_384))],
             None,
             None,
         )
@@ -1344,9 +1344,9 @@ fn a_repeated_transport_close_does_not_append_an_incomplete_line() {
     let directory =
         std::env::temp_dir().join(format!("dim-recording-close-{}", uuid::Uuid::new_v4()));
     let recorder = JsonlRecorder::try_new(&directory).unwrap();
-    let options = aimux_core::options::CallOptions::new(
-        aimux_core::language_model_message::convert_to_language_model_prompt(
-            &[aimux_core::message::ModelMessage::user("hi")],
+    let options = aimux_provider::options::CallOptions::new(
+        aimux_core::prompt::convert_to_language_model_prompt(
+            &[aimux_provider_utils::message::ModelMessage::user("hi")],
             None,
             None,
         )

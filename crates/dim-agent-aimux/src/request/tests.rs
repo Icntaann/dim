@@ -1,5 +1,5 @@
 use super::*;
-use aimux_core::{
+use aimux_provider::{
     LanguageModel, language_model_message::LanguageModelMessage, stream_part::StreamPart,
 };
 use aimux_provider_utils::Resolvable;
@@ -2182,7 +2182,7 @@ fn the_chatgpt_effort_offer_survives_responses_serialization() {
             assert!(
                 result.warnings.iter().all(|warning| !matches!(
                     warning,
-                    aimux_core::types::Warning::Unsupported { .. }
+                    aimux_provider::types::Warning::Unsupported { .. }
                 )),
                 "an effort the table accepts must not fail the turn: {:?}",
                 result.warnings
@@ -2203,7 +2203,7 @@ fn the_chatgpt_effort_offer_survives_responses_serialization() {
         assert!(
             result.warnings.iter().any(|warning| matches!(
                 warning,
-                aimux_core::types::Warning::Unsupported { feature, .. } if feature == "reasoningEffort"
+                aimux_provider::types::Warning::Unsupported { feature, .. } if feature == "reasoningEffort"
             )),
             "the control effort outside the table must be dropped with a warning: {:?}",
             result.warnings

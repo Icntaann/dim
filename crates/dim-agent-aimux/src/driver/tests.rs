@@ -1419,7 +1419,7 @@ async fn an_oversized_response_record_fails_and_is_not_truncated() {
 
 #[tokio::test]
 async fn the_locked_provider_rejects_the_legacy_web_search_tool_with_the_switch() {
-    use aimux_core::{
+    use aimux_provider::{
         LanguageModel as _,
         options::CallOptions,
         shared::provider_namespace,
@@ -1434,7 +1434,7 @@ async fn the_locked_provider_rejects_the_legacy_web_search_tool_with_the_switch(
     .unwrap();
     let model = provider.responses("deepseek-flash");
     let mut options = CallOptions::new(vec![
-        aimux_core::language_model_message::LanguageModelMessage::user_text("q"),
+        aimux_provider::language_model_message::LanguageModelMessage::user_text("q"),
     ]);
     options.provider_options =
         Some(provider_namespace("deepseek", json!({"deepseekWebSearch": true})).unwrap());

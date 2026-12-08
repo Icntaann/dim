@@ -1,9 +1,9 @@
-use aimux_core::AiMuxError;
-use aimux_core::image_model::ImageModel;
-use aimux_core::provider::Provider;
-use aimux_core::speech_model::SpeechModel;
-use aimux_core::transcription_model::TranscriptionModel;
-use aimux_core::video_model::VideoModel;
+use aimux_provider::AiMuxError;
+use aimux_provider::image_model::ImageModel;
+use aimux_provider::provider::Provider;
+use aimux_provider::speech_model::SpeechModel;
+use aimux_provider::transcription_model::TranscriptionModel;
+use aimux_provider::video_model::VideoModel;
 use aimux_provider_utils::{FetchFunction, Resolvable};
 use aimux_providers::PresetSettings;
 use dim_agent_aimux::MediaTransport;
