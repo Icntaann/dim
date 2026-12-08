@@ -71,6 +71,9 @@ mod admission;
 #[path = "storage_flow/v60_content_addressing.rs"]
 mod v60_content_addressing;
 
+#[path = "storage_flow/content_compression.rs"]
+mod content_compression;
+
 const INTERPRETER: &str = "dim/context-projection/v4";
 fn snapshot(sequence: u64, checkpoint: &ProjectionCheckpoint) -> RecoverySnapshot {
     let mut snapshot = RecoverySnapshot {
