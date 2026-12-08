@@ -1,6 +1,6 @@
 //! #2404: large `timeline_content` rows stored with a per-row body encoding.
 //! These flows pin the format: which rows compress, that every reader decodes
-//! them, the v61 in-place upgrade with mixed old and new rows, export, backup,
+//! them, the v62 in-place upgrade with mixed old and new rows, export, backup,
 //! and the failure paths that must refuse a damaged row without reclaiming it.
 
 use super::*;

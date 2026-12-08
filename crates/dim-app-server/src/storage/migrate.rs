@@ -1,8 +1,8 @@
 //! Offline write-new-database migration for native SQLite stores (Model 2,
-//! format v62) and in-place Model 1 steps layered on it.
+//! format v62, and the Model 1 steps that follow it) and its in-place path.
 //!
 //! Migrates any recognized pre-v62 (`v13..=v61`) store to `FORMAT` (v63) by
-//! building a fresh v62 database in a sibling staging file, verifying schema,
+//! building a fresh database in a sibling staging file, verifying schema,
 //! integrity, foreign keys, content reachability, row counts, and binary ID
 //! decode round-trips, backing up the source store (and its `-wal` if present),
 //! and atomically swapping the verified database into place. The source
@@ -197,7 +197,7 @@ fn finish_cutover(
     let commit_file = commit_path(path);
 
     // Clear stale source WAL/SHM before installing or opening the new database so
-    // SQLite can never replay old-format WAL frames onto the installed v62 store.
+    // SQLite can never replay old-format WAL frames onto the installed store.
     remove_sidecars(path)?;
     if let Some(fault) = fault {
         fault("after_remove_wal")?;
@@ -564,8 +564,9 @@ fn table_count(connection: &Connection, table: &str) -> Result<u64> {
     u64::try_from(count).map_err(error)
 }
 
-/// Migrates a native SQLite store offline to `FORMAT` (v62) via write-new-database
-/// staging, full verification, backup, and atomic swap. Idempotent if already v62.
+/// Migrates a native SQLite store offline to `FORMAT` via write-new-database
+/// staging for older stores, or by the same in-place step from `MODEL2_FORMAT`;
+/// full verification, backup, and atomic swap. Idempotent if already current.
 pub fn migrate_store(path: PathBuf) -> Result<MigratedStore> {
     migrate_store_inner(path, None)
 }
