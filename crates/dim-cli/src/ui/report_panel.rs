@@ -227,9 +227,6 @@ impl Panel {
         parts.join(", ")
     }
 
-    /// A plan preview is present, or a generation is in flight on the plan
-    /// that was just taken: the email row stays put so a repeated Enter
-    /// cannot land on Cancel and discard the generation.
     fn has_plan_preview(&self) -> bool {
         self.plan.is_some() || self.busy == Some(Busy::Generate)
     }

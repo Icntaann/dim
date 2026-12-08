@@ -393,9 +393,6 @@ async fn a_hello_with_features_falls_back_once_for_an_older_daemon() {
     server.await.unwrap();
 }
 
-/// The local frame check is what a management request over 16 MiB meets: the
-/// request at the limit goes out, and the one byte over it fails with
-/// `RequestTooLarge` without reaching the socket.
 #[tokio::test]
 async fn a_request_at_the_frame_limit_is_sent_and_one_byte_over_is_refused_locally() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
