@@ -1607,6 +1607,7 @@ async fn a_suggestion_request_after_a_search_turn_declares_no_search_tool() {
 
 #[tokio::test]
 async fn a_request_started_while_polling_the_stream_is_recorded_once() {
+    use aimux_provider::language_model_message::LanguageModelMessage;
     use aimux_provider::options::CallOptions;
     use aimux_provider_utils::observe_leaf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1633,7 +1634,11 @@ async fn a_request_started_while_polling_the_stream_is_recorded_once() {
     crate::recording::set_request_recording(Some(&directory)).unwrap();
     let capture =
         crate::recording::capture("lazy-call".into(), false).expect("recording is enabled");
-    capture.input(&CallOptions::new(vec![]), "recording.test", "test-model");
+    capture.input(
+        &CallOptions::new(vec![LanguageModelMessage::user_text("recorded")]),
+        "recording.test",
+        "test-model",
+    );
     let mut pending = capture.pending();
     let calls = Arc::new(AtomicUsize::new(0));
     let fetch: FetchFunction = Arc::new(CountingFetch {
