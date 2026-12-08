@@ -6,6 +6,105 @@ use dim_agent_runtime::{
 use serde_json::{Value, json};
 use std::num::NonZeroU64;
 
+/// Frozen v60 JSON decouples this query check from the current writer.
+#[tokio::test]
+async fn frozen_query_rows_keep_branch_order_and_the_legacy_output_default() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    let parent = vec![
+        record(
+            1,
+            EventKind::Extension(
+                ExtensionEvent::new("property", "value", json!({"label":"parent"})).unwrap(),
+            ),
+        ),
+        record(
+            2,
+            EventKind::BranchCreate(BranchCreateData {
+                at: BranchCreateAt::Sequence { sequence: 1 },
+                source: BranchSource::Host {
+                    operation_id: "make-child".into(),
+                },
+                branch: "child".into(),
+                prompt: "child".into(),
+                title: None,
+            }),
+        ),
+    ];
+    let child = vec![
+        text_with_id(1, "left", "child-1"),
+        text_with_id(2, "right", "child-2"),
+    ];
+    for (branch, records) in [("main", parent), ("child", child)] {
+        append(&store, key("properties", branch), records.clone())
+            .await
+            .unwrap();
+        memory
+            .append(
+                key("properties", branch),
+                records,
+                Box::new(|reply| reply.unwrap()),
+            )
+            .unwrap();
+    }
+    let physical = Connection::open(&database.0).unwrap();
+    for (branch, body) in [
+        (
+            "main",
+            r#"{"encoding":"event","record":{"event":{"id":"event-1","sequence":1,"create_at":1001,"tags":["stored"],"type":"property","name":"value","data":{"label":"parent"}},"trace":null,"refs":null,"batch_end":1}}"#,
+        ),
+        (
+            "child",
+            r#"{"turn_id":"turn","request_id":"request","started_at":1001,"records":[
+          {"event":{"id":"child-1","sequence":1,"create_at":1001,"tags":["stored"],"type":"step","name":"text","data":{"delta":"left"}},"refs":null,"batch_end":1},
+          {"event":{"id":"child-2","sequence":2,"create_at":1002,"tags":["stored"],"type":"step","name":"text","data":{"delta":"right"}},"refs":null,"batch_end":2}],"encoding":"output"}"#,
+        ),
+    ] {
+        assert_eq!(physical.execute("UPDATE timeline_events SET body=?1 WHERE session_id='properties' AND branch_id=?2 AND sequence=1", params![body, branch]).unwrap(), 1);
+    }
+    let mut chain = scope(2);
+    chain.key.branch_id = "child".into();
+    chain.segments[0].through = 1;
+    chain.segments.push(TimelineReadSegment {
+        branch_id: "child".into(),
+        from: 1,
+        through: 2,
+        stored_through: 2,
+        tail: vec![],
+    });
+    let mut query = fields(&["position", "data"]);
+    query.order_by = vec![QueryOrder {
+        key: QueryOrderKey::Position,
+        direction: TimelineQueryDirection::Descending,
+    }];
+    parity(&store, &memory, &chain, &query).await;
+    query.select = QuerySelect::Events;
+    parity(&store, &memory, &chain, &query).await;
+
+    // The old exact-position query accepted an output envelope without its tag.
+    assert_eq!(physical.execute("UPDATE timeline_events SET body=json_remove(body,'$.encoding') WHERE session_id='properties' AND branch_id='child' AND sequence=1", []).unwrap(), 1);
+    chain.segments.remove(0);
+    query.order_by.clear();
+    query.filter = Some(QueryFilter::In {
+        value: QueryOperand::Field {
+            path: "position.sequence".into(),
+        },
+        values: vec![json!(1), json!(2)],
+    });
+    parity(&store, &memory, &chain, &query).await;
+    drop(physical);
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn position_projection_returns_inline_and_packed_coordinates_without_a_second_body_query() {
     let database = Database::new();
@@ -97,6 +196,138 @@ async fn position_projection_returns_inline_and_packed_coordinates_without_a_sec
             .iter()
             .all(|statement| statement.stage != "selection")
     );
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn packed_output_query_reads_each_physical_row_once_and_restores_its_fields() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    let mut records = Vec::new();
+    for sequence in 1..=60u64 {
+        let mut item = text(
+            sequence,
+            &format!("chunk-{sequence:02}-{} ", "a".repeat(80)),
+        );
+        Arc::make_mut(&mut item.event).create_at = 1_000;
+        if sequence == 7 {
+            item.trace = Some(TimelineTrace {
+                event_id: item.event.id.clone(),
+                original: EventDraft::new(EventKind::Text(DeltaData {
+                    turn_id: "turn".into(),
+                    request_id: "request".into(),
+                    delta: "before".into(),
+                })),
+                steps: vec![TraceStep {
+                    handler: "transform".into(),
+                    result: Some(EventDraft::new(item.event.kind.clone())),
+                }],
+            });
+        }
+        records.push(item);
+    }
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|result| result.unwrap()),
+        )
+        .unwrap();
+    let positions = (1..=60).map(|sequence| json!(sequence)).collect::<Vec<_>>();
+    let selected_events_rows = |store: &SqliteTimelineStore| {
+        let statistics = store.take_query_statistics();
+        let rows = statistics
+            .iter()
+            .filter(|statement| statement.stage == "selected_events")
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1, "one event read per query: {statistics:?}");
+        rows[0].rows
+    };
+    let physical = Connection::open(&database.0).unwrap();
+    let covering = |sequence: u64| {
+        physical
+            .query_row(
+                "SELECT count(*) FROM timeline_events WHERE session_id='properties' \
+                 AND branch_id='main' AND sequence<=?1 AND last_sequence>=1",
+                params![sequence as i64],
+                |row| row.get::<_, i64>(0).map(|count| count as usize),
+            )
+            .unwrap()
+    };
+
+    let mut events_query = fields(&[]);
+    events_query.select = QuerySelect::Events;
+    events_query.filter = Some(QueryFilter::In {
+        value: QueryOperand::Field {
+            path: "position.sequence".into(),
+        },
+        values: positions.clone(),
+    });
+    store.record_query_statistics();
+    let actual = store
+        .query(&scope(60), &events_query, Some(&page(20)))
+        .await
+        .unwrap();
+    let expected = memory
+        .query(&scope(60), &events_query, Some(&page(20)))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&actual).unwrap(),
+        serde_json::to_value(&expected).unwrap()
+    );
+    assert_eq!(
+        selected_events_rows(&store),
+        covering(20),
+        "one row fetch covers each packed row in the page"
+    );
+
+    let mut data_query = fields(&["position.sequence", "data"]);
+    data_query.filter = Some(QueryFilter::In {
+        value: QueryOperand::Field {
+            path: "position.sequence".into(),
+        },
+        values: positions,
+    });
+    data_query.order_by = vec![QueryOrder {
+        key: QueryOrderKey::Position,
+        direction: TimelineQueryDirection::Descending,
+    }];
+    store.record_query_statistics();
+    let actual = store
+        .query(&scope(60), &data_query, Some(&page(60)))
+        .await
+        .unwrap();
+    let expected = memory
+        .query(&scope(60), &data_query, Some(&page(60)))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&actual).unwrap(),
+        serde_json::to_value(&expected).unwrap()
+    );
+    assert_eq!(
+        selected_events_rows(&store),
+        covering(60),
+        "one row fetch covers every selected packed position"
+    );
+    assert!(
+        covering(60) < 60,
+        "the fixture must pack several records per row"
+    );
+    drop(physical);
     store.close().await.unwrap();
     db.close().await.unwrap();
 }
