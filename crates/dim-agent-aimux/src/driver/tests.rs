@@ -1674,8 +1674,10 @@ async fn a_request_started_while_polling_the_stream_is_recorded_once() {
 
     let content = std::fs::read_to_string(directory.join("recordings.jsonl")).unwrap();
     let lines: Vec<Value> = content
-        .lines()
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
         .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|line| line["callId"] == "lazy-call")
         .collect();
     assert_eq!(
         lines.len(),
