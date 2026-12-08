@@ -1974,7 +1974,7 @@ impl QueryBody<'_> {
             QueryEncoding::Output => self.records.get(offset).copied(),
         }
         .ok_or_else(|| error("selected event is missing from its stored interval"))?;
-        let mut wire: WireEvent<serde::de::IgnoredAny> =
+        let mut wire: WireEvent<Value, serde::de::IgnoredAny> =
             serde_json::from_str(record.get()).map_err(error)?;
         if let QueryEncoding::Output = self.encoding {
             let (Some(turn), Some(request)) = (&self.turn_id, &self.request_id) else {

@@ -358,9 +358,9 @@ impl WireEvent {
     }
 }
 
-impl<E, T> WireEvent<E, T> {
+impl<E> WireEvent<E, WireTrace> {
     pub(super) fn array_references(&self) -> impl Iterator<Item = &arrays::Reference> {
-        self.parts().filter_map(|(_, _, changes, _)| changes)
+        self.reference_parts().filter_map(|(_, changes, _)| changes)
     }
     /// The list a stored request row references, `None` for a v16 row.
     pub(super) fn list(&self) -> Result<Option<&ListReferences>> {
@@ -373,16 +373,47 @@ impl<E, T> WireEvent<E, T> {
     /// The content rows this event and its before trace reference directly,
     /// paired with each edge's expected `timeline_content.kind`.
     pub(super) fn references(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        self.parts().flat_map(|(_, refs, _, response_output)| {
-            refs.into_iter()
-                .flat_map(Refs::hashes)
-                .chain(response_output.map(|hash| ("response-output", hash)))
-        })
+        self.reference_parts()
+            .flat_map(|(refs, _, response_output)| {
+                refs.into_iter()
+                    .flat_map(Refs::hashes)
+                    .chain(response_output.map(|hash| ("response-output", hash)))
+            })
     }
 
+    fn reference_parts(
+        &self,
+    ) -> impl Iterator<Item = (Option<&Refs>, Option<&arrays::Reference>, Option<&str>)> {
+        let drafts = self.trace.iter().flat_map(|trace| {
+            std::iter::once(&trace.original)
+                .chain(trace.steps.iter().filter_map(|step| step.result.as_ref()))
+        });
+        std::iter::once((
+            self.refs.as_ref(),
+            self.changes.as_ref(),
+            self.response_output.as_deref(),
+        ))
+        .chain(drafts.map(|draft| {
+            (
+                draft.refs.as_ref(),
+                draft.changes.as_ref(),
+                draft.response_output.as_deref(),
+            )
+        }))
+    }
+}
+
+impl WireEvent {
     fn parts(
         &self,
-    ) -> impl Iterator<Item = (&E, Option<&Refs>, Option<&arrays::Reference>, Option<&str>)> {
+    ) -> impl Iterator<
+        Item = (
+            &Value,
+            Option<&Refs>,
+            Option<&arrays::Reference>,
+            Option<&str>,
+        ),
+    > {
         let drafts = self.trace.iter().flat_map(|trace| {
             std::iter::once(&trace.original)
                 .chain(trace.steps.iter().filter_map(|step| step.result.as_ref()))
