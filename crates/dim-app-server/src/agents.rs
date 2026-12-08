@@ -1322,6 +1322,9 @@ impl AgentIndex {
                 continue;
             };
             summary.attention = Some(SessionAttention::read(&session));
+            if let Ok(directory) = crate::session_tree::directory(&session) {
+                summary.branches = Some(crate::protocol::BranchSummary::from_directory(&directory));
+            }
             match default_line(&session).and_then(|default| {
                 self.line(&summary.session.session_id, &default)
                     .and_then(|line| line.context().state())

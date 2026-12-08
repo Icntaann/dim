@@ -2060,12 +2060,22 @@ async fn attach_replies_the_record_the_listing_shows_for_that_session() {
         assert_eq!(entry["pendingApprovalCount"], 0);
         assert_eq!(entry["pendingQuestionCount"], 0);
         assert!(entry.get("lastAttentionAt").is_none());
+        assert_eq!(
+            entry["branches"],
+            json!({
+                "defaultBranchId": "main",
+                "branchCount": 1,
+                "openBranchCount": 1,
+                "hasBranches": false
+            })
+        );
         for field in [
             "preview",
             "updatedAt",
             "closed",
             "pendingApprovalCount",
             "pendingQuestionCount",
+            "branches",
         ] {
             entry.as_object_mut().unwrap().remove(field);
         }
