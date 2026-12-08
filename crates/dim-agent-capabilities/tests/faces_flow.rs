@@ -5,7 +5,7 @@ use dim_agent_capabilities::{
     host::*,
     input_queue::{InputQueue, PendingRequest},
     permission::Permission,
-    wait::{Wait, WaitResult},
+    wait::{Wait, WaitCallError, WaitCallRequest, WaitResult},
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::*;
@@ -70,7 +70,7 @@ async fn fixture(tools: Arc<dyn ToolDriver>) -> Fixture {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
-        .session_value(Arc::new(ToolHost(tools)))
+        .session_value(Arc::new(ToolHost::new(tools)))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -409,13 +409,19 @@ async fn wait_returns_the_typed_result() {
         .line("main")
         .and_then(|owner| owner.service::<Wait>())
         .unwrap();
-    let typed = wait.wait(None, 1, never_cancelled()).await.unwrap();
+    let typed = wait
+        .wait(WaitCallRequest {
+            task_id: None,
+            timeout_ms: 1,
+        })
+        .await
+        .unwrap();
     let wire = call(
         &branch_ctx,
         branch_instance,
         "wait",
         "wait",
-        vec![json!(null).into(), json!(1).into(), never()],
+        vec![json!({"timeoutMs": 1}).into()],
     )
     .await;
     let WaitResult::Timeout { .. } = typed else {
@@ -427,38 +433,77 @@ async fn wait_returns_the_typed_result() {
         "both callers read the same end"
     );
     assert!(wire["waitedMs"].is_number(), "{wire}");
-    let cancelled =
-        BridgeValue::callback(|_| Ok(BridgeValue::future(async { Ok(json!(null).into()) })));
-    let interrupted = call(
-        &branch_ctx,
-        branch_instance,
-        "wait",
-        "wait",
-        vec![json!(null).into(), json!(300_000).into(), cancelled],
+    let dispatch = branch_ctx
+        .get_at::<dyn HostDispatch>(&host_key("wait").instance(branch_instance))
+        .expect("wait is a face in the branch instance");
+    let mut subscribed = dim_agent_capabilities::wait::subscribe(&wait);
+    let mut wire_pending = Box::pin(settle(
+        dispatch
+            .invoke(
+                "wait",
+                BridgeValue::List(vec![json!({"timeoutMs": 300_000}).into()]),
+            )
+            .unwrap(),
+    ));
+    tokio::select! {
+        result = &mut wire_pending => panic!("pending wire wait ended early: {result:?}"),
+        _ = subscribed.subscribed() => {},
+    }
+    let duplicate = settle(
+        dispatch
+            .invoke(
+                "wait",
+                BridgeValue::List(vec![json!({"timeoutMs": 1}).into()]),
+            )
+            .unwrap(),
     )
-    .await;
-    assert_eq!(interrupted["reason"], "interrupted");
-    assert!(
-        matches!(
-            wait.wait(None, 1, never_cancelled()).await.unwrap(),
-            WaitResult::Timeout { .. }
-        ),
-        "wire cancellation must release the single-wait slot"
-    );
-    let mut pending = Box::pin(wait.wait(None, 300_000, never_cancelled()));
+    .await
+    .expect_err("the pending wire wait owns the slot");
+    assert_eq!(duplicate.code(), Some("AlreadyWaiting"));
+    drop(wire_pending);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match wait
+            .wait(WaitCallRequest {
+                task_id: None,
+                timeout_ms: 1,
+            })
+            .await
+        {
+            Ok(WaitResult::Timeout { .. }) => break,
+            Err(WaitCallError::AlreadyWaiting) if tokio::time::Instant::now() < deadline => {
+                tokio::task::yield_now().await;
+            }
+            other => panic!("dropping the wire call must release the single-wait slot: {other:?}"),
+        }
+    }
+    let mut pending = Box::pin(wait.wait(WaitCallRequest {
+        task_id: None,
+        timeout_ms: 300_000,
+    }));
     std::future::poll_fn(|cx| {
         assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
         std::task::Poll::Ready(())
     })
     .await;
-    assert!(
-        wait.wait(None, 1, never_cancelled()).await.is_err(),
+    assert_eq!(
+        wait.wait(WaitCallRequest {
+            task_id: None,
+            timeout_ms: 1,
+        })
+        .await,
+        Err(WaitCallError::AlreadyWaiting),
         "the pending native call must own the slot"
     );
     drop(pending);
     assert!(
         matches!(
-            wait.wait(None, 1, never_cancelled()).await.unwrap(),
+            wait.wait(WaitCallRequest {
+                task_id: None,
+                timeout_ms: 1,
+            })
+            .await
+            .unwrap(),
             WaitResult::Timeout { .. }
         ),
         "dropping the native call must release the single-wait slot"
@@ -531,13 +576,53 @@ async fn a_line_takes_input_only_while_its_head_stands() {
 
 #[tokio::test]
 async fn tool_host_executes_as_the_typed_port_does() {
-    let tools = Arc::new(MockTools);
+    struct FaceTools;
+    impl ToolDriver for FaceTools {
+        fn definitions(&self) -> Vec<ToolDefinition> {
+            MockTools.definitions()
+        }
+        fn resolve_write(
+            &self,
+            mut call: ToolCall,
+            cancel: CancellationToken,
+        ) -> HostFuture<'_, ToolCall> {
+            Box::pin(async move {
+                if call.name == "hold" {
+                    cancel.cancelled().await;
+                    return Err(HostError::Cancelled("resolve cancelled".into()));
+                }
+                call.input.insert("resolved".into(), json!(true));
+                Ok(call)
+            })
+        }
+        fn concurrency(
+            &self,
+            call: &ToolCall,
+        ) -> dim_agent_capabilities::tool_registry::ToolConcurrency {
+            if call.name == "echo" {
+                dim_agent_capabilities::tool_registry::ToolConcurrency::Concurrent
+            } else {
+                dim_agent_capabilities::tool_registry::ToolConcurrency::Exclusive
+            }
+        }
+        fn execute(
+            &self,
+            call: ToolCall,
+            context: ToolExecutionContext,
+            cancel: CancellationToken,
+        ) -> HostFuture<'_, ToolResult> {
+            MockTools.execute(call, context, cancel)
+        }
+    }
+
+    let tools = Arc::new(FaceTools);
     let Fixture {
         host,
         session_ctx,
         session_instance,
         ..
     } = fixture(tools.clone()).await;
+    let typed_host = ToolHost::new(tools);
     let call_data = ToolCall {
         id: "call-1".into(),
         name: "echo".into(),
@@ -548,7 +633,8 @@ async fn tool_host_executes_as_the_typed_port_does() {
         request_id: "request-1".into(),
         branch_id: "main".into(),
     };
-    let typed = ToolHost(tools)
+
+    let typed = typed_host
         .execute(call_data.clone(), context.clone(), never_cancelled())
         .await
         .unwrap();
@@ -561,5 +647,73 @@ async fn tool_host_executes_as_the_typed_port_does() {
     )
     .await;
     assert_eq!(serde_json::to_value(&typed).unwrap(), wire);
+
+    let typed_declarations = typed_host.declarations();
+    let wire_declarations = call(
+        &session_ctx,
+        session_instance,
+        "toolHost",
+        "declarations",
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        serde_json::to_value(&typed_declarations).unwrap(),
+        wire_declarations
+    );
+
+    let typed_resolved = typed_host
+        .resolve_write(call_data.clone(), never_cancelled())
+        .await
+        .unwrap();
+    let wire_resolved = call(
+        &session_ctx,
+        session_instance,
+        "toolHost",
+        "resolveWrite",
+        vec![json!(&call_data).into(), never()],
+    )
+    .await;
+    assert_eq!(
+        serde_json::to_value(&typed_resolved).unwrap(),
+        wire_resolved
+    );
+    assert_eq!(wire_resolved["input"]["resolved"], json!(true));
+
+    let hold_call = ToolCall {
+        id: "call-hold".into(),
+        name: "hold".into(),
+        input: serde_json::Map::new(),
+    };
+    let cancelled =
+        BridgeValue::callback(|_| Ok(BridgeValue::future(async { Ok(json!(null).into()) })));
+    let dispatch = session_ctx
+        .get_at::<dyn HostDispatch>(&host_key("toolHost").instance(session_instance))
+        .expect("toolHost is a face in the Session instance");
+    let wire_cancelled = settle(
+        dispatch
+            .invoke(
+                "resolveWrite",
+                BridgeValue::List(vec![json!(&hold_call).into(), cancelled]),
+            )
+            .unwrap(),
+    )
+    .await
+    .expect_err("resolveWrite respects caller cancellation");
+    assert_eq!(wire_cancelled.code(), Some("Cancelled"));
+
+    for sample in [call_data, hold_call] {
+        let typed_order = typed_host.ordering(sample.clone());
+        let wire_order = call(
+            &session_ctx,
+            session_instance,
+            "toolHost",
+            "ordering",
+            vec![json!(&sample).into()],
+        )
+        .await;
+        assert_eq!(serde_json::to_value(typed_order).unwrap(), wire_order);
+    }
+
     host.close().await.unwrap();
 }

@@ -4515,7 +4515,7 @@ pub(crate) mod shell {
     }
 
     impl HostPlatform {
-        pub(crate) async fn start_shell(
+        pub(super) async fn start_shell(
             &self,
             id: &str,
             cwd: &Path,

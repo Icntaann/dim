@@ -33,7 +33,8 @@ pub fn tool_provider_changes(session: InstanceId) -> String {
     format!("dim/tools/{session}/provider-changed")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ToolConcurrency {
     Concurrent,
     Exclusive,
@@ -816,10 +817,11 @@ pub fn valid_tool_name(name: &str) -> bool {
 struct HostTool(Arc<ToolHost>);
 impl ToolHandler for HostTool {
     fn resolve_write(&self, call: ToolCall, cancel: CancellationToken) -> HostFuture<'_, ToolCall> {
-        self.0.0.resolve_write(call, cancel)
+        let cancelled = crate::host::cancelled_on(&cancel);
+        Box::pin(async move { self.0.resolve_write(call, cancelled).await })
     }
     fn concurrency(&self, call: &ToolCall) -> ToolConcurrency {
-        self.0.0.concurrency(call)
+        self.0.ordering(call.clone())
     }
     fn execute(
         &self,
@@ -827,7 +829,9 @@ impl ToolHandler for HostTool {
         context: ToolExecutionContext,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
-        self.0.0.execute(call, context, cancel)
+        let host = self.0.clone();
+        let cancelled = crate::host::cancelled_on(&cancel);
+        Box::pin(async move { host.execute(call, context, cancelled).await })
     }
 }
 
@@ -1034,8 +1038,7 @@ impl DynPlugin for ToolRegistryPlugin {
             let identity = ctx.require_at(&self.identity)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let host_tools = host
-                .0
-                .definitions()
+                .declarations()
                 .into_iter()
                 .map(|definition| {
                     Arc::new(ToolContribution {

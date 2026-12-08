@@ -48,6 +48,10 @@ test('packed plugin service types compile the fixtures and enforce the public ca
       .replace("'./part-row.ts'", "'./part-row.mjs'"));
     return file;
   });
+  const waitToolHostFixture = path.join(directory, 'wait-tool-host.mts');
+  writeFileSync(waitToolHostFixture, readFileSync(path.join(root, 'runtime/fixtures/wait-tool-host.ts'), 'utf8')
+    .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'")
+    .replace("'./part-row.ts'", "'./part-row.mjs'"));
   const routed = path.join(directory, 'branch-calls.mts');
   writeFileSync(routed, readFileSync(path.join(root, 'runtime/fixtures/branch-calls.ts'), 'utf8')
     .replaceAll("'../../npm/branch-services.js'", "'dimcode/branch-services.js'")
@@ -417,6 +421,27 @@ void lineTitle;
 const active: boolean = await branch.branchLifecycle.activated();
 const closing: Promise<void> = branch.branchLifecycle.closing();
 const identity: { sessionId: string; branchId: string } = await branch.timelineContext.identity();
+const waited = await branch.wait.wait({ timeoutMs: 1000 });
+const waitReason: 'notification' | 'user_steer' | 'already_notified' | 'timeout' | 'interrupted' = waited.reason;
+const routedWait = await branch.sessionScope.lineCall({
+  lineId: 'main', service: 'wait', method: 'wait', args: [{ taskId: 'task-1', timeoutMs: 1000 }],
+});
+const hostDecls = await branch.toolHost.declarations();
+const hostOrder: 'concurrent' | 'exclusive' = await branch.toolHost.ordering({ id: 'c1', name: 'read', input: {} });
+const resolvedWrite = await branch.toolHost.resolveWrite({ id: 'c1', name: 'write', input: {} }, cancelled);
+const routedHostDecls = await branch.sessionScope.call({ service: 'toolHost', method: 'declarations', args: [] });
+const routedHostOrder: 'concurrent' | 'exclusive' = await branch.sessionScope.call({
+  service: 'toolHost', method: 'ordering', args: [{ id: 'c1', name: 'read', input: {} }],
+});
+void [waitReason, routedWait, hostDecls, hostOrder, resolvedWrite, routedHostDecls, routedHostOrder];
+// @ts-expect-error wait.waitFor was retired in favor of wait.wait({ taskId?, timeoutMs }).
+void branch.wait.waitFor({ timeoutMs: 1000 });
+// @ts-expect-error wait.wait takes a single request object, not positional arguments with a cancellation callback.
+void branch.wait.wait(null, 1000, cancelled);
+// @ts-expect-error toolHost.resolveWrite carries a cancellation callback and is not routable.
+void branch.sessionScope.call({ service: 'toolHost', method: 'resolveWrite', args: [{ id: 'c1', name: 'write', input: {} }] });
+// @ts-expect-error toolHost.execute carries a cancellation callback and is not routable.
+void branch.sessionScope.call({ service: 'toolHost', method: 'execute', args: [{ id: 'c1', name: 'read', input: {} }, { turnId: 't', requestId: 'r', branchId: 'main' }] });
 declare const failed: AgentErrorThrown;
 const code: string = failed.code;
 void own; void parentCut; void active; void closing; void identity; void code;
@@ -463,7 +488,7 @@ void panel;
   assert.equal(declarations.status, 0, declarations.stdout + declarations.stderr);
   const checked = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
-    sdkContract, extensionEvents, ...promptFixtures, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, uiFixture], { encoding: 'utf8' });
+    sdkContract, extensionEvents, ...promptFixtures, waitToolHostFixture, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, uiFixture], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr);
 });
 
