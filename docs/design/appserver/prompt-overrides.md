@@ -36,16 +36,16 @@ adopted.
 ```text
                        App Server process row: PromptSettings
                          registers Settings source "prompts"
-                         provides three ports from the same document
+                         provides one `promptSettings` data face
                                         |
-             +--------------------------+--------------------------+
-             |                          |                          |
-  BasePromptSettingsHost   SkillsInstructionsSettingsHost   SummaryPromptSettingsHost
-             |                          |                          |
-     PromptSources part            Skills part          ProductSummaryStrategy part
-        (dim/base)             (dim/skills/instructions)      (summary prompt)
-             \                          |                          /
-              read once while the Session part applies
+                    +-------------------+-------------------+
+                    |                   |                   |
+                  base()              skills()           summary()
+                    |                   |                   |
+            PromptSources part     Skills part   ProductSummaryStrategy part
+               (dim/base)     (dim/skills/instructions)  (summary prompt)
+                    \                   |                   /
+                     read once while the Session part applies
 ```
 
 ## 2. The document
@@ -78,19 +78,21 @@ project source starts disabled ([ADR 003](../../adr/003-approval-scope.md)).
 The product home uses native storage, so the document lives in SQLite and the settings methods
 are its normal surface; in the file-backed profile it is `prompts.json` under the home.
 
-## 3. Host ports and precedence
+## 3. Host face and precedence
 
-Each owner declares its own port, so a capability depends only on its own text:
+All three capabilities depend optionally on the single process data face `promptSettings`
+(`dim_agent_capabilities::prompt_settings::PromptSettings`) and call only their own method:
 
-| Owner | Port | Reads |
-| --- | --- | --- |
-| PromptSources | `BasePromptSettingsHost` | `base` |
-| Skills | `SkillsInstructionsSettingsHost` | `skills` |
-| ContextCompaction | `SummaryPromptSettingsHost` | `summary` |
+| Owner | Service | Method | Reads |
+| --- | --- | --- | --- |
+| PromptSources | `promptSettings` | `base` | `base` |
+| Skills | `promptSettings` | `skills` | `skills` |
+| ContextCompaction | `promptSettings` | `summary` | `summary` |
 
-- The port is optional (`Option<Key<…>>`): an assembly that does not register the name, such as
-  the capability tests or a host without Settings, injects nothing and keeps its built-in text.
-- The factory configuration outranks the port. The product profile sets none, so the user
+- The dependency is optional (`Option<Key<PromptSettings>>`): an assembly that does not register
+  the name, such as the capability tests or a host without Settings, injects nothing and keeps its
+  built-in text.
+- The factory configuration outranks the face. The product profile sets none, so the user
   setting is in force; an evaluation passing a candidate keeps the candidate, whatever the
   user's home holds.
 - A read failure is logged with the source name and never carries the document's content; the
@@ -100,24 +102,23 @@ Each owner declares its own port, so a capability depends only on its own text:
 
 ### 3.1 Data operations
 
-The same three read ports are available to plugins of any language:
+The `promptSettings` data face is available to plugins of any language:
 
-| Service | Async operation | Request | Reply |
+| Service | Async operation | Arguments | Reply |
 | --- | --- | --- | --- |
-| `basePromptSettingsHost` | `base` | `{}` | string or `null` |
-| `skillsInstructionsSettingsHost` | `instructions` | `{}` | string or `null` |
-| `summaryPromptSettingsHost` | `systemPrompt` | `{}` | string or `null` |
+| `promptSettings` | `base` | `cancelled` | `PromptText` (`{text: string \| null}`) |
+| `promptSettings` | `summary` | `cancelled` | `PromptText` (`{text: string \| null}`) |
+| `promptSettings` | `skills` | `cancelled` | `PromptText` (`{text: string \| null}`) |
 
-Each reply is that port's existing override text; `null` means no user override.
-The ports read through the same PromptSettings owner and source. They add no cache,
-extra source read, configuration field or change to the precedence above.
+Each reply is `{text}` holding that field's override text, or `{text: null}` when no user
+override is set. All three operations read through the same `PromptSettings` owner and `prompts`
+source. They add no cache, extra source read, configuration field or change to the precedence
+above.
 
-Errors are `{code, message}`. The product owner reports `failed` for a settings read
-error, including a settings read ended by cancellation, retaining its existing error
-text. Malformed wire requests are `invalid_request`. Dropping a wire call cancels
-its read token and abandons its reply; this does not introduce a new product error
-code. Native callers retain their existing cancellation token and error behavior;
-a failed port read does not change the source.
+Errors are `{code, message}` (`PromptSettingsError`): `failed` for a settings read error and
+`cancelled` when the call is cancelled. Dropping a wire call or resolving `cancelled` cancels the
+read and leaves the source unchanged. Native Rust callers invoke the exact same `PromptSettings`
+methods in process.
 
 ## 4. Client entry
 
@@ -192,7 +193,7 @@ Rules: [design rules](../../architecture/rust-agent/principles.md) §1 and §4, 
 | §1 Plugins and capabilities bounded | Each text stays in its owner; the App Server owns only the Settings document and the ports |
 | §4 rule 4 No business meaning in core | No core type gains a prompt text; the ports are capability-level contracts |
 | §4 rule 6 Context from consumed events | The text reaches the model through the existing adopted prompt sources; no new context path |
-| §4 rule 7 Public events and services | No new event, client method or Timeline fact; the existing Settings methods and three optional process services are used |
+| §4 rule 7 Public events and services | No new event, client method or Timeline fact; the existing Settings methods and the optional `promptSettings` process service are used |
 | §4 rule 8 Infrastructure unchanged | No change to Timeline, Dispatcher, rutis or the assembly mechanism |
 | ADR 002 D1 Scope | The document and ports live at the process scope where the shared configuration is; the texts live in their Session parts |
 | ADR 002 D4 Configuration | Business configuration stays with its owner; the document is the App Server's source, as `execution` and `prompt-suggestion` are |
@@ -202,24 +203,20 @@ Rules: [design rules](../../architecture/rust-agent/principles.md) §1 and §4, 
 
 ## 7. Binding appendix
 
+In `dim_agent_capabilities::prompt_settings`:
+
 ```rust
-pub trait BasePromptSettings: Send + Sync + 'static {
-    fn base(&self, cancel: CancellationToken) -> HostFuture<'_, Option<Arc<str>>>;
+pub trait PromptSettingsRead: Send + Sync + 'static {
+    fn base(&self, cancel: CancellationToken) -> HostFuture<'_, Option<String>>;
+    fn summary(&self, cancel: CancellationToken) -> HostFuture<'_, Option<String>>;
+    fn skills(&self, cancel: CancellationToken) -> HostFuture<'_, Option<String>>;
 }
-pub struct BasePromptSettingsHost(pub Arc<dyn BasePromptSettings>);
 
-pub trait SkillsInstructionsSettings: Send + Sync + 'static {
-    fn instructions(&self, cancel: CancellationToken) -> HostFuture<'_, Option<Arc<str>>>;
-}
-pub struct SkillsInstructionsSettingsHost(pub Arc<dyn SkillsInstructionsSettings>);
-
-pub trait SummaryPromptSettings: Send + Sync + 'static {
-    fn system_prompt(&self, cancel: CancellationToken) -> HostFuture<'_, Option<Arc<str>>>;
-}
-pub struct SummaryPromptSettingsHost(pub Arc<dyn SummaryPromptSettings>);
+pub struct PromptSettings(Arc<dyn PromptSettingsRead>);
 ```
 
-The App Server row registers the `prompts` declaration and provides the three hosts from one
-`PromptDocument`; each host reads only its field. Each binding is provided at its Rust type key and
-`host_key` for its service name. Its dispatcher calls the same owner method; native
-callers invoke that method directly without JSON conversion.
+`#[rutis::service(name = "promptSettings")]` on `PromptSettings` exposes `base`, `summary` and
+`skills`, each accepting a cancellation callback and returning
+`Result<PromptText, PromptSettingsError>`. The App Server row registers the `prompts` declaration
+and provides `PromptSettings` once at its shared process key; native Rust consumers and cross-language
+callers invoke the same methods on `PromptSettings`.

@@ -52,7 +52,7 @@ A candidate is installed through the shipped assembly — the same plugin, const
 
 ### 2.1 The product's user override
 
-The product profile sets no factory text, so the App Server may supply the operator's `base` from its user settings ([prompt overrides](../appserver/prompt-overrides.md)). The port is `BasePromptSettingsHost`, optional and read while the Session's sources are assembled: the factory `base` outranks it, a read failure keeps the built-in text, and the value applies to Sessions loaded after the change. The port replaces one field; the shell and file-encoding guidance stay factory-only, because their shape is per shell edition and platform.
+The product profile sets no factory text, so the App Server may supply the operator's `base` from its user settings ([prompt overrides](../appserver/prompt-overrides.md)). The service is `promptSettings` (`PromptSettings::base`), optional and read while the Session's sources are assembled: the factory `base` outranks it, a read failure keeps the built-in text, and the value applies to Sessions loaded after the change. The face replaces one field; the shell and file-encoding guidance stay factory-only, because their shape is per shell edition and platform.
 
 ## 3. The "Agent prompt language" state source
 

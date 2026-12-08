@@ -2089,3 +2089,295 @@ async fn client_settings_sources_lists_in_name_order() {
     root.shutdown().await.unwrap();
     fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test]
+async fn owner_change_cancels_while_callback_is_waiting() {
+    let home = home();
+    let root = Ctx::root().unwrap();
+    let owner_binding = Arc::new(std::sync::Mutex::new(None));
+    let capture = owner_binding.clone();
+    let views = vec![
+        root.plugin(FileStoragePlugin::new(vec![home.clone()])),
+        root.plugin(settings_part(0, vec![])),
+        root.plugin(owner("test.change-cancel", move |settings, ctx| {
+            let source = settings.register(ctx, declaration("example"))?;
+            *capture.lock().unwrap() = Some(source);
+            Ok(())
+        })),
+    ];
+    let ready = CancellationToken::new();
+    wait_active(&root, &views, Duration::from_secs(5), &ready)
+        .await
+        .unwrap();
+    let source = owner_binding.lock().unwrap().take().unwrap();
+    let settings = root.get::<Settings>().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let cancel = CancellationToken::new();
+
+    let change_task = tokio::spawn({
+        let settings = settings.clone();
+        let source = source.clone();
+        let entered = entered.clone();
+        let hold = hold.clone();
+        let cancel = cancel.clone();
+        async move {
+            settings
+                .change(
+                    Change {
+                        source,
+                        scope: SettingsScope::User,
+                    },
+                    move |_current| {
+                        let entered = entered.clone();
+                        let hold = hold.clone();
+                        Box::pin(async move {
+                            entered.notify_one();
+                            hold.notified().await;
+                            Ok(json!({"maxResults": 99}))
+                        })
+                    },
+                    cancelled_on(&cancel),
+                )
+                .await
+        }
+    });
+
+    entered.notified().await;
+    cancel.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(2), change_task)
+        .await
+        .expect("cancelling a held callback returns promptly")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error, SettingsFaceError::Cancelled),
+        "expected cancelled, got {error}"
+    );
+    let stored = settings
+        .read(
+            ReadSettings {
+                source,
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&ready),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored, json!({"maxResults": 5}));
+    root.shutdown().await.unwrap();
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn owner_change_retries_past_five_competing_client_saves() {
+    let home = home();
+    let root = Ctx::root().unwrap();
+    let owner_binding = Arc::new(std::sync::Mutex::new(None));
+    let capture = owner_binding.clone();
+    let views = vec![
+        root.plugin(FileStoragePlugin::new(vec![home.clone()])),
+        root.plugin(settings_part(0, vec![])),
+        root.plugin(owner("test.change-contention", move |settings, ctx| {
+            let source = settings.register(ctx, declaration("example"))?;
+            *capture.lock().unwrap() = Some(source);
+            Ok(())
+        })),
+    ];
+    let cancel = CancellationToken::new();
+    wait_active(&root, &views, Duration::from_secs(5), &cancel)
+        .await
+        .unwrap();
+    let source = owner_binding.lock().unwrap().take().unwrap();
+    let settings = root.get::<Settings>().unwrap();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let change_task = tokio::spawn({
+        let settings = settings.clone();
+        let source = source.clone();
+        let entered = entered.clone();
+        let release = release.clone();
+        let attempts = attempts.clone();
+        let cancel = cancel.clone();
+        async move {
+            settings
+                .change(
+                    Change {
+                        source,
+                        scope: SettingsScope::User,
+                    },
+                    move |current| {
+                        let entered = entered.clone();
+                        let release = release.clone();
+                        attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Box::pin(async move {
+                            entered.notify_one();
+                            release.notified().await;
+                            let next = current["maxResults"].as_u64().unwrap() + 1;
+                            Ok(json!({"maxResults": next}))
+                        })
+                    },
+                    cancelled_on(&cancel),
+                )
+                .await
+        }
+    });
+
+    let mut revision = settings
+        .read_user(
+            ReadUser {
+                source: "example".into(),
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .unwrap()
+        .revision;
+    let stale_revision = revision.clone();
+    for save in 1..=6u64 {
+        entered.notified().await;
+        let saved = settings
+            .replace_user(
+                ReplaceUser {
+                    source: "example".into(),
+                    scope: SettingsScope::User,
+                    expected_revision: revision,
+                    document: json!({"maxResults": 10 + save}),
+                },
+                cancelled_on(&cancel),
+            )
+            .await
+            .unwrap();
+        revision = saved.revision;
+        release.notify_one();
+    }
+    entered.notified().await;
+    release.notify_one();
+
+    let updated = tokio::time::timeout(Duration::from_secs(5), change_task)
+        .await
+        .expect("owner change finishes once competing saves stop")
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated, json!({"maxResults": 17}));
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 7);
+
+    let stale = settings
+        .replace_user(
+            ReplaceUser {
+                source: "example".into(),
+                scope: SettingsScope::User,
+                expected_revision: stale_revision,
+                document: json!({"maxResults": 99}),
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(stale, SettingsFaceError::Conflict), "{stale}");
+    root.shutdown().await.unwrap();
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn client_settings_read_reports_settings_failed_on_damaged_file() {
+    for native in [false, true] {
+        let home = home();
+        let root = Ctx::root().unwrap();
+        let catalog = dim_app_server::catalog();
+        let build = Build::default();
+        let mut views = vec![root.plugin(FileStoragePlugin::new(vec![home.clone()]))];
+        if native {
+            views.push(root.plugin(SqliteStoragePlugin::new(home.join("settings.sqlite"))));
+            views.push(root.plugin(native_settings_part(0, vec![])));
+        } else {
+            views.push(root.plugin(settings_part(0, vec![])));
+        }
+        views.push(root.plugin(ManagementMethodsPlugin::typed(&catalog).unwrap()));
+        views
+            .push(root.plugin(SettingsMethodsPlugin::new(&Names::copy(&catalog, &build)).unwrap()));
+        views.push(root.plugin(owner("test.damaged-read", |settings, ctx| {
+            settings.register(ctx, declaration("example"))?;
+            Ok(())
+        })));
+        let cancel = CancellationToken::new();
+        wait_active(&root, &views, Duration::from_secs(5), &cancel)
+            .await
+            .unwrap();
+
+        for bad in [&b"{not json"[..], br#"{"maxResults": 0}"#] {
+            fs::write(home.join("example.json"), bad).unwrap();
+            let read_error = client_call(
+                &root,
+                "settings.read",
+                json!({"source": "example", "scope": "user"}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(read_error.code, -32000, "native={native}: {read_error:?}");
+            assert_eq!(
+                read_error.data.unwrap().app_error,
+                "settings_failed",
+                "native={native}"
+            );
+
+            let update_on_damaged = client_call(
+                &root,
+                "settings.update",
+                json!({
+                    "source": "example",
+                    "scope": "user",
+                    "expectedRevision": "missing",
+                    "document": {"maxResults": 5}
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                update_on_damaged.code, -32000,
+                "native={native}: {update_on_damaged:?}"
+            );
+            assert_eq!(
+                update_on_damaged.data.unwrap().app_error,
+                "settings_failed",
+                "native={native}"
+            );
+        }
+
+        fs::write(home.join("example.json"), br#"{"maxResults": 5}"#).unwrap();
+        let current = client_call(
+            &root,
+            "settings.read",
+            json!({"source": "example", "scope": "user"}),
+        )
+        .await
+        .unwrap();
+        let invalid_input = client_call(
+            &root,
+            "settings.update",
+            json!({
+                "source": "example",
+                "scope": "user",
+                "expectedRevision": current["revision"],
+                "document": {"maxResults": 0}
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            invalid_input.code, -32602,
+            "native={native}: {invalid_input:?}"
+        );
+        assert_eq!(
+            invalid_input.data.unwrap().app_error,
+            "invalid_params",
+            "native={native}"
+        );
+
+        root.shutdown().await.unwrap();
+        fs::remove_dir_all(home).unwrap();
+    }
+}

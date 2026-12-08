@@ -96,7 +96,7 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 | `scheduleJobs` | `scheduleJobs.call(JobRequest)` | 按 [Scheduler](plugins/Scheduler.md#a2-tool-loop) 的 flat `JobRequest`/`JobReply`（[#1396](https://github.com/arcships/dim/pull/1396)）。 |
 | `loops` | `loops.start/update/list/stop` | 形状按 [Scheduler](plugins/Scheduler.md#126-interfaces) §12.6；`start`、`update`、`stop` 是变更，`list` 是读取。投递 pass、恢复与 `settle_delivering` 不在此面。 |
 | `sessionFiles` | `sessionFiles.put/import/read/size/register/owns/ownedPaths` | 形状按 [Session files](appserver/session-files.md) §9.1，`SessionFiles` 是进程内绑定。 |
-| `commandRules` | `commandRules.read` | Session 命令规则读取，按 [命令规则](appserver/permission-command-rules.md#41-language-neutral-adr-002-d5) §4.1。 |
+| `permissionRules` | `permissionRules.rules` | Session 命令规则读取，按 [命令规则](appserver/permission-command-rules.md#41-language-neutral-adr-002-d5) §4.1。 |
 | `managedSearch` | `managedSearch.search` | 凭据由实现持有，见 §4.6。 |
 | `modalityTasks` | `capabilities`、`submit`、`status`、`list`、`wait`、`cancel`、`export`、`result` | Modality 的进程数据面：任务操作与可用性快照，任务方法取调用行上下文（Session 只见自己提交的任务），错误以 owner 的码作为数据；形状见 [Modality A.3](plugins/Modality.md#a3-methods)。 |
 | `modalityTargets` | `modalityTargets.resolve` | 一次操作当前会用的模型；形状见 [Modality A.2](plugins/Modality.md#appendix-a-interface-details)。 |
@@ -115,7 +115,6 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 | 名字 | 数据兄弟 | 说明 |
 | --- | --- | --- |
 | `agentIndex` | `sessions` | 目录查询走 `sessions` |
-| `settingsService` | `settings` | GoalBranch 的取消契约见 §4.1。 |
 | `modelHost` | `modelHost` | 完整模型请求直接调用所选配置的执行入口；辅助请求使用 `providerService.complete`。 |
 | `loader` | `rutis/loader` | 插件管理走数据面 |
 | `sessionStore` | `store`、`sessionFiles`、`timelineStore` | 标题与 worktree 关联直接调 store |
@@ -214,14 +213,13 @@ Proposed target operations: [Session and branch operations](contracts/runtime-ow
 
 每批处理同一个 owner 的相关操作。
 
-PromptSettings 的三个只读端口按 [prompt overrides §3.1](appserver/prompt-overrides.md#31-data-operations)
-提供 `basePromptSettingsHost.base({})`、`skillsInstructionsSettingsHost.instructions({})` 和
-`summaryPromptSettingsHost.systemPrompt({})`，回复为字符串或 `null`。它们共享现有 owner，
-原生与跨语言入口调用同一读取方法；配置优先级、读取时机和失败回退保持 owner 契约。
+PromptSettings 按 [prompt overrides §3.1](appserver/prompt-overrides.md#31-data-operations)
+提供统一的 `promptSettings` 数据面（`base`、`summary`、`skills`），回复为 `{text: string | null}`。
+原生与跨语言入口调用同一 `PromptSettings` 读取方法；配置优先级、读取时机和失败回退保持 owner 契约。
 
-### 4.1 `settingsService`：保留调用取消
+### 4.1 `settings`：保留调用取消
 
-迁移前 `GoalBranch` 继续用类型化调用，读取随 branch stop token 取消。设置 owner 在 #1292 的批次内确定如何将调用方取消传递给读取操作，并验证 `settings.read` 的 `SettingsResult<T>` 信封和现有错误语义。Goal 切到同一数据契约的 Rust 绑定时，覆盖分支停止中断设置读取的流程。
+`settings` 是 `Settings` 类型上的统一数据面（[settings-service §4.2](appserver/settings-service.md#42-service-settings-owner-path)），异步读写操作均接收调用方取消回调；`GoalBranch` 等原生与跨语言调用方共用同一数据面，并在分支停止时中断设置读取。
 
 ### 4.2 `modelHost`：保留完整模型请求
 
@@ -371,7 +369,7 @@ providerService.resolve({explicit?: ModelId, cwd?, reasoningEffort?: string}) ->
 
 - 每个 operation 只收一个请求对象；没有输入的写 `{}`（`provider-management.md` §3.6 的形状），多一个参数或未知字段都是 `invalid_request`。
 - 取消是协议动作：调用方丢弃等待，或被取消的绑定调用不再进入 owner；owner 自己的生命周期仍然约束它启动的 worker。
-- 回复就是 owner 的类型：`ExecutionSettings`、`PromptSuggestionSettings`、`ModelCapabilitySnapshot`、`ModalityModelSnapshot`、`ModelSelection` 都是 serde camelCase 数据。`InstalledToolchain` 的 `PathBuf` 换成 UTF-8 字符串（`{bin, root}`）：某个 runtime 的目录不是 UTF-8 时只跳过那一项，其余照常给子进程用；`cwd` 的请求方向同理，`ModelSelectionRequest::at` 是 Rust 调用方换字段的唯一一处。
+- 回复就是 owner 的类型：`Switches`、`PromptSuggestionConfig`、`ModelCapabilitySnapshot`、`ModalityModelSnapshot`、`ModelSelection` 都是 serde camelCase 数据。`InstalledToolchain` 的 `PathBuf` 换成 UTF-8 字符串（`{bin, root}`）：某个 runtime 的目录不是 UTF-8 时只跳过那一项，其余照常给子进程用；`cwd` 的请求方向同理，`ModelSelectionRequest::at` 是 Rust 调用方换字段的唯一一处。
 - 提供方仍是原来的部件（App Server 的 `ExecutionSettings`、`ToolchainSource`、`PromptSuggestionSettings`、`Provider`，以及 aimux 的 `ConfiguredModels`）：`provide` 一次给出类型键上的绑定和 `host_key(name)` 上的 face；没有适配层，也没有第二份业务逻辑。
 - 测试：`host_port_faces.rs` 比对 Rust binding 与 wire 的结果、请求形状、错误与取消；`provider_flow.rs` 等既有流程验证真实 owner 的读取。
 

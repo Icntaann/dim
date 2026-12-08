@@ -68,7 +68,7 @@ const COMMANDS: [(&str, &str, &str); 9] = [
     (
         "config",
         "config <name> [set <key> <value>]",
-        "Without set: shows the business configuration of the plugin a name uses, each Settings source it registered while running, with its user document, revision, JSON Schema and user-only fields. A member the schema marks writeOnly (a secret) is left out of the document and its JSON Pointer listed in writeOnlySet when it holds a value. With set: replaces the top-level member <key> of that document (write <source>.<key> when the plugin has several sources) with <value>, parsed as JSON or else taken as a string; quote a value with spaces. Settings checks the schema and the revision read just before; user-only fields, and members that are or contain writeOnly ones, are changed only by the user. The plugin reads the new value when it next needs it, without a restart.",
+        "Without set: shows the business configuration of the plugin a name uses, each Settings source it registered while running, with its user document, JSON Schema and user-only fields. A member the schema marks writeOnly (a secret) is left out of the document and its JSON Pointer listed in writeOnlySet when it holds a value. With set: replaces the top-level member <key> of that document (write <source>.<key> when the plugin has several sources) with <value>, parsed as JSON or else taken as a string; quote a value with spaces. Settings checks the schema and handles concurrent updates internally; user-only fields, and members that are or contain writeOnly ones, are changed only by the user. The plugin reads the new value when it next needs it, without a restart.",
     ),
     (
         "help",
@@ -306,12 +306,13 @@ impl Plugin {
                 })?,
         };
         let source_name = source.id.source.clone();
+        let pointer = format!("/{}", member.replace('~', "~0").replace('/', "~1"));
         let view = settings
             .agent_set(
                 crate::settings::AgentSet {
                     source: source_name.clone(),
                     scope: SettingsScope::User,
-                    pointer: format!("/{member}"),
+                    pointer,
                     value,
                 },
                 dim_agent_capabilities::host::cancelled_on(cancel),

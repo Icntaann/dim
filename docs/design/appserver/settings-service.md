@@ -91,16 +91,15 @@ depended on a store nobody owned. That service and the `*Ref` rule are withdrawn
  Process scope
  +-------------------------------------------------------------------------+
  |  Settings (existing plugin)                                             |
- |   SettingsService                                                       |
+ |   `settings` (`Settings`, #[rutis::service(name = "settings")])         |
  |     registered sources, each until its registering plugin unloads:      |
  |       BusinessDocument types (Rust owners)                              |
  |       declared sources: schema, defaults, files, user-only pointers     |
- |   named service `settings` (HostDispatch)  <-- owner writes             |
  |   managementMethods `settings`             <-- client writes            |
  |   emits settings.changed on settings/<source>,                          |
  |         settings.project_authorized on settings/projects                |
  +------^-------------------------------^----------------------------------+
-        | register/read/update/projects | settings.read / settings.update
+        | register/read/change/...      | settings.read / settings.update
         |                               | settings.sources / settings.projects
         |                               |
   TypeScript owner (rutis runtime row)  Rpc  <--  local client

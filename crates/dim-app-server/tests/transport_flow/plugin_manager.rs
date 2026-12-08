@@ -2259,6 +2259,7 @@ async fn node_plugin_tool_config_never_shows_or_writes_a_write_only_member() {
     );
     let shown: Value = serde_json::from_str(&shown).unwrap();
     let web = &shown["sources"][0];
+    assert!(web.get("revision").is_none(), "{shown}");
     assert_eq!(
         web["document"]["searchService"],
         json!({"kind": "brave"}),
@@ -2286,6 +2287,110 @@ async fn node_plugin_tool_config_never_shows_or_writes_a_write_only_member() {
     assert!(error && refused.contains("/proxyDns"), "{refused}");
     let stored = call(&mut client, "settings.read", read).await;
     assert_eq!(stored["result"]["document"], document, "{stored}");
+
+    let (help, error) = plugin(&mut client, &server, &session, "help config").await;
+    assert!(!error && !help.contains("revision"), "{help}");
+
+    // Literal top-level property names containing `/` or `~` stay one RFC 6901
+    // token and never touch nested objects of the split path.
+    let slash_dir = home.join("src/slash-keys");
+    std::fs::create_dir_all(&slash_dir).unwrap();
+    let sdk = std::env::var("DIM_TEST_RUTIS_SDK").expect("DIM_TEST_RUTIS_SDK");
+    std::fs::write(
+        slash_dir.join("dim-plugin.json"),
+        json!({"name": "slash-keys", "code": {"entry": "index.ts", "inject": ["settings"]}})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        slash_dir.join("index.ts"),
+        format!(
+            r#"import {{ definePlugin }} from {sdk:?}
+export default definePlugin({{
+  name: 'slash-keys',
+  inject: ['settings'],
+  async apply(ctx: any) {{
+    await ctx.use('settings').register({{
+      source: 'slash-keys',
+      userFile: 'slash-keys.json',
+      schema: {{
+        type: 'object',
+        additionalProperties: false,
+        properties: {{
+          'display/theme': {{ type: 'string', default: 'light' }},
+          'tilde~key': {{ type: 'string', default: 'off' }},
+          'tilde~1key': {{ type: 'string', default: 'no' }},
+          display: {{
+            type: 'object',
+            additionalProperties: false,
+            properties: {{
+              theme: {{ type: 'string', default: 'nested' }},
+            }},
+          }},
+        }},
+      }},
+    }})
+  }},
+}})
+"#
+        ),
+    )
+    .unwrap();
+    let installed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": slash_dir}}),
+    )
+    .await;
+    assert_eq!(installed["result"]["status"], "running", "{installed}");
+    let slash_read = json!({"source": "slash-keys", "scope": "user"});
+    let initial = call(&mut client, "settings.read", slash_read.clone()).await;
+    assert_ok(
+        &call(
+            &mut client,
+            "settings.update",
+            json!({
+                "source": "slash-keys",
+                "scope": "user",
+                "expectedRevision": initial["result"]["revision"],
+                "document": {
+                    "display/theme": "light",
+                    "tilde~key": "off",
+                    "tilde~1key": "no",
+                    "display": {"theme": "nested"}
+                }
+            }),
+        )
+        .await,
+    );
+    for (command, key, value) in [
+        (
+            "config slash-keys set display/theme dark",
+            "display/theme",
+            "dark",
+        ),
+        ("config slash-keys set tilde~key on", "tilde~key", "on"),
+        ("config slash-keys set tilde~1key yes", "tilde~1key", "yes"),
+    ] {
+        let updated = plugin_reply(&mut client, &server, &session, command).await;
+        assert!(updated.get("revision").is_none(), "{updated}");
+        assert_eq!(
+            updated["document"][key],
+            json!(value),
+            "{command}: {updated}"
+        );
+    }
+    let final_doc = call(&mut client, "settings.read", slash_read).await;
+    assert_eq!(
+        final_doc["result"]["document"],
+        json!({
+            "display/theme": "dark",
+            "tilde~key": "on",
+            "tilde~1key": "yes",
+            "display": {"theme": "nested"},
+        }),
+        "{final_doc}"
+    );
     drop(client);
     server.shutdown();
     server.join().await.unwrap();

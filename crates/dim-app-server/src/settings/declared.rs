@@ -666,12 +666,17 @@ impl SettingsEngine {
             + Send
             + Sync,
     {
-        let mut attempts = 0;
         loop {
+            self.check_open(cancel)?;
             let current = self
                 .read_source(declared.clone(), path.clone(), scope, cancel)
                 .await?;
-            let next = change(current.document).await?;
+            let next = tokio::select! {
+                biased;
+                _ = self.stopping.cancelled() => return Err(SettingsError::Closed.into()),
+                _ = cancel.cancelled() => return Err(SettingsError::Cancelled.into()),
+                next = change(current.document) => next?,
+            };
             let next = declared.prepare(next).map_err(SettingsError::Document)?;
             let rules = declared.clone();
             let written = self
@@ -686,7 +691,7 @@ impl SettingsEngine {
                 )
                 .await;
             match written {
-                Err(SettingsError::Conflict) if attempts < CHANGE_ATTEMPTS => attempts += 1,
+                Err(SettingsError::Conflict) => continue,
                 written => return Ok(written?),
             }
         }

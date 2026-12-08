@@ -107,7 +107,7 @@ The shell and file-encoding guidance stay inside the environment state block,
 where the model reads them today.
 
 The product profile sets no factory text, so the App Server may fill `base` from
-its `prompts` setting through `BasePromptSettingsHost`. The port is optional and
+its `prompts` setting through `promptSettings` (`PromptSettings::base`). The service is optional and
 read while the part applies; the factory configuration stays authoritative, a
 read failure keeps the built-in text, and a change applies to Sessions loaded
 after it.

@@ -79,16 +79,15 @@ Settings 不赋予任何字段特殊含义，只有一个例外：schema 带 JSO
  进程作用域
  +-------------------------------------------------------------------------+
  |  Settings（现有插件）                                                   |
- |   SettingsService                                                       |
+ |   `settings`（`Settings`，#[rutis::service(name = "settings")]）        |
  |     已登记的来源，各自保留到登记它的插件卸载：                          |
  |       BusinessDocument 类型（Rust 所有者）                              |
  |       声明的来源：schema、默认值、文件、仅限用户的指针                  |
- |   具名服务 `settings`（HostDispatch）  <-- 所有者写入                   |
  |   managementMethods `settings`          <-- 客户端写入                  |
  |   在 settings/<source> 上发出 settings.changed，                        |
  |   在 settings/projects 上发出 settings.project_authorized               |
  +------^-------------------------------^----------------------------------+
-        | register/read/update/projects | settings.read / settings.update
+        | register/read/change/...      | settings.read / settings.update
         |                               | settings.sources / settings.projects
         |                               |
   TypeScript 所有者（rutis 运行时行）   Rpc  <--  本地客户端
@@ -102,7 +101,7 @@ Settings 不赋予任何字段特殊含义，只有一个例外：schema 带 JSO
 
 每个所有者，不论是内置 Rust 还是 TypeScript，都在自己进程行的 `apply` 中登记来源。声明式来源
 通过对应语言绑定调用 `settings.register(declaration)`（§4.2、§4.5）；原生 `BusinessDocument` 来源
-使用 `SettingsService::register::<D>`（§4.5）。
+使用 Rust 绑定 `register_typed`（§4.5）。
 App Server 的装配和 PluginManager 都不声明来源。登记属于发起它的插件，在该插件卸载（关闭、移除或
 重载）时撤回；重载时由新一代重新登记。不论来源是否已登记，存储的文档都留在 home 中：未登记的来源
 在所有路径上都是 `unknown_source`，有所有者登记它后，其文档重新可用。

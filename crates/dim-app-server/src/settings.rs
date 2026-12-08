@@ -478,8 +478,8 @@ impl SettingsEngine {
         self.check_open(cancel)?;
         let path = self.path::<D>(scope)?;
         let format = typed::<D>();
-        let mut attempts = 0;
         loop {
+            self.check_open(cancel)?;
             let current = self
                 .read_source(format.clone(), path.clone(), scope, cancel)
                 .await?;
@@ -497,7 +497,7 @@ impl SettingsEngine {
                 )
                 .await;
             match written {
-                Err(SettingsError::Conflict) if attempts < CHANGE_ATTEMPTS => attempts += 1,
+                Err(SettingsError::Conflict) => continue,
                 written => return written,
             }
         }
@@ -678,9 +678,6 @@ impl SettingsEngine {
         task.await?
     }
 }
-/// How many times a `change` re-runs after the stored document moved before
-/// the owner sees a conflict.
-const CHANGE_ATTEMPTS: usize = 4;
 
 /// The Rust spelling of a `BusinessDocument` source's `register`
 /// (the contract appendix's `register_typed`): the document type is the

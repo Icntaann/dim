@@ -93,10 +93,15 @@ impl From<DeclaredSource> for SourceListing {
     }
 }
 
-/// The client path's wire errors (§4.3).
-fn wire(error: SettingsFaceError) -> RpcError {
+/// The client path's wire errors (§4.3, §6): a client-supplied invalid
+/// document on `settings.update` is `invalid_params`, whereas an invalid
+/// persisted document on `settings.read` is `settings_failed`.
+fn wire(error: SettingsFaceError, document_from_client: bool) -> RpcError {
     let kind = match &error {
-        SettingsFaceError::InvalidScope { .. } | SettingsFaceError::InvalidDocument { .. } => {
+        SettingsFaceError::InvalidScope { .. } => {
+            return RpcError::invalid(error.to_string());
+        }
+        SettingsFaceError::InvalidDocument { .. } if document_from_client => {
             return RpcError::invalid(error.to_string());
         }
         SettingsFaceError::Closed => return RpcError::reloading(),
@@ -158,7 +163,7 @@ impl DynPlugin for SettingsMethodsPlugin {
                                     service
                                         .read_user(request, cancelled_on(&stopping))
                                         .await
-                                        .map_err(wire)?,
+                                        .map_err(|error| wire(error, false))?,
                                 )
                             }
                             "settings.update" => {
@@ -167,7 +172,7 @@ impl DynPlugin for SettingsMethodsPlugin {
                                     service
                                         .replace_user(update, cancelled_on(&stopping))
                                         .await
-                                        .map_err(wire)?,
+                                        .map_err(|error| wire(error, true))?,
                                 )
                             }
                             "settings.sources" => {

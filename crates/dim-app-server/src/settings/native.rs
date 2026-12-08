@@ -99,7 +99,15 @@ impl SettingsEngine {
         check: impl FnOnce(&F::Document, &F::Document) -> Result<()> + Send + 'static,
         cancel: &CancellationToken,
     ) -> Result<SettingsSnapshot<F::Document>> {
-        let (version, current) = self.native_read(format.clone(), path, cancel).await?;
+        let (version, current) = self
+            .native_read(format.clone(), path, cancel)
+            .await
+            .map_err(|error| match error {
+                SettingsError::Invalid(reason) => {
+                    SettingsError::Storage(FileError::rejected("invalid", reason))
+                }
+                other => other,
+            })?;
         let _publication = self.native_publication.lock().await;
         self.check_open(cancel)?;
         if current.revision != expected {
@@ -130,10 +138,14 @@ impl SettingsEngine {
             .map_err(write_error)?
             .map_err(|error| match error {
                 UserWriteError::Conflict => SettingsError::Conflict,
-                UserWriteError::Missing => {
-                    SettingsError::Invalid("persisted settings source is missing")
-                }
-                UserWriteError::Overflow => SettingsError::Invalid("settings revision overflow"),
+                UserWriteError::Missing => SettingsError::Storage(FileError::rejected(
+                    "invalid",
+                    "persisted settings source is missing",
+                )),
+                UserWriteError::Overflow => SettingsError::Storage(FileError::rejected(
+                    "invalid",
+                    "settings revision overflow",
+                )),
                 UserWriteError::Rejected(field) => SettingsError::UserOnlyField(field),
             })?;
         let revision = token(format.source(), version);
