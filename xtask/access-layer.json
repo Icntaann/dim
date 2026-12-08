@@ -42,26 +42,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-scheduler/src/loops.rs",
-      "item": "LoopsFace"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-scheduler/src/methods.rs",
-      "item": "ScheduleJobsFace"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-event-hub/src/bridge.rs",
-      "item": "ForeignEventHub"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-event-hub/src/bridge.rs",
-      "item": "ForeignEventSubscriptions"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/worktrees.rs",
       "item": "WorktreeFace"
     },
@@ -220,10 +200,12 @@
     "collaborationDirectory",
     "commandRules",
     "configureControl",
+    "eventSubscriptions",
     "executionSettingsHost",
     "initialPromptConfiguration",
     "localId",
     "loopState",
+    "loops",
     "managedSearch",
     "modelSelectionHost",
     "promptHost",
@@ -239,6 +221,7 @@
     "skillsConfig",
     "skillsInstructionsSettingsHost",
     "summaryPromptSettingsHost",
-    "timelineIdentity"
+    "timelineIdentity",
+    "wakeups"
   ]
 }
