@@ -293,6 +293,9 @@ pub struct Collaboration {
     #[cfg(feature = "testing")]
     approval_forward_hold:
         Mutex<Option<tokio::sync::oneshot::Sender<approvals::HeldApprovalForward>>>,
+    #[cfg(feature = "testing")]
+    adopt_write_hold:
+        Mutex<Option<tokio::sync::oneshot::Sender<(String, tokio::sync::oneshot::Sender<()>)>>>,
     stop: CancellationToken,
 }
 struct Peer {
@@ -328,6 +331,17 @@ impl Collaboration {
         self.directory
             .defer_stops
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Pauses the next report adoption after it saw its line open and before
+    /// it writes the report input. The receiver names the leader Session and
+    /// supplies the sender that releases the write. Feature `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn hold_next_adopt_write(
+        &self,
+    ) -> tokio::sync::oneshot::Receiver<(String, tokio::sync::oneshot::Sender<()>)> {
+        let (hold, reached) = tokio::sync::oneshot::channel();
+        *self.adopt_write_hold.lock().unwrap() = Some(hold);
+        reached
     }
     #[cfg(feature = "testing")]
     pub fn recorded_stops(&self) -> Vec<String> {
@@ -1056,6 +1070,8 @@ impl DynPlugin for CollaborationPlugin {
                 tasks: TaskTracker::new(),
                 #[cfg(feature = "testing")]
                 approval_forward_hold: Mutex::default(),
+                #[cfg(feature = "testing")]
+                adopt_write_hold: Mutex::default(),
                 stop: CancellationToken::new(),
             });
             let owner = service.clone();
@@ -2967,6 +2983,15 @@ impl CollaborationSession {
             mode: Some(InputMode::Steer),
             ..Default::default()
         };
+        #[cfg(feature = "testing")]
+        {
+            let hold = self.collaboration.adopt_write_hold.lock().unwrap().take();
+            if let Some(hold) = hold {
+                let (release, released) = tokio::sync::oneshot::channel();
+                let _ = hold.send((self.session_id.clone(), release));
+                let _ = released.await;
+            }
+        }
         let written = self
             .scope
             .line_call(LineCall::new(
@@ -2978,11 +3003,11 @@ impl CollaborationSession {
             .await;
         match written {
             Ok(_) => Ok(()),
-            Err(
-                RouteError::NoLine { .. }
-                | RouteError::LineEnded { .. }
-                | RouteError::SessionClosing(_),
-            ) if closing => Ok(()),
+            // The Session close can start after the line check above, and then
+            // the write is refused. That is the close's answer, not a handler
+            // failure: the report is dropped with the rest of the close.
+            Err(RouteError::SessionClosing(_)) => Ok(()),
+            Err(RouteError::NoLine { .. } | RouteError::LineEnded { .. }) if closing => Ok(()),
             Err(RouteError::Owner { .. }) if closing => Ok(()),
             Err(error) => Err(AgentError::from(error)),
         }
