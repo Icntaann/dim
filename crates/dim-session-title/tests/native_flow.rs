@@ -704,8 +704,6 @@ async fn optional_title_generation_routes_falls_back_and_cancels_without_gating_
         .await
         .unwrap()
         .unwrap();
-    // Punctuation only, so the reply carries text and still normalizes to no
-    // title (SessionTitle §3.3).
     release.send("???".into()).unwrap();
     titled(
         &mut client,
@@ -727,8 +725,6 @@ async fn optional_title_generation_routes_falls_back_and_cancels_without_gating_
         .unwrap()
         .unwrap();
     release.send(json!({"kind":"failed"})).unwrap();
-    // A whitespace answer has no text, so it is a malformed response the
-    // auxiliary model retries once (SessionTitle §3.3, model failures §4).
     for attempt in 1..=2 {
         let (_, release) = tokio::time::timeout(Duration::from_secs(10), requests.recv())
             .await
@@ -736,8 +732,6 @@ async fn optional_title_generation_routes_falls_back_and_cancels_without_gating_
             .unwrap();
         release.send("   ".into()).unwrap();
     }
-    // The helper's 10 s window, well inside the shared 30 s budget, fails this
-    // case if the excerpt waits for the deadline instead of the retry.
     titled(
         &mut client,
         &whitespace,

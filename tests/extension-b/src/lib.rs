@@ -7,8 +7,6 @@ use test_extension_a::Counter;
 pub struct Snapshot {
     pub inputs: usize,
 }
-/// Declares the Counter only when `declare` is set; otherwise it reads the
-/// Counter undeclared, which the runtime must reject.
 pub struct Consumer {
     dispatcher: Key<Dispatcher>,
     declared: Option<Key<Counter>>,

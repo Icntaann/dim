@@ -1,5 +1,3 @@
-//! Connection-bound reports for the App Server's product profiles.
-
 mod conversation;
 mod draft;
 mod evidence;
@@ -14,7 +12,6 @@ use dim_app_server::methods::ManagementMethods;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 
-/// Installs the process and Session report methods.
 pub fn install(builder: &mut AgentBuilder) {
     builder.plugin(|names| {
         Ok(Box::new(Report {

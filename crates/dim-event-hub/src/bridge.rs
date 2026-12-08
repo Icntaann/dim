@@ -1,7 +1,3 @@
-//! The `eventHub` and `eventSubscriptions` names for other languages (design
-//! Appendix F): a `HostDispatch` at each `host_key`, whose operations are
-//! `EventHub`'s and `EventSubscriptions`' own. `declare` and `publish` take
-//! the calling row from `caller_row()`.
 use crate::{error::EventHubError, hub::Shared, model::PublishRequest};
 use rutis::Ctx;
 use rutis_bridge::exports::failure;
@@ -20,8 +16,6 @@ impl HostDispatch for ForeignEventHub {
     }
 
     fn invoke(&self, method: &str, args: Value) -> Reply {
-        // Read the caller inside `invoke`: a future returned here runs later
-        // and no longer sees it.
         let caller = rutis_bridge::session::caller_row()
             .map(|row| row.ctx().clone())
             .ok_or_else(|| {
@@ -61,7 +55,6 @@ impl HostDispatch for ForeignEventHub {
     }
 }
 
-/// The single request object a bridge call carries.
 fn request<T: DeserializeOwned>(args: Value) -> Result<T, BridgeError> {
     let serde_json::Value::Array(args) = args.json()? else {
         return Err(BridgeError::value("expected one request object"));
@@ -76,15 +69,11 @@ fn bridge_error(error: EventHubError) -> BridgeError {
     failure("EventHubError", error.code, error.message, None)
 }
 
-/// The `eventHub` service's Rust type: `names::name_of::<EventHub>()` is
-/// `eventHub` (design Appendix F). Producers read it with
-/// `ctx.get_at(&names.key::<EventHub>()?)`.
 pub struct EventHub {
     pub(crate) shared: Arc<Shared>,
 }
 
 impl EventHub {
-    /// Declares a source for the row that owns `ctx` (design A.1).
     pub async fn declare(
         &self,
         ctx: &Ctx,
@@ -93,7 +82,6 @@ impl EventHub {
         self.shared.declare(ctx, request).await
     }
 
-    /// Publishes one event for the row that owns `ctx` (design A.2).
     pub async fn publish(
         &self,
         ctx: &Ctx,
@@ -103,9 +91,6 @@ impl EventHub {
     }
 }
 
-/// The `eventSubscriptions` name for other languages (design Appendix F): the
-/// operations are the typed service's own, and the Session each names is a
-/// value, as every data face's ids are.
 pub(crate) struct ForeignEventSubscriptions {
     pub(crate) service: Arc<crate::subscriptions::EventSubscriptions>,
 }

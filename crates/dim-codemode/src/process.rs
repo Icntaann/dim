@@ -7,8 +7,6 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use std::sync::Arc;
 
-/// The process row: provides the branch runner map and registers the
-/// Session tool and the branch executor.
 pub struct CodeModeProcessPlugin {
     registry: Key<PartRegistry>,
     runs: Key<CodeModeRuns>,

@@ -1,12 +1,3 @@
-//! The loop file `scheduler/loops.json`: one inner v1 JSON document inside the
-//! host's `{version, text}` envelope, kept by the same
-//! [`pluginFiles`](dim_app_server::plugin_files::PluginFiles) withLock transactions as the run
-//! history (design §12). A loop is a session-scoped record
-//! whose rounds are ordinary `input/message` inputs of one branch.
-//!
-//! A fixed cadence skips a due window while its previous round is still pending
-//! in the target branch, which it reads through `inputQueue.pending`; a skipped
-//! window writes nothing and the next one is computed again (design 12.2).
 use crate::{
     document::{MAX_PROMPT_BYTES, canonical_instant, format_instant},
     engine::sessions,
@@ -27,38 +18,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 
-/// The file inside the host-authorized `scheduler/` directory.
 pub const LOOPS_FILE: &str = "scheduler/loops.json";
 const FORMAT_VERSION: u32 = 1;
-/// At most this many live loops per Session (§12.5).
 pub const MAX_LOOPS_PER_SESSION: usize = 8;
-/// A fixed cadence: at least a minute, at most seven days (design 12.2).
 pub const MIN_EVERY_SECONDS: u64 = 60;
 pub const MAX_EVERY_SECONDS: u64 = 7 * 24 * 60 * 60;
-/// A self-paced `next` delay, clamped to this range (design 12.4).
 pub const MIN_NEXT_SECONDS: i64 = 60;
 pub const MAX_NEXT_SECONDS: i64 = 3600;
-/// How long a finished loop is kept for `list` (§12.5).
 const RETENTION_AFTER_TERMINAL: SignedDuration = SignedDuration::from_hours(7 * 24);
-/// Creation + this is a loop's `expires_at`.
 const LIFETIME: SignedDuration = SignedDuration::from_hours(7 * 24);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoopState {
-    /// A round is due, or delivered and the next one is armed.
     Running,
-    /// A self-paced round finished without `next`: no `next_at`, and `next`
-    /// resumes it (§12.3).
     Waiting,
-    /// The user or the model stopped it, or its target is gone.
     Stopped,
-    /// `expires_at` passed.
     Expired,
 }
 
 impl LoopState {
-    /// The wire name, as the file and `session.loop.list` spell it.
     pub fn name(self) -> &'static str {
         match self {
             Self::Running => "running",
@@ -68,20 +47,15 @@ impl LoopState {
         }
     }
 
-    /// A terminal state is never delivered again and carries `settled_at`.
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Stopped | Self::Expired)
     }
 
-    /// A state that may still deliver a round.
     pub fn is_live(self) -> bool {
         !self.is_terminal()
     }
 }
 
-/// The two cadences. `Every` is rounded up to whole minutes and carries the
-/// anchor its windows are counted from, so window `k` is
-/// `anchor + k * every_seconds` (§12.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Cadence {
@@ -97,10 +71,6 @@ impl Cadence {
         }
     }
 
-    /// The first window strictly after `now`, for a fixed cadence: a stretch of
-    /// missed windows is one round, never a burst (§12.2). Windows are counted
-    /// in milliseconds, so a `now` a fraction of a second past a window is
-    /// inside that window and the answer is the following one.
     pub fn next_window_at(&self, now: Timestamp) -> Option<Timestamp> {
         let Self::Every {
             every_seconds,
@@ -122,10 +92,7 @@ impl Cadence {
     }
 }
 
-/// The fixed interval a loop may carry, rounded up to whole minutes and inside
-/// the allowed range; `Err` is the message a refusal carries.
 pub fn fixed_seconds(seconds: u64) -> Result<u64, String> {
-    // u64::div_ceil is unstable here, so the ceiling is written out.
     let whole = seconds / 60;
     let rounded = if seconds.is_multiple_of(60) {
         whole * 60
@@ -140,8 +107,6 @@ pub fn fixed_seconds(seconds: u64) -> Result<u64, String> {
     Ok(rounded)
 }
 
-/// One loop record. `round` is the round the next delivery carries, and a
-/// self-paced loop without `next_at` is `waiting`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Loop {
@@ -151,25 +116,17 @@ pub struct Loop {
     pub prompt: String,
     pub cadence: Cadence,
     pub state: LoopState,
-    /// The next due round; absent while `waiting` and after a terminal state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_at: Option<String>,
-    /// The round number the next delivery carries: rounds are 1-based.
     pub round: u64,
-    /// The round whose input may be unsettled: written before any external
-    /// effect and cleared once the delivery settles (A.5, §12.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivering_round: Option<u64>,
     pub expires_at: String,
     pub created_at: String,
-    /// The input id of the last delivered round, while it may still be
-    /// pending in the target branch. Fixed cadence reads
-    /// `inputQueue.pending` for it before a window delivers again (§12.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_round_at: Option<String>,
-    /// Why the loop stopped, when its target was gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,8 +134,6 @@ pub struct Loop {
 }
 
 impl Loop {
-    /// The record invariants. A violation makes the whole file invalid, so the
-    /// bytes stay unchanged.
     pub fn validate(&self) -> Result<(), String> {
         let timestamp = |text: &str| canonical_instant(text).is_some();
         if self.loop_id.is_empty()
@@ -213,8 +168,6 @@ impl Loop {
                 self.loop_id
             ));
         }
-        // A running loop with a round outstanding may hold no `next_at`: the
-        // round's input is unsettled, and the settle decides what follows.
         if self.state == LoopState::Running
             && self.next_at.is_none()
             && self.delivering_round.is_none()
@@ -261,8 +214,6 @@ struct LoopFile {
     loops: Vec<Loop>,
 }
 
-/// Decodes the inner text of the file; `None` is a missing file, which holds
-/// no loops.
 fn decode(text: Option<&str>) -> Result<Vec<Loop>, SchedulerError> {
     let Some(text) = text else {
         return Ok(Vec::new());
@@ -296,8 +247,6 @@ fn encode(loops: Vec<Loop>) -> String {
     .expect("loop records contain only serializable fields")
 }
 
-/// Reads the records. A file that is not valid v1 is an error, not an empty
-/// list.
 pub async fn read(files: &PluginFiles) -> Result<Vec<Loop>, SchedulerError> {
     let caller =
         Ctx::root().map_err(|_| SchedulerError::new("storage", "scheduler has no runtime"))?;
@@ -345,8 +294,6 @@ fn scheduler_error(error: PluginFileError) -> SchedulerError {
     }
 }
 
-/// Applies `change` to the records under the file lock. `change` returns
-/// whether it modified them; an unmodified list is not written back.
 async fn update<R: Send + 'static>(
     files: &PluginFiles,
     change: impl FnOnce(&mut Vec<Loop>) -> Result<(bool, R), SchedulerError> + Send + 'static,
@@ -407,13 +354,10 @@ fn stamp(instant: Timestamp) -> String {
     format_instant(instant)
 }
 
-/// The clamp a self-paced delay applies (§12.4): the tool's `start` and
-/// `next` both use it.
 pub fn clamp_next(seconds: i64) -> i64 {
     seconds.clamp(MIN_NEXT_SECONDS, MAX_NEXT_SECONDS)
 }
 
-/// The marker text of round `round` (§12.3).
 pub fn marker(loop_id: &str, round: u64) -> String {
     format!(
         "<dim-scheduler kind=\"loop\" loop=\"{}\" round=\"{round}\"></dim-scheduler>",
@@ -421,33 +365,22 @@ pub fn marker(loop_id: &str, round: u64) -> String {
     )
 }
 
-/// The record the Session part asks the process owner to store.
 pub struct StartRequest {
     pub session_id: String,
     pub branch_id: String,
     pub prompt: String,
-    /// A fixed cadence's interval; absent starts a self-paced loop.
     pub every_seconds: Option<u64>,
-    /// The delay before round 1. Only the `loop` tool fills it, so the model's
-    /// start never delivers at the call (§12.2); the user's entries leave it
-    /// absent, which makes round 1 due now.
     pub first_delay_seconds: Option<i64>,
 }
 
-/// `loop_not_found` names no loop of the calling Session.
 const LOOP_NOT_FOUND: &str = "loop_not_found";
-/// `loop_limit` is the per-Session bound (§12.5).
 const LOOP_LIMIT: &str = "loop_limit";
 
-/// Process owner of the loop records used by the Session tool and methods.
 pub struct Loops {
     pub(crate) shared: Arc<Shared>,
 }
 
 impl Loops {
-    /// Announces one committed record change on the target Session's channel
-    /// (design §11). The notice reports that the record changed; `list` is its
-    /// truth, and a Session that is not loaded or not observed drops it.
     fn notice(&self, record: &Loop) {
         notify(
             &self.shared.ctx,
@@ -466,14 +399,6 @@ impl Loops {
         );
     }
 
-    /// Records a loop. The first round is due now for the user's entries and
-    /// after the delay a tool start carries, so `/loop` starts through the
-    /// delivery path rather than a plain user message while the model's start
-    /// never delivers at its call (§12.2).
-    ///
-    /// Takes `shared.loops` for the record write and the live-loop flag
-    /// refresh, as `change` and the pass do, so the refresh can never store a
-    /// snapshot read before another holder's write.
     pub async fn start(&self, request: StartRequest) -> Result<Loop, SchedulerError> {
         let _activity = self.shared.activity.take_hold().ok_or_else(|| {
             SchedulerError::new("service_reloading", "Process admission is paused")
@@ -535,8 +460,6 @@ impl Loops {
         Ok(stored)
     }
 
-    /// Arms the next round of a loop. The delay is clamped to 60..3600 s, and
-    /// an armed round clears any round the previous process left unsettled.
     pub async fn next(
         &self,
         session_id: &str,
@@ -562,8 +485,6 @@ impl Loops {
         Ok(record)
     }
 
-    /// Stops a loop. A record already terminal is returned unchanged, so a
-    /// second stop is not an error (§12.5).
     pub async fn stop(
         &self,
         session_id: &str,
@@ -588,7 +509,6 @@ impl Loops {
         Ok((record, settled))
     }
 
-    /// The loops of one Session branch, newest first.
     pub async fn list(
         &self,
         session_id: &str,
@@ -607,15 +527,6 @@ impl Loops {
         Ok(own)
     }
 
-    /// Applies `change` to one record of the calling Session under the file
-    /// lock and announces the result. A record that is absent, or belongs to
-    /// another Session, is `loop_not_found`.
-    ///
-    /// Takes `shared.loops` for the whole read-modify-write, so a change and
-    /// the delivery pass are one serial order at the record level: a `next`
-    /// accepted while a pass holds the lock keeps its deadline, because the
-    /// pass settles before this change runs. `sessions.input` in queue mode
-    /// does not wait for the target's turn, so taking it here cannot deadlock.
     async fn change<R, F>(
         &self,
         session_id: &str,
@@ -646,9 +557,6 @@ impl Loops {
             }
             record.validate().map_err(SchedulerError::invalid_data)?;
             let snapshot = record.clone();
-            // A recorded settle is a change even when the caller reported
-            // none: the record it read now carries `settled_at`, so the caller
-            // must see it stored and the file must hold it.
             let changed = changed || snapshot.state.is_terminal();
             Ok((changed, (snapshot, answer, changed)))
         })
@@ -662,9 +570,6 @@ impl Loops {
 }
 
 impl Loops {
-    /// Recomputes `live_loops` from `records`. Every write under `loops`
-    /// ends here, so a daemon with no live loop takes no loop work at all
-    /// (design 12.2).
     pub(crate) fn note_live(&self, records: &[Loop]) {
         let live = records.iter().any(|record| record.state.is_live());
         self.shared
@@ -672,7 +577,6 @@ impl Loops {
             .store(live, std::sync::atomic::Ordering::Release);
     }
 
-    /// Whether any live loop exists, as the last write recorded.
     fn any_live(&self) -> bool {
         self.shared
             .live_loops
@@ -680,7 +584,6 @@ impl Loops {
     }
 }
 
-/// One modification the pass applies in its single settle write.
 struct Change {
     loop_id: String,
     state: Option<LoopState>,
@@ -693,10 +596,6 @@ struct Change {
 }
 
 impl Change {
-    /// A round settled. A self-paced loop names no following round, so it
-    /// waits for `next`; a fixed one is already due at its next window, and
-    /// its delivered input is remembered so that window can check whether the
-    /// round is still pending (design 12.2, 12.3).
     fn delivered(record: &Loop, round: u64, input_id: Option<String>, now: Timestamp) -> Self {
         let done = round.saturating_add(1);
         let next_at = record.cadence.next_window_at(now);
@@ -717,7 +616,6 @@ impl Change {
         }
     }
 
-    /// A terminal settle, with the code when the target was gone.
     fn settle(loop_id: &str, state: LoopState, reason: Option<String>) -> Self {
         Self {
             loop_id: loop_id.to_owned(),
@@ -759,21 +657,13 @@ impl Change {
     }
 }
 
-/// What the target branch answered about a delivered round's input.
 enum Pending {
-    /// The branch still holds it: neither consumed nor deleted.
     Held,
-    /// The branch no longer holds it, so the window may deliver.
     Consumed,
-    /// The answer did not settle the question; the window is skipped.
     Unknown,
-    /// The Session or branch is gone.
     Gone(String),
 }
 
-/// Asks the owner whether a round's input is still pending, through the
-/// branch's own `inputQueue.pending` operation. Scheduler reads no Timeline
-/// (design §5), so the branch's InputQueue answers (design 12.2).
 async fn pending(service: &dyn HostDispatch, record: &Loop, input_id: &str) -> Pending {
     let request = json!({
         "sessionId": record.session_id,
@@ -798,32 +688,17 @@ async fn pending(service: &dyn HostDispatch, record: &Loop, input_id: &str) -> P
     }
 }
 
-/// A round's submission identity: the branch accepts each once (A.2).
 fn submission(loop_id: &str, round: u64) -> String {
     format!("loop:{loop_id}:{round}")
 }
 
-/// What a lookup pass asks of the timer: the round waits for the next pass, and
-/// how soon that pass is worth running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lookup {
-    /// Every `delivering` round got a definite answer; nothing is pending.
     Settled,
-    /// A round's answer says the service is not ready yet, so the timer runs the
-    /// pass again on its next tick. A reloading index right after a start is the
-    /// expected case.
     NextTick,
-    /// A round whose answer does not clear by itself, so the timer waits for its
-    /// minute pass instead of asking every tick.
     NextMinute,
 }
 
-/// How one lookup answer affects the timer's cadence. A lost reply is the case a
-/// restart meets first, so it is worth the next tick; a code that
-/// [`crate::engine::uncertain`] accepts says the service is not ready yet, so it
-/// is too. A target that is gone is a definite answer, because the pass settles
-/// the record `Stopped`. Any other code does not clear by itself and must not be
-/// retried at the tick rate.
 pub(crate) fn retry_for(
     answer: &Result<Result<Option<serde_json::Value>, crate::engine::Refusal>, String>,
 ) -> Lookup {
@@ -831,15 +706,11 @@ pub(crate) fn retry_for(
         Ok(Err(refusal)) if crate::engine::uncertain(refusal) => Lookup::NextTick,
         Ok(Err(refusal)) if crate::engine::target_gone(refusal) => Lookup::Settled,
         Ok(Err(_)) => Lookup::NextMinute,
-        // A reply that never arrived says nothing about the service, so it
-        // cannot be a lasting refusal; the pass asks again at the next tick.
         Err(_) => Lookup::NextTick,
         Ok(Ok(_)) => Lookup::Settled,
     }
 }
 
-/// The cadence a pass settles on, once every round it looked up has answered: a
-/// round that needs the next tick wins over one that can wait for the minute.
 fn merge(left: Lookup, right: Lookup) -> Lookup {
     match (left, right) {
         (Lookup::NextTick, _) | (_, Lookup::NextTick) => Lookup::NextTick,
@@ -849,16 +720,6 @@ fn merge(left: Lookup, right: Lookup) -> Lookup {
 }
 
 impl Loops {
-    /// Evaluates loops on the same one-second timer as scheduled jobs (§12.3).
-    /// A running loop whose `next_at` is due delivers its round, a loop past
-    /// `expires_at` settles `expired`, and a settled record past the retention
-    /// window is removed.
-    ///
-    /// The pass reads the file once, takes one clock reading and writes at most
-    /// once over the records it changed. It holds `shared.loops` across the
-    /// snapshot read, the input writes and the settle batch, so a `next`, a
-    /// `stop` and a pass are one serial order at the record level; nothing it
-    /// awaits takes that lock again.
     pub async fn evaluate(&self) -> Result<(), SchedulerError> {
         if !self.any_live() {
             return Ok(());
@@ -896,11 +757,6 @@ impl Loops {
 
         for record in due {
             let round = record.round;
-            // A fixed cadence skips this window while the previous round is
-            // still pending in the target branch: it writes nothing and the
-            // next window is computed again (design 12.2). A loop with no
-            // outstanding id never asks, so a quiet loop restores its Session
-            // only for its own write.
             if record.cadence.every_seconds().is_some()
                 && let Some(input_id) = record.last_input_id.clone()
             {
@@ -919,10 +775,6 @@ impl Loops {
                         });
                         continue;
                     }
-                    // A reading that did not settle the question skips this
-                    // window and asks again at the next one: leaving `next_at`
-                    // in the past would ask on every one-second pass, and a
-                    // later `false` would deliver late inside the window.
                     Pending::Unknown => {
                         let next = record.cadence.next_window_at(now);
                         changes.push(Change {
@@ -948,8 +800,6 @@ impl Loops {
                     Pending::Consumed => {}
                 }
             }
-            // The round is persisted before any external effect, so a restart
-            // settles it by lookup instead of writing it again (A.5).
             let marked = update(&self.shared.files, {
                 let loop_id = record.loop_id.clone();
                 move |loops| {
@@ -994,9 +844,6 @@ impl Loops {
                         Some(refusal.recorded().to_owned()),
                     ))
                 }
-                // `reloading`, an uncertain reply and any other code leave the
-                // round `delivering`; a later pass settles it by lookup with
-                // the same submission id, which a branch accepts once.
                 _ => {}
             }
         }
@@ -1016,24 +863,11 @@ impl Loops {
         self.settle(changes, prune).await
     }
 
-    /// Settles every round a previous process left `delivering`, by lookup with
-    /// that round's submission id (A.5). A definite answer settles it and
-    /// nothing is ever written a second time; an unresolved answer leaves the
-    /// record for the next pass.
-    ///
-    /// The answer says how soon the timer asks again (§12.1): a reply that never
-    /// arrived, or one that says the service is not ready yet, is worth the next
-    /// tick; one that does not clear by itself waits for the minute pass. While a
-    /// round stays `delivering` the loop writes no round, so the cadence decides
-    /// how long that window stays shut. A daemon with no live loop answers
-    /// `Settled`.
     pub(crate) async fn settle_delivering(&self) -> Result<Lookup, SchedulerError> {
         if !self.any_live() {
             return Ok(Lookup::Settled);
         }
         let Some(_activity) = self.shared.activity.take_hold() else {
-            // Paused admission is transient: the pass never ran, so this is not
-            // an answer about any round.
             return Ok(Lookup::NextTick);
         };
         let _hold = self.shared.loops.lock().await;
@@ -1049,8 +883,6 @@ impl Loops {
                 continue;
             };
             let submission_id = submission(&record.loop_id, round);
-            // The flow tests' seam: an armed failure makes this lookup the one
-            // that answers nothing.
             #[cfg(feature = "testing")]
             let answer = if self
                 .shared
@@ -1085,16 +917,12 @@ impl Loops {
             match answer {
                 Ok(Ok(Some(value))) => {
                     if let Some(event) = value.as_object() {
-                        // The lookup names the round's input, so the settled
-                        // record keeps the id a later window checks.
                         let input_id = event
                             .get("id")
                             .and_then(|id| id.as_str())
                             .map(str::to_owned);
                         changes.push(Change::delivered(record, round, input_id, now));
                     } else {
-                        // The branch never accepted this round, so it is due
-                        // again rather than lost.
                         changes.push(Change {
                             loop_id: record.loop_id.clone(),
                             state: None,
@@ -1116,11 +944,6 @@ impl Loops {
                 }
                 Ok(Err(refusal)) => {
                     let code = refusal.recorded();
-                    // The record stays `delivering` and a later pass asks again
-                    // with the same submission id. A service that is not ready
-                    // yet is worth the next tick and is only a debug line; any
-                    // other code waits for the minute pass and is a warning, so
-                    // a lasting failure does not log once a second.
                     if retry == Lookup::NextTick {
                         tracing::debug!(
                             loop_id = %record.loop_id,
@@ -1137,13 +960,8 @@ impl Loops {
                         );
                     }
                 }
-                Ok(Ok(None)) => {
-                    // A lookup that answered nothing leaves the record
-                    // `delivering`: a later pass asks again.
-                }
+                Ok(Ok(None)) => {}
                 Err(error) => {
-                    // A reply that never arrived is what a restart meets first,
-                    // so it is retried at the next tick like a not-ready code.
                     if retry == Lookup::NextTick {
                         tracing::debug!(
                             loop_id = %record.loop_id,
@@ -1166,7 +984,6 @@ impl Loops {
         Ok(cadence)
     }
 
-    /// Applies the pass's changes in one write and announces each record.
     async fn settle(&self, changes: Vec<Change>, prune: Vec<String>) -> Result<(), SchedulerError> {
         if changes.is_empty() && prune.is_empty() {
             return Ok(());
@@ -1198,8 +1015,6 @@ impl Loops {
     }
 }
 
-/// The created record as the wire spells it (design §12.6), for the
-/// `session.loop.*` methods and the `loops` data face alike.
 pub(crate) fn wire_loop(record: &Loop) -> serde_json::Value {
     json!({
         "loopId": record.loop_id,
@@ -1215,9 +1030,6 @@ pub(crate) fn wire_loop(record: &Loop) -> serde_json::Value {
     })
 }
 
-/// The `loops` data face: `start`, `next`, `list` and `stop`, the owner
-/// operations the Session part calls on the native binding. The pass, recovery
-/// and `settle_delivering` stay internal (design §12.6).
 pub(crate) struct LoopsFace(pub(crate) Arc<Loops>);
 
 impl HostDispatch for LoopsFace {

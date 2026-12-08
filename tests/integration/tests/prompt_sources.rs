@@ -31,7 +31,6 @@ fn in_order(text: &str, parts: &[&str]) {
     }
 }
 
-/// The text of every keyed block delivered under `key`, oldest first.
 async fn delivered(session: &Session, key: &str) -> Vec<String> {
     inputs(session)
         .await
@@ -350,7 +349,6 @@ fn date(input: &InputMessageData) -> Option<Option<String>> {
     state_value(input, "dim/environment/date")
 }
 
-/// Every date reminder of `main`, oldest first.
 async fn dates(session: &Session) -> Vec<String> {
     inputs(session)
         .await
@@ -420,9 +418,6 @@ async fn a_loaded_branch_appends_a_date_reminder_when_the_day_changes() {
     env.agent.close().await.unwrap();
 }
 
-/// A candidate base prompt at PromptSources' factory configuration replaces
-/// `dim/base`'s identity and rules (model-prompts §8.1): the Session's System
-/// carries the candidate, not the built-in text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_candidate_base_prompt_replaces_the_built_in_text() {
     let dirs = Dirs::new();
@@ -446,10 +441,6 @@ async fn a_candidate_base_prompt_replaces_the_built_in_text() {
     env.agent.close().await.unwrap();
 }
 
-/// Without a candidate the factory configuration keeps the built-in base
-/// prompt (model-prompts §8.1): `install_with_clock` and `install_with_config`
-/// given the default configuration compose the same System text, byte for
-/// byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_default_factory_configuration_keeps_the_built_in_base_prompt() {
     let dirs = Dirs::new();
