@@ -1698,6 +1698,7 @@ async fn a_request_started_while_polling_the_stream_is_recorded_once() {
     );
     assert_eq!(lines[0]["callId"], "lazy-call");
     assert_eq!(lines[0]["outcome"]["status"], "cancelled");
+    assert_eq!(lines[0]["exchanges"].as_array().unwrap().len(), 1);
     assert_eq!(
         lines[0]["exchanges"][0]["request"]["url"],
         "http://recording.test/v1/chat/completions"
