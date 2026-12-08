@@ -5612,7 +5612,7 @@ impl BranchTool {
         let items = if after == next {
             Vec::new()
         } else {
-            line_read_items(&self.tree, &target.id, after, next)
+            line_read_items(&self.tree, &target.id, after, next, head)
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?
         };
@@ -5748,16 +5748,133 @@ async fn line_read_items(
     branch: &str,
     after: u64,
     through: u64,
+    head: u64,
 ) -> Result<Vec<serde_json::Value>> {
     let mut facts = Vec::new();
+    let input_reply = tree
+        .read(
+            branch.into(),
+            TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: Some(TimelinePosition {
+                    branch_id: branch.into(),
+                    sequence: after + 1,
+                }),
+                through: Some(through),
+                include_publishing: false,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::In {
+                        value: QueryOperand::Field {
+                            path: "kind".into(),
+                        },
+                        values: vec![serde_json::json!("input/message")],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: ["position.sequence", "id", "data"]
+                            .map(String::from)
+                            .to_vec(),
+                    },
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::new(through - after).unwrap(),
+                    after: None,
+                }),
+            },
+        )
+        .await?;
+    let QueryOutput::Rows { rows } = input_reply.result else {
+        unreachable!("line read input fields")
+    };
+    let mut inputs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let [
+            QueryValue::Value { value: sequence },
+            QueryValue::Value {
+                value: serde_json::Value::String(id),
+            },
+            QueryValue::Value { value: data },
+        ] = row.values.as_slice()
+        else {
+            unreachable!("line read input identity")
+        };
+        let sequence = sequence.as_u64().expect("event sequence");
+        let data: InputMessageData = serde_json::from_value(data.clone()).expect("input fields");
+        inputs.push((sequence, id.clone(), data));
+    }
+    if !inputs.is_empty() {
+        let mut deleted = std::collections::HashSet::new();
+        for chunk in inputs.chunks(128) {
+            let mut query = TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: None,
+                through: Some(head),
+                include_publishing: false,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::And {
+                        conditions: vec![
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "kind".into(),
+                                },
+                                values: vec![serde_json::json!("input/deleted")],
+                            },
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "data.input_id".into(),
+                                },
+                                values: chunk
+                                    .iter()
+                                    .map(|(_, id, _)| serde_json::json!(id))
+                                    .collect(),
+                            },
+                        ],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: vec!["data.input_id".into()],
+                    },
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::new(128).unwrap(),
+                    after: None,
+                }),
+            };
+            loop {
+                let reply = tree.read(branch.into(), query.clone()).await?;
+                let QueryOutput::Rows { rows } = reply.result else {
+                    unreachable!("deleted input identities")
+                };
+                for row in rows {
+                    let [
+                        QueryValue::Value {
+                            value: serde_json::Value::String(id),
+                        },
+                    ] = row.values.as_slice()
+                    else {
+                        unreachable!("deleted input identity")
+                    };
+                    deleted.insert(id.clone());
+                }
+                let Some(next) = reply.next else {
+                    break;
+                };
+                query.page.as_mut().unwrap().after = Some(next);
+            }
+        }
+        for (sequence, id, data) in inputs {
+            if !deleted.contains(&id) {
+                facts.push((sequence, LineRead::Input(data)));
+            }
+        }
+    }
     let selections: [(&[&str], &[&str]); 3] = [
         (
-            &[
-                "input/message",
-                "step/text",
-                "step/tool-use-start",
-                "turn/end",
-            ],
+            &["step/text", "step/tool-use-start", "turn/end"],
             &["position.sequence", "kind", "data"],
         ),
         (
@@ -5832,9 +5949,6 @@ async fn line_read_items(
                         QueryValue::Value { value: data },
                     ],
                 ) => match kind.as_str() {
-                    "input/message" => {
-                        LineRead::Input(serde_json::from_value(data.clone()).expect("input fields"))
-                    }
                     "step/text" => {
                         LineRead::Text(serde_json::from_value(data.clone()).expect("text fields"))
                     }

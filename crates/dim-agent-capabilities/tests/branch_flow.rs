@@ -15279,3 +15279,165 @@ async fn a_restart_settles_an_interrupted_create_when_the_source_lookup_fails() 
     );
     soon(agent.close()).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branch_read_excludes_deleted_pre_edit_inputs_across_pages_and_fresh_reads() {
+    use dim_agent_capabilities::input_queue::{
+        InputQueue, InputUpdate, InputUpdateRequest, PendingRequest,
+    };
+
+    let probe = Arc::new(Probe::default());
+    let gates = Arc::new(GateModel::default());
+    let agent = MinimalHost::start(&builder_with_gates(&probe, &gates))
+        .await
+        .unwrap();
+    let session = patient(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let child = open_line(&session, "inspect parent edits").await;
+    patient(session.idle("main")).await.unwrap();
+    patient(session.idle(&child)).await.unwrap();
+
+    patient(session.submit("GATE-MAIN".into(), InputMode::Queue, "main"))
+        .await
+        .unwrap();
+    patient(gates.main_entered.notified()).await;
+
+    let original = patient(session.submit("pre-edit draft".into(), InputMode::Queue, "main"))
+        .await
+        .unwrap();
+    let trailing = patient(session.submit("keep trailing".into(), InputMode::Queue, "main"))
+        .await
+        .unwrap();
+    let queue = session
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
+    assert!(
+        queue
+            .pending(PendingRequest {
+                input_id: trailing.id.clone(),
+                published_cutoff: Some(trailing.sequence),
+            })
+            .await
+            .unwrap()
+            .pending
+    );
+
+    let outcome = queue
+        .update(InputUpdateRequest {
+            input_id: original.id.clone(),
+            user: UserInput {
+                content: vec![ContentBlock::Text {
+                    text: "post-edit final".into(),
+                }],
+            },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome.update, InputUpdate::Updated { .. }));
+
+    gates.main_release.notify_one();
+    patient(session.idle("main")).await.unwrap();
+
+    let extract_inputs = |items: &[serde_json::Value]| -> Vec<String> {
+        items
+            .iter()
+            .filter(|item| item["type"] == "input")
+            .filter_map(|item| {
+                item["user"]["content"]
+                    .as_array()?
+                    .first()?
+                    .get("text")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect()
+    };
+
+    let fresh = tool_call(
+        &session,
+        &child,
+        r#"{"action":"read","branch":"main","after":0,"limit":200}"#,
+    )
+    .await;
+    assert_eq!(fresh.is_error, None, "{:?}", fresh.content);
+    let fresh_page = fresh.structured_content.unwrap();
+    assert_eq!(fresh_page["done"], serde_json::json!(true));
+    let fresh_head = fresh_page["nextCursor"].as_u64().unwrap();
+    let fresh_texts = extract_inputs(fresh_page["items"].as_array().unwrap());
+    assert!(
+        !fresh_texts.iter().any(|text| text == "pre-edit draft"),
+        "fresh read from 0 must exclude deleted pre-edit input: {fresh_texts:?}"
+    );
+    assert_eq!(
+        fresh_texts
+            .iter()
+            .filter(|text| text.as_str() == "post-edit final")
+            .count(),
+        1,
+        "{fresh_texts:?}"
+    );
+    assert_eq!(
+        fresh_texts
+            .iter()
+            .filter(|text| text.as_str() == "keep trailing")
+            .count(),
+        1,
+        "{fresh_texts:?}"
+    );
+
+    let boundary = tool_call(
+        &session,
+        &child,
+        &format!(
+            r#"{{"action":"read","branch":"main","after":{},"limit":1}}"#,
+            original.sequence - 1
+        ),
+    )
+    .await;
+    assert_eq!(boundary.is_error, None, "{:?}", boundary.content);
+    let boundary_page = boundary.structured_content.unwrap();
+    assert_eq!(
+        boundary_page["nextCursor"],
+        serde_json::json!(original.sequence)
+    );
+    let boundary_texts = extract_inputs(boundary_page["items"].as_array().unwrap());
+    assert!(
+        boundary_texts.is_empty(),
+        "a page ending between original input and its deletion must not expose pre-edit text: {boundary_texts:?}"
+    );
+
+    let mut cursor = 0u64;
+    let mut paged_texts = Vec::new();
+    while cursor < fresh_head {
+        let reply = tool_call(
+            &session,
+            &child,
+            &format!(r#"{{"action":"read","branch":"main","after":{cursor},"limit":2}}"#),
+        )
+        .await;
+        assert_eq!(reply.is_error, None, "{:?}", reply.content);
+        let page = reply.structured_content.unwrap();
+        let items: Vec<_> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["sequence"].as_u64().unwrap() <= fresh_head)
+            .cloned()
+            .collect();
+        paged_texts.extend(extract_inputs(&items));
+        let next = page["nextCursor"].as_u64().unwrap();
+        assert!(
+            next > cursor,
+            "paged read must advance cursor past {cursor}"
+        );
+        cursor = next;
+    }
+    assert_eq!(
+        paged_texts, fresh_texts,
+        "paged reads across the edit boundary must match fresh reads from 0"
+    );
+
+    patient(agent.close()).await.unwrap();
+}

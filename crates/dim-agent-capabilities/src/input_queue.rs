@@ -1044,6 +1044,13 @@ impl DynPlugin for InputMethodsPlugin {
                                 &cancel,
                             )
                             .await?;
+                            SessionFiles::validate_images(
+                                files.as_deref(),
+                                &scope.session_id(),
+                                &p.user.content,
+                                &cancel,
+                            )
+                            .await?;
                             let update = scope.line_call(LineCall::new(
                                 p.branch_id,
                                 "inputQueue",

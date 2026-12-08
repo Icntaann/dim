@@ -1574,6 +1574,94 @@ async fn held_input_update_validates_and_replaces_attachments() {
     assert_eq!(for_a.unwrap()["fileId"], second_file, "{sources}");
     assert_eq!(for_b.unwrap()["fileId"], second_file, "{sources}");
 
+    let png_bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP4zwAE/xkgFAAb8gP9PpddpAAAAABJRU5ErkJggg==",
+    )
+    .unwrap();
+    let png_path = home.0.join("update-image.png");
+    std::fs::write(&png_path, &png_bytes).unwrap();
+    let imported = client
+        .rpc(
+            "attachment.import",
+            json!({"sessionId": session, "path": png_path, "image": true}),
+        )
+        .await;
+    assert!(imported.get("error").is_none(), "{imported}");
+    let session_image = json!({"type": "image", "source": imported["result"]["image"]});
+    let foreign_imported = client
+        .rpc(
+            "attachment.import",
+            json!({"sessionId": other, "path": png_path, "image": true}),
+        )
+        .await;
+    assert!(
+        foreign_imported.get("error").is_none(),
+        "{foreign_imported}"
+    );
+    let foreign_image = json!({"type": "image", "source": foreign_imported["result"]["image"]});
+    let inline_image = json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "mediaType": "image/png",
+            "data": "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP4zwAE/xkgFAAb8gP9PpddpAAAAABJRU5ErkJggg=="
+        }
+    });
+    let too_many_images: Vec<_> = (0..21).map(|_| session_image.clone()).collect();
+
+    for (label, bad_content) in [
+        (
+            "inline base64",
+            json!([{"type": "text", "text": "inline"}, inline_image]),
+        ),
+        (
+            "foreign image",
+            json!([{"type": "text", "text": "foreign"}, foreign_image]),
+        ),
+        ("more than 20 images", json!(too_many_images)),
+    ] {
+        let bad = client
+            .rpc(
+                "session.input.update",
+                json!({
+                    "sessionId": session,
+                    "branchId": "main",
+                    "inputId": new_id_a,
+                    "user": {"content": bad_content}
+                }),
+            )
+            .await;
+        assert!(
+            bad.get("error").is_some(),
+            "{label} must be rejected: {bad}"
+        );
+    }
+
+    let with_image = client
+        .rpc(
+            "session.input.update",
+            json!({
+                "sessionId": session,
+                "branchId": "main",
+                "inputId": new_id_a,
+                "user": {"content": [{"type": "text", "text": "A with image"}, session_image]}
+            }),
+        )
+        .await;
+    assert_eq!(with_image["result"]["status"], "updated", "{with_image}");
+    let image_id_a = with_image["result"]["inputId"].as_str().unwrap().to_owned();
+    let after_image = client.rpc("session.input.pending", base.clone()).await;
+    let held_after: Vec<_> = after_image["result"]["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["applied"] == false)
+        .collect();
+    assert_eq!(held_after.len(), 2, "{after_image}");
+    assert_eq!(held_after[0]["inputId"], image_id_a);
+    assert_eq!(held_after[0]["user"]["content"][1]["type"], "image");
+
     model.release.cancel();
     let active = server.agent().unwrap().get_session(&session).unwrap();
     active.idle("main").await.unwrap();
