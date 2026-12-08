@@ -751,6 +751,14 @@ fn declarations(root: &Path) -> Result<String> {
             "dim_agent_capabilities::file_storage::Name",
             "import('./plugin.js').FsEntryName",
         )
+        .declared(
+            "dim_agent_capabilities::skills::SkillIssue",
+            "import('./plugin.js').SkillIssue",
+        )
+        .declared(
+            "dim_agent_capabilities::hooks::HookSourceSnapshot",
+            "import('./plugin.js').HookSourceSnapshot",
+        )
         .declared("serde_json::Value", "import('./plugin.js').BridgeJsonValue")
         .declared("dim_app_server::protocol::SessionIds", "string[]")
         .declared("dim_app_server::protocol::Workspaces", "string | string[]")

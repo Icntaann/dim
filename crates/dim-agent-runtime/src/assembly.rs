@@ -471,6 +471,20 @@ impl AgentBuilder {
         }));
         self
     }
+    pub fn session_private_value<T: ?Sized + Send + Sync + 'static>(
+        &mut self,
+        name: &'static str,
+        value: Arc<T>,
+    ) -> &mut Self {
+        self.assembly.values.push(Arc::new(move |ctx, scope| {
+            ctx.provide_at::<T>(
+                rutis::host::Key::named(name).instance(scope.instance),
+                value.clone(),
+            )?;
+            Ok(())
+        }));
+        self
+    }
     pub fn session_data_value<T>(&mut self, value: Arc<T>) -> &mut Self
     where
         T: rutis_bridge::session::HostDispatch + 'static,

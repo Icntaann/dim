@@ -353,6 +353,12 @@ export type {
   PromptSuggestionSettingsError, PromptSuggestionSettingsErrorThrown,
   PermissionRules, PermissionRulesReply, PermissionRulesError, PermissionRulesErrorThrown,
   CommandRule, CommandMatch, CommandRuleDecision,
+  SkillsCatalog, SkillRoot, PluginRoot, SkillsBranch, SkillSummary,
+  SkillsFaceError, SkillsFaceErrorThrown,
+  HooksService, RegisterHooksPlugin, HooksPluginRequest, HookRefusal, HookSourcesRequest,
+  HookSourcesSnapshot, HooksFaceError, HooksFaceErrorThrown,
+  McpService, RegisterMcpPlugin, McpPluginRequest, McpFaceError, McpFaceErrorThrown,
+  McpErrorThrown,
 } from './branch-services.js';
 export interface HistoryPage { through: number; events: AgentEvent[] }
 export type SessionsErrorCode = import('./branch-services.js').SessionsErrorThrown['code'];
@@ -841,13 +847,6 @@ export type TimelineStore = import('./branch-services.js').TimelineStoreFace;
 
 export type FsEntryName = string | { Unix: number[] } | { Windows: number[] };
 
-/** One enabled Skill in the current Session view. */
-export type SkillSummary = { id: string; name: string; description: string; userInvocable: boolean };
-/** Branch service backed by its Session Skills owner. */
-export interface SkillsBranch {
-  list(request: Record<string, never>): SkillSummary[];
-}
-
 export type ApprovalDestination = {
   branchId: string;
   delegationId: string;
@@ -860,34 +859,19 @@ export interface CollaborationSession {
   approvalDestination(request: { memberSessionId: string }): ApprovalDestination | null;
 }
 
-/** Process MCP owner operations for PluginManager content; credentials and connections stay private. */
-export interface McpService {
-  register(request: { plugin: string; dir: string; document: JsonValue }): Promise<null>;
-  withdraw(request: { plugin: string }): Promise<null>;
-  plugins(request: Record<string, never>): Promise<string[]>;
-  refusal(request: { plugin: string }): [string, string | null] | null;
-}
-
 export type SkillIssue =
   | { kind: 'invalidManifest'; path: string; reason: string }
   | { kind: 'unreadable'; path: string; reason: string }
   | { kind: 'rootUnreadable'; root: string; reason: string }
   | { kind: 'scanLimitReached'; root: string };
-/** Process Skills owner operations for plugin content; discovery state stays private. */
-export interface SkillsCatalog {
-  register(request: { plugin: string; root: string }): Promise<SkillIssue[]>;
-  withdraw(request: { plugin: string }): Promise<null>;
-  plugins(request: Record<string, never>): Promise<string[]>;
-  issues(request: { plugin: string }): Promise<SkillIssue[]>;
-}
 
-/** Hooks-owned plugin content registration; see Hooks A.2. */
-export interface HooksService {
-  register(request: { plugin: string; dir: string; document: JsonValue }): Promise<null>;
-  withdraw(request: { plugin: string }): Promise<null>;
-  plugins(request: Record<string, never>): Promise<string[]>;
-  refusal(request: { plugin: string }): [error: string, reason: string | null] | null;
-}
+export type HookSourceSnapshot = {
+  id: string;
+  path: FsEntryName | null;
+  enabled: boolean;
+  state: 'ok' | 'missing' | { invalid: string };
+  document: BridgeJsonValue | null;
+};
 
 /** The ToolRegistry owner's read-only source status view. */
 export interface ToolSourceRejection { version: string; reason: string }

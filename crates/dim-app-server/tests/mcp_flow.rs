@@ -3,7 +3,7 @@ use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
 use dim_app_server::{
     mcp::{
-        McpChange, McpError, McpPlugin, McpService, McpSource,
+        McpChange, McpError, McpOperations, McpPlugin, McpService, McpSource, RegisterMcpPlugin,
         config::{
             McpPluginServers, McpProjectEnablement, McpSecrets, McpServerSettings, McpSettings,
             RemoteTransport,
@@ -27,10 +27,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::mcp_host;
 
-type Services = (Arc<McpService>, Arc<Settings>, Arc<FileStorage>);
+type Services = (Arc<McpOperations>, Arc<Settings>, Arc<FileStorage>);
 struct Capture {
     services: Arc<OnceLock<Services>>,
-    mcp: Key<McpService>,
+    mcp: Key<McpOperations>,
     settings: Key<Settings>,
     files: Key<FileStorage>,
 }
@@ -38,7 +38,7 @@ impl Capture {
     fn new(names: &Names<'_>, services: Arc<OnceLock<Services>>) -> rutis::Result<Self> {
         Ok(Self {
             services,
-            mcp: dim_app_server::mcp::owner_key(),
+            mcp: dim_app_server::mcp::management_key(),
             settings: names.key()?,
             files: names.key()?,
         })
@@ -648,7 +648,7 @@ async fn settled_at(
 }
 
 async fn set_project(
-    mcp: &McpService,
+    mcp: &McpOperations,
     root: usize,
     enabled: bool,
     cancel: &CancellationToken,
@@ -955,7 +955,7 @@ async fn framework_precancellation_closes_admission_before_dependent_cleanup_fin
         release: Arc<tokio::sync::Notify>,
     }
     impl Plugin for SlowConsumer {
-        type Deps = Arc<dim_app_server::mcp::McpServiceBinding>;
+        type Deps = Arc<dim_app_server::mcp::McpService>;
         fn name(&self) -> &str {
             "SlowMcpConsumer"
         }
@@ -2728,16 +2728,17 @@ async fn a_stored_plugin_document_decodes_entry_by_entry() {
     assert_eq!(error.field.as_deref(), Some("timeout"));
 
     fixture
-        .mcp
-        .register_plugin(
-            "demo".into(),
-            dir,
-            json!({"mcpServers": {
+        .root
+        .get::<McpService>()
+        .unwrap()
+        .register(RegisterMcpPlugin {
+            plugin: "demo".into(),
+            dir: dir.to_string_lossy().into_owned(),
+            document: json!({"mcpServers": {
                 "good": {"command": "good-server"},
                 "bad": {"command": "bad-server", "timeout": 5000}
             }}),
-            &cancel,
-        )
+        })
         .await
         .unwrap();
     let catalog = fixture.mcp.catalog(None, &cancel).await.unwrap();
@@ -2758,17 +2759,18 @@ async fn a_plugin_document_cannot_set_the_wrappers_members() {
     let dir = fixture.home.join("plugin-dir");
     fs::create_dir_all(&dir).unwrap();
     fixture
-        .mcp
-        .register_plugin(
-            "demo".into(),
-            dir.clone(),
-            json!({
+        .root
+        .get::<McpService>()
+        .unwrap()
+        .register(RegisterMcpPlugin {
+            plugin: "demo".into(),
+            dir: dir.to_string_lossy().into_owned(),
+            document: json!({
                 "mcpServers": {"good": {"command": "good-server"}},
                 "dir": "/somewhere/else",
                 "note": {"extension": true}
             }),
-            &cancel,
-        )
+        })
         .await
         .unwrap();
 
@@ -2782,13 +2784,14 @@ async fn a_plugin_document_cannot_set_the_wrappers_members() {
     let other = fixture.home.join("other-dir");
     fs::create_dir_all(&other).unwrap();
     fixture
-        .mcp
-        .register_plugin(
-            "other".into(),
-            other,
-            json!({"mcpServers": {"tool": {"command": "other-server"}}}),
-            &cancel,
-        )
+        .root
+        .get::<McpService>()
+        .unwrap()
+        .register(RegisterMcpPlugin {
+            plugin: "other".into(),
+            dir: other.to_string_lossy().into_owned(),
+            document: json!({"mcpServers": {"tool": {"command": "other-server"}}}),
+        })
         .await
         .unwrap();
     let catalog = fixture.mcp.catalog(None, &cancel).await.unwrap();
@@ -3025,5 +3028,75 @@ async fn a_disabled_project_server_stops_when_the_records_cannot_be_read() {
     );
 
     fs::remove_dir(&secrets_path).unwrap();
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn mcp_service_face_pins_wire_error_codes_and_structured_data() {
+    use dim_app_server::mcp::McpFaceError;
+    use rutis_bridge::session::{HostDispatch, Value as BridgeValue, host_key, settle};
+
+    let fixture = Fixture::new().await;
+    let dir = fixture.home.join("plugin-dir");
+    fs::create_dir_all(&dir).unwrap();
+    let face = fixture
+        .root
+        .get_at::<dyn HostDispatch>(&host_key("mcpService"))
+        .expect("mcpService data face");
+
+    let invalid = settle(
+        face.invoke(
+            "register",
+            BridgeValue::List(vec![
+                json!({
+                    "plugin": "broken",
+                    "dir": dir,
+                    "document": {"mcpServers": {"escape": {"command": "echo", "cwd": "/tmp"}}}
+                })
+                .into(),
+            ]),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(invalid.code(), Some("mcp_invalid_config"), "{invalid}");
+    let data = invalid.data().expect("structured McpFaceError payload");
+    assert_eq!(data["code"], "mcp_invalid_config");
+    assert!(data["reason"].is_string(), "{data}");
+
+    let conflict_data = serde_json::to_value(McpFaceError::from(McpError::Settings(
+        SettingsError::Conflict,
+    )))
+    .unwrap();
+    assert_eq!(conflict_data["code"], "mcp_settings_conflict");
+
+    let reloading_data = serde_json::to_value(McpFaceError::from(McpError::Closed)).unwrap();
+    assert_eq!(reloading_data["code"], "service_reloading");
+
+    let interrupted_data = serde_json::to_value(McpFaceError::from(McpError::Cancelled)).unwrap();
+    assert_eq!(interrupted_data["code"], "operation_interrupted");
+
+    let read_data = serde_json::to_value(McpFaceError::from(McpError::Settings(
+        SettingsError::Persistence,
+    )))
+    .unwrap();
+    assert_eq!(read_data["code"], "mcp_settings_read");
+
+    let join_error = tokio::spawn(async {
+        panic!("internal secret");
+    })
+    .await
+    .unwrap_err();
+    let worker_data =
+        serde_json::to_value(McpFaceError::from(McpError::Worker(join_error))).unwrap();
+    assert_eq!(worker_data["code"], "mcp_unavailable");
+    assert_eq!(worker_data["message"], "MCP worker failed");
+
+    let extra = face
+        .invoke("plugins", BridgeValue::List(vec![json!({}).into()]))
+        .unwrap_err();
+    assert!(extra.to_string().contains("0 arguments"), "{extra}");
+
     fixture.close().await;
 }

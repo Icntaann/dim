@@ -269,31 +269,22 @@ fn host_error_message(message: String) -> dim_agent_capabilities::host::HostErro
     dim_agent_capabilities::host::HostError::failed(message)
 }
 
-pub fn install(builder: &mut AgentBuilder, product_home: Option<PathBuf>) {
+pub fn install(builder: &mut AgentBuilder) {
     crate::register_names(builder.catalog_mut());
-    builder.require_feature(
-        Feature::new("HookSources").session("HookSources", move |names| {
-            Ok(Box::new(HookSourcesPlugin::new(
-                names,
-                product_home.clone(),
-            )?))
-        }),
-    );
+    builder.require_feature(Feature::new("HookSources").session("HookSources", |names| {
+        Ok(Box::new(HookSourcesPlugin::new(names)?))
+    }));
 }
 
 struct HookSourcesPlugin {
     host: Key<HookSourcesHost>,
-    settings: Key<Settings>,
-    files: Key<FileStorage>,
-    home: Option<PathBuf>,
+    service: Key<HooksService>,
 }
 impl HookSourcesPlugin {
-    fn new(names: &Names<'_>, home: Option<PathBuf>) -> rutis::Result<Self> {
+    fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             host: names.key()?,
-            settings: names.key()?,
-            files: names.key()?,
-            home,
+            service: names.key()?,
         })
     }
 }
@@ -302,20 +293,12 @@ impl DynPlugin for HookSourcesPlugin {
         "HookSources"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.settings.erase(), self.files.erase()]
+        vec![self.service.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let settings = ctx.require_at(&self.settings)?;
-            let files = ctx.require_at(&self.files)?;
-            ctx.provide_at(
-                self.host.clone(),
-                Arc::new(HookSourcesHost(Arc::new(SettingsHookSources {
-                    settings,
-                    files,
-                    home: self.home.clone(),
-                }))),
-            )?;
+            let service = ctx.require_at(&self.service)?;
+            ctx.provide_at(self.host.clone(), Arc::new(HookSourcesHost(service)))?;
             Ok(Effect::Done)
         })
     }
@@ -403,143 +386,143 @@ fn error(error: SettingsError) -> RpcError {
     RpcError::app(-32000, kind, error.to_string())
 }
 
-fn reader(
-    settings: &Arc<Settings>,
-    files: &Arc<FileStorage>,
-    home: Option<PathBuf>,
-) -> Arc<SettingsHookSources> {
-    Arc::new(SettingsHookSources {
-        settings: settings.clone(),
-        files: files.clone(),
-        home,
-    })
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookRefusal {
+    pub detail: String,
+    pub reason: Option<&'static str>,
 }
 
-pub type HookRefusal = (String, Option<&'static str>);
+#[derive(Debug, Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum HooksFaceError {
+    #[error("{message}")]
+    UnknownSource { message: String },
+    #[error("{message}")]
+    Invalid { message: String },
+    #[error("{message}")]
+    InvalidScope { message: String },
+    #[error("{message}")]
+    InvalidDocument {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'static str>,
+    },
+    #[error("{message}")]
+    UserOnly { message: String },
+    #[error("{message}")]
+    Conflict { message: String },
+    #[error("{message}")]
+    Unsynced { message: String },
+    #[error("{message}")]
+    Closed { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
+    #[error("{message}")]
+    Storage { message: String },
+}
+
+impl HooksFaceError {
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::InvalidDocument { reason, .. } => *reason,
+            _ => None,
+        }
+    }
+}
+
+impl From<SettingsError> for HooksFaceError {
+    fn from(error: SettingsError) -> Self {
+        let message = error.to_string();
+        let reason = error.reason();
+        match error {
+            SettingsError::UnknownSource => Self::UnknownSource { message },
+            SettingsError::InvalidSource => Self::Invalid { message },
+            SettingsError::InvalidScope(_) => Self::InvalidScope { message },
+            SettingsError::Document(_)
+            | SettingsError::DocumentShape { .. }
+            | SettingsError::Invalid(_)
+            | SettingsError::Registration { .. } => Self::InvalidDocument { message, reason },
+            SettingsError::UserOnlyField(_) => Self::UserOnly { message },
+            SettingsError::Conflict => Self::Conflict { message },
+            SettingsError::Storage(FileError::Unsynced { .. }) => Self::Unsynced { message },
+            SettingsError::Closed => Self::Closed { message },
+            SettingsError::Cancelled => Self::Cancelled { message },
+            SettingsError::Storage(_) | SettingsError::Persistence | SettingsError::Worker(_) => {
+                Self::Storage { message }
+            }
+        }
+    }
+}
+
+impl From<dim_agent_capabilities::host::HostError> for HooksFaceError {
+    fn from(error: dim_agent_capabilities::host::HostError) -> Self {
+        match error {
+            dim_agent_capabilities::host::HostError::Cancelled(message) => {
+                Self::Cancelled { message }
+            }
+            dim_agent_capabilities::host::HostError::Failed { message, .. } => {
+                Self::Storage { message }
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct HooksService {
     settings: Arc<Settings>,
     refused: Arc<Mutex<BTreeMap<String, HookRefusal>>>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RegisterPlugin {
-    plugin: String,
-    dir: String,
-    document: serde_json::Value,
+    reader: Arc<SettingsHookSources>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PluginRequest {
-    plugin: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NoArguments {}
-
-fn face_request<T: serde::de::DeserializeOwned>(
-    args: rutis_bridge::session::Value,
-) -> Result<T, rutis_bridge::session::Error> {
-    let invalid = || {
-        rutis_bridge::exports::failure(
-            "hooksService",
-            "invalid_request",
-            "expected one hooksService request object".into(),
-            None,
-        )
-    };
-    let args = args.list().map_err(|_| invalid())?;
-    let [value] = args.as_slice() else {
-        return Err(invalid());
-    };
-    let value = value.clone().json().map_err(|_| invalid())?;
-    if !value.is_object() {
-        return Err(invalid());
-    }
-    serde_json::from_value(value).map_err(|_| invalid())
-}
-
-fn face_reply<T: Serialize>(result: crate::settings::Result<T>) -> rutis_bridge::session::Reply {
-    match result {
-        Ok(value) => rutis_bridge::session::arg(&value),
-        Err(error) => Err(rutis_bridge::exports::failure(
-            "hooksService",
-            error.code(),
-            error.to_string(),
-            error
-                .reason()
-                .map(|reason| serde_json::json!({"reason": reason})),
-        )),
-    }
-}
-
-impl rutis_bridge::session::HostDispatch for HooksService {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(
-            serde_json::json!({"register":"async", "withdraw":"async", "plugins":"async", "refusal":"sync"}),
-        )
-    }
-
-    fn invoke(
+impl ReadHookSources for HooksService {
+    fn sources(
         &self,
-        method: &str,
-        args: rutis_bridge::session::Value,
-    ) -> rutis_bridge::session::Reply {
-        use rutis_bridge::session::Value;
-        let owner = self.clone();
-        let cancel = CancellationToken::new();
-        match method {
-            "register" => {
-                let RegisterPlugin {
-                    plugin,
-                    dir,
-                    document,
-                } = face_request(args)?;
-                Ok(Value::future(async move {
-                    let _cancel = cancel.clone().drop_guard();
-                    face_reply(
-                        owner
-                            .register_plugin(plugin, dir.into(), document, &cancel)
-                            .await,
-                    )
-                }))
-            }
-            "withdraw" => {
-                let PluginRequest { plugin } = face_request(args)?;
-                Ok(Value::future(async move {
-                    let _cancel = cancel.clone().drop_guard();
-                    face_reply(owner.withdraw_plugin(plugin, &cancel).await)
-                }))
-            }
-            "plugins" => {
-                let NoArguments {} = face_request(args)?;
-                Ok(Value::future(async move {
-                    let _cancel = cancel.clone().drop_guard();
-                    face_reply(owner.plugins(&cancel).await)
-                }))
-            }
-            "refusal" => {
-                let PluginRequest { plugin } = face_request(args)?;
-                rutis_bridge::session::arg(&self.plugin_refusal(&plugin))
-            }
-            _ => Err(rutis_bridge::session::Error::value(format!(
-                "unknown hooksService method {method}"
-            ))),
-        }
+        cwd: &Path,
+        cancel: CancellationToken,
+    ) -> dim_agent_capabilities::host::HostFuture<'_, HookSourcesSnapshot> {
+        self.reader.sources(cwd, cancel)
+    }
+
+    fn home(&self) -> Option<PathBuf> {
+        self.reader.home()
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterHooksPlugin {
+    pub plugin: String,
+    pub dir: String,
+    pub document: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HooksPluginRequest {
+    pub plugin: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookSourcesRequest {
+    pub cwd: String,
+}
+
+#[rutis::service]
 impl HooksService {
-    pub async fn register_plugin(
+    pub async fn register(
         &self,
-        plugin: String,
-        dir: PathBuf,
-        document: serde_json::Value,
-        cancel: &CancellationToken,
-    ) -> crate::settings::Result<()> {
+        request: RegisterHooksPlugin,
+    ) -> std::result::Result<(), HooksFaceError> {
+        let cancel = CancellationToken::new();
+        let _cancelled = cancel.clone().drop_guard();
+        let RegisterHooksPlugin {
+            plugin,
+            dir,
+            document,
+        } = request;
+        let dir = PathBuf::from(dir);
         let registration = serde_json::from_value::<HooksDocument>(document)
             .map_err(|_| SettingsError::Invalid("invalid hook document"))
             .and_then(|document| {
@@ -556,53 +539,68 @@ impl HooksService {
             });
         let result = match registration {
             Ok(registration) => {
-                self.set_plugin(plugin.clone(), Some(registration), cancel)
+                self.set_plugin(plugin.clone(), Some(registration), &cancel)
                     .await
             }
             Err(error) => {
-                let _ = self.set_plugin(plugin.clone(), None, cancel).await;
+                let _ = self.set_plugin(plugin.clone(), None, &cancel).await;
                 Err(error)
             }
         };
         let mut refused = self.refused.lock().unwrap();
         match &result {
-            Err(error) => refused.insert(plugin, (error.to_string(), error.reason())),
+            Err(error) => refused.insert(
+                plugin,
+                HookRefusal {
+                    detail: error.to_string(),
+                    reason: error.reason(),
+                },
+            ),
             Ok(()) => refused.remove(&plugin),
         };
-        result
+        Ok(result?)
     }
 
-    pub async fn withdraw_plugin(
+    pub async fn withdraw(
         &self,
-        plugin: String,
-        cancel: &CancellationToken,
-    ) -> crate::settings::Result<()> {
-        self.refused.lock().unwrap().remove(&plugin);
-        self.set_plugin(plugin, None, cancel).await
+        request: HooksPluginRequest,
+    ) -> std::result::Result<(), HooksFaceError> {
+        let cancel = CancellationToken::new();
+        let _cancelled = cancel.clone().drop_guard();
+        self.refused.lock().unwrap().remove(&request.plugin);
+        Ok(self.set_plugin(request.plugin, None, &cancel).await?)
     }
 
-    pub fn plugin_refusal(&self, plugin: &str) -> Option<HookRefusal> {
-        self.refused.lock().unwrap().get(plugin).cloned()
-    }
-
-    pub async fn plugins(
-        &self,
-        cancel: &CancellationToken,
-    ) -> crate::settings::Result<Vec<String>> {
-        Ok(
-            crate::settings::read_typed::<HooksPlugins>(
-                &self.settings,
-                SettingsScope::User,
-                cancel,
-            )
-            .await?
-            .document
-            .plugins
-            .into_keys()
-            .collect(),
+    pub async fn plugins(&self) -> std::result::Result<Vec<String>, HooksFaceError> {
+        let cancel = CancellationToken::new();
+        let _cancelled = cancel.clone().drop_guard();
+        Ok(crate::settings::read_typed::<HooksPlugins>(
+            &self.settings,
+            SettingsScope::User,
+            &cancel,
         )
+        .await?
+        .document
+        .plugins
+        .into_keys()
+        .collect())
     }
 
+    pub fn refusal(&self, request: HooksPluginRequest) -> Option<HookRefusal> {
+        self.refused.lock().unwrap().get(&request.plugin).cloned()
+    }
+
+    pub async fn sources(
+        &self,
+        request: HookSourcesRequest,
+    ) -> std::result::Result<HookSourcesSnapshot, HooksFaceError> {
+        let cancel = CancellationToken::new();
+        let _cancelled = cancel.clone().drop_guard();
+        Ok(self.reader.sources(Path::new(&request.cwd), cancel).await?)
+    }
+}
+
+impl HooksService {
     async fn set_plugin(
         &self,
         plugin: String,
@@ -682,16 +680,16 @@ impl DynPlugin for HooksSettingsPlugin {
             crate::settings::register_typed::<HooksDocument>(&settings, ctx)?;
             crate::settings::register_typed::<HooksProjects>(&settings, ctx)?;
             crate::settings::register_typed::<HooksPlugins>(&settings, ctx)?;
-            let service = Arc::new(HooksService {
+            let reader = Arc::new(SettingsHookSources {
+                settings: settings.clone(),
+                files: files.clone(),
+                home: self.product_home.clone(),
+            });
+            ctx.provide_as::<HooksService>(Arc::new(HooksService {
                 settings: settings.clone(),
                 refused: Arc::default(),
-            });
-            ctx.provide_as::<HooksService>(service.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("hooksService"),
-                service,
-            )?;
-            let reader = reader(&settings, &files, self.product_home.clone());
+                reader: reader.clone(),
+            }))?;
             methods.register(
                 ctx,
                 "hooks",

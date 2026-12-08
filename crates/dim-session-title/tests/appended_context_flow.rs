@@ -15,14 +15,14 @@ const HOOK: &str = "<dim-hooks kind=\"prompt-submit\">The parser's entry points 
 const SKILL: &str = "<dim-skill name=\"check\">\nSkill: check\nDescription: D\nFile: /tmp/check/SKILL.md\n\nInstructions:\nBODY\n</dim-skill>";
 const HOOK_CONTEXT: &str = "Read src/parser.rs before answering.";
 
-fn builder(home: &std::path::Path) -> AgentBuilder {
+fn builder(_home: &std::path::Path) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     dim_session_title::install(&mut builder);
     defaults::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_app_server::collaboration::install(&mut builder);
-    dim_app_server::hooks_settings::install(&mut builder, Some(home.to_owned()));
+    dim_app_server::hooks_settings::install(&mut builder);
     dim_agent_capabilities::hooks::install(&mut builder);
     builder
 }

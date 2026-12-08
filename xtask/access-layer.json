@@ -92,21 +92,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/skills/face.rs",
-      "item": "SkillsCatalog"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/skills/mod.rs",
-      "item": "SkillsConfig::instructions"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/skills/session.rs",
-      "item": "SkillsBranch"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/tool_registry.rs",
       "item": "ForeignRegistry"
     },
@@ -207,23 +192,8 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/hooks_settings.rs",
-      "item": "HooksService"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/lib.rs",
       "item": "LocalIdDispatch"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/mcp/face.rs",
-      "item": "McpService"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-app-server/src/mcp/session.rs",
-      "item": "McpSession::subscribe"
     },
     {
       "kind": "rust-only-field",
@@ -419,6 +389,7 @@
     "sessionConfig",
     "sessionIdentity",
     "settingsService",
+    "skillsConfig",
     "skillsInstructionsSettingsHost",
     "summaryPromptSettingsHost",
     "timelineIdentity"
