@@ -337,9 +337,6 @@ async fn input_queue_withdraws_as_the_typed_service_does() {
             steer: Some(replacement),
             ..missing.clone()
         };
-        // A Steer candidate runs the Session's checks through the same
-        // entrance: with no check registered it proceeds, and an input the
-        // queue does not hold answers `notHeld`.
         let accepted = queue.withdraw(command.clone()).await.unwrap();
         assert!(matches!(
             accepted.withdrawal,
@@ -469,9 +466,6 @@ async fn wait_returns_the_typed_result() {
     host.close().await.unwrap();
 }
 
-/// `timelineContext.inputIfHead` over the wire appends only while the last
-/// assigned sequence is still its `head`, and answers the committed event the
-/// native binding answers (principles §7.2; #1989).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_line_takes_input_only_while_its_head_stands() {
     fn input(id: &str, text: &str) -> InputMessageData {

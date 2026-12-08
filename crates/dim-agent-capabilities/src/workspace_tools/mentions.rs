@@ -1,9 +1,3 @@
-//! The files an `@` mention offers in a Session's workspace, for the
-//! `session.files.search` method: the index and ranking of the TUI's mention
-//! picker (`crates/dim-cli/src/ui/composer/mentions.rs`), so both clients offer
-//! the same files in the same order. Only paths under the workspace root are
-//! offered; a query that names a path outside it finds nothing.
-
 use ignore::WalkBuilder;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -16,10 +10,8 @@ pub const MAX_LIMIT: usize = 50;
 const MAX_DEPTH: usize = 8;
 const MAX_ENTRIES: usize = 50_000;
 const WALK_BUDGET: Duration = Duration::from_secs(2);
-/// A walked index is reused this long before the workspace is walked again.
 const INDEX_TTL: Duration = Duration::from_secs(10);
 
-/// Directories never walked, wherever they are.
 const SKIPPED: &[&str] = &[
     ".git",
     ".hg",
@@ -45,18 +37,14 @@ const SKIPPED: &[&str] = &[
 
 #[derive(Debug)]
 struct Entry {
-    /// Relative to the root, `/`-separated.
     rel: String,
-    /// `rel` lowercased once, as every query compares it.
     lower: String,
     dir: bool,
     depth: usize,
 }
 
-/// One file or directory the query finds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
-    /// Relative to the workspace root, `/`-separated, with no trailing `/` on a directory.
     pub relative_path: String,
     pub absolute_path: PathBuf,
     pub dir: bool,
@@ -64,10 +52,6 @@ pub struct Candidate {
 
 type Walked = HashMap<PathBuf, (Instant, Arc<Vec<Entry>>)>;
 
-/// The walked indexes of the workspace roots, each reused for [`INDEX_TTL`].
-/// The WorkspaceTools owner provides one instance at process scope, injected
-/// by every Session part and by `workspace.files.search`, so both entry
-/// points share one walk (WorkspaceTools §1).
 pub struct MentionIndex {
     walked: Mutex<Walked>,
     ttl: Duration,
@@ -83,9 +67,6 @@ impl Default for MentionIndex {
 }
 
 impl MentionIndex {
-    /// The index with `ttl` in place of the product's ten seconds, for tests
-    /// that must observe a rewalk without waiting that long. No product path
-    /// sets it.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
@@ -94,8 +75,6 @@ impl MentionIndex {
         }
     }
 
-    /// The roots the index holds: what the eviction every search performs
-    /// left. Test-only; the product reads no count.
     #[cfg(any(test, feature = "testing"))]
     pub fn walked_roots(&self) -> usize {
         self.walked
@@ -104,10 +83,6 @@ impl MentionIndex {
             .unwrap_or_default()
     }
 
-    /// `root`'s entries, reused while the walk is younger than the TTL. Every
-    /// call first drops the roots whose walk is past it, so an index that
-    /// lives as long as the process keeps only the roots still being
-    /// searched.
     fn entries(&self, root: &Path) -> Arc<Vec<Entry>> {
         if let Ok(mut walked) = self.walked.lock() {
             walked.retain(|_, (at, _)| at.elapsed() < self.ttl);
@@ -122,7 +97,6 @@ impl MentionIndex {
         entries
     }
 
-    /// The best `limit` matches of `query` under `root`, best first.
     pub fn search(&self, root: &Path, query: &str, limit: usize) -> Vec<Candidate> {
         if query.starts_with('~')
             || query.starts_with('/')
@@ -172,15 +146,10 @@ impl MentionIndex {
     }
 }
 
-/// The `limit` rule both file-search entry points share: `session.files.search`'s
-/// existing one. Absent is [`DEFAULT_LIMIT`], and any given value clamps to
-/// `1..=MAX_LIMIT`, so `0` answers one candidate. A negative value never
-/// reaches here: it fails the parameter's deserialization.
 pub fn parse_limit(limit: Option<usize>) -> usize {
     limit.map_or(DEFAULT_LIMIT, |limit| limit.clamp(1, MAX_LIMIT))
 }
 
-/// The reply's `candidates` array, the one shape both entry points return.
 pub fn candidates(found: &[Candidate]) -> Vec<Value> {
     found
         .iter()
@@ -194,8 +163,6 @@ pub fn candidates(found: &[Candidate]) -> Vec<Value> {
         .collect()
 }
 
-/// Walks `root` breadth first, honouring ignore files, within the depth,
-/// entry and time budget.
 fn walk(root: &Path) -> Vec<Entry> {
     let started = Instant::now();
     let walker = WalkBuilder::new(root)
@@ -239,9 +206,6 @@ fn walk(root: &Path) -> Vec<Entry> {
     entries
 }
 
-/// How well `query` matches `candidate`, both lowercased: an exact match, a
-/// prefix, a substring, then the letters in order with few gaps. `None` for
-/// no match; an empty query matches everything equally.
 pub fn score(query: &str, candidate: &str) -> Option<i64> {
     if query.is_empty() {
         return Some(0);

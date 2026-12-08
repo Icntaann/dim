@@ -1,10 +1,3 @@
-//! Hooks' parts: the command runner (Hooks A.3–A.5) and the six hook points
-//! of §3.2 and §3.4.
-//!
-//! `HooksSession` reads the sources and runs commands; `HooksBranch` folds the
-//! facts it consumes, decides each point and writes its inputs. A command
-//! never runs in a Dispatcher handler or under the commit lock: the handler
-//! advances the consumed view, starts the work and returns.
 use crate::{
     approval::Approval,
     branch_input::append_own,
@@ -50,19 +43,12 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-/// A hook's stdout is bounded; more than this is a failure (A.3).
-const STDOUT_LIMIT: usize = 64 * 1024;
-/// A blocking result's reason is the first 2 KiB of stderr (A.3).
-const STDERR_LIMIT: usize = 2 * 1024;
-/// Each hook's context is bounded (A.4).
-const CONTEXT_LIMIT: usize = 16 * 1024;
-/// Consecutive `Stop` follow-ups (A8).
+const STDOUT_LIMIT_BYTES: usize = 64 * 1024;
+const STDERR_LIMIT_BYTES: usize = 2 * 1024;
+const CONTEXT_LIMIT_BYTES: usize = 16 * 1024;
 const STOP_FOLLOW_UP_LIMIT: u32 = 3;
 const FOLLOW_UP_TAG: &str = "hooks:stop-follow-up:";
-/// The key prefix of a `SessionStart` block, which tells a started Session
-/// from one that has not run it.
 const SESSION_START_KEY: &str = "hooks:session-start/";
-/// Variables the hook environment sets and never inherits.
 const MANAGED_ENV: [&str; 7] = [
     "DIM_PROJECT_DIR",
     "DIM_HOOK_EVENT",
@@ -73,38 +59,21 @@ const MANAGED_ENV: [&str; 7] = [
     "GROK_PLUGIN_ROOT",
 ];
 
-/// What one command produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HookResult {
-    /// Exit 0, with its bounded stdout.
     Success { stdout: String },
-    /// Exit 2: the handler blocked, and this is the bounded stderr.
     Blocked { reason: String },
-    /// Any other exit, a signal, a timeout, a cancellation or an oversized
-    /// stdout.
-    Failed {
-        reason: String,
-        /// The first [`STDERR_LIMIT`] bytes of its standard error, which the
-        /// diagnostic carries (§7). Never standard output or the payload.
-        stderr: String,
-    },
+    Failed { reason: String, stderr: String },
 }
-/// One handler's run, at its catalog position.
 #[derive(Clone, Debug)]
 pub struct HookRun {
     pub result: HookResult,
-    /// What the handler asks for when its command fails, times out or is
-    /// cancelled (A.5).
     pub on_failure: OnFailure,
-    /// The source of the handler that ran, for the diagnostics a point
-    /// raises after the run (A.4).
     pub source: HookSourceId,
 }
 
-/// One running handler: its catalog position, then its result.
 type PendingRun = Pin<Box<dyn Future<Output = (usize, HookResult)> + Send>>;
 
-/// The Session service that reads the sources and runs commands.
 pub struct HooksRuntime {
     sources: Arc<HookSourcesHost>,
     platform: Arc<HostPlatform>,
@@ -116,8 +85,6 @@ pub struct HooksRuntime {
 }
 
 impl HooksRuntime {
-    /// Every source for this Session's working directory. A failed read is a
-    /// diagnostic, and the caller runs no hooks (appendix C).
     async fn snapshot(&self) -> Option<HookSourcesSnapshot> {
         match self
             .sources
@@ -132,7 +99,6 @@ impl HooksRuntime {
         }
     }
 
-    /// The common fields of every payload (A.3).
     fn payload(&self, event: HookEvent, branch: &str) -> JsonObject {
         let preset = match self.config.permission_policy.preset {
             PermissionPreset::ReadOnly => "read-only",
@@ -155,8 +121,6 @@ impl HooksRuntime {
         .unwrap_or_default()
     }
 
-    /// Runs `handlers` concurrently and combines their results in catalog
-    /// order. An async handler is started and not waited for.
     async fn run(
         self: &Arc<Self>,
         handlers: &[HookHandler],
@@ -205,9 +169,6 @@ impl HooksRuntime {
         });
     }
 
-    /// `UserPromptSubmit` at an operator-input entry (A.6.2): the entry waits
-    /// for its hooks before writing anything. `Err` means the entry's own
-    /// call was interrupted, and nothing may be written.
     async fn submit_check(
         self: &Arc<Self>,
         request: &SubmitCheckRequest,
@@ -239,10 +200,6 @@ impl HooksRuntime {
         if cancel.is_cancelled() {
             return Err(interrupted());
         }
-        // An unload settles the pending check before the part goes: a handler
-        // that already finished keeps its own result, and only the ones still
-        // running answer by `onFailure` with `Hooks was unloaded` (§1, §3.3,
-        // A.5).
         let decisions = self
             .run_prompt_handlers(&matching, &payload, cancel, Some(&self.cancel))
             .await;
@@ -268,15 +225,6 @@ impl HooksRuntime {
         Ok(SubmitCheckReply::Proceed { blocks, warnings })
     }
 
-    /// Runs the handlers concurrently and returns their decisions in catalog
-    /// order up to and including the first one that stops the point; the
-    /// handlers after it are terminated (A.5). An `async` handler starts and
-    /// is not waited for.
-    ///
-    /// With `unload`, a part that unloads before the point settles it: a
-    /// handler that already finished keeps its own run, only the ones still
-    /// running are answered as [`UNLOADED`] (Hooks §1, §3.3, A.5), and one
-    /// whose process has not started does not start it.
     async fn run_ordered<T>(
         self: &Arc<Self>,
         handlers: &[HookHandler],
@@ -287,9 +235,6 @@ impl HooksRuntime {
     ) -> Vec<T> {
         let mut running: Vec<HookHandler> = Vec::new();
         let mut tokens: Vec<CancellationToken> = Vec::new();
-        // Each future carries its handler's catalog position in `running`,
-        // which is also its slot: `select_all` reorders the pending futures
-        // as each one finishes, so its own index is not a catalog position.
         let mut pending: Vec<PendingRun> = Vec::new();
         for handler in handlers {
             let mut fields = payload.clone();
@@ -321,9 +266,6 @@ impl HooksRuntime {
         let mut decisions = Vec::new();
         let mut stopped = None;
         for next in 0..running.len() {
-            // `pending` holds exactly the futures whose result has not
-            // arrived. Every slot from `next` on is either filled or owned by
-            // one of them, so the loop never selects on an empty list.
             while slots[next].is_none() {
                 let Some((position, result)) = next_run(&mut pending, unload).await else {
                     for (position, slot) in slots.iter_mut().enumerate().skip(next) {
@@ -356,9 +298,6 @@ impl HooksRuntime {
         decisions
     }
 
-    /// `UserPromptSubmit`'s decisions in catalog order, up to and including
-    /// the first block (A.5). `unload` settles the point early; see
-    /// [`Self::run_ordered`].
     async fn run_prompt_handlers(
         self: &Arc<Self>,
         handlers: &[HookHandler],
@@ -374,10 +313,6 @@ impl HooksRuntime {
         .await
     }
 
-    /// Runs one handler. `gate` is the point's unload, when the point settles
-    /// an unload by `onFailure` (A.5's reload row): a gate cancelled once the
-    /// spec is built ends the run without starting its process, with
-    /// [`unloaded_run`]'s result and no diagnostic.
     async fn run_one(
         &self,
         handler: &HookHandler,
@@ -408,8 +343,8 @@ impl HooksRuntime {
             stdin: Some(STANDARD.encode(stdin)),
             timeout_ms: handler.timeout.as_millis() as u64,
             limits: OutputLimits {
-                stdout: STDOUT_LIMIT,
-                stderr: STDERR_LIMIT,
+                stdout: STDOUT_LIMIT_BYTES,
+                stderr: STDERR_LIMIT_BYTES,
             },
         };
         let reply = match self
@@ -457,19 +392,11 @@ impl HooksRuntime {
             ),
         };
         self.report(handler, &result, started.elapsed());
-        // The run's result is taken here, in the same poll that hands it to
-        // `run_ordered`: the select there is biased to a finished run over
-        // the unload, and nothing awaits between this settle and the return.
-        // The early returns above (gate cancelled, spawn failed, wait failed)
-        // settle nothing: they leave the test's watch waiting, which is the
-        // conservative direction.
         #[cfg(feature = "testing")]
         super::testing::settle(Path::new(&self.config.cwd), &handler.source, &result);
         result
     }
 
-    /// Diagnostics keep only source, event, exit status, duration and a
-    /// bounded stderr excerpt (Hooks §7).
     fn report(&self, handler: &HookHandler, result: &HookResult, duration: Duration) {
         let HookResult::Failed { reason, stderr } = result else {
             return;
@@ -521,7 +448,6 @@ impl HooksRuntime {
     }
 }
 
-/// Cancels the call when the point's cancel or the unload gate fires.
 fn cancelled_by(
     cancel: &CancellationToken,
     gate: Option<&CancellationToken>,
@@ -553,25 +479,17 @@ fn exit_text(reply: &SpawnWithStdinReply) -> String {
     }
 }
 
-/// A failed run: its reason and the first [`STDERR_LIMIT`] bytes of its
-/// standard error, which its diagnostic carries (§7).
 fn failed(reason: impl Into<String>, stderr: &[u8]) -> HookResult {
     HookResult::Failed {
         reason: reason.into(),
-        stderr: String::from_utf8_lossy(&stderr[..stderr.len().min(STDERR_LIMIT)]).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr[..stderr.len().min(STDERR_LIMIT_BYTES)])
+            .into_owned(),
     }
 }
 
-/// What exit 2 means at each event (A.4's Exit 2 column). Every event names
-/// its own meaning, so adding one is a choice and never a fall-through to a
-/// default; `UserPromptSubmit` blocks, as its A.4 row says.
 fn exit_two(event: HookEvent, stderr: &[u8]) -> HookResult {
     match event {
-        // A.4 marks these as failure: the run is the failure `report` logs,
-        // with the stderr excerpt, and the point contributes nothing (A.5,
-        // "diagnostic only" for observation hooks).
         HookEvent::SessionStart | HookEvent::Notification => failed("exited with 2", stderr),
-        // Every other event keeps its blocking meaning (A.4's Exit 2 column).
         HookEvent::PreToolUse
         | HookEvent::UserPromptSubmit
         | HookEvent::PermissionRequest
@@ -583,36 +501,28 @@ fn exit_two(event: HookEvent, stderr: &[u8]) -> HookResult {
     }
 }
 
-/// A hook point's own text, escaped for the runtime block it goes into. The
-/// cap is applied to the hook's text before this (A.4 bounds the context and
-/// the reason, not their escaped form), so escaping never eats into what a
-/// hook may contribute.
 fn escaped(parts: &[String]) -> String {
     crate::context_block::text(&parts.join("\n"))
 }
 
-/// Bounds one hook's context at 16 KiB and drops an empty one (A.4).
 fn capped(text: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty() {
         return None;
     }
-    if text.len() <= CONTEXT_LIMIT {
+    if text.len() <= CONTEXT_LIMIT_BYTES {
         return Some(text.to_owned());
     }
-    let mut end = CONTEXT_LIMIT;
+    let mut end = CONTEXT_LIMIT_BYTES;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
     Some(text[..end].to_owned())
 }
 
-/// The text one run contributes at an observation or context point, if any.
 fn contribution_of(event: HookEvent, run: &HookRun) -> Option<String> {
     match &run.result {
         HookResult::Failed { .. } => None,
-        // The observation hooks' exit 2 is a failure (`exit_two`), so a
-        // blocking result here is always the event's own protocol (A.4).
         HookResult::Blocked { reason } => capped(reason),
         HookResult::Success { stdout } => {
             let trimmed = stdout.trim();
@@ -623,10 +533,6 @@ fn contribution_of(event: HookEvent, run: &HookRun) -> Option<String> {
                 Ok(Value::Object(object)) => {
                     report_ignored_fields(&object);
                     let mut parts: Vec<&str> = Vec::new();
-                    // A.4 lists `decision` and `reason` only for the
-                    // `PostToolUse` rows; `SessionStart` reads only
-                    // `additionalContext`, and plain text stays its context
-                    // (A.3).
                     let blocking = matches!(
                         event,
                         HookEvent::PostToolUse | HookEvent::PostToolUseFailure
@@ -653,27 +559,41 @@ fn contribution_of(event: HookEvent, run: &HookRun) -> Option<String> {
     }
 }
 
-/// One `Stop` run's parts. Only a block writes a follow-up (§3.4); its
-/// context rides along with a block from any handler (A.4).
+#[derive(Default)]
+enum StopDecision {
+    #[default]
+    Allow,
+    Block {
+        reason: Option<String>,
+    },
+}
+
 #[derive(Default)]
 struct StopOutput {
-    /// The handler blocked (A.4): exit 2 or `decision: "block"`, with or
-    /// without a reason.
-    blocked: bool,
-    /// The reason the handler blocks with: exit 2's stderr, or
-    /// `decision: "block"` with its `reason`. A block may carry none.
-    reason: Option<String>,
-    /// `hookSpecificOutput.additionalContext`.
+    decision: StopDecision,
     context: Option<String>,
 }
 
-/// The `Stop` parts of one run (A.4). A failure is a diagnostic only (A.5).
+impl StopOutput {
+    fn is_blocked(&self) -> bool {
+        matches!(self.decision, StopDecision::Block { .. })
+    }
+
+    fn block_reason(&self) -> Option<&str> {
+        match &self.decision {
+            StopDecision::Allow => None,
+            StopDecision::Block { reason } => reason.as_deref(),
+        }
+    }
+}
+
 fn stop_output(run: &HookRun) -> StopOutput {
     match &run.result {
         HookResult::Failed { .. } => StopOutput::default(),
         HookResult::Blocked { reason } => StopOutput {
-            blocked: true,
-            reason: capped(reason),
+            decision: StopDecision::Block {
+                reason: capped(reason),
+            },
             context: None,
         },
         HookResult::Success { stdout } => {
@@ -685,27 +605,26 @@ fn stop_output(run: &HookRun) -> StopOutput {
                 return StopOutput::default();
             };
             report_ignored_fields(&object);
-            let blocked = object.get("decision").and_then(Value::as_str) == Some("block");
-            let reason = blocked
-                .then(|| object.get("reason").and_then(Value::as_str))
-                .flatten()
-                .and_then(capped);
+            let decision = if object.get("decision").and_then(Value::as_str) == Some("block") {
+                StopDecision::Block {
+                    reason: object
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .and_then(capped),
+                }
+            } else {
+                StopDecision::Allow
+            };
             let context = object
                 .get("hookSpecificOutput")
                 .and_then(|output| output.get("additionalContext"))
                 .and_then(Value::as_str)
                 .and_then(capped);
-            StopOutput {
-                blocked,
-                reason,
-                context,
-            }
+            StopOutput { decision, context }
         }
     }
 }
 
-/// The prompt a `UserPromptSubmit` hook reads (A.3): its text blocks joined by
-/// newlines; images are not passed.
 fn prompt_text(user: Option<&UserInput>) -> String {
     user.map(|user| {
         user.content
@@ -717,7 +636,6 @@ fn prompt_text(user: Option<&UserInput>) -> String {
     .unwrap_or_default()
 }
 
-/// The mode name of A.3's `mode` field.
 fn mode_name(mode: InputMode) -> &'static str {
     match mode {
         InputMode::Queue => "queue",
@@ -726,11 +644,8 @@ fn mode_name(mode: InputMode) -> &'static str {
     }
 }
 
-/// The reason an unload gives for the handlers it terminated (§1, A.5).
 const UNLOADED: &str = "Hooks was unloaded";
 
-/// The run an unload answers with for a handler still running when the part
-/// went: it did not finish, so its `onFailure` decides as for a failed run.
 fn unloaded_run(handler: &HookHandler) -> HookRun {
     HookRun {
         result: HookResult::Failed {
@@ -742,10 +657,6 @@ fn unloaded_run(handler: &HookHandler) -> HookRun {
     }
 }
 
-/// The next run to finish, or `None` when `unload` fires first. A run that
-/// already finished is taken before the unload, so its own result settles it;
-/// the caller reports only the handlers still pending at that moment.
-/// `pending` keeps the runs that have not arrived.
 async fn next_run(
     pending: &mut Vec<PendingRun>,
     unload: Option<&CancellationToken>,
@@ -768,19 +679,13 @@ async fn next_run(
     }
 }
 
-/// The sentence a caller shows for one run that did not finish (A.6.2).
 fn unfinished(source: &HookSourceId, reason: &str) -> String {
     format!("Hook {source} did not finish: {reason}")
 }
 
-/// What one `UserPromptSubmit` run does to the entry's input (A.4, A.5).
 enum PromptDecision {
-    Blocked {
-        message: String,
-    },
+    Blocked { message: String },
     Context(String),
-    /// The run failed and its `onFailure` is `continue`: the input proceeds
-    /// without it, and the caller is told why.
     Unfinished(String),
     None,
 }
@@ -791,8 +696,6 @@ fn prompt_decision(handler: &HookHandler, run: &HookRun) -> PromptDecision {
     };
     match &run.result {
         HookResult::Blocked { reason } => blocked(reason),
-        // A failed run follows the run's own `onFailure` (A.5); its
-        // diagnostic carries the bounded stderr excerpt (§7).
         HookResult::Failed { .. } if run.on_failure == OnFailure::Block => {
             PromptDecision::Blocked {
                 message: format!("Hook {} did not finish", handler.source),
@@ -829,23 +732,16 @@ fn prompt_decision(handler: &HookHandler, run: &HookRun) -> PromptDecision {
     }
 }
 
-/// The text a hook's own reason is shown as (§3.3, A.6.1).
 fn hook_message(source: &HookSourceId, reason: &str) -> String {
     format!("Hook {}: {}", source, reason.trim())
 }
 
-/// The advice one `PreToolUse` run gives (A.4, A.5). A deny's or ask's
-/// reason is bounded per A.4 and reads like a prompt block's message.
 fn advice_of(run: &HookRun) -> ToolAdviceReply {
     let named = |reason: &str| hook_message(&run.source, &capped(reason).unwrap_or_default());
     match &run.result {
-        // Exit 2 is the event's blocking result (A.4): a deny, with the
-        // bounded stderr as its reason.
         HookResult::Blocked { reason } => ToolAdviceReply::Deny {
             reason: named(reason),
         },
-        // A failure, timeout or cancellation follows the run's `onFailure`
-        // (A.5): `block` denies, `continue` has no opinion.
         HookResult::Failed { .. } if run.on_failure == OnFailure::Block => ToolAdviceReply::Deny {
             reason: format!("Hook {} did not finish", run.source),
         },
@@ -859,8 +755,6 @@ fn advice_of(run: &HookRun) -> ToolAdviceReply {
                 return ToolAdviceReply::None;
             };
             report_ignored_fields(&object);
-            // A.4 reads the permission decision first; the legacy `decision`
-            // field answers only when it names no permission decision.
             let reason = object
                 .get("hookSpecificOutput")
                 .and_then(|output| output.get("permissionDecisionReason"))
@@ -896,8 +790,6 @@ fn advice_of(run: &HookRun) -> ToolAdviceReply {
     }
 }
 
-/// The `PreToolUse` advice HooksBranch registers with the branch's Permission
-/// (A.6.1).
 struct HookAdvice {
     branch: Arc<Branch>,
 }
@@ -911,8 +803,6 @@ impl AdviseTool for HookAdvice {
     }
 }
 
-/// Output fields this build knows and ignores, at the top level or under
-/// `hookSpecificOutput` (A.4).
 const IGNORED_OUTPUT: [&str; 10] = [
     "updatedInput",
     "updatedPermissions",
@@ -926,8 +816,6 @@ const IGNORED_OUTPUT: [&str; 10] = [
     "sessionTitle",
 ];
 
-/// Names the ignored fields a handler's output carried, so a hook written for
-/// another product can tell which parts did nothing (A.4, §7).
 fn report_ignored_fields(object: &serde_json::Map<String, Value>) {
     let named_in = |object: &serde_json::Map<String, Value>| {
         IGNORED_OUTPUT
@@ -947,14 +835,10 @@ fn report_ignored_fields(object: &serde_json::Map<String, Value>) {
     }
 }
 
-/// The decision a `PermissionRequest` run asks for (A.4, A.5).
 fn permission_decision(run: &HookRun) -> Option<ApprovalDecision> {
     let stdout = match &run.result {
         HookResult::Success { stdout } => stdout,
-        // Exit 2 is ignored for this event (A.4).
         HookResult::Blocked { .. } => return None,
-        // A failure, timeout or cancellation is the handler's `onFailure`:
-        // `block` denies and `continue` has no opinion (A.5).
         HookResult::Failed { .. } => {
             return (run.on_failure == OnFailure::Block).then_some(ApprovalDecision::Deny);
         }
@@ -973,7 +857,6 @@ fn permission_decision(run: &HookRun) -> Option<ApprovalDecision> {
     }
 }
 
-/// `UserPromptSubmit` registered with the Session's `submitChecks` (A.6.2).
 struct PromptSubmitCheck {
     runtime: Arc<HooksRuntime>,
 }
@@ -1067,8 +950,6 @@ enum Job {
     ToolResults {
         trigger: u64,
         data: ToolResultData,
-        /// Every declaration the call's request pinned, visible and
-        /// delegated, read where the result entered the part.
         bound: Vec<ToolDefinition>,
     },
     Stop {
@@ -1092,10 +973,6 @@ struct View {
     started: bool,
 }
 
-/// The migration aliases a pasted Claude or Codex matcher selects (G.2):
-/// for an MCP tool the `mcp__<server>__<tool>` spelling and the former
-/// opaque internal name — both spellings of rules written before the
-/// readable minting still select the same tool.
 fn alias(
     name: &str,
     risk: Option<&str>,
@@ -1119,12 +996,6 @@ fn alias(
     }
 }
 
-/// The aliases every declaration in `tools` selects. Declarations are
-/// de-duplicated by tool name; an MCP identity carried by more than one name
-/// yields no alias for any of them, and an identity whose one remaining name
-/// `selected` does not name as the recorded original holder yields none
-/// either, so a saved matcher in either former spelling cannot select another
-/// handler of the same identity.
 fn tool_aliases<'a>(
     tools: impl IntoIterator<Item = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>)>,
     selected: impl Fn(&str, &str, &str) -> bool,
@@ -1163,16 +1034,12 @@ fn tool_aliases<'a>(
         .collect()
 }
 
-/// The branch's live approval runs, by approval id. `fold` registers a run
-/// before its task starts; the live answer or cancellation then cancels the
-/// token here, and the task checks it before starting any command.
 #[derive(Default)]
 struct Pending {
     tokens: Mutex<HashMap<String, CancellationToken>>,
 }
 
 impl Pending {
-    /// Registers a live run and returns its token.
     fn register(&self, approval_id: &str, parent: &CancellationToken) -> CancellationToken {
         let cancel = parent.child_token();
         self.tokens
@@ -1182,12 +1049,10 @@ impl Pending {
         cancel
     }
 
-    /// Ends a run; the token cannot cancel anything once its task is done.
     fn finish(&self, approval_id: &str) {
         self.tokens.lock().unwrap().remove(approval_id);
     }
 
-    /// Cancels a live run when its answer or cancellation is folded.
     fn cancel(&self, approval_id: &str) {
         if let Some(cancel) = self.tokens.lock().unwrap().remove(approval_id) {
             cancel.cancel();
@@ -1206,10 +1071,8 @@ struct Branch {
     branch_id: String,
     view: Mutex<View>,
     jobs: mpsc::UnboundedSender<Job>,
-    /// Commands answering an approval, by approval id.
     pending: Pending,
     cancel: CancellationToken,
-    /// The part's task tracker: the drain loop and each approval's commands.
     tasks: TaskTracker,
 }
 
@@ -1305,15 +1168,6 @@ impl Branch {
         )))
     }
 
-    /// The aliases of the declarations bound to `request_id`: the request
-    /// persisted the tools it declared and the configuration revision it was
-    /// prepared from with its `model/call`, so a tool-list refresh while the
-    /// call is in flight keeps every saved matcher on the declaration it
-    /// bound. `bound` adds every declaration the request pinned, visible and
-    /// delegated: its `model/call` records only the tools the model was
-    /// offered, while a child call may name any delegated one and a `before`
-    /// hook may have narrowed the visible list. `None` when no such record
-    /// reaches `through`.
     async fn bound_aliases(
         &self,
         request_id: &str,
@@ -1413,9 +1267,6 @@ impl Branch {
         )))
     }
 
-    /// The tool declarations of the `context/configured` a request names: the
-    /// revision is unique, and the chain reaches a configuration a child
-    /// branch inherited.
     async fn configured_tools(
         &self,
         configuration: &PromptReference,
@@ -1470,9 +1321,6 @@ impl Branch {
         Ok(serde_json::from_value(value).expect("configured tools follow their event contract"))
     }
 
-    /// The aliases the declarations of one call select: the declaration its
-    /// own request bound, or, when the event's source is not a tool call or
-    /// its request recorded none, the configuration in force at `trigger`.
     async fn tool_aliases(
         &self,
         request_id: Option<&str>,
@@ -1888,11 +1736,6 @@ impl Branch {
     }
 
     fn fold(self: &Arc<Self>, event: &AgentEvent) {
-        // Every declaration the call's request pinned, visible and
-        // delegated: a Code Mode child result or approval arrives while its
-        // outer call still holds the request's binding, so the snapshot is
-        // read where the event enters the part rather than from the later
-        // drain.
         let bound = match &event.kind {
             EventKind::ToolResult(data) => self.binding.bound_definitions(&data.request_id).ok(),
             EventKind::ApprovalRequest(data) => match &data.source {
@@ -2047,9 +1890,6 @@ impl Branch {
         Ok(())
     }
 
-    /// The private envelope tags of the `step/tool-result` event at `trigger`:
-    /// the executor's own record of how each call settled, which the call's
-    /// business result never carries.
     async fn tool_result_tags(
         &self,
         trigger: u64,
@@ -2269,16 +2109,16 @@ impl Branch {
         let runs = self.runtime.run(&matching, &payload, &self.cancel).await;
         let outputs: Vec<StopOutput> = runs.iter().map(stop_output).collect();
         for (run, output) in runs.iter().zip(&outputs) {
-            if output.blocked && output.reason.is_none() {
+            if matches!(output.decision, StopDecision::Block { reason: None }) {
                 tracing::warn!(source = %run.source, event = HookEvent::Stop.name(), "Stop block carried no reason; it writes no follow-up");
             }
         }
         let mut parts: Vec<String> = outputs
             .iter()
-            .filter_map(|out| out.reason.clone())
+            .filter_map(|out| out.block_reason().map(str::to_owned))
             .collect();
         if parts.is_empty() {
-            if !outputs.iter().any(|out| out.blocked)
+            if !outputs.iter().any(StopOutput::is_blocked)
                 && outputs.iter().any(|out| out.context.is_some())
             {
                 tracing::info!("Stop context ignored: no handler blocked");
@@ -2333,8 +2173,6 @@ impl Branch {
         )
         .await;
         let Some(runs) = runs else { return Ok(()) };
-        // A cancelled point responds nothing: the request was answered or
-        // `approval/cancelled` was consumed while its commands ran (A.5).
         if cancel.is_cancelled() {
             return Ok(());
         }
@@ -2355,9 +2193,6 @@ impl Branch {
         Ok(())
     }
 
-    /// `PreToolUse` for one admission (§3.1): the matching handlers run
-    /// concurrently and combine in catalog order (A.5). The branch's unload
-    /// drops a pending advice as none and terminates its commands (§1).
     async fn advise(
         self: &Arc<Self>,
         request: &ToolAdviceRequest,
@@ -2425,8 +2260,6 @@ impl Branch {
             }
         };
         let token = cancel.child_token();
-        // A.6.1's reload row: a `PreToolUse` advice withdrawn mid-call is
-        // dropped and counts as `none`, so this point settles nothing.
         let mut run =
             Box::pin(
                 self.runtime
@@ -2510,10 +2343,6 @@ impl Branch {
     }
 }
 
-/// The commands of a live `PermissionRequest` point. `None` when the
-/// request's answer or cancellation was folded first: `fold` registers the
-/// token before the task starts, and a cancelled token starts no command even
-/// though the task was already spawned.
 async fn approval_point(
     runtime: &Arc<HooksRuntime>,
     branch_id: &str,
@@ -2720,24 +2549,20 @@ mod tests {
     use dim_agent_types::ApprovalCallData;
     use std::path::PathBuf;
 
-    /// §7: a failed run's diagnostic carries a bounded standard-error
-    /// excerpt and nothing of the standard output or the payload.
     #[test]
     fn a_failure_keeps_a_bounded_stderr_excerpt() {
-        let long = vec![b'x'; STDERR_LIMIT * 2];
+        let long = vec![b'x'; STDERR_LIMIT_BYTES * 2];
         let HookResult::Failed { reason, stderr } = failed("exited with 1", &long) else {
             panic!("a failure");
         };
         assert_eq!(reason, "exited with 1");
-        assert_eq!(stderr.len(), STDERR_LIMIT);
+        assert_eq!(stderr.len(), STDERR_LIMIT_BYTES);
         let HookResult::Failed { stderr, .. } = failed("exited with 1", b"denied\n") else {
             panic!("a failure");
         };
         assert_eq!(stderr, "denied\n");
     }
 
-    /// A.3's exit-0 row: stdout that is not one JSON object is plain text,
-    /// and for `UserPromptSubmit` plain text is prompt context.
     #[test]
     fn a_json_array_on_stdout_is_prompt_context() {
         let handler = HookHandler {
@@ -2763,9 +2588,6 @@ mod tests {
         assert_eq!(context, "[\"bonus\"]");
     }
 
-    /// A.4's Exit 2 column: at `SessionStart` and `Notification`, exit 2 is a
-    /// failure, so the run is the one `report` logs, carrying the stderr
-    /// excerpt, and contributes no block.
     #[cfg(unix)]
     #[tokio::test]
     async fn exit_two_is_a_failure_at_session_start_and_notification() {
@@ -2806,11 +2628,6 @@ mod tests {
         }
     }
 
-    /// Hooks §1 and A.5's reload row, at the process-start boundary: a gate
-    /// cancelled once the spec is built ends the run instead of starting its
-    /// command. The run is awaited to its end, so unlike a run the point
-    /// drops, a started command would finish and leave its marker; the
-    /// marker decides whether one started.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_unloaded_prompt_run_starts_no_command() {
@@ -2828,8 +2645,6 @@ mod tests {
         let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, &[]);
         assert_eq!(matching.len(), 1, "the prompt handler did not match");
         let handler = &matching[0];
-        // The entry's own token stays live, as it does when only Hooks
-        // unloads: the unload alone has to stop the command.
         let cancel = CancellationToken::new();
         let unload = CancellationToken::new();
         unload.cancel();
@@ -2853,9 +2668,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A.4: a `Stop` block with no reason, exit 2 with an empty stderr or
-    /// `decision: "block"` without a `reason`, is still a block: the point
-    /// names it in a diagnostic and writes no follow-up for it.
     #[test]
     fn a_stop_block_without_a_reason_is_still_a_block() {
         let run = |result: HookResult| HookRun {
@@ -2876,27 +2688,27 @@ mod tests {
         ];
         for result in blocks {
             let output = stop_output(&run(result));
-            assert!(output.blocked, "an empty-reason block was not a block");
-            assert!(output.reason.is_none(), "an empty reason was kept");
+            assert!(output.is_blocked(), "an empty-reason block was not a block");
+            assert!(output.block_reason().is_none(), "an empty reason was kept");
         }
         let context = stop_output(&run(HookResult::Success {
             stdout: "{\"hookSpecificOutput\":{\"additionalContext\":\"note\"}}".into(),
         }));
-        assert!(!context.blocked, "a context-only run counted as a block");
+        assert!(
+            !context.is_blocked(),
+            "a context-only run counted as a block"
+        );
         assert_eq!(context.context.as_deref(), Some("note"));
         let failed = stop_output(&run(HookResult::Failed {
             reason: "exited with 1".into(),
             stderr: String::new(),
         }));
         assert!(
-            !failed.blocked && failed.reason.is_none(),
+            !failed.is_blocked() && failed.block_reason().is_none(),
             "a failure counted as a block"
         );
     }
 
-    /// A.4's `PreToolUse` outcomes: the permission decision, the legacy
-    /// `decision` field, exit 2, and a failure under both `onFailure`s. An
-    /// empty reason keeps the deny and leaves the message's tail empty.
     #[test]
     fn pre_tool_use_outcomes_follow_the_protocol() {
         let run = |result: HookResult, on_failure: OnFailure| HookRun {
@@ -3032,10 +2844,6 @@ mod tests {
         }
     }
 
-    /// A.4 gives `SessionStart` only `hookSpecificOutput.additionalContext`,
-    /// so a top-level `decision: "block"` with its `reason` is not that
-    /// event's protocol; the `PostToolUse` rows read both. Plain text stays a
-    /// `SessionStart` hook's context (A.3).
     #[test]
     fn a_session_start_hook_reads_only_its_context() {
         let object = "{\"decision\":\"block\",\"reason\":\"blocking reason\",\
@@ -3078,12 +2886,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// Hooks G.2: a PreToolUse matcher written against either alias — the
-    /// Claude spelling or the former opaque internal name — still selects an
-    /// MCP tool by its aliases, beside its current name.
     #[test]
     fn a_pretooluse_matcher_selects_by_current_name_or_either_alias() {
-        // Generated the way Branch::aliases() composes them for one MCP tool.
         let legacy = crate::mcp_names::legacy("docs", "lookup/item");
         let aliases = alias("unused", None, Some("docs"), Some("lookup/item"));
         let document = |matcher: &str| {
@@ -3163,8 +2967,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A document with one `UserPromptSubmit` handler whose command writes
-    /// `ran` to `marker`.
     #[cfg(unix)]
     fn prompt_document(marker: &Path) -> HooksDocument {
         serde_json::from_value(serde_json::json!({
@@ -3180,8 +2982,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A document with one handler at `event` that writes `bad config` to its
-    /// standard error and exits 2.
     #[cfg(unix)]
     fn exit_two_document(event: &str) -> HooksDocument {
         let mut hooks = serde_json::Map::new();
@@ -3225,8 +3025,6 @@ mod tests {
         }
     }
 
-    /// A source read the test holds open, so an answer can be folded while it
-    /// is in flight.
     #[cfg(unix)]
     struct GatedSources {
         document: HooksDocument,
@@ -3284,9 +3082,6 @@ mod tests {
         })
     }
 
-    /// The answer folds after the request and before `approval()` runs;
-    /// the registered token is already cancelled when the task starts, and no
-    /// `PermissionRequest` command may start.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_answer_folded_before_the_task_starts_runs_no_permission_command() {
@@ -3319,8 +3114,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The answer folds while the sources are being read, after the task
-    /// started; the point still starts no command.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_answer_folded_during_the_read_runs_no_permission_command() {

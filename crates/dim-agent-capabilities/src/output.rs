@@ -15,36 +15,22 @@ use std::{
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-/// Text of a block is committed at the block end, or earlier once this much
-/// is buffered (ADR agent-029, implementation record).
 const TEXT_FLUSH_BYTES: usize = 4 * 1024;
-/// ... or once the oldest buffered text is this old, checked as text arrives.
 const TEXT_FLUSH_AGE: Duration = Duration::from_secs(1);
-/// Thinking progress is shown at most once per this interval, so a long
-/// thought does not send its whole text on every delta; the block end and a
-/// switch to text or a tool call show it at once, a timer shows the last
-/// delta within one interval, and a retry or a cleared progress drops it.
 const THINKING_SHOW_AGE: Duration = Duration::from_millis(250);
 
-/// Progress that an event now holds; it leaves the progress once that event
-/// is published, so a client never sees neither (ADR agent-029, decision 2).
 enum Handoff {
-    /// The first bytes of the progress text.
     Text(usize),
-    /// The first bytes of the progress thinking.
     Thinking(usize),
     Tool(String),
 }
 
-/// Whether a request received visible model output or was replaced by a
-/// steer first; whichever comes first holds (ADR agent-029 decision 5).
 #[derive(Default)]
 pub(crate) struct OutputGate(AtomicU8);
 const WAITING: u8 = 0;
 const RECEIVED: u8 = 1;
 const REPLACED: u8 = 2;
 impl OutputGate {
-    /// Replaces the request unless it already received visible output.
     pub fn replace(&self) -> bool {
         matches!(
             self.0
@@ -52,7 +38,6 @@ impl OutputGate {
             Ok(_) | Err(REPLACED)
         )
     }
-    /// Marks visible output received; false once the request was replaced.
     fn receive(&self) -> bool {
         !matches!(
             self.0
@@ -63,8 +48,6 @@ impl OutputGate {
     pub fn replaced(&self) -> bool {
         self.0.load(Ordering::Acquire) == REPLACED
     }
-    /// A retried attempt starts over: output the replaced attempt showed no
-    /// longer blocks a steer. A request already replaced stays replaced.
     fn restart(&self) {
         let _ = self
             .0
@@ -72,15 +55,11 @@ impl OutputGate {
     }
 }
 
-/// A call of this request whose `step/tool-use-start` is committed.
 pub(crate) struct StartedCall {
     pub id: String,
-    /// Its `step/tool-use` is committed too.
     pub complete: bool,
 }
 
-/// The single result batch closing every started call of an output that did
-/// not complete, in start order (ADR agent-029 decision 3).
 pub(crate) fn closure(
     turn_id: &str,
     request_id: &str,
@@ -104,39 +83,34 @@ pub(crate) fn closure(
     })
 }
 
-/// What one request committed to the Timeline, and its progress: received
-/// output not committed yet.
+enum ActivePart {
+    Text {
+        id: String,
+        committed: bool,
+    },
+    Thinking {
+        id: String,
+        committed: bool,
+        started_at_ms: u64,
+    },
+}
+
 pub(crate) struct Output {
     timeline: Arc<Timeline>,
     gate: Arc<OutputGate>,
     progress: Arc<StateCell<ModelProgress>>,
     scope: ModelCallData,
-    /// Text of the current block not committed yet.
     text: String,
-    /// Stable identity of the current text block, across flush chunks.
-    text_part_id: Option<String>,
-    /// Whether the first text event carrying `text_part_id` was committed.
-    text_part_committed: bool,
-    /// Stable identity of the current thinking block.
-    thinking_part_id: Option<String>,
-    /// Whether the first thinking event carrying `thinking_part_id` was committed.
-    thinking_part_committed: bool,
-    /// Unix milliseconds at which the current thinking block started.
-    thinking_started_at: Option<u64>,
+    active_part: Option<ActivePart>,
     text_since: Option<Instant>,
-    /// Thinking of the open block not shown as progress yet.
     thinking_pending: String,
-    /// When the pending thinking is shown at the latest.
     thinking_show_at: Option<Instant>,
-    /// Whether this attempt committed an event to the Timeline.
     committed: bool,
-    /// Whether a retry replaced an earlier attempt of this request.
     retried: bool,
     pub started: Vec<StartedCall>,
     committed_text: String,
     committed_thinking: String,
     committed_calls: HashMap<String, ToolCall>,
-    /// Committed output still shown as progress, by event sequence.
     handoffs: VecDeque<(u64, Handoff)>,
 }
 impl Output {
@@ -157,11 +131,7 @@ impl Output {
             progress,
             scope,
             text: String::new(),
-            text_part_id: None,
-            text_part_committed: false,
-            thinking_part_id: None,
-            thinking_part_committed: false,
-            thinking_started_at: None,
+            active_part: None,
             text_since: None,
             thinking_pending: String::new(),
             thinking_show_at: None,
@@ -174,9 +144,6 @@ impl Output {
             handoffs: VecDeque::new(),
         }
     }
-    /// Changes the progress while it still shows this request; a request
-    /// started later owns it otherwise.
-    /// Published output leaves the progress first.
     fn show(&mut self, change: impl FnOnce(&mut ModelProgress)) {
         let published = self.timeline.sequence();
         let mut due = Vec::new();
@@ -205,8 +172,6 @@ impl Output {
             }
         });
     }
-    /// Bytes at the start of the progress text (or thinking) that committed
-    /// events still hold.
     fn handed_off(&self, thinking: bool) -> usize {
         self.handoffs
             .iter()
@@ -216,37 +181,40 @@ impl Output {
             })
             .sum()
     }
-    /// The progress after its handed-off part becomes `tail`: what a just
-    /// committed event holds, so the offsets count exactly the published
-    /// deltas (ADR agent-029 decision 2).
     fn replace_tail(&self, thinking: bool, tail: &str) {
         let earlier = self.handed_off(thinking);
         self.progress.update(|progress| {
             if progress.request_id.as_deref() == Some(self.scope.request_id.as_str()) {
                 if thinking {
+                    let (part_id, started_at) = match &self.active_part {
+                        Some(ActivePart::Thinking {
+                            id, started_at_ms, ..
+                        }) => (Some(id.clone()), Some(*started_at_ms)),
+                        _ => (None, None),
+                    };
                     progress.text_part_id = None;
-                    progress.thinking_part_id = self.thinking_part_id.clone();
-                    progress.thinking_started_at = self.thinking_started_at;
+                    progress.thinking_part_id = part_id;
+                    progress.thinking_started_at = started_at;
                     progress.thinking.truncate(earlier);
                     progress.thinking.push_str(tail);
                 } else {
+                    let part_id = match &self.active_part {
+                        Some(ActivePart::Text { id, .. }) => Some(id.clone()),
+                        _ => None,
+                    };
                     progress.thinking_part_id = None;
                     progress.thinking_started_at = None;
-                    progress.text_part_id = self.text_part_id.clone();
+                    progress.text_part_id = part_id;
                     progress.text.truncate(earlier);
                     progress.text.push_str(tail);
                 }
             }
         });
     }
-    /// Its output stays shown until the events holding it are published.
     fn hand_off(&mut self, sequence: u64, handoff: Handoff) {
         self.handoffs.push_back((sequence, handoff));
         self.show(|_| {});
     }
-    /// The request wrote its terminal: once everything it committed is
-    /// published, its progress is gone.
-    /// Unloading stops the wait: its progress goes with this generation.
     pub async fn release(&mut self, unloading: &CancellationToken) {
         let target = self.timeline.committed();
         tokio::select! {
@@ -255,7 +223,6 @@ impl Output {
         }
         self.clear_progress();
     }
-    /// The request ended: its progress is gone.
     pub fn clear_progress(&mut self) {
         self.thinking_pending.clear();
         self.thinking_show_at = None;
@@ -265,19 +232,13 @@ impl Output {
             }
         });
     }
-    /// Forgets the failed attempt's output. None of it was committed, so the
-    /// retry replaces it and the Timeline keeps nothing of it.
     fn forget_attempt(&mut self) {
         self.gate.restart();
         self.committed = false;
         self.retried = true;
         self.text.clear();
-        self.text_part_id = None;
-        self.text_part_committed = false;
+        self.active_part = None;
         self.text_since = None;
-        self.thinking_part_id = None;
-        self.thinking_part_committed = false;
-        self.thinking_started_at = None;
         self.thinking_pending.clear();
         self.thinking_show_at = None;
         let (turn_id, request_id) = (&self.scope.turn_id, &self.scope.request_id);
@@ -291,20 +252,19 @@ impl Output {
             }
         });
     }
-    /// Whether a retry replaced an earlier attempt of this request.
     pub(crate) fn retried(&self) -> bool {
         self.retried
     }
-    /// The thinking block the final attempt left open before this terminal,
-    /// when the attempt had not committed it: the row a client shows from
-    /// progress may be this block, or a replaced attempt's.
     pub(crate) fn shown_thinking_part_id(&self) -> Option<String> {
-        (!self.thinking_part_committed)
-            .then(|| self.thinking_part_id.clone())
-            .flatten()
+        match &self.active_part {
+            Some(ActivePart::Thinking {
+                id,
+                committed: false,
+                ..
+            }) => Some(id.clone()),
+            _ => None,
+        }
     }
-    /// Shows the thinking received since the last time it was shown; this is
-    /// where the thought becomes visible output.
     fn show_thinking(&mut self) -> Result<bool, HostError> {
         self.thinking_show_at = None;
         if self.thinking_pending.is_empty() {
@@ -312,8 +272,12 @@ impl Output {
         }
         self.receive()?;
         let thinking = std::mem::take(&mut self.thinking_pending);
-        let part_id = self.thinking_part_id.clone();
-        let started_at = self.thinking_started_at;
+        let (part_id, started_at) = match &self.active_part {
+            Some(ActivePart::Thinking {
+                id, started_at_ms, ..
+            }) => (Some(id.clone()), Some(*started_at_ms)),
+            _ => (None, None),
+        };
         self.show(|progress| {
             progress.text_part_id = None;
             progress.thinking_part_id = part_id;
@@ -322,7 +286,6 @@ impl Output {
         });
         Ok(true)
     }
-    /// Visible output arrived; a request replaced by a steer stops here.
     fn receive(&self) -> Result<(), HostError> {
         if self.gate.receive() {
             Ok(())
@@ -330,8 +293,6 @@ impl Output {
             Err(HostError::Cancelled(REPLACED_BY_STEER.into()))
         }
     }
-    /// Commits one output event; the event is checked against before-commit
-    /// rewrites.
     fn commit(
         &mut self,
         kind: EventKind,
@@ -364,16 +325,19 @@ impl Output {
         Ok(event)
     }
     fn text(&mut self, delta: String) -> Result<(), HostError> {
-        if self.text_part_id.is_none() {
-            self.text_part_id = Some(uuid::Uuid::now_v7().to_string());
-            self.text_part_committed = false;
-        }
+        let part_id = match &self.active_part {
+            Some(ActivePart::Text { id, .. }) => Some(id.clone()),
+            _ => {
+                let id = uuid::Uuid::now_v7().to_string();
+                self.active_part = Some(ActivePart::Text {
+                    id: id.clone(),
+                    committed: false,
+                });
+                Some(id)
+            }
+        };
         let pending = std::mem::take(&mut self.thinking_pending);
         self.thinking_show_at = None;
-        self.thinking_part_id = None;
-        self.thinking_part_committed = false;
-        self.thinking_started_at = None;
-        let part_id = self.text_part_id.clone();
         self.show(|progress| {
             if !pending.is_empty() {
                 progress.thinking.push_str(&pending);
@@ -390,24 +354,21 @@ impl Output {
         }
         Ok(())
     }
-    /// Ends the provider's text block. The block identity stays open because
-    /// `TextEnd` is not durable: adjacent text events with no thinking or tool
-    /// event between them are one block in history.
     fn end_text(&mut self) -> Result<(), HostError> {
         self.flush_text()
     }
-    /// Commits the buffered text as one `step/text`.
     pub fn flush_text(&mut self) -> Result<(), HostError> {
         if self.text.is_empty() {
             return Ok(());
         }
         self.text_since = None;
         let delta = std::mem::take(&mut self.text);
-        let event_id = if self.text_part_committed {
-            None
-        } else {
-            self.text_part_committed = true;
-            self.text_part_id.clone()
+        let event_id = match &mut self.active_part {
+            Some(ActivePart::Text { id, committed }) if !*committed => {
+                *committed = true;
+                Some(id.clone())
+            }
+            _ => None,
         };
         let event = self.commit(
             EventKind::Text(TextData {
@@ -426,19 +387,22 @@ impl Output {
         self.hand_off(event.sequence, Handoff::Text(data.delta.len()));
         Ok(())
     }
-    /// Opens the current thinking block, or returns the one already open.
-    fn open_thinking(&mut self) -> Option<u64> {
-        if self.thinking_part_id.is_none() {
-            self.thinking_part_id = Some(uuid::Uuid::now_v7().to_string());
-            self.thinking_part_committed = false;
-            self.thinking_started_at = Some(unix_millis());
+    fn open_thinking(&mut self) -> u64 {
+        match &self.active_part {
+            Some(ActivePart::Thinking { started_at_ms, .. }) => *started_at_ms,
+            _ => {
+                let started_at_ms = unix_millis();
+                self.active_part = Some(ActivePart::Thinking {
+                    id: uuid::Uuid::now_v7().to_string(),
+                    committed: false,
+                    started_at_ms,
+                });
+                started_at_ms
+            }
         }
-        self.thinking_started_at
     }
     fn thinking_delta(&mut self, thinking: String) -> Result<(), HostError> {
         self.flush_text()?;
-        self.text_part_id = None;
-        self.text_part_committed = false;
         self.open_thinking();
         self.thinking_pending.push_str(&thinking);
         if !self.thinking_pending.is_empty() {
@@ -450,23 +414,19 @@ impl Output {
     fn thinking(&mut self, thinking: String) -> Result<(), HostError> {
         self.flush_text()?;
         self.show_thinking()?;
-        self.text_part_id = None;
-        self.text_part_committed = false;
         if thinking.is_empty() {
-            self.thinking_part_id = None;
-            self.thinking_part_committed = false;
-            self.thinking_started_at = None;
+            self.active_part = None;
             self.replace_tail(true, "");
             return Ok(());
         }
         self.receive()?;
-        let started_at = self.open_thinking();
-        let first = !self.thinking_part_committed;
-        let event_id = if first {
-            self.thinking_part_committed = true;
-            self.thinking_part_id.clone()
-        } else {
-            None
+        let started_at_ms = self.open_thinking();
+        let (first, event_id) = match &mut self.active_part {
+            Some(ActivePart::Thinking { id, committed, .. }) if !*committed => {
+                *committed = true;
+                (true, Some(id.clone()))
+            }
+            _ => (false, None),
         };
         let event = self.commit(
             EventKind::Thinking(ThinkingData {
@@ -475,7 +435,7 @@ impl Output {
                 delta: thinking,
             }),
             event_id,
-            if first { started_at } else { None },
+            first.then_some(started_at_ms),
         )?;
         let EventKind::Thinking(data) = &event.kind else {
             return Err(HostError::failed("Committed output changed its kind"));
@@ -488,11 +448,7 @@ impl Output {
     fn tool_start(&mut self, call_id: String, name: String) -> Result<(), HostError> {
         self.flush_text()?;
         self.show_thinking()?;
-        self.text_part_id = None;
-        self.text_part_committed = false;
-        self.thinking_part_id = None;
-        self.thinking_part_committed = false;
-        self.thinking_started_at = None;
+        self.active_part = None;
         self.commit(
             EventKind::ToolUseStart(ToolUseStartData {
                 turn_id: self.scope.turn_id.clone(),
@@ -522,11 +478,7 @@ impl Output {
     fn tool_use(&mut self, call: ToolCall) -> Result<(), HostError> {
         self.flush_text()?;
         self.show_thinking()?;
-        self.text_part_id = None;
-        self.text_part_committed = false;
-        self.thinking_part_id = None;
-        self.thinking_part_committed = false;
-        self.thinking_started_at = None;
+        self.active_part = None;
         let event = self.commit(
             EventKind::ToolUse(ToolUseData {
                 turn_id: self.scope.turn_id.clone(),
@@ -553,11 +505,7 @@ impl Output {
     fn provider_tool(&mut self, tool: ProviderToolOutput) -> Result<(), HostError> {
         self.flush_text()?;
         self.show_thinking()?;
-        self.text_part_id = None;
-        self.text_part_committed = false;
-        self.thinking_part_id = None;
-        self.thinking_part_committed = false;
-        self.thinking_started_at = None;
+        self.active_part = None;
         self.commit(
             EventKind::ProviderTool(ProviderToolData {
                 turn_id: self.scope.turn_id.clone(),
@@ -682,16 +630,10 @@ pub(crate) async fn consume_output(
     };
     cancel.cancel();
     let flushed = output.flush_text();
-    // A retry may follow only an attempt that left no fact behind and whose
-    // shown text reached the Timeline. What the attempt showed stays until
-    // the recovery policy starts another one: only a retry may clear it and
-    // let a steer replace the request again.
     *replay_safe = flushed.is_ok() && !output.committed;
     output.thinking_pending.clear();
     output.thinking_show_at = None;
     while stream.next().await.is_some() {}
-    // A failed final flush is a local write failure, not the provider's cut:
-    // the text the client already saw must not be replaced by a retry.
     if !matches!(error, HostError::Cancelled(_))
         && let Err(storage) = flushed
     {
@@ -713,8 +655,6 @@ async fn parse_output(
     let mut response_output = None;
     let mut stop_seen = false;
     loop {
-        // A cancelled request ends at once; a stop lets the host end its
-        // stream, so the calls it started still close.
         if !stop_seen && cancel.is_cancelled() {
             if output.gate.replaced() {
                 return Err(HostError::Cancelled("Model invocation cancelled".into()));
@@ -829,10 +769,6 @@ async fn parse_output(
             ModelChunk::ToolStart { id, name } => {
                 output.receive()?;
                 visible = true;
-                // A start naming a tool the request never offered commits like
-                // any other; the executor denies it as the call's own error
-                // result, so the model can correct the name instead of losing
-                // the turn.
                 if partial.contains_key(&id) || output.started.iter().any(|call| call.id == id) {
                     return Err(HostError::failed(
                         "Provider changed or reused a tool call identity",
@@ -928,9 +864,6 @@ async fn parse_output(
                     });
                 }
                 if !partial.is_empty() {
-                    // The same shape as a stream that reports unparseable
-                    // arguments (InvalidToolInput): one user-visible defect,
-                    // one failure kind.
                     return Err(HostError::Failed {
                         message: "Provider left incomplete tool arguments".into(),
                         budget: None,
@@ -1045,9 +978,6 @@ mod tests {
         }
     }
 
-    /// A text delta smaller than the flush threshold and younger than its age
-    /// leaves the final flush to the cut. Its append fails on a branch the
-    /// store does not hold.
     #[tokio::test]
     async fn a_failed_final_flush_is_not_replayable() {
         let gate = Arc::new(OutputGate::default());
@@ -1082,8 +1012,6 @@ mod tests {
         );
     }
 
-    /// A thinking delta stays private until the buffer is shown; until then a
-    /// steer still replaces the request.
     #[tokio::test(start_paused = true)]
     async fn a_private_thinking_delta_leaves_the_request_replaceable() {
         let gate = Arc::new(OutputGate::default());
@@ -1149,8 +1077,6 @@ mod tests {
         );
     }
 
-    /// A cancelled request ends before an item that is ready at the same
-    /// time; with both branches ready the choice must not be left to chance.
     #[tokio::test(start_paused = true)]
     async fn a_cancelled_request_ends_before_a_ready_item() {
         for attempt in 0..32 {
@@ -1171,8 +1097,6 @@ mod tests {
         }
     }
 
-    /// Thinking that keeps arriving still shows within the interval: the
-    /// deadline is not starved by the next chunk.
     #[tokio::test(start_paused = true)]
     async fn a_continuous_thinking_stream_shows_within_the_interval() {
         let gate = Arc::new(OutputGate::default());
@@ -1231,9 +1155,6 @@ mod tests {
         assert_eq!(output.committed_thinking, "abcabcd");
     }
 
-    /// An expired thinking interval wins over an item that is ready at the
-    /// same time: the buffered thought is shown before the next delta joins
-    /// it. With both branches ready the choice must not be left to chance.
     #[tokio::test(start_paused = true)]
     async fn an_expired_thinking_deadline_shows_before_a_ready_item() {
         for attempt in 0..32 {

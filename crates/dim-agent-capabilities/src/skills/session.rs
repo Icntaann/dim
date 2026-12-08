@@ -26,14 +26,11 @@ use std::{
 use tokio::sync::watch;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-/// The prompt source of the Skill list, delivered as state.
 pub const LIST: &str = "dim/skills/list";
-/// The prompt source of how to use Skills, part of the system prompt.
 pub const INSTRUCTIONS_SOURCE: &str = "dim/skills/instructions";
 
 type View = Result<Arc<SkillView>, SkillsError>;
 
-/// Identifies a view for change detection, including an unavailable one.
 fn view_version(view: &View) -> String {
     match view {
         Ok(view) => view.version.clone(),
@@ -41,7 +38,6 @@ fn view_version(view: &View) -> String {
     }
 }
 
-/// The catalog view as a Session that offers only `selection` names sees it.
 fn offered(
     view: Result<CatalogView, SkillsError>,
     selection: &Option<Vec<String>>,
@@ -54,16 +50,10 @@ fn offered(
     Ok(view)
 }
 
-/// The Session's current Skill view, or why it is unavailable.
 struct SessionSkills {
     current: Mutex<View>,
-    /// The Skills this Session offers, by name; `None` offers every Skill its
-    /// cwd resolves.
     selection: Option<Vec<String>>,
-    /// The how-to-use text: [`super::INSTRUCTIONS`] or the factory
-    /// configuration's replacement.
     instructions: Arc<str>,
-    /// Notified when the current view changes.
     changed: watch::Sender<()>,
 }
 impl SessionSkills {
@@ -75,7 +65,6 @@ impl SessionSkills {
             changed: watch::Sender::new(()),
         }
     }
-    /// Whether this Session offers `name`.
     fn offers(&self, name: &str) -> bool {
         self.selection
             .as_ref()
@@ -84,7 +73,6 @@ impl SessionSkills {
     fn current(&self) -> View {
         self.current.lock().unwrap().clone()
     }
-    /// Enabled Skills of the current view, for input suggestions.
     fn list(&self) -> Result<Vec<SkillSummary>, SkillsError> {
         Ok(self
             .current()?
@@ -108,9 +96,6 @@ impl SessionSkills {
     }
 }
 
-/// Two prompt sources: how to use Skills, in the system prompt, and the
-/// Skill list, state after the rules and the environment. The list escapes
-/// its own SKILL.md values.
 impl LoadPrompt for SessionSkills {
     fn load(
         &self,
@@ -149,10 +134,7 @@ impl LoadPrompt for SessionSkills {
     }
 }
 
-/// Session part: the current view, its list as a prompt source, and the
-/// fixed `skill` tool.
 pub struct SkillsPlugin {
-    /// The Session instance its content services are keyed in.
     session: InstanceId,
     catalog: Key<SkillsCatalog>,
     config: Key<SessionScope>,
@@ -162,15 +144,7 @@ pub struct SkillsPlugin {
     tools: Key<ToolRegistry>,
     checks: Key<SubmitChecks>,
     skills: Key<SessionSkills>,
-    /// The assembly's [`super::SkillsConfig`], when the assembly installed
-    /// the capability ([`super::install_with_config`]): the install call
-    /// registers the name and provides the value. The app server registers
-    /// the parts from its catalog plugin for every assembly with a home and
-    /// not every such assembly installs the capability, so a part with no
-    /// name to declare keeps the built-in [`super::INSTRUCTIONS`].
     factory: Option<Key<super::SkillsConfig>>,
-    /// The host's user override of the instructions, when the host provides
-    /// one.
     settings: Option<Key<crate::prompt_settings::PromptSettings>>,
 }
 impl SkillsPlugin {
@@ -266,10 +240,6 @@ impl DynPlugin for SkillsPlugin {
                     }
                 })
                 .await?;
-            // The factory configuration's text replaces the built-in
-            // instructions ([`super::SkillsConfig`]); the host's user
-            // override fills in when the factory sets none
-            // (`promptSettings.skills`).
             let factory = match &self.factory {
                 Some(key) => ctx.require_at(key)?.instructions.clone(),
                 None => None,
@@ -367,7 +337,6 @@ impl DynPlugin for SkillsPlugin {
         })
     }
 }
-/// TS `skillToolDefinition`.
 fn skill_definition() -> ToolDefinition {
     ToolDefinition {
         risk: Some("session".into()),
@@ -388,8 +357,6 @@ fn skill_definition() -> ToolDefinition {
     }
 }
 
-/// The text a loaded Skill carries: the `skill` tool's result and the block a
-/// referenced Skill adds to the operator's input share it.
 fn skill_text(skill: &SkillDefinition) -> String {
     let mut parts = vec![
         format!("Skill: {}", skill.name),
@@ -403,12 +370,8 @@ fn skill_text(skill: &SkillDefinition) -> String {
     parts.join("\n")
 }
 
-/// The `skills` submit check (Hooks A.6.2): an operator's `/skill:<name>`
-/// tokens load those Skills with the same input, before the model sees it.
-/// `$skill: <name>` still loads, for inputs and habits from before the token.
 struct SkillSubmitCheck {
     skills: Arc<SessionSkills>,
-    /// The part's lifetime: a stopped or reloading part adds nothing.
     stopped: CancellationToken,
 }
 impl CheckSubmission for SkillSubmitCheck {
@@ -426,7 +389,6 @@ impl CheckSubmission for SkillSubmitCheck {
                 blocks: Vec::new(),
                 warnings: Vec::new(),
             };
-            // A branch's first input is built from its prompt alone.
             if request.entry == SubmitEntry::Branch {
                 return Ok(nothing);
             }
@@ -437,15 +399,12 @@ impl CheckSubmission for SkillSubmitCheck {
             if names.is_empty() {
                 return Ok(nothing);
             }
-            // A stopped part, or an unavailable view, has no opinion.
             if self.stopped.is_cancelled() {
                 return Ok(nothing);
             }
             let Ok(view) = self.skills.current() else {
                 return Ok(nothing);
             };
-            // A steer of a queued input carries the block the input already
-            // loaded: its reference must not load the Skill a second time.
             let already: std::collections::BTreeSet<String> = user
                 .content
                 .iter()
@@ -466,7 +425,6 @@ impl CheckSubmission for SkillSubmitCheck {
                 let Some(skill) = view.skills.get(&name) else {
                     continue;
                 };
-                // `user-invocable: false` is the model's alone to load.
                 if !skill.user_invocable {
                     continue;
                 }
@@ -484,10 +442,6 @@ impl CheckSubmission for SkillSubmitCheck {
     }
 }
 
-/// Whether a text block after the first is runtime content: the prompt guide
-/// says the operator's words carry no runtime tag, and every runtime block
-/// starts with `<dim-`, the same test `operator_input` uses in the Hooks
-/// runner. The first block is always the operator's own.
 fn runtime_block(index: usize, block: &ContentBlock) -> bool {
     if index == 0 {
         return false;
@@ -498,8 +452,6 @@ fn runtime_block(index: usize, block: &ContentBlock) -> bool {
     text.starts_with("<dim-")
 }
 
-/// The Skill name an existing block already loaded, as its attribute holds
-/// it: a text block after the first that starts with the marker.
 fn existing_skill(index: usize, block: &ContentBlock) -> Option<String> {
     if index == 0 {
         return None;
@@ -512,9 +464,6 @@ fn existing_skill(index: usize, block: &ContentBlock) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-/// The Skill names the operator's own text references, in order. A runtime
-/// block is not the operator's text, so a steer follows no reference inside
-/// it.
 fn referenced(content: &[ContentBlock]) -> Vec<String> {
     let mut names = Vec::new();
     for (index, block) in content.iter().enumerate() {
@@ -529,10 +478,6 @@ fn referenced(content: &[ContentBlock]) -> Vec<String> {
     names
 }
 
-/// Pushes the Skill names `text` references, in the order they appear: every
-/// `/skill:<name>` token ([`dim_agent_types::skill_token`]), and the
-/// compatibility marker `$skill:`, optional spaces and the run of
-/// non-whitespace characters that follows, matched exactly.
 fn references(text: &str, names: &mut Vec<String>) {
     let mut found: Vec<(usize, &str)> = dim_agent_types::skill_token::tokens(text)
         .map(|token| (token.start, token.name))
@@ -557,7 +502,6 @@ struct SkillTool {
     stopped: CancellationToken,
 }
 impl ToolHandler for SkillTool {
-    /// Loading a skill reads its document and changes nothing.
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
         ToolConcurrency::Concurrent
     }
@@ -624,20 +568,14 @@ fn failure(message: String) -> ToolResult {
     }
 }
 
-/// The refusal for a name the Session's view does not hold; a Skill installed
-/// during the Session's life becomes visible after `/reload-skills`.
 fn unknown_skill(name: &str) -> String {
     format!("Unknown skill: {name}. Run /reload-skills and retry.")
 }
 
-/// Branch part: while the branch is loaded, has Prompt adopt the Skill list
-/// when the Session's view changes. Prompt delivers the list at
-/// `branch/start` and `branch/resume`.
 pub struct SkillsBranch {
     skills: Arc<SessionSkills>,
 }
 impl SkillsBranch {
-    /// Enabled Skills of the Session's current view, for input suggestions.
     pub fn list(&self) -> Result<Vec<SkillSummary>, SkillsError> {
         self.skills.list()
     }

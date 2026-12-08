@@ -59,15 +59,10 @@ pub mod wait;
 pub mod workspace_tools;
 
 use dim_agent_runtime::PublicService;
-/// Registers the names of this crate's Session and branch services (plugin
-/// contract §4). Every installer below applies it; registering twice does
-/// nothing.
 pub fn register_names(builder: &mut dim_agent_runtime::AgentBuilder) {
     register_names_in(builder.catalog_mut());
 }
 
-/// The runtime's catalog with this crate's names, for mounting parts outside
-/// an assembly.
 pub fn catalog() -> dim_agent_runtime::names::ServiceCatalog {
     let mut catalog = dim_agent_runtime::names::catalog();
     register_names_in(&mut catalog);

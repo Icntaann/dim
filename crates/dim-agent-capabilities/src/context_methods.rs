@@ -1,5 +1,3 @@
-//! `sessionMethods["session.context"]`: manual compaction and the usage
-//! query, exposed from their owners (ContextCompaction §4.1).
 use crate::{
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     timeline_tree::TimelineTree,
@@ -78,8 +76,6 @@ impl DynPlugin for ContextMethodsPlugin {
         })
     }
 }
-/// Writes `context/compact`, or joins the outstanding command, and waits for
-/// the result that carries that command.
 async fn compact(
     tree: &TimelineTree,
     scope: &SessionScope,
@@ -215,7 +211,6 @@ async fn compact(
     }
 }
 
-/// The line's published head, through the line's own Timeline face.
 async fn published_head(scope: &SessionScope, branch_id: &str) -> Result<u64, RpcError> {
     serde_json::from_value(
         scope

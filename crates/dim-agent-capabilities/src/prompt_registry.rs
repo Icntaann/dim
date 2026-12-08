@@ -1,7 +1,3 @@
-//! The Session's prompt sources: the parts that provide one register it here
-//! by name ([rutis usage R6](../../../docs/design/rutis-usage.md#r6-contributions-register-with-their-owner)).
-//! It serves them as the `PromptHost` every branch's Prompt loads from, and
-//! as the initial configuration that delivers all of them.
 use crate::{
     host::{HostError, HostFuture, LoadPrompt, PromptHost},
     prompt::InitialPromptConfiguration,
@@ -14,12 +10,9 @@ use rutis_bridge::session::{HostDispatch, Reference, Reply, Value, settle};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// The prompt sources registered in one Session.
 #[derive(Default)]
 pub struct PromptRegistry(Arc<Registrations<Arc<dyn LoadPrompt>>>);
 impl PromptRegistry {
-    /// Registers the source `name` on behalf of the part that owns `ctx`,
-    /// until that part unloads. A name registered already fails.
     pub fn register(
         &self,
         ctx: &Ctx,
@@ -28,7 +21,6 @@ impl PromptRegistry {
     ) -> Result<(), Error> {
         self.0.register(ctx, name, source).map(|_| ())
     }
-    /// The names registered now, in name order.
     pub fn names(&self) -> Vec<String> {
         self.0
             .all()
@@ -152,7 +144,6 @@ impl HostDispatch for PromptRegistry {
     }
 }
 
-/// Every source applies to the root branch and the branches derived from it.
 pub fn targets<'a>(sources: impl IntoIterator<Item = &'a str>) -> Vec<PromptSourceTarget> {
     sources
         .into_iter()

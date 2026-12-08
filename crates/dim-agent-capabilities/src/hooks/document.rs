@@ -1,13 +1,9 @@
-//! The hook document of one source (Hooks A.1) and the effective catalog of
-//! one hook point (A.2, A.5).
 use super::sources::{HookSourceId, HookSourceState, HookSourcesSnapshot};
 use std::{
     collections::{BTreeMap, HashSet},
     time::Duration,
 };
 
-/// The document events this build runs. Every other event name is
-/// `unsupported` and never runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HookEvent {
     SessionStart,
@@ -45,8 +41,6 @@ impl HookEvent {
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|event| event.name() == name)
     }
-    /// What a non-tool matcher is tested against; `None` for a tool event and
-    /// for the events whose matcher is ignored.
     pub fn matcher_input(self) -> Option<&'static str> {
         match self {
             Self::SessionStart => Some("startup"),
@@ -54,7 +48,6 @@ impl HookEvent {
             _ => None,
         }
     }
-    /// The handler timeout when the document names none.
     pub fn default_timeout(self) -> Duration {
         Duration::from_secs(if self == Self::UserPromptSubmit {
             30
@@ -62,13 +55,11 @@ impl HookEvent {
             600
         })
     }
-    /// Whether the event ignores its matcher.
     pub fn matcher_ignored(self) -> bool {
         matches!(self, Self::UserPromptSubmit | Self::Stop)
     }
 }
 
-/// What a handler does when its command fails, times out or is cancelled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OnFailure {
@@ -85,7 +76,6 @@ impl OnFailure {
     }
 }
 
-/// The state `hooks.catalog` reports for one handler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HookState {
@@ -94,8 +84,6 @@ pub enum HookState {
     Invalid,
 }
 
-/// The user's document (Settings source `hooks`) or a project's
-/// `.dimcode/hooks.json`, in the Claude Code and Codex shape.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HooksDocument {
@@ -108,7 +96,6 @@ pub struct HookGroup {
     pub matcher: Option<String>,
     pub hooks: Vec<HookHandlerSetting>,
 }
-/// One `hooks[].hooks[]` entry. Unknown fields are ignored.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HookHandlerSetting {
@@ -147,7 +134,6 @@ impl HookHandlerSetting {
     }
 }
 
-/// How a matcher selects handlers (Hooks A.1).
 enum Matcher {
     All,
     Names(Vec<String>),
@@ -180,10 +166,6 @@ impl Matcher {
         let aliased = |candidate: &str| aliases.iter().any(|alias| candidate == alias);
         match self {
             Self::All => true,
-            // The former opaque shape names an identity, never a literal tool:
-            // it selects only through the alias the call's own declaration
-            // derives, so a registration that merely occupies the spelling is
-            // not selected by a matcher written for the MCP tool.
             Self::Names(names) => names.iter().any(|candidate| {
                 (candidate == name && !crate::mcp_names::is_legacy_spelling(candidate))
                     || aliased(candidate)
@@ -195,19 +177,12 @@ impl Matcher {
     }
 }
 
-/// One handler of a hook point, in catalog order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookHandler {
     pub event: HookEvent,
     pub source: HookSourceId,
-    /// The directory of the plugin whose document carries this handler, which
-    /// its commands read as `DIM_PLUGIN_ROOT`; `None` for the user and project
-    /// sources (A.3).
     pub plugin_root: Option<std::path::PathBuf>,
-    /// The document command; with the plugin directory it is the handler's
-    /// de-duplication key at one point (A.2).
     pub command: String,
-    /// The Windows replacement, used on a Windows node.
     pub command_windows: Option<String>,
     pub timeout: Duration,
     pub on_failure: OnFailure,
@@ -222,7 +197,6 @@ impl HookHandler {
     }
 }
 
-/// One handler as `hooks.catalog` lists it, in source and document order.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HookEntry {
@@ -236,8 +210,6 @@ pub struct HookEntry {
     pub state: HookState,
 }
 
-/// Whether any hook runs from any source: `disableAllHooks` in the user
-/// document turns them all off.
 fn effective(snapshot: &HookSourcesSnapshot) -> bool {
     !snapshot.sources.iter().any(|source| {
         source.id == HookSourceId::User
@@ -248,12 +220,6 @@ fn effective(snapshot: &HookSourcesSnapshot) -> bool {
     })
 }
 
-/// The handlers of `event` that run, in catalog order: source table order,
-/// then document order; handlers sharing a command and a plugin directory run
-/// once (A.2).
-///
-/// `name` is the tool name of a tool event and `aliases` its migration
-/// aliases; `None` for an event whose matcher is an input of its own.
 pub fn handlers(
     snapshot: &HookSourcesSnapshot,
     event: HookEvent,
@@ -323,8 +289,6 @@ pub fn handlers(
     handlers
 }
 
-/// Every handler the sources hold, for `hooks.catalog`, including the ones
-/// that never run.
 pub fn entries(snapshot: &HookSourcesSnapshot) -> Vec<HookEntry> {
     let mut entries = Vec::new();
     for source in &snapshot.sources {

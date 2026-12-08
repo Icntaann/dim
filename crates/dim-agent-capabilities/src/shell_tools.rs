@@ -1,8 +1,3 @@
-//! Session-level tool host for the persistent shell: the `execute` tool.
-//!
-//! Defines the tool, resolves the calling branch's ShellSession, and
-//! dispatches execution.
-
 use crate::{
     host::{HostError, HostFuture, ToolExecutionContext},
     host_platform::{HostInfo, HostPlatform, ISOLATION_SUMMARY},
@@ -16,7 +11,6 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::json;
 use std::sync::Arc;
 
-/// The `execute` tool definition.
 fn execute_definition(platform: &HostInfo) -> dim_agent_types::ToolDefinition {
     let mut env_line = format!(
         "Environment: {}/{}",
@@ -43,7 +37,6 @@ fn execute_definition(platform: &HostInfo) -> dim_agent_types::ToolDefinition {
     )
 }
 
-/// The `execute` handler.
 struct ShellTool {
     scope: Arc<SessionScope>,
 }
@@ -96,7 +89,6 @@ impl ToolHandler for ShellTool {
     }
 }
 
-/// Installs the shell tools into a Session.
 pub fn install(builder: &mut AgentBuilder) {
     builder.require_feature(
         dim_agent_runtime::Feature::new("ShellTools").session("ShellTools", |names| {
@@ -105,7 +97,6 @@ pub fn install(builder: &mut AgentBuilder) {
     );
 }
 
-/// The plugin.
 pub struct ShellToolsPlugin {
     tools: Key<ToolRegistry>,
     platform: Key<HostPlatform>,

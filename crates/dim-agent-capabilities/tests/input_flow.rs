@@ -1,5 +1,3 @@
-//! The input entry's atomic batch: several validated inputs commit together
-//! or not at all, and a replayed batch returns what the branch already holds.
 use crate::support;
 
 use std::{
@@ -47,7 +45,6 @@ fn attached(id: &str, name: &str) -> InputMessageData {
     message
 }
 
-/// The text one committed input carries.
 fn text_of(event: &AgentEvent) -> String {
     let EventKind::InputMessage(data) = &event.kind else {
         panic!("not an input: {event:?}");
@@ -58,7 +55,6 @@ fn text_of(event: &AgentEvent) -> String {
     }
 }
 
-/// Every input/message the branch published, oldest first.
 async fn published_inputs(session: &Session) -> Vec<Arc<AgentEvent>> {
     branch_events(session, "main", ..)
         .await
@@ -90,8 +86,6 @@ fn memory() -> Arc<dyn TimelineStore> {
     Arc::new(MemoryTimelineStore::default())
 }
 
-/// A Session on the tree alone, with no Loop or InputQueue taking inputs off
-/// the head the append checks.
 async fn quiet() -> Fixture {
     use dim_agent_capabilities::{
         prompt_guide::PromptGuidePlugin,
@@ -214,9 +208,6 @@ async fn a_batch_commits_in_order_at_contiguous_sequences() {
     host.close().await.unwrap();
 }
 
-/// The store appended the batch as one write, so its publication is one
-/// callback: until it runs, no subscriber and no reader sees any input, and
-/// once it runs both arrive in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subscriber_receives_the_batch_in_order_and_nothing_before_it_commits() {
     let store = Arc::new(GatedStore::default());
@@ -465,13 +456,10 @@ async fn a_partial_replay_fails_and_writes_nothing() {
 
 type DeletedGate = (oneshot::Sender<()>, oneshot::Receiver<Result<()>>);
 
-/// [`MemoryTimelineStore`] that holds the publication of the append carrying
-/// the second input.
 #[derive(Default)]
 struct GatedStore {
     memory: MemoryTimelineStore,
     armed: AtomicBool,
-    /// Input messages appended since the gate was armed.
     inputs: AtomicUsize,
     entered: Mutex<Option<oneshot::Sender<()>>>,
     release: Mutex<Option<oneshot::Receiver<()>>>,
@@ -481,10 +469,6 @@ struct GatedStore {
 }
 
 impl GatedStore {
-    /// Arms the gate: the returned receiver fires once the append carrying the
-    /// second input is stored, and its publication waits for the returned
-    /// sender. One input per append (a commit of separate inputs) holds the
-    /// second append; one append carrying both holds that append.
     fn hold_second_input(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, waiting) = oneshot::channel();
         let (release, held) = oneshot::channel();
@@ -495,8 +479,6 @@ impl GatedStore {
         (waiting, release)
     }
 
-    /// Holds the publication callback of the next batch carrying an
-    /// `input/deleted` event until the caller sends its outcome.
     fn hold_next_deleted(&self) -> (oneshot::Receiver<()>, oneshot::Sender<Result<()>>) {
         let (entered, waiting) = oneshot::channel();
         let (release, held) = oneshot::channel();
@@ -1068,10 +1050,6 @@ async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
         matches!(error, AgentError::PublicationUnknown(_)),
         "storage failure reports unknown publication: {error:?}"
     );
-    // The storage fault is reported into the Session's fault registry, so the
-    // Session supervisor closes the Session. Assert that close directly: a
-    // host close may run after the Session is already removed from the Agent,
-    // and then there is no Session close error left for it to return.
     assert!(
         session.close().await.is_err(),
         "closing the Session after a storage fault surfaces that fault"

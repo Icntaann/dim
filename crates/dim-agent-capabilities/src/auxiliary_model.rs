@@ -1,12 +1,3 @@
-//! The auxiliary-model operation: one binding and one run, shared by every
-//! owner of model selection.
-//!
-//! The owner resolves the model, the configuration it would send for a
-//! Session request (its adopted output allowance included), then calls
-//! [`complete`].
-//! Whoever owns model selection exports the operation with [`provide`], so a
-//! profile that serves a model offers the same `auxiliaryModel` name to
-//! Session parts ([AuxiliaryModel §4.3](../../../docs/design/appserver/auxiliary-model.md#43-named-binding)).
 use crate::host::{
     AuxiliaryError, AuxiliaryErrorCode, AuxiliaryModel, AuxiliaryReply, AuxiliaryRequest,
     CompleteAuxiliary, HostError, ModelChunk, ModelHost, ModelStopReason, ModelStream,
@@ -28,19 +19,12 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-/// What the model's owner resolves before the shared run.
 pub struct AuxiliaryTarget {
-    /// The model the caller named; the owner never substitutes another.
     pub model: ModelId,
-    /// The configuration the owner would send for a Session request, with the
-    /// model's adopted output allowance in `max_tokens`.
     pub config: ModelConfig,
     pub capability_snapshot: Option<ModelCapabilitySnapshot>,
 }
 
-/// Checks the caller's request before an owner admits it. Each owner calls
-/// this first, so an invalid request is neither admitted nor logged;
-/// [`complete`] does not repeat the check.
 pub fn check(request: &AuxiliaryRequest) -> Result<(), AuxiliaryError> {
     if request.messages.is_empty() {
         return Err(invalid("messages must not be empty"));
@@ -51,10 +35,6 @@ pub fn check(request: &AuxiliaryRequest) -> Result<(), AuxiliaryError> {
     Ok(())
 }
 
-/// Runs one auxiliary call: one non-streaming request with no tools and no
-/// Timeline, under the shared retry and credential-recovery policy. The
-/// connection comes from the owner's resolver; credentials never leave it.
-/// The owner checked the request with [`check`] before this run.
 pub async fn complete(
     host: &ModelHost,
     connection: &dyn ResolveModelConnection,
@@ -103,9 +83,6 @@ pub async fn complete(
     .map_err(AuxiliaryError::from)
 }
 
-/// A standalone call has no conversation a content reference could resolve
-/// against, so an image the destination does not take as pixels fails the
-/// call instead of becoming a reference the model cannot read.
 fn explicit_images<'a>(request: &'a ModelRequest) -> Result<Vec<&'a ImageSource>, AuxiliaryError> {
     let mut images = Vec::new();
     let mut budget = crate::images::RequestImageBudget::new(
@@ -145,12 +122,6 @@ fn explicit_images<'a>(request: &'a ModelRequest) -> Result<Vec<&'a ImageSource>
     Ok(images)
 }
 
-/// Fails when the destination does not take the image's format as pixels. A
-/// standalone call has no conversation a content reference could resolve
-/// against, so it refuses the image instead of sending pixels the target does
-/// not take; an owner that reuses an answer calls this too, so a reused answer
-/// follows the format rule of the route that serves the target now. `preset` is
-/// the vendor package the route's compatible protocol builds, if any.
 pub fn require_sendable_image(
     protocol: Option<ModelProtocol>,
     preset: Option<&str>,
@@ -165,8 +136,6 @@ pub fn require_sendable_image(
     })
 }
 
-/// Records one finished call under `auxiliary.complete`: provider, model,
-/// outcome, duration and token usage, never request or reply content.
 pub fn record(model: &ModelId, started: Instant, result: Result<&AuxiliaryReply, &AuxiliaryError>) {
     let outcome = match result {
         Ok(_) => "completed",
@@ -188,8 +157,6 @@ pub fn record(model: &ModelId, started: Instant, result: Result<&AuxiliaryReply,
     );
 }
 
-/// Provides one owner's operation as the Rust port and under the shared
-/// `auxiliaryModel` name Session parts inject.
 pub fn provide(ctx: &Ctx, operation: Arc<dyn CompleteAuxiliary>) -> rutis::Result<()> {
     let binding = Arc::new(AuxiliaryModel(operation));
     ctx.provide_as::<AuxiliaryModel>(binding.clone())?;

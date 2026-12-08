@@ -1,7 +1,3 @@
-//! File tool flows: text preservation, branch-scoped read bindings, write
-//! serialization, glob/grep parity with the TS grep-glob acceptance test, and
-//! the file-root boundary.
-
 use dim_agent_capabilities::{
     host::HostError,
     workspace_tools::{file_reads::FileReads, files::FileTools},
@@ -17,7 +13,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// One branch with its own empty Timeline.
 fn branch() -> FileReads {
     FileReads::new(Arc::new(Timeline::new(
         rutis::Ctx::root().unwrap(),
@@ -440,13 +435,9 @@ async fn replacement_preserves_permissions_and_open_original() {
     assert_eq!(fs::read_dir(&workspace.root).unwrap().count(), 1);
 }
 
-/// The umask a child run of [`a_new_file_takes_the_process_umask`] uses, in
-/// octal. The runner's own umask is unknown, so a child process fixes it.
 #[cfg(unix)]
 const CHILD_UMASK: &str = "DIM_TEST_NEW_FILE_UMASK";
 
-/// A workspace whose directories are created one level at a time and set to
-/// 0700 by name, so a umask that masks owner bits cannot stop the setup.
 #[cfg(unix)]
 fn private_workspace() -> Workspace {
     use std::os::unix::fs::PermissionsExt;
@@ -460,14 +451,12 @@ fn private_workspace() -> Workspace {
     Workspace { root, tools }
 }
 
-/// The permission bits of `path`.
 #[cfg(unix)]
 fn mode_of(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
-/// The names of the entries in `directory`.
 #[cfg(unix)]
 fn entry_names(directory: &Path) -> Vec<String> {
     fs::read_dir(directory)
@@ -476,8 +465,6 @@ fn entry_names(directory: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Runs `test` in a child of this test binary under `umask`, with `variable`
-/// set so the body takes the child branch, and returns the child's output.
 #[cfg(unix)]
 fn run_under_umask(test: &str, umask: &str, variable: &str) -> String {
     let binary = std::env::current_exe().unwrap();
@@ -527,9 +514,6 @@ fn acl_text(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// A new file takes the mode a direct creation in the same directory and umask
-/// takes: Linux through `O_TMPFILE`, macOS through the staging file published
-/// with that mode.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_new_file_takes_the_process_umask() {
@@ -594,12 +578,9 @@ async fn a_new_file_takes_the_process_umask() {
     }
 }
 
-/// The umask a child run of
-/// [`a_new_file_takes_the_creation_mode_on_the_named_fallback`] uses, in octal.
 #[cfg(target_os = "linux")]
 const CHILD_FALLBACK_UMASK: &str = "DIM_TEST_NEW_FILE_FALLBACK_UMASK";
 
-/// Restores anonymous staging when it drops, a panic included.
 #[cfg(target_os = "linux")]
 struct ForcedNamedStaging(PathBuf);
 #[cfg(target_os = "linux")]
@@ -616,8 +597,6 @@ impl Drop for ForcedNamedStaging {
     }
 }
 
-/// When `O_TMPFILE` is unavailable, the named fallback publishes the mode a
-/// direct creation takes and leaves no staging entry behind.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_new_file_takes_the_creation_mode_on_the_named_fallback() {
@@ -664,11 +643,6 @@ async fn a_new_file_takes_the_creation_mode_on_the_named_fallback() {
     }
 }
 
-/// A new file is created in a parent that is writable and searchable but not
-/// readable; only the parent sync reports the unreadable directory, as it does
-/// for the staging path this change keeps. The file keeps 0600 because its mode
-/// cannot be checked: the parent cannot be read, and on macOS a library caller
-/// records no process umask.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_new_file_in_a_write_only_parent_is_created() {
@@ -677,8 +651,6 @@ async fn a_new_file_in_a_write_only_parent_is_created() {
     new_file_in_write_only_parent(true).await;
 }
 
-/// `named` forces the named staging fallback on Linux; every other platform
-/// always stages a named sibling.
 #[cfg(unix)]
 async fn new_file_in_write_only_parent(named: bool) {
     use std::os::unix::fs::PermissionsExt;
@@ -715,7 +687,6 @@ async fn new_file_in_write_only_parent(named: bool) {
     );
 }
 
-/// The umask a child run of [`a_new_file_takes_the_parents_acl_on_macos`] uses.
 #[cfg(target_os = "macos")]
 const CHILD_ACL_UMASK: &str = "DIM_TEST_NEW_FILE_ACL_UMASK";
 
@@ -767,8 +738,6 @@ fn acl_entries(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// A new file matches a direct creation in the same parent: inherited extended
-/// ACL, mode and group, for every inheritable ACL shape and every umask.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_new_file_takes_the_parents_acl_on_macos() {
@@ -838,9 +807,6 @@ async fn a_new_file_takes_the_parents_acl_on_macos() {
     }
 }
 
-/// An inheritable ACE that denies delete refuses the staging entry's removal,
-/// so the entry stays behind after a successful publication. A direct creation
-/// under the same parent shows the same protection.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_new_file_under_a_deny_delete_acl_keeps_its_staging_entry() {
@@ -865,12 +831,6 @@ async fn a_new_file_under_a_deny_delete_acl_keeps_its_staging_entry() {
     clear_acl(&workspace.root);
 }
 
-/// A parent with a POSIX default ACL keeps its policy on the new file: the
-/// kernel merges the default ACL during the `O_TMPFILE` creation, exactly as a
-/// direct creation does.
-///
-/// Manual: needs `setfacl` and a filesystem with ACL support. Run with
-/// `cargo test --locked -p dim-agent-capabilities --test capabilities_flow -- --ignored a_new_file_takes_a_posix_default_acl_on_linux`.
 #[cfg(target_os = "linux")]
 #[ignore = "needs setfacl on an ACL-enabled filesystem"]
 #[tokio::test]
@@ -898,11 +858,6 @@ async fn a_new_file_takes_a_posix_default_acl_on_linux() {
     assert_eq!(acl_text(&new), acl_text(&control));
 }
 
-/// The named fallback cannot merge a parent's default ACL into an inode that
-/// already exists, so it keeps the 0600 staging mode rather than widening it.
-///
-/// Manual: needs `setfacl` and a filesystem with ACL support. Run with
-/// `cargo test --locked -p dim-agent-capabilities --test capabilities_flow -- --ignored a_named_staging_new_file_keeps_0600_under_a_posix_default_acl`.
 #[cfg(target_os = "linux")]
 #[ignore = "needs setfacl on an ACL-enabled filesystem"]
 #[tokio::test]
@@ -923,12 +878,6 @@ async fn a_named_staging_new_file_keeps_0600_under_a_posix_default_acl() {
     );
 }
 
-/// A new file takes the group of a setgid parent even when the caller is not a
-/// member of that group: `O_TMPFILE` lets the kernel assign it, exactly as a
-/// direct creation does.
-///
-/// Manual: as root create the parent, `install -d -o "$(id -u)" -g nogroup -m 2770 /tmp/dim-setgid`,
-/// then `DIM_TEST_SETGID_PARENT=/tmp/dim-setgid cargo test --locked -p dim-agent-capabilities --test capabilities_flow -- --ignored a_new_file_takes_the_group_of_an_out_of_group_setgid_parent`.
 #[cfg(target_os = "linux")]
 #[ignore = "needs a setgid directory owned by a group the caller is not in"]
 #[tokio::test]
@@ -975,12 +924,6 @@ async fn a_new_file_takes_the_group_of_an_out_of_group_setgid_parent() {
     fs::remove_file(&control).unwrap();
 }
 
-/// On a filesystem without `O_TMPFILE` (an overlayfs mount from before Linux
-/// 6.10, NFS, some FUSE mounts) the named fallback still publishes the mode a
-/// direct creation takes and leaves no staging entry.
-///
-/// Manual: point `DIM_TEST_NO_TMPFILE_PARENT` at a directory there, for
-/// example a container mount: `DIM_TEST_NO_TMPFILE_PARENT=/mnt/overlay cargo test --locked -p dim-agent-capabilities --test capabilities_flow -- --ignored a_new_file_falls_back_where_tmpfile_is_unsupported`.
 #[cfg(target_os = "linux")]
 #[ignore = "needs a filesystem where O_TMPFILE is unsupported"]
 #[tokio::test]
@@ -1330,9 +1273,6 @@ async fn writes_require_a_fresh_read_on_the_same_branch() {
     assert_eq!(workspace.bytes("sub/new.txt"), b"two\n");
 }
 
-/// One blocking thread makes the order of file work observable: a gate task
-/// queued behind the path resolutions runs only after both finished, and the
-/// holder's file work then waits behind the gate.
 #[test]
 fn edits_of_one_file_run_in_fifo_order_and_waiters_can_cancel() {
     use futures_util::FutureExt;
@@ -1802,9 +1742,6 @@ async fn an_entry_that_would_grow_the_text_past_the_limit_fails_before_it_is_bui
     workspace.put("grow.txt", original.as_bytes());
     ok(&workspace.read(&reads, "grow.txt").await);
 
-    // The first entry applies in memory and keeps the length; the second
-    // writes each of 1,048,569 bytes as 513 bytes: 537,915,897 bytes, past the
-    // 536,870,888 limit, from 524 input chars in total.
     let grown = workspace
         .edits(
             &reads,
@@ -1884,7 +1821,6 @@ async fn legacy_encodings_round_trip_and_reject_unrepresentable_text() {
     assert_eq!(code(&conflict), "text_encoding_conflict");
 }
 
-/// Mirrors `executor.acceptance.test.ts` (ripgrep runner expectations).
 fn search_fixture(workspace: &Workspace) {
     fs::create_dir_all(workspace.path(".git")).unwrap();
     workspace.put(".ignore", b"ignored.ts\n");
@@ -2235,7 +2171,6 @@ async fn file_tools_declare_the_file_they_published() {
     let path = workspace.path("file.txt");
     let path = path.to_str().unwrap().to_owned();
 
-    // A call that fails before the publish declares nothing.
     let refused = workspace
         .call(
             &reads,
@@ -2269,8 +2204,6 @@ async fn file_tools_declare_the_file_they_published() {
     assert_eq!(workspace.bytes("file.txt"), b"changed\n");
 }
 
-// ── #656: `read` returns image files as image blocks ────────────────────────
-
 use base64::Engine as _;
 use dim_agent_capabilities::images;
 use dim_agent_types::{ImageSource, ImageSourceType, ToolContentBlock};
@@ -2288,8 +2221,6 @@ fn png(width: u32, height: u32, pixel: impl Fn(u32, u32) -> Rgba<u8>) -> Vec<u8>
     png_bytes(RgbaImage::from_fn(width, height, pixel))
 }
 
-/// Deterministic noise: an image that compresses to neither PNG small nor JPEG
-/// small, so its byte size follows its pixel count.
 fn noise_png(width: u32, height: u32) -> Vec<u8> {
     let mut state = 0x2545_f491_4f6c_dd1du64;
     png_bytes(RgbaImage::from_fn(width, height, |_, _| {
@@ -2308,7 +2239,6 @@ fn jpeg(image: &DynamicImage, quality: u8) -> Vec<u8> {
     encoded
 }
 
-/// The image block and its line from a `read` result.
 fn image_blocks(result: &ToolResult) -> (&str, &ImageSource) {
     let ToolContent::Blocks(blocks) = &result.content else {
         panic!("not an image result: {:?}", result.content);
@@ -2333,8 +2263,6 @@ fn decoded(source: &ImageSource) -> RgbaImage {
     image::load_from_memory(&sent(source)).unwrap().to_rgba8()
 }
 
-/// The shared decoder rule: an allocation refused for size is the pixel-guard
-/// refusal, and any other decoder error is an invalid image of its kind.
 #[test]
 fn decode_refusal_maps_a_memory_limit_to_the_pixel_guard() {
     let stored = images::ImageSize {
@@ -2387,7 +2315,6 @@ async fn read_returns_a_png_as_an_image_block_and_a_line() {
     assert_eq!(structured["height"], 240);
     assert!(structured.get("sentWidth").is_none());
 
-    // offset and limit do not apply to images, and the line says so.
     let windowed = workspace
         .call(&reads, "read", json!({ "path": "screen.png", "offset": 2 }))
         .await;
@@ -2397,8 +2324,6 @@ async fn read_returns_a_png_as_an_image_block_and_a_line() {
         "{line}"
     );
 
-    // The image is recognized by its content, not its extension: text named
-    // like an image stays text.
     workspace.put("fake.png", b"plain text\n");
     assert_eq!(
         ok(&workspace.read(&reads, "fake.png").await),
@@ -2426,7 +2351,6 @@ async fn read_recognizes_an_image_ahead_of_the_binary_extension_refusal() {
     assert_eq!(sent(source), bytes);
     assert_eq!(structured(&result)["kind"], "image");
 
-    // The extension still refuses content that is not an image, text included.
     workspace.put("blob.bin", b"ab\0cd");
     assert_eq!(
         code(&workspace.read(&reads, "blob.bin").await),
@@ -2439,8 +2363,6 @@ async fn read_recognizes_an_image_ahead_of_the_binary_extension_refusal() {
     );
 }
 
-/// The extension refusal comes after the file is opened, so a missing binary
-/// file reports its missing path rather than its extension.
 #[tokio::test]
 async fn read_reports_a_missing_file_before_its_binary_extension() {
     let workspace = Workspace::new();
@@ -2487,8 +2409,6 @@ async fn read_scales_a_large_jpeg_within_the_limits() {
     assert_eq!(structured(&result)["sentWidth"], 2048);
 }
 
-/// The old limit measured raw bytes, so this image was sent unchanged and the
-/// request then exceeded the provider's per-image limit once base64-encoded.
 #[tokio::test]
 async fn read_reencodes_an_image_whose_base64_exceeds_the_limit() {
     let workspace = Workspace::new();
@@ -2518,7 +2438,6 @@ async fn read_reencodes_an_image_whose_base64_exceeds_the_limit() {
     );
 }
 
-/// Pad a PNG to exactly `target` bytes with a tEXt chunk before IEND.
 fn pad_png_to(mut bytes: Vec<u8>, target: u64) -> Vec<u8> {
     assert!(target > bytes.len() as u64 + 12 + 8, "the padding fits");
     let data_len = (target - bytes.len() as u64 - 12) as usize;
@@ -2588,7 +2507,6 @@ async fn read_reencodes_an_image_one_byte_over_the_raw_fit() {
     );
 }
 
-/// A TIFF block whose EXIF orientation tag holds `orientation`.
 fn tiff_orientation(orientation: u16) -> Vec<u8> {
     let mut tiff = Vec::new();
     tiff.extend_from_slice(b"II\x2a\x00");
@@ -2603,7 +2521,6 @@ fn tiff_orientation(orientation: u16) -> Vec<u8> {
     tiff
 }
 
-/// A JPEG with an EXIF APP1 orientation segment in front of its frame.
 fn with_orientation(jpeg: Vec<u8>, orientation: u16) -> Vec<u8> {
     let mut app1 = Vec::new();
     app1.extend_from_slice(b"Exif\x00\x00");
@@ -2639,8 +2556,6 @@ async fn read_turns_an_exif_rotated_photo_upright() {
     assert!(line.contains("Sent 20x40 px as image/jpeg"), "{line}");
     let image = decoded(source);
     assert_eq!(image.dimensions(), (20, 40), "the sent pixels are upright");
-    // Stored left half red, right half blue, rotated clockwise: the first row
-    // is the stored bottom edge, so its ends keep their colours.
     let top = image.get_pixel(0, 0);
     let bottom = image.get_pixel(0, 39);
     assert!(top[0] > 200 && top[2] < 60, "top {top:?}");
@@ -2694,8 +2609,6 @@ async fn read_returns_the_first_frame_of_an_animated_gif() {
     assert_eq!(structured(&result)["animated"], true);
 }
 
-/// One RIFF chunk: fourcc, little-endian payload size, payload, padded to
-/// even.
 fn riff_chunk(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let mut out = fourcc.to_vec();
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -2706,7 +2619,6 @@ fn riff_chunk(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The `VP8L` bitstream the lossless WebP encoder writes for a frame.
 fn vp8l(frame: &RgbaImage) -> Vec<u8> {
     let mut encoded = Vec::new();
     image::codecs::webp::WebPEncoder::new_lossless(&mut encoded)
@@ -2723,8 +2635,6 @@ fn vp8l(frame: &RgbaImage) -> Vec<u8> {
     encoded[20..20 + size].to_vec()
 }
 
-/// An animated WebP carrying an EXIF orientation: a `VP8X` header marking the
-/// animation and the EXIF chunk, `ANIM`, one `ANMF` per frame and `EXIF`.
 fn animated_webp(frames: [&RgbaImage; 2], orientation: u16) -> Vec<u8> {
     let (width, height) = frames[0].dimensions();
     let alpha = frames
@@ -2776,8 +2686,6 @@ async fn read_turns_an_animated_webp_first_frame_upright() {
     assert!(line.contains("Sent 20x40 px as image/jpeg"), "{line}");
     let image = decoded(source);
     assert_eq!(image.dimensions(), (20, 40), "the sent pixels are upright");
-    // The first frame is stored left half red, right half blue, rotated
-    // clockwise like the JPEG orientation test.
     let top = image.get_pixel(0, 0);
     let bottom = image.get_pixel(0, 39);
     assert!(top[0] > 200 && top[2] < 60, "top {top:?}");
@@ -2806,8 +2714,6 @@ async fn read_sends_transparent_pixels_on_white_when_it_encodes_jpeg() {
     let (line, source) = image_blocks(&result);
     assert!(line.contains("as image/jpeg"), "{line}");
     let image = decoded(source);
-    // JPEG has no alpha: a transparent pixel must not come out as its bare
-    // colour or as black.
     let clear = image.get_pixel(0, 0);
     assert!(
         clear[0] > 240 && clear[1] > 240 && clear[2] > 240,
@@ -2817,8 +2723,6 @@ async fn read_sends_transparent_pixels_on_white_when_it_encodes_jpeg() {
     assert!(opaque[2] > 200 && opaque[0] < 60, "opaque pixel {opaque:?}");
 }
 
-/// An animated WebP whose EXIF chunk header claims 1 GiB but holds no bytes:
-/// its declared size must not become an allocation.
 fn webp_with_oversized_exif() -> Vec<u8> {
     let frame = RgbaImage::from_pixel(20, 20, Rgba([255, 0, 0, 255]));
     let mut body = Vec::new();
@@ -2872,7 +2776,6 @@ fn crc32(bytes: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
-/// A PNG header that claims `width` x `height` and holds no pixels.
 fn png_header(width: u32, height: u32) -> Vec<u8> {
     let mut ihdr = Vec::new();
     ihdr.extend_from_slice(&width.to_be_bytes());
@@ -2884,8 +2787,6 @@ fn png_header(width: u32, height: u32) -> Vec<u8> {
     out.extend_from_slice(&13u32.to_be_bytes());
     out.extend_from_slice(&typed);
     out.extend_from_slice(&crc32(&typed).to_be_bytes());
-    // A decoder needs an IDAT chunk present, not a decodable one: the guard
-    // runs after the header and before the pixels are decoded.
     let mut idat = b"IDAT".to_vec();
     idat.extend_from_slice(&[0x78, 0x9c, 0x03, 0x00]);
     out.extend_from_slice(&4u32.to_be_bytes());
@@ -2909,8 +2810,6 @@ async fn read_refuses_a_header_above_the_pixel_guard_before_decoding() {
     assert!(message.contains("Make a smaller copy"), "{message}");
 }
 
-/// The guard runs on the header, not on the file's length: a sparse tail
-/// makes this file 1 GiB long, and the refusal still comes from the header.
 #[tokio::test]
 async fn read_refuses_a_sparse_file_before_reading_it() {
     let workspace = Workspace::new();
@@ -2940,7 +2839,6 @@ async fn read_refuses_formats_it_cannot_decode_and_other_binaries() {
     let heic = workspace.read(&reads, "photo.heic").await;
     assert_eq!(code(&heic), "binary_unsupported");
     assert!(text(&heic).contains("HEIC/HEIF"), "{}", text(&heic));
-    // The generic HEIF brand may hold HEVC or AVIF, so it is named for both.
     workspace.put(
         "photo.heif",
         b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1avif",
@@ -2955,12 +2853,6 @@ async fn read_refuses_formats_it_cannot_decode_and_other_binaries() {
     );
 }
 
-/// The process index keeps only the roots still being searched: a search
-/// drops every root whose walk is past the TTL before it reads or adds one,
-/// so the index holds one root after a second root is searched, and a stale
-/// root is walked again instead of answering from an old walk. The TTL is
-/// shortened through `MentionIndex::with_ttl`; the product uses ten seconds
-/// and no knob.
 #[test]
 fn the_mention_index_drops_roots_whose_walk_is_past_its_ttl() {
     use dim_agent_capabilities::workspace_tools::mentions::MentionIndex;
@@ -2979,8 +2871,6 @@ fn the_mention_index_drops_roots_whose_walk_is_past_its_ttl() {
     assert_eq!(index.walked_roots(), 1);
     fs::remove_file(first.join("gone.txt")).unwrap();
     std::thread::sleep(Duration::from_millis(100));
-    // A search of another root is the call that drops the first root's expired
-    // walk; without that drop the index keeps every root ever searched.
     assert_eq!(index.search(&second, "kept.txt", 10).len(), 1);
     assert_eq!(
         index.walked_roots(),
@@ -2996,16 +2886,11 @@ fn the_mention_index_drops_roots_whose_walk_is_past_its_ttl() {
     let _ = fs::remove_dir_all(&second);
 }
 
-/// The root boundary tests: each refusal carries an ablation — the same call
-/// with no boundary at all must not refuse, so reverting the boundary code
-/// fails the test.
 #[cfg(unix)]
 mod boundary {
     use super::*;
     use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
 
-    /// One branch with its own empty Timeline; one per test, so read
-    /// bindings survive between the calls of a test.
     fn boundary_reads() -> FileReads {
         FileReads::new(Arc::new(Timeline::new(
             rutis::Ctx::root().unwrap(),
@@ -3037,14 +2922,10 @@ mod boundary {
             .await
     }
 
-    /// A canonical temp tree with a workspace, the configured home (with a
-    /// `sub/` directory under it), a read-only root, an outside directory
-    /// and a separate platform home the no-boundary `~` resolves against.
     struct Boundary {
         workspace: PathBuf,
         platform_home: PathBuf,
         home: PathBuf,
-        /// A sibling directory no root covers.
         outside: PathBuf,
         read_only: PathBuf,
         boundary: FileToolBoundary,
@@ -3084,8 +2965,6 @@ mod boundary {
         }
     }
 
-    /// The trees' tools with the boundary, and the same tree's tools without
-    /// one (today's unbounded behaviour).
     fn tools(fixture: &Boundary) -> (FileTools, FileTools) {
         let output = fixture.workspace.join("out");
         (
@@ -3102,8 +2981,6 @@ mod boundary {
         )
     }
 
-    /// The refusal a call must produce: an error whose structured code is
-    /// the outside-roots code.
     fn assert_refused(result: &ToolResult) {
         assert_eq!(result.is_error, Some(true), "{result:?}");
         assert_eq!(
@@ -3166,7 +3043,6 @@ mod boundary {
         .await
         .unwrap();
         assert_refused(&result);
-        // Ablation: without the boundary the same read is today's behaviour.
         let result = call(
             &plain,
             &reads,
@@ -3189,8 +3065,6 @@ mod boundary {
             .await
             .unwrap();
         assert_refused(&result);
-        // Ablation: canonicalization is what refuses the symlink; without
-        // the boundary the same read follows it.
         let result = call(&plain, &reads, "read", json!({"path": "link/secret.txt"}))
             .await
             .unwrap();
@@ -3207,8 +3081,6 @@ mod boundary {
             .await
             .unwrap();
         assert!(text(&result).contains("home-marker"), "{result:?}");
-        // Ablation: without the boundary, `~` is the platform home, which
-        // holds a different marker, so the assertion above would fail.
         let result = call(&plain, &reads, "read", json!({"path": "~/marker.txt"}))
             .await
             .unwrap();
@@ -3248,7 +3120,6 @@ mod boundary {
         ] {
             let result = call(&tools, &reads, "write", input.clone()).await.unwrap();
             assert_refused(&result);
-            // Ablation.
             let result = call(&plain, &reads, "write", input).await.unwrap();
             assert_ne!(result.is_error, Some(true), "{result:?}");
         }
@@ -3276,7 +3147,6 @@ mod boundary {
         .await
         .unwrap();
         assert_refused(&result);
-        // Ablation.
         let result = call(
             &plain,
             &reads,
@@ -3303,15 +3173,11 @@ mod boundary {
         .await
         .unwrap();
         assert_refused(&result);
-        // The refusal names the resolved path: the configured home, not the
-        // platform home.
         assert_eq!(
             result.structured_content.as_ref().unwrap()["path"],
             fixture.home.join("made.txt").to_string_lossy().as_ref(),
             "{result:?}"
         );
-        // Ablation: without the boundary the same write succeeds at the
-        // platform home, so the refusal assertion above would fail.
         let result = call(
             &plain,
             &reads,
@@ -3343,7 +3209,6 @@ mod boundary {
         .await
         .unwrap();
         assert_refused(&result);
-        // Ablation.
         let result = call(
             &plain,
             &reads,
@@ -3392,7 +3257,6 @@ mod boundary {
         .await
         .unwrap();
         assert_refused(&result);
-        // Ablation: read the target first, as the tool requires, then edit.
         call(
             &plain,
             &reads,
@@ -3428,7 +3292,6 @@ mod boundary {
         .await
         .unwrap();
         assert_refused(&result);
-        // Ablation: read then edit, as the tool requires.
         call(&plain, &reads, "read", json!({"path": "link/secret.txt"}))
             .await
             .unwrap();
@@ -3463,8 +3326,6 @@ mod boundary {
             fixture.home.join("marker.txt").to_string_lossy().as_ref(),
             "{result:?}"
         );
-        // Ablation: without the boundary the same edit resolves to the
-        // platform home and succeeds there, not an outside-roots refusal.
         call(&plain, &reads, "read", json!({"path": "~/marker.txt"}))
             .await
             .unwrap();
@@ -3495,7 +3356,6 @@ mod boundary {
         .await
         .unwrap();
         assert_refused(&result);
-        // Ablation: read then edit, as the tool requires.
         call(
             &plain,
             &reads,
@@ -3516,7 +3376,6 @@ mod boundary {
         remove(&fixture);
     }
 
-    /// Glob and grep share the search scope resolution.
     #[tokio::test]
     async fn glob_is_allowed_inside_the_roots() {
         let fixture = fixture();
@@ -3566,7 +3425,6 @@ mod boundary {
         .await
         .unwrap();
         assert_refused(&result);
-        // Ablation.
         let result = call(
             &plain,
             &reads,
@@ -3594,7 +3452,6 @@ mod boundary {
         .await
         .unwrap();
         assert_refused(&result);
-        // Ablation.
         let result = call(
             &plain,
             &reads,
@@ -3621,9 +3478,6 @@ mod boundary {
         .await
         .unwrap();
         assert!(text(&result).contains("marker.txt"), "{result:?}");
-        // Ablation: without the boundary `~/sub` joins the workspace as a
-        // literal directory and the search fails as an input error, never
-        // as an outside-roots refusal.
         let result = call(
             &plain,
             &reads,
@@ -3689,7 +3543,6 @@ mod boundary {
         ] {
             let result = call(&tools, &reads, "grep", input.clone()).await.unwrap();
             assert_refused(&result);
-            // Ablation.
             let result = call(&plain, &reads, "grep", input).await.unwrap();
             assert!(text(&result).contains("secret"), "{result:?}");
         }
@@ -3711,7 +3564,6 @@ mod boundary {
         .await
         .unwrap();
         assert_refused(&result);
-        // Ablation.
         let result = call(
             &plain,
             &reads,
@@ -3725,11 +3577,6 @@ mod boundary {
     }
 }
 
-/// The effective home through the real path: a host's platform home is the
-/// workspace, the boundary's home is a separate read-only sibling, and
-/// `write {path: "~/made.txt"}` is refused with nothing created in the
-/// workspace — the ToolExecutor's pre-admission resolution and the executed
-/// tool agree on the boundary home.
 #[cfg(unix)]
 mod toolhost {
     use super::*;
@@ -3867,7 +3714,6 @@ async fn read_names_what_ended_the_window() {
         "{}",
         ok(&defaulted)
     );
-    // Offloaded, so the sentence is read from the output file.
     let wide: String = (0..2000)
         .map(|i| format!("line {i} {}\n", "x".repeat(190)))
         .collect();
