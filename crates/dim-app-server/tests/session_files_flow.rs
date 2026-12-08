@@ -735,6 +735,65 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
     store.root.shutdown().await.unwrap();
     drop(store);
     let connection = Connection::open(home.database()).unwrap();
+    connection
+        .execute_batch(
+            // Build an exact v49 store from the empty v62 tables before seeding
+            // legacy inline base64/url image events and running offline migration.
+            "PRAGMA foreign_keys=OFF;
+             DROP INDEX IF EXISTS timeline_history_anchors;
+             DROP INDEX IF EXISTS timeline_events_by_kind;
+             DROP INDEX IF EXISTS timeline_policy_turns;
+             DROP TRIGGER IF EXISTS timeline_text_delete;
+             DROP TABLE IF EXISTS timeline_text;
+             DROP TABLE IF EXISTS timeline_text_fts;
+             DROP TABLE IF EXISTS timeline_text_watermarks;
+             DROP TABLE IF EXISTS timeline_output_ids;
+             DROP TABLE IF EXISTS timeline_array_elements;
+             DROP TABLE IF EXISTS timeline_content;
+             DROP TABLE IF EXISTS timeline_snapshots;
+             DROP TABLE IF EXISTS timeline_events;
+             CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id));
+             CREATE TABLE timeline_events (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= sequence), kind TEXT NOT NULL, body TEXT NOT NULL, event_id TEXT, context_render INTEGER NOT NULL DEFAULT 0, context_state INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, branch_id, sequence), FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id));
+             CREATE TABLE timeline_snapshots (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), interpreter TEXT NOT NULL, event_id TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (session_id, branch_id, interpreter, sequence), FOREIGN KEY (session_id, branch_id, sequence) REFERENCES timeline_events(session_id, branch_id, sequence));
+             CREATE INDEX timeline_events_by_id ON timeline_events(session_id, event_id) WHERE event_id IS NOT NULL;
+             CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch';
+             CREATE INDEX timeline_events_requests ON timeline_events(session_id, branch_id, kind, coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')), sequence) WHERE coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')) IS NOT NULL;
+             CREATE INDEX timeline_events_inputs ON timeline_events(session_id, branch_id, kind, json_extract(body,'$.record.event.data.input_id'), sequence) WHERE json_extract(body,'$.record.event.data.input_id') IS NOT NULL;
+             CREATE INDEX timeline_events_users ON timeline_events(session_id, branch_id, kind, json_type(body,'$.record.event.data.user'), sequence) WHERE json_type(body,'$.record.event.data.user') IS NOT NULL;
+             CREATE INDEX timeline_input_submissions ON timeline_events(session_id, branch_id, json_extract(body, '$.record.event.data.submission_id'), sequence) WHERE kind = 'input/message';
+             CREATE INDEX timeline_events_turns ON timeline_events(session_id,branch_id,kind,coalesce(json_extract(body,'$.record.event.data.turn_id'),json_extract(body,'$.turn_id')),sequence) WHERE coalesce(json_extract(body,'$.record.event.data.turn_id'),json_extract(body,'$.turn_id')) IS NOT NULL;
+             CREATE INDEX timeline_events_scopes ON timeline_events(session_id,branch_id,kind,json_extract(body,'$.record.event.data.scope.kind'),json_extract(body,'$.record.event.data.scope.timeline'),json_extract(body,'$.record.event.data.scope.id'),json_extract(body,'$.record.event.data.status'),sequence) WHERE kind='context/scope';
+             CREATE INDEX timeline_events_source_positions ON timeline_events(session_id,branch_id,kind,json_extract(body,'$.record.event.data.epoch'),json_extract(body,'$.record.event.data.current.at.branch'),json_extract(body,'$.record.event.data.current.at.sequence'),sequence) WHERE kind='context-usage/recovered';
+             CREATE INDEX timeline_events_context ON timeline_events(session_id, branch_id, sequence) WHERE context_render = 1 OR context_state = 1;
+             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
+             CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
+             CREATE TABLE timeline_array_elements (session_id TEXT NOT NULL, array_id TEXT NOT NULL, element_index INTEGER NOT NULL CHECK(element_index >= 0), content_ref TEXT NOT NULL, array_length INTEGER, PRIMARY KEY(session_id, array_id, element_index), CHECK((element_index = 0 AND array_length IS NOT NULL AND array_length > 0) OR (element_index > 0 AND array_length IS NULL)));
+             CREATE TABLE timeline_output_ids (session_id TEXT NOT NULL,event_id TEXT NOT NULL,branch_id TEXT NOT NULL,physical_sequence INTEGER NOT NULL CHECK(physical_sequence > 0),logical_sequence INTEGER NOT NULL CHECK(logical_sequence >= physical_sequence),PRIMARY KEY(session_id,event_id));
+             CREATE INDEX timeline_output_ids_by_position ON timeline_output_ids(session_id,branch_id,physical_sequence,logical_sequence,event_id);
+             CREATE TABLE timeline_text (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL, physical_sequence INTEGER NOT NULL, property TEXT NOT NULL, partition_key TEXT NOT NULL, UNIQUE(session_id, branch_id, sequence, property));
+             CREATE INDEX timeline_text_partition ON timeline_text(session_id, branch_id, property, partition_key, sequence);
+             CREATE VIRTUAL TABLE timeline_text_fts USING fts5(text, content='', contentless_delete=1, detail=none, tokenize='trigram case_sensitive 1');
+             CREATE TRIGGER timeline_text_delete AFTER DELETE ON timeline_text BEGIN DELETE FROM timeline_text_fts WHERE rowid=old.id; END;
+             CREATE TABLE timeline_text_tails (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, request_id TEXT NOT NULL, tail TEXT NOT NULL, PRIMARY KEY(session_id, branch_id, request_id));
+             DROP INDEX session_catalog_by_workspace;
+             DROP INDEX session_worktrees_origins;
+             CREATE TEMP TABLE worktrees_before_v55 AS SELECT session_id, repository, root, subtree FROM session_worktrees;
+             DROP TABLE session_worktrees;
+             CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root));
+             INSERT INTO session_worktrees SELECT session_id, repository, root, subtree FROM worktrees_before_v55;
+             CREATE INDEX session_worktrees_by_directory ON session_worktrees(repository, root, session_id);
+             DROP TABLE worktrees_before_v55;
+             DROP TABLE provider_name_keys; DROP TABLE provider_names; DROP TABLE provider_model_state;
+             DROP TABLE provider_bases; DROP TABLE provider_sources;
+             DROP TABLE provider_models;
+             DROP TABLE provider_catalog_revision;
+             DROP TABLE provider_bundle;
+             DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 49));
+             INSERT INTO agent_store_format VALUES(49);
+             PRAGMA foreign_keys=ON;",
+        )
+        .unwrap();
     let bytes = b"accepted historical image bytes";
     for session in ["original", "fork"] {
         connection
@@ -757,34 +816,8 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
             )
             .unwrap();
     }
-    connection
-        .execute_batch(
-            // The store was written at the current format; a v49 copy predates
-            // the v55 recorded worktree source and the v56 workspace index, so
-            // both come out before the format gate classifies it.
-            "DROP INDEX session_catalog_by_workspace;
-             DROP INDEX session_worktrees_origins;
-             CREATE TEMP TABLE worktrees_before_v55 AS SELECT session_id, repository, root, subtree FROM session_worktrees;
-             DROP TABLE session_worktrees;
-             CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root));
-             INSERT INTO session_worktrees SELECT session_id, repository, root, subtree FROM worktrees_before_v55;
-             CREATE INDEX session_worktrees_by_directory ON session_worktrees(repository, root, session_id);
-             DROP TABLE worktrees_before_v55;
-
-             DROP TABLE provider_name_keys; DROP TABLE provider_names; DROP TABLE provider_model_state;
-             DROP TABLE provider_bases; DROP TABLE provider_sources;
-             DROP TABLE provider_models;
-
-             DROP TABLE provider_catalog_revision;
-             DROP TABLE provider_bundle;
-             CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
-             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
-             DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
-             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 49));
-             INSERT INTO agent_store_format VALUES(49)",
-        )
-        .unwrap();
     drop(connection);
+    dim_app_server::storage::migrate_store(home.database()).unwrap();
     let store = Store::mount(&home, true).await;
     let connection = Connection::open(home.database()).unwrap();
     let mut identity = None;

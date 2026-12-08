@@ -546,7 +546,7 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         let hash = content_hash(kind, body);
         connection
             .execute(
-                "INSERT INTO timeline_content(session_id,hash,kind,body) VALUES ('src',?1,?2,?3)",
+                "INSERT INTO timeline_content(session_id,hash,kind,body) VALUES ('src',unhex(?1),?2,?3)",
                 params![hash, kind, body],
             )
             .unwrap();
@@ -555,7 +555,7 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
     let dead_array_hash = content_hash("array-element", dead_array_body);
     connection
         .execute(
-            "INSERT INTO timeline_content(session_id,hash,kind,body) VALUES ('src',?1,'array-element',?2)",
+            "INSERT INTO timeline_content(session_id,hash,kind,body) VALUES ('src',unhex(?1),'array-element',?2)",
             params![dead_array_hash, dead_array_body],
         )
         .unwrap();
@@ -572,7 +572,7 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
     let connection = Connection::open(&database.0).unwrap();
     let dead_array_present: i64 = connection
         .query_row(
-            "SELECT count(*) FROM timeline_content WHERE session_id='src' AND hash=?1",
+            "SELECT count(*) FROM timeline_content WHERE session_id='src' AND hash=unhex(?1)",
             [&dead_array_hash],
             |row| row.get(0),
         )
@@ -660,14 +660,14 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         let connection = Connection::open(&database.0).unwrap();
         let (hash, saved_body): (String, String) = connection
             .query_row(
-                "SELECT hash, body FROM timeline_content WHERE session_id='fork' AND kind=?1 LIMIT 1",
+                "SELECT lower(hex(hash)), body FROM timeline_content WHERE session_id='fork' AND kind=?1 LIMIT 1",
                 [kind],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
         connection
             .execute(
-                "UPDATE timeline_content SET body='{\"corrupted\":true}' WHERE session_id='fork' AND hash=?1",
+                "UPDATE timeline_content SET body='{\"corrupted\":true}' WHERE session_id='fork' AND hash=unhex(?1)",
                 [&hash],
             )
             .unwrap();
@@ -693,7 +693,7 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         let connection = Connection::open(&database.0).unwrap();
         connection
             .execute(
-                "DELETE FROM timeline_content WHERE session_id='fork' AND hash=?1",
+                "DELETE FROM timeline_content WHERE session_id='fork' AND hash=unhex(?1)",
                 [&hash],
             )
             .unwrap();
@@ -719,7 +719,7 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         let connection = Connection::open(&database.0).unwrap();
         connection
             .execute(
-                "INSERT INTO timeline_content(session_id,hash,kind,body) VALUES ('fork',?1,?2,?3)",
+                "INSERT INTO timeline_content(session_id,hash,kind,body) VALUES ('fork',unhex(?1),?2,?3)",
                 params![hash, kind, saved_body],
             )
             .unwrap();
@@ -739,20 +739,20 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         let unshared_resp_hash = content_hash("response-output", unshared_resp_body);
         connection
             .execute(
-                "INSERT INTO timeline_content(session_id,hash,kind,body) VALUES ('fork',?1,'response-output',?2)",
+                "INSERT INTO timeline_content(session_id,hash,kind,body) VALUES ('fork',unhex(?1),'response-output',?2)",
                 params![unshared_resp_hash, unshared_resp_body],
             )
             .unwrap();
         let live_resp_hash: String = connection
             .query_row(
-                "SELECT hash FROM timeline_content WHERE session_id='fork' AND kind='response-output' AND hash!=?1 LIMIT 1",
+                "SELECT lower(hex(hash)) FROM timeline_content WHERE session_id='fork' AND kind='response-output' AND hash!=unhex(?1) LIMIT 1",
                 [&unshared_resp_hash],
                 |row| row.get(0),
             )
             .unwrap();
         let cap_hash: String = connection
             .query_row(
-                "SELECT hash FROM timeline_content WHERE session_id='fork' AND kind='capability-snapshot' LIMIT 1",
+                "SELECT lower(hex(hash)) FROM timeline_content WHERE session_id='fork' AND kind='capability-snapshot' LIMIT 1",
                 [],
                 |row| row.get(0),
             )
@@ -765,7 +765,7 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
             )
             .unwrap();
         let snapshot_rows = |conn: &Connection| -> Vec<String> {
-            conn.prepare("SELECT hash || '|' || kind || '|' || body FROM timeline_content WHERE session_id='fork' ORDER BY hash")
+            conn.prepare("SELECT lower(hex(hash)) || '|' || kind || '|' || body FROM timeline_content WHERE session_id='fork' ORDER BY lower(hex(hash))")
                 .unwrap()
                 .query_map([], |row| row.get(0))
                 .unwrap()
@@ -823,7 +823,7 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         let bad_node_hash = content_hash("node", &bad_node_body);
         connection
             .execute(
-                "INSERT INTO timeline_content(session_id,hash,kind,body) VALUES ('fork',?1,'node',?2)",
+                "INSERT INTO timeline_content(session_id,hash,kind,body) VALUES ('fork',unhex(?1),'node',?2)",
                 params![bad_node_hash, bad_node_body],
             )
             .unwrap();
@@ -861,7 +861,7 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
             .unwrap();
         connection
             .execute(
-                "DELETE FROM timeline_content WHERE session_id='fork' AND hash=?1",
+                "DELETE FROM timeline_content WHERE session_id='fork' AND hash=unhex(?1)",
                 [&bad_node_hash],
             )
             .unwrap();
@@ -869,14 +869,14 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         // Array-locator wrong kind: point element 0's `content_ref` to `unshared_resp_hash`.
         let orig_elem_ref: String = connection
             .query_row(
-                "SELECT content_ref FROM timeline_array_elements WHERE session_id='fork' AND element_index=0",
+                "SELECT lower(hex(content_ref)) FROM timeline_array_elements WHERE session_id='fork' AND element_index=0",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
         connection
             .execute(
-                "UPDATE timeline_array_elements SET content_ref=?1 WHERE session_id='fork' AND element_index=0",
+                "UPDATE timeline_array_elements SET content_ref=unhex(?1) WHERE session_id='fork' AND element_index=0",
                 [&unshared_resp_hash],
             )
             .unwrap();
@@ -901,13 +901,13 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         db.close().await.unwrap();
         connection
             .execute(
-                "UPDATE timeline_array_elements SET content_ref=?1 WHERE session_id='fork' AND element_index=0",
+                "UPDATE timeline_array_elements SET content_ref=unhex(?1) WHERE session_id='fork' AND element_index=0",
                 [&orig_elem_ref],
             )
             .unwrap();
         connection
             .execute(
-                "DELETE FROM timeline_content WHERE session_id='fork' AND hash=?1",
+                "DELETE FROM timeline_content WHERE session_id='fork' AND hash=unhex(?1)",
                 [&unshared_resp_hash],
             )
             .unwrap();
@@ -1195,11 +1195,10 @@ async fn a_format_59_store_with_inline_capability_snapshot_and_response_output_u
     // in `event.data.request`, inline `response_output` in `step/model-content`,
     // and inline `Message.response_output` inside `Node.message`, with marker 59.
     let connection = Connection::open(&database.0).unwrap();
+    downgrade_v62_to_v60(&connection);
     connection
         .execute_batch(
-            "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
-             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
-             DROP TABLE agent_store_format;
+            "DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 59));
              INSERT INTO agent_store_format VALUES (59);",
         )
@@ -1287,8 +1286,11 @@ async fn a_format_59_store_with_inline_capability_snapshot_and_response_output_u
     assert_eq!(marker(&connection), [59]);
     drop(connection);
 
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 59);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(59));
     let store = SqliteTimelineStore::new(db.clone());
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);

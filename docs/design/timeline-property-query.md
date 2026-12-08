@@ -257,13 +257,13 @@ Recall 的搜索答案是既有渲染规则得到的 thing 正文，不是事件
 
 这个条件只能正向组合，不能放在 `Not` 内。它不改变普通字段条件、排序、分页和截止位置的含义。没有对应索引的存储可以保留所有候选；SQLite 对已建索引的属性使用 FTS5。没有索引的属性、不能安全索引的词、跨祖先段的拼接和未持久化尾部保留完整候选路径。
 
-SQLite 建立两种属性索引：`data`（单事件），以及按 `kind`、`data.request_id` 分组的 `data.delta`。索引不保存正文：元数据表保存事件位置、属性名和分组键，contentless FTS5 表只保存 trigram 倒排项。`data` 按[原生存储格式](appserver/native-storage-format.md#v38收窄全文与关联索引的写入范围)的覆盖范围建立索引；历史请求、压缩正文和不透明扩展事实不进入索引，查询这些类型时仍保留候选。`data.delta` 在写入新片段时连同前 199 个字符建立倒排项，因此长度不超过 200 个字符的安全词跨片段时仍有候选。每个词的 trigram 只要求同时出现，顺序和正文命中仍由 Recall 验证。
+SQLite 建立两种属性索引：`data`（单事件，`property = 0`），以及按 `kind`、`data.request_id` 分组、按闭合模型输出单元合并的 `data.delta`（`property = 1`）。索引不保存正文：`timeline_text` 以紧凑列 `(first_sequence, last_sequence, property INTEGER, partition_key BLOB)` 保存范围与分组键，contentless `timeline_text_fts` 只保存 trigram 倒排项，`timeline_text_watermarks` 记录各分支已索引闭合水位 `indexed_through`（v62 起取代旧 `timeline_text_tails` 表）。`data` 按[原生存储格式](appserver/native-storage-format.md#v38收窄全文与关联索引的写入范围)的覆盖范围建立索引；历史请求、压缩正文和不透明扩展事实不进入索引，查询这些类型时仍保留候选。`data.delta` 在闭合输出入索引时拼接整个输出文本并在同一 `request_id` 跨输出复用的情形下附带前段 199 字符重叠，因此长度不超过 200 个字符的安全词跨片段或跨输出时仍有候选。每个词的 trigram 只要求同时出现，顺序和正文命中仍由 Recall 验证。
 
-索引可排除由 3–200 个 ASCII 字母、数字及 `-`、`_`、`:`、`=` 组成的词，以及由无大小写的文字字符（汉字、假名、谚文等）组成、长度为 3–200 个字符的词。其他词不用于排除候选；混合查询可以使用其中安全的词缩小范围。索引更新与事件批次在同一 SQLite 事务中提交，合并物理输出行仍逐个登记逻辑事件。Session 复制按复制后的事实重建索引，删除同时删除索引。旧库在格式升级事务内回填，失败时连同格式标记一并回滚。
+索引可排除由 3–200 个 ASCII 字母、数字及 `-`、`_`、`:`、`=` 组成的词，以及由无大小写的文字字符（汉字、假名、谚文等）组成、长度为 3–200 个字符的词。其他词不用于排除候选；混合查询可以使用其中安全的词缩小范围。纯流式输出（`step/text`、`step/thinking`）提交轮不写 FTS；非输出提交推进水位至闭合边界 `W_closed`（默认单次有界 `<= 256` 逻辑序号，单个超大闭合输出仍完整闭合）。查询侧对 `sequence > COALESCE(indexed_through, 0)` 及内存 `tail` 无条件放行，并在分区路径（含顶层与相关 `EXISTS`）补齐同一 `request_id` 位于 `<= W_eff` 的其余成员，保证未刷新与流式尾部无假阴性。Session fork 仅播种 `indexed_through = 0` 而不重建 FTS，后续写入按有界增量补建；两阶段删除清理水位表与 FTS 行。旧库经 `dimcode daemon migrate` 离线迁移到 v62 时按各分支闭合边界 `W_closed` 建索引。
 
 Recall 选择一个安全词，通过候选条件与关联键查询 origin 位置，最后读取并验证正文。选择一个词即可排除不可能命中的正文；其他词仍由正文验证，避免把跨事实的多个词误要求在同一条事实中命中。渲染生成的固定文字不能作为排除条件；无法由 request id 直接覆盖的审批、后台命令和委派结算保留相应工具 origin 候选。不足 3 个字符的词、标点和固定标签查询仍逐批消费候选，不收集整条历史。
 
-FTS 表属于 v36；v35 仍只增加提交标识索引。v35→v36 是明确的单向格式升级，旧程序拒绝打开 v36。存储所有者的完整格式定义见 [native storage format](appserver/native-storage-format.md)。
+FTS 最初于 v36 引入，v62 升级为水位驱动、按输出单元建 doc 的紧凑结构（旧 `timeline_text_tails` 移除）。存储所有者的完整格式定义见 [native storage format](appserver/native-storage-format.md)。
 
 ## 7. 模块修改与实施顺序
 

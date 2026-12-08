@@ -1,9 +1,17 @@
-//! `dimcode daemon vacuum`: the App Server binary's one-shot `VACUUM` of the
-//! database, without a daemon (#600).
+//! `dimcode daemon vacuum` and `dimcode daemon migrate`: one-shot offline
+//! maintenance via the App Server binary, without starting a daemon (#600, #2403).
 use crate::{Result, args::Options, client};
 use std::{path::Path, process::Stdio};
 
 pub async fn vacuum(options: &Options, database: Option<&Path>) -> Result<()> {
+    run_offline(options, database, "--vacuum").await
+}
+
+pub async fn migrate(options: &Options, database: Option<&Path>) -> Result<()> {
+    run_offline(options, database, "--migrate").await
+}
+
+async fn run_offline(options: &Options, database: Option<&Path>, flag: &str) -> Result<()> {
     let server = client::server(options)?;
     if !server.program.is_file() {
         return Err(format!(
@@ -17,7 +25,7 @@ pub async fn vacuum(options: &Options, database: Option<&Path>) -> Result<()> {
         .unwrap_or_else(|| options.home.join("rust").join("dimcode.sqlite"));
     let output = tokio::process::Command::new(&server.program)
         .args(server.subcommand())
-        .arg("--vacuum")
+        .arg(flag)
         .arg("--database")
         .arg(&database)
         .stdout(Stdio::inherit())

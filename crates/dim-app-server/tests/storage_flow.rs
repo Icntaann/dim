@@ -70,6 +70,8 @@ mod admission;
 
 #[path = "storage_flow/v60_content_addressing.rs"]
 mod v60_content_addressing;
+#[path = "storage_flow/v62_format_evolution.rs"]
+mod v62_format_evolution;
 
 const INTERPRETER: &str = "dim/context-projection/v4";
 fn snapshot(sequence: u64, checkpoint: &ProjectionCheckpoint) -> RecoverySnapshot {
@@ -306,23 +308,59 @@ fn insert_documented_records(connection: &Connection, tables: &[&str]) {
         .unwrap()
         .0;
     let example: serde_json::Value = serde_json::from_str(json).unwrap();
+    let v62 = is_v62_store(connection);
     for table in tables {
         for row in example[table].as_array().unwrap() {
             let row = row.as_object().unwrap();
             let present = table_columns(connection, table);
-            let row: serde_json::Map<String, serde_json::Value> = row
+            let mut row: serde_json::Map<String, serde_json::Value> = row
                 .iter()
                 .filter(|(column, _)| present.iter().any(|name| name == *column))
                 .map(|(column, value)| (column.clone(), value.clone()))
                 .collect();
+            if v62 && *table == "timeline_events" {
+                let last_seq = row
+                    .get("last_sequence")
+                    .or_else(|| row.get("sequence"))
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(1);
+                row.entry("batch_end")
+                    .or_insert(serde_json::json!(last_seq));
+                row.entry("uuid_id").or_insert(serde_json::json!(0));
+            }
+            if v62 && *table == "timeline_snapshots" {
+                row.entry("uuid_id").or_insert(serde_json::json!(0));
+            }
             let columns = row.keys().cloned().collect::<Vec<_>>();
             let values = row
-                .values()
-                .map(|value| match value {
-                    serde_json::Value::Null => SqlValue::Null,
-                    serde_json::Value::Number(value) => SqlValue::Integer(value.as_i64().unwrap()),
-                    serde_json::Value::String(value) => SqlValue::Text(value.clone()),
-                    value => SqlValue::Text(value.to_string()),
+                .iter()
+                .map(|(col, value)| {
+                    if v62
+                        && *table == "timeline_content"
+                        && col == "hash"
+                        && let Some(hex) = value.as_str()
+                    {
+                        let bytes: Vec<u8> = (0..hex.len())
+                            .step_by(2)
+                            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                            .collect();
+                        return SqlValue::Blob(bytes);
+                    }
+                    if v62
+                        && (*table == "timeline_events" || *table == "timeline_snapshots")
+                        && col == "event_id"
+                        && let Some(text) = value.as_str()
+                    {
+                        return SqlValue::Blob(text.as_bytes().to_vec());
+                    }
+                    match value {
+                        serde_json::Value::Null => SqlValue::Null,
+                        serde_json::Value::Number(value) => {
+                            SqlValue::Integer(value.as_i64().unwrap())
+                        }
+                        serde_json::Value::String(value) => SqlValue::Text(value.clone()),
+                        value => SqlValue::Text(value.to_string()),
+                    }
                 })
                 .collect::<Vec<_>>();
             connection
@@ -537,16 +575,249 @@ fn drop_v55(connection: &Connection) {
         .unwrap();
 }
 
+fn decode_compact_id(uuid_id: i64, bytes: &[u8]) -> String {
+    if uuid_id == 1 {
+        uuid::Uuid::from_bytes(bytes.try_into().unwrap())
+            .as_hyphenated()
+            .to_string()
+    } else {
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+}
+
+fn is_v62_store(connection: &Connection) -> bool {
+    connection
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('timeline_events') WHERE name='uuid_id'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .unwrap()
+        .is_some()
+}
+
+/// Rewrites a v62 store back to exact v61 physical schema and representations
+/// so legacy downgrade tests can build authentic pre-v62 fixtures from a fresh
+/// store.
+fn downgrade_v62_to_v61(connection: &Connection) {
+    if !is_v62_store(connection) {
+        return;
+    }
+    type EventRow = (
+        String,
+        String,
+        i64,
+        i64,
+        String,
+        String,
+        i64,
+        Option<Vec<u8>>,
+        i64,
+        i64,
+    );
+    type SnapshotRow = (String, String, i64, String, i64, Vec<u8>, String);
+    let events: Vec<EventRow> = connection
+        .prepare(
+            "SELECT session_id, branch_id, sequence, last_sequence, kind, body, uuid_id, event_id, context_render, context_state \
+             FROM timeline_events",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let snapshots: Vec<SnapshotRow> = connection
+        .prepare(
+            "SELECT session_id, branch_id, sequence, interpreter, uuid_id, event_id, state \
+             FROM timeline_snapshots",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let output_ids: Vec<(String, i64, Vec<u8>, String, i64, i64)> = connection
+        .prepare(
+            "SELECT session_id, uuid_id, event_id, branch_id, physical_sequence, logical_sequence \
+             FROM timeline_output_ids",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let content: Vec<(String, String, String, String)> = connection
+        .prepare("SELECT session_id, lower(hex(hash)), kind, body FROM timeline_content")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let array_elements: Vec<(String, String, i64, String, Option<i64>)> = connection
+        .prepare(
+            "SELECT session_id, lower(hex(array_id)), element_index, lower(hex(content_ref)), array_length \
+             FROM timeline_array_elements",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             DROP INDEX IF EXISTS timeline_history_anchors;
+             DROP INDEX IF EXISTS timeline_events_by_kind;
+             DROP INDEX IF EXISTS timeline_policy_turns;
+             DROP TRIGGER IF EXISTS timeline_text_delete;
+             DROP TABLE IF EXISTS timeline_text;
+             DROP TABLE IF EXISTS timeline_text_fts;
+             DROP TABLE IF EXISTS timeline_text_watermarks;
+             DROP TABLE IF EXISTS timeline_output_ids;
+             DROP TABLE IF EXISTS timeline_array_elements;
+             DROP TABLE IF EXISTS timeline_content;
+             DROP TABLE IF EXISTS timeline_snapshots;
+             DROP TABLE IF EXISTS timeline_events;",
+        )
+        .unwrap();
+
+    let v61_stmts = [
+        "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))",
+        "CREATE TABLE timeline_events (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= sequence), kind TEXT NOT NULL, body TEXT NOT NULL, event_id TEXT, context_render INTEGER NOT NULL DEFAULT 0, context_state INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, branch_id, sequence), FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id))",
+        "CREATE TABLE timeline_snapshots (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), interpreter TEXT NOT NULL, event_id TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (session_id, branch_id, interpreter, sequence), FOREIGN KEY (session_id, branch_id, sequence) REFERENCES timeline_events(session_id, branch_id, sequence))",
+        "CREATE INDEX timeline_events_by_id ON timeline_events(session_id, event_id) WHERE event_id IS NOT NULL",
+        "CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'",
+        "CREATE INDEX timeline_events_requests ON timeline_events(session_id, branch_id, kind, coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')), sequence) WHERE coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')) IS NOT NULL",
+        "CREATE INDEX timeline_events_inputs ON timeline_events(session_id, branch_id, kind, json_extract(body,'$.record.event.data.input_id'), sequence) WHERE json_extract(body,'$.record.event.data.input_id') IS NOT NULL",
+        "CREATE INDEX timeline_events_users ON timeline_events(session_id, branch_id, kind, json_type(body,'$.record.event.data.user'), sequence) WHERE json_type(body,'$.record.event.data.user') IS NOT NULL",
+        "CREATE INDEX timeline_input_submissions ON timeline_events(session_id, branch_id, json_extract(body, '$.record.event.data.submission_id'), sequence) WHERE kind = 'input/message'",
+        "CREATE INDEX timeline_events_turns ON timeline_events(session_id,branch_id,kind,coalesce(json_extract(body,'$.record.event.data.turn_id'),json_extract(body,'$.turn_id')),sequence) WHERE coalesce(json_extract(body,'$.record.event.data.turn_id'),json_extract(body,'$.turn_id')) IS NOT NULL",
+        "CREATE INDEX timeline_events_scopes ON timeline_events(session_id,branch_id,kind,json_extract(body,'$.record.event.data.scope.kind'),json_extract(body,'$.record.event.data.scope.timeline'),json_extract(body,'$.record.event.data.scope.id'),json_extract(body,'$.record.event.data.status'),sequence) WHERE kind='context/scope'",
+        "CREATE INDEX timeline_events_source_positions ON timeline_events(session_id,branch_id,kind,json_extract(body,'$.record.event.data.epoch'),json_extract(body,'$.record.event.data.current.at.branch'),json_extract(body,'$.record.event.data.current.at.sequence'),sequence) WHERE kind='context-usage/recovered'",
+        "CREATE INDEX timeline_events_context ON timeline_events(session_id, branch_id, sequence) WHERE context_render = 1 OR context_state = 1",
+        "CREATE TABLE timeline_array_elements (session_id TEXT NOT NULL, array_id TEXT NOT NULL, element_index INTEGER NOT NULL CHECK(element_index >= 0), content_ref TEXT NOT NULL, array_length INTEGER, PRIMARY KEY(session_id, array_id, element_index), CHECK((element_index = 0 AND array_length IS NOT NULL AND array_length > 0) OR (element_index > 0 AND array_length IS NULL)))",
+        "CREATE TABLE timeline_output_ids (session_id TEXT NOT NULL,event_id TEXT NOT NULL,branch_id TEXT NOT NULL,physical_sequence INTEGER NOT NULL CHECK(physical_sequence > 0),logical_sequence INTEGER NOT NULL CHECK(logical_sequence >= physical_sequence),PRIMARY KEY(session_id,event_id))",
+        "CREATE INDEX timeline_output_ids_by_position ON timeline_output_ids(session_id,branch_id,physical_sequence,logical_sequence,event_id)",
+        "CREATE TABLE timeline_text (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL, physical_sequence INTEGER NOT NULL, property TEXT NOT NULL, partition_key TEXT NOT NULL, UNIQUE(session_id, branch_id, sequence, property))",
+        "CREATE INDEX timeline_text_partition ON timeline_text(session_id, branch_id, property, partition_key, sequence)",
+        "CREATE VIRTUAL TABLE timeline_text_fts USING fts5(text, content='', contentless_delete=1, detail=none, tokenize='trigram case_sensitive 1')",
+        "CREATE TRIGGER timeline_text_delete AFTER DELETE ON timeline_text BEGIN DELETE FROM timeline_text_fts WHERE rowid=old.id; END",
+        "CREATE TABLE timeline_text_tails (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, request_id TEXT NOT NULL, tail TEXT NOT NULL, PRIMARY KEY(session_id, branch_id, request_id))",
+    ];
+    for sql in v61_stmts {
+        connection.execute_batch(sql).unwrap();
+    }
+    for (session, hash, kind, body) in content {
+        connection
+            .execute(
+                "INSERT INTO timeline_content VALUES (?1, ?2, ?3, ?4)",
+                params![session, hash, kind, body],
+            )
+            .unwrap();
+    }
+    for (session, branch, seq, last, kind, body, uuid_id, event_id, render, state) in events {
+        let id = event_id.map(|bytes| decode_compact_id(uuid_id, &bytes));
+        connection
+            .execute(
+                "INSERT INTO timeline_events VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![session, branch, seq, last, kind, body, id, render, state],
+            )
+            .unwrap();
+    }
+    for (session, branch, seq, interpreter, uuid_id, event_id, state) in snapshots {
+        let id = decode_compact_id(uuid_id, &event_id);
+        connection
+            .execute(
+                "INSERT INTO timeline_snapshots VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![session, branch, seq, interpreter, id, state],
+            )
+            .unwrap();
+    }
+    for (session, uuid_id, event_id, branch, physical, logical) in output_ids {
+        let id = decode_compact_id(uuid_id, &event_id);
+        connection
+            .execute(
+                "INSERT INTO timeline_output_ids VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![session, id, branch, physical, logical],
+            )
+            .unwrap();
+    }
+    for (session, array_id, element_index, content_ref, array_length) in array_elements {
+        connection
+            .execute(
+                "INSERT INTO timeline_array_elements VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![session, array_id, element_index, content_ref, array_length],
+            )
+            .unwrap();
+    }
+    connection
+        .execute_batch(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61));
+             INSERT INTO agent_store_format VALUES (61);
+             PRAGMA foreign_keys=ON;",
+        )
+        .unwrap();
+}
+
+/// Rewrites a v62 store back to exact v60 physical schema (including the two
+/// schema indexes retired in v61).
+fn downgrade_v62_to_v60(connection: &Connection) {
+    downgrade_v62_to_v61(connection);
+    connection
+        .execute_batch(
+            "CREATE INDEX IF NOT EXISTS timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
+             CREATE INDEX IF NOT EXISTS timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
+             DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 60));
+             INSERT INTO agent_store_format VALUES (60);",
+        )
+        .unwrap();
+}
+
 /// Removes the provider tables v51 added, the worktree source v55 added and
 /// the workspace index v56 added; fixtures that take a live store back to an
 /// earlier format call this.
 fn drop_v51(connection: &Connection) {
-    connection
-        .execute_batch(
-            "CREATE INDEX IF NOT EXISTS timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
-             CREATE INDEX IF NOT EXISTS timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');",
-        )
-        .unwrap();
+    downgrade_v62_to_v60(connection);
     connection
         .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
         .unwrap();
@@ -713,6 +984,43 @@ fn schema_of(version: u32) -> Vec<String> {
             }
         })
         .collect();
+    if version == STORE_FORMAT {
+        statements.retain(|sql| !sql.starts_with("CREATE INDEX timeline_tool_use_starts "));
+        for sql in &mut statements {
+            let name = sql
+                .split_whitespace()
+                .nth(if sql.starts_with("CREATE VIRTUAL TABLE ") {
+                    3
+                } else {
+                    2
+                })
+                .unwrap_or_default()
+                .split('(')
+                .next()
+                .unwrap_or_default();
+            *sql = match name {
+                "timeline_content" => "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))".into(),
+                "timeline_events" => "CREATE TABLE timeline_events (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= sequence), batch_end INTEGER NOT NULL CHECK (batch_end >= last_sequence), kind TEXT NOT NULL, body TEXT NOT NULL, uuid_id INTEGER NOT NULL CHECK (uuid_id IN (0, 1)), event_id BLOB, context_render INTEGER NOT NULL DEFAULT 0, context_state INTEGER NOT NULL DEFAULT 0, request_id BLOB, turn_id BLOB, input_id BLOB, submission_id BLOB, scope_kind TEXT, scope_timeline TEXT, scope_id TEXT, scope_status TEXT, epoch TEXT, source_branch INTEGER, source_sequence INTEGER, branch_interrupt INTEGER NOT NULL DEFAULT 0 CHECK (branch_interrupt IN (0, 1)), has_user INTEGER NOT NULL DEFAULT 0 CHECK (has_user IN (0, 1)), CHECK (uuid_id = 0 OR (event_id IS NOT NULL AND length(event_id) = 16)), PRIMARY KEY (session_id, branch_id, sequence), FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id))".into(),
+                "timeline_snapshots" => "CREATE TABLE timeline_snapshots (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), interpreter TEXT NOT NULL, uuid_id INTEGER NOT NULL CHECK (uuid_id IN (0, 1)), event_id BLOB NOT NULL CHECK (uuid_id = 0 OR length(event_id) = 16), state TEXT NOT NULL, PRIMARY KEY (session_id, branch_id, interpreter, sequence), FOREIGN KEY (session_id, branch_id, sequence) REFERENCES timeline_events(session_id, branch_id, sequence))".into(),
+                "timeline_events_by_id" => "CREATE INDEX timeline_events_by_id ON timeline_events(session_id, uuid_id, event_id) WHERE event_id IS NOT NULL".into(),
+                "timeline_events_branch_interrupts" => "CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE branch_interrupt = 1".into(),
+                "timeline_events_requests" => "CREATE INDEX timeline_events_requests ON timeline_events(session_id, branch_id, kind, request_id, sequence) WHERE request_id IS NOT NULL".into(),
+                "timeline_events_inputs" => "CREATE INDEX timeline_events_inputs ON timeline_events(session_id, branch_id, kind, input_id, sequence) WHERE input_id IS NOT NULL".into(),
+                "timeline_events_users" => "CREATE INDEX timeline_events_users ON timeline_events(session_id, branch_id, kind, sequence) WHERE has_user = 1".into(),
+                "timeline_input_submissions" => "CREATE INDEX timeline_input_submissions ON timeline_events(session_id, branch_id, submission_id, sequence) WHERE kind = 'input/message' AND submission_id IS NOT NULL".into(),
+                "timeline_events_turns" => "CREATE INDEX timeline_events_turns ON timeline_events(session_id, branch_id, kind, turn_id, sequence) WHERE turn_id IS NOT NULL".into(),
+                "timeline_events_scopes" => "CREATE INDEX timeline_events_scopes ON timeline_events(session_id, branch_id, kind, scope_kind, scope_timeline, scope_id, scope_status, sequence) WHERE kind = 'context/scope'".into(),
+                "timeline_events_source_positions" => "CREATE INDEX timeline_events_source_positions ON timeline_events(session_id, branch_id, kind, epoch, source_branch, source_sequence, sequence) WHERE kind = 'context-usage/recovered'".into(),
+                "timeline_array_elements" => "CREATE TABLE timeline_array_elements (session_id TEXT NOT NULL, array_id BLOB NOT NULL CHECK(length(array_id) = 32), element_index INTEGER NOT NULL CHECK(element_index >= 0), content_ref BLOB NOT NULL CHECK(length(content_ref) = 32), array_length INTEGER, PRIMARY KEY(session_id, array_id, element_index), CHECK((element_index = 0 AND array_length IS NOT NULL AND array_length > 0) OR (element_index > 0 AND array_length IS NULL)))".into(),
+                "timeline_output_ids" => "CREATE TABLE timeline_output_ids (session_id TEXT NOT NULL,uuid_id INTEGER NOT NULL CHECK(uuid_id IN (0, 1)),event_id BLOB NOT NULL CHECK(uuid_id = 0 OR length(event_id) = 16),branch_id TEXT NOT NULL,physical_sequence INTEGER NOT NULL CHECK(physical_sequence > 0),logical_sequence INTEGER NOT NULL CHECK(logical_sequence >= physical_sequence),PRIMARY KEY(session_id,uuid_id,event_id))".into(),
+                "timeline_output_ids_by_position" => "CREATE INDEX timeline_output_ids_by_position ON timeline_output_ids(session_id,branch_id,physical_sequence,logical_sequence,uuid_id,event_id)".into(),
+                "timeline_text" => "CREATE TABLE timeline_text (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, branch_id TEXT NOT NULL, first_sequence INTEGER NOT NULL CHECK (first_sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= first_sequence), property INTEGER NOT NULL CHECK (property IN (0, 1)), partition_key BLOB NOT NULL, UNIQUE(session_id, branch_id, first_sequence, property))".into(),
+                "timeline_text_partition" => "CREATE INDEX timeline_text_partition ON timeline_text(session_id, branch_id, property, partition_key, first_sequence)".into(),
+                "timeline_text_tails" => "CREATE TABLE timeline_text_watermarks (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, indexed_through INTEGER NOT NULL CHECK (indexed_through >= 0), PRIMARY KEY (session_id, branch_id))".into(),
+                _ => continue,
+            };
+        }
+    }
     statements.sort();
     statements
 }
@@ -814,10 +1122,79 @@ fn indexed(connection: &Connection, name: &str) -> bool {
 }
 /// Every row of `table`, rendered and sorted.
 fn rows(connection: &Connection, table: &str) -> Vec<String> {
+    let v62 = is_v62_store(connection);
+    if v62 && table == "timeline_events" {
+        let mut query = connection
+            .prepare(
+                "SELECT session_id, branch_id, sequence, last_sequence, kind, body, uuid_id, event_id \
+                 FROM timeline_events",
+            )
+            .unwrap();
+        let mut rows: Vec<String> = query
+            .query_map([], |row| {
+                let mut parts = Vec::with_capacity(7);
+                for index in 0..6 {
+                    parts.push(format!(
+                        "{:?}",
+                        row.get::<_, rusqlite::types::Value>(index)?
+                    ));
+                }
+                let uuid_id: i64 = row.get(6)?;
+                let event_id: Option<Vec<u8>> = row.get(7)?;
+                let id_value = match event_id {
+                    Some(bytes) => rusqlite::types::Value::Text(decode_compact_id(uuid_id, &bytes)),
+                    None => rusqlite::types::Value::Null,
+                };
+                parts.push(format!("{id_value:?}"));
+                Ok(parts.join("|"))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        rows.sort();
+        return rows;
+    }
+    if v62 && table == "timeline_snapshots" {
+        let mut query = connection
+            .prepare(
+                "SELECT session_id, branch_id, sequence, interpreter, uuid_id, event_id, state \
+                 FROM timeline_snapshots",
+            )
+            .unwrap();
+        let mut rows: Vec<String> = query
+            .query_map([], |row| {
+                let mut parts = Vec::with_capacity(6);
+                for index in 0..4 {
+                    parts.push(format!(
+                        "{:?}",
+                        row.get::<_, rusqlite::types::Value>(index)?
+                    ));
+                }
+                let uuid_id: i64 = row.get(4)?;
+                let event_id: Vec<u8> = row.get(5)?;
+                parts.push(format!(
+                    "{:?}",
+                    rusqlite::types::Value::Text(decode_compact_id(uuid_id, &event_id))
+                ));
+                parts.push(format!("{:?}", row.get::<_, rusqlite::types::Value>(6)?));
+                Ok(parts.join("|"))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        rows.sort();
+        return rows;
+    }
     let projection = match table {
         "agents" => "agent_id, profile, is_default",
         "agent_sessions" => "session_id, config, created_at_ms",
         "timeline_events" => "session_id, branch_id, sequence, last_sequence, kind, body, event_id",
+        "timeline_content" => {
+            "session_id, CASE WHEN typeof(hash)='blob' THEN lower(hex(hash)) ELSE hash END, kind, body"
+        }
+        "timeline_array_elements" => {
+            "session_id, CASE WHEN typeof(array_id)='blob' THEN lower(hex(array_id)) ELSE array_id END, element_index, CASE WHEN typeof(content_ref)='blob' THEN lower(hex(content_ref)) ELSE content_ref END, array_length"
+        }
         // v45 adds the nullable last-used time; the identity rows are the
         // facts these upgrade tests compare.
         "worktree_directories" => "repository, root",
@@ -872,21 +1249,24 @@ fn as_v16_rows(connection: &Connection, session: &str) {
         let mut messages = vec![];
         let mut next = refs["list"].as_str().map(str::to_owned);
         while let Some(address) = next {
+            let select_sql = if is_v62_store(connection) {
+                "SELECT body FROM timeline_content WHERE session_id = ?1 AND hash = unhex(?2)"
+            } else {
+                "SELECT body FROM timeline_content WHERE session_id = ?1 AND hash = ?2"
+            };
             let node: String = connection
-                .query_row(
-                    "SELECT body FROM timeline_content WHERE session_id = ?1 AND hash = ?2",
-                    [session, &address],
-                    |row| row.get(0),
-                )
+                .query_row(select_sql, [session, &address], |row| row.get(0))
                 .unwrap();
             let node: Node = serde_json::from_str(&node).unwrap();
             let body = serde_json::to_string(&node.message).unwrap();
             let hash = format!("{:x}", Sha256::digest(format!("message\0{body}")));
+            let insert_sql = if is_v62_store(connection) {
+                "INSERT OR IGNORE INTO timeline_content VALUES (?1, unhex(?2), 'message', ?3)"
+            } else {
+                "INSERT OR IGNORE INTO timeline_content VALUES (?1, ?2, 'message', ?3)"
+            };
             connection
-                .execute(
-                    "INSERT OR IGNORE INTO timeline_content VALUES (?1, ?2, 'message', ?3)",
-                    [session, &hash, &body],
-                )
+                .execute(insert_sql, [session, &hash, &body])
                 .unwrap();
             messages.push(hash);
             next = node.parent;
@@ -3474,10 +3854,10 @@ fn session_rows(connection: &Connection, session: &str) -> (Vec<String>, Vec<Str
     };
     (
         column(
-            "SELECT branch_id || '|' || sequence || '|' || last_sequence || '|' || kind || '|' || body || '|' || ifnull(event_id, '') FROM timeline_events WHERE session_id = ?1 ORDER BY branch_id, sequence",
+            "SELECT branch_id || '|' || sequence || '|' || last_sequence || '|' || kind || '|' || body || '|' || ifnull(CASE WHEN typeof(event_id)='blob' THEN lower(hex(event_id)) ELSE event_id END, '') FROM timeline_events WHERE session_id = ?1 ORDER BY branch_id, sequence",
         ),
         column(
-            "SELECT hash || '|' || kind || '|' || body FROM timeline_content WHERE session_id = ?1 ORDER BY hash",
+            "SELECT CASE WHEN typeof(hash)='blob' THEN lower(hex(hash)) ELSE hash END || '|' || kind || '|' || body FROM timeline_content WHERE session_id = ?1 ORDER BY CASE WHEN typeof(hash)='blob' THEN lower(hex(hash)) ELSE hash END",
         ),
     )
 }
@@ -4503,7 +4883,10 @@ async fn selected_reads_reject_corrupt_records_and_preserve_them() {
     corrupt["records"][0]["batch_end"] = 2.into();
     let corrupt = serde_json::to_string(&corrupt).unwrap();
     connection
-        .execute("UPDATE timeline_events SET body = ?1", [&corrupt])
+        .execute(
+            "UPDATE timeline_events SET body = ?1, batch_end = 2",
+            [&corrupt],
+        )
         .unwrap();
     drop(connection);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
@@ -4623,7 +5006,7 @@ async fn selected_reads_reject_corrupt_records_and_preserve_them() {
     let hash = |session: &str, kind: &str, like: &str| -> String {
         connection
             .query_row(
-                "SELECT hash FROM timeline_content WHERE session_id = ?1 AND kind = ?2 AND body LIKE ?3",
+                "SELECT lower(hex(hash)) FROM timeline_content WHERE session_id = ?1 AND kind = ?2 AND body LIKE ?3",
                 [session, kind, like],
                 |row| row.get(0),
             )
@@ -4644,7 +5027,7 @@ async fn selected_reads_reject_corrupt_records_and_preserve_them() {
     let middle = hash("lists", "node", "%m 1%");
     let node: String = connection
         .query_row(
-            "SELECT body FROM timeline_content WHERE hash = ?1",
+            "SELECT body FROM timeline_content WHERE hash = unhex(?1)",
             [&middle],
             |row| row.get(0),
         )
@@ -4659,7 +5042,7 @@ async fn selected_reads_reject_corrupt_records_and_preserve_them() {
     );
     connection
         .execute(
-            "INSERT INTO timeline_content VALUES ('lists', ?1, 'node', ?2)",
+            "INSERT INTO timeline_content VALUES ('lists', unhex(?1), 'node', ?2)",
             [&unparseable_hash, unparseable],
         )
         .unwrap();
@@ -4773,7 +5156,7 @@ async fn selected_reads_reject_corrupt_records_and_preserve_them() {
     let middle = hash("long", "node", "%long 300%");
     let node: String = connection
         .query_row(
-            "SELECT body FROM timeline_content WHERE hash = ?1",
+            "SELECT body FROM timeline_content WHERE hash = unhex(?1)",
             [&middle],
             |row| row.get(0),
         )
@@ -4861,7 +5244,7 @@ async fn directory_reads_do_not_load_request_content() {
     let system = |session: &str| -> String {
         connection
             .query_row(
-                "SELECT hash FROM timeline_content WHERE session_id = ?1 AND kind = 'system'",
+                "SELECT CASE WHEN typeof(hash)='blob' THEN lower(hex(hash)) ELSE hash END FROM timeline_content WHERE session_id = ?1 AND kind = 'system'",
                 [session],
                 |row| row.get(0),
             )
@@ -5552,7 +5935,9 @@ fn a_successful_upgrade_removes_a_stale_startup_note() {
     let database = Database::new();
     drop(v13_store(&database.0));
     std::fs::write(startup_note(&database.0), "stale").unwrap();
-    drop(SqliteStorage::open(database.0.clone()).unwrap());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 13);
+    assert_eq!(migrated.to, STORE_FORMAT);
     assert!(!startup_note(&database.0).exists());
     assert_eq!(
         marker(&Connection::open(&database.0).unwrap()),
@@ -5641,8 +6026,15 @@ async fn upgrades_in_place_once(database: &Database, connection: Connection, fro
     }
     drop(connection);
 
+    assert!(
+        SqliteStorage::open(database.0.clone()).is_err(),
+        "pre-v62 store is refused at startup until offline migration runs"
+    );
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, from);
+    assert_eq!(migrated.to, STORE_FORMAT);
+    assert!(migrated.backup.is_some());
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(from));
     let store = SqliteTimelineStore::new(db.clone());
     assert_eq!(store.branches("s1").await.unwrap().len(), 2);
     store.close().await.unwrap();
@@ -5706,8 +6098,11 @@ async fn upgrades_in_place_once(database: &Database, connection: Connection, fro
         if member { 2 } else { 1 }
     );
 
+    let again = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(again.from, STORE_FORMAT);
+    assert_eq!(again.to, STORE_FORMAT);
+    assert_eq!(again.backup, None);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), None);
     let store = SqliteTimelineStore::new(db.clone());
     let mut request = ModelRequest::new(
         "mock",
@@ -5769,7 +6164,6 @@ async fn upgrades_in_place_once(database: &Database, connection: Connection, fro
 async fn a_v13_store_upgrades_in_place_once() {
     let fresh = Database::new();
     let db = SqliteStorage::open(fresh.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), None);
     db.close().await.unwrap();
     let connection = Connection::open(&fresh.0).unwrap();
     assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
@@ -5909,7 +6303,6 @@ async fn a_v21_store_upgrades_in_place_once_and_restores_typeless_tool_schemas()
     drop(connection);
 
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), None);
     let store = SqliteTimelineStore::new(db.clone());
     let mut builder = AgentBuilder::new(AgentConfig::default());
     dim_agent_capabilities::defaults::mock_hosts(&mut builder);
@@ -6016,11 +6409,6 @@ async fn a_type_array_tool_schema_round_trips_on_the_current_store_without_an_up
     drop(connection);
 
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(
-        db.upgraded_from(),
-        None,
-        "the store is already the current format"
-    );
     let store = SqliteTimelineStore::new(db.clone());
     let mut builder = AgentBuilder::new(AgentConfig::default());
     dim_agent_capabilities::defaults::mock_hosts(&mut builder);
@@ -6104,57 +6492,78 @@ async fn the_daemon_names_an_ignored_host_isolation_file() {
     let _ = std::fs::remove_dir_all(socket.parent().unwrap());
 }
 
-/// The daemon names the one-way upgrade on stderr, where its default log
-/// filter would hide a tracing event, and only on the start that upgrades.
+/// A pre-v62 store is refused by the daemon with offline migration guidance;
+/// `dim-app-server --migrate` migrates it once and reports the transition, and
+/// a subsequent daemon start opens cleanly without repeating migration output.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_daemon_reports_a_v13_upgrade_on_stderr_once() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     let database = Database::new();
     drop(v13_store(&database.0));
-    let path = database.0.canonicalize().unwrap();
     let socket = PathBuf::from("/tmp").join(format!("dim-upgrade-{}/s", uuid::Uuid::new_v4()));
-    let mut reports = vec![];
-    for _ in 0..2 {
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
-            .args(["--mock-model", "--no-ws", "--unix"])
-            .arg(&socket)
-            .arg("--database")
-            .arg(&database.0)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut ready = String::new();
-        tokio::time::timeout(
-            Duration::from_secs(30),
-            BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready),
-        )
+
+    let refused = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args(["--mock-model", "--no-ws", "--unix"])
+        .arg(&socket)
+        .arg("--database")
+        .arg(&database.0)
+        .output()
         .await
-        .unwrap()
         .unwrap();
-        assert!(ready.contains("unixPath"), "{ready}");
-        child.kill().await.unwrap();
-        let mut stderr = String::new();
-        child
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut stderr)
-            .await
-            .unwrap();
-        reports.push(stderr);
-    }
-    let line = format!(
-        "Upgraded native store {} from format v13 to v{STORE_FORMAT}; earlier dimcode versions cannot open it.",
-        path.display()
-    );
+    assert!(!refused.status.success());
+    let refused_stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(
-        reports[0].lines().any(|report| report == line),
-        "{reports:?}"
+        refused_stderr.contains("dimcode daemon migrate"),
+        "{refused_stderr}"
     );
-    assert!(!reports[1].contains("Upgraded native store"), "{reports:?}");
+
+    let migrated = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args(["--migrate", "--database"])
+        .arg(&database.0)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        migrated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    let migrated_stdout = String::from_utf8_lossy(&migrated.stdout);
+    assert!(
+        migrated_stdout.contains(&format!("v13 to v{STORE_FORMAT}")),
+        "{migrated_stdout}"
+    );
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args(["--mock-model", "--no-ws", "--unix"])
+        .arg(&socket)
+        .arg("--database")
+        .arg(&database.0)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(ready.contains("unixPath"), "{ready}");
+    child.kill().await.unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .await
+        .unwrap();
+    assert!(!stderr.contains("Upgraded native store"), "{stderr}");
     let _ = std::fs::remove_dir_all(socket.parent().unwrap());
 }
 
@@ -6577,8 +6986,8 @@ async fn a_v3_snapshot_is_bypassed_and_left_as_stored() {
     let connection = Connection::open(&database.0).unwrap();
     connection
         .execute(
-            "INSERT INTO timeline_snapshots VALUES ('session','main',3,?1,'event-3',?2)",
-            params!["dim/context-projection/v3", state],
+            "INSERT INTO timeline_snapshots VALUES ('session','main',3,?1,0,?2,?3)",
+            params!["dim/context-projection/v3", b"event-3".as_slice(), state],
         )
         .unwrap();
     drop(connection);
@@ -7082,8 +7491,8 @@ async fn recovery_ignores_disposable_snapshots_but_preserves_and_validates_facts
         if let Some((interpreter, state)) = state {
             connection
                 .execute(
-                    "INSERT INTO timeline_snapshots VALUES ('session','main',3,?1,'event-3',?2)",
-                    params![interpreter, state],
+                    "INSERT INTO timeline_snapshots VALUES ('session','main',3,?1,0,?2,?3)",
+                    params![interpreter, b"event-3".as_slice(), state],
                 )
                 .unwrap();
         }
@@ -7171,8 +7580,8 @@ async fn recovery_ignores_disposable_snapshots_but_preserves_and_validates_facts
     for (branch, sequence, event_id) in [("main", 3, "wrong"), ("orphan", 99, "missing")] {
         connection
             .execute(
-                "INSERT INTO timeline_snapshots VALUES ('session',?1,?2,?3,?4,'not json')",
-                params![branch, sequence, INTERPRETER, event_id],
+                "INSERT INTO timeline_snapshots VALUES ('session',?1,?2,?3,0,?4,'not json')",
+                params![branch, sequence, INTERPRETER, event_id.as_bytes()],
             )
             .unwrap();
     }
@@ -7658,14 +8067,14 @@ async fn reads_share_bounded_content_across_pages_and_still_check_every_load() {
         (
             "lists",
             query(
-                "SELECT hash FROM timeline_content WHERE session_id = ?1 AND kind = 'node' AND body LIKE '%second%'",
+                "SELECT lower(hex(hash)) FROM timeline_content WHERE session_id = ?1 AND kind = 'node' AND body LIKE '%second%'",
                 "lists",
             ),
         ),
         (
             "legacy",
             query(
-                "SELECT hash FROM timeline_content WHERE session_id = ?1 AND kind = 'message' AND body LIKE '%first%'",
+                "SELECT lower(hex(hash)) FROM timeline_content WHERE session_id = ?1 AND kind = 'message' AND body LIKE '%first%'",
                 "legacy",
             ),
         ),
@@ -8689,8 +9098,11 @@ async fn a_v25_provider_record_keeps_supplied_limits_and_drops_assumed_ones() {
     }
     drop(connection);
 
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 25);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(25));
     db.close().await.unwrap();
 
     let read = |id: &str| -> String {
@@ -8869,7 +9281,6 @@ async fn a_v25_provider_record_keeps_supplied_limits_and_drops_assumed_ones() {
         read("anthropic"),
     );
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), None);
     db.close().await.unwrap();
     assert_eq!(
         (
@@ -9144,6 +9555,8 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
     for (name, sql) in &referencing {
         let expected = if name == "session_worktrees" {
             SESSION_WORKTREES_V55
+        } else if name == "timeline_content" {
+            "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))"
         } else {
             sql.as_str()
         };
@@ -9293,8 +9706,11 @@ async fn a_v41_store_interrupted_mid_delete_upgrades_and_keeps_its_orphans() {
     assert!(events > 0, "the interrupted delete left its events behind");
     drop(connection);
 
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 41);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(41));
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
@@ -9358,8 +9774,11 @@ async fn a_v41_store_interrupted_mid_fork_upgrades_and_keeps_its_orphans() {
     assert_eq!(dangling, 1, "the fork's branch names no Session");
     drop(connection);
 
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 41);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(41));
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
@@ -9382,82 +9801,55 @@ async fn a_v41_store_interrupted_mid_fork_upgrades_and_keeps_its_orphans() {
     assert_eq!(dangling, 1, "and it still dangles");
 }
 
-/// A store upgrade that outlives `startup_timeout` still opens while it
-/// reports progress, and the CLI's progress note exists while it runs and is
-/// gone after the successful open.
+/// A pre-v62 store is refused at startup without mutating the file, writes a
+/// `.startup` note pointing to `dimcode daemon migrate`, and opens cleanly once
+/// offline migration finishes.
 #[tokio::test]
-async fn a_slow_store_upgrade_reports_progress_and_keeps_the_opening_alive() {
-    use dim_app_server::storage::set_upgrade_report_delay;
+async fn a_pre_v62_store_is_refused_at_startup_with_migration_guidance_and_left_untouched() {
     use tokio_util::sync::CancellationToken;
 
     let database = Database::new();
     drop(v13_store(&database.0));
-
-    // Clears the delay even when an assertion fails.
-    let _delay = std::mem::DropGuard::new((), |()| set_upgrade_report_delay(None));
-    set_upgrade_report_delay(Some(Duration::from_millis(200)));
+    let before = std::fs::read(&database.0).unwrap();
     let note = startup_note(&database.0);
-    let path = database.0.clone();
-    let inactivity_timeout = Duration::from_secs(5);
-    let waiting = tokio::spawn(async move {
-        let root = rutis::Ctx::root().unwrap();
-        let view = root.plugin(dim_app_server::storage::SqliteStoragePlugin::new(path));
-        let started = Instant::now();
-        let result = dim_agent_runtime::wait_active(
-            &root,
-            std::slice::from_ref(&view),
-            inactivity_timeout,
-            &CancellationToken::new(),
-        )
-        .await;
-        let elapsed = started.elapsed();
-        root.shutdown().await.unwrap();
-        (result, elapsed)
-    });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut seen = None;
-    while Instant::now() < deadline && seen.is_none() {
-        seen = std::fs::read_to_string(&note).ok().filter(|text| {
-            text.starts_with(&format!(
-                "dimcode-startup-progress v1 pid={}\n",
-                std::process::id()
-            ))
-        });
-        if seen.is_none() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-    let seen = seen.expect("the upgrade wrote its progress note while it ran");
+
+    let root = rutis::Ctx::root().unwrap();
+    let view = root.plugin(dim_app_server::storage::SqliteStoragePlugin::new(
+        database.0.clone(),
+    ));
+    let result = dim_agent_runtime::wait_active(
+        &root,
+        std::slice::from_ref(&view),
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(result.is_err(), "pre-v62 store must fail startup");
+    root.shutdown().await.unwrap();
+
+    let body = read_startup_note(&database.0);
+    assert!(body.contains("Store format: v13"), "{body}");
     assert!(
-        seen.contains(&format!(
-            "store-upgrade from=13 to={STORE_FORMAT} progress="
-        )),
-        "{seen}"
+        body.contains(&format!("Daemon format: v{STORE_FORMAT}")),
+        "{body}"
     );
-    let (result, elapsed) = waiting.await.unwrap();
-    result.expect("reported progress keeps the opening inside its inactivity bound");
-    assert!(
-        elapsed > inactivity_timeout,
-        "the upgrade must outlast the inactivity bound to exercise progress renewal: {elapsed:?}"
+    assert!(body.contains("dimcode daemon migrate"), "{body}");
+    assert_eq!(
+        std::fs::read(&database.0).unwrap(),
+        before,
+        "startup refusal must leave the pre-v62 store untouched"
     );
+
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 13);
+    assert_eq!(migrated.to, STORE_FORMAT);
+    let backup = migrated.backup.expect("migration writes a backup");
+    assert!(backup.exists());
     assert!(
         !note.exists(),
-        "a successful open removes the progress note"
+        "successful offline migration removes the startup note"
     );
-    let connection = Connection::open(&database.0).unwrap();
-    assert_eq!(marker(&connection), vec![i64::from(STORE_FORMAT)]);
-}
 
-/// Every step after the upgrade's own reports progress, so the opening's
-/// inactivity bound covers the index derivation, the reference check, the
-/// commit and each pragma that follows them.
-#[tokio::test]
-async fn a_store_upgrade_reports_progress_through_its_commit_and_pragmas() {
-    use dim_app_server::storage::take_upgrade_steps;
-    use tokio_util::sync::CancellationToken;
-
-    let database = Database::new();
-    drop(v13_store(&database.0));
     let root = rutis::Ctx::root().unwrap();
     let view = root.plugin(dim_app_server::storage::SqliteStoragePlugin::new(
         database.0.clone(),
@@ -9469,33 +9861,9 @@ async fn a_store_upgrade_reports_progress_through_its_commit_and_pragmas() {
         &CancellationToken::new(),
     )
     .await
-    .expect("the store upgrades");
+    .expect("the migrated store opens cleanly");
     root.shutdown().await.unwrap();
-    let mut expected = vec![
-        "derived-indexes",
-        "references",
-        "commit",
-        "journal-mode",
-        "synchronous",
-        "wal-autocheckpoint",
-        "journal-size-limit",
-        "cache-size",
-        "foreign-keys",
-    ];
-    if cfg!(target_os = "macos") {
-        expected.push("fullfsync");
-    }
-    let database_path = database.0.canonicalize().unwrap();
-    let steps = take_upgrade_steps(&database_path);
-    let names: Vec<&str> = steps.iter().map(|(step, _)| *step).collect();
-    assert_eq!(
-        names, expected,
-        "the opening reports progress after every step past the upgrade's own"
-    );
-    assert!(
-        steps.windows(2).all(|pair| pair[0].1 < pair[1].1),
-        "every step writes its own report: {steps:?}"
-    );
+    assert!(!note.exists(), "a successful open removes the startup note");
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), vec![i64::from(STORE_FORMAT)]);
 }
@@ -9742,15 +10110,11 @@ async fn the_format_step_retires_the_four_dead_indexes_and_keeps_the_rest() {
         "the latest-turn read still answers from an index over its prefix: {plan:?}"
     );
     // The definitions and the marker a v60 daemon left behind.
+    downgrade_v62_to_v60(&connection);
     connection
         .execute_batch(
-            "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
-             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
-             CREATE INDEX timeline_history_anchors ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'input/message');
-             CREATE INDEX timeline_policy_turns ON timeline_events(session_id, branch_id, kind, sequence, event_id) WHERE kind = 'turn/start';
-             DROP TABLE agent_store_format;
-             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 60));
-             INSERT INTO agent_store_format VALUES (60);",
+            "CREATE INDEX timeline_history_anchors ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'input/message');
+             CREATE INDEX timeline_policy_turns ON timeline_events(session_id, branch_id, kind, sequence, event_id) WHERE kind = 'turn/start';",
         )
         .unwrap();
     assert_eq!(marker(&connection), [60]);
@@ -9779,6 +10143,7 @@ async fn the_format_step_retires_the_four_dead_indexes_and_keeps_the_rest() {
     drop(connection);
     assert!(SqliteStorage::open(database.0.clone()).is_err());
     assert!(SqliteStorage::open_read_only(database.0.clone()).is_err());
+    assert!(dim_app_server::storage::migrate_store(database.0.clone()).is_err());
     let connection = Connection::open(&database.0).unwrap();
     connection
         .execute_batch(
@@ -9788,12 +10153,13 @@ async fn the_format_step_retires_the_four_dead_indexes_and_keeps_the_rest() {
         .unwrap();
     drop(connection);
 
-    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(
-        db.upgraded_from(),
-        Some(60),
-        "the step that retires the indexes is a format step"
+        migrated.from, 60,
+        "offline migration stages the v60 retirement step into v62"
     );
+    assert_eq!(migrated.to, STORE_FORMAT);
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
@@ -9819,7 +10185,6 @@ async fn the_format_step_retires_the_four_dead_indexes_and_keeps_the_rest() {
 async fn the_derived_indexes_are_created_at_open_without_a_format_step() {
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), None);
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
     assert!(
@@ -9838,11 +10203,6 @@ async fn the_derived_indexes_are_created_at_open_without_a_format_step() {
     drop(connection);
 
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(
-        db.upgraded_from(),
-        None,
-        "the indexes are not a format step"
-    );
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
     assert!(
@@ -10242,10 +10602,6 @@ async fn main_and_branch_formats_upgrade_without_reinterpreting_their_markers() 
         if !main_layout {
             for id in ["s1", "s2"] {
                 dim_app_server::storage::initialize_session_member_index(&connection, id).unwrap();
-                if version >= 40 {
-                    dim_app_server::storage::initialize_session_output_id_index(&connection, id)
-                        .unwrap();
-                }
             }
         }
         if !main_layout && version < 40 {
@@ -10277,8 +10633,11 @@ async fn main_and_branch_formats_upgrade_without_reinterpreting_their_markers() 
             version
         );
         drop(connection);
+        assert!(SqliteStorage::open(database.0.clone()).is_err());
+        let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+        assert_eq!(migrated.from, version);
+        assert_eq!(migrated.to, STORE_FORMAT);
         let db = SqliteStorage::open(database.0.clone()).unwrap();
-        assert_eq!(db.upgraded_from(), Some(version));
         let store = SqliteTimelineStore::new(db.clone());
         assert_eq!(store.branches("s1").await.unwrap().len(), 2);
         assert_eq!(
@@ -10385,6 +10744,7 @@ fn a_failed_main_format_upgrade_rolls_back_all_added_structures_and_the_marker()
         let facts = rows(&connection, "timeline_events");
         drop(connection);
         assert!(SqliteStorage::open(database.0.clone()).is_err());
+        assert!(dim_app_server::storage::migrate_store(database.0.clone()).is_err());
         let connection = Connection::open(&database.0).unwrap();
         assert_eq!(schema(&connection), before);
         assert_eq!(rows(&connection, "timeline_events"), facts);
@@ -10415,8 +10775,11 @@ async fn v50_provider_projection_upgrade_preserves_records_and_tracks_atomic_wri
         .execute("INSERT INTO providers VALUES ('broken',1,'{broken')", [])
         .unwrap();
     drop(connection);
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 50);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let storage = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(storage.upgraded_from(), Some(50));
     storage.close().await.unwrap();
     connection = Connection::open(&database.0).unwrap();
     let original: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -10528,6 +10891,7 @@ async fn v51_provider_history_migrates_atomically_without_guessing_the_bundle() 
     let records = rows(&connection, "providers");
     drop(connection);
     assert!(SqliteStorage::open(database.0.clone()).is_err());
+    assert!(dim_app_server::storage::migrate_store(database.0.clone()).is_err());
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(schema(&connection), before);
     assert_eq!(rows(&connection, "providers"), records);
@@ -10535,8 +10899,10 @@ async fn v51_provider_history_migrates_atomically_without_guessing_the_bundle() 
         .execute("DELETE FROM providers WHERE provider_id='zz-invalid'", [])
         .unwrap();
     drop(connection);
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 51);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let storage = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(storage.upgraded_from(), Some(51));
     storage.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
@@ -10936,8 +11302,11 @@ async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     let catalog = rows(&connection, "session_catalog");
     let branches = rows(&connection, "timeline_branches");
     drop(connection);
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 52, "the marker step ran");
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(52), "the marker step ran");
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
@@ -10993,8 +11362,11 @@ async fn a_format_57_store_is_migrated_by_the_title_marker_alone() {
         .collect();
     assert_eq!(marker(&connection), [57]);
     drop(connection);
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 57, "the marker step ran");
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(57), "the marker step ran");
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
@@ -11107,11 +11479,10 @@ async fn a_format_58_store_written_before_the_title_step_upgrades_in_place() {
     // The store a v58 daemon wrote: marker 58 with its CHECK, and a directory
     // row without the name the title step adds.
     let connection = Connection::open(&database.0).unwrap();
+    downgrade_v62_to_v60(&connection);
     connection
         .execute_batch(
-            "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
-             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
-             DROP TABLE agent_store_format;
+            "DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 58));
              INSERT INTO agent_store_format VALUES (58);",
         )
@@ -11135,8 +11506,11 @@ async fn a_format_58_store_written_before_the_title_step_upgrades_in_place() {
     assert_eq!(marker(&connection), [58]);
     drop(connection);
 
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 58, "the title marker step ran");
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(58), "the title marker step ran");
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
@@ -11207,8 +11581,11 @@ async fn a_format_53_store_is_migrated_in_place_without_touching_business_rows()
     let catalog = rows(&connection, "session_catalog");
     let branches = rows(&connection, "timeline_branches");
     drop(connection);
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 53, "the marker step ran");
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(53), "the marker step ran");
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
@@ -11302,8 +11679,11 @@ async fn a_format_55_store_gains_the_workspace_index_in_place() {
     let settings = rows(&connection, "settings_documents");
     let worktrees = rows(&connection, "session_worktrees");
     drop(connection);
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 55, "the index step ran");
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(55), "the index step ran");
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
@@ -11371,8 +11751,11 @@ async fn a_format_54_store_reaches_the_same_schema_as_v55() {
     let catalog = rows(&connection, "session_catalog");
     let worktrees = rows(&connection, "session_worktrees");
     drop(connection);
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 54, "both steps ran");
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(54), "both steps ran");
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
@@ -11439,11 +11822,10 @@ async fn a_v57_store_upgrades_in_place_once() {
         db.close().await.unwrap();
     }
     let connection = Connection::open(&database.0).unwrap();
+    downgrade_v62_to_v60(&connection);
     connection
         .execute_batch(
-            "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start'; \
-             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction'); \
-             DROP TABLE agent_store_format; \
+            "DROP TABLE agent_store_format; \
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57)); \
              INSERT INTO agent_store_format VALUES (57)",
         )

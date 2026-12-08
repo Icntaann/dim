@@ -172,6 +172,13 @@ fn v49_store_with_images(database: &Database) -> Connection {
         "step/text",
         json!({"turn_id": "turn", "request_id": "request", "delta": " eviction and later words"}),
     );
+    insert_event(
+        &connection,
+        "affected",
+        6,
+        "step/model-output-end",
+        json!({"turn_id": "turn", "request_id": "request", "status": "completed", "finish_reason": "end_turn"}),
+    );
     // A second Session holding the same accepted bytes.
     insert_event(
         &connection,
@@ -195,6 +202,13 @@ fn v49_store_with_images(database: &Database) -> Connection {
         "step/text",
         json!({"turn_id": "turn", "request_id": "request", "delta": "plain answer"}),
     );
+    insert_event(
+        &connection,
+        "untouched",
+        3,
+        "step/model-output-end",
+        json!({"turn_id": "turn", "request_id": "request", "status": "completed", "finish_reason": "end_turn"}),
+    );
     for session in ["affected", "shared", "untouched"] {
         let sequence: i64 = connection
             .query_row(
@@ -216,21 +230,17 @@ fn v49_store_with_images(database: &Database) -> Connection {
             )
             .unwrap();
     }
-    // A v49 store carries the index v35 built, so the fixture derives it the
-    // way that upgrade did: the conversion must leave every candidate it does
-    // not rewrite as it found it.
-    dim_app_server::storage::rebuild_text_index(&connection).unwrap();
     connection
 }
 
 /// The `timeline_text` rows of `connection`, without their rowid: candidates
-/// a conversion derives per row must equal the ones a rebuild derives in
-/// order, and neither's rowid is comparable.
-fn candidates(connection: &Connection) -> Vec<(String, String, i64, i64, String, String)> {
+/// a conversion derives must equal the ones a rebuild derives in order, and
+/// neither's rowid is comparable.
+fn candidates(connection: &Connection) -> Vec<(String, String, i64, i64, i64, Vec<u8>)> {
     let mut statement = connection
         .prepare(
-            "SELECT session_id, branch_id, sequence, physical_sequence, property, partition_key \
-             FROM timeline_text ORDER BY session_id, branch_id, property, sequence",
+            "SELECT session_id, branch_id, first_sequence, last_sequence, property, partition_key \
+             FROM timeline_text ORDER BY session_id, branch_id, property, first_sequence",
         )
         .unwrap();
     statement
@@ -302,16 +312,11 @@ async fn the_v50_conversion_rebuilds_only_the_rewritten_rows_and_keeps_other_sna
     drop(v49_store_with_images(&database));
     std::fs::copy(&database.0, &reference.0).unwrap();
 
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 49);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(49));
-    // The conversion derived candidates for the rows it rewrote that carry
-    // candidates — two `input/message` rows and one `step/tool-result` — and
-    // for no other row of the store, however many it holds.
-    assert_eq!(
-        db.converted_indexed(),
-        Some(3),
-        "the conversion derives candidates only for the rows it rewrote"
-    );
     db.close().await.unwrap();
 
     let connection = Connection::open(&database.0).unwrap();
@@ -341,7 +346,7 @@ async fn the_v50_conversion_rebuilds_only_the_rewritten_rows_and_keeps_other_sna
     let node: serde_json::Value = connection
         .query_row(
             "SELECT c.body FROM timeline_content c JOIN timeline_events e \
-             ON e.session_id=c.session_id AND c.hash=json_extract(e.body, '$.record.refs.list') \
+             ON e.session_id=c.session_id AND c.hash=unhex(json_extract(e.body, '$.record.refs.list')) \
              WHERE e.session_id='affected' AND e.sequence=2 AND c.kind='node'",
             [],
             |row| row.get::<_, String>(0),
@@ -399,17 +404,14 @@ async fn the_v50_conversion_rebuilds_only_the_rewritten_rows_and_keeps_other_sna
     // that had never indexed anything would: the tails table is derived state
     // too, and leaving it in place would let the oracle read tails only the
     // upgrade could have built.
+    let migrated = dim_app_server::storage::migrate_store(reference.0.clone()).unwrap();
+    assert_eq!(migrated.from, 49);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(reference.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(49));
-    assert_eq!(
-        db.converted_indexed(),
-        Some(3),
-        "the reference store converts the same rows"
-    );
     db.close().await.unwrap();
     let connection = Connection::open(&reference.0).unwrap();
     connection
-        .execute_batch("DELETE FROM timeline_text; DELETE FROM timeline_text_tails")
+        .execute_batch("DELETE FROM timeline_text; DELETE FROM timeline_text_watermarks")
         .unwrap();
     dim_app_server::storage::rebuild_text_index(&connection).unwrap();
     assert_eq!(

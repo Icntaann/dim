@@ -19,16 +19,19 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// The native store format this daemon creates and opens.
-pub const FORMAT: u32 = 61;
-/// The oldest schema the startup transaction upgrades: the first step of
-/// `UPGRADES`, which is ordered oldest first.
+pub const FORMAT: u32 = 62;
+/// The latest legacy format that offline migration reads directly without
+/// staging pre-v61 structural upgrades first.
+pub(super) const LEGACY_V61_FORMAT: u32 = 61;
+/// The oldest legacy schema recognized for offline migration and read-only
+/// export: the first step of `UPGRADES`, which is ordered oldest first.
 const MIN_FORMAT: u32 = UPGRADES[0].0;
 /// WAL bytes after which the writer checkpoints, outside its commit. This is
 /// SQLite's own automatic threshold (1000 pages of 4 KiB) moved off the
 /// commit path.
 const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
 /// The WAL file is truncated to this size when a checkpoint restarts it.
-const WAL_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+pub(super) const WAL_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 // #1673
 const WRITER_CACHE_KIB: i64 = 512;
 const READER_CACHE_KIB: i64 = 256;
@@ -107,7 +110,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 62))",
     ),
     (
         "settings_documents",
@@ -199,15 +202,15 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     ),
     (
         "timeline_content",
-        "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))",
+        "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))",
     ),
     (
         "timeline_events",
-        "CREATE TABLE timeline_events (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= sequence), kind TEXT NOT NULL, body TEXT NOT NULL, event_id TEXT, context_render INTEGER NOT NULL DEFAULT 0, context_state INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, branch_id, sequence), FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id))",
+        "CREATE TABLE timeline_events (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= sequence), batch_end INTEGER NOT NULL CHECK (batch_end >= last_sequence), kind TEXT NOT NULL, body TEXT NOT NULL, uuid_id INTEGER NOT NULL CHECK (uuid_id IN (0, 1)), event_id BLOB, context_render INTEGER NOT NULL DEFAULT 0, context_state INTEGER NOT NULL DEFAULT 0, request_id BLOB, turn_id BLOB, input_id BLOB, submission_id BLOB, scope_kind TEXT, scope_timeline TEXT, scope_id TEXT, scope_status TEXT, epoch TEXT, source_branch INTEGER, source_sequence INTEGER, branch_interrupt INTEGER NOT NULL DEFAULT 0 CHECK (branch_interrupt IN (0, 1)), has_user INTEGER NOT NULL DEFAULT 0 CHECK (has_user IN (0, 1)), CHECK (uuid_id = 0 OR (event_id IS NOT NULL AND length(event_id) = 16)), PRIMARY KEY (session_id, branch_id, sequence), FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id))",
     ),
     (
         "timeline_snapshots",
-        "CREATE TABLE timeline_snapshots (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), interpreter TEXT NOT NULL, event_id TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (session_id, branch_id, interpreter, sequence), FOREIGN KEY (session_id, branch_id, sequence) REFERENCES timeline_events(session_id, branch_id, sequence))",
+        "CREATE TABLE timeline_snapshots (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), interpreter TEXT NOT NULL, uuid_id INTEGER NOT NULL CHECK (uuid_id IN (0, 1)), event_id BLOB NOT NULL CHECK (uuid_id = 0 OR length(event_id) = 16), state TEXT NOT NULL, PRIMARY KEY (session_id, branch_id, interpreter, sequence), FOREIGN KEY (session_id, branch_id, sequence) REFERENCES timeline_events(session_id, branch_id, sequence))",
     ),
     (
         "session_owners_by_agent",
@@ -215,39 +218,39 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     ),
     (
         "timeline_events_by_id",
-        "CREATE INDEX timeline_events_by_id ON timeline_events(session_id, event_id) WHERE event_id IS NOT NULL",
+        "CREATE INDEX timeline_events_by_id ON timeline_events(session_id, uuid_id, event_id) WHERE event_id IS NOT NULL",
     ),
     (
         "timeline_events_branch_interrupts",
-        "CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'",
+        "CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE branch_interrupt = 1",
     ),
     (
         "timeline_events_requests",
-        "CREATE INDEX timeline_events_requests ON timeline_events(session_id, branch_id, kind, coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')), sequence) WHERE coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')) IS NOT NULL",
+        "CREATE INDEX timeline_events_requests ON timeline_events(session_id, branch_id, kind, request_id, sequence) WHERE request_id IS NOT NULL",
     ),
     (
         "timeline_events_inputs",
-        "CREATE INDEX timeline_events_inputs ON timeline_events(session_id, branch_id, kind, json_extract(body,'$.record.event.data.input_id'), sequence) WHERE json_extract(body,'$.record.event.data.input_id') IS NOT NULL",
+        "CREATE INDEX timeline_events_inputs ON timeline_events(session_id, branch_id, kind, input_id, sequence) WHERE input_id IS NOT NULL",
     ),
     (
         "timeline_events_users",
-        "CREATE INDEX timeline_events_users ON timeline_events(session_id, branch_id, kind, json_type(body,'$.record.event.data.user'), sequence) WHERE json_type(body,'$.record.event.data.user') IS NOT NULL",
+        "CREATE INDEX timeline_events_users ON timeline_events(session_id, branch_id, kind, sequence) WHERE has_user = 1",
     ),
     (
         "timeline_input_submissions",
-        "CREATE INDEX timeline_input_submissions ON timeline_events(session_id, branch_id, json_extract(body, '$.record.event.data.submission_id'), sequence) WHERE kind = 'input/message'",
+        "CREATE INDEX timeline_input_submissions ON timeline_events(session_id, branch_id, submission_id, sequence) WHERE kind = 'input/message' AND submission_id IS NOT NULL",
     ),
     (
         "timeline_events_turns",
-        "CREATE INDEX timeline_events_turns ON timeline_events(session_id,branch_id,kind,coalesce(json_extract(body,'$.record.event.data.turn_id'),json_extract(body,'$.turn_id')),sequence) WHERE coalesce(json_extract(body,'$.record.event.data.turn_id'),json_extract(body,'$.turn_id')) IS NOT NULL",
+        "CREATE INDEX timeline_events_turns ON timeline_events(session_id, branch_id, kind, turn_id, sequence) WHERE turn_id IS NOT NULL",
     ),
     (
         "timeline_events_scopes",
-        "CREATE INDEX timeline_events_scopes ON timeline_events(session_id,branch_id,kind,json_extract(body,'$.record.event.data.scope.kind'),json_extract(body,'$.record.event.data.scope.timeline'),json_extract(body,'$.record.event.data.scope.id'),json_extract(body,'$.record.event.data.status'),sequence) WHERE kind='context/scope'",
+        "CREATE INDEX timeline_events_scopes ON timeline_events(session_id, branch_id, kind, scope_kind, scope_timeline, scope_id, scope_status, sequence) WHERE kind = 'context/scope'",
     ),
     (
         "timeline_events_source_positions",
-        "CREATE INDEX timeline_events_source_positions ON timeline_events(session_id,branch_id,kind,json_extract(body,'$.record.event.data.epoch'),json_extract(body,'$.record.event.data.current.at.branch'),json_extract(body,'$.record.event.data.current.at.sequence'),sequence) WHERE kind='context-usage/recovered'",
+        "CREATE INDEX timeline_events_source_positions ON timeline_events(session_id, branch_id, kind, epoch, source_branch, source_sequence, sequence) WHERE kind = 'context-usage/recovered'",
     ),
     (
         "timeline_events_context",
@@ -312,6 +315,60 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "session_catalog_by_workspace",
         "CREATE INDEX session_catalog_by_workspace ON session_catalog(cwd, updated_at_ms DESC, session_id)",
+    ),
+];
+
+/// Table and index definitions used by legacy v13..=v61 stores that differ from
+/// v62, retained for exact format recognition during offline migration and
+/// read-only export/import.
+const LEGACY_V61_OVERRIDES: &[(&str, &str)] = &[
+    (
+        "timeline_content",
+        "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))",
+    ),
+    (
+        "timeline_events",
+        "CREATE TABLE timeline_events (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= sequence), kind TEXT NOT NULL, body TEXT NOT NULL, event_id TEXT, context_render INTEGER NOT NULL DEFAULT 0, context_state INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, branch_id, sequence), FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id))",
+    ),
+    (
+        "timeline_snapshots",
+        "CREATE TABLE timeline_snapshots (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), interpreter TEXT NOT NULL, event_id TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (session_id, branch_id, interpreter, sequence), FOREIGN KEY (session_id, branch_id, sequence) REFERENCES timeline_events(session_id, branch_id, sequence))",
+    ),
+    (
+        "timeline_events_by_id",
+        "CREATE INDEX timeline_events_by_id ON timeline_events(session_id, event_id) WHERE event_id IS NOT NULL",
+    ),
+    (
+        "timeline_events_branch_interrupts",
+        "CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'",
+    ),
+    (
+        "timeline_events_requests",
+        "CREATE INDEX timeline_events_requests ON timeline_events(session_id, branch_id, kind, coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')), sequence) WHERE coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')) IS NOT NULL",
+    ),
+    (
+        "timeline_events_inputs",
+        "CREATE INDEX timeline_events_inputs ON timeline_events(session_id, branch_id, kind, json_extract(body,'$.record.event.data.input_id'), sequence) WHERE json_extract(body,'$.record.event.data.input_id') IS NOT NULL",
+    ),
+    (
+        "timeline_events_users",
+        "CREATE INDEX timeline_events_users ON timeline_events(session_id, branch_id, kind, json_type(body,'$.record.event.data.user'), sequence) WHERE json_type(body,'$.record.event.data.user') IS NOT NULL",
+    ),
+    (
+        "timeline_input_submissions",
+        "CREATE INDEX timeline_input_submissions ON timeline_events(session_id, branch_id, json_extract(body, '$.record.event.data.submission_id'), sequence) WHERE kind = 'input/message'",
+    ),
+    (
+        "timeline_events_turns",
+        "CREATE INDEX timeline_events_turns ON timeline_events(session_id,branch_id,kind,coalesce(json_extract(body,'$.record.event.data.turn_id'),json_extract(body,'$.turn_id')),sequence) WHERE coalesce(json_extract(body,'$.record.event.data.turn_id'),json_extract(body,'$.turn_id')) IS NOT NULL",
+    ),
+    (
+        "timeline_events_scopes",
+        "CREATE INDEX timeline_events_scopes ON timeline_events(session_id,branch_id,kind,json_extract(body,'$.record.event.data.scope.kind'),json_extract(body,'$.record.event.data.scope.timeline'),json_extract(body,'$.record.event.data.scope.id'),json_extract(body,'$.record.event.data.status'),sequence) WHERE kind='context/scope'",
+    ),
+    (
+        "timeline_events_source_positions",
+        "CREATE INDEX timeline_events_source_positions ON timeline_events(session_id,branch_id,kind,json_extract(body,'$.record.event.data.epoch'),json_extract(body,'$.record.event.data.current.at.branch'),json_extract(body,'$.record.event.data.current.at.sequence'),sequence) WHERE kind='context-usage/recovered'",
     ),
 ];
 /// The text of a table before v27 adds a column to it; `schema_of` uses it
@@ -577,24 +634,40 @@ const UPGRADES: [(u32, &[&str]); 47] = [
     (60, &[]),
 ];
 
-fn format_table(version: u32) -> String {
+pub(super) fn format_table(version: u32) -> String {
     format!(
         "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {version}))"
     )
 }
-/// The exact schema of a format this daemon opens or upgrades: `SCHEMA`
-/// without later additions, the legacy indexes that format had, and its marker.
+fn legacy_v61_sql(name: &str, current: &'static str) -> &'static str {
+    LEGACY_V61_OVERRIDES
+        .iter()
+        .find(|(override_name, _)| *override_name == name)
+        .map_or(current, |(_, sql)| *sql)
+}
+/// The exact schema of a format this daemon opens, exports or migrates:
+/// `FORMAT` (v62) or any legacy v13..=v61 schema without later additions.
 fn schema_of(version: u32) -> Vec<(&'static str, String)> {
+    if version == FORMAT {
+        return SCHEMA
+            .iter()
+            .chain(super::text::SCHEMA)
+            .chain(super::members::SCHEMA)
+            .chain(super::arrays::SCHEMA)
+            .chain(super::identities::SCHEMA)
+            .map(|(name, sql)| (*name, (*sql).to_owned()))
+            .collect();
+    }
     SCHEMA
         .iter()
-        .chain(PROVIDER_V51.iter().filter(|(name, _)| {
+        .map(|&(name, sql)| (name, legacy_v61_sql(name, sql)))
+        .chain(PROVIDER_V51.iter().copied().filter(|(name, _)| {
             version == 51 && !SCHEMA.iter().any(|(current, _)| current == name)
         }))
-        .chain(super::text::SCHEMA)
-        .chain(super::members::SCHEMA)
-        .chain(super::arrays::SCHEMA)
-        .chain(super::identities::SCHEMA)
-        .copied()
+        .chain(super::text::LEGACY_SCHEMA_V61.iter().copied())
+        .chain(super::members::SCHEMA.iter().copied())
+        .chain(super::arrays::LEGACY_SCHEMA_V61.iter().copied())
+        .chain(super::identities::LEGACY_SCHEMA_V61.iter().copied())
         .chain(
             LEGACY_INDEXES
                 .iter()
@@ -662,7 +735,7 @@ fn resume_schema(version: u32) -> Vec<(&'static str, String)> {
     schema_of(44)
         .into_iter()
         .chain(
-            SCHEMA
+            LEGACY_V61_OVERRIDES
                 .iter()
                 .filter(|(name, _)| *name == "timeline_events_branch_interrupts")
                 .map(|(name, sql)| (*name, (*sql).to_owned())),
@@ -696,7 +769,21 @@ fn same_schema(actual: &[(String, String)], mut expected: Vec<(&str, String)>) -
 /// output-directory conflict lookup reads (#2204). They carry no data and no
 /// decode rule, so they are not part of the format: `schema` and the format
 /// gate ignore them, and every open recreates them.
-const DERIVED_INDEXES: &[(&str, &str)] = &[
+pub(super) const DERIVED_INDEXES: &[(&str, &str)] = &[
+    (
+        "timeline_events_by_kind",
+        "CREATE INDEX IF NOT EXISTS timeline_events_by_kind ON timeline_events(session_id, branch_id, kind, sequence, uuid_id, event_id)",
+    ),
+    (
+        "agent_sessions_session_id_nocase",
+        "CREATE INDEX IF NOT EXISTS agent_sessions_session_id_nocase ON agent_sessions(session_id COLLATE NOCASE)",
+    ),
+    (
+        "agent_sessions_session_id_non_ascii_word",
+        "CREATE INDEX IF NOT EXISTS agent_sessions_session_id_non_ascii_word ON agent_sessions(session_id) WHERE session_id GLOB '*[^0-9A-Za-z_-]*'",
+    ),
+];
+const LEGACY_DERIVED_INDEXES: &[(&str, &str)] = &[
     (
         "timeline_events_by_kind",
         "CREATE INDEX IF NOT EXISTS timeline_events_by_kind ON timeline_events(session_id, branch_id, kind, sequence, event_id)",
@@ -716,7 +803,7 @@ const DERIVED_INDEXES: &[(&str, &str)] = &[
 const RETIRED_DERIVED_INDEXES: &[&str] = &["timeline_history_anchors", "timeline_policy_turns"];
 /// The schema objects of `connection`'s database that belong to the format,
 /// sorted by name.
-fn schema(connection: &Connection) -> Result<Vec<(String, String)>> {
+pub(super) fn schema(connection: &Connection) -> Result<Vec<(String, String)>> {
     let derived = DERIVED_INDEXES
         .iter()
         .map(|(name, _)| *name)
@@ -737,16 +824,11 @@ fn schema(connection: &Connection) -> Result<Vec<(String, String)>> {
         .map_err(storage)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(storage)?;
-    Ok(objects
-        .into_iter()
-        .filter(|(name, _): &(String, String)| {
-            !DERIVED_INDEXES.iter().any(|(derived, _)| derived == name)
-        })
-        .collect())
+    Ok(objects)
 }
-/// The format whose exact schema `actual` is: the current format, or one an
-/// upgrade step starts from.
-fn known_format(actual: &[(String, String)], marker: Option<i64>) -> Option<u32> {
+/// The format whose exact schema `actual` is: the current format, v61, or an
+/// older legacy format recognized for offline migration and read-only export.
+pub(super) fn known_format(actual: &[(String, String)], marker: Option<i64>) -> Option<u32> {
     let matches = |version: u32| same_schema(actual, schema_of(version));
     // A marker-only step shares the schema of the step before it (v42 and
     // v43 differ only in the event encoding). The marker decides the version
@@ -758,7 +840,8 @@ fn known_format(actual: &[(String, String)], marker: Option<i64>) -> Option<u32>
     {
         return Some(marker);
     }
-    std::iter::once(FORMAT)
+    [FORMAT, LEGACY_V61_FORMAT]
+        .into_iter()
         .chain(UPGRADES.iter().map(|(from, _)| *from))
         .find(|version| matches(*version))
         .or_else(|| {
@@ -773,7 +856,7 @@ fn known_format(actual: &[(String, String)], marker: Option<i64>) -> Option<u32>
         })
 }
 /// The rows of the format marker table.
-fn markers(connection: &Connection) -> Result<Vec<i64>> {
+pub(super) fn markers(connection: &Connection) -> Result<Vec<i64>> {
     connection
         .prepare("SELECT version FROM agent_store_format")
         .map_err(storage)?
@@ -796,7 +879,7 @@ pub(super) fn storage(error: impl std::fmt::Display + 'static) -> AgentError {
 /// The rows `PRAGMA foreign_key_check` reports, counted by `(table, parent)`.
 /// It returns one row per offending row, so the count needs no ordering and no
 /// second pass: the reference counts are what an upgrade compares.
-fn violations(connection: &Connection) -> Result<BTreeMap<(String, String), i64>> {
+pub(super) fn violations(connection: &Connection) -> Result<BTreeMap<(String, String), i64>> {
     let mut counts = BTreeMap::new();
     let mut check = connection
         .prepare("SELECT * FROM pragma_foreign_key_check")
@@ -813,7 +896,7 @@ fn violations(connection: &Connection) -> Result<BTreeMap<(String, String), i64>
 /// The first `(table, parent)` pair an upgrade left with more violations than
 /// it found, with both counts. A pair that is unchanged or smaller is a state
 /// the store already documented, which a retry converges.
-fn grew(
+pub(super) fn grew(
     after: BTreeMap<(String, String), i64>,
     before: &BTreeMap<(String, String), i64>,
 ) -> Option<(String, String, i64, i64)> {
@@ -836,6 +919,10 @@ enum StartupFailure {
     Newer {
         marker: i64,
     },
+    NeedsMigration {
+        found: u32,
+    },
+    InterruptedMigration,
     Mismatched {
         schema: u32,
         marker: Option<i64>,
@@ -859,6 +946,12 @@ impl StartupFailure {
         let body = match self {
             Self::Newer { marker } => format!(
                 "Cannot open native store {path}.\n  Store format: v{marker}\n  Daemon format: v{FORMAT}\n  This daemon cannot read the store. Existing data was preserved.\n  Run a build supporting v{marker}, or use --home PATH for a separate environment."
+            ),
+            Self::NeedsMigration { found } => format!(
+                "Cannot open native store {path}.\n  Store format: v{found}\n  Daemon format: v{FORMAT}\n  This store requires an offline format migration. Existing data was preserved.\n  Run `dimcode daemon migrate` (or `dimcode daemon migrate --database {path}`), or use --home PATH for a separate environment."
+            ),
+            Self::InterruptedMigration => format!(
+                "Cannot open native store {path}.\n  Daemon format: v{FORMAT}\n  An earlier offline format migration was interrupted during cutover. Existing data was preserved.\n  Run `dimcode daemon migrate` (or `dimcode daemon migrate --database {path}`) to complete recovery, or use --home PATH for a separate environment."
             ),
             Self::Mismatched { schema, marker } => {
                 let store = match marker {
@@ -903,13 +996,13 @@ impl StartupFailure {
     }
 }
 
-fn startup_note_path(path: &std::path::Path) -> PathBuf {
+pub(super) fn startup_note_path(path: &std::path::Path) -> PathBuf {
     let mut note = path.as_os_str().to_os_string();
     note.push(".startup");
     PathBuf::from(note)
 }
 
-fn single_marker(markers: &[i64]) -> Option<i64> {
+pub(super) fn single_marker(markers: &[i64]) -> Option<i64> {
     (markers.len() == 1).then(|| markers[0])
 }
 
@@ -978,7 +1071,7 @@ impl UpgradeStage {
 /// the phase, the formats, a counter that rises with each rewrite, and the
 /// stage the upgrade is in. The first line binds it to the process that wrote
 /// it, like the failure note.
-fn write_startup_progress(
+pub(super) fn write_startup_progress(
     path: &std::path::Path,
     from: u32,
     to: u32,
@@ -1193,153 +1286,6 @@ fn upgrade_note(path: &std::path::Path) -> Option<UpgradeNote> {
     })
 }
 
-/// How often the SQLite progress handler reports a running store upgrade: it
-/// renews the opening's inactivity interval and rewrites the note. Each
-/// upgrade step reports again as it finishes, so a step made of short
-/// statements still advances.
-const UPGRADE_REPORT_INTERVAL: Duration = Duration::from_secs(1);
-/// Virtual-machine instructions between progress callbacks.
-const UPGRADE_PROGRESS_OPS: std::ffi::c_int = 1000;
-
-/// Reports one store format upgrade while its transaction runs. Only an
-/// upgrade registers it: a fresh store and a store at the current format run
-/// no progress callback at all.
-pub(super) struct UpgradeProgress {
-    ctx: Ctx,
-    database: PathBuf,
-    /// The format this upgrade started from.
-    from: u32,
-    state: Mutex<UpgradeState>,
-}
-struct UpgradeState {
-    counter: u64,
-    last: Option<std::time::Instant>,
-    stage: UpgradeStage,
-}
-impl UpgradeProgress {
-    fn new(ctx: &Ctx, database: &Path, from: u32) -> Self {
-        Self {
-            ctx: ctx.clone(),
-            database: database.to_path_buf(),
-            from,
-            state: Mutex::new(UpgradeState {
-                counter: 0,
-                last: None,
-                stage: UpgradeStage::Images,
-            }),
-        }
-    }
-    /// Reports the stage this upgrade entered, at once: a stage boundary is
-    /// news even when the last report was a moment ago.
-    pub(super) fn enter(&self, stage: UpgradeStage) {
-        let changed = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let changed = state.stage != stage;
-            state.stage = stage;
-            changed
-        };
-        if changed {
-            let _ = self.report(true);
-        }
-    }
-    /// Reports real progress when a second passed since the last report or
-    /// when `force`d at a step boundary, and returns the counter it wrote.
-    fn report(&self, force: bool) -> Option<u64> {
-        let now = std::time::Instant::now();
-        let (counter, stage) = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if !force
-                && state
-                    .last
-                    .is_some_and(|last| now.duration_since(last) < UPGRADE_REPORT_INTERVAL)
-            {
-                return None;
-            }
-            state.counter += 1;
-            state.last = Some(now);
-            (state.counter, state.stage)
-        };
-        #[cfg(feature = "testing")]
-        slow_upgrade_report();
-        // Reporting is best effort; the opening's own outcome does not
-        // depend on it.
-        dim_agent_runtime::opening_advanced(&self.ctx);
-        write_startup_progress(&self.database, self.from, FORMAT, counter, stage);
-        Some(counter)
-    }
-}
-
-/// Slows each upgrade progress report by this delay, so a flow test can make
-/// an upgrade outlast a short `startup_timeout`. Feature `testing` only.
-#[cfg(feature = "testing")]
-static UPGRADE_REPORT_DELAY: Mutex<Option<Duration>> = Mutex::new(None);
-
-/// Sets the delay added to every upgrade progress report; `None` clears it.
-/// Feature `testing` only.
-#[cfg(feature = "testing")]
-pub fn set_upgrade_report_delay(delay: Option<Duration>) {
-    *UPGRADE_REPORT_DELAY
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = delay;
-}
-
-#[cfg(feature = "testing")]
-fn slow_upgrade_report() {
-    let delay = *UPGRADE_REPORT_DELAY
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if let Some(delay) = delay {
-        std::thread::sleep(delay);
-    }
-}
-
-/// Reports that this opening finished `step` when it upgrades a store. The
-/// upgrade's own steps are the last ones its report covers on their own: the
-/// commit clears the progress callback, and the steps after it run with none.
-fn advance(progress: Option<&Arc<UpgradeProgress>>, step: &'static str) {
-    let Some(progress) = progress else {
-        return;
-    };
-    let Some(counter) = progress.report(true) else {
-        return;
-    };
-    record_upgrade_step(&progress.database, step, counter);
-}
-
-/// The steps after the upgrade's own that reported progress, by database, with
-/// the counter each report wrote: a flow test pins that every one of them
-/// reports. Feature `testing` only.
-#[cfg(feature = "testing")]
-static UPGRADE_STEPS: Mutex<Vec<(PathBuf, &'static str, u64)>> = Mutex::new(Vec::new());
-
-#[cfg(feature = "testing")]
-fn record_upgrade_step(database: &Path, step: &'static str, counter: u64) {
-    UPGRADE_STEPS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push((database.to_path_buf(), step, counter));
-}
-
-#[cfg(not(feature = "testing"))]
-fn record_upgrade_step(_database: &Path, _step: &'static str, _counter: u64) {}
-
-/// Takes the steps that reported progress while the opening upgraded
-/// `database`, in order, with the counter each report wrote. Feature `testing`
-/// only.
-#[cfg(feature = "testing")]
-pub fn take_upgrade_steps(database: &Path) -> Vec<(&'static str, u64)> {
-    let mut recorded = UPGRADE_STEPS.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut steps = Vec::new();
-    recorded.retain(|(path, step, counter)| {
-        let this = path == database;
-        if this {
-            steps.push((*step, *counter));
-        }
-        !this
-    });
-    steps
-}
-
 /// One durable `sessions.launch` idempotency record. `session_id` is absent
 /// while a launch owns the reservation but has not committed its Session.
 #[derive(Clone)]
@@ -1418,11 +1364,7 @@ pub struct SqliteStorage {
     /// command-output layout differs. The Session-id admission compares a
     /// stored id's resolved output directory against this root (#2204).
     pub(super) output_root: PathBuf,
-    upgraded_from: Option<u32>,
-    /// What the v50 image conversion measured about its own work, kept for a
-    /// flow test that bounds it; feature `testing` only.
-    #[cfg(feature = "testing")]
-    converted: Option<super::image_upgrade::Converted>,
+    pub(super) format: u32,
 }
 /// The read-only connections that serve reads while the writer keeps its own
 /// (#599). Up to four let a catalog scan, a history page and the settings,
@@ -1572,7 +1514,7 @@ fn busy(retries: i32) -> bool {
     std::thread::sleep(Duration::from_millis(1));
     true
 }
-fn functions(connection: &Connection) -> Result<()> {
+pub(super) fn functions(connection: &Connection) -> Result<()> {
     connection
         .create_scalar_function(
             "catalog_fold",
@@ -1586,6 +1528,7 @@ fn functions(connection: &Connection) -> Result<()> {
             },
         )
         .map_err(storage)?;
+    super::compact::register_functions(connection)?;
     super::query::register(connection)
 }
 struct Admission {
@@ -1593,10 +1536,26 @@ struct Admission {
     running: usize,
     lease: Option<DatabaseLease>,
 }
-struct DatabaseLease(File);
+pub(super) struct DatabaseLease(File);
 impl Drop for DatabaseLease {
     fn drop(&mut self) {
         let _ = self.0.unlock();
+    }
+}
+pub(super) fn try_lock_database(path: &Path) -> Result<std::result::Result<DatabaseLease, ()>> {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let admission = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .map_err(storage)?;
+    match admission.try_lock() {
+        Ok(()) => Ok(Ok(DatabaseLease(admission))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(Err(())),
+        Err(std::fs::TryLockError::Error(error)) => Err(storage(error)),
     }
 }
 struct Operation(Arc<SqliteStorage>);
@@ -1608,6 +1567,230 @@ impl Drop for Operation {
             self.0.idle.notify_waiters();
         }
     }
+}
+/// Upgrades a staging copy of a recognized pre-v61 (`v13..=v60`) database to
+/// `LEGACY_V61_FORMAT` inside an active `BEGIN IMMEDIATE` transaction with
+/// `foreign_keys = OFF`, so offline migration can stream v61 data into a fresh
+/// v62 database without mutating the source store.
+pub(super) fn upgrade_legacy_to_v61(
+    connection: &Connection,
+    actual: &[(String, String)],
+    version: u32,
+    real_db_path: &Path,
+) -> Result<()> {
+    let legacy_entries: Vec<(&str, &str)> = SCHEMA
+        .iter()
+        .map(|(name, sql)| {
+            let sql = LEGACY_V61_OVERRIDES
+                .iter()
+                .find(|(override_name, _)| override_name == name)
+                .map_or(*sql, |(_, override_sql)| *override_sql);
+            (*name, sql)
+        })
+        .chain(super::text::LEGACY_SCHEMA_V61.iter().copied())
+        .chain(super::members::SCHEMA.iter().copied())
+        .chain(super::arrays::LEGACY_SCHEMA_V61.iter().copied())
+        .chain(super::identities::LEGACY_SCHEMA_V61.iter().copied())
+        .chain(LEGACY_INDEXES.iter().map(|&(name, sql, _, _)| (name, sql)))
+        .collect();
+    connection
+        .execute_batch("DROP TABLE agent_store_format")
+        .map_err(storage)?;
+    connection
+        .execute_batch(&format_table(LEGACY_V61_FORMAT))
+        .map_err(storage)?;
+    let resume = matches!(version, 42..=44) && same_schema(actual, resume_schema(version));
+    let upgrade_from = if version >= 37
+        && !actual
+            .iter()
+            .any(|(name, _)| name == "timeline_member_nodes")
+    {
+        36
+    } else {
+        version
+    };
+    let violations_before = violations(connection).map_err(storage)?;
+    for (from, added) in UPGRADES.iter().filter(|(from, _)| *from >= upgrade_from) {
+        if *from == 49 {
+            super::image_upgrade::upgrade(connection, real_db_path)?;
+        }
+        if *from == 26 {
+            connection.execute_batch(V27_COLUMNS).map_err(storage)?;
+        }
+        if *from == 29 {
+            connection.execute_batch(V30_COLUMNS).map_err(storage)?;
+        }
+        if *from == 44
+            && actual.iter().any(|(name, sql)| {
+                name == "worktree_directories" && sql == WORKTREE_DIRECTORIES_BEFORE_V45
+            })
+        {
+            connection.execute_batch(V45_COLUMNS).map_err(storage)?;
+        }
+        if *from == 54
+            && actual.iter().any(|(name, sql)| {
+                name == "session_worktrees" && sql == SESSION_WORKTREES_BEFORE_V55
+            })
+        {
+            connection.execute_batch(V55_COLUMNS).map_err(storage)?;
+        }
+        if *from == 30 {
+            connection.execute_batch(V31_COLUMNS).map_err(storage)?;
+            let keys = |list: &[&str]| {
+                list.iter()
+                    .map(|key| format!("'{key}'"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            connection
+                .execute_batch(&format!(
+                    "UPDATE timeline_events SET context_render=1 WHERE kind IN ({});",
+                    keys(dim_agent_types::CONTEXT_RENDER_KEYS)
+                ))
+                .map_err(storage)?;
+            connection
+                .execute_batch(&format!(
+                    "UPDATE timeline_events SET context_state=1 WHERE kind IN ({});",
+                    keys(dim_agent_types::CONTEXT_STATE_KEYS)
+                ))
+                .map_err(storage)?;
+        }
+        if *from == 31 && version == 31 {
+            connection
+                .execute_batch(
+                    "DROP INDEX timeline_events_render; DROP INDEX timeline_events_state",
+                )
+                .map_err(storage)?;
+        }
+        for (_, sql) in legacy_entries
+            .iter()
+            .filter(|(name, _)| added.contains(name))
+            .filter(|(name, _)| !(*from == 51 && *name == "provider_models_by_position"))
+            .filter(|(name, _)| !(resume && *name == "timeline_events_branch_interrupts"))
+        {
+            connection.execute_batch(sql).map_err(storage)?;
+        }
+        if *from == 22 {
+            super::catalog::backfill(connection)?;
+        }
+        if *from == 40
+            && actual
+                .iter()
+                .any(|(name, sql)| name == "session_owners" && sql == SESSION_OWNERS_BEFORE_V38)
+        {
+            connection
+                .execute_batch(V38_SESSION_OWNERS)
+                .map_err(storage)?;
+        }
+        if *from == 36 {
+            super::members::backfill(connection)?;
+        }
+        if *from == 37 && upgrade_from >= 36 {
+            for (name, sql) in LEGACY_V61_OVERRIDES.iter().filter(|(name, _)| {
+                matches!(
+                    *name,
+                    "timeline_events_requests" | "timeline_events_inputs" | "timeline_events_users"
+                )
+            }) {
+                connection
+                    .execute_batch(&format!("DROP INDEX {name}; {sql}"))
+                    .map_err(storage)?;
+            }
+        }
+        if *from == 39 && upgrade_from >= 37 {
+            super::members::backfill_v40(connection)?;
+        }
+        if *from == 46 && !resume {
+            for (_, sql) in LEGACY_DERIVED_INDEXES {
+                connection.execute_batch(sql).map_err(storage)?;
+            }
+            super::members::backfill_v42(connection)?;
+        }
+        if *from == 51 {
+            if upgrade_from == 51 {
+                connection.execute_batch("DROP TRIGGER provider_models_insert; DROP TRIGGER provider_models_update; DROP TABLE provider_query_records; DROP TABLE provider_models; ALTER TABLE provider_bundle ADD COLUMN attempted INTEGER NOT NULL DEFAULT 0; ALTER TABLE provider_bundle ADD COLUMN naming_revision TEXT NOT NULL DEFAULT '';  ALTER TABLE provider_catalog_revision ADD COLUMN activation INTEGER NOT NULL DEFAULT 0;").map_err(storage)?;
+                for (_, sql) in SCHEMA.iter().filter(|(name, _)| {
+                    matches!(*name, "provider_models" | "provider_models_by_model")
+                }) {
+                    connection.execute_batch(sql).map_err(storage)?;
+                }
+                for table in ["provider_bundle", "provider_catalog_revision"] {
+                    connection
+                        .execute_batch(&format!("ALTER TABLE {table} RENAME TO {table}_old"))
+                        .map_err(storage)?;
+                    connection
+                        .execute_batch(SCHEMA.iter().find(|(name, _)| *name == table).unwrap().1)
+                        .map_err(storage)?;
+                    connection
+                        .execute_batch(&format!(
+                            "INSERT INTO {table} SELECT * FROM {table}_old; DROP TABLE {table}_old"
+                        ))
+                        .map_err(storage)?;
+                }
+            }
+            connection
+                .execute_batch(
+                    SCHEMA
+                        .iter()
+                        .find(|(name, _)| *name == "provider_models_by_position")
+                        .unwrap()
+                        .1,
+                )
+                .map_err(storage)?;
+            crate::provider::persistence::migrate(connection)?;
+        }
+        if *from == 38 {
+            super::arrays::backfill_legacy(connection)?;
+        }
+        if *from == 41 || *from == 42 && version == 42 && resume {
+            connection
+                .execute_batch(V42_AGENT_SESSIONS)
+                .map_err(storage)?;
+        }
+        if *from == 24 {
+            connection
+                .execute_batch("DROP INDEX timeline_events_by_end")
+                .map_err(storage)?;
+        }
+        if *from == 60 {
+            connection
+                .execute_batch(
+                    "DROP INDEX timeline_events_positions;
+DROP INDEX timeline_tool_use_starts;
+DROP INDEX IF EXISTS timeline_history_anchors;
+DROP INDEX IF EXISTS timeline_policy_turns;",
+                )
+                .map_err(storage)?;
+        }
+        if *from == 25 {
+            crate::provider::rewrite_stored_limits(connection)?;
+        }
+        if *from == 33 {
+            super::catalog::backfill(connection)?;
+        }
+    }
+    connection
+        .execute(
+            "INSERT INTO agent_store_format VALUES (?1)",
+            [LEGACY_V61_FORMAT],
+        )
+        .map_err(storage)?;
+    if known_format(&schema(connection)?, Some(i64::from(LEGACY_V61_FORMAT)))
+        != Some(LEGACY_V61_FORMAT)
+    {
+        return Err(storage(
+            "staged legacy native store has an unexpected v61 schema",
+        ));
+    }
+    if let Some((table, parent, before, after)) =
+        grew(violations(connection).map_err(storage)?, &violations_before)
+    {
+        return Err(storage(format!(
+            "the staged store for {} holds {after} rows of {table} that name no {parent}, against {before} before legacy staging; the database was preserved",
+            real_db_path.display()
+        )));
+    }
+    Ok(())
 }
 impl SqliteStorage {
     pub fn open(path: PathBuf) -> Result<Arc<Self>> {
@@ -1624,20 +1807,17 @@ impl SqliteStorage {
     pub(crate) fn launch_flights(&self) -> Arc<Mutex<HashMap<String, u64>>> {
         self.launch_flights.clone()
     }
-    /// Opens the store; with `ctx`, a format upgrade reports its progress to
-    /// that plugin's opening and keeps the CLI's progress note current.
     pub(crate) fn open_reporting(
         path: PathBuf,
-        ctx: Option<&Ctx>,
+        _ctx: Option<&Ctx>,
         output_root: Option<PathBuf>,
         session_postgres_store: Option<&str>,
     ) -> Result<Arc<Self>> {
-        Self::open_admitting(path, ctx, output_root, session_postgres_store, || Ok(()))
+        Self::open_admitting(path, output_root, session_postgres_store, || Ok(()))
     }
 
     fn open_admitting(
         path: PathBuf,
-        ctx: Option<&Ctx>,
         output_root: Option<PathBuf>,
         session_postgres_store: Option<&str>,
         admit_target: impl FnOnce() -> Result<()>,
@@ -1655,46 +1835,35 @@ impl SqliteStorage {
                     .ok_or_else(|| storage("database path has no file name"))?,
             )
         };
-        let mut lock_path = path.as_os_str().to_os_string();
-        lock_path.push(".lock");
-        let admission = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)
-            .map_err(storage)?;
-        admission.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => {
+        let admission = match try_lock_database(&path)? {
+            Ok(lease) => lease,
+            Err(()) => {
                 // The store belongs to a process that is serving it or is
-                // starting it; either way this launch cannot have it. Its
-                // progress note names the owner while an upgrade runs, and
-                // the note is the client's only report of what to wait for
-                // (#1335).
+                // migrating/starting it; its progress note names the owner
+                // while a migration runs (#1335).
                 write_startup_failure(
                     &path,
                     StartupFailure::Owned {
                         upgrade: upgrade_note(&path),
                     },
                 );
-                storage(format!(
+                return Err(storage(format!(
                     "another process owns the SQLite database: {}",
                     path.display()
-                ))
+                )));
             }
-            std::fs::TryLockError::Error(error) => storage(error),
-        })?;
-        let admission = DatabaseLease(admission);
+        };
+        if super::migrate::has_pending_cutover(&path) {
+            write_startup_failure(&path, StartupFailure::InterruptedMigration);
+            return Err(storage(format!(
+                "native store at {} has an interrupted offline migration cutover; run `dimcode daemon migrate` to complete recovery",
+                path.display()
+            )));
+        }
         let needs_binding = super::binding::needs_binding(&path, session_postgres_store)?;
         let mut connection = Connection::open(&path).map_err(storage)?;
         functions(&connection)?;
         connection.busy_handler(Some(busy)).map_err(storage)?;
-        // The bundled SQLite enables foreign keys on a new connection, and the
-        // pragma cannot change inside a transaction. The upgrade step that
-        // rebuilds `agent_sessions` (#1421) renames a table other tables
-        // reference, and an enforced rename makes SQLite rewrite their stored
-        // SQL to the temporary name. The transaction therefore runs unenforced
-        // and the commit checks every reference instead.
         connection
             .pragma_update(None, "foreign_keys", false)
             .map_err(storage)?;
@@ -1709,17 +1878,6 @@ impl SqliteStorage {
                 path.display()
             ))
         };
-        let mut upgraded_from = None;
-        // What the v50 image conversion measured about its own work, which a
-        // flow test bounds; feature `testing` only.
-        #[cfg(feature = "testing")]
-        let mut converted = None;
-        // What the store left dangling before any upgrade step ran, by
-        // `(table, parent)`; read only on the upgrade path.
-        let mut violations_before: BTreeMap<(String, String), i64> = BTreeMap::new();
-        // The report an upgrade keeps for every step of the opening; an
-        // ordinary open registers none.
-        let mut progress: Option<Arc<UpgradeProgress>> = None;
         if actual.is_empty() {
             for (_, sql) in SCHEMA
                 .iter()
@@ -1749,246 +1907,11 @@ impl SqliteStorage {
                 return Err(unsupported_version());
             }
             if version != FORMAT {
-                connection
-                    .execute_batch("DROP TABLE agent_store_format")
-                    .map_err(storage)?;
-                connection
-                    .execute_batch(&format_table(FORMAT))
-                    .map_err(storage)?;
-                // Only an upgrade registers the report, and it clears it
-                // again after the commit: an ordinary open runs no progress
-                // callback.
-                progress = ctx.map(|ctx| Arc::new(UpgradeProgress::new(ctx, &path, version)));
-                if let Some(progress) = &progress {
-                    let reports = Arc::clone(progress);
-                    connection
-                        .progress_handler(
-                            UPGRADE_PROGRESS_OPS,
-                            Some(move || {
-                                let _ = reports.report(false);
-                                false
-                            }),
-                        )
-                        .map_err(storage)?;
-                    let _ = progress.report(true);
-                }
-                let resume =
-                    matches!(version, 42..=44) && same_schema(&actual, resume_schema(version));
-                let upgrade_from = if version >= 37
-                    && !actual
-                        .iter()
-                        .any(|(name, _)| name == "timeline_member_nodes")
-                {
-                    36
-                } else {
-                    version
-                };
-                // What the store already leaves dangling, before any step runs:
-                // an interrupted `drop_session` or `copy_fork_rows` is a state
-                // the store documents, not damage.
-                violations_before = violations(&connection).map_err(storage)?;
-                for (from, added) in UPGRADES.iter().filter(|(from, _)| *from >= upgrade_from) {
-                    if *from == 49 {
-                        let stage = progress.as_deref();
-                        #[cfg(feature = "testing")]
-                        {
-                            converted =
-                                Some(super::image_upgrade::upgrade(&connection, &path, stage)?);
-                        }
-                        #[cfg(not(feature = "testing"))]
-                        {
-                            super::image_upgrade::upgrade(&connection, &path, stage)?;
-                        }
-                    }
-                    if *from == 26 {
-                        connection.execute_batch(V27_COLUMNS).map_err(storage)?;
-                    }
-                    if *from == 29 {
-                        connection.execute_batch(V30_COLUMNS).map_err(storage)?;
-                    }
-                    if *from == 44
-                        && actual.iter().any(|(name, sql)| {
-                            name == "worktree_directories" && sql == WORKTREE_DIRECTORIES_BEFORE_V45
-                        })
-                    {
-                        connection.execute_batch(V45_COLUMNS).map_err(storage)?;
-                    }
-                    if *from == 54
-                        && actual.iter().any(|(name, sql)| {
-                            name == "session_worktrees" && sql == SESSION_WORKTREES_BEFORE_V55
-                        })
-                    {
-                        connection.execute_batch(V55_COLUMNS).map_err(storage)?;
-                    }
-                    if *from == 30 {
-                        connection.execute_batch(V31_COLUMNS).map_err(storage)?;
-                        let keys = |list: &[&str]| {
-                            list.iter()
-                                .map(|key| format!("'{key}'"))
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        };
-                        connection
-                            .execute_batch(&format!(
-                                "UPDATE timeline_events SET context_render=1 WHERE kind IN ({});",
-                                keys(dim_agent_types::CONTEXT_RENDER_KEYS)
-                            ))
-                            .map_err(storage)?;
-                        connection
-                            .execute_batch(&format!(
-                                "UPDATE timeline_events SET context_state=1 WHERE kind IN ({});",
-                                keys(dim_agent_types::CONTEXT_STATE_KEYS)
-                            ))
-                            .map_err(storage)?;
-                    }
-                    if *from == 31 && version == 31 {
-                        connection.execute_batch(
-                            "DROP INDEX timeline_events_render; DROP INDEX timeline_events_state",
-                        )
-                        .map_err(storage)?;
-                    }
-                    for (_, sql) in SCHEMA
-                        .iter()
-                        .chain(super::text::SCHEMA)
-                        .chain(super::members::SCHEMA)
-                        .chain(super::arrays::SCHEMA)
-                        .chain(super::identities::SCHEMA)
-                        .copied()
-                        .chain(LEGACY_INDEXES.iter().map(|&(name, sql, _, _)| (name, sql)))
-                        .filter(|(name, _)| added.contains(name))
-                        .filter(|(name, _)| {
-                            !(*from == 51 && *name == "provider_models_by_position")
-                        })
-                        .filter(|(name, _)| {
-                            !(resume && *name == "timeline_events_branch_interrupts")
-                        })
-                    {
-                        connection.execute_batch(sql).map_err(storage)?;
-                    }
-                    if *from == 22 {
-                        super::catalog::backfill(&connection)?;
-                    }
-                    if *from == 35 {
-                        super::text::backfill(&connection)?;
-                    }
-                    if *from == 40
-                        && actual.iter().any(|(name, sql)| {
-                            name == "session_owners" && sql == SESSION_OWNERS_BEFORE_V38
-                        })
-                    {
-                        connection
-                            .execute_batch(V38_SESSION_OWNERS)
-                            .map_err(storage)?;
-                    }
-                    if *from == 36 {
-                        super::members::backfill(&connection)?;
-                    }
-                    if *from == 37 && upgrade_from >= 36 {
-                        super::text::restrict_coverage(&connection)?;
-                        for (name, sql) in SCHEMA.iter().filter(|(name, _)| {
-                            matches!(
-                                *name,
-                                "timeline_events_requests"
-                                    | "timeline_events_inputs"
-                                    | "timeline_events_users"
-                            )
-                        }) {
-                            connection
-                                .execute_batch(&format!("DROP INDEX {name}; {sql}"))
-                                .map_err(storage)?;
-                        }
-                    }
-                    if *from == 39 {
-                        super::identities::backfill(&connection)?;
-                        if upgrade_from >= 37 {
-                            super::members::backfill_v40(&connection)?;
-                        }
-                    }
-                    if *from == 46 && !resume {
-                        for (_, sql) in DERIVED_INDEXES {
-                            connection.execute_batch(sql).map_err(storage)?;
-                        }
-                        super::members::backfill_v42(&connection)?;
-                    }
-                    if *from == 51 {
-                        if upgrade_from == 51 {
-                            connection.execute_batch("DROP TRIGGER provider_models_insert; DROP TRIGGER provider_models_update; DROP TABLE provider_query_records; DROP TABLE provider_models; ALTER TABLE provider_bundle ADD COLUMN attempted INTEGER NOT NULL DEFAULT 0; ALTER TABLE provider_bundle ADD COLUMN naming_revision TEXT NOT NULL DEFAULT '';  ALTER TABLE provider_catalog_revision ADD COLUMN activation INTEGER NOT NULL DEFAULT 0;").map_err(storage)?;
-                            for (_, sql) in SCHEMA.iter().filter(|(name, _)| {
-                                matches!(*name, "provider_models" | "provider_models_by_model")
-                            }) {
-                                connection.execute_batch(sql).map_err(storage)?;
-                            }
-                            for table in ["provider_bundle", "provider_catalog_revision"] {
-                                connection
-                                    .execute_batch(&format!(
-                                        "ALTER TABLE {table} RENAME TO {table}_old"
-                                    ))
-                                    .map_err(storage)?;
-                                connection
-                                    .execute_batch(
-                                        SCHEMA.iter().find(|(name, _)| *name == table).unwrap().1,
-                                    )
-                                    .map_err(storage)?;
-                                connection.execute_batch(&format!("INSERT INTO {table} SELECT * FROM {table}_old; DROP TABLE {table}_old")).map_err(storage)?;
-                            }
-                        }
-                        connection
-                            .execute_batch(
-                                SCHEMA
-                                    .iter()
-                                    .find(|(name, _)| *name == "provider_models_by_position")
-                                    .unwrap()
-                                    .1,
-                            )
-                            .map_err(storage)?;
-                        crate::provider::persistence::migrate(&connection)?;
-                    }
-                    if *from == 38 {
-                        super::arrays::backfill(&connection)?;
-                    }
-                    if *from == 41 || *from == 42 && version == 42 && resume {
-                        connection
-                            .execute_batch(V42_AGENT_SESSIONS)
-                            .map_err(storage)?;
-                    }
-                    if *from == 24 {
-                        connection
-                            .execute_batch("DROP INDEX timeline_events_by_end")
-                            .map_err(storage)?;
-                    }
-                    if *from == 60 {
-                        connection
-                            .execute_batch(
-                                "DROP INDEX timeline_events_positions;
-DROP INDEX timeline_tool_use_starts;
-DROP INDEX IF EXISTS timeline_history_anchors;
-DROP INDEX IF EXISTS timeline_policy_turns;",
-                            )
-                            .map_err(storage)?;
-                    }
-                    if *from == 25 {
-                        crate::provider::rewrite_stored_limits(&connection)?;
-                    }
-                    // #1099: only the derived `updated_at_ms` column is
-                    // rewritten, by the same backfill the catalog's own
-                    // upgrade used.
-                    if *from == 33 {
-                        super::catalog::backfill(&connection)?;
-                    }
-                    if let Some(progress) = &progress {
-                        let _ = progress.report(true);
-                    }
-                }
-                if let Some(progress) = &progress {
-                    progress.enter(UpgradeStage::Verify);
-                }
-                connection
-                    .execute("INSERT INTO agent_store_format VALUES (?1)", [FORMAT])
-                    .map_err(storage)?;
-                if known_format(&schema(&connection)?, Some(i64::from(FORMAT))) != Some(FORMAT) {
-                    return Err(storage("upgraded native store has an unexpected schema"));
-                }
-                upgraded_from = Some(version);
+                write_startup_failure(&path, StartupFailure::NeedsMigration { found: version });
+                return Err(storage(format!(
+                    "native store at {} is format v{version}, which requires offline migration to v{FORMAT}; the database was preserved. Run `dimcode daemon migrate` to migrate it, or choose a new database path for a fresh start.",
+                    path.display()
+                )));
             }
         } else {
             let marker = markers(&connection)
@@ -2013,28 +1936,6 @@ DROP INDEX IF EXISTS timeline_policy_turns;",
         for (_, sql) in DERIVED_INDEXES {
             connection.execute_batch(sql).map_err(storage)?;
         }
-        advance(progress.as_ref(), "derived-indexes");
-        // The transaction ran with foreign keys off (see its opening), so an
-        // upgrade compares the violations it found with the ones it leaves: a
-        // pair whose count grew refuses the store, and one that is unchanged or
-        // shrank passes. The upgrade must not hide a violation it created, not
-        // repair one — `drop_session` and `copy_fork_rows` leave deliberate
-        // interrupted states that a retry converges, and they name pairs such as
-        // `timeline_events → timeline_branches` that no rebuild of
-        // `agent_sessions` can change. An ordinary open writes nothing, so it
-        // needs no pass.
-        if upgraded_from.is_some()
-            && let Some((table, parent, before, after)) = grew(
-                violations(&connection).map_err(storage)?,
-                &violations_before,
-            )
-        {
-            return Err(storage(format!(
-                "the upgraded store at {} holds {after} rows of {table} that name no {parent}, against {before} before the upgrade; the database was preserved",
-                path.display()
-            )));
-        }
-        advance(progress.as_ref(), "references");
         if needs_binding {
             super::binding::require_empty_sessions(&connection)?;
         }
@@ -2044,42 +1945,28 @@ DROP INDEX IF EXISTS timeline_policy_turns;",
         if let Some(id) = session_postgres_store.filter(|_| needs_binding) {
             super::binding::claim(&path, id)?;
         }
-        advance(progress.as_ref(), "commit");
-        if upgraded_from.is_some() {
-            connection
-                .progress_handler(0, None::<fn() -> bool>)
-                .map_err(storage)?;
-        }
         connection
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(storage)?;
-        advance(progress.as_ref(), "journal-mode");
         connection
             .pragma_update(None, "synchronous", "FULL")
             .map_err(storage)?;
-        advance(progress.as_ref(), "synchronous");
         connection
             .pragma_update(None, "wal_autocheckpoint", 0)
             .map_err(storage)?;
-        advance(progress.as_ref(), "wal-autocheckpoint");
         connection
             .pragma_update(None, "journal_size_limit", WAL_LIMIT_BYTES)
             .map_err(storage)?;
-        advance(progress.as_ref(), "journal-size-limit");
         connection
             .pragma_update(None, "cache_size", -WRITER_CACHE_KIB)
             .map_err(storage)?;
-        advance(progress.as_ref(), "cache-size");
         connection
             .pragma_update(None, "foreign_keys", true)
             .map_err(storage)?;
-        advance(progress.as_ref(), "foreign-keys");
         #[cfg(target_os = "macos")]
         connection
             .pragma_update(None, "fullfsync", true)
             .map_err(storage)?;
-        #[cfg(target_os = "macos")]
-        advance(progress.as_ref(), "fullfsync");
         let _ = std::fs::remove_file(startup_note_path(&path));
         let readers = Readers::demand();
         Ok(Arc::new(Self {
@@ -2100,9 +1987,7 @@ DROP INDEX IF EXISTS timeline_policy_turns;",
             }),
             path,
             launch_flights: Arc::new(Mutex::new(HashMap::new())),
-            upgraded_from,
-            #[cfg(feature = "testing")]
-            converted,
+            format: FORMAT,
         }))
     }
     /// Opens an existing database for one read pass of the Timeline export
@@ -2111,6 +1996,18 @@ DROP INDEX IF EXISTS timeline_policy_turns;",
     /// The pass is one read transaction, so it reads one snapshot; closing
     /// the connection ends it.
     pub fn open_read_only(path: PathBuf) -> Result<(Arc<Self>, u32)> {
+        if super::migrate::has_pending_cutover(&path)
+            || path
+                .canonicalize()
+                .ok()
+                .as_deref()
+                .is_some_and(super::migrate::has_pending_cutover)
+        {
+            return Err(storage(format!(
+                "native store at {} has an interrupted offline migration cutover; run `dimcode daemon migrate` to complete recovery",
+                path.display()
+            )));
+        }
         if !path.is_file() {
             return Err(storage(format!(
                 "No dimcode database at {}",
@@ -2122,6 +2019,7 @@ DROP INDEX IF EXISTS timeline_policy_turns;",
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(storage)?;
+        functions(&connection)?;
         connection
             .busy_timeout(Duration::from_secs(5))
             .map_err(storage)?;
@@ -2156,24 +2054,10 @@ DROP INDEX IF EXISTS timeline_policy_turns;",
                     .unwrap_or_else(|| PathBuf::from(super::COMMAND_OUTPUT_DIRECTORY)),
                 path,
                 launch_flights: Arc::new(Mutex::new(HashMap::new())),
-                upgraded_from: None,
-                #[cfg(feature = "testing")]
-                converted: None,
+                format,
             }),
             format,
         ))
-    }
-    /// The format this open upgraded the store from, once that upgrade has
-    /// committed; `None` when the store was created or already current.
-    pub fn upgraded_from(&self) -> Option<u32> {
-        self.upgraded_from
-    }
-    /// How many rows the image conversion derived text candidates for while
-    /// this store opened, `None` when this open ran no conversion; feature
-    /// `testing` only.
-    #[cfg(feature = "testing")]
-    pub fn converted_indexed(&self) -> Option<usize> {
-        self.converted.as_ref().map(|converted| converted.indexed)
     }
     /// Runs `operation` on the writer's connection. Only writes, checkpoints
     /// and reads that must follow them run here; business reads use
@@ -2840,6 +2724,12 @@ pub fn vacuum_store(path: PathBuf) -> Result<Vacuumed> {
         std::fs::TryLockError::Error(error) => storage(error),
     })?;
     let _lease = DatabaseLease(admission);
+    if super::migrate::has_pending_cutover(&path) {
+        return Err(storage(format!(
+            "native store at {} has an interrupted offline migration cutover; run `dimcode daemon migrate` to complete recovery",
+            path.display()
+        )));
+    }
     super::binding::needs_binding(&path, None)?;
     let mut connection = Connection::open(&path).map_err(storage)?;
     connection
@@ -2875,7 +2765,7 @@ pub fn vacuum_store(path: PathBuf) -> Result<Vacuumed> {
     })
 }
 
-fn wal_path(path: &Path) -> PathBuf {
+pub(super) fn wal_path(path: &Path) -> PathBuf {
     let mut wal = path.as_os_str().to_os_string();
     wal.push("-wal");
     PathBuf::from(wal)
@@ -2885,7 +2775,7 @@ fn file_bytes(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |meta| meta.len())
 }
 
-fn store_bytes(path: &Path) -> u64 {
+pub(super) fn store_bytes(path: &Path) -> u64 {
     file_bytes(path) + file_bytes(&wal_path(path))
 }
 
@@ -3108,14 +2998,12 @@ impl Plugin for SqliteStoragePlugin {
     }
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
         let path = self.path.clone();
-        let reports = ctx.clone();
         let output_root = self.output_root.clone();
         let session_postgres_store = self.session_postgres_store.clone();
         let storage = tokio::task::spawn_blocking(move || {
             let pg = session_postgres_store.as_deref();
             SqliteStorage::open_admitting(
                 path,
-                Some(&reports),
                 output_root,
                 pg.map(super::PostgresStorage::store_id),
                 || match pg {
@@ -3130,12 +3018,6 @@ impl Plugin for SqliteStoragePlugin {
         // note this opening writes from here on is the assembly's.
         if let Some(assembly) = &self.assembly {
             assembly.store_opened();
-        }
-        if let Some(from) = storage.upgraded_from() {
-            eprintln!(
-                "Upgraded native store {} from format v{from} to v{FORMAT}; earlier dimcode versions cannot open it.",
-                storage.path.display()
-            );
         }
         let owned = storage.clone();
         if let Err(error) =
