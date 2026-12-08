@@ -692,7 +692,7 @@ async fn damaged_native_records_do_not_hide_healthy_agents_or_sessions() {
         .unwrap();
     connection
         .execute(
-            "INSERT INTO timeline_events(session_id, branch_id, sequence, last_sequence, kind, body) VALUES (?1, 'missing', 1, 1, 'step/text', '{}')",
+            "INSERT INTO timeline_events(session_id, branch_id, sequence, last_sequence, batch_end, kind, body, uuid_id) VALUES (?1, 'missing', 1, 1, 1, 'step/text', '{}', 0)",
             [&damaged_reference],
         )
         .unwrap();
@@ -710,7 +710,7 @@ async fn damaged_native_records_do_not_hide_healthy_agents_or_sessions() {
         .unwrap();
     connection
         .execute(
-            "INSERT INTO timeline_content VALUES ('orphan-content', 'hash', 'messages', '{}')",
+            "INSERT INTO timeline_content VALUES ('orphan-content', unhex('0000000000000000000000000000000000000000000000000000000000000001'), 'messages', '{}')",
             [],
         )
         .unwrap();
@@ -1503,8 +1503,8 @@ async fn vacuum_mode_reclaims_an_offline_store_and_refuses_a_held_one() {
     for sequence in 1..=2000 {
         connection
             .execute(
-                "INSERT INTO timeline_events (session_id, branch_id, sequence, last_sequence, kind, body) \
-                 VALUES ('s', 'main', ?1, ?1, 'turn/start', ?2)",
+                "INSERT INTO timeline_events (session_id, branch_id, sequence, last_sequence, batch_end, kind, body, uuid_id) \
+                 VALUES ('s', 'main', ?1, ?1, ?1, 'turn/start', ?2, 0)",
                 rusqlite::params![sequence, json!({"padding":"x".repeat(4000)}).to_string()],
             )
             .unwrap();

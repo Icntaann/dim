@@ -84,8 +84,8 @@ fn thinking(sequence: u64, request: &str, text: &str, create_at: u64) -> StoredE
 struct Stamp {
     events: Vec<EventRow>,
     identities: Vec<(String, i64, i64)>,
-    texts: Vec<(i64, i64, String, String)>,
-    tails: Vec<(String, String)>,
+    texts: Vec<(i64, i64, i64, Vec<u8>)>,
+    watermarks: Vec<(String, i64)>,
     sequence: i64,
     preview: Option<String>,
 }
@@ -121,11 +121,15 @@ fn event_rows(connection: &Connection, session: &str, branch: &str) -> Vec<Event
 fn identity_rows(connection: &Connection, session: &str) -> Vec<(String, i64, i64)> {
     connection
         .prepare(
-            "SELECT event_id, physical_sequence, logical_sequence FROM timeline_output_ids \
+            "SELECT uuid_id, event_id, physical_sequence, logical_sequence FROM timeline_output_ids \
              WHERE session_id = ?1 ORDER BY logical_sequence",
         )
         .unwrap()
-        .query_map([session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .query_map([session], |row| {
+            let uuid_id: i64 = row.get(0)?;
+            let bytes: Vec<u8> = row.get(1)?;
+            Ok((decode_compact_id(uuid_id, &bytes), row.get(2)?, row.get(3)?))
+        })
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap()
@@ -135,11 +139,11 @@ fn text_rows(
     connection: &Connection,
     session: &str,
     branch: &str,
-) -> Vec<(i64, i64, String, String)> {
+) -> Vec<(i64, i64, i64, Vec<u8>)> {
     connection
         .prepare(
-            "SELECT sequence, physical_sequence, property, partition_key FROM timeline_text \
-             WHERE session_id = ?1 AND branch_id = ?2 ORDER BY sequence, property",
+            "SELECT first_sequence, last_sequence, property, partition_key FROM timeline_text \
+             WHERE session_id = ?1 AND branch_id = ?2 ORDER BY first_sequence, property",
         )
         .unwrap()
         .query_map(params![session, branch], |row| {
@@ -150,11 +154,11 @@ fn text_rows(
         .unwrap()
 }
 
-fn tail_rows(connection: &Connection, session: &str) -> Vec<(String, String)> {
+fn watermark_rows(connection: &Connection, session: &str) -> Vec<(String, i64)> {
     connection
         .prepare(
-            "SELECT request_id, tail FROM timeline_text_tails WHERE session_id = ?1 \
-             ORDER BY request_id",
+            "SELECT branch_id, indexed_through FROM timeline_text_watermarks WHERE session_id = ?1 \
+             ORDER BY branch_id",
         )
         .unwrap()
         .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -303,7 +307,7 @@ async fn split_run(
 ) -> (
     Vec<EventRow>,
     Vec<(String, i64, i64)>,
-    Vec<(i64, i64, String, String)>,
+    Vec<(i64, i64, i64, Vec<u8>)>,
     usize,
 ) {
     let database = Database::new();
@@ -565,7 +569,7 @@ fn stamp(connection: &Connection, session: &str) -> Stamp {
         events: event_rows(connection, session, "main"),
         identities: identity_rows(connection, session),
         texts: text_rows(connection, session, "main"),
-        tails: tail_rows(connection, session),
+        watermarks: watermark_rows(connection, session),
         sequence: connection
             .query_row(
                 "SELECT sequence FROM timeline_branches WHERE session_id = ?1 AND branch_id = 'main'",
@@ -676,9 +680,29 @@ async fn a_streaming_first_insert_runs_no_delete_on_the_text_index() {
     )
     .await
     .unwrap();
+    assert!(
+        text_rows(&connection, "first", "main").is_empty(),
+        "a streaming-only round writes zero FTS rows"
+    );
+    append(
+        &store,
+        key("first", "main"),
+        vec![record(
+            2,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn".into(),
+                request_id: REQUEST.into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        )],
+    )
+    .await
+    .unwrap();
 
     let ids: Vec<i64> = connection
-        .prepare("SELECT id FROM timeline_text WHERE session_id = 'first' ORDER BY id")
+        .prepare("SELECT id FROM timeline_text WHERE session_id = 'first' AND first_sequence = 1 ORDER BY id")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -687,7 +711,7 @@ async fn a_streaming_first_insert_runs_no_delete_on_the_text_index() {
     assert_eq!(
         ids,
         vec![next, next + 1],
-        "the delta's two documents take the ids the sentinels were placed on"
+        "the closed output's two documents take the ids the sentinels were placed on"
     );
     for (term, rowid) in [("sentineldata", next), ("sentineldelta", next + 1)] {
         let found = text_matches(&connection, term);
@@ -697,7 +721,7 @@ async fn a_streaming_first_insert_runs_no_delete_on_the_text_index() {
         );
     }
     let written = text_matches(&connection, "streamed");
-    assert_eq!(written, 2, "the delta's own words are indexed twice");
+    assert_eq!(written, 2, "the closed output's words are indexed twice");
     store.close().await.unwrap();
     db.close().await.unwrap();
 }
@@ -714,6 +738,18 @@ async fn an_overwrite_or_a_row_delete_leaves_no_ghost_text_candidate() {
         .create_session("ghost", &SessionConfig::default())
         .await
         .unwrap();
+    let close = |sequence: u64, request: &str| {
+        record(
+            sequence,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn".into(),
+                request_id: request.into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        )
+    };
     append(
         &store,
         key("ghost", "main"),
@@ -724,7 +760,9 @@ async fn an_overwrite_or_a_row_delete_leaves_no_ghost_text_candidate() {
                 &format!("ghostword {}", "a".repeat(400)),
                 1_000,
             ),
-            delta(2, "request-new", "keepword beta", 1_010),
+            close(2, "request-old"),
+            delta(3, "request-new", "keepword beta", 1_010),
+            close(4, "request-new"),
         ],
     )
     .await
@@ -757,14 +795,14 @@ async fn an_overwrite_or_a_row_delete_leaves_no_ghost_text_candidate() {
 
     let id: i64 = connection
         .query_row(
-            "SELECT id FROM timeline_text WHERE session_id = 'ghost' AND sequence = 2 AND property = 'data'",
+            "SELECT id FROM timeline_text WHERE session_id = 'ghost' AND first_sequence = 3 AND property = 0",
             [],
             |row| row.get(0),
         )
         .unwrap();
     connection
         .execute(
-            "DELETE FROM timeline_text WHERE session_id = 'ghost' AND sequence = 2 AND property = 'data'",
+            "DELETE FROM timeline_text WHERE session_id = 'ghost' AND first_sequence = 3 AND property = 0",
             [],
         )
         .unwrap();

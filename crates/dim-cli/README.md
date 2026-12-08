@@ -247,14 +247,24 @@ failed export removes the file it created. See the
 Use `dimcode daemon vacuum [--database PATH]` after `dimcode daemon stop` to
 reclaim space in the native store. It runs the App
 Server binary (the sibling or `--server PATH`) with `--vacuum`, takes the store's
-maintenance lock and checks the current format. It removes unreachable `node` and
-`message` content rows, then rewrites the database with SQLite `VACUUM`, reporting
+maintenance lock and checks the current format. It removes unreachable candidate
+content rows (`node`, `message`, `tools`, `system`, `capability-snapshot`,
+`response-output`), then rewrites the database with SQLite `VACUUM`, reporting
 the removed rows and their body bytes alongside the size before and after. If any
 Session references missing content, it refuses before deleting any rows. It also
 refuses while a daemon owns the database, never creates a database or upgrades
 one, and needs free disk space
 about the store's size. The database path follows `dimcode export`. See the
 [storage format](../../docs/design/appserver/native-storage-format.md#sqlite-运行参数与空间回收).
+
+Use `dimcode daemon migrate [--database PATH]` after `dimcode daemon stop` to
+migrate an offline pre-v62 native store (formats v13–v61) to the current format.
+It runs the App Server binary with `--migrate`, takes the store's maintenance
+lock, writes and verifies a staged v62 database, saves a backup beside the
+database (`<database>.v<from>.bak`, plus `-wal` if present), and atomically
+replaces the original. If the database is already at the current format, it
+succeeds without creating a backup. While a daemon owns the database, it refuses
+without modifying the store.
 
 At the idle interactive prompt:
 

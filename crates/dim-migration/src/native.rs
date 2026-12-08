@@ -57,6 +57,13 @@ impl Native {
                 .await?;
         }
         let path = home.join(directory).join("dimcode.sqlite");
+        if path.is_file() {
+            dim_app_server::storage::migrate_store(path.clone()).map_err(|error| {
+                Error::Target(format!(
+                    "Cannot migrate native target store: {error}; target preserved"
+                ))
+            })?;
+        }
         let storage = SqliteStorage::open(path.clone()).map_err(|error| {
             Error::Target(format!(
                 "Cannot open native target store: {error}; target preserved"
@@ -602,37 +609,8 @@ impl Native {
         )
         .map_err(failure)?;
         for record in events {
-            let event = record.event;
-            let batch_end = record.batch_end;
-            let wire = json!({"event":event,"refs":null,"trace":null,"batch_end":batch_end});
-            let body = match &event.kind {
-                EventKind::Text(data) | EventKind::Thinking(data) => {
-                    let mut wire = wire;
-                    let fields = wire["event"]["data"].as_object_mut().unwrap();
-                    fields.remove("turn_id");
-                    fields.remove("request_id");
-                    json!({"encoding":"output","turn_id":data.turn_id,"request_id":data.request_id,"started_at":event.create_at,"records":[wire]})
-                }
-                _ => json!({"encoding":"event","record":wire}),
-            };
-            let (render, state) = event.kind.context_flags();
-            tx.execute(
-                "INSERT INTO timeline_events VALUES (?1,'main',?2,?2,?3,?4,?5,?6,?7)",
-                params![
-                    session,
-                    i64::try_from(event.sequence).map_err(failure)?,
-                    event.kind.key(),
-                    body.to_string(),
-                    if matches!(event.kind, EventKind::Text(_) | EventKind::Thinking(_)) {
-                        None
-                    } else {
-                        Some(event.id.clone())
-                    },
-                    i64::from(render),
-                    i64::from(state),
-                ],
-            )
-            .map_err(failure)?;
+            dim_app_server::storage::insert_imported_event(&tx, &session, ROOT_BRANCH_ID, &record)
+                .map_err(failure)?;
         }
         dim_app_server::storage::initialize_session_catalog(&tx, &session).map_err(failure)?;
         dim_app_server::storage::initialize_session_text_index(&tx, &session).map_err(failure)?;
