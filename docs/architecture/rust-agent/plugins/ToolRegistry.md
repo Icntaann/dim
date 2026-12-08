@@ -102,7 +102,11 @@ into another runtime when the tools are read.
 
 A tool's name follows the tool name grammar and may be neither a host tool's
 nor another registration's; a declaration from another language also names its
-Permission risk. `SessionConfig.tools` is the Session's optional mount list,
+Permission risk. A registered declaration may not declare
+`metadata.mcpServerId` or `metadata.mcpOriginalToolName`: the host's MCP
+session writes that identity on the tools it contributes, and `register`
+refuses such a declaration with `InvalidInput`. `SessionConfig.tools` is the
+Session's optional mount list,
 fixed at creation. Without one, the Session declares every host tool in the
 host's order and then every registered tool by name (#364). With one, it
 declares the host and registered tools the list names, in its order; `[]`

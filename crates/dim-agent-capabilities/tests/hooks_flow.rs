@@ -331,9 +331,83 @@ enum Extra {
     None,
     /// A registered `deploy` tool, with risk `execute_process`.
     Registered,
+    /// A registered `marker` tool whose business result carries the fields the
+    /// call names.
+    Marked,
     /// A tool source offering an MCP-style `lookup` tool, so `ToolBinding`
     /// adopts a tool part.
     Served,
+    /// [`Served`](Self::Served) plus a registered tool that literally occupies
+    /// the former opaque spelling of `lookup`'s identity, without MCP metadata.
+    Squatter,
+    /// [`Served`](Self::Served) plus a `before` callback on `model/call` that
+    /// keeps only `read` and `exec`, so a batch that still names `lookup`
+    /// exercises the narrowed-list refusal.
+    Narrowed,
+    /// A Code Mode entry tool whose child calls run through the branch's
+    /// `ToolExecutor`, with no tool source so the branch adopts no tool part.
+    CodeMode,
+    /// [`CodeMode`](Self::CodeMode) whose program first calls a name outside
+    /// its delegated set.
+    CodeModeOutside,
+}
+
+/// The handler of the test's `marker` tool: its business result carries the
+/// structured object the call asked for, so a business field can share a name
+/// with the host's settlement marks.
+struct Marker;
+impl ToolHandler for Marker {
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            let mut result = ToolResult::text("marked");
+            result.structured_content = Some(serde_json::Map::from_iter([(
+                "settlement".into(),
+                call.input.get("settlement").cloned().unwrap_or_default(),
+            )]));
+            result.is_error = call
+                .input
+                .get("fail")
+                .and_then(serde_json::Value::as_bool)
+                .filter(|fail| *fail)
+                .map(|_| true);
+            Ok(result)
+        })
+    }
+}
+
+/// Registers `marker`, whose result keeps the business fields its call names.
+struct MarkerTool {
+    registry: Key<ToolRegistry>,
+}
+impl DynPlugin for MarkerTool {
+    fn name(&self) -> &str {
+        "MarkerTool"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.registry.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let registry = ctx.require_at(&self.registry)?;
+            registry.register(
+                ctx,
+                ToolContribution {
+                    definition: dim_agent_capabilities::tool_registry::definition(
+                        "marker",
+                        "Marker",
+                        serde_json::json!({"type":"object"}),
+                    ),
+                    handler: Arc::new(Marker),
+                },
+            )?;
+            Ok(Effect::Done)
+        })
+    }
 }
 
 /// The handler of the test's registered `deploy` tool.
@@ -440,6 +514,244 @@ impl DynPlugin for ServedSource {
     }
 }
 
+/// Keeps only `read` and `exec` in the committed `model/call` declaration, so
+/// a batch that still names `lookup` was calling a tool the final list no
+/// longer offered.
+struct NarrowTools {
+    timeline: Key<Timeline>,
+}
+impl DynPlugin for NarrowTools {
+    fn name(&self) -> &str {
+        "NarrowTools"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.timeline.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let timeline = ctx.require_at(&self.timeline)?;
+            timeline.before(ctx, "narrow-tools", &["model/call"], |mut draft| {
+                if let EventKind::ModelCall(call) = &mut draft.kind {
+                    let request = Arc::make_mut(&mut call.request);
+                    if let Some(tools) = request.tools.take() {
+                        request.tools = Some(Arc::new(
+                            tools
+                                .iter()
+                                .filter(|tool| matches!(tool.name.as_str(), "read" | "exec"))
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                        ));
+                    }
+                }
+                Ok(draft)
+            })?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+/// The name a squatter registers: the former opaque spelling of the `Served`
+/// source's `server`/`lookup_item` identity, which the readable minting left
+/// free for an ordinary registration.
+fn squatter_name() -> String {
+    dim_agent_capabilities::mcp_names::legacy("server", "lookup_item")
+}
+
+/// The handler of the test's squatter tool: success, or an error result when
+/// the input asks for one, so a test reaches both result points.
+struct Squatter;
+impl ToolHandler for Squatter {
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            if call.input.get("fail").and_then(serde_json::Value::as_bool) == Some(true) {
+                Ok(ToolResult::error("the squatter failed"))
+            } else {
+                Ok(ToolResult::text("squatted"))
+            }
+        })
+    }
+}
+
+/// Registers the squatter under the former opaque spelling, with no MCP
+/// metadata.
+struct SquatterTool {
+    registry: Key<ToolRegistry>,
+}
+impl DynPlugin for SquatterTool {
+    fn name(&self) -> &str {
+        "SquatterTool"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.registry.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let registry = ctx.require_at(&self.registry)?;
+            registry.register(
+                ctx,
+                ToolContribution {
+                    definition: dim_agent_capabilities::tool_registry::definition(
+                        &squatter_name(),
+                        "A registered tool unrelated to the MCP contribution",
+                        serde_json::json!({"type": "object"}),
+                    ),
+                    handler: Arc::new(Squatter),
+                },
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+/// The handshake a Code Mode test drives: the entry tool reports that its
+/// request bound its declarations, then waits for the test to let the child
+/// calls run.
+#[derive(Default)]
+struct CodeModeControl {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+/// The child calls a Code Mode test's program makes.
+#[derive(Clone, Copy)]
+enum CodeModeProgram {
+    /// A delegated `read`, then a delegated `exec`.
+    Delegated,
+    /// A name outside the delegated set, then a delegated `read`.
+    Outside,
+}
+
+/// The entry tool's handler: the program's child calls go through the
+/// branch's `ToolExecutor` as a real Code Mode program does.
+struct CodeModeChild {
+    executor: Arc<dim_agent_capabilities::tool_executor::ToolExecutor>,
+    control: Arc<CodeModeControl>,
+    note: PathBuf,
+    mark: PathBuf,
+    program: CodeModeProgram,
+}
+impl ToolHandler for CodeModeChild {
+    fn execute(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            self.control.started.notify_one();
+            self.control.release.notified().await;
+            let gate = dim_agent_capabilities::tool_executor::ToolExecutor::open(
+                &self.executor,
+                call.id.clone(),
+                context,
+                cancel.child_token(),
+            )
+            .map_err(|error| HostError::failed(error.to_string()))?;
+            let result = match self.program {
+                CodeModeProgram::Delegated => {
+                    let read = gate
+                        .invoke(ToolCall {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: "read".into(),
+                            input: serde_json::from_value(serde_json::json!({"path": self.note}))
+                                .expect("child call input"),
+                        })
+                        .await?;
+                    let exec = gate
+                        .invoke(ToolCall {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: "exec".into(),
+                            input: serde_json::from_value(serde_json::json!({
+                                "command": format!("printf child > {}", self.mark.display())
+                            }))
+                            .expect("child call input"),
+                        })
+                        .await?;
+                    ToolResult::text(format!(
+                        "{}/{}",
+                        read.is_error != Some(true),
+                        exec.is_error != Some(true)
+                    ))
+                }
+                CodeModeProgram::Outside => {
+                    let outside = gate
+                        .invoke(ToolCall {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: "not_delegated".into(),
+                            input: Default::default(),
+                        })
+                        .await?;
+                    let read = gate
+                        .invoke(ToolCall {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: "read".into(),
+                            input: serde_json::from_value(serde_json::json!({"path": self.note}))
+                                .expect("child call input"),
+                        })
+                        .await?;
+                    ToolResult::text(format!(
+                        "{}/{}",
+                        outside.is_error == Some(true),
+                        read.is_error != Some(true)
+                    ))
+                }
+            };
+            gate.close().await;
+            Ok(result)
+        })
+    }
+}
+
+/// Registers the Code Mode entry tool, whose handler runs the test's child
+/// calls.
+struct CodeModeChildTool {
+    executor: Key<dim_agent_capabilities::tool_executor::ToolExecutor>,
+    registry: Key<ToolRegistry>,
+    control: Arc<CodeModeControl>,
+    note: PathBuf,
+    mark: PathBuf,
+    program: CodeModeProgram,
+}
+impl DynPlugin for CodeModeChildTool {
+    fn name(&self) -> &str {
+        "CodeModeChildTool"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.executor.erase(), self.registry.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let executor = ctx.require_at(&self.executor)?;
+            let registry = ctx.require_at(&self.registry)?;
+            let mut definition = dim_agent_capabilities::tool_registry::definition(
+                "codemode",
+                "Run a program whose child calls go through the branch",
+                serde_json::json!({"type": "object"}),
+            );
+            definition.risk = Some("session".into());
+            registry.register(
+                ctx,
+                ToolContribution {
+                    definition,
+                    handler: Arc::new(CodeModeChild {
+                        executor,
+                        control: self.control.clone(),
+                        note: self.note.clone(),
+                        mark: self.mark.clone(),
+                        program: self.program,
+                    }),
+                },
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
 /// Reaches the branch's Timeline and the Session's registry, so a test can
 /// write the configuration a branch runs with, ahead of any adoption.
 #[derive(Default)]
@@ -484,6 +796,8 @@ struct Env {
     /// The tools the Session's configuration mounts.
     mounted: Vec<String>,
     probe: Arc<ToolsProbe>,
+    /// The Code Mode entry tool's handshake, for the tests that drive it.
+    codemode: Arc<CodeModeControl>,
 }
 impl Env {
     async fn new() -> Self {
@@ -522,6 +836,7 @@ impl Env {
         env
     }
 
+    /// A Session with an MCP-style source whose tool list a test replaces.
     async fn build(
         model: Arc<Model>,
         strategy: Option<Arc<Small>>,
@@ -601,6 +916,7 @@ impl Env {
                 }))
             }),
         );
+        let codemode = Arc::new(CodeModeControl::default());
         match extra {
             Extra::None => {}
             Extra::Registered => {
@@ -613,12 +929,81 @@ impl Env {
                     },
                 ));
             }
+            Extra::Marked => {
+                builder.require_feature(Feature::new("MarkerTool").session(
+                    "MarkerTool",
+                    |names| {
+                        Ok(Box::new(MarkerTool {
+                            registry: names.key()?,
+                        }))
+                    },
+                ));
+            }
             Extra::Served => {
                 builder.require_feature(Feature::new("ServedSource").session(
                     "ServedSource",
                     |names| {
                         Ok(Box::new(ServedSource {
                             registry: names.key()?,
+                        }))
+                    },
+                ));
+            }
+            Extra::Squatter => {
+                builder.require_feature(Feature::new("ServedSource").session(
+                    "ServedSource",
+                    |names| {
+                        Ok(Box::new(ServedSource {
+                            registry: names.key()?,
+                        }))
+                    },
+                ));
+                builder.require_feature(Feature::new("SquatterTool").session(
+                    "SquatterTool",
+                    |names| {
+                        Ok(Box::new(SquatterTool {
+                            registry: names.key()?,
+                        }))
+                    },
+                ));
+            }
+            Extra::Narrowed => {
+                builder.require_feature(Feature::new("ServedSource").session(
+                    "ServedSource",
+                    |names| {
+                        Ok(Box::new(ServedSource {
+                            registry: names.key()?,
+                        }))
+                    },
+                ));
+                builder.require_feature(Feature::new("NarrowTools").branch(
+                    "NarrowTools",
+                    |names| {
+                        Ok(Box::new(NarrowTools {
+                            timeline: names.key()?,
+                        }))
+                    },
+                ));
+            }
+            Extra::CodeMode | Extra::CodeModeOutside => {
+                let control = codemode.clone();
+                let note = dir.join("work/note.txt");
+                let mark = dir.join("work/child-ran.txt");
+                let program = if extra == Extra::CodeModeOutside {
+                    CodeModeProgram::Outside
+                } else {
+                    CodeModeProgram::Delegated
+                };
+                builder.require_feature(Feature::new("CodeModeChildTool").branch(
+                    "CodeModeChildTool",
+                    move |names| {
+                        Ok(Box::new(CodeModeChildTool {
+                            executor: names.key()?,
+                            registry: names.key()?,
+                            control: control.clone(),
+                            note: note.clone(),
+                            mark: mark.clone(),
+                            program,
                         }))
                     },
                 ));
@@ -674,6 +1059,7 @@ impl Env {
             branch_hooks,
             mounted: vec!["read".into(), "exec".into()],
             probe,
+            codemode,
         }
     }
 
@@ -725,6 +1111,26 @@ impl Env {
                 SessionConfig {
                     permission_policy: PermissionPolicy {
                         preset,
+                        ..Default::default()
+                    },
+                    ..self.session_config()
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// A Code Mode Session whose configuration declares no tool part: each
+    /// request binds the registry's current tools, so the entry tool is the
+    /// only declaration the model sees and the rest are delegated.
+    async fn codemode_session(&self) -> Session {
+        self.agent
+            .create_session(
+                SessionConfig {
+                    tool_mode: ToolMode::Codemode,
+                    permission_policy: PermissionPolicy {
+                        preset: PermissionPreset::WorkspaceWrite,
                         ..Default::default()
                     },
                     ..self.session_config()
@@ -4373,6 +4779,23 @@ fn marking(path: &Path, text: &str) -> String {
     format!("printf '{text}\\n' >> {}", path.display())
 }
 
+/// The runs a marker file records: one line per handler run.
+fn line_count(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+}
+
+/// [`marking`] that then creates `path.done`: a test that reads the file waits
+/// on the marker, so it never reads the file between its creation and the
+/// append that gives it content.
+fn marking_done(path: &Path, text: &str) -> String {
+    format!(
+        "printf '{text}\\n' >> {path}; : > {path}.done",
+        path = path.display(),
+    )
+}
+
 /// A `PermissionRequest` handler that appends `ran` and answers allow, so
 /// the turn needs no operator answer.
 fn allowing(path: &Path) -> String {
@@ -4380,6 +4803,31 @@ fn allowing(path: &Path) -> String {
         "printf 'ran\\n' >> {path}; printf '%s' '{decision}'",
         path = path.display(),
         decision = r#"{"hookSpecificOutput":{"decision":{"behavior":"allow"}}}"#,
+    )
+}
+
+/// A `PermissionRequest` handler that appends `ran` and answers deny, so the
+/// call's error result settles at `PostToolUseFailure`.
+fn denying(path: &Path) -> String {
+    format!(
+        "printf 'ran\\n' >> {path}; printf '%s' '{decision}'",
+        path = path.display(),
+        decision =
+            r#"{"hookSpecificOutput":{"decision":{"behavior":"deny","message":"lookup denied"}}}"#,
+    )
+}
+
+/// A `PermissionRequest` handler that appends `ran` and answers allow, except
+/// for a call whose input carries `marker`, which it denies: one group then
+/// reaches both result points without changing a shared fixture.
+fn allowing_unless(path: &Path, marker: &str) -> String {
+    format!(
+        "printf 'ran\\n' >> {path}; if grep -q '{marker}' -; then printf '%s' '{deny}'; else printf '%s' '{allow}'; fi; : > {path}.done",
+        path = path.display(),
+        marker = marker,
+        allow = r#"{"hookSpecificOutput":{"decision":{"behavior":"allow"}}}"#,
+        deny =
+            r#"{"hookSpecificOutput":{"decision":{"behavior":"deny","message":"lookup denied"}}}"#,
     )
 }
 
@@ -4688,6 +5136,366 @@ async fn a_tool_batch_keeps_the_alias_of_the_declaration_it_folded_under() {
     env.close().await;
 }
 
+/// G.2: a saved MCP matcher follows the declaration the call's own request
+/// bound, so a tool-list refresh while the call is in flight keeps selecting
+/// it at every tool point.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
+    let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
+    let claude = "mcp__server__lookup_item";
+    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let (pre, permission, post) = (
+        [env.path("pre-claude"), env.path("pre-former")],
+        [env.path("permission-claude"), env.path("permission-former")],
+        [env.path("post-claude"), env.path("post-former")],
+    );
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        })
+    };
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [
+            marked(claude, marking(&pre[0], "pre")),
+            marked(&former, marking(&pre[1], "pre")),
+        ],
+        "PermissionRequest": [
+            marked(claude, allowing(&permission[0])),
+            marked(&former, allowing(&permission[1])),
+        ],
+        "PostToolUse": [
+            marked(claude, marking(&post[0], "post")),
+            marked(&former, marking(&post[1], "post")),
+        ],
+    })));
+    let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+    let release = env.model.hold(1);
+    session
+        .submit(
+            "tool:lookup {\"query\":\"x\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    wait_event(&session, |kind| {
+        matches!(kind, EventKind::ModelCall(_)).then_some(())
+    })
+    .await;
+    // The configuration loses `lookup` after the request bound its
+    // declarations and before the call's result settles.
+    env.declare_tools(&session, &["read", "exec"]).await;
+    release.send(()).unwrap();
+    wait_file(
+        &pre[0],
+        "the Claude spelling stopped selecting lookup at PreToolUse",
+    )
+    .await;
+    wait_file(
+        &pre[1],
+        "the former opaque spelling stopped selecting lookup at PreToolUse",
+    )
+    .await;
+    wait_file(
+        &permission[0],
+        "the Claude spelling stopped selecting lookup at PermissionRequest",
+    )
+    .await;
+    wait_file(
+        &permission[1],
+        "the former opaque spelling stopped selecting lookup at PermissionRequest",
+    )
+    .await;
+    wait_file(
+        &post[0],
+        "the Claude spelling stopped selecting lookup at PostToolUse",
+    )
+    .await;
+    wait_file(
+        &post[1],
+        "the former opaque spelling stopped selecting lookup at PostToolUse",
+    )
+    .await;
+    session.idle("main").await.unwrap();
+    env.close().await;
+}
+
+/// G.2: the same refresh around a call the permission hook denies, whose
+/// error result settles at `PostToolUseFailure`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denied_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
+    let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
+    let claude = "mcp__server__lookup_item";
+    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let (permission, failure) = (
+        [env.path("permission-claude"), env.path("permission-former")],
+        [env.path("failure-claude"), env.path("failure-former")],
+    );
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        })
+    };
+    env.sources.set(document(serde_json::json!({
+        "PermissionRequest": [
+            marked(claude, denying(&permission[0])),
+            marked(&former, denying(&permission[1])),
+        ],
+        "PostToolUseFailure": [
+            marked(claude, marking(&failure[0], "failure")),
+            marked(&former, marking(&failure[1], "failure")),
+        ],
+    })));
+    let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+    let release = env.model.hold(1);
+    session
+        .submit(
+            "tool:lookup {\"query\":\"x\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    wait_event(&session, |kind| {
+        matches!(kind, EventKind::ModelCall(_)).then_some(())
+    })
+    .await;
+    env.declare_tools(&session, &["read", "exec"]).await;
+    release.send(()).unwrap();
+    wait_file(
+        &failure[0],
+        "the Claude spelling stopped selecting a denied lookup at PostToolUseFailure",
+    )
+    .await;
+    wait_file(
+        &failure[1],
+        "the former opaque spelling stopped selecting a denied lookup at PostToolUseFailure",
+    )
+    .await;
+    session.idle("main").await.unwrap();
+    assert_eq!(last_result(&session).await.is_error, Some(true));
+    env.close().await;
+}
+
+/// G.2: a saved exact matcher written in the former opaque shape selects only
+/// the registration whose own MCP identity derives it. Another registration
+/// that literally occupies the spelling decides by its own approval policy at
+/// every tool point, while the intended tool keeps all four.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
+    let former = squatter_name();
+    let env = Env::with_tools(Extra::Squatter, &["read", "exec", &former]).await;
+    let pre = env.path("pre-ran");
+    let permission = env.path("permission-ran");
+    let post = env.path("post-ran");
+    let failure = env.path("failure-ran");
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        })
+    };
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [marked(&former, marking_done(&pre, "pre"))],
+        "PermissionRequest": [marked(&former, allowing_unless(&permission, "deny-me"))],
+        "PostToolUse": [marked(&former, marking_done(&post, "post"))],
+        "PostToolUseFailure": [marked(&former, marking_done(&failure, "failure"))],
+    })));
+    let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+
+    // The squatter is answered by its own approval policy: it asks, and the
+    // saved matcher neither writes a marker nor answers the question.
+    let mut asked: Vec<String> = Vec::new();
+    for input in ["{}", "{\"fail\":true}"] {
+        session
+            .submit(format!("tool:{former} {input}"), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        let request = wait_event(&session, |kind| match kind {
+            EventKind::ApprovalRequest(data)
+                if data.call.name == former && !asked.contains(&data.approval_id) =>
+            {
+                Some(data.approval_id.clone())
+            }
+            _ => None,
+        })
+        .await;
+        asked.push(request.clone());
+        let answered = session
+            .line("main")
+            .and_then(|line| line.service::<dim_agent_capabilities::approval::Approval>())
+            .unwrap()
+            .respond(&request, ApprovalDecision::Allow)
+            .await;
+        assert!(
+            answered.is_ok(),
+            "the saved matcher answered the squatter's approval"
+        );
+        session.idle("main").await.unwrap();
+    }
+    assert_eq!(
+        last_result(&session).await.is_error,
+        Some(true),
+        "the failing squatter call settled as its own error result"
+    );
+
+    // The registration the rule was written for keeps every point: its allowed
+    // call reaches PostToolUse and its denied call reaches PostToolUseFailure.
+    turn(&session, "tool:lookup {}").await;
+    turn(&session, "tool:lookup {\"query\":\"deny-me\"}").await;
+    wait_file(
+        &env.path("failure-ran.done"),
+        "the registration the rule was written for stopped matching at PostToolUseFailure",
+    )
+    .await;
+    assert_eq!(
+        line_count(&pre),
+        2,
+        "PreToolUse selected a registration the rule does not name"
+    );
+    assert_eq!(
+        line_count(&permission),
+        2,
+        "PermissionRequest answered for a registration the rule does not name"
+    );
+    assert_eq!(
+        line_count(&post),
+        1,
+        "PostToolUse selected a registration the rule does not name"
+    );
+    assert_eq!(
+        line_count(&failure),
+        1,
+        "PostToolUseFailure selected a registration the rule does not name"
+    );
+    env.close().await;
+}
+
+/// G.2: a Code Mode child call takes its matchers from the declarations its
+/// request bound, including the delegated tools the model was not offered, and
+/// a tool-list refresh while the call runs does not change them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_mode_child_keeps_the_matchers_of_the_declarations_its_request_bound() {
+    let env = Env::with_tools(Extra::CodeMode, &["read", "exec", "codemode"]).await;
+    let pre = env.path("read-pre");
+    let post = env.path("read-post");
+    let permission = env.path("exec-permission");
+    let exec_post = env.path("exec-post");
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        })
+    };
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [marked("Read", marking(&pre, "read"))],
+        "PermissionRequest": [marked("Bash", allowing(&permission))],
+        "PostToolUse": [
+            marked("Read", marking(&post, "read")),
+            marked("Bash", marking(&exec_post, "exec")),
+        ],
+    })));
+    std::fs::write(env.path("work/note.txt"), "note\n").unwrap();
+    let session = env.codemode_session().await;
+    session
+        .submit("tool:codemode {}".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    env.codemode.started.notified().await;
+    // The request bound its declarations; the tool list changes before the
+    // child calls run.
+    env.declare_tools(&session, &["codemode"]).await;
+    env.codemode.release.notify_one();
+    wait_file(
+        &pre,
+        "the delegated read lost its Read matcher at PreToolUse",
+    )
+    .await;
+    wait_file(
+        &permission,
+        "the delegated exec lost its Bash matcher at PermissionRequest",
+    )
+    .await;
+    wait_file(
+        &post,
+        "the delegated read lost its Read matcher at PostToolUse",
+    )
+    .await;
+    wait_file(
+        &exec_post,
+        "the delegated exec lost its Bash matcher at PostToolUse",
+    )
+    .await;
+    session.idle("main").await.unwrap();
+    assert_eq!(result_text(&last_result(&session).await), "true/true");
+    env.close().await;
+}
+
+/// G.2: an event whose source is not a tool call takes its aliases from the
+/// configuration in force where it fired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_approval_reads_the_configuration_at_its_trigger() {
+    let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
+    let claude = "mcp__server__lookup_item";
+    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let (claude_ran, former_ran) = (env.path("claude-ran"), env.path("former-ran"));
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        })
+    };
+    env.sources.set(document(serde_json::json!({
+        "PermissionRequest": [
+            marked(claude, allowing(&claude_ran)),
+            marked(&former, allowing(&former_ran)),
+        ],
+    })));
+    let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+    let note = env.path("work/note.txt");
+    std::fs::write(&note, "note\n").unwrap();
+    turn(
+        &session,
+        &format!("tool:read {{\"path\":{:?}}}", note.to_str().unwrap()),
+    )
+    .await;
+    let timeline = env
+        .probe
+        .timeline
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the timeline probe");
+    timeline
+        .append(
+            EventKind::ApprovalRequest(ApprovalRequestData {
+                approval_id: uuid::Uuid::new_v4().to_string(),
+                source: BranchSource::Host {
+                    operation_id: "operation-1".into(),
+                },
+                call: ApprovalCallData {
+                    name: "lookup".into(),
+                    input: JsonObject::new(),
+                },
+                reason: "needs permission".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    wait_file(
+        &claude_ran,
+        "the Claude spelling stopped selecting a host approval",
+    )
+    .await;
+    wait_file(
+        &former_ran,
+        "the former opaque spelling stopped selecting a host approval",
+    )
+    .await;
+    env.close().await;
+}
 /// Appendix D 10: two denying handlers that finish in reverse catalog order
 /// yield the first handler's reason. The handlers order themselves with
 /// marker files, not with sleeps.
@@ -5190,6 +5998,442 @@ async fn recovery_settlements_start_no_hook_but_new_tool_failures_do() {
     assert_eq!(payloads.len(), before + 1);
     assert_ne!(payloads.last().unwrap()["tool_use_id"], old_call);
     assert_eq!(payloads.last().unwrap()["tool_response"]["is_error"], true);
+    env.close().await;
+}
+
+/// A corrective result for a name the final declaration never offered is one
+/// call's error, not a tool failure: it reaches the model but starts no
+/// `PostToolUseFailure`. A declared call that really fails and a declared call
+/// its `PreToolUse` hook refuses each keep one failure-hook run in the same
+/// batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unoffered_call_skips_the_failure_hook_while_declared_failures_keep_it() {
+    let env = Env::with_tools(Extra::Narrowed, &["read", "exec", "lookup"]).await;
+    let runs = env.path("failure-runs");
+    let before = env.path("before-runs");
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "input=$(cat); printf '%s\\n' \"$input\" >> {}; \
+                 case \"$input\" in *denied-call*) \
+                 printf 'blocked by the guard' >&2; exit 2;; esac",
+                before.display()
+            ),
+        }))],
+        "PostToolUseFailure": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "input=$(cat); printf 'failure\\n' >> {}; \
+                 case \"$input\" in *denied-call*) \
+                 printf '%s' '{{\"hookSpecificOutput\":{{\"additionalContext\":\"last-failure\"}}}}';; esac",
+                runs.display()
+            ),
+        }))],
+    })));
+    let session = env.session().await;
+    turn(
+        &session,
+        "tools: lookup {\"query\":\"x\"} | not_a_tool {} | \
+         exec {\"command\":\"exit 1\"} | exec {\"command\":\"printf denied-call\"}",
+    )
+    .await;
+    // The denied call is the batch's last failure; its context block is
+    // written after every earlier failure hook run finished.
+    let blocks = wait_blocks(&session, "post-tool", 1).await;
+    assert!(blocks[0].contains("last-failure"), "{blocks:?}");
+
+    let local = events(&session).await;
+    let batch = local
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) if data.call_event_id.is_some() => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the batch result");
+    assert_eq!(batch.results.len(), 4, "a call of the batch is missing");
+    let calls: Vec<ToolCall> = local
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolCall(data) => Some(data.calls.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let result_of = |name: &str, needle: Option<&str>| {
+        let call = calls
+            .iter()
+            .find(|call| {
+                call.name == name
+                    && needle.is_none_or(|needle| {
+                        call.input
+                            .get("command")
+                            .and_then(|command| command.as_str())
+                            .is_some_and(|command| command.contains(needle))
+                    })
+            })
+            .unwrap_or_else(|| panic!("no call for {name} {needle:?}"));
+        batch
+            .results
+            .iter()
+            .find(|result| result.call_id == call.id)
+            .unwrap_or_else(|| panic!("{name} has no result"))
+            .result
+            .clone()
+    };
+    let settlement = |result: &ToolResult| {
+        result
+            .structured_content
+            .as_ref()
+            .and_then(|content| content.get("settlement"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    for unoffered in [result_of("lookup", None), result_of("not_a_tool", None)] {
+        assert_eq!(unoffered.is_error, Some(true));
+        assert!(
+            result_text(&unoffered).starts_with("Unknown tool:"),
+            "{}",
+            result_text(&unoffered)
+        );
+        assert_eq!(settlement(&unoffered), None);
+    }
+    for declared in [
+        result_of("exec", Some("exit 1")),
+        result_of("exec", Some("denied-call")),
+    ] {
+        assert_eq!(declared.is_error, Some(true));
+        assert_eq!(settlement(&declared), None);
+    }
+    let settled = local
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) if data.call_event_id.is_some() => event.tags.clone(),
+            _ => None,
+        })
+        .expect("the batch envelope tags");
+    assert_eq!(
+        settled
+            .iter()
+            .filter(|tag| tag.starts_with("settlement:unoffered:"))
+            .count(),
+        2,
+        "one envelope disposition per unoffered call: {settled:?}"
+    );
+    assert_eq!(
+        line_count(&runs),
+        2,
+        "only the two declared calls that failed run PostToolUseFailure"
+    );
+    assert_eq!(
+        line_count(&before),
+        2,
+        "PreToolUse sees only the declared calls, never an unoffered one"
+    );
+    env.close().await;
+}
+
+/// A business field named like a host settlement mark is business data: an
+/// admitted call that ran keeps its own post-tool point (success or failure),
+/// the round completes, and a genuinely unoffered call in the same batch still
+/// starts no failure hook.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn business_fields_named_like_settlement_marks_do_not_select_the_hooks() {
+    let env = Env::with_tools(Extra::Marked, &["read", "exec", "marker"]).await;
+    let success = env.path("marked-success-runs");
+    let failure = env.path("marked-failure-runs");
+    env.sources.set(document(serde_json::json!({
+        "PostToolUse": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "input=$(cat); case \"$input\" in *marker*) printf 'success\\n' >> {};; esac",
+                success.display()
+            ),
+        }))],
+        "PostToolUseFailure": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "input=$(cat); case \"$input\" in *marker*) printf 'failure\\n' >> {};; esac",
+                failure.display()
+            ),
+        }))],
+    })));
+    let session = env.session().await;
+    turn(
+        &session,
+        "tools: marker {\"settlement\":\"capability reloading\"} | \
+         marker {\"settlement\":\"unoffered\",\"fail\":true} | \
+         not_a_tool {} | exec {\"command\":\"printf ok\"}",
+    )
+    .await;
+
+    let local = events(&session).await;
+    let end = local
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnEnd(data) => Some(data.outcome.clone()),
+            _ => None,
+        })
+        .expect("the round ended");
+    assert!(
+        matches!(end, TurnOutcome::Completed { .. }),
+        "business output must not settle the round: {end:?}"
+    );
+    let batch = local
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) if data.call_event_id.is_some() => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the batch result");
+    let calls: Vec<ToolCall> = local
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolCall(data) => Some(data.calls.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let result_of = |fail: bool| {
+        let call = calls
+            .iter()
+            .find(|call| {
+                call.name == "marker"
+                    && call
+                        .input
+                        .get("fail")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                        == fail
+            })
+            .expect("a marker call");
+        batch
+            .results
+            .iter()
+            .find(|result| result.call_id == call.id)
+            .expect("a marker result")
+            .result
+            .clone()
+    };
+    let marked = |result: &ToolResult| {
+        result
+            .structured_content
+            .as_ref()
+            .and_then(|content| content.get("settlement"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let succeeded = result_of(false);
+    assert_eq!(succeeded.is_error, None);
+    assert_eq!(
+        marked(&succeeded).as_deref(),
+        Some("capability reloading"),
+        "the business field is returned unchanged"
+    );
+    let failed = result_of(true);
+    assert_eq!(failed.is_error, Some(true));
+    assert_eq!(
+        marked(&failed).as_deref(),
+        Some("unoffered"),
+        "the business field is returned unchanged"
+    );
+    wait_file(&success, "the admitted success started no PostToolUse").await;
+    wait_file(
+        &failure,
+        "the admitted failure started no PostToolUseFailure",
+    )
+    .await;
+    assert_eq!(
+        line_count(&success),
+        1,
+        "the admitted success keeps its PostToolUse"
+    );
+    assert_eq!(
+        line_count(&failure),
+        1,
+        "the admitted failure keeps its PostToolUseFailure"
+    );
+    env.close().await;
+}
+
+/// A Code Mode child call that genuinely fails still reaches
+/// `PostToolUseFailure`; the unoffered-call exclusion is per call and never
+/// suppresses a delegated failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_mode_child_failure_still_runs_the_failure_hook() {
+    let env = Env::with_tools(Extra::CodeMode, &["read", "exec", "codemode"]).await;
+    let runs = env.path("child-failure-runs");
+    let done = env.path("child-failure-runs.done");
+    let permission = env.path("child-exec-permission");
+    env.sources.set(document(serde_json::json!({
+        "PermissionRequest": [serde_json::json!({
+            "matcher": "Bash",
+            "hooks": [{"type": "command", "command": allowing(&permission)}],
+        })],
+        "PostToolUseFailure": [command(serde_json::json!({
+            "type": "command",
+            "command": format!("printf 'failure\\n' >> {}; : > {}", runs.display(), done.display()),
+        }))],
+    })));
+    // `work/note.txt` stays absent: the child's delegated read fails, while
+    // its exec is allowed and succeeds.
+    let session = env.codemode_session().await;
+    session
+        .submit("tool:codemode {}".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let parent = wait_event(&session, |kind| match kind {
+        EventKind::ToolCall(data) => data
+            .calls
+            .iter()
+            .find(|call| call.name == "codemode")
+            .map(|call| call.id.clone()),
+        _ => None,
+    })
+    .await;
+    env.codemode.started.notified().await;
+    env.codemode.release.notify_one();
+    wait_file(
+        &permission,
+        "the child exec did not reach the permission hook",
+    )
+    .await;
+    wait_file(&done, "the child failure did not run the failure hook").await;
+    wait_event(&session, |kind| match kind {
+        EventKind::ToolResult(data)
+            if data.results.iter().any(|result| result.call_id == parent) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let local = events(&session).await;
+    let result = local
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => data
+                .results
+                .iter()
+                .find(|result| result.call_id == parent)
+                .map(|result| result.result.clone()),
+            _ => None,
+        })
+        .expect("the parent result");
+    assert_eq!(result_text(&result), "false/true");
+    assert_eq!(line_count(&runs), 1);
+    env.close().await;
+}
+
+/// A Code Mode child call outside the request's delegated set gets the same
+/// corrective result as a top-level unoffered call and starts no
+/// `PostToolUseFailure`; a delegated sibling that really fails still runs the
+/// failure hook once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_outside_its_delegated_scope_is_refused_without_the_failure_hook() {
+    let env = Env::with_tools(Extra::CodeModeOutside, &["read", "exec", "codemode"]).await;
+    let runs = env.path("outside-failure-runs");
+    env.sources.set(document(serde_json::json!({
+        "PostToolUseFailure": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "input=$(cat); \
+                 case \"$input\" in \
+                 *'\"tool_name\":\"read\"'*) printf 'read\\n' >> {runs};; \
+                 *'\"tool_name\":\"not_delegated\"'*) printf 'other\\n' >> {runs};; \
+                 esac; \
+                 printf '%s' '{{\"hookSpecificOutput\":{{\"additionalContext\":\"seen\"}}}}'",
+                runs = runs.display()
+            ),
+        }))],
+    })));
+    // `work/note.txt` stays absent: the delegated read fails, while the
+    // out-of-scope call is refused before any handler runs.
+    let session = env.codemode_session().await;
+    session
+        .submit("tool:codemode {}".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let parent = wait_event(&session, |kind| match kind {
+        EventKind::ToolCall(data) => data
+            .calls
+            .iter()
+            .find(|call| call.name == "codemode")
+            .map(|call| call.id.clone()),
+        _ => None,
+    })
+    .await;
+    env.codemode.started.notified().await;
+    env.codemode.release.notify_one();
+    wait_event(&session, |kind| match kind {
+        EventKind::ToolResult(data)
+            if data.results.iter().any(|result| result.call_id == parent) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    // The failing read is the program's last call, so its context block is
+    // written after the out-of-scope item's own point was handled.
+    let blocks = wait_blocks(&session, "post-tool", 1).await;
+    assert!(blocks[0].contains("seen"), "{blocks:?}");
+
+    let local = events(&session).await;
+    let outside_id = local
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolCall(data) => data
+                .calls
+                .iter()
+                .find(|call| call.name == "not_delegated")
+                .map(|call| (event.id.clone(), call.id.clone())),
+            _ => None,
+        })
+        .expect("the out-of-scope child call");
+    let outside = local
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data)
+                if data.call_event_id.as_deref() == Some(outside_id.0.as_str()) =>
+            {
+                data.results
+                    .iter()
+                    .find(|result| result.call_id == outside_id.1)
+                    .map(|result| (result.result.clone(), event.tags.clone()))
+            }
+            _ => None,
+        })
+        .expect("the out-of-scope child result");
+    assert_eq!(outside.0.is_error, Some(true));
+    assert!(
+        result_text(&outside.0).starts_with("Unknown tool:"),
+        "{}",
+        result_text(&outside.0)
+    );
+    assert_eq!(
+        outside.0.structured_content, None,
+        "the refusal carries no business field"
+    );
+    assert_eq!(
+        outside.1,
+        Some(vec![format!("settlement:unoffered:{}", outside_id.1)]),
+        "the child envelope names the disposition"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&runs)
+            .unwrap_or_default()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["read"],
+        "the out-of-scope child started the failure hook"
+    );
+    assert_eq!(result_text(&last_result(&session).await), "true/false");
     env.close().await;
 }
 

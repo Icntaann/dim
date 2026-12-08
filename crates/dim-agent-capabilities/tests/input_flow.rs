@@ -1068,8 +1068,16 @@ async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
         matches!(error, AgentError::PublicationUnknown(_)),
         "storage failure reports unknown publication: {error:?}"
     );
+    // The storage fault is reported into the Session's fault registry, so the
+    // Session supervisor closes the Session. Assert that close directly: a
+    // host close may run after the Session is already removed from the Agent,
+    // and then there is no Session close error left for it to return.
     assert!(
-        host.close().await.is_err(),
-        "closing a host after a storage fault surfaces that fault"
+        session.close().await.is_err(),
+        "closing the Session after a storage fault surfaces that fault"
+    );
+    assert!(
+        host.close().await.is_ok(),
+        "a host whose faulted Session already closed shuts down cleanly"
     );
 }

@@ -505,19 +505,6 @@ async fn await_search_declared(session: &dim_agent_runtime::Session, present: bo
     }
 }
 
-/// The newest turn's outcome on the main branch.
-async fn last_turn_outcome(session: &dim_agent_runtime::Session) -> Option<String> {
-    chain_events(session, "main", ..)
-        .await
-        .unwrap()
-        .iter()
-        .rev()
-        .find_map(|event| match &event.kind {
-            EventKind::TurnEnd(data) => Some(format!("{:?}", data.outcome)),
-            _ => None,
-        })
-}
-
 /// Every committed tool result on the main branch, oldest first.
 async fn tool_results(session: &dim_agent_runtime::Session) -> Vec<ToolResult> {
     chain_events(session, "main", ..)
@@ -1649,7 +1636,8 @@ async fn web_settings_permission_cancellation_and_restore() {
     };
     let mut saved = None;
     for restoring in [false, true] {
-        let (server, _model_requests, _) = super::session_typescript::start(config.clone()).await;
+        let (server, mut model_requests, _) =
+            super::session_typescript::start(config.clone()).await;
         let mut client = Client::new_version(&server, false, 3).await;
         if !restoring {
             assert_ok(&client.rpc("provider.create", json!({"providerId":"018ec73f-0000-7000-8000-000000000011","displayName":"Fixture","connection":{"driverKind":"openai-compatible","baseUrl":"http://localhost/v1","auth":{"type":"anonymous"}},"models":[{"modelId":"fixture","displayName":"fixture","status":"active",
@@ -1676,15 +1664,30 @@ async fn web_settings_permission_cancellation_and_restore() {
         } else {
             let id = create_web(&mut client, "full-access", false).await;
             let session = server.agent().unwrap().get_session(&id).unwrap();
+            while model_requests.try_recv().is_ok() {}
+            let before = requests.load(Ordering::SeqCst);
             submit(&mut client, &id, "web_search", json!({"query":"initial"})).await;
             idle(&mut client, &id).await;
-            let initial = last_turn_outcome(&session).await;
+            let initial = result(&session).await;
+            assert_eq!(initial.is_error, Some(true), "{initial:?}");
             assert!(
-                initial
-                    .as_deref()
-                    .is_some_and(|outcome| outcome
-                        .contains("Tool was not offered in this request: web_search")),
-                "{initial:?}"
+                serde_json::to_string(&initial.content)
+                    .unwrap()
+                    .contains("Unknown tool: web_search"),
+                "{:?}",
+                initial.content
+            );
+            assert!(
+                requests.load(Ordering::SeqCst) == before,
+                "the refused call never reached the server"
+            );
+            let mut turn_requests = 0;
+            while model_requests.try_recv().is_ok() {
+                turn_requests += 1;
+            }
+            assert_eq!(
+                turn_requests, 2,
+                "the error result goes back to the model and the same turn asks it again"
             );
             transition.send_replace(Some(true));
             await_search_declared(&session, true).await;
@@ -1759,18 +1762,32 @@ async fn web_settings_permission_cancellation_and_restore() {
             transition.send_replace(Some(false));
             configure(&mut client, json!({"allowPrivateHosts":["127.0.0.1"]})).await;
             await_search_declared(&session, false).await;
+            while model_requests.try_recv().is_ok() {}
             let before = requests.load(Ordering::SeqCst);
             submit(&mut client, &id, "web_search", json!({"query":"removed"})).await;
             idle(&mut client, &id).await;
-            let removed = last_turn_outcome(&session).await;
+            let removed = result(&session).await;
+            assert_eq!(removed.is_error, Some(true), "{removed:?}");
             assert!(
-                removed
-                    .as_deref()
-                    .is_some_and(|outcome| outcome
-                        .contains("Tool was not offered in this request: web_search")),
-                "{removed:?}"
+                serde_json::to_string(&removed.content)
+                    .unwrap()
+                    .contains("Unknown tool: web_search"),
+                "{:?}",
+                removed.content
             );
-            assert_eq!(requests.load(Ordering::SeqCst), before);
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                before,
+                "the refused call never reached the server"
+            );
+            let mut turn_requests = 0;
+            while model_requests.try_recv().is_ok() {
+                turn_requests += 1;
+            }
+            assert_eq!(
+                turn_requests, 2,
+                "the error result goes back to the model and the same turn asks it again"
+            );
 
             let denied = create_web(&mut client, "read-only", true).await;
             let before = requests.load(Ordering::SeqCst);

@@ -68,11 +68,12 @@ before that request's `step/model-start`. A client renders the user row at the
 [web projection.ts:60](../../../web/src/projection.ts#L60)), so a window that
 starts at `turn/start` alone would show a turn without its prompt.
 
-Nothing indexes the kind. The store can page by sequence and by event id, and it
-has a partial index for `step/tool-use-start`
-([sqlite.rs:90](../../../crates/dim-app-server/src/storage/sqlite.rs#L90)), but a
-reader that wants the newest `turn/start` can only read events until it meets
-one.
+Nothing indexes the kind. The store can page by sequence and by event id. At the
+time of this design it also had a partial index for `step/tool-use-start`
+(retired in v61,
+[native-storage-format](native-storage-format.md#2400-v61退役四条无读者的读取索引)),
+but a reader that wants the newest `turn/start` could only read events until it
+met one.
 
 ### 1.3 What a client that opens a thread pays
 
@@ -112,7 +113,7 @@ This contract retains atomic boundaries for raw history. Negotiated display tail
 | D3 | The window is `(windowStart - 1, through]`: the newest turn at or below `through` together with the `input/message` events that turn consumed (§4.2); with no `turn/start` the window starts at the branch start | Start at `turn/start` only | The prompting input precedes the turn start, and clients render it as their user row (§1.2). A window from `turn/start` gives a turn without its prompt. A fixed number of events before the turn start is arbitrary: a queued input can be much older |
 | D4 | A `latestTurn` page is the newest part of the window, bounded by `HISTORY_TURN_LIMIT` (4,096 raw events) and aims for `HISTORY_TURN_BYTES` (4 MiB of encoded visible events); when the window is larger the reply is its newest part and `nextBefore` names the cursor for the rest. Trimming happens on batch boundaries and never splits a batch, so one batch above 4 MiB is returned whole. A batch above the transport frame (`MAX_FRAME_BYTES` minus headroom, [outbound.rs:6](../../../crates/dim-app-server/src/outbound.rs#L6)) cannot be sent and the call fails `history_too_large` | An event-count bound alone, no bound, or splitting a batch | Events have no size bound: 4,096 events of large tool results can exceed the 16 MiB frame and kill the connection. 4 MiB is a target that bounds ordinary replies, and 4,096 events makes the measured 1,956- and 3,122-event turns one reply and the 6,862-event turn two. A batch is the Timeline's atomic unit, so trimming inside one would break the fold; the only hard error is a batch the transport cannot frame |
 | D5 | `before` adds backward paging: the page ends at the last batch end at or below `before - 1`, and starts at a batch start, so `after = from - 1` reads the same page forward | Read the newest page as `after = head - N`, as [#276](https://github.com/arcships/dim/issues/276) suggested | `after` must end a batch; `head - N` need not, and when it does not the read fails with "cursor is inside an atomic batch", so the client has to search for a boundary. A backward page has to walk batches from their ends |
-| D6 | The turn start and the prompting input are selected reads through one derived partial index, not a scan and not state rebuilt during restore | Fold the newest turn start and the consumed inputs during restore validation; keep them in process memory; or take a native format version | [#601](https://github.com/arcships/dim/issues/601) makes a re-acquired Session skip validation, so a value rebuilt there would be missing exactly when the read is cheap. Process memory would be dropped on unload. Each read is a selection by kind from the pinned watermark down, independent of the turn's size ([ADR 020](../../adr/020-timeline-read-convergence.md) D6). The index changes no row and no decode, so it is created at open rather than as a format step (§5.1) |
+| D6 | The turn start and the prompting input are selected reads through the retained derived index, not a scan and not state rebuilt during restore | Fold the newest turn start and the consumed inputs during restore validation; keep them in process memory; or take a native format version | [#601](https://github.com/arcships/dim/issues/601) makes a re-acquired Session skip validation, so a value rebuilt there would be missing exactly when the read is cheap. Process memory would be dropped on unload. Each read is a selection by kind from the pinned watermark down, independent of the turn's size ([ADR 020](../../adr/020-timeline-read-convergence.md) D6). The selection uses the `timeline_events_by_kind` prefix in §5.1; v61 retired the partial index that used to hold these kinds, and a store of any supported format is read through the retained index |
 | D7 | A whole-history read keeps using forward paging; the window is opt-in | Replace `after`-paging with backward paging | Clients that show scrollback (CLI, web, export) read from the start and need no window; replacing the direction would change every one of them and the export's fixed-prefix rule |
 | D8 | `sessions.history` (the process service) does not gain the fields | Mirror the fields in both reads | It has no consumer that opens a thread; the fields are a client read. Adding them would advertise a contract nothing uses, and the service can adopt the read when a consumer needs it |
 | D9 | All new request and reply fields are optional; a request without them keeps today's meaning, limits and errors | A protocol version bump | The wire stays v3; replies only gain fields, and request decoding is strict only for fields the client sends. A client learns the feature from `hello.features` (`session.history.latestTurn`), so it never sends the fields to an older daemon that would reject them as unknown |
@@ -280,40 +281,19 @@ those name other methods' outcomes.
 
 ## 5. Storage
 
-### 5.1 The derived index
+### 5.1 The index behind the selections
 
-The index is created at every store open, inside the format transaction, and
-does not take a native format version:
-
-```sql
-CREATE INDEX IF NOT EXISTS timeline_history_anchors
-  ON timeline_events(session_id, branch_id, kind, sequence)
-  WHERE kind IN ('turn/start', 'input/message');
-```
-
-It is not a format step because it carries no data and no decode rule. Every
-supported format's rows produce the same index, it is fully derivable from
-`timeline_events`, and a store with or without it decodes to the same events.
-The gate in `SqliteStorage::open` ([sqlite.rs:244](../../../crates/dim-app-server/src/storage/sqlite.rs#L244))
-still compares the exact schema, except for the derived names: `schema()` omits
-them, so a store of the current format without an index is recognised, upgraded if
-needed, and gets the index in the same transaction; a store with the index is
-recognised the same way. Any other unexpected object still rejects the store.
-
-Consequences:
-
-- The marker stays 29: the index takes no format step, and a newer daemon can
-  open every older store of this format.
-- An older daemon that predates this change rejects a store that already has the
-  index, because its gate does not know the name. Its message says the schema is
-  unsupported; no row is changed, and the newer daemon opens the store again.
-  The alternative, a format bump, has the same downgrade result for a different
-  reason (an unknown version) and would spend a version on a change that carries
-  no data and no decode rule.
-- The index holds one row per turn and one per user input, unlike the per-event
-  indexes that dominate write amplification ([#588](https://github.com/arcships/dim/issues/588));
-  it is a partial index on `kind`, like `timeline_tool_use_starts`
-  ([sqlite.rs:90](../../../crates/dim-app-server/src/storage/sqlite.rs#L90)).
+Every selection in §5.2 filters `(session_id, branch_id, kind, sequence)`, the
+prefix of the derived index `timeline_events_by_kind`
+([ADR 019](../../adr/019-event-query.md) D4). Until v61 a second partial index
+over that prefix, `timeline_history_anchors`
+(`WHERE kind IN ('turn/start', 'input/message')`), was created at every open.
+v61 retired it with the other unread indexes, and the same format step drops a
+residual definition from an older store
+([#2400 v61](native-storage-format.md#2400-v61退役四条无读者的读取索引)).
+The window needs no index of its own: the `turn/start` selection answers from
+`timeline_events_by_kind`, and a store of any supported format, with or without
+the old definition, is still recognised.
 
 ### 5.2 Queries
 
@@ -416,7 +396,7 @@ branch resumes that line from the cursor, and one that predates the field ignore
 | --- | --- |
 | [#601](https://github.com/arcships/dim/issues/601) skips full revalidation when the stored head is unchanged | Independent and complementary. The window's anchors come from indexes, so a skipped validation does not remove them; [#601](https://github.com/arcships/dim/issues/601) removes the restore scan before the read, and this design removes the client scan after it |
 | [#713](https://github.com/arcships/dim/issues/713) profiles the cold first `session.attach` | Independent. The read stays after attach and acquires the Session like every Session method; if attach already restored it, the window is served from the loaded branch. If #713 later bounds the first attach, the window contract does not change |
-| [#588](https://github.com/arcships/dim/issues/588) / [#596](https://github.com/arcships/dim/issues/596) read-path audit | The backward page is a range query (§5.2) and does not depend on the removed `by_end` index. The two anchors add partial indexes; they do not change how history pages are read |
+| [#588](https://github.com/arcships/dim/issues/588) / [#596](https://github.com/arcships/dim/issues/596) read-path audit | The backward page is a range query (§5.2) and does not depend on the removed `by_end` index. The window originally added a partial anchor index; v61 retired it, and the window now answers from `timeline_events_by_kind`; history pages are read as before |
 | [Restore-scoped shared read](restore-shared-read.md) | The window reads committed facts only; the Timeline reads the store on every read, with no opening copy ([ADR 021](../../adr/021-reads-follow-the-state-owner.md) D6) |
 | [Idle unload](idle-unload.md) | Unchanged: `session.history` acquires the Session, and a read during an unload waits for the restore and then serves the window |
 | [sessions service](sessions-service.md#67-history) | Unchanged (D8) |
@@ -483,10 +463,11 @@ The implementation in this change carries these.
 7. **Compatibility.** A request without the new fields behaves as today, and a
    v3 client that does not read the new fields still folds pages.
    `hello.features` lists `session.history.latestTurn`.
-8. **Index at open.** A v29 store opened by the new daemon contains
-   `timeline_history_anchors`; dropping the index and reopening recreates it;
-   reopening does not change the marker; `open_read_only` accepts a store with
-   and without it. No row changes and no version bump.
+8. **Index at open.** A bounded read answers from the retained
+   `timeline_events_by_kind`; reopening a store creates no retired index. A v60
+   store or backup that still carries `timeline_history_anchors` stays readable,
+   and the v61 format step drops that definition, so no store at v61 carries it.
+   Opening alone changes no row and no marker.
 9. **Byte bound.** A turn whose newest part encodes to more than 4 MiB is
    trimmed on batch boundaries, and its second page continues without a gap; a
    single batch above 4 MiB is returned whole, and only a batch above the
@@ -527,6 +508,6 @@ The implementation in this change carries these.
 | Document | Change |
 | --- | --- |
 | [Documentation index](../../INDEX.md) | Add this design |
-| [Native storage format](native-storage-format.md) | State that the derived index is created at open and is not part of the v29 schema gate |
+| [Native storage format](native-storage-format.md) | Record the v61 retirement of the anchor index and that bounded reads answer from the retained `timeline_events_by_kind` |
 | [Clients](../clients.md) | None now; a client document that describes opening a thread can link this window instead of forward paging |
 | [sessions service](sessions-service.md), [session access](../contracts/session-access.md) | None (D8) |

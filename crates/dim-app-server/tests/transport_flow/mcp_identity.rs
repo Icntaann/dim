@@ -1228,6 +1228,17 @@ async fn branch_fork_and_ended_lines_keep_identity_after_a_restart() {
     std::fs::remove_dir_all(&socket_dir).unwrap();
 }
 
+/// Rows read by a history-window query. `selected_events` reports the
+/// distinct physical rows of its page separately; this contract counts the
+/// statements that locate the window and its start predecessor.
+fn counted_rows(statistics: &[dim_app_server::storage::QueryStatementStats]) -> i64 {
+    statistics
+        .iter()
+        .filter(|statement| statement.stage != "selected_events")
+        .map(|statement| statement.rows as i64)
+        .sum()
+}
+
 async fn fixed_window_query_steps(
     old_pages: usize,
     calls: usize,
@@ -1286,12 +1297,7 @@ async fn fixed_window_query_steps(
         )
         .await;
     assert_ok(&display);
-    let steps = storage
-        .timeline_diagnostics()
-        .take_query_statistics()
-        .iter()
-        .map(|stat| stat.rows as i64)
-        .sum();
+    let steps = counted_rows(&storage.timeline_diagnostics().take_query_statistics());
     drop(client);
     drop(session);
     drop(agent);
@@ -1407,12 +1413,7 @@ async fn gap_window_steps(gap: usize, page: IdentityPage) -> (i64, Value) {
         .rpc("session.history.display", page.request(&id))
         .await;
     assert_ok(&display);
-    let steps = storage
-        .timeline_diagnostics()
-        .take_query_statistics()
-        .iter()
-        .map(|stat| stat.rows as i64)
-        .sum();
+    let steps = counted_rows(&storage.timeline_diagnostics().take_query_statistics());
     drop(client);
     drop(session);
     drop(agent);
@@ -1521,12 +1522,7 @@ async fn first_adoption_steps(gap: usize, page: IdentityPage) -> (i64, Value, Va
         .rpc("session.history.display", page.request(&id))
         .await;
     assert_ok(&display);
-    let rows = storage
-        .timeline_diagnostics()
-        .take_query_statistics()
-        .iter()
-        .map(|stat| stat.rows as i64)
-        .sum();
+    let rows = counted_rows(&storage.timeline_diagnostics().take_query_statistics());
     drop(client);
     drop(session);
     drop(agent);

@@ -2919,6 +2919,355 @@ async fn an_advisor_withdrawn_while_its_advice_is_pending_counts_as_none() {
     agent.close().await.unwrap();
 }
 
+/// The rotating `served` source's tool; its answer identifies the
+/// registration that ran, whichever generation offered it.
+struct RotationLookup;
+impl dim_agent_capabilities::tool_registry::ToolHandler for RotationLookup {
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move { Ok(ToolResult::text("looked up")) })
+    }
+}
+
+/// A tool source whose `served` set rotates on the test's flag: generation
+/// `1` binds `lookup` to the MCP identity `server`/`lookup_item`, generation
+/// `2` offers the same tool without metadata — the rotation a server
+/// reconfiguration or a metadata-bearing entry's replacement produces.
+struct MutableServed {
+    rotated: Arc<AtomicBool>,
+}
+impl dim_agent_capabilities::tool_registry::ToolProvider for MutableServed {
+    fn sets(&self) -> Vec<Arc<dim_agent_capabilities::tool_registry::ToolSourceSet>> {
+        let rotated = self.rotated.load(Ordering::SeqCst);
+        let mut definition = definition(
+            "lookup",
+            "Look up an item",
+            serde_json::json!({"type": "object"}),
+        );
+        if !rotated {
+            definition.metadata = Some(ToolMetadata {
+                mcp_server_id: Some("server".into()),
+                mcp_original_tool_name: Some("lookup_item".into()),
+                ..Default::default()
+            });
+        }
+        vec![Arc::new(
+            dim_agent_capabilities::tool_registry::ToolSourceSet {
+                key: "served".into(),
+                version: if rotated { "2" } else { "1" }.into(),
+                tools: vec![Arc::new(
+                    dim_agent_capabilities::tool_registry::ToolContribution {
+                        definition,
+                        handler: Arc::new(RotationLookup),
+                    },
+                )],
+            },
+        )]
+    }
+}
+
+/// Registers the rotating source and hands the test the Session's registry.
+struct RotationServed {
+    rotated: Arc<AtomicBool>,
+    captured: Arc<Mutex<Option<Arc<dim_agent_capabilities::tool_registry::ToolRegistry>>>>,
+    registry: Key<dim_agent_capabilities::tool_registry::ToolRegistry>,
+}
+impl DynPlugin for RotationServed {
+    fn name(&self) -> &str {
+        "RotationServed"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.registry.erase()]
+    }
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a rutis::Ctx,
+    ) -> Pin<Box<dyn Future<Output = rutis::Result<Effect>> + Send + 'a>> {
+        Box::pin(async move {
+            let registry = ctx.require_at(&self.registry)?;
+            registry.register_source(
+                ctx,
+                "served",
+                Arc::new(MutableServed {
+                    rotated: self.rotated.clone(),
+                }),
+            )?;
+            *self.captured.lock().unwrap() = Some(registry);
+            Ok(Effect::Done)
+        })
+    }
+}
+
+/// The echo model, except the first invocation flips the rotation and
+/// synchronously rebuilds the registry before streaming its answer: the
+/// binding for this request's calls was snapshotted when the request was
+/// prepared, before this invocation, so every admission inside the step runs
+/// against the pre-rotation contribution while the registry itself already
+/// serves the rotated generation.
+struct RotatingModel {
+    rotated: Arc<AtomicBool>,
+    registry: Arc<Mutex<Option<Arc<dim_agent_capabilities::tool_registry::ToolRegistry>>>>,
+}
+impl ModelDriver for RotatingModel {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        self.rotated.store(true, Ordering::SeqCst);
+        if let Some(registry) = self.registry.lock().unwrap().as_ref() {
+            registry.definitions();
+        }
+        dim_agent_capabilities::adapters::EchoModel.invoke(request, connection, cancel)
+    }
+}
+
+/// The rotation harness: the echo flow, except the model rotates the
+/// registry mid-step as [`RotatingModel`] describes.
+async fn rotation_agent(
+    rotated: Arc<AtomicBool>,
+    registry: Arc<Mutex<Option<Arc<dim_agent_capabilities::tool_registry::ToolRegistry>>>>,
+) -> MinimalHost {
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+        MemoryTimelineStore::default(),
+    )));
+    defaults::install(&mut builder);
+    defaults::mock_model_hosts_with_model(
+        &mut builder,
+        dim_agent_capabilities::history::HistoryRenderer::default(),
+        Arc::new(RotatingModel {
+            rotated: rotated.clone(),
+            registry: registry.clone(),
+        }),
+    );
+    defaults::tool_host(&mut builder, Arc::new(RiskTools::default()));
+    builder.require_feature(Feature::new("RotationServed").session(
+        "RotationServed",
+        move |names| {
+            Ok(Box::new(RotationServed {
+                rotated: rotated.clone(),
+                captured: registry.clone(),
+                registry: names.key()?,
+            }))
+        },
+    ));
+    MinimalHost::start(&builder).await.unwrap()
+}
+
+/// The policy the rotation tests save: `lookup`'s exact allow is written
+/// against the former opaque spelling the `server`/`lookup_item` identity
+/// minted before the naming scheme changed.
+fn rotation_policy() -> PermissionPolicy {
+    PermissionPolicy {
+        preset: PermissionPreset::WorkspaceWrite,
+        allowed_tools: vec![dim_agent_capabilities::mcp_names::legacy(
+            "server",
+            "lookup_item",
+        )],
+        disallowed_tools: vec![],
+    }
+}
+
+/// The deny twin of [`rotation_policy`]: the rule the rotation must not
+/// unbind lives in `disallowed_tools`.
+fn rotation_deny_policy() -> PermissionPolicy {
+    PermissionPolicy {
+        preset: PermissionPreset::WorkspaceWrite,
+        allowed_tools: vec![],
+        disallowed_tools: vec![dim_agent_capabilities::mcp_names::legacy(
+            "server",
+            "lookup_item",
+        )],
+    }
+}
+
+/// Waits for any approval request; a request that never comes fails the test
+/// instead of hanging it.
+async fn any_approval(session: &Session) -> String {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let found = branch_events(session, "main", ..)
+                .await
+                .unwrap()
+                .iter()
+                .find_map(|event| match &event.kind {
+                    EventKind::ApprovalRequest(data) => Some(data.approval_id.clone()),
+                    _ => None,
+                });
+            if let Some(id) = found {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the call asked for no approval")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bound_call_keeps_its_saved_verdict_when_the_registry_rotates_before_admission() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let rotated = Arc::new(AtomicBool::new(false));
+        let registry = Arc::new(Mutex::new(None));
+        let agent = rotation_agent(rotated.clone(), registry).await;
+        let session = agent
+            .create_session(
+                config(preset(PermissionPreset::WorkspaceWrite)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        session
+            .line("main")
+            .and_then(|line| line.service::<Permission>())
+            .unwrap()
+            .update(0, rotation_policy())
+            .await
+            .unwrap();
+        session
+            .submit("tool:lookup {}".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        assert!(
+            rotated.load(Ordering::SeqCst),
+            "the model rotated the registry"
+        );
+        assert_eq!(approval_requests(&session).await, 0);
+        assert_eq!(text(&last_result(&session, "main").await), "looked up");
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+
+        let rotated = Arc::new(AtomicBool::new(false));
+        let registry = Arc::new(Mutex::new(None));
+        let agent = rotation_agent(rotated.clone(), registry).await;
+        let session = agent
+            .create_session(config(rotation_deny_policy()), Default::default())
+            .await
+            .unwrap();
+        session
+            .submit("tool:lookup {}".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        assert!(
+            rotated.load(Ordering::SeqCst),
+            "the model rotated the registry"
+        );
+        assert_eq!(approval_requests(&session).await, 0);
+        let result = last_result(&session, "main").await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            text(&result).contains("disallowed"),
+            "the deny settled with its own reason: {}",
+            text(&result)
+        );
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+    })
+    .await
+    .expect("the bound call ran under its pre-rotation verdict");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_approval_keeps_its_saved_verdict_when_the_registry_rotates() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let rotated = Arc::new(AtomicBool::new(false));
+        let registry = Arc::new(Mutex::new(None));
+        let agent = rotation_agent(rotated.clone(), registry).await;
+        let session = agent
+            .create_session(
+                config(preset(PermissionPreset::WorkspaceWrite)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        session
+            .submit("tool:lookup {}".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        let request = any_approval(&session).await;
+        assert!(
+            rotated.load(Ordering::SeqCst),
+            "the model rotated the registry"
+        );
+        session
+            .line("main")
+            .and_then(|line| line.service::<Permission>())
+            .unwrap()
+            .update(0, rotation_policy())
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        assert_eq!(text(&last_result(&session, "main").await), "looked up");
+        assert_eq!(
+            session
+                .line("main")
+                .and_then(|line| line.service::<Approval>())
+                .unwrap()
+                .respond(&request, ApprovalDecision::Allow)
+                .await,
+            Err(dim_agent_capabilities::approval::ApprovalRespondError::Unknown)
+        );
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+
+        let rotated = Arc::new(AtomicBool::new(false));
+        let registry = Arc::new(Mutex::new(None));
+        let agent = rotation_agent(rotated.clone(), registry).await;
+        let session = agent
+            .create_session(
+                config(preset(PermissionPreset::WorkspaceWrite)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        session
+            .submit("tool:lookup {}".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        let request = any_approval(&session).await;
+        assert!(
+            rotated.load(Ordering::SeqCst),
+            "the model rotated the registry"
+        );
+        session
+            .line("main")
+            .and_then(|line| line.service::<Permission>())
+            .unwrap()
+            .update(0, rotation_deny_policy())
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let result = last_result(&session, "main").await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            text(&result).contains("disallowed"),
+            "the deny settled with its own reason: {}",
+            text(&result)
+        );
+        assert_eq!(
+            session
+                .line("main")
+                .and_then(|line| line.service::<Approval>())
+                .unwrap()
+                .respond(&request, ApprovalDecision::Allow)
+                .await,
+            Err(dim_agent_capabilities::approval::ApprovalRespondError::Unknown)
+        );
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+    })
+    .await
+    .expect("the pending approval settled by the rule it was saved for");
+}
+
 #[cfg(unix)]
 #[path = "permission_flow/worktrees.rs"]
 mod worktrees;

@@ -42,8 +42,13 @@ Each one maps onto Agents' existing Session creation and admission (`AgentIndex`
   with the index (#35).
 - **Launch.** `launch` creates a non-interactive Session. Its permission policy is the request capped by the
   starter branch's current policy, which is the `PermissionState` folded from `permission/changed` facts. Without a
-  starter, the bound is the host's Session defaults and a request that names no policy is read-only. Agents applies
-  the cap before creation, through `SessionConfig.permission_policy`.
+  starter, the bound is the host's Session defaults and a request that names no policy is read-only. The cap matches
+  spellings exactly. A grant written before the readable minting still meets the tool through the legacy alias at
+  admission, in the child as in the starter, and never meets a contribution that merely occupies the spelling; a
+  legacy identity held by two handlers grants only through the handler named by the first persisted configuration in
+  the branch's own chain that declares it, and a recorded handler that is no longer the one remaining grants nothing. An explicit deny
+  keeps its literal name, so it still matches a registration that literally occupies that spelling.
+  Agents applies the cap before creation, through `SessionConfig.permission_policy`.
 - **Input.** Input is the line's own operation, `timelineContext.input`, reached through `sessions.call`
   ([#2027](https://github.com/arcships/dim/issues/2027)). It commits `input/message` and replies
   `InputWrite {event, written}` at commit, before publication; a caller that reads history next waits with
@@ -210,6 +215,26 @@ removed override keys are ignored when the policy object is read.
                 allowed     the names both sides allow unconditionally (listed in their
                             allowedTools, or that side is full-access), minus disallowed
 ```
+
+`cap` matches tool spellings exactly — there is no spelling rewrite. A rule saved before the readable minting
+still meets the same registered tool at admission through the legacy alias: the alias reads the registration's own
+identity, never the spelling's shape, so a lookalike that merely shares the digest is not an alias, a grant in the
+legacy spelling never matches by name — a contribution that merely occupies it is granted only by its own rules or
+the preset — while an explicit deny keeps its literal name as well, so an ambiguous rule stays an effective deny,
+and the rule meets the registration in any Session whose policy carries it, starter or child. Two declarations that
+carry the same `(mcpServerId, mcpOriginalToolName)` share that identity, and the legacy alias acts only on the
+handler named by the first persisted configuration in the branch's own chain that declares it: each branch derives
+its own record from that configuration, so opening or restoring a
+sibling branch in either order does not change it. A branch whose chain names no holder decides from the single
+declaration its request bound. A configuration written before the readable minting carries
+the source keys of the same event in `tool_sources`, so an old opaque declaration resolves to its holder and the
+readable name it mints now. While the current declarations hold the identity uniquely and it is that recorded
+holder, the alias grants it, and a second bound
+handler, a remaining one that is not the recorded holder, or two declarations present in that first configuration grants and
+selects neither. When one side carries the legacy
+spelling and the other the current one, neither spelling intersects; that entry is left out and the child falls
+back to the preset for the tool. Without a starter, `cap` binds the host's Session defaults and matches
+spellings exactly. The effective policy carries the spellings as written, never a translated name.
 
 The host bound today: workspace-write in the product and API-key profiles; read-only with `echo` and `wait`
 allowed on the development host ([main.rs](../../../crates/dim-app-server/src/main.rs)). The cap is never wider

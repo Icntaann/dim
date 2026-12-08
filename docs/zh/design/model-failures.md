@@ -130,7 +130,7 @@ CLI 的 line 模式与 `exec` 只打印这一行。TUI 与 Web 把细节放在�
 
 ### 失败链
 
-续接请求延续它之前失败的那个请求。它的 `context/prepare` 与 `model/call` 携带 `failure_chain {from_request_id, attempts, waited_ms}`：被续接的失败请求、该请求已用的尝试次数和已睡眠的退避时间。ModelProvider 用它们初始化续接请求的重试状态，因此它的第一次调用就是这条链的下一次尝试，整条链共用 8 次调用与 300 秒睡眠的预算。没有尝试或等待预算时，请求不发起调用而直接结算为失败。携带失败链的请求在结算为失败时，其终态 `failure` 报告链的总计，因此失败行的 `Tried N times over M s` 覆盖整条链；这适用于提供方失败、经 `invoke` 的 `map_err` 结算的未声明工具启动拒绝、调用之前或之外的失败，以及重载。`context/prepare` 失败的续接不会到达 ModelProvider：它的 `step/model-output-end` 没有 `failure`，turn 以 Failed 结束。共享的只有尝试次数与等待预算：退避曲线与那一次 `malformed_response` 重试是请求本地的，在续接中重新开始。没有该字段的请求获得全新预算；工具步骤之后的普通请求不属于任何链。
+续接请求延续它之前失败的那个请求。它的 `context/prepare` 与 `model/call` 携带 `failure_chain {from_request_id, attempts, waited_ms}`：被续接的失败请求、该请求已用的尝试次数和已睡眠的退避时间。ModelProvider 用它们初始化续接请求的重试状态，因此它的第一次调用就是这条链的下一次尝试，整条链共用 8 次调用与 300 秒睡眠的预算。没有尝试或等待预算时，请求不发起调用而直接结算为失败。携带失败链的请求在结算为失败时，其终态 `failure` 报告链的总计，因此失败行的 `Tried N times over M s` 覆盖整条链；这适用于提供方失败、调用之前或之外的失败，以及重载。调用请求未声明的工具不经过失败链：流照常提交它，执行层把它拒绝为该调用自己的错误工具结果。`context/prepare` 失败的续接不会到达 ModelProvider：它的 `step/model-output-end` 没有 `failure`，turn 以 Failed 结束。共享的只有尝试次数与等待预算：退避曲线与那一次 `malformed_response` 重试是请求本地的，在续接中重新开始。没有该字段的请求获得全新预算；工具步骤之后的普通请求不属于任何链。
 
 ModelProvider 在调用携带失败链的请求时执行共享的尝试次数和等待上限，不需要独立处置方。ModelProvider 在失败策略禁止重试结束该请求的失败时写入 `failure.retryForbidden`；该字段仅在为 true 时写入，续接会拒绝它。
 
