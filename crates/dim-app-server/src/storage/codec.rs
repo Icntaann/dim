@@ -17,8 +17,8 @@ pub(super) const RESPONSE_OUTPUT_THRESHOLD: usize = 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WireEvent<T = WireTrace> {
-    pub event: Value,
+pub(super) struct WireEvent<E = Value, T = WireTrace> {
+    pub event: E,
     refs: Option<Refs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<arrays::Reference>,
@@ -27,7 +27,7 @@ pub(super) struct WireEvent<T = WireTrace> {
     trace: Option<T>,
     pub batch_end: u64,
 }
-impl WireEvent<serde::de::IgnoredAny> {
+impl WireEvent<Value, serde::de::IgnoredAny> {
     /// The record with the fields a query read consumes and no before trace.
     pub(super) fn into_wire(self) -> WireEvent {
         WireEvent {
@@ -356,7 +356,9 @@ impl WireEvent {
         }
         Ok(changed)
     }
+}
 
+impl<E, T> WireEvent<E, T> {
     pub(super) fn array_references(&self) -> impl Iterator<Item = &arrays::Reference> {
         self.parts().filter_map(|(_, _, changes, _)| changes)
     }
@@ -382,7 +384,7 @@ impl WireEvent {
         &self,
     ) -> impl Iterator<
         Item = (
-            &Value,
+            &E,
             Option<&Refs>,
             Option<&arrays::Reference>,
             Option<&str>,
@@ -407,6 +409,30 @@ impl WireEvent {
             )
         }))
     }
+}
+
+/// Whether an encoded row holds any content reference, decided by the same
+/// reference semantics the fork's root walk reads (`WireEvent::references`
+/// and `array_references`), without decoding the event payload.
+pub(super) fn holds_references(encoded: &str) -> Result<bool> {
+    #[derive(Deserialize)]
+    #[serde(tag = "encoding", rename_all = "lowercase")]
+    enum Probe {
+        Event {
+            record: Box<WireEvent<serde::de::IgnoredAny, WireTrace>>,
+        },
+        Output {
+            records: Vec<WireEvent<serde::de::IgnoredAny, WireTrace>>,
+        },
+    }
+    fn wire(wire: &WireEvent<serde::de::IgnoredAny, WireTrace>) -> bool {
+        wire.references().next().is_some() || wire.array_references().next().is_some()
+    }
+    let probe: Probe = serde_json::from_str(encoded).map_err(error)?;
+    Ok(match &probe {
+        Probe::Event { record } => wire(record),
+        Probe::Output { records } => records.iter().any(wire),
+    })
 }
 
 pub(super) fn hash(kind: &str, body: &str) -> String {

@@ -4856,10 +4856,7 @@ async fn fork_references(
             break;
         };
         for (_, body) in &rows {
-            if !body.contains("\"refs\":{")
-                && !body.contains("\"changes\":")
-                && !body.contains("\"response_output\":")
-            {
+            if !super::codec::holds_references(body)? {
                 continue;
             }
             let row: Row = serde_json::from_str(body).map_err(error)?;
