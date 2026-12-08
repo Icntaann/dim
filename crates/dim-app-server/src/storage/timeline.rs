@@ -4257,12 +4257,22 @@ const COPY_CONTENT: usize = 1024;
 /// Runs `step` in one write transaction and lets the writer take SQLite's
 /// write lock before the next one.
 fn chunk<T>(connection: &mut Connection, step: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    chunk_with_yield(connection, true, step)
+}
+
+fn chunk_with_yield<T>(
+    connection: &mut Connection,
+    yield_after: bool,
+    step: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(error)?;
     let value = step(&tx)?;
     tx.commit().map_err(error)?;
-    std::thread::sleep(Duration::from_millis(2));
+    if yield_after {
+        std::thread::sleep(Duration::from_millis(2));
+    }
     Ok(value)
 }
 
@@ -4537,43 +4547,55 @@ fn copy_fork_rows(
                 params![source, fork, sql_sequence(after)?, sql_sequence(end)?],
             )
             .map_err(error)?;
-            let mut statement = tx.prepare("SELECT sequence,kind,body FROM timeline_events WHERE session_id=?1 AND branch_id='main' AND sequence>?2 AND sequence<=?3 ORDER BY sequence").map_err(error)?;
+            tx.execute(
+                "INSERT INTO timeline_output_ids (session_id, uuid_id, event_id, branch_id, physical_sequence, logical_sequence) \
+                 SELECT ?2, uuid_id, event_id, branch_id, physical_sequence, logical_sequence FROM timeline_output_ids \
+                 WHERE session_id=?1 AND branch_id='main' AND physical_sequence>?3 AND physical_sequence<=?4 AND logical_sequence<=?5",
+                params![source, fork, sql_sequence(after)?, sql_sequence(end)?, cut],
+            )
+            .map_err(error)?;
+            let mut statement = tx
+                .prepare("SELECT kind,body FROM timeline_events WHERE session_id=?1 AND branch_id='main' AND sequence>?2 AND sequence<=?3 ORDER BY sequence")
+                .map_err(error)?;
             let mut rows = statement
                 .query(params![fork, sql_sequence(after)?, sql_sequence(end)?])
                 .map_err(error)?;
             while let Some(row) = rows.next().map_err(error)? {
-                let kind: String = row.get(1).map_err(error)?;
-                let body: String = row.get(2).map_err(error)?;
-                if output_row(&kind) {
-                    super::identities::row(
-                        tx,
-                        fork,
-                        ROOT_BRANCH_ID,
-                        read_sequence(row, 0).map_err(error)?,
-                        &body,
-                        at,
-                    )?;
+                let kind: String = row.get(0).map_err(error)?;
+                if !super::members::needs_kind(&kind) {
+                    continue;
                 }
+                let body: String = row.get(1).map_err(error)?;
                 super::members::row(tx, fork, ROOT_BRANCH_ID, &kind, &body)?;
             }
             Ok(())
         })?;
         after = end;
     }
-    let mut after = 0;
-    while after < at {
-        let end = (after + COPY_SNAPSHOTS).min(at);
-        chunk(connection, |tx| {
-            tx.execute(
-                "INSERT INTO timeline_snapshots (session_id, branch_id, sequence, interpreter, uuid_id, event_id, state) \
-                 SELECT ?2, branch_id, sequence, interpreter, uuid_id, event_id, state FROM timeline_snapshots \
-                 WHERE session_id=?1 AND branch_id='main' AND sequence>?3 AND sequence<=?4",
-                params![source, fork, sql_sequence(after)?, sql_sequence(end)?],
-            )
-            .map_err(error)?;
-            Ok(())
-        })?;
-        after = end;
+    let has_snapshots: bool = connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM timeline_snapshots \
+             WHERE session_id=?1 AND branch_id='main' AND sequence<=?2)",
+        )
+        .map_err(error)?
+        .query_row(params![source, cut], |row| row.get(0))
+        .map_err(error)?;
+    if has_snapshots {
+        let mut after = 0;
+        while after < at {
+            let end = (after + COPY_SNAPSHOTS).min(at);
+            chunk(connection, |tx| {
+                tx.execute(
+                    "INSERT INTO timeline_snapshots (session_id, branch_id, sequence, interpreter, uuid_id, event_id, state) \
+                     SELECT ?2, branch_id, sequence, interpreter, uuid_id, event_id, state FROM timeline_snapshots \
+                     WHERE session_id=?1 AND branch_id='main' AND sequence>?3 AND sequence<=?4",
+                    params![source, fork, sql_sequence(after)?, sql_sequence(end)?],
+                )
+                .map_err(error)?;
+                Ok(())
+            })?;
+            after = end;
+        }
     }
     connection
         .pragma_update(None, "synchronous", "FULL")
@@ -4720,20 +4742,20 @@ fn drop_timeline_rows(
         "timeline_content",
         "timeline_array_elements",
     ] {
+        let sql = format!(
+            "DELETE FROM {table} WHERE rowid IN \
+             (SELECT rowid FROM {table} WHERE session_id=?1 LIMIT 256)"
+        );
         loop {
-            let Some(deleted) = chunk(connection, |tx| {
+            let Some(deleted) = chunk_with_yield(connection, false, |tx| {
                 if !owned(tx)? {
                     return Ok(None);
                 }
-                tx.execute(
-                    &format!(
-                        "DELETE FROM {table} WHERE rowid IN \
-                         (SELECT rowid FROM {table} WHERE session_id=?1 LIMIT 256)"
-                    ),
-                    [session],
-                )
-                .map_err(error)
-                .map(Some)
+                tx.prepare_cached(&sql)
+                    .map_err(error)?
+                    .execute([session])
+                    .map_err(error)
+                    .map(Some)
             })?
             else {
                 return Ok(None);
@@ -4741,6 +4763,7 @@ fn drop_timeline_rows(
             if deleted == 0 {
                 break;
             }
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
     Ok(Some(()))
@@ -4833,6 +4856,12 @@ async fn fork_references(
             break;
         };
         for (_, body) in &rows {
+            if !body.contains("\"refs\":{")
+                && !body.contains("\"changes\":")
+                && !body.contains("\"response_output\":")
+            {
+                continue;
+            }
             let row: Row = serde_json::from_str(body).map_err(error)?;
             super::reclaim::collect_row_roots(&row, &mut references, &mut arrays)?;
         }

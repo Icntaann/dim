@@ -753,6 +753,16 @@ fn event_profiles(
     Ok(())
 }
 
+pub(super) fn needs_kind(kind: &str) -> bool {
+    PROFILES.iter().any(|profile| {
+        profile.origins.contains(&kind)
+            || profile
+                .terminals
+                .iter()
+                .any(|terminal| terminal.kind == kind)
+    })
+}
+
 pub(super) fn row(
     connection: &Connection,
     session: &str,
@@ -760,13 +770,7 @@ pub(super) fn row(
     kind: &str,
     encoded: &str,
 ) -> Result<()> {
-    if !PROFILES.iter().any(|profile| {
-        profile.origins.contains(&kind)
-            || profile
-                .terminals
-                .iter()
-                .any(|terminal| terminal.kind == kind)
-    }) {
+    if !needs_kind(kind) {
         return Ok(());
     }
     let super::timeline::Row::Event { record } = serde_json::from_str(encoded).map_err(error)?
