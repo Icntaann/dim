@@ -204,8 +204,8 @@ fn array_row(sequence: u64) -> StoredEvent {
 
 /// A 601-row source whose rows split over the fork's three copy chunks. One
 /// input message pair and one model/call cover the member paths, the
-/// extension row covers arrays, and snapshots at 100 and 400 cover the
-/// snapshot copy.
+/// extension row covers arrays, and snapshots at 255 and 400 cover the
+/// snapshot copy (v62 anchors a snapshot on a stored non-output event id).
 struct SourceFixture {
     _database: Database,
     db: Arc<SqliteStorage>,
@@ -266,7 +266,7 @@ async fn build_source() -> SourceFixture {
         append(&store, key("source", "main"), vec![event])
             .await
             .unwrap();
-        if matches!(sequence, 100 | 400) {
+        if matches!(sequence, 255 | 400) {
             store
                 .save_snapshot(
                     &key("source", "main"),
