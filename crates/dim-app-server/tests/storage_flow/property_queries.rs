@@ -4066,3 +4066,233 @@ async fn text_candidate_terms_match_across_stores_for_alphanumeric_punctuation_a
     sqlite.close().await.unwrap();
     db.close().await.unwrap();
 }
+
+/// The candidate terms both stores use for one query, with their statistics:
+/// a shared helper for the Unicode safe-word tests below.
+async fn unicode_candidate_counts(
+    store: &SqliteTimelineStore,
+    memory: &MemoryTimelineStore,
+    through: u64,
+    terms: &[String],
+) -> (u64, u64, Vec<dim_app_server::storage::QueryStatementStats>) {
+    let mut query = fields(&["id"]);
+    query.select = QuerySelect::Count;
+    query.filter = Some(QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("input/message")),
+            QueryFilter::TextCandidate {
+                field: "data".into(),
+                partition_by: vec![],
+                terms: terms.to_vec(),
+            },
+        ],
+    });
+    store.record_query_statistics();
+    let dim_agent_runtime::QueryOutput::Count { count } = store
+        .query(&scope(through), &query, None)
+        .await
+        .unwrap()
+        .result
+    else {
+        panic!("candidate count")
+    };
+    let statistics = store.take_query_statistics();
+    let dim_agent_runtime::QueryOutput::Count { count: memory_count } = memory
+        .query(&scope(through), &query, None)
+        .await
+        .unwrap()
+        .result
+    else {
+        panic!("candidate count")
+    };
+    (count, memory_count, statistics)
+}
+
+#[tokio::test]
+async fn three_character_unicode_terms_reach_the_trigram_index_across_stores() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    let mut records = Vec::new();
+    for sequence in 1..=1_298 {
+        records.push(record(
+            sequence,
+            EventKind::InputMessage(InputMessageData::text(
+                format!("ordinary message {sequence}"),
+                None,
+            )),
+        ));
+    }
+    for (sequence, text) in [(1_299, "中文词 needle here"), (1_300, "another 中文词")] {
+        records.push(record(
+            sequence,
+            EventKind::InputMessage(InputMessageData::text(text, None)),
+        ));
+    }
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|result| result.unwrap()),
+        )
+        .unwrap();
+    for (terms, expected) in [
+        (vec!["中文词".to_owned()], 2),
+        (vec!["absentword".to_owned()], 0),
+    ] {
+        let (count, memory_count, statistics) =
+            unicode_candidate_counts(&store, &memory, 1_300, &terms).await;
+        assert_eq!(count, expected, "terms={terms:?}");
+        assert_eq!(memory_count, expected, "memory terms={terms:?}");
+        if expected == 2 {
+            assert!(
+                statistics
+                    .iter()
+                    .filter(|statement| statement.stage == "text_candidates")
+                    .flat_map(|statement| &statement.plan)
+                    .any(|line| line.contains("VIRTUAL TABLE INDEX")),
+                "three-character non-ASCII terms must search the trigram index: {statistics:?}"
+            );
+        }
+    }
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn short_or_case_bearing_unicode_terms_keep_the_unrestricted_candidates() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    let mut records = Vec::new();
+    for sequence in 1..=1_298 {
+        records.push(record(
+            sequence,
+            EventKind::InputMessage(InputMessageData::text(
+                format!("ordinary message {sequence}"),
+                None,
+            )),
+        ));
+    }
+    for (sequence, text) in [
+        (1_299, "中文词 needle here"),
+        (1_300, "another 中a文 ΟΔΟΣ かな 中文"),
+    ] {
+        records.push(record(
+            sequence,
+            EventKind::InputMessage(InputMessageData::text(text, None)),
+        ));
+    }
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|result| result.unwrap()),
+        )
+        .unwrap();
+    for terms in [
+        vec!["中文".to_owned()],
+        vec!["中a文".to_owned()],
+        vec!["かな".to_owned()],
+        vec!["ΟΔΟΣ".to_owned()],
+    ] {
+        let (count, memory_count, statistics) =
+            unicode_candidate_counts(&store, &memory, 1_300, &terms).await;
+        assert_eq!(count, 1_300, "terms={terms:?} stay out of candidates");
+        assert_eq!(memory_count, 1_300, "memory terms={terms:?}");
+        assert!(
+            statistics
+                .iter()
+                .all(|statement| statement.stage != "text_candidates"),
+            "term {terms:?} must not build a candidate set: {statistics:?}"
+        );
+    }
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn unicode_candidate_slicing_counts_characters_not_bytes() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    let records = vec![
+        record(
+            1,
+            EventKind::InputMessage(InputMessageData::text("ordinary content", None)),
+        ),
+        record(
+            2,
+            EventKind::InputMessage(InputMessageData::text("first 𠀀𠀀𠀀 here", None)),
+        ),
+        record(
+            3,
+            EventKind::InputMessage(InputMessageData::text("second 𠀀𠀀 here", None)),
+        ),
+    ];
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|result| result.unwrap()),
+        )
+        .unwrap();
+    for (terms, expected) in [
+        (vec!["𠀀𠀀𠀀".to_owned()], 1),
+        (vec!["𠀀𠀀".to_owned()], 3),
+    ] {
+        let (count, memory_count, statistics) =
+            unicode_candidate_counts(&store, &memory, 3, &terms).await;
+        assert_eq!(count, expected, "terms={terms:?}");
+        assert_eq!(memory_count, expected, "memory terms={terms:?}");
+        if expected == 1 {
+            assert!(
+                statistics
+                    .iter()
+                    .filter(|statement| statement.stage == "text_candidates")
+                    .flat_map(|statement| &statement.plan)
+                    .any(|line| line.contains("VIRTUAL TABLE INDEX")),
+                "four-byte characters slice by codepoint: {statistics:?}"
+            );
+        } else {
+            assert!(
+                statistics
+                    .iter()
+                    .all(|statement| statement.stage != "text_candidates"),
+                "a two-character term produces no gram and no error: {statistics:?}"
+            );
+        }
+    }
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}

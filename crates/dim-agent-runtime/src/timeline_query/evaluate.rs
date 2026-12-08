@@ -122,19 +122,36 @@ impl PartialEq for Scalar {
 impl Eq for Scalar {}
 
 /// Normalizes and filters candidate search terms shared by the in-memory
-/// evaluator and storage candidate filters: lowercase ASCII terms of 3..=200
-/// bytes consisting of alphanumeric characters or `-`, `_`, `:`, `=`.
+/// evaluator, the SQLite trigram candidate step and Postgres: lowercase terms,
+/// then keep ASCII terms of 3..=200 bytes consisting of alphanumeric
+/// characters or `-`, `_`, `:`, `=`, and non-ASCII terms of 3..=200 characters
+/// that are all letters without case (Han, kana, hangul and similar scripts),
+/// which need no case folding in any backend. Lengths are counted in
+/// characters, so a 2-character word never qualifies through its UTF-8 byte
+/// length, and case-bearing non-ASCII letters stay out because Postgres only
+/// folds ASCII case.
 pub fn text_candidate_terms(terms: &[String]) -> Vec<String> {
     terms
         .iter()
         .map(|term| term.to_lowercase())
         .filter(|term| {
-            (3..=200).contains(&term.len())
-                && term.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'=')
-                })
+            if term.is_ascii() {
+                (3..=200).contains(&term.len())
+                    && term.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'=')
+                    })
+            } else {
+                (3..=200).contains(&term.chars().count())
+                    && term.chars().all(caseless_letter)
+            }
         })
         .collect()
+}
+
+/// Whether `character` is a letter without case: its lowercase and uppercase
+/// forms are the same characters, so no backend needs case folding for it.
+fn caseless_letter(character: char) -> bool {
+    character.is_alphabetic() && character.to_lowercase().eq(character.to_uppercase())
 }
 
 struct Related<'a> {

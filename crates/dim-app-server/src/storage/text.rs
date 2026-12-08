@@ -1,5 +1,5 @@
 use super::sqlite::error;
-use dim_agent_runtime::{Result, TimelineReadScope};
+use dim_agent_runtime::{Result, TimelineReadScope, text_candidate_terms};
 use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -480,20 +480,20 @@ pub(super) fn candidates(
     None
 }
 
+/// The FTS5 trigram query for the candidate terms: the shared
+/// [`text_candidate_terms`] rule decides which terms may narrow candidates,
+/// and only terms of at least 3 characters can form trigrams. Terms are sliced
+/// by Unicode codepoint, the same unit the FTS5 trigram tokenizer indexes, so a
+/// smaller term never produces an empty gram or a byte-split panic.
 pub(super) fn trigrams(terms: &[String]) -> Option<Vec<String>> {
-    let grams = terms
-        .iter()
-        .map(|term| term.to_lowercase())
-        .filter(|term| {
-            (3..=200).contains(&term.len())
-                && term.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'=')
-                })
-        })
+    let grams = text_candidate_terms(terms)
+        .into_iter()
+        .filter(|term| term.chars().count() >= 3)
         .map(|term| {
-            term.as_bytes()
+            term.chars()
+                .collect::<Vec<_>>()
                 .windows(3)
-                .map(|gram| format!("\"{}\"", std::str::from_utf8(gram).unwrap()))
+                .map(|window| format!("\"{}\"", window.iter().collect::<String>()))
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>()
