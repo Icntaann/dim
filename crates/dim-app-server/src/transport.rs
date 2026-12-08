@@ -775,6 +775,7 @@ async fn run_connection(
                                             if params.protocol_version >= 3 {
                                                 features.push("session.history.display.tail");
                                                 features.push("session.history.display.transcript");
+                                                features.push("session.history.display.entries");
                                             }
                                         }
                                     }

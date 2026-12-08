@@ -9,7 +9,7 @@ use dim_agent_types::{
     ModelPreferenceUpdate, PermissionPreset, PreferenceUpdate, ROOT_BRANCH_ID,
     SessionConfigExpectation, ToolCallView, TurnOutcome,
 };
-use dim_client::window::Window;
+use dim_client::window::{DisplayMode, EARLIER_ENTRIES_LIMIT, INITIAL_ENTRIES_LIMIT, Window};
 use dim_client::wire::{
     Attached, DisplayNotice, DisplayPage, Event, EventContent, EventNotice, HistoryWindow,
     PendingDelegations, PendingInputs, PendingQuestions, PendingTasks, Progress, TurnRead,
@@ -1067,7 +1067,17 @@ impl Gateway {
                             .data(json!({"code":"unsupported_history_version","version":2})),
                     );
                 }
-                let limit = args.limit.unwrap_or(64);
+                let mode = DisplayMode::negotiate(|feature| self.rpc.supports(feature));
+                let default_limit = if mode == DisplayMode::Entries {
+                    if args.before.is_none() {
+                        INITIAL_ENTRIES_LIMIT as u64
+                    } else {
+                        EARLIER_ENTRIES_LIMIT as u64
+                    }
+                } else {
+                    64
+                };
+                let limit = args.limit.unwrap_or(default_limit);
                 if !(1..=256).contains(&limit) || args.before.is_some() && args.through.is_none() {
                     return reply.respond_with_error(Error::invalid_params());
                 }
@@ -1085,22 +1095,13 @@ impl Gateway {
                 let conversation = session.projection.branch.clone();
                 let rpc = self.rpc.clone();
                 self.spawn(async move {
-                    let mut query =
-                        json!({"sessionId":args.session_id,"branchId":conversation,"limit":limit});
-                    if rpc.supports("session.history.display.transcript") {
-                        query["tail"] = json!(true);
-                        query["transcript"] = json!(true);
-                    } else if rpc.supports("session.history.display.tail") {
-                        query["tail"] = json!(true);
-                    } else if args.before.is_none() {
-                        query["latestTurn"] = json!(true);
-                    }
-                    if let Some(before) = args.before {
-                        query["before"] = json!(before);
-                    }
-                    if let Some(through) = args.through {
-                        query["through"] = json!(through);
-                    }
+                    let query = mode.page_params(
+                        &args.session_id,
+                        &conversation,
+                        args.before,
+                        args.through,
+                        limit as usize,
+                    );
                     let result = if rpc.supports("session.history.display")
                         && rpc.supports("session.history.detail")
                     {
@@ -3480,14 +3481,10 @@ async fn read_history(
         if !rpc.supports("session.history.latestTurn") {
             return Err(Error::internal_error().data(json!({"code":"bounded_history_unavailable"})));
         }
+        let mode = DisplayMode::negotiate(|feature| rpc.supports(feature));
         let mut window = Window::default();
         loop {
-            let args = window.params_with_display(
-                id,
-                &conversation,
-                rpc.supports("session.history.display.tail"),
-                rpc.supports("session.history.display.transcript"),
-            );
+            let args = window.params_with_display(id, &conversation, mode);
             let page: HistoryWindow = if rpc.supports("session.history.display")
                 && rpc.supports("session.history.detail")
             {

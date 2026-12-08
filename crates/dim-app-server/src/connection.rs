@@ -1508,9 +1508,12 @@ impl Connection {
             }
             Call::Submit(params) => self.submit(rpc, params).await,
             Call::InputLookup(params) => self.input_lookup(rpc, params).await,
-            Call::History(params) => self.history(rpc, params, false, false, false).await,
-            Call::HistoryDisplay(params, tail, transcript) => {
-                self.history(rpc, params, true, tail, transcript).await
+            Call::History(params) => {
+                self.history(rpc, params, false, crate::protocol::DisplayOptions::default())
+                    .await
+            }
+            Call::HistoryDisplay(params, options) => {
+                self.history(rpc, params, true, options).await
             }
             Call::HistoryDetail(params) => tokio::select! {
                 biased;

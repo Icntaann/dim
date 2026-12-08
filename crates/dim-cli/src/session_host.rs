@@ -6273,10 +6273,16 @@ impl Worker {
         let display = self
             .client
             .supports(&["session.history.display", "session.history.detail"]);
-        let indexed = self.client.offers("session.history.display.transcript");
+        let mode =
+            match dim_client::window::DisplayMode::negotiate(|feature| self.client.offers(feature))
+            {
+                dim_client::window::DisplayMode::Tail => dim_client::window::DisplayMode::Legacy,
+                mode => mode,
+            };
+        let indexed = mode.is_transcript();
         let mut turn = Vec::new();
         loop {
-            let params = window.params_with_display(&self.session_id, branch, false, indexed);
+            let params = window.params_with_display(&self.session_id, branch, mode);
             let (page, at_start): (dim_client::wire::HistoryWindow, bool) = if display {
                 let page: dim_client::wire::DisplayPage =
                     self.client.typed("session.history.display", params).await?;
