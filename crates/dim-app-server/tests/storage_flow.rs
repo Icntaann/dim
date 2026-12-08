@@ -600,6 +600,22 @@ fn is_v62_store(connection: &Connection) -> bool {
         .is_some()
 }
 
+/// A content row's plaintext body at any format above v61: v63 may hold a
+/// zstd frame.
+fn stored_content_text(body: rusqlite::types::Value, encoding: i64) -> String {
+    let bytes = match body {
+        rusqlite::types::Value::Text(text) => text.into_bytes(),
+        rusqlite::types::Value::Blob(blob) => blob,
+        other => panic!("content body is {other:?}"),
+    };
+    let plain = match encoding {
+        0 => bytes,
+        1 => zstd::stream::decode_all(bytes.as_slice()).unwrap(),
+        other => panic!("unknown content encoding {other}"),
+    };
+    String::from_utf8(plain).unwrap()
+}
+
 /// Rewrites a v62 store back to exact v61 physical schema and representations
 /// so legacy downgrade tests can build authentic pre-v62 fixtures from a fresh
 /// store.
@@ -682,15 +698,44 @@ fn downgrade_v62_to_v61(connection: &Connection) {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    let content: Vec<(String, String, String, String)> = connection
-        .prepare("SELECT session_id, lower(hex(hash)), kind, body FROM timeline_content")
+    let has_encoding = connection
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('timeline_content') WHERE name='encoding'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
         .unwrap()
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
+        .is_some();
+    let content: Vec<(String, String, String, rusqlite::types::Value, i64)> = if has_encoding {
+        connection
+            .prepare(
+                "SELECT session_id, lower(hex(hash)), kind, body, encoding FROM timeline_content",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    } else {
+        connection
+            .prepare("SELECT session_id, lower(hex(hash)), kind, body FROM timeline_content")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, 0))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
     let array_elements: Vec<(String, String, i64, String, Option<i64>)> = connection
         .prepare(
             "SELECT session_id, lower(hex(array_id)), element_index, lower(hex(content_ref)), array_length \
@@ -748,10 +793,11 @@ fn downgrade_v62_to_v61(connection: &Connection) {
     for sql in v61_stmts {
         connection.execute_batch(sql).unwrap();
     }
-    for (session, hash, kind, body) in content {
+    for (session, hash, kind, body, encoding) in content {
+        let body = stored_content_text(body, encoding);
         connection
             .execute(
-                "INSERT INTO timeline_content VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES (?1, ?2, ?3, ?4)",
                 params![session, hash, kind, body],
             )
             .unwrap();
@@ -913,7 +959,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V28_ADDITIONS.iter().filter(|_| version >= 28))
         .chain(V29_ADDITIONS.iter().filter(|_| version >= 29))
         .chain(V31_REPLACED.iter().filter(|_| version == 31))
-        .chain(V31_ADDITIONS.iter().filter(|_| (31..STORE_FORMAT).contains(&version)))
+        .chain(V31_ADDITIONS.iter().filter(|_| (31..61).contains(&version)))
         .chain(V32_ADDITIONS.iter().filter(|_| version >= 32))
         .chain(V33_ADDITIONS.iter().filter(|_| (33..45).contains(&version)))
         .chain(V33_ADDITIONS_V45.iter().filter(|_| version >= 45))
@@ -930,7 +976,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .filter(|sql| {
-            version < STORE_FORMAT || !sql.starts_with("CREATE INDEX timeline_tool_use_starts ")
+            version < 61 || !sql.starts_with("CREATE INDEX timeline_tool_use_starts ")
         })
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
         .map(|sql| {
@@ -987,7 +1033,7 @@ fn schema_of(version: u32) -> Vec<String> {
             }
         })
         .collect();
-    if version == STORE_FORMAT {
+    if version >= 62 {
         statements.retain(|sql| !sql.starts_with("CREATE INDEX timeline_tool_use_starts "));
         for sql in &mut statements {
             let name = sql
@@ -1002,7 +1048,8 @@ fn schema_of(version: u32) -> Vec<String> {
                 .next()
                 .unwrap_or_default();
             *sql = match name {
-                "timeline_content" => "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))".into(),
+                "timeline_content" if version == 62 => "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))".into(),
+                "timeline_content" => "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, refs TEXT, encoding INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))".into(),
                 "timeline_events" => "CREATE TABLE timeline_events (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= sequence), batch_end INTEGER NOT NULL CHECK (batch_end >= last_sequence), kind TEXT NOT NULL, body TEXT NOT NULL, uuid_id INTEGER NOT NULL CHECK (uuid_id IN (0, 1)), event_id BLOB, context_render INTEGER NOT NULL DEFAULT 0, context_state INTEGER NOT NULL DEFAULT 0, request_id BLOB, turn_id BLOB, input_id BLOB, submission_id BLOB, scope_kind TEXT, scope_timeline TEXT, scope_id TEXT, scope_status TEXT, epoch TEXT, source_branch INTEGER, source_sequence INTEGER, branch_interrupt INTEGER NOT NULL DEFAULT 0 CHECK (branch_interrupt IN (0, 1)), has_user INTEGER NOT NULL DEFAULT 0 CHECK (has_user IN (0, 1)), CHECK (uuid_id = 0 OR (event_id IS NOT NULL AND length(event_id) = 16)), PRIMARY KEY (session_id, branch_id, sequence), FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id))".into(),
                 "timeline_snapshots" => "CREATE TABLE timeline_snapshots (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), interpreter TEXT NOT NULL, uuid_id INTEGER NOT NULL CHECK (uuid_id IN (0, 1)), event_id BLOB NOT NULL CHECK (uuid_id = 0 OR length(event_id) = 16), state TEXT NOT NULL, PRIMARY KEY (session_id, branch_id, interpreter, sequence), FOREIGN KEY (session_id, branch_id, sequence) REFERENCES timeline_events(session_id, branch_id, sequence))".into(),
                 "timeline_events_by_id" => "CREATE INDEX timeline_events_by_id ON timeline_events(session_id, uuid_id, event_id) WHERE event_id IS NOT NULL".into(),
@@ -1264,9 +1311,9 @@ fn as_v16_rows(connection: &Connection, session: &str) {
             let body = serde_json::to_string(&node.message).unwrap();
             let hash = format!("{:x}", Sha256::digest(format!("message\0{body}")));
             let insert_sql = if is_v62_store(connection) {
-                "INSERT OR IGNORE INTO timeline_content VALUES (?1, unhex(?2), 'message', ?3)"
+                "INSERT OR IGNORE INTO timeline_content(session_id, hash, kind, body) VALUES (?1, unhex(?2), 'message', ?3)"
             } else {
-                "INSERT OR IGNORE INTO timeline_content VALUES (?1, ?2, 'message', ?3)"
+                "INSERT OR IGNORE INTO timeline_content(session_id, hash, kind, body) VALUES (?1, ?2, 'message', ?3)"
             };
             connection
                 .execute(insert_sql, [session, &hash, &body])
@@ -5045,7 +5092,7 @@ async fn selected_reads_reject_corrupt_records_and_preserve_them() {
     );
     connection
         .execute(
-            "INSERT INTO timeline_content VALUES ('lists', unhex(?1), 'node', ?2)",
+            "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES ('lists', unhex(?1), 'node', ?2)",
             [&unparseable_hash, unparseable],
         )
         .unwrap();
@@ -9559,7 +9606,7 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
         let expected = if name == "session_worktrees" {
             SESSION_WORKTREES_V55
         } else if name == "timeline_content" {
-            "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))"
+            "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, refs TEXT, encoding INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))"
         } else {
             sql.as_str()
         };

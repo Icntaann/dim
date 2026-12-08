@@ -710,7 +710,7 @@ async fn damaged_native_records_do_not_hide_healthy_agents_or_sessions() {
         .unwrap();
     connection
         .execute(
-            "INSERT INTO timeline_content VALUES ('orphan-content', unhex('0000000000000000000000000000000000000000000000000000000000000001'), 'messages', '{}')",
+            "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES ('orphan-content', unhex('0000000000000000000000000000000000000000000000000000000000000001'), 'messages', '{}')",
             [],
         )
         .unwrap();

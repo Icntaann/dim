@@ -6,7 +6,7 @@ use super::*;
 use axum::{Json, Router, extract::State, routing::post};
 use dim_agent_runtime::{Timeline, TimelineKey, TimelineStore};
 use dim_app_server::storage::{SqliteStorage, SqliteTimelineStore};
-use rusqlite::OpenFlags;
+use rusqlite::{OpenFlags, OptionalExtension};
 use rutis::host::CtxHost;
 use std::{
     os::unix::fs::PermissionsExt,
@@ -231,8 +231,24 @@ fn decode_v62_id(uuid_id: i64, bytes: &[u8]) -> String {
     }
 }
 
-/// Downgrades a v62 copy to exact v61 layout so legacy read-only export tests
-/// can strip further format steps cleanly.
+/// A content row's plaintext body at any format above v61: v63 may hold a
+/// zstd frame.
+fn stored_content_text(body: rusqlite::types::Value, encoding: i64) -> String {
+    let bytes = match body {
+        rusqlite::types::Value::Text(text) => text.into_bytes(),
+        rusqlite::types::Value::Blob(blob) => blob,
+        other => panic!("content body is {other:?}"),
+    };
+    let plain = match encoding {
+        0 => bytes,
+        1 => zstd::stream::decode_all(bytes.as_slice()).unwrap(),
+        other => panic!("unknown content encoding {other}"),
+    };
+    String::from_utf8(plain).unwrap()
+}
+
+/// Downgrades a v62 or v63 copy to exact v61 layout so legacy read-only export
+/// tests can strip further format steps cleanly.
 fn downgrade_v62_to_v61(path: &Path) {
     let connection = rusqlite::Connection::open(path).unwrap();
     type EventRow = (
@@ -310,15 +326,39 @@ fn downgrade_v62_to_v61(path: &Path) {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    let content: Vec<(String, String, String, String)> = connection
-        .prepare("SELECT session_id, lower(hex(hash)), kind, body FROM timeline_content")
+    let has_encoding = connection
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('timeline_content') WHERE name='encoding'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
         .unwrap()
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
+        .is_some();
+    let content: Vec<(String, String, String, rusqlite::types::Value, i64)> =
+        if has_encoding {
+            connection
+            .prepare(
+                "SELECT session_id, lower(hex(hash)), kind, body, encoding FROM timeline_content",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        } else {
+            connection
+                .prepare("SELECT session_id, lower(hex(hash)), kind, body FROM timeline_content")
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, 0))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
     let array_elements: Vec<(String, String, i64, String, Option<i64>)> = connection
         .prepare(
             "SELECT session_id, lower(hex(array_id)), element_index, lower(hex(content_ref)), array_length \
@@ -369,10 +409,11 @@ fn downgrade_v62_to_v61(path: &Path) {
              CREATE TABLE timeline_text_tails (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, request_id TEXT NOT NULL, tail TEXT NOT NULL, PRIMARY KEY(session_id, branch_id, request_id));",
         )
         .unwrap();
-    for (session, hash, kind, body) in content {
+    for (session, hash, kind, body, encoding) in content {
+        let body = stored_content_text(body, encoding);
         connection
             .execute(
-                "INSERT INTO timeline_content VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES (?1, ?2, ?3, ?4)",
                 rusqlite::params![session, hash, kind, body],
             )
             .unwrap();
