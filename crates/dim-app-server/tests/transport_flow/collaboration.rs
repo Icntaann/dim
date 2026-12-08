@@ -10479,3 +10479,39 @@ async fn a_member_approval_request_names_its_tool_and_risk() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
 }
+
+/// A member's report can reach its adoption after the leader's Session started
+/// closing. The write is then refused as the close's own answer: the report is
+/// dropped with the close and the shutdown still joins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_that_arrives_as_the_leader_closes_is_not_a_dispatch_failure() {
+    let (server, _agent, mut client, lead, lead_session, holder, _gate) =
+        launch_branch_team().await;
+    let collaboration = server
+        .service::<dim_app_server::collaboration::Collaboration>()
+        .unwrap();
+    let adopt = collaboration.hold_next_adopt_write();
+    say(
+        &mut client,
+        &lead,
+        tool(json!({"action": "request", "agentId": holder,
+            "prompt": "tool:echo {\"text\":\"ready\"}"})),
+        "queue",
+    )
+    .await;
+    let (held, release) = settled("the leader's report reaches its write", adopt)
+        .await
+        .expect("the report names the leader it is adopted for");
+    assert_eq!(held, lead, "the parked report names the leader");
+    let socket = server.unix_path.clone().unwrap();
+    server.shutdown();
+    settled("the leader Session starts closing", lead_session.closing()).await;
+    release.send(()).expect("the report write is released");
+    let joined = settled(
+        "the server exits after dropping the report with the close",
+        server.join(),
+    )
+    .await;
+    assert!(joined.is_ok(), "the shutdown joins: {joined:?}");
+    std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
+}
