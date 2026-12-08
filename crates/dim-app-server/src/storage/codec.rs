@@ -382,14 +382,7 @@ impl<E, T> WireEvent<E, T> {
 
     fn parts(
         &self,
-    ) -> impl Iterator<
-        Item = (
-            &E,
-            Option<&Refs>,
-            Option<&arrays::Reference>,
-            Option<&str>,
-        ),
-    > {
+    ) -> impl Iterator<Item = (&E, Option<&Refs>, Option<&arrays::Reference>, Option<&str>)> {
         let drafts = self.trace.iter().flat_map(|trace| {
             std::iter::once(&trace.original)
                 .chain(trace.steps.iter().filter_map(|step| step.result.as_ref()))

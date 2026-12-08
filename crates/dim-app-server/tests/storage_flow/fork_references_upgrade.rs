@@ -75,11 +75,7 @@ async fn a_fork_of_an_upgraded_store_keeps_whitespaced_references_and_trace_cont
 
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
-    let config = store
-        .session_config_text("source")
-        .await
-        .unwrap()
-        .unwrap();
+    let config = store.session_config_text("source").await.unwrap().unwrap();
     store
         .fork_session("source", "fork", 3, &config)
         .await
@@ -104,7 +100,9 @@ async fn a_fork_of_an_upgraded_store_keeps_whitespaced_references_and_trace_cont
         "the fork must keep the before trace's content reference: {trace_content:?}"
     );
     assert_eq!(
-        column("SELECT kind || ':' || body FROM timeline_content WHERE session_id='fork' ORDER BY 1"),
+        column(
+            "SELECT kind || ':' || body FROM timeline_content WHERE session_id='fork' ORDER BY 1"
+        ),
         column(
             "SELECT kind || ':' || body FROM timeline_content WHERE session_id='source' ORDER BY 1"
         ),
