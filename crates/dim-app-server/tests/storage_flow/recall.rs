@@ -345,11 +345,8 @@ impl ToolDriver for Collect {
         }
         Box::pin(async move {
             let mut result = ToolResult::text("plain bundle");
-            result.context_messages = Some(
-                (0..100)
-                    .map(|_| Message::text(Role::User, "m"))
-                    .collect(),
-            );
+            result.context_messages =
+                Some((0..100).map(|_| Message::text(Role::User, "m")).collect());
             Ok(result)
         })
     }
@@ -383,7 +380,11 @@ async fn recall_numeric_about_keeps_origins_whose_number_only_the_rendering_adds
             .await
             .unwrap();
         session
-            .submit("tool:collect {\"tag\":\"abc\"}".into(), InputMode::Queue, "main")
+            .submit(
+                "tool:collect {\"tag\":\"abc\"}".into(),
+                InputMode::Queue,
+                "main",
+            )
             .await
             .unwrap();
         session.idle("main").await.unwrap();
@@ -401,11 +402,9 @@ async fn recall_numeric_about_keeps_origins_whose_number_only_the_rendering_adds
             Some(100),
             "the result carries the messages whose count renders as 100"
         );
-        let payload = serde_json::to_string(&(
-            result.content.clone(),
-            result.context_messages.clone(),
-        ))
-        .unwrap();
+        let payload =
+            serde_json::to_string(&(result.content.clone(), result.context_messages.clone()))
+                .unwrap();
         assert!(
             !payload.contains("100"),
             "the raw tool payload must not carry the rendered count: {payload}"
@@ -416,7 +415,11 @@ async fn recall_numeric_about_keeps_origins_whose_number_only_the_rendering_adds
             .unwrap();
         session.idle("main").await.unwrap();
         session
-            .submit("tool:recall {\"about\":\"100\"}".into(), InputMode::Queue, "main")
+            .submit(
+                "tool:recall {\"about\":\"100\"}".into(),
+                InputMode::Queue,
+                "main",
+            )
             .await
             .unwrap();
         session.idle("main").await.unwrap();
@@ -438,7 +441,8 @@ async fn recall_numeric_about_keeps_origins_whose_number_only_the_rendering_adds
             })
             .unwrap();
         let arguments = json!({"about":"100"});
-        let expected = Narrative::new(&history[..at]).answer(calling, arguments.as_object().unwrap());
+        let expected =
+            Narrative::new(&history[..at]).answer(calling, arguments.as_object().unwrap());
         assert_eq!(actual.content, expected.content, "{arguments}");
         let ToolContent::Text(text) = &actual.content else {
             panic!("{:?}", actual.content)
@@ -483,7 +487,11 @@ async fn recall_prefers_a_short_safe_word_over_a_longer_unsafe_unicode_word() {
             .await
             .unwrap();
         session
-            .submit("tool:collect {\"tag\":\"abc\"}".into(), InputMode::Queue, "main")
+            .submit(
+                "tool:collect {\"tag\":\"abc\"}".into(),
+                InputMode::Queue,
+                "main",
+            )
             .await
             .unwrap();
         session.idle("main").await.unwrap();
@@ -525,7 +533,8 @@ async fn recall_prefers_a_short_safe_word_over_a_longer_unsafe_unicode_word() {
             })
             .unwrap();
         let arguments = json!({"about":"abc 中文100"});
-        let expected = Narrative::new(&history[..at]).answer(calling, arguments.as_object().unwrap());
+        let expected =
+            Narrative::new(&history[..at]).answer(calling, arguments.as_object().unwrap());
         assert_eq!(actual.content, expected.content, "{arguments}");
         agent.close().await.unwrap();
         store.close().await.unwrap();
