@@ -15,6 +15,6 @@ tmp="${output}.tmp.$$"
 trap 'rm -f "$tmp"' EXIT
 git -C "$repository" archive --format=tar.gz --output="$tmp" HEAD \
   .gitignore .env.example .node-version .github .agents skills AGENTS.md CLAUDE.md CONTRIBUTING.md PRODUCT.md REVIEW.md dev Cargo.toml Cargo.lock deny.toml rust-toolchain.toml LICENSE NOTICE README.md \
-  assets crates docs/INDEX.md docs/rules docs/decisions docs/design models npm runtime scripts tests vendor xtask
+  assets crates docs examples models npm runtime scripts tests vendor xtask
 mv "$tmp" "$output"
 trap - EXIT
