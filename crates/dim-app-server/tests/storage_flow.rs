@@ -14,6 +14,8 @@ mod member_queries;
 #[path = "storage_flow/property_queries.rs"]
 mod property_queries;
 
+#[path = "fixtures/content_encoding.rs"]
+mod content_encoding;
 #[path = "storage_flow/output_coalescing.rs"]
 mod output_coalescing;
 #[path = "fixtures/timeline_identity.rs"]
