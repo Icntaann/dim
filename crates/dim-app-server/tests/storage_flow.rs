@@ -292,22 +292,11 @@ fn table_columns(connection: &Connection, table: &str) -> Vec<String> {
         .unwrap()
 }
 
-/// Inserts the rows of `tables` from the complete record example in
-/// native-storage-format.md.
+/// Inserts the rows of `tables` from the native storage records fixture.
 fn insert_documented_records(connection: &Connection, tables: &[&str]) {
     use rusqlite::{params_from_iter, types::Value as SqlValue};
-    let document = include_str!("../../../docs/design/appserver/native-storage-format.md");
-    let json = document
-        .split_once("## 完整记录示例")
-        .unwrap()
-        .1
-        .split_once("```json\n")
-        .unwrap()
-        .1
-        .split_once("\n```")
-        .unwrap()
-        .0;
-    let example: serde_json::Value = serde_json::from_str(json).unwrap();
+    let example: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/native_storage_records.json")).unwrap();
     let v62 = is_v62_store(connection);
     for table in tables {
         for row in example[table].as_array().unwrap() {

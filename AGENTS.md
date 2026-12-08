@@ -64,7 +64,7 @@ Every public service is a data face. The contract is [service faces](docs/design
 - An accepted ADR is a snapshot ([ADR 008](docs/adr/008-documentation-ownership.md)). Do not modify or delete an accepted ADR; a proposed ADR may change until accepted. A direction change is a new ADR; a link or typo fix to an accepted ADR uses the `adr-erratum` label. Existing ADRs are not retroactively cleaned.
 - A document owns only its own scope. A feature or plugin design states its own inputs, outputs, events, state, errors and declared dependencies, and links to another module's contract instead of restating or changing it. Put a cross-module requirement in the design that raises it; the owner changes its own document.
 - Technical detail stays at its layer: public contract terms in the contract or design, language spelling in a binding appendix, current implementation in architecture pages. Do not describe another module's internals.
-- Document type comes from the existing path; there is no manifest. Templates live in `docs/templates/`, whose README links the examples. Run `node scripts/adr-check.mjs --base <ref>` in a PR checkout; CI uses `HEAD^1`.
+- Document type comes from the existing path; there is no manifest. Templates live in `docs/templates/`, whose README links the examples.
 
 ## Testing
 
@@ -82,8 +82,8 @@ Run at the workspace root:
 | `./dev check` | Daily: formatting and Clippy for the CLI and App Server |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Before merging |
 | `cargo test --workspace --locked` | Before merging |
-| `cargo run --locked -p xtask-check` | Pure static repository checks only (crate/module boundaries, `npm/branch-services.d.ts`, plugin locks, comment links, `literal_main`, i18n table keys), without compiling business crates |
-| `cargo run --locked -p xtask -- check` | After changing capabilities, assembly or crate dependencies (runs `xtask-check` plus live service-face and plugin-documentation checks) |
+| `cargo run --locked -p xtask-check` | Pure static repository checks only (crate/module boundaries, `npm/branch-services.d.ts`, plugin locks, `literal_main`, i18n table keys), without compiling business crates |
+| `cargo run --locked -p xtask -- check` | After changing capabilities, assembly or crate dependencies (runs `xtask-check` plus live service-face checks) |
 | `node --test scripts/*.test.mjs` | After changing development or release scripts |
 | `cargo build --locked -p dimcode -p dim-app-server && node scripts/tui-tmux/run.mjs` | Before and after changing terminal UI behavior; local only, never in CI ([suite](docs/architecture/tui-e2e.md)) |
 

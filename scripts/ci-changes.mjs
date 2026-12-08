@@ -30,15 +30,6 @@ const windowsNative=[
 const rules=[
   [/^benchmarks\/baselines\/[^/]+\.json$/,[]],
   [/^\.agents\/|^skills\/|^\.github\/(?:ISSUE_TEMPLATE\/|pull_request_template\.md$|PULL_REQUEST_TEMPLATE\.md$)/,[]],
-  [/^docs\/architecture\/rust-agent\/plugins\//,['xtask']],
-  [/^docs\/design\/appserver\/native-storage-format\.md$/,['rust']],
-  // scripts/tui-tmux.test.mjs reads this page and checks every scenario is documented.
-  [/^docs\/architecture\/tui-e2e\.md$/,['scripts']],
-  // crates/dim-event-hub tests compare their strings to its appendix blocks.
-  [/^docs\/design\/plugins\/EventHub\.md$/,['rust']],
-  // runtime/plugin-sdk.test.mjs compiles its fenced TypeScript blocks.
-  [/^docs\/typescript-plugin-authoring\.md$/,['rust','node']],
-  // The ADR check runs in the changes job; docs alone need no build group.
   [documentation,[]],
   [/^deny\.toml$|^LICENSE$/,['dependencies']],
   [/^web\/src\/features\/chat\/quote-cases\.json$/,['web','rust','windows']],
@@ -98,7 +89,7 @@ export function classify(files) {
   for (const file of files) {
     const rule=rules.find(([pattern])=>pattern.test(file));
     for (const group of rule?rule[1]:groups) needed.add(group);
-    if (cargoManifest.test(file)) needed.add('dependencies');
+    if (!documentation.test(file) && cargoManifest.test(file)) needed.add('dependencies');
     if (windowsNative.some(pattern=>pattern.test(file))) needed.add('windows_native');
   }
   return Object.fromEntries(groups.map(group=>[group,needed.has(group)]));

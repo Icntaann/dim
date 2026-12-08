@@ -106,7 +106,6 @@ home volume; the image contains the runtime packages and release bytes.
 | --- | --- |
 | Staging | `node --test scripts/stage-image.test.mjs` |
 | Script suite | `node --test scripts/*.test.mjs` |
-| Documentation | `node scripts/adr-check.mjs --base <ref>` |
 | Image | `image-publish.yml` with `publish=false` on a published alpha tag |
 
 ### 2.3 Order

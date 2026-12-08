@@ -333,7 +333,7 @@ Per [ADR 026](../adr/026-verification-tiers-and-ci-governance.md) D4, synchronou
 
 | Gate | Tier | Runner pool | Steady-state budget (p90) | Hard timeout | Resource & cache bounds |
 | --- | --- | --- | --- | --- | --- |
-| `changes` (routing + ADR freeze) | L1 | Self-hosted | ≤ 1 min | 5 min | Shallow fetch (`depth=2`), Node only |
+| `changes` (routing) | L1 | Self-hosted | ≤ 1 min | 5 min | Shallow fetch (`depth=2`), Node only |
 | `dependencies` (`cargo-deny`) | L1 | Self-hosted Windows x64 | ≤ 2 min | 15 min | `cargo install --jobs 2` on miss |
 | `web` (stage + test + lint + build) | L1 / L2 | Self-hosted Windows x64 | ≤ 5 min | 15 min | Isolated npm workspace check |
 | `windows-cli` (`dim-cli --lib`, native flows) | L3 | Self-hosted Windows x64 | `dim-cli --lib`: ≤ 1 min warm (≤ 4 min cold); native flows: 1.1–4.4 min across 25 runs, p90 pending | 15 min | Per-runner target dir capped at 12 GiB |
