@@ -2164,6 +2164,39 @@ const scenarios = [
       }
     },
   },
+  ...['scrollback', 'fullscreen'].map((mode) => ({
+    name: `${mode}_slash_at_draft_start_stays_literal`,
+    area: 'commands',
+    title: 'A slash typed at Home in a non-empty draft never executes as a command',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      const args = ['--cwd', path.join(tui.root, 'workspace')];
+      if (mode === 'fullscreen') args.push('--fullscreen');
+      const terminal = await tui.launch(args, {waitForComposer: true});
+      for (const suffix of ['', ' ']) {
+        const after = tui.model.requests.length;
+        terminal.send(`keys${suffix}`);
+        terminal.key('Home');
+        terminal.send('/');
+        const draft = /^\s*│ (?:› )?\/keys\s*│/m;
+        const screen = await terminal.waitFor(draft);
+        assert(!/type filter|Command Palette/.test(screen), 'the draft did not open a command palette');
+        for (let i = 0; i < 2; i += 1) {
+          terminal.key('Escape');
+          await sleep(100);
+          assert.match(terminal.capture(), draft);
+        }
+        terminal.key('Enter');
+        await waitForRequest(tui.model, (request) => request.tools?.length && userText(request).trim() === '/keys', {after});
+        await terminal.waitFor(ANSWER);
+        await terminal.untilComposer();
+      }
+      assert(!terminal.capture({history: true}).includes('Enter submit when idle'), 'a literal /keys did not run');
+      terminal.send('/keys');
+      terminal.key('Enter');
+      await terminal.waitFor('Enter submit when idle', {history: true});
+    },
+  })),
   {
     name: 'palette_tab_completes_and_enter_runs_the_command',
     area: 'commands',
@@ -2460,7 +2493,7 @@ const scenarios = [
   ...['scrollback', 'fullscreen'].map((mode) => ({
     name: `${mode}_dollar_opens_the_skill_picker`,
     area: 'skills',
-    title: '$ opens a Skills-only picker and Enter fills the draft before sending',
+    title: '$ opens a Skills-only picker without replacing the draft',
     async run(tui) {
       await tui.setup({
         files: {
@@ -2486,29 +2519,57 @@ const scenarios = [
       assert(await settleWithout(tui.model, (request) => userText(request).includes('$draft')), 'Enter does not send an unmatched query');
       assert.match(terminal.capture(), /\$draft\b/, 'Enter keeps an unmatched query');
       terminal.key('Escape');
-      await terminal.waitFor('Review a draft');
-      terminal.key('Escape');
-      await terminal.waitForAbsent('Review a draft');
+      await terminal.waitForAbsent('No matches');
+      await terminal.waitFor('$draft');
+      terminal.key('C-u');
 
       terminal.send('$review-');
-      await terminal.waitFor('$review-');
+      await terminal.waitFor('Review a note');
       terminal.key('Down', 'Enter');
       terminal.send('check this note');
       await terminal.waitFor('/skill:review-note check this note');
+      terminal.key('C-c');
+      await terminal.untilComposer();
+
+      terminal.send('准备  after');
+      terminal.paste('\nfirst\nsecond\nthird');
+      await terminal.waitFor('[... 4 lines]');
+      terminal.key('Home', 'Right', 'Right', 'Right');
+      terminal.send('$review-n');
+      await terminal.waitFor('Review a note');
+      assert.match(terminal.capture(), /准备 \$review-n after.*\[\.\.\. 4 lines\]/);
+      terminal.key('Escape');
+      await terminal.waitForAbsent('Review a note');
+      terminal.send('!');
+      await terminal.waitFor('准备 $review-n! after');
+      terminal.key(...Array('$review-n!'.length).fill('BSpace'));
+      terminal.send('$review-n');
+      await terminal.waitFor('Review a note');
+      terminal.key('Tab');
+      await terminal.waitFor('准备 /skill:review-note after');
+      await terminal.waitFor('[... 4 lines]');
       assert.equal(turnRequests(tui.model).length, 0, 'completing the Skill does not send');
       terminal.key('Enter');
-      const turn = await waitForRequest(tui.model, (request) => request.tools?.length && userText(request).includes('check this note'));
+      const turn = await waitForRequest(tui.model, (request) => request.tools?.length && userText(request).includes('准备 /skill:review-note after'));
       assert(userText(turn.body).includes('Read the selected review note.'), 'the submitted reference loads the selected Skill');
+      const paste = /\[Pasted text: (.+?\/paste\.txt) \(4 lines\)\]/.exec(userText(turn.body));
+      assert(paste, 'the submitted draft keeps the paste attachment');
+      assert.equal(fs.readFileSync(paste[1], 'utf8'), '\nfirst\nsecond\nthird');
       await terminal.waitFor(ANSWER);
       await terminal.untilComposer();
 
-      terminal.send('review-note');
-      terminal.key('Home');
-      terminal.send('$');
-      await terminal.waitFor('$review-note');
-      assert(!terminal.capture().includes('Tab / Enter complete'), '$ in an existing draft stays literal');
+      terminal.send('literal$');
+      await terminal.waitFor('literal$');
+      assert(!terminal.capture().includes('Tab / Enter complete'), 'word-internal $ stays literal');
+      terminal.key('C-p');
+      terminal.send('_');
+      await terminal.waitFor('_literal$');
+      terminal.key('End');
+      terminal.send(' /tmp/notes.md');
+      await terminal.waitFor('_literal$ /tmp/notes.md');
+      assert(!terminal.capture().includes('start a new session'), 'mid-draft / does not open commands');
 
-      terminal.key('End', 'C-u');
+      terminal.key('C-u');
       terminal.paste('$review-note');
       terminal.key('Enter');
       await waitForRequest(tui.model, (request) => request.tools?.length && userText(request) === '$review-note');
@@ -2555,6 +2616,8 @@ const scenarios = [
         terminal.send('/skills');
         terminal.key('Enter');
         await terminal.waitFor('Enter use');
+        terminal.send('review-demo');
+        await terminal.waitFor('> review-demo');
         terminal.key('Enter');
         terminal.key('Home');
         terminal.send('check the draft ');
