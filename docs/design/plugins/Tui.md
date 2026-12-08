@@ -194,7 +194,7 @@ clicks follow the
 [task presentation contract](../background-task-list.md#task-titles-and-composer-rows):
 
 ```text
-   ◐ 2 tasks · ◉ 3 subagents · ↻ 1 loop
+   ⠋ 2 tasks · ⠋ 3 subagents · ↻ 1 loop
  ╭─ · working…  3s ──────────────── provider / model ─╮
  │ › Ask anything... · Ctrl+J newline                  │
  ╰─────────────────────────────────────────────────────╯

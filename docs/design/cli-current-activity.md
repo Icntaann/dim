@@ -52,7 +52,7 @@ Scrollback during a dispatched batch at the default tool detail setting:
 > Fix the issue and verify
   [committed tool history]
 
-  ◐ 1 task
+  ⠋ 1 task
 +----------------------------------- provider / model -+
 | >                                                    |
 +-- Tool batch pending ---------- Unread (1) · /lines -+
@@ -61,7 +61,7 @@ Scrollback during a dispatched batch at the default tool detail setting:
 Scrollback while the model generates and a server runs in the background:
 
 ```text
-  ◐ 1 task
+  ⠋ 1 task
 +----------------------------------- provider / model -+
 | >                                                    |
 +-- Generating · this turn 24s --------------- ~/repo -+
@@ -71,7 +71,7 @@ The same generating state in narrow scrollback, with the elapsed time and
 model label omitted and the task chip still visible:
 
 ```text
-  ◐ 1 task
+  ⠋ 1 task
 +------------------------------+
 | >                            |
 +-- Generating ------- ~/repo -+

@@ -1028,7 +1028,7 @@ The interactive terminal UI has two modes over the same session. Scrollback (the
  user message
                           one normal separator row
  ◆ Thinking… · text
- ◐ 1 task · ◉ 1 subagent
+ ⠋ 1 task · ⠋ 1 subagent
  ╭─ · thinking… ─────────────────────────────╮
  │ › Ask anything... · Ctrl+J newline        │   composer stays anchored
  ╰──────────────────────────────────────────╯

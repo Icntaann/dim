@@ -177,6 +177,8 @@ const NOTICE_TTL: Duration = Duration::from_millis(2500);
 /// The live region's pulse: one beat per 250 ms.
 const PULSE: Duration = Duration::from_millis(250);
 const PULSE_FRAMES: [&str; 4] = ["·", "•", "●", "•"];
+const TASK_PULSE: Duration = Duration::from_millis(120);
+const TASK_PULSE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub fn is_interactive() -> bool {
     use std::io::IsTerminal;
@@ -1527,6 +1529,7 @@ struct App {
     exit_armed_until: Option<Instant>,
     run_started: Option<Instant>,
     last_pulse: u64,
+    task_pulse: (Instant, usize),
     /// The most message rows the queue strip has shown in this run: the
     /// strip keeps that height as the queue drains, so the composer does
     /// not hop while messages leave; an empty queue or the next run starts
@@ -2069,6 +2072,7 @@ impl App {
             queue_rows: 0,
             side_rows: 0,
             last_pulse: 0,
+            task_pulse: (Instant::now(), 0),
             history: Default::default(),
             member_history: Default::default(),
             member_choices: HashMap::new(),
@@ -2879,6 +2883,15 @@ impl App {
                 Err(()) => self.set_notice(t("The image could not be read")),
             }
             self.settle_pending_attachment();
+            changed = true;
+        }
+        if now.duration_since(self.task_pulse.0) >= TASK_PULSE
+            && self.failure.is_none()
+            && self
+                .activity_snapshot()
+                .is_some_and(|snapshot| snapshot.tasks.iter().any(|task| task.finished.is_none()))
+        {
+            self.task_pulse = (now, (self.task_pulse.1 + 1) % TASK_PULSE_FRAMES.len());
             changed = true;
         }
         if self.running() && self.prompt.is_none() {
@@ -10513,14 +10526,18 @@ impl App {
         }
     }
 
-    fn activity_row(&self, cols: usize, frame: &mut Frame) -> String {
+    fn activity_snapshot(&self) -> Option<&ViewSnapshot> {
         let task_list_open = self.fullscreen
             && matches!(&self.prompt, Some(Prompt::Tasks(panel)) if panel.shows_list());
-        let Some(snapshot) = self.snapshot.as_ref().filter(|_| {
+        self.snapshot.as_ref().filter(|_| {
             (self.prompt.is_none() || task_list_open)
                 && !self.composer.palette_open()
                 && !self.composer.mention_open()
-        }) else {
+        })
+    }
+
+    fn activity_row(&self, cols: usize, frame: &mut Frame) -> String {
+        let Some(snapshot) = self.activity_snapshot() else {
             return String::new();
         };
         let (mut tasks, mut members) = (0, 0);
@@ -10532,18 +10549,19 @@ impl App {
         }
         let mut row = String::new();
         let mut column = MARGIN + 1;
+        let pulse = TASK_PULSE_FRAMES[self.task_pulse.1];
         for (kind, count, mark, single, plural) in [
             (
                 ActivityChip::Tasks,
                 LoopCount::Known(tasks),
-                "◐",
+                pulse,
                 "1 task",
                 "{count} tasks",
             ),
             (
                 ActivityChip::Subagents,
                 LoopCount::Known(members),
-                "◉",
+                pulse,
                 "1 subagent",
                 "{count} subagents",
             ),
@@ -14650,7 +14668,7 @@ mod tests {
         app.composer.set_draft("keep this draft");
         let size = (90, 32);
         let key = |code| InputEvent::Key(KeyEvent::new(code, Modifiers::NONE));
-        let chips = "◐ 2 tasks · ◉ 1 subagent · ↻ 1 loop";
+        let chips = "⠋ 2 tasks · ⠋ 1 subagent · ↻ 1 loop";
         for fullscreen in [false, true] {
             app.fullscreen = fullscreen;
             let frame = app.frame(size);
@@ -14726,7 +14744,7 @@ mod tests {
             assert_eq!(app.composer.text(), "keep this draft");
 
             let tight = app.frame((20, 20));
-            assert_eq!(strip_escapes(&tight.live[tight.anchor]).trim(), "◐ 2 tasks");
+            assert_eq!(strip_escapes(&tight.live[tight.anchor]).trim(), "⠋ 2 tasks");
             assert_eq!(tight.activity_chips.len(), 1);
             app.open_tasks(Some(ActivityChip::Tasks));
             app.handle_input(key(KeyCode::Char('x')));

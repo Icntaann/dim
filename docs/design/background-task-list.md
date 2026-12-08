@@ -249,6 +249,10 @@ is live chrome, not transcript or committed scrollback. Keep it visible but
 non-interactive behind the Fullscreen task list. Hide it for other prompts and
 palettes, including the inline Scrollback task list.
 
+Task and subagent chips animate a single-cell Braille spinner even
+when no foreground turn is running. Counts and click targets stay in place.
+The loop icon stays static.
+
 - `tasks`: unfinished commands and observed unfinished Workflow runs of the
   current Session, excluding delegations. No extra Workflow discovery.
 - `subagents`: unfinished delegations of the same Session, including Starting.
@@ -274,7 +278,7 @@ Empty-composer Enter still opens `/tasks` when there are active tasks or
 delegations, subject to the earlier [shell and queue actions](cli-commands.md#run-keys-and-queue).
 
 ```text
-  ◐ 2 tasks · ◉ 3 subagents · ↻ 1 loop
+  ⠋ 2 tasks · ⠋ 3 subagents · ↻ 1 loop
   +-----------------------------------------------------------+
   | > Ask anything...                                         |
   +-----------------------------------------------------------+
