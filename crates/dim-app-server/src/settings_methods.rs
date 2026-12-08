@@ -6,11 +6,11 @@ use crate::{
     methods::ManagementMethods,
     protocol::Empty,
     settings::{
-        Read, SettingsError, SettingsService, SourceDeclaration, Update, Writer, holds_write_only,
+        DeclaredSource, DeclaredSources, ReadUser, ReplaceUser, Settings, SettingsFaceError,
     },
 };
 use dim_agent_capabilities::{
-    file_storage::FileError,
+    host::cancelled_on,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
 };
 use dim_agent_runtime::Names;
@@ -18,7 +18,7 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::Serialize;
 use serde_json::Value;
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 /// The JSON Schema dialect of every declared source's `schema`: the one
 /// `Declared::compile` validates with (`settings/declared.rs`).
@@ -35,7 +35,7 @@ struct SourcesReply {
 }
 
 /// One declared source as a client reads it. A separate wire type, so a
-/// field added to [`SourceDeclaration`] cannot leak into the reply by
+/// field added to [`DeclaredSource`] cannot leak into the reply by
 /// accident.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -74,39 +74,41 @@ struct ProjectListing {
     /// `{project: root}` (§4.1). It is not a durable identity.
     root: usize,
     /// The canonical working directory the root stands for.
-    cwd: PathBuf,
+    cwd: String,
 }
 
-impl From<SourceDeclaration> for SourceListing {
-    fn from(declaration: SourceDeclaration) -> Self {
-        let write_only = holds_write_only(&declaration.schema);
+impl From<DeclaredSource> for SourceListing {
+    fn from(declared: DeclaredSource) -> Self {
         let mut scopes = vec!["user"];
-        if declaration.project_file.is_some() {
+        if declared.project {
             scopes.push("project");
         }
         Self {
-            source: declaration.source,
-            schema: declaration.schema,
+            source: declared.id.source,
+            schema: declared.schema,
             scopes,
-            user_only: declaration.user_only,
-            write_only,
+            user_only: declared.user_only,
+            write_only: declared.write_only_hint,
         }
     }
 }
 
-/// The client path's wire errors (§4.3).
-fn wire(error: SettingsError) -> RpcError {
+/// The client path's wire errors (§4.3, §6): a client-supplied invalid
+/// document on `settings.update` is `invalid_params`, whereas an invalid
+/// persisted document on `settings.read` is `settings_failed`.
+fn wire(error: SettingsFaceError, document_from_client: bool) -> RpcError {
     let kind = match &error {
-        SettingsError::InvalidScope(_)
-        | SettingsError::Document(_)
-        | SettingsError::DocumentShape { .. } => {
+        SettingsFaceError::InvalidScope { .. } => {
             return RpcError::invalid(error.to_string());
         }
-        SettingsError::Closed => return RpcError::reloading(),
-        SettingsError::Cancelled => "operation_interrupted",
-        SettingsError::UnknownSource => "settings_unknown_source",
-        SettingsError::Conflict => "settings_conflict",
-        SettingsError::Storage(FileError::Unsynced { .. }) => "settings_unsynced",
+        SettingsFaceError::InvalidDocument { .. } if document_from_client => {
+            return RpcError::invalid(error.to_string());
+        }
+        SettingsFaceError::Closed => return RpcError::reloading(),
+        SettingsFaceError::Cancelled => "operation_interrupted",
+        SettingsFaceError::UnknownSource => "settings_unknown_source",
+        SettingsFaceError::Conflict => "settings_conflict",
+        SettingsFaceError::Unsynced { .. } => "settings_unsynced",
         _ => "settings_failed",
     };
     RpcError::app(-32000, kind, error.to_string())
@@ -115,7 +117,7 @@ fn wire(error: SettingsError) -> RpcError {
 /// Process owner of the `settings` management namespace. A client write may
 /// change user-only fields.
 pub struct SettingsMethodsPlugin {
-    service: Key<SettingsService>,
+    service: Key<Settings>,
     methods: Key<ManagementMethods>,
 }
 impl SettingsMethodsPlugin {
@@ -156,28 +158,21 @@ impl DynPlugin for SettingsMethodsPlugin {
                     Box::pin(async move {
                         match method.as_str() {
                             "settings.read" => {
-                                let Read { source, scope } = params(value)?;
+                                let request: ReadUser = params(value)?;
                                 reply(
                                     service
-                                        .read_declared(&source, scope, &stopping)
+                                        .read_user(request, cancelled_on(&stopping))
                                         .await
-                                        .map_err(wire)?,
+                                        .map_err(|error| wire(error, false))?,
                                 )
                             }
                             "settings.update" => {
-                                let update: Update = params(value)?;
+                                let update: ReplaceUser = params(value)?;
                                 reply(
                                     service
-                                        .update_declared(
-                                            &update.source,
-                                            update.scope,
-                                            &update.expected_revision,
-                                            update.document,
-                                            Writer::Client,
-                                            &stopping,
-                                        )
+                                        .replace_user(update, cancelled_on(&stopping))
                                         .await
-                                        .map_err(wire)?,
+                                        .map_err(|error| wire(error, true))?,
                                 )
                             }
                             "settings.sources" => {
@@ -185,7 +180,7 @@ impl DynPlugin for SettingsMethodsPlugin {
                                 reply(SourcesReply {
                                     dialect: DIALECT,
                                     sources: service
-                                        .declarations()
+                                        .declared_sources(DeclaredSources { instance: None })
                                         .into_iter()
                                         .map(SourceListing::from)
                                         .collect(),
@@ -195,9 +190,12 @@ impl DynPlugin for SettingsMethodsPlugin {
                                 let _: Empty = params(value)?;
                                 reply(ProjectsReply {
                                     projects: service
-                                        .project_sources()
+                                        .authorized_projects()
                                         .into_iter()
-                                        .map(|(root, cwd)| ProjectListing { root, cwd })
+                                        .map(|project| ProjectListing {
+                                            root: project.root,
+                                            cwd: project.cwd,
+                                        })
                                         .collect(),
                                 })
                             }

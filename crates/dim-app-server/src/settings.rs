@@ -24,9 +24,10 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use declared::Declared;
 pub use declared::{
-    DocumentCheck, Settings, SourceDeclaration, Writer, holds_write_only, without_write_only,
+    AgentDocument, AgentSet, AuthorizeProject, Change, DeclaredSource, DeclaredSources,
+    DocumentCheck, ReadSettings, ReadUser, ReplaceUser, Settings, SettingsFaceError,
+    SourceDeclaration, SourceId,
 };
-pub(crate) use declared::{Read, Update};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
@@ -65,6 +66,13 @@ pub enum SettingsError {
     Persistence,
     #[error("settings worker failed: {0}")]
     Worker(#[from] tokio::task::JoinError),
+    /// A source cannot be registered: its declaration is invalid, or its
+    /// name or file is registered already.
+    #[error("settings source {namespace}: {reason}")]
+    Registration { namespace: String, reason: String },
+    /// A source id names another row's registration.
+    #[error("invalid settings source id")]
+    InvalidSource,
 }
 impl From<FileError> for SettingsError {
     fn from(error: FileError) -> Self {
@@ -103,6 +111,26 @@ impl SettingsError {
     }
 }
 pub type Result<T> = std::result::Result<T, SettingsError>;
+impl SettingsError {
+    /// The wire code of a failure (§6), for callers that forward it.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::UnknownSource => "unknown_source",
+            Self::InvalidSource => "invalid",
+            Self::InvalidScope(_) => "invalid_scope",
+            Self::Document(_)
+            | Self::DocumentShape { .. }
+            | Self::Invalid(_)
+            | Self::Registration { .. } => "invalid_document",
+            Self::UserOnlyField(_) => "user_only",
+            Self::Conflict => "conflict",
+            Self::Storage(FileError::Unsynced { .. }) => "unsynced",
+            Self::Closed => "closed",
+            Self::Cancelled => "cancelled",
+            Self::Storage(_) | Self::Persistence | Self::Worker(_) => "storage",
+        }
+    }
+}
 
 /// Declared in the capabilities crate, so listeners in any crate share the type.
 pub use dim_agent_capabilities::settings::{SettingsChanged, SettingsScope, settings_changes};
@@ -114,7 +142,7 @@ pub struct ProjectAuthorized {
     #[serde(skip)]
     pub name: String,
     pub root: usize,
-    pub cwd: PathBuf,
+    pub cwd: String,
 }
 impl Event for ProjectAuthorized {
     const NAME: &'static str = "";
@@ -186,7 +214,10 @@ enum Kind {
     Declared(Arc<Declared>),
 }
 
-pub struct SettingsService {
+/// The storage engine behind `settings` ([#2091](https://github.com/arcships/dim/issues/2091)):
+/// registered documents, their files or their `user/<source>` rows, revisions
+/// and the cwd → project-root table. `Settings` is the only way in.
+pub(crate) struct SettingsEngine {
     files: Arc<FileStorage>,
     roots: Arc<FileStorageRoots>,
     home: PathBuf,
@@ -204,11 +235,14 @@ pub struct SettingsService {
     /// Holds a registration's file check and insertion together.
     registering: Mutex<()>,
 }
-impl SettingsService {
+impl SettingsEngine {
     /// Registers the Rust source `D` for as long as the plugin that owns
     /// `ctx` is loaded. A source name or file registered already fails.
-    pub fn register<D: BusinessDocument>(&self, ctx: &Ctx) -> rutis::Result<()> {
-        let failed = |error: SettingsError| registration_failed(D::NAMESPACE, error.to_string());
+    pub(crate) fn register<D: BusinessDocument>(&self, ctx: &Ctx) -> Result<SourceId> {
+        let failed = |error: SettingsError| SettingsError::Registration {
+            namespace: D::NAMESPACE.to_owned(),
+            reason: error.to_string(),
+        };
         validate_namespace(D::NAMESPACE).map_err(failed)?;
         validate_file(D::USER_FILE).map_err(failed)?;
         if let Some(file) = D::PROJECT_FILE {
@@ -225,31 +259,24 @@ impl SettingsService {
             },
         )
     }
-    /// Checks and registers a JSON Schema source for as long as the plugin
-    /// that owns `ctx` is loaded. An invalid declaration, or a source name or
-    /// file registered already, fails.
-    pub fn register_declared(
-        &self,
-        ctx: &Ctx,
-        declaration: SourceDeclaration,
-    ) -> rutis::Result<()> {
-        self.register_declared_checked(ctx, declaration, None)
-    }
-
-    /// [`SettingsService::register_declared`] with the owner's rule beyond
+    /// [`SettingsEngine::register`] with the owner's rule beyond
     /// the schema: an in-process Rust owner whose document has a typed
     /// reader registers the reader's own decode, so an accepted write or
     /// import is always one the reader decodes (#2235 PR 1b). The check runs
     /// after the schema on every write and read.
-    pub fn register_declared_checked(
+    pub(crate) fn register_declared_checked(
         &self,
         ctx: &Ctx,
         declaration: SourceDeclaration,
         check: Option<declared::DocumentCheck>,
-    ) -> rutis::Result<()> {
+    ) -> Result<SourceId> {
         let source = declaration.source.clone();
-        let declared = Declared::compile(declaration, check)
-            .map_err(|reason| registration_failed(&source, reason))?;
+        let declared = Declared::compile(declaration, check).map_err(|reason| {
+            SettingsError::Registration {
+                namespace: source.clone(),
+                reason,
+            }
+        })?;
         let (user_file, project_file) = declared.files();
         self.insert(
             ctx,
@@ -262,20 +289,8 @@ impl SettingsService {
             },
         )
     }
-    /// The declarations of every registered JSON Schema source, by source
-    /// name, for the client's `settings.sources` listing.
-    pub fn declarations(&self) -> Vec<SourceDeclaration> {
-        self.sources
-            .all()
-            .iter()
-            .filter_map(|registered| match &registered.value.kind {
-                Kind::Declared(declared) => Some(declared.declaration().clone()),
-                Kind::Rust(_) => None,
-            })
-            .collect()
-    }
     /// Two sources sharing a name or a file would share a persisted document.
-    fn insert(&self, ctx: &Ctx, name: &str, source: Source) -> rutis::Result<()> {
+    fn insert(&self, ctx: &Ctx, name: &str, source: Source) -> Result<SourceId> {
         let _guard = self.registering.lock().unwrap();
         let taken = self.sources.get(name).is_some()
             || self.sources.all().iter().any(|other| {
@@ -283,23 +298,26 @@ impl SettingsService {
                     || (other.value.project_file.is_some()
                         && other.value.project_file == source.project_file)
             });
+        let refused = |reason: String| SettingsError::Registration {
+            namespace: name.to_owned(),
+            reason,
+        };
         if taken {
-            return Err(registration_failed(
-                name,
-                "its name or file is registered already".into(),
-            ));
+            return Err(refused("its name or file is registered already".into()));
         }
-        self.sources.register(ctx, name, source)?;
-        Ok(())
+        self.sources
+            .register(ctx, name, source)
+            .map_err(|error| refused(error.to_string()))?;
+        Ok(SourceId {
+            instance: ctx.instance().to_string(),
+            source: name.to_owned(),
+        })
     }
-    pub async fn authorize_project(
+    pub(crate) async fn authorize_project(
         self: &Arc<Self>,
-        cwd: PathBuf,
+        cwd: String,
         cancel: &CancellationToken,
     ) -> Result<usize> {
-        if cwd.to_str().is_none() {
-            return Err(SettingsError::Invalid("project cwd must be UTF-8"));
-        }
         let task = {
             let _guard = self.gate.lock().unwrap();
             self.check_open(cancel)?;
@@ -308,14 +326,18 @@ impl SettingsService {
             self.updates.spawn(async move {
                 let root = owner
                     .roots
-                    .add_root(AddRoot {
-                        path: cwd.to_string_lossy().into_owned(),
-                    })
+                    .add_root(AddRoot { path: cwd.clone() })
                     .await?
                     .root;
                 let _guard = owner.gate.lock().unwrap();
                 owner.check_open(&cancel)?;
-                if owner.projects.lock().unwrap().insert(cwd.clone(), root) != Some(root) {
+                if owner
+                    .projects
+                    .lock()
+                    .unwrap()
+                    .insert(PathBuf::from(&cwd), root)
+                    != Some(root)
+                {
                     owner.emit(ProjectAuthorized {
                         name: project_authorizations(),
                         root,
@@ -327,10 +349,7 @@ impl SettingsService {
         };
         task.await?
     }
-    pub fn project_root(&self, cwd: &Path) -> Option<usize> {
-        self.projects.lock().unwrap().get(cwd).copied()
-    }
-    pub fn project_path(&self, root: usize) -> Result<PathBuf> {
+    pub(crate) fn project_path(&self, root: usize) -> Result<PathBuf> {
         self.projects
             .lock()
             .unwrap()
@@ -339,12 +358,12 @@ impl SettingsService {
             .map(|(path, _)| path.clone())
             .ok_or(SettingsError::Invalid("unauthorized project"))
     }
-    pub fn project_sources(&self) -> Vec<(usize, PathBuf)> {
+    pub(crate) fn project_sources(&self) -> Vec<(usize, String)> {
         self.projects
             .lock()
             .unwrap()
             .iter()
-            .map(|(path, index)| (*index, path.clone()))
+            .map(|(path, index)| (*index, path.to_string_lossy().into_owned()))
             .collect()
     }
     /// Releases the directory descriptor held for `cwd`'s authorized root. The
@@ -354,7 +373,7 @@ impl SettingsService {
     /// only once no loaded Session uses the project; releasing earlier would
     /// still be correct, because a descriptor is reopened from its path, and
     /// would only cost that open.
-    pub fn release_project(&self, cwd: &Path) {
+    pub(crate) fn release_project(&self, cwd: &Path) {
         let root = self.projects.lock().unwrap().get(cwd).copied();
         if let Some(root) = root {
             dim_agent_capabilities::file_storage::release_root(&self.files, root);
@@ -414,7 +433,7 @@ impl SettingsService {
             Ok(())
         }
     }
-    pub async fn read<D: BusinessDocument>(
+    pub(crate) async fn read<D: BusinessDocument>(
         &self,
         scope: SettingsScope,
         cancel: &CancellationToken,
@@ -423,7 +442,9 @@ impl SettingsService {
         let path = self.path::<D>(scope)?;
         self.read_source(typed::<D>(), path, scope, cancel).await
     }
-    pub async fn update<D: BusinessDocument>(
+    /// A client's whole-document write of a typed source at the revision it
+    /// read; a stale revision is `conflict`.
+    pub(crate) async fn replace_typed_user<D: BusinessDocument>(
         self: &Arc<Self>,
         scope: SettingsScope,
         expected: &str,
@@ -444,6 +465,43 @@ impl SettingsService {
         )
         .await
     }
+    /// Applies `change` to the stored document and writes the result: the
+    /// callback runs outside the commit order, and is run again when the
+    /// stored document moved meanwhile, so an owner states a change and never
+    /// a revision.
+    pub(crate) async fn change<D: BusinessDocument>(
+        self: &Arc<Self>,
+        scope: SettingsScope,
+        change: impl Fn(&D) -> Result<D>,
+        cancel: &CancellationToken,
+    ) -> Result<SettingsSnapshot<D>> {
+        self.check_open(cancel)?;
+        let path = self.path::<D>(scope)?;
+        let format = typed::<D>();
+        loop {
+            self.check_open(cancel)?;
+            let current = self
+                .read_source(format.clone(), path.clone(), scope, cancel)
+                .await?;
+            let document = change(&current.document)?;
+            document.validate()?;
+            let written = self
+                .replace(
+                    format.clone(),
+                    path.clone(),
+                    scope,
+                    &current.revision,
+                    document,
+                    |_, _| Ok(()),
+                    cancel,
+                )
+                .await;
+            match written {
+                Err(SettingsError::Conflict) => continue,
+                written => return written,
+            }
+        }
+    }
     async fn read_source<F: Format>(
         &self,
         format: Arc<F>,
@@ -457,14 +515,15 @@ impl SettingsService {
                 .await
                 .map(|(_, snapshot)| snapshot);
         }
-        let reply = self
-            .files
-            .read(ReadRequest {
+        let reply = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(SettingsError::Cancelled),
+            reply = self.files.read(ReadRequest {
                 path,
                 offset: None,
                 length: None,
-            })
-            .await?;
+            }) => reply?,
+        };
         let bytes = match reply.data {
             None => None,
             Some(data) => Some(data.decode()?),
@@ -619,11 +678,77 @@ impl SettingsService {
         task.await?
     }
 }
-fn registration_failed(source: &str, reason: String) -> rutis::Error {
-    rutis::Error::from(ErrorKind::PluginFailed(
-        format!("settings source {source}: {reason}").into(),
-    ))
+
+/// The Rust spelling of a `BusinessDocument` source's `register`
+/// (the contract appendix's `register_typed`): the document type is the
+/// encoding, so the declaration carries no JSON Schema.
+///
+/// A source name or file registered already, or an invalid namespace or file,
+/// fails the calling row's `apply`.
+pub fn register_typed<D: BusinessDocument>(
+    settings: &Settings,
+    ctx: &Ctx,
+) -> rutis::Result<SourceId> {
+    settings
+        .0
+        .register::<D>(ctx)
+        .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.to_string().into())))
 }
+
+/// [`Settings::register`] with the owner's rule beyond the schema, which runs
+/// after the schema on every write and read.
+pub fn register_declared_checked(
+    settings: &Settings,
+    ctx: &Ctx,
+    declaration: SourceDeclaration,
+    check: DocumentCheck,
+) -> rutis::Result<SourceId> {
+    settings
+        .0
+        .register_declared_checked(ctx, declaration, Some(check))
+        .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.to_string().into())))
+}
+
+/// The owner's read of its own typed document, without a revision.
+pub async fn read_typed<D: BusinessDocument>(
+    settings: &Settings,
+    scope: SettingsScope,
+    cancel: &CancellationToken,
+) -> Result<SettingsSnapshot<D>> {
+    settings.0.read::<D>(scope, cancel).await
+}
+
+/// A client's whole-document write of a typed source at the revision it read.
+pub async fn replace_typed<D: BusinessDocument>(
+    settings: &Arc<Settings>,
+    scope: SettingsScope,
+    expected: &str,
+    document: D,
+    cancel: &CancellationToken,
+) -> Result<SettingsSnapshot<D>> {
+    settings
+        .0
+        .replace_typed_user(scope, expected, document, cancel)
+        .await
+}
+
+/// The owner's one change of its typed document: `change` is the current
+/// document in, the next document out, and Settings serializes, validates and
+/// retries the write.
+pub async fn change_typed<D: BusinessDocument>(
+    settings: &Arc<Settings>,
+    scope: SettingsScope,
+    change: impl Fn(&D) -> Result<D>,
+    cancel: &CancellationToken,
+) -> Result<SettingsSnapshot<D>> {
+    settings.0.change::<D>(scope, change, cancel).await
+}
+
+/// Releases the directory descriptor held for `cwd`'s authorized root.
+pub(crate) fn release_project(settings: &Settings, cwd: &Path) {
+    settings.0.release_project(cwd);
+}
+
 fn validate_namespace(value: &str) -> Result<()> {
     if value.is_empty()
         || !value
@@ -728,7 +853,7 @@ impl DynPlugin for SettingsPlugin {
                 .map_err(|error| {
                     rutis::Error::from(ErrorKind::PluginFailed(error.to_string().into()))
                 })?;
-            let service = Arc::new(SettingsService {
+            let engine = Arc::new(SettingsEngine {
                 files,
                 roots,
                 home,
@@ -742,7 +867,7 @@ impl DynPlugin for SettingsPlugin {
                 sources: Arc::default(),
                 registering: Mutex::new(()),
             });
-            let owner = service.clone();
+            let owner = engine.clone();
             ctx.effect(move || async move {
                 {
                     let _guard = owner.gate.lock().unwrap();
@@ -752,8 +877,7 @@ impl DynPlugin for SettingsPlugin {
                 owner.updates.wait().await;
                 Ok(())
             })?;
-            declared::provide(ctx, &service)?;
-            ctx.provide_as::<SettingsService>(service)?;
+            ctx.provide_as::<Settings>(Arc::new(Settings(engine)))?;
             Ok(Effect::Done)
         })
     }

@@ -5,11 +5,8 @@
 //! [PromptSources §3]: ../../../docs/design/plugins/PromptSources.md
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
-    adapters::MockTools,
-    defaults,
-    model_provider::ModelProviderPlugin,
-    permission::{CommandRules, NoCommandRules},
-    prompt_sources,
+    adapters::MockTools, defaults, model_provider::ModelProviderPlugin,
+    permission::PermissionRules, prompt_sources,
 };
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Session};
@@ -64,7 +61,7 @@ fn builder(with_sources: bool) -> AgentBuilder {
         defaults::install(&mut builder);
     }
     if with_sources {
-        builder.session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))));
+        builder.session_value(Arc::new(PermissionRules::empty()));
     }
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, Arc::new(MockTools));

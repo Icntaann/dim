@@ -2,7 +2,7 @@
 //! the `plugin` tool. A command goes to PluginManager's methods, or to
 //! Settings for `config`; Permission decides each call like any tool call.
 use super::{Manager, PluginError};
-use crate::settings::{SettingsScope, holds_write_only, without_write_only};
+use crate::settings::SettingsScope;
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
@@ -68,7 +68,7 @@ const COMMANDS: [(&str, &str, &str); 9] = [
     (
         "config",
         "config <name> [set <key> <value>]",
-        "Without set: shows the business configuration of the plugin a name uses, each Settings source it registered while running, with its user document, revision, JSON Schema and user-only fields. A member the schema marks writeOnly (a secret) is left out of the document and its JSON Pointer listed in writeOnlySet when it holds a value. With set: replaces the top-level member <key> of that document (write <source>.<key> when the plugin has several sources) with <value>, parsed as JSON or else taken as a string; quote a value with spaces. Settings checks the schema and the revision read just before; user-only fields, and members that are or contain writeOnly ones, are changed only by the user. The plugin reads the new value when it next needs it, without a restart.",
+        "Without set: shows the business configuration of the plugin a name uses, each Settings source it registered while running, with its user document, JSON Schema and user-only fields. A member the schema marks writeOnly (a secret) is left out of the document and its JSON Pointer listed in writeOnlySet when it holds a value. With set: replaces the top-level member <key> of that document (write <source>.<key> when the plugin has several sources) with <value>, parsed as JSON or else taken as a string; quote a value with spaces. Settings checks the schema and handles concurrent updates internally; user-only fields, and members that are or contain writeOnly ones, are changed only by the user. The plugin reads the new value when it next needs it, without a restart.",
     ),
     (
         "help",
@@ -262,24 +262,26 @@ impl Plugin {
         let Some((key, value)) = set else {
             let mut shown = Vec::new();
             for source in &sources {
+                let name = &source.id.source;
                 shown.push(
                     match settings
-                        .read(&source.source, SettingsScope::User, cancel)
+                        .agent_read(
+                            crate::settings::ReadUser {
+                                source: name.clone(),
+                                scope: SettingsScope::User,
+                            },
+                            dim_agent_capabilities::host::cancelled_on(cancel),
+                        )
                         .await
                     {
-                        Ok(snapshot) => {
-                            let (document, set) =
-                                without_write_only(&source.schema, snapshot.document);
-                            json!({
-                                "source": source.source,
-                                "revision": snapshot.revision,
-                                "document": document,
-                                "writeOnlySet": set,
-                                "schema": source.schema,
-                                "userOnly": source.user_only,
-                            })
-                        }
-                        Err(error) => json!({"source": source.source, "error": error.to_string()}),
+                        Ok(view) => json!({
+                            "source": name,
+                            "document": view.document,
+                            "writeOnlySet": view.write_only,
+                            "schema": source.schema,
+                            "userOnly": source.user_only,
+                        }),
+                        Err(error) => json!({"source": name, "error": error.to_string()}),
                     },
                 );
             }
@@ -292,47 +294,35 @@ impl Plugin {
                 .and_then(|(source, member)| {
                     sources
                         .iter()
-                        .find(|declared| declared.source == source)
+                        .find(|declared| declared.id.source == source)
                         .map(|declared| (declared, member))
                 })
                 .ok_or_else(|| {
-                    let names: Vec<_> = sources.iter().map(|s| s.source.as_str()).collect();
+                    let names: Vec<_> = sources.iter().map(|s| s.id.source.as_str()).collect();
                     format!(
                         "plugin {name:?} has several sources ({}); write the key as <source>.<key>",
                         names.join(", ")
                     )
                 })?,
         };
-        if source.schema["properties"]
-            .get(member)
-            .is_some_and(holds_write_only)
-        {
-            return Err(format!(
-                "settings member {member} holds a write-only value; only the user sets it"
-            ));
-        }
-        let current = settings
-            .read(&source.source, SettingsScope::User, cancel)
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut document = current.document;
-        document[member] = value;
-        let updated = settings
-            .update(
-                &source.source,
-                SettingsScope::User,
-                &current.revision,
-                document,
-                cancel,
+        let source_name = source.id.source.clone();
+        let pointer = format!("/{}", member.replace('~', "~0").replace('/', "~1"));
+        let view = settings
+            .agent_set(
+                crate::settings::AgentSet {
+                    source: source_name.clone(),
+                    scope: SettingsScope::User,
+                    pointer,
+                    value,
+                },
+                dim_agent_capabilities::host::cancelled_on(cancel),
             )
             .await
             .map_err(|error| error.to_string())?;
-        let (document, set) = without_write_only(&source.schema, updated.document);
         Ok(json!({
-            "source": source.source,
-            "revision": updated.revision,
-            "document": document,
-            "writeOnlySet": set,
+            "source": source_name,
+            "document": view.document,
+            "writeOnlySet": view.write_only,
         }))
     }
 }

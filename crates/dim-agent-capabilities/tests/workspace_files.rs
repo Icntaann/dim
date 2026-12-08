@@ -3735,7 +3735,6 @@ mod toolhost {
     use super::*;
     use dim_agent_capabilities::{
         defaults,
-        execution_settings::ExecutionSettingsHost,
         host_platform::{
             ExecShellRuntime, HostFacts, HostPlatform, OutputEncoding, ShellEdition, ShellSource,
             ShellStatus, testing,
@@ -3761,7 +3760,10 @@ mod toolhost {
         }))
         .unwrap();
         facts.home = workspace.clone();
-        facts.execution = Some(ExecutionSettingsHost::fixed(Default::default()));
+        let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
+            Default::default(),
+        );
+        facts.execution = Some(Arc::new(execution));
         let platform = testing::platform_with(facts);
         let mut builder = AgentBuilder::new(AgentConfig::default());
         defaults::mock_model_hosts(&mut builder);

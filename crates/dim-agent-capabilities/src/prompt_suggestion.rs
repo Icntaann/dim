@@ -7,13 +7,14 @@
 //! provider reads the conversation's cached prefix. The reply is one validated
 //! line, delivered as a Session notice; nothing enters the Timeline.
 //!
-//! The `prompt-suggestion` Settings source belongs to the App Server
-//! ([`PromptSuggestionSettingsHost`]); the part reads it at each decision and
-//! stays idle while it is off.
+//! The `prompt-suggestion` Settings source belongs to the App Server, which
+//! serves it as `promptSuggestionSettings`; the part reads it at each
+//! decision through [`PromptSuggestionSettingsRead`] and stays idle while it
+//! is off.
 use crate::history::fold_output_parts;
 use crate::host::{
-    HostError, ModelChunk, ModelConnection, ModelHost, ModelStream, ProviderConnectionResolver,
-    ResolvedModelConnection,
+    CancelledFn, HostError, HostFuture, ModelChunk, ModelConnection, ModelHost, ModelStream,
+    ProviderConnectionResolver, ResolvedModelConnection, cancelled_on, read_until_cancelled,
 };
 use crate::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply,
@@ -32,7 +33,6 @@ use dim_agent_types::{
 use futures_util::StreamExt;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::{HostDispatch, Reply as BridgeReply, Value as BridgeValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -57,14 +57,14 @@ const REQUEST_ID: &str = "requestId";
 /// never an invented value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PromptSuggestionSettings {
+pub struct PromptSuggestionConfig {
     pub enabled: bool,
     pub max_chars: u32,
 }
 fn default_max_chars() -> u32 {
     80
 }
-impl Default for PromptSuggestionSettings {
+impl Default for PromptSuggestionConfig {
     fn default() -> Self {
         Self {
             enabled: false,
@@ -73,81 +73,57 @@ impl Default for PromptSuggestionSettings {
     }
 }
 
-/// What `promptSuggestionSettingsHost` fails with: `{code, message}`.
+/// What `promptSuggestionSettings` fails with: `{code, message}`.
 #[derive(Debug, serde::Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum PromptSuggestionSettingsError {
     #[error("{message}")]
     Failed { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
 }
 
-/// An owner's read of the document, bound as the face's one operation. The
-/// owner bounds it by its own lifetime; a caller ends it by dropping the call.
-pub type PromptSuggestionSettingsRead = Arc<
-    dyn Fn(
-            CancellationToken,
-        )
-            -> BoxFuture<'static, Result<PromptSuggestionSettings, PromptSuggestionSettingsError>>
-        + Send
-        + Sync,
->;
+impl From<HostError> for PromptSuggestionSettingsError {
+    fn from(error: HostError) -> Self {
+        match error {
+            HostError::Cancelled(message) => Self::Cancelled { message },
+            HostError::Failed { message, .. } => Self::Failed { message },
+        }
+    }
+}
 
-/// The `promptSuggestionSettingsHost` face: `read` is the one operation,
-/// served under the name for any language and called directly by the Session
-/// part through the binding that holds it.
-#[derive(Clone)]
-pub struct PromptSuggestionSettingsHost(PromptSuggestionSettingsRead);
+/// Host implementation behind [`PromptSuggestionSettings`]: reads the
+/// `prompt-suggestion` document as it stands now.
+pub trait PromptSuggestionSettingsRead: Send + Sync + 'static {
+    fn read(&self, cancel: CancellationToken) -> HostFuture<'_, PromptSuggestionConfig>;
+}
 
-impl PromptSuggestionSettingsHost {
-    /// Binds an owner's read as the face's operation.
-    pub fn new(read: PromptSuggestionSettingsRead) -> Self {
+/// The `promptSuggestionSettings` data face: both PromptSuggestion and plugins
+/// of other languages read the feature's switch and length limit through it.
+pub struct PromptSuggestionSettings(Arc<dyn PromptSuggestionSettingsRead>);
+
+impl PromptSuggestionSettings {
+    pub fn new(read: Arc<dyn PromptSuggestionSettingsRead>) -> Self {
         Self(read)
     }
+}
 
-    /// The `prompt-suggestion` document as its source holds it now.
+impl dim_agent_runtime::PublicService for PromptSuggestionSettings {}
+
+#[rutis::service(name = "promptSuggestionSettings")]
+impl PromptSuggestionSettings {
+    /// The feature's switch and length limit in force now.
     pub async fn read(
         &self,
-        cancel: CancellationToken,
-    ) -> std::result::Result<PromptSuggestionSettings, PromptSuggestionSettingsError> {
-        crate::port_faces::read(
-            cancel,
-            || PromptSuggestionSettingsError::Failed {
-                message: format!("{SETTINGS}: cancelled"),
-            },
-            |cancel| (self.0)(cancel),
+        cancelled: CancelledFn,
+    ) -> Result<PromptSuggestionConfig, PromptSuggestionSettingsError> {
+        read_until_cancelled(
+            cancelled,
+            || HostError::Cancelled("prompt suggestion settings read cancelled".into()),
+            |cancel| self.0.read(cancel),
         )
         .await
-    }
-}
-
-/// Provides one owner's [`PromptSuggestionSettingsHost`]: the binding its Rust
-/// readers hold and the face any other language calls by name.
-pub fn provide_settings(ctx: &Ctx, host: &PromptSuggestionSettingsHost) -> rutis::Result<()> {
-    let host = Arc::new(host.clone());
-    ctx.provide_at(Key::<PromptSuggestionSettingsHost>::of(), host.clone())?;
-    ctx.provide_at(
-        crate::port_faces::face_key::<PromptSuggestionSettingsHost>(),
-        host,
-    )?;
-    Ok(())
-}
-
-const SETTINGS: &str = "promptSuggestionSettingsHost";
-
-impl HostDispatch for PromptSuggestionSettingsHost {
-    fn methods(&self) -> Option<Value> {
-        Some(json!({"read": "async"}))
-    }
-
-    fn invoke(&self, method: &str, args: BridgeValue) -> BridgeReply {
-        if method != "read" {
-            return Err(crate::port_faces::unknown_method(SETTINGS, method));
-        }
-        let crate::port_faces::Empty {} = crate::port_faces::request(SETTINGS, args)?;
-        let host = self.clone();
-        crate::port_faces::serving(SETTINGS, async move {
-            host.read(CancellationToken::new()).await
-        })
+        .map_err(PromptSuggestionSettingsError::from)
     }
 }
 
@@ -493,7 +469,7 @@ impl State {
 struct Hosts {
     model: Arc<ModelHost>,
     resolver: Option<Arc<ProviderConnectionResolver>>,
-    settings: Option<Arc<PromptSuggestionSettingsHost>>,
+    settings: Option<Arc<PromptSuggestionSettings>>,
     tree: Arc<TimelineTree>,
     scope: Arc<SessionScope>,
 }
@@ -506,7 +482,7 @@ struct PromptSuggestionPlugin {
     tree: Key<TimelineTree>,
     model: Key<ModelHost>,
     resolver: Option<Key<ProviderConnectionResolver>>,
-    settings: Option<Key<PromptSuggestionSettingsHost>>,
+    settings: Option<Key<PromptSuggestionSettings>>,
 }
 
 impl PromptSuggestionPlugin {
@@ -520,8 +496,8 @@ impl PromptSuggestionPlugin {
             model: names.key()?,
             resolver: process_resolver.then(|| names.key()).transpose()?,
             settings: names
-                .registered::<PromptSuggestionSettingsHost>()
-                .then(|| names.key::<PromptSuggestionSettingsHost>())
+                .registered::<PromptSuggestionSettings>()
+                .then(|| names.key::<PromptSuggestionSettings>())
                 .transpose()?,
         })
     }
@@ -570,7 +546,7 @@ impl DynPlugin for PromptSuggestionPlugin {
                 None => None,
             };
             let settings = match &self.settings {
-                Some(key) => ctx.get_at(key),
+                Some(key) => Some(ctx.require_at(key)?),
                 None => None,
             };
             let part = Arc::new(Part {
@@ -787,13 +763,13 @@ impl Part {
     async fn read_settings(
         &self,
         cancel: CancellationToken,
-    ) -> Result<PromptSuggestionSettings, RpcError> {
+    ) -> Result<PromptSuggestionConfig, RpcError> {
         match &self.hosts.settings {
-            Some(host) => host
-                .read(cancel)
+            Some(port) => port
+                .read(cancelled_on(&cancel))
                 .await
                 .map_err(|error| RpcError::service("failed", error.to_string())),
-            None => Ok(PromptSuggestionSettings::default()),
+            None => Ok(PromptSuggestionConfig::default()),
         }
     }
 
@@ -1116,7 +1092,7 @@ impl Part {
         &self,
         state: &State,
         turn_id: &str,
-        settings: &PromptSuggestionSettings,
+        settings: &PromptSuggestionConfig,
         invocation: u64,
         line: &str,
     ) -> &'static str {
@@ -1135,7 +1111,7 @@ impl Part {
         &self,
         state: &State,
         turn_id: &str,
-        settings: &PromptSuggestionSettings,
+        settings: &PromptSuggestionConfig,
         own: Option<u64>,
         line: &str,
     ) -> Decision {

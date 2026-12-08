@@ -9,7 +9,7 @@ pub use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TimelineTree, Tr
 use dim_agent_capabilities::{
     defaults,
     environment_clients::{SessionClientsHost, SessionPresences},
-    execution_settings::{ExecutionSettings, ExecutionSettingsHost},
+    execution_settings::ExecutionSettings,
     history::HistoryRenderer,
     host::*,
     host_platform::{
@@ -17,7 +17,8 @@ use dim_agent_capabilities::{
         ShellStatus,
     },
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, NoCommandRules},
+    permission::PermissionRules,
+    prompt_settings::PromptSettings,
     prompt_sources,
     skill_settings::{SkillSettings, SkillSettingsHost},
     skills::{self, MemorySkillSettings, SkillsCatalog, SkillsCatalogPlugin},
@@ -120,7 +121,11 @@ pub fn platform(home: &Path) -> HostFacts {
     facts.arch = "x64".into();
     facts.timezone = Some("Asia/Shanghai".into());
     facts.env.clear();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(Arc::new(
+        dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
+            dim_agent_capabilities::execution_settings::Switches::default(),
+        ),
+    ));
     facts
 }
 
@@ -692,23 +697,19 @@ pub struct Options {
     pub require_without_install: bool,
     /// A client-presence source, provided at the root when present.
     pub clients: Option<SessionPresences>,
-    /// The `executionSettingsHost` face, provided to HostPlatform and the root
+    /// The `executionSettings` read, provided to HostPlatform and the root
     /// when present; the settings tool and snapshot parts are registered with
     /// it.
-    pub execution: Option<Arc<ExecutionSettingsHost>>,
-    /// The host's user override of `dim/base`, provided at the root when
-    /// present.
-    pub base_prompt: Option<Arc<dyn dim_agent_capabilities::prompt_sources::BasePromptSettings>>,
+    pub execution: Option<Arc<ExecutionSettings>>,
+    /// The host's user overrides of `dim/base`, `summary`, and Skills
+    /// instructions, provided at the root when present.
+    pub prompt_settings: Option<Arc<PromptSettings>>,
     /// PromptSources' factory configuration: the policy texts that replace the
     /// built-in ones. `None` installs the plugin with the default
     /// configuration.
     pub prompt_sources: Option<prompt_sources::PromptSourcesConfig>,
-    /// The host's user override of the Skills instructions, provided at the
-    /// root when present.
-    pub skills_instructions:
-        Option<Arc<dyn dim_agent_capabilities::skills::SkillsInstructionsSettings>>,
-    /// Register both prompt-settings names without providing a host: the
-    /// parts must fall back to the built-in text instead of waiting for one.
+    /// Register `promptSettings` without providing a host: the parts must fall
+    /// back to the built-in text instead of waiting for one.
     pub missing_settings_hosts: bool,
 }
 impl Default for Options {
@@ -728,9 +729,8 @@ impl Default for Options {
             require_without_install: false,
             clients: None,
             execution: None,
-            base_prompt: None,
+            prompt_settings: None,
             prompt_sources: None,
-            skills_instructions: None,
             missing_settings_hosts: false,
         }
     }
@@ -776,7 +776,7 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
     let mut facts = platform(&dirs.home);
     facts.timezone = Some(options.timezone.into());
     if let Some(execution) = options.execution.clone() {
-        facts.execution = Some((*execution).clone());
+        facts.execution = Some(execution.clone());
     }
     let host = HostPlatform::from_facts(facts).unwrap();
     let settings = options.settings.clone();
@@ -790,32 +790,10 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     }
     if options.missing_settings_hosts {
-        dim_agent_runtime::names::register::<
-            dim_agent_capabilities::prompt_sources::BasePromptSettingsHost,
-        >(builder.catalog_mut(), None);
-        dim_agent_runtime::names::register::<
-            dim_agent_capabilities::skills::SkillsInstructionsSettingsHost,
-        >(builder.catalog_mut(), None);
+        dim_agent_runtime::names::register::<PromptSettings>(builder.catalog_mut(), None);
     }
-    if let Some(base) = &options.base_prompt {
-        dim_agent_runtime::names::register::<
-            dim_agent_capabilities::prompt_sources::BasePromptSettingsHost,
-        >(builder.catalog_mut(), None);
-        let host: Arc<dyn dim_agent_capabilities::prompt_sources::BasePromptSettings> =
-            base.clone();
-        builder.process_value(Arc::new(
-            dim_agent_capabilities::prompt_sources::BasePromptSettingsHost(host),
-        ));
-    }
-    if let Some(instructions) = &options.skills_instructions {
-        dim_agent_runtime::names::register::<
-            dim_agent_capabilities::skills::SkillsInstructionsSettingsHost,
-        >(builder.catalog_mut(), None);
-        let host: Arc<dyn dim_agent_capabilities::skills::SkillsInstructionsSettings> =
-            instructions.clone();
-        builder.process_value(Arc::new(
-            dim_agent_capabilities::skills::SkillsInstructionsSettingsHost(host),
-        ));
+    if let Some(prompt_settings) = &options.prompt_settings {
+        builder.process_value(prompt_settings.clone());
     }
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
@@ -823,7 +801,7 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
         .session_value(Arc::new(ToolHost(Arc::new(GateTools(gate.clone())))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(None)))
-        .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))))
+        .session_value(Arc::new(PermissionRules::empty()))
         .session_value(Arc::new(CompactionStrategyHost(None)))
         .require_feature(
             Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
@@ -925,7 +903,7 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
             root.provide_as::<SessionClientsHost>(Arc::new(SessionClientsHost::new(clients)))?;
         }
         if let Some(execution) = execution {
-            root.provide_as::<ExecutionSettingsHost>(execution)?;
+            root.provide_as::<ExecutionSettings>(execution)?;
         }
         Ok(())
     })

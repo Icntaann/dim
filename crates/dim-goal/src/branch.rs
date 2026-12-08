@@ -972,7 +972,13 @@ impl Owner {
     async fn limit(&self) -> Result<Option<u64>, ()> {
         let snapshot = match self
             .settings
-            .read(SOURCE, SettingsScope::User, &self.stop)
+            .read_user(
+                dim_app_server::settings::ReadUser {
+                    source: SOURCE.into(),
+                    scope: SettingsScope::User,
+                },
+                dim_agent_capabilities::host::cancelled_on(&self.stop),
+            )
             .await
         {
             Ok(snapshot) => snapshot,

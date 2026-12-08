@@ -1,20 +1,22 @@
 import { definePlugin } from '@arcships/rutis'
-import type { ManagementMethods, BasePromptSettingsHost, SkillsInstructionsSettingsHost, SummaryPromptSettingsHost } from '../../npm/plugin.js'
+import type { ManagementMethods, PromptSettings } from '../../npm/plugin.js'
 
 export default definePlugin({
   name: 'PromptSettingsFixture',
   provides: {},
-  inject: ['managementMethods', 'basePromptSettingsHost', 'skillsInstructionsSettingsHost', 'summaryPromptSettingsHost'],
+  inject: ['managementMethods', 'promptSettings'],
   async apply(ctx) {
-    const base = ctx.use<BasePromptSettingsHost>('basePromptSettingsHost')
-    const skills = ctx.use<SkillsInstructionsSettingsHost>('skillsInstructionsSettingsHost')
-    const summary = ctx.use<SummaryPromptSettingsHost>('summaryPromptSettingsHost')
+    const prompt = ctx.use<PromptSettings>('promptSettings')
     await ctx.use<ManagementMethods>('managementMethods').register(
       'promptsettingsprobe',
       [{ name: 'promptsettingsprobe.read', mutating: false, interruption: 'report', progress: false }],
-      async () => ({
+      async (_call, cancelled) => ({
         kind: 'value',
-        value: { base: await base.base({}), skills: await skills.instructions({}), summary: await summary.systemPrompt({}) },
+        value: {
+          base: await prompt.base(() => cancelled),
+          skills: await prompt.skills(() => cancelled),
+          summary: await prompt.summary(() => cancelled),
+        },
       }),
     )
   },

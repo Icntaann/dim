@@ -16,7 +16,7 @@ pub use approvals::ApprovalDestination;
 use crate::agents::{AgentHost, AgentIndex, AgentProfile, SessionRestored, UnloadedSessionDeleted};
 use crate::collaboration_model_policy::ModelPolicy;
 use crate::protocol::SessionOrigin;
-use crate::settings::{SettingsScope, SettingsService};
+use crate::settings::{Settings, SettingsScope};
 use dim_agent_capabilities::{
     context_block,
     host::{
@@ -293,7 +293,7 @@ pub struct Collaboration {
     sessions: Arc<dyn HostDispatch>,
     directory: Arc<CollaborationDirectory>,
     /// The subagent model policy's source; local execution only.
-    settings: Option<Arc<SettingsService>>,
+    settings: Option<Arc<Settings>>,
     tasks: TaskTracker,
     #[cfg(feature = "testing")]
     approval_forward_hold:
@@ -560,11 +560,14 @@ impl Collaboration {
         let policy = match &self.settings {
             _ if startup => ModelPolicy::Inherit {},
             Some(settings) => {
-                settings
-                    .read::<ModelPolicy>(SettingsScope::User, &self.stop)
-                    .await
-                    .map_err(|error| member_create_failed(error.to_string()))?
-                    .document
+                crate::settings::read_typed::<ModelPolicy>(
+                    settings,
+                    SettingsScope::User,
+                    &self.stop,
+                )
+                .await
+                .map_err(|error| member_create_failed(error.to_string()))?
+                .document
             }
             None => ModelPolicy::Agent {},
         };
@@ -1021,7 +1024,7 @@ impl Collaboration {
 /// with it, and the Session and branch parts it registers.
 pub(crate) struct CollaborationPlugin {
     /// The subagent model policy's source; local execution only, as Agents.
-    settings: Option<Key<SettingsService>>,
+    settings: Option<Key<Settings>>,
     index: Key<AgentIndex>,
     sessions: Key<dyn HostDispatch>,
     directory: Key<CollaborationDirectory>,
@@ -1031,7 +1034,7 @@ impl CollaborationPlugin {
     pub fn new(names: &Names<'_>, local_execution: bool) -> rutis::Result<Self> {
         Ok(Self {
             settings: local_execution
-                .then(|| names.key::<SettingsService>())
+                .then(|| names.key::<Settings>())
                 .transpose()?,
             index: names.key()?,
             sessions: host_key("sessions"),

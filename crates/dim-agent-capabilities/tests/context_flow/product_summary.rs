@@ -7,9 +7,10 @@ use dim_agent_capabilities::{
     agent_loop::AgentLoop,
     context_model::{ProductContextModel, output_allowance},
     history::{context_messages, project_context_history},
+    prompt_settings::{PromptSettings, PromptSettingsRead},
     summary_strategy::{
         LengthSentence, ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin,
-        SummaryPromptSettings, SummaryPromptSettingsHost, SummaryReasoning, TargetRule,
+        SummaryReasoning, TargetRule,
     },
 };
 use dim_agent_runtime::testing::chain_events;
@@ -458,16 +459,11 @@ async fn product_session_on(
     stored_config: Option<ModelConfig>,
     connection: Arc<dyn ResolveModelConnection>,
     reasoning: Option<serde_json::Value>,
-    settings: Option<Arc<dyn SummaryPromptSettings>>,
+    settings: Option<Arc<PromptSettings>>,
 ) -> (MinimalHost, dim_agent_runtime::Session) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     if let Some(settings) = settings {
-        dim_agent_runtime::names::register::<SummaryPromptSettingsHost>(
-            builder.catalog_mut(),
-            None,
-        );
-        let host: Arc<dyn SummaryPromptSettings> = settings;
-        builder.process_value(Arc::new(SummaryPromptSettingsHost(host)));
+        builder.process_value(settings);
     }
     builder
         .session_value(Arc::new(ToolHost(tools)))
@@ -813,9 +809,10 @@ async fn every_summary_request_uses_the_configured_prompt_and_fits_the_window() 
 
 /// A host summary-prompt override fixed at construction.
 struct FixedSummary(&'static str);
-impl SummaryPromptSettings for FixedSummary {
-    fn system_prompt(&self, _: CancellationToken) -> HostFuture<'_, Option<Arc<str>>> {
-        Box::pin(async move { Ok(Some(self.0.into())) })
+impl PromptSettingsRead for FixedSummary {
+    fn summary(&self, _: CancellationToken) -> HostFuture<'_, Option<String>> {
+        let text = self.0.to_owned();
+        Box::pin(async move { Ok(Some(text)) })
     }
 }
 
@@ -836,7 +833,9 @@ async fn a_host_override_supplies_the_summary_prompt() {
         None,
         Arc::new(Local),
         None,
-        Some(Arc::new(FixedSummary(prompt))),
+        Some(Arc::new(PromptSettings::new(Arc::new(FixedSummary(
+            prompt,
+        ))))),
     )
     .await;
     session
@@ -2793,16 +2792,11 @@ async fn product_session_on_session_prompt(
     stored_config: Option<ModelConfig>,
     connection: Arc<dyn ResolveModelConnection>,
     reasoning: Option<serde_json::Value>,
-    settings: Option<Arc<dyn SummaryPromptSettings>>,
+    settings: Option<Arc<PromptSettings>>,
 ) -> (MinimalHost, dim_agent_runtime::Session) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     if let Some(settings) = settings {
-        dim_agent_runtime::names::register::<SummaryPromptSettingsHost>(
-            builder.catalog_mut(),
-            None,
-        );
-        let host: Arc<dyn SummaryPromptSettings> = settings;
-        builder.process_value(Arc::new(SummaryPromptSettingsHost(host)));
+        builder.process_value(settings);
     }
     builder
         .session_value(Arc::new(ToolHost(tools)))

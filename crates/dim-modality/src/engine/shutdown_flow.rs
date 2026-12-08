@@ -53,7 +53,7 @@ async fn a_connection_refusal_during_unload_leaves_the_terminal_write_to_shutdow
     let generation = || {
         Arc::new(Shared::new(
             storage.get::<PluginFiles>().unwrap(),
-            storage.get::<SettingsService>().unwrap(),
+            storage.get::<Settings>().unwrap(),
             Arc::new(ModelSelectionHost::new(Arc::new(|_, _| {
                 unreachable!("model already selected")
             }))),

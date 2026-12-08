@@ -3,11 +3,13 @@ mod network;
 
 use crate::{
     managed_provider::{ManagedSearch, ManagedSearchError, WebSearchRequest},
-    settings::{Settings, SettingsChanged, SettingsScope, SourceDeclaration, settings_changes},
+    settings::{
+        ReadUser, Settings, SettingsChanged, SettingsScope, SourceDeclaration, settings_changes,
+    },
 };
 use content::{convert, plain_text, redact};
 use dim_agent_capabilities::{
-    host::{HostFuture, ToolExecutionContext},
+    host::{HostFuture, ToolExecutionContext, cancelled_on},
     tool_registry::{
         ToolConcurrency, ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged,
         ToolRegistry, ToolSourceSet, tool_provider_changes,
@@ -536,7 +538,13 @@ impl SessionState {
     async fn document(&self, cancel: &CancellationToken) -> Result<WebDocument, WebError> {
         let snapshot = self
             .settings
-            .read(SOURCE, SettingsScope::User, cancel)
+            .read_user(
+                ReadUser {
+                    source: SOURCE.into(),
+                    scope: SettingsScope::User,
+                },
+                cancelled_on(cancel),
+            )
             .await
             .map_err(|_| {
                 WebError::new("settings_unavailable", "Web settings could not be read.")

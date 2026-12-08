@@ -31,7 +31,7 @@ use dim_agent_capabilities::host_platform::{
 use dim_agent_capabilities::methods::{Progress, RpcError};
 use dim_agent_types::ModelId;
 use dim_app_server::plugin_files::{NameRequest, PAGE_BYTES, PluginFiles, Read as PluginRead};
-use dim_app_server::settings::SettingsService;
+use dim_app_server::settings::Settings;
 use jiff::{SignedDuration, Timestamp};
 use rutis::Ctx;
 use rutis::host::{CtxHost, Key};
@@ -517,7 +517,7 @@ async fn import_input(
 /// running tasks read.
 pub(crate) struct Shared {
     pub(crate) files: Arc<PluginFiles>,
-    pub(crate) settings: Arc<SettingsService>,
+    pub(crate) settings: Arc<Settings>,
     pub(crate) selection: Arc<ModelSelectionHost>,
     pub(crate) selectable: Arc<SelectableModelsHost>,
     pub(crate) ctx: Ctx,
@@ -585,7 +585,7 @@ impl Shared {
     )]
     pub(crate) fn new(
         files: Arc<PluginFiles>,
-        settings: Arc<SettingsService>,
+        settings: Arc<Settings>,
         selection: Arc<ModelSelectionHost>,
         selectable: Arc<SelectableModelsHost>,
         ctx: Ctx,

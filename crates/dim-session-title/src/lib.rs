@@ -102,7 +102,8 @@ impl DynPlugin for SessionTitlePlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.require_at(&self.settings)?.register(
+            let settings = ctx.require_at(&self.settings)?;
+            settings.register(
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),
@@ -307,7 +308,13 @@ impl Owner {
     async fn document(&self) -> Result<Document, ()> {
         let snapshot = self
             .settings
-            .read(SOURCE, SettingsScope::User, &self.stop)
+            .read_user(
+                dim_app_server::settings::ReadUser {
+                    source: SOURCE.into(),
+                    scope: SettingsScope::User,
+                },
+                dim_agent_capabilities::host::cancelled_on(&self.stop),
+            )
             .await
             .map_err(|_| ())?;
         serde_json::from_value(snapshot.document).map_err(|_| ())

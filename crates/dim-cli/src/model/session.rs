@@ -69,7 +69,7 @@ pub struct ExecutionSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuggestionSetting {
     pub revision: String,
-    pub document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettings,
+    pub document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionConfig,
 }
 
 /// The `compaction` source as `settings.read` and `settings.update` answer

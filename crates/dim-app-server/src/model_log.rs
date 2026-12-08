@@ -2,9 +2,13 @@
 //! (`docs/design/appserver/model-log.md`). The recording itself is aimux's
 //! RFC-0023 format, written under the home root.
 use crate::settings::{
-    Settings, SettingsChanged, SettingsScope, SourceDeclaration, settings_changes,
+    ReadSettings, Settings, SettingsChanged, SettingsScope, SourceDeclaration, SourceId,
+    settings_changes,
 };
-use dim_agent_capabilities::file_storage::{FileStorage, RootRef};
+use dim_agent_capabilities::{
+    file_storage::{FileStorage, RootRef},
+    host::cancelled_on,
+};
 use dim_agent_runtime::Names;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
@@ -71,8 +75,8 @@ impl DynPlugin for ModelLogPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let files = ctx.require_at(&self.files)?;
-            settings.register(ctx, source_declaration())?;
-            if let Err(error) = apply(&settings, &files, self.home, &self.order).await {
+            let source = settings.register(ctx, source_declaration())?;
+            if let Err(error) = apply(&settings, &source, &files, self.home, &self.order).await {
                 return Err(rutis::Error::from(ErrorKind::PluginFailed(error)));
             }
             if let Err(error) = ctx.effect(|| async {
@@ -90,10 +94,11 @@ impl DynPlugin for ModelLogPlugin {
                 .name(settings_changes(SOURCE))
                 .on(move |_, _| {
                     let settings = settings.clone();
+                    let source = source.clone();
                     let files = files.clone();
                     let order = order.clone();
                     async move {
-                        if let Err(error) = apply(&settings, &files, home, &order).await {
+                        if let Err(error) = apply(&settings, &source, &files, home, &order).await {
                             tracing::warn!(%error, "model request recording was not updated");
                         }
                         Ok(None)
@@ -108,6 +113,7 @@ impl DynPlugin for ModelLogPlugin {
 /// is missing or disabled; the home root holds `model-log/recordings.jsonl`.
 async fn apply(
     settings: &Settings,
+    source: &SourceId,
     files: &FileStorage,
     home: usize,
     order: &Mutex<()>,
@@ -118,8 +124,16 @@ async fn apply(
     )?;
     let root = std::path::PathBuf::from(root.path);
     let cancel = CancellationToken::new();
-    let snapshot = settings.read(SOURCE, SettingsScope::User, &cancel).await?;
-    let document: Document = serde_json::from_value(snapshot.document)?;
+    let value = settings
+        .read(
+            ReadSettings {
+                source: source.clone(),
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&cancel),
+        )
+        .await?;
+    let document: Document = serde_json::from_value(value)?;
     let directory = document.enabled.then(|| root.join("model-log"));
     dim_agent_aimux::recording::set_request_recording(directory.as_deref())?;
     Ok(())

@@ -30,7 +30,7 @@ use tokio::sync::watch;
 
 /// The Session and branch services marked `#[rutis::service]`: provided in
 /// their instance, each is served by name there.
-fn crossing_instance_names() -> [(String, &'static str); 15] {
+fn crossing_instance_names() -> [(String, &'static str); 16] {
     [
         (
             name_of::<crate::ui_extensions::UiResources>(),
@@ -71,6 +71,10 @@ fn crossing_instance_names() -> [(String, &'static str); 15] {
         (
             name_of::<dim_agent_capabilities::permission::Permission>(),
             BRANCH_GROUP,
+        ),
+        (
+            name_of::<dim_agent_capabilities::permission::PermissionRules>(),
+            SESSION_GROUP,
         ),
         (
             name_of::<dim_agent_capabilities::input_queue::InputQueue>(),

@@ -19,7 +19,7 @@ use dim_app_server::{
     LaunchModelRequest, ProcessActivity,
     methods::ManagementMethods,
     plugin_files::PluginFiles,
-    settings::{BusinessDocument, SettingsError, SettingsService},
+    settings::{BusinessDocument, Settings, SettingsError},
 };
 use jiff::{SignedDuration, Timestamp};
 use rutis::Ctx;
@@ -43,7 +43,7 @@ pub(crate) type DeliveryHolds =
 pub struct SchedulerPlugin {
     activity: Key<ProcessActivity>,
     pub(crate) deliveries: DeliveryHolds,
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     files: Key<dim_app_server::plugin_files::PluginFiles>,
     methods: Key<ManagementMethods>,
     sessions: Key<dyn HostDispatch>,
@@ -113,7 +113,9 @@ impl DynPlugin for SchedulerPlugin {
             let files = ctx.require_at(&self.files)?;
             let methods = ctx.require_at(&self.methods)?;
             let sessions = ctx.require_at(&self.sessions)?;
-            settings.register::<crate::document::ScheduleDocument>(ctx)?;
+            dim_app_server::settings::register_typed::<crate::document::ScheduleDocument>(
+                &settings, ctx,
+            )?;
             let shared = Arc::new(Shared {
                 ctx: ctx.clone(),
                 activity,
@@ -331,7 +333,7 @@ pub(crate) struct Shared {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) deliveries: DeliveryHolds,
     pub(crate) sessions: Arc<dyn HostDispatch>,
-    pub(crate) settings: Arc<SettingsService>,
+    pub(crate) settings: Arc<Settings>,
     pub(crate) files: Arc<PluginFiles>,
     /// Serializes retention passes, so a pass never deletes what another reads.
     pub(crate) pruning: tokio::sync::Mutex<()>,
@@ -548,11 +550,13 @@ pub(crate) async fn read_document(
     dim_app_server::settings::SettingsSnapshot<crate::document::ScheduleDocument>,
     SchedulerError,
 > {
-    shared
-        .settings
-        .read::<crate::document::ScheduleDocument>(SettingsScope::User, cancel)
-        .await
-        .map_err(read_failure)
+    dim_app_server::settings::read_typed::<crate::document::ScheduleDocument>(
+        &shared.settings,
+        SettingsScope::User,
+        cancel,
+    )
+    .await
+    .map_err(read_failure)
 }
 
 async fn dispatch(
@@ -966,11 +970,15 @@ async fn save_job(
         None => document.jobs.push(job.clone()),
     }
     document.update_version();
-    shared
-        .settings
-        .update(SettingsScope::User, &snapshot.revision, document, cancel)
-        .await
-        .map_err(write_failure)?;
+    dim_app_server::settings::replace_typed(
+        &shared.settings,
+        SettingsScope::User,
+        &snapshot.revision,
+        document,
+        cancel,
+    )
+    .await
+    .map_err(write_failure)?;
     Ok((job, previous))
 }
 
@@ -1079,11 +1087,15 @@ async fn delete(
     }
     document.jobs.remove(index);
     document.update_version();
-    shared
-        .settings
-        .update(SettingsScope::User, &snapshot.revision, document, cancel)
-        .await
-        .map_err(write_failure)?;
+    dim_app_server::settings::replace_typed(
+        &shared.settings,
+        SettingsScope::User,
+        &snapshot.revision,
+        document,
+        cancel,
+    )
+    .await
+    .map_err(write_failure)?;
     shared.spawn(crate::engine::prune(shared.clone()));
     Ok(json!({ "job_id": input.job_id }))
 }
@@ -1113,11 +1125,15 @@ async fn set_enabled(
     }
     job.revision += 1;
     let job = job.clone();
-    shared
-        .settings
-        .update(SettingsScope::User, &snapshot.revision, document, cancel)
-        .await
-        .map_err(write_failure)?;
+    dim_app_server::settings::replace_typed(
+        &shared.settings,
+        SettingsScope::User,
+        &snapshot.revision,
+        document,
+        cancel,
+    )
+    .await
+    .map_err(write_failure)?;
     Ok(job)
 }
 

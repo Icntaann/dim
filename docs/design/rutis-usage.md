@@ -129,8 +129,8 @@ name-bound (#391, #392, #396–#398, #400).
   yet holds an instance's creation as a required row does. A feature that owns process state
   registers its parts from the row that holds it: Mcp, Collaboration, Agents, SkillsCatalog and
   WorkspaceTools, which holds the file-write coordinator. ConfiguredModels and ConfiguredModel, and
-  PermissionRules and CommandRules, stay two plugins: the profile chooses which part binds the
-  Session's `PrepareModelHost` or `CommandRules`, whether or not the process row runs. The
+  PermissionRules (process and Session parts), stay two plugins: the profile chooses which part binds the
+  Session's `PrepareModelHost` or `PermissionRules`, whether or not the process row runs. The
   minimal host starts its plugins when it starts.
 - Tools, tool sources and prompt sources register with ToolRegistry and PromptRegistry, and Session
   and management method namespaces with the Session's `sessionMethods` and the process's
