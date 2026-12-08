@@ -296,8 +296,9 @@ order, not alphabetically or by recent use. The menu draws no category column:
 /tools /tui /theme /language /keys /update /report /exit
 ```
 
-At the start of an empty composer, `/` opens the combined command menu. A `/`
-typed after ordinary draft text is literal, including after whitespace. `Ctrl+P`
+At the start of an empty composer, `/` opens the combined command menu. In a
+non-empty ordinary draft, `/` is literal at any cursor position. For example,
+inserting `/` before `keys` leaves a draft that Enter sends as `/keys`. `Ctrl+P`
 keeps its editor cursor movement without opening the menu or changing the draft
 text. `Ctrl+O` remains the explicit command
 menu shortcut; it can set the draft aside while the menu is open, and closing

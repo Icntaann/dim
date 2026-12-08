@@ -2164,6 +2164,39 @@ const scenarios = [
       }
     },
   },
+  ...['scrollback', 'fullscreen'].map((mode) => ({
+    name: `${mode}_slash_at_draft_start_stays_literal`,
+    area: 'commands',
+    title: 'A slash typed at Home in a non-empty draft never executes as a command',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      const args = ['--cwd', path.join(tui.root, 'workspace')];
+      if (mode === 'fullscreen') args.push('--fullscreen');
+      const terminal = await tui.launch(args, {waitForComposer: true});
+      for (const suffix of ['', ' ']) {
+        const after = tui.model.requests.length;
+        terminal.send(`keys${suffix}`);
+        terminal.key('Home');
+        terminal.send('/');
+        const draft = /^\s*│ (?:› )?\/keys\s*│/m;
+        const screen = await terminal.waitFor(draft);
+        assert(!/type filter|Command Palette/.test(screen), 'the draft did not open a command palette');
+        for (let i = 0; i < 2; i += 1) {
+          terminal.key('Escape');
+          await sleep(100);
+          assert.match(terminal.capture(), draft);
+        }
+        terminal.key('Enter');
+        await waitForRequest(tui.model, (request) => request.tools?.length && userText(request).trim() === '/keys', {after});
+        await terminal.waitFor(ANSWER);
+        await terminal.untilComposer();
+      }
+      assert(!terminal.capture({history: true}).includes('Enter submit when idle'), 'a literal /keys did not run');
+      terminal.send('/keys');
+      terminal.key('Enter');
+      await terminal.waitFor('Enter submit when idle', {history: true});
+    },
+  })),
   {
     name: 'palette_tab_completes_and_enter_runs_the_command',
     area: 'commands',

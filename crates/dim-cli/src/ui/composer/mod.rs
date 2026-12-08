@@ -4,8 +4,8 @@
 //! `xai-ratatui-textarea`; this layer adds the dim contract on top: Enter
 //! submits and Shift+Enter/Ctrl+J insert a newline, long pastes become atomic
 //! tokens, Up/Down move by drawn row and fall through to the input history,
-//! a `/` draft opens the command palette, `$` typed at a token boundary opens
-//! the Skills picker, and `@` opens the file picker. Files dropped or pasted as
+//! `/` in an empty draft opens the command palette, `$` at a token boundary
+//! opens the Skills picker, and `@` opens the file picker. Files dropped or pasted as
 //! paths become `[name]` tokens, and `!` / `!!` in an empty draft enter shell mode.
 
 pub mod history;
@@ -33,6 +33,7 @@ const MULTILINE_PASTE_MIN_LINES: usize = 4;
 const MULTILINE_PASTE_MIN_CHARS: usize = 201;
 const LONG_TEXT_PASTE_MIN_CHARS: usize = 5000;
 const TOKEN_KIND: ElementKind = ElementKind(1);
+const COMMAND_TRIGGER: ElementKind = ElementKind(2);
 
 #[derive(Debug, Clone)]
 struct Token {
@@ -265,6 +266,17 @@ impl Composer {
         self.clear();
         self.area.set_text(text);
         self.area.set_cursor(text.len());
+    }
+
+    /// Replaces the draft with command input, interpreting a leading slash as a trigger.
+    pub(super) fn set_command_draft(&mut self, text: &str) {
+        self.set_draft(text);
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('/') {
+            let start = text.len() - trimmed.len();
+            self.area
+                .restore_element(start..start + 1, COMMAND_TRIGGER, Some(Line::raw("/")));
+        }
     }
 
     /// Appends withdrawn operator content, excluding appended runtime blocks
@@ -535,9 +547,18 @@ impl Composer {
         (query.starts_with('$') && !query.contains(char::is_whitespace)).then_some(query)
     }
 
+    pub(super) fn command_entry(&self) -> bool {
+        let text = self.area.text();
+        self.shell.is_none()
+            && self.area.elements().first().is_some_and(|element| {
+                element.kind == COMMAND_TRIGGER
+                    && element.range.start == text.len() - text.trim_start().len()
+            })
+    }
+
     pub(super) fn slash_palette_open(&self) -> bool {
         let text = self.area.text();
-        self.shell.is_none() && text.starts_with('/') && !text.contains(char::is_whitespace)
+        self.command_entry() && !text.contains(char::is_whitespace)
     }
 
     pub fn palette_open(&self) -> bool {
@@ -552,10 +573,8 @@ impl Composer {
     /// Puts the command list back as a panel found it: the query it held and
     /// the row it selected.
     pub(crate) fn restore_palette(&mut self, query: &str, selected: usize) {
-        self.clear();
         let text = format!("/{query}");
-        self.area.set_text(&text);
-        self.area.set_cursor(text.len());
+        self.set_command_draft(&text);
         self.palette.set_query(&text);
         self.palette.selected = selected;
     }
@@ -595,6 +614,11 @@ impl Composer {
         }
         if self.area.text().is_empty() {
             match key.code {
+                KeyCode::Char('/') if plain && self.shell.is_none() => {
+                    self.area
+                        .insert_element("/", COMMAND_TRIGGER, Some(Line::raw("/")));
+                    return Outcome::Handled;
+                }
                 KeyCode::Char('!') if plain && self.shell != Some(Shell::Private) => {
                     self.shell = Some(match self.shell {
                         None => Shell::Recorded,
@@ -676,9 +700,7 @@ impl Composer {
                 } else if filter.is_empty() {
                     self.clear();
                 } else {
-                    self.area.set_text(trigger);
-                    self.area.set_cursor(1);
-                    self.palette.set_query(trigger);
+                    self.restore_palette("", 0);
                 }
                 Some(Outcome::Handled)
             }
@@ -779,8 +801,7 @@ impl Composer {
                 return Outcome::Handled;
             }
         };
-        self.clear();
-        self.area.insert_str(&filled);
+        self.set_command_draft(&filled);
         Outcome::Handled
     }
 
@@ -1001,7 +1022,9 @@ impl Composer {
                 shell,
             };
         }
-        if let Some(rest) = expanded.trim().strip_prefix('/') {
+        if self.command_entry()
+            && let Some(rest) = expanded.trim().strip_prefix('/')
+        {
             let (name, args) = match rest.split_once(char::is_whitespace) {
                 Some((name, args)) => (name, args.trim()),
                 None => (rest, ""),
@@ -1563,7 +1586,7 @@ impl Composer {
     /// The argument still to type after a command that takes one, as
     /// `/branch ` leaves it: `<prompt>`.
     fn argument_hint(&self) -> Option<&'static str> {
-        if self.shell.is_some() {
+        if !self.command_entry() {
             return None;
         }
         let name = self.area.text().strip_prefix('/')?.strip_suffix(' ')?;
@@ -2603,6 +2626,20 @@ mod tests {
                 }
             );
             assert!(c.is_empty());
+        }
+
+        for draft in ["keys", "keys "] {
+            let mut c = Composer::new(Vec::new());
+            typed(&mut c, draft);
+            c.handle_key(key(KeyCode::Home));
+            typed(&mut c, "/");
+            assert!(!c.palette_open());
+            c.handle_key(key(KeyCode::Esc));
+            assert_eq!(c.text(), format!("/{draft}"));
+            assert!(matches!(
+                c.handle_key(key(KeyCode::Enter)),
+                Outcome::Submit(text) if text == format!("/{draft}")
+            ));
         }
     }
 
