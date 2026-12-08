@@ -347,6 +347,19 @@ impl LinesPanel {
         self.list.set_hint(t(HINT).to_owned());
     }
 
+    pub fn mouse_item(&self, row: usize) -> Option<String> {
+        if self.confirm.is_some() {
+            return None;
+        }
+        self.list
+            .mouse_item(row)
+            .map(|id| format!("{}/{}/{}", self.session_id, self.projection_id, id))
+    }
+
+    pub fn select_mouse_item(&mut self, row: usize) -> bool {
+        self.mouse_item(row).is_some() && self.list.select_mouse_item(row)
+    }
+
     pub fn render(
         &self,
         width: usize,

@@ -110,6 +110,7 @@ pub struct ListPanel {
     /// The row the last render drew the `> query` line on, `None` when it
     /// gave the line up.
     query_row: Cell<Option<usize>>,
+    mouse_rows: std::cell::RefCell<Vec<(usize, String)>>,
     /// A row's inline editor: the item it is bound to, its state, and the
     /// caret's column the last render computed for it (#2235 PR 1b). The
     /// editor consumes every key, so the selection cannot move away from
@@ -154,6 +155,7 @@ impl ListPanel {
             page: Cell::new(6),
             window: Cell::new(0),
             query_row: Cell::new(Some(2)),
+            mouse_rows: std::cell::RefCell::new(Vec::new()),
             row_edit: std::cell::RefCell::new(None),
             refreshable,
             notes: Vec::new(),
@@ -273,6 +275,35 @@ impl ListPanel {
             .into_iter()
             .filter(|i| !i.heading)
             .nth(self.selected)
+    }
+
+    pub fn mouse_item(&self, row: usize) -> Option<String> {
+        if self.loading || self.error.is_some() || self.confirmation.is_some() {
+            return None;
+        }
+        self.mouse_rows
+            .borrow()
+            .iter()
+            .find(|(at, _)| *at == row)
+            .map(|(_, id)| id.clone())
+            .filter(|id| {
+                self.shown()
+                    .iter()
+                    .any(|item| !item.heading && item.id == *id)
+            })
+    }
+
+    pub fn select_mouse_item(&mut self, row: usize) -> bool {
+        let Some(id) = self.mouse_item(row) else {
+            return false;
+        };
+        self.selected = self
+            .shown()
+            .into_iter()
+            .filter(|item| !item.heading)
+            .position(|item| item.id == id)
+            .expect("the rendered item is still shown");
+        true
     }
 
     pub fn set_items(&mut self, items: Result<Vec<Item>, String>, preselect: Option<&str>) {
@@ -473,6 +504,7 @@ impl ListPanel {
         fill: bool,
         focused_footer_row: Option<usize>,
     ) -> Vec<String> {
+        self.mouse_rows.borrow_mut().clear();
         if rows < 2 {
             self.query_row.set(None);
             self.page.set(0);
@@ -611,6 +643,11 @@ impl ListPanel {
                     ));
                 } else {
                     let is_edit = editing.is_some_and(|(id, _, _)| *id == shown[start + offset].id);
+                    if editing.is_none() {
+                        self.mouse_rows
+                            .borrow_mut()
+                            .push((content.len() + 1, shown[start + offset].id.clone()));
+                    }
                     let is_selected = start + offset == current_at;
                     let (drawn, caret) = if is_edit {
                         let (_, edit, _) = editing.expect("checked");

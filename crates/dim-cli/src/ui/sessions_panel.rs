@@ -324,6 +324,20 @@ impl SessionsPanel {
         self.list.cursor(width)
     }
 
+    pub fn mouse_item(&self, row: usize) -> Option<String> {
+        if self.busy || self.confirming.is_some() {
+            return None;
+        }
+        self.list
+            .mouse_item(row)
+            .filter(|id| self.names.get(id).is_some_and(|(_, closed)| !closed))
+            .map(|id| format!("{}/{}", self.id, id))
+    }
+
+    pub fn select_mouse_item(&mut self, row: usize) -> bool {
+        self.mouse_item(row).is_some() && self.list.select_mouse_item(row)
+    }
+
     pub fn render(&self, width: usize, rows: usize, p: &Palette) -> Vec<String> {
         self.list.render(width, rows, p)
     }

@@ -736,6 +736,10 @@ fn run_terminal(
                         app.scroll_overlay(rows * 3);
                         dirty = true;
                     }
+                    MouseOutcome::OverlayPick { row, id } => {
+                        app.pick_overlay(row, &id);
+                        dirty = true;
+                    }
                     MouseOutcome::Copy(text) => {
                         crate::clipboard::copy_local(&text);
                         if terminal
@@ -2169,6 +2173,25 @@ impl App {
         for _ in 0..rows.unsigned_abs() {
             let _ = self.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
                 code,
+                Modifiers::NONE,
+            )));
+        }
+    }
+
+    fn pick_overlay(&mut self, row: usize, id: &str) {
+        if self.overlay_item(row).as_deref() != Some(id) {
+            return;
+        }
+        let selected = match &mut self.prompt {
+            Some(Prompt::Tasks(panel)) => panel.select_mouse_item(row),
+            Some(Prompt::Sessions(panel)) => panel.select_mouse_item(row),
+            Some(Prompt::Lines(panel)) => panel.select_mouse_item(row),
+            Some(Prompt::Timeline(panel)) => panel.select_mouse_item(row),
+            _ => false,
+        };
+        if selected {
+            self.handle(InputEvent::Key(KeyEvent::new(
+                KeyCode::Enter,
                 Modifiers::NONE,
             )));
         }
@@ -10774,6 +10797,23 @@ impl App {
 }
 
 impl Document for App {
+    fn overlay_item(&self, row: usize) -> Option<String> {
+        if !self.fullscreen {
+            return None;
+        }
+        match &self.prompt {
+            Some(Prompt::Tasks(panel)) => panel.mouse_item(row).map(|id| format!("tasks/{id}")),
+            Some(Prompt::Sessions(panel)) => {
+                panel.mouse_item(row).map(|id| format!("sessions/{id}"))
+            }
+            Some(Prompt::Lines(panel)) => panel.mouse_item(row).map(|id| format!("lines/{id}")),
+            Some(Prompt::Timeline(panel)) => {
+                panel.mouse_item(row).map(|id| format!("timeline/{id}"))
+            }
+            _ => None,
+        }
+    }
+
     fn panel_thought(&self, key: &str, body: bool) -> bool {
         if !self.fullscreen || self.prompt.is_some() {
             return false;
@@ -14733,6 +14773,76 @@ mod tests {
             assert!(sent.borrow().iter().any(|command| {
                 matches!(command, Command::StopTask { target, .. } if target.task_id == "build")
             }));
+        }
+    }
+
+    #[test]
+    fn fullscreen_list_clicks_keep_the_pointed_identity_across_redraws() {
+        use crate::ui::terminal::{MouseEvent, MouseKind};
+
+        for size in [(42, 20), (100, 32)] {
+            for replacement in [false, true] {
+                let (mut app, _home) = status_app("local", "fixture-model", None);
+                app.fullscreen = true;
+                let snapshot = |id: &str| {
+                    let mut pointed =
+                        finished(background_task(id, "Pointed"), TaskOutcome::Completed);
+                    pointed.finished.as_mut().unwrap().text = "POINTED-OUTPUT".into();
+                    Update::Snapshot(Box::new(ViewSnapshot {
+                        session_id: "s1".into(),
+                        tasks: vec![background_task("first", "First command"), pointed],
+                        ..ViewSnapshot::default()
+                    }))
+                };
+                app.apply(snapshot("pointed"));
+                app.run_command("tasks", "");
+                let mut screen = FullScreen::new(size, true);
+                let mut emu =
+                    crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+                emu.feed(&screen.render(&app.frame(size), size, &app.palette, &app));
+                let rows = emu.rows_text();
+                let (row, text) = rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| row.contains("Pointed"))
+                    .unwrap();
+                let column = display_width(&text[..text.find("Pointed").unwrap()]);
+                let event = |kind| MouseEvent {
+                    column: column as u16,
+                    row: row as u16,
+                    kind,
+                };
+                screen.mouse(event(MouseKind::Press), &app);
+                app.apply(snapshot(if replacement {
+                    "replacement"
+                } else {
+                    "pointed"
+                }));
+                emu.feed(&screen.render(&app.frame(size), size, &app.palette, &app));
+                let released = screen.mouse(event(MouseKind::Release), &app);
+                if replacement {
+                    assert_eq!(
+                        released,
+                        MouseOutcome::Ignored,
+                        "same label, different task"
+                    );
+                    assert!(emu.rows_text().join("\n").contains("Background tasks"));
+                    screen.mouse(event(MouseKind::Press), &app);
+                }
+                let picked = if replacement {
+                    screen.mouse(event(MouseKind::Release), &app)
+                } else {
+                    released
+                };
+                let MouseOutcome::OverlayPick { row, id } = picked else {
+                    panic!("a valid press/release must open the pointed row: {picked:?}");
+                };
+                app.pick_overlay(row, &id);
+                let frame = app.frame(size);
+                let text = frame.overlay.unwrap().rows.join("\n");
+                assert!(text.contains("POINTED-OUTPUT"), "{text}");
+                assert!(!text.contains("Background tasks"), "{text}");
+            }
         }
     }
 

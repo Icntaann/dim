@@ -116,6 +116,22 @@ impl TimelinePanel {
         }
     }
 
+    pub fn mouse_item(&self, row: usize) -> Option<String> {
+        if self.actions.is_some() {
+            return None;
+        }
+        self.list.mouse_item(row).map(|id| {
+            format!(
+                "{}/{}/{}/{}",
+                self.session_id, self.projection_id, self.focus, id
+            )
+        })
+    }
+
+    pub fn select_mouse_item(&mut self, row: usize) -> bool {
+        self.actions.is_none() && self.list.select_mouse_item(row)
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> Effect {
         let action = match key.code {
             KeyCode::Char('1') if self.actions.is_some() && key.mods == Modifiers::NONE => {

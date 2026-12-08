@@ -1109,6 +1109,7 @@ transcript target retains Shift+Tab navigation. See the
 | Mouse drag | Select transcript text; release copies it (OSC 52, plus `pbcopy` locally on macOS; inside tmux OSC 52 goes through passthrough, which needs `set -g allow-passthrough on`) |
 | Click a link | Opens it in the system browser (OSC 8 links, or a bare `http(s)://` URL); over SSH the status row shows the URL instead |
 | Click a task or subagent chip | Opens the complete `/tasks` dialog, with an unfinished row from that category selected. `Enter` opens its detail; `Esc` closes the list with the draft preserved. Press and release must hit the same chip and cell without dragging; resizing or an open overlay cancels or blocks the click. Scrollback keeps keyboard-only task entry |
+| Click a navigable overlay list row | Opens the pointed task detail, saved Session, line or Timeline action menu. Press and release must hit the same valid row and stable item without dragging. A wheel event, resize, keyboard input, paste, changed item or changed overlay position cancels the press. Borders, headings, filter rows, empty space, loading/error rows, closed Sessions and confirmation pages do not activate anything |
 | Click the loop chip | Prints the `/loop` report for the shown branch without changing the draft |
 | Click inside the composer | Places the insertion cursor at the clicked text cell. Press and release in the same cell without dragging. |
 | Click the model label | Opens `/models` without discarding the draft; `Esc` returns to it. See [model label interaction](../../docs/design/model-configuration.md#scrollback-interaction) |
@@ -1234,6 +1235,35 @@ A `Stop` hook's follow-up is not a message either. It is the Queue input that dr
 `/models` uses Ctrl+X to clear the highlighted model's saved reasoning/tier preferences with the displayed record version; Enter adopts it separately. For noninteractive recovery, run `dimcode models PROVIDER --clear-preferences MODEL`. A concurrent change fails and requires a reread/retry, and the reread lands before that notice, so a retry uses the record's current version; preferences are never silently discarded.
 
 Pickers (`/resume`, `/models`, `/connect`, `/login`, `/approvals`, `/theme`, `/language`, `/settings`) open as centred boxes too; the mouse wheel moves their selection. Approval prompts, question prompts and the exit confirmation take the composer's place until they are answered, in both modes: there is nothing to type into meanwhile. A question is the exception: while its free-text answer is not being edited, `/`, `Ctrl+O` and `Ctrl+P` open the palette over it (see [Questions in the terminal UI](#questions-in-the-terminal-ui)). The live tail above (the tool group waiting on the answer, a running thought) stays where it is. Every panel is framed the same way: the title in the top border, the keys in the bottom one (`╰── Enter select · Esc close ─╯`, keys in the keybinding colour), and a filterable list has a `> query` row between blank rows instead of a count; the query is a line editor like the composer's (cursor keys, Home/End, Delete, pastes).
+
+Fullscreen list activation follows each panel's existing Enter action (#2695):
+
+| List | Mouse activation |
+| --- | --- |
+| `/tasks` | Open command output, a Subagent conversation or Workflow details; detail controls stay on the keyboard |
+| `/resume` | Open the pointed resumable Session; deletion and its confirmation stay on the keyboard |
+| `/lines` | Show the pointed line; continue and end controls stay on the keyboard |
+| `/timeline` messages | Open that message's action menu; choosing an action stays on the keyboard |
+| Command and Skill palettes | Keyboard: a command may execute immediately |
+| `/models`, `/effort`, `/fast`, `/agent`, `/theme`, `/language`, `/settings`, `/permissions`, isolation and remote-access settings | Keyboard: choices change configuration or permissions |
+| `/queue`, `/export`, `/report`, Timeline actions and fork confirmation | Keyboard: choices send, write, edit or create |
+| `/connect`, `/login`, `/devices` | Keyboard: entries can connect, sign in, pair or create a Session |
+| `/skills`, `/mcp`, `/hooks`, `/scheduled`, `/plugins`, `/runtime` | Keyboard: entries can toggle, install or execute; `/runtime` is explicitly keyboard-only |
+
+```text
+  +-- Background tasks -----------------------------+
+  | > Build workspace      command - Running        |
+  |   Review changes       agent - Running   <click> |
+  +-- Enter details - x stop selected - Esc close ---+
+                          |
+                          v
+                 Review changes conversation
+```
+
+The hit rows come from the rendered list window, including filtering, headings,
+row budgets and scrolling. A click selects that item and uses the existing Enter
+path; it never treats an arbitrary overlay click as Enter. Scrollback retains
+native mouse selection and scrolling, and all keyboard and wheel bindings remain.
 
 ```text
  ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓    picked message: the box

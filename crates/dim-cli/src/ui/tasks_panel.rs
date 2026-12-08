@@ -791,6 +791,34 @@ impl TasksPanel {
         self.detail.is_none()
     }
 
+    pub fn mouse_item(&self, row: usize) -> Option<String> {
+        self.shows_list()
+            .then(|| self.list.mouse_item(row))
+            .flatten()
+            .and_then(|id| {
+                self.tasks
+                    .iter()
+                    .find(|task| task.id == id)
+                    .filter(|task| {
+                        task.finished.is_some()
+                            || !matches!(
+                                task.kind,
+                                TaskKind::Member(MemberTarget::Starting | MemberTarget::Provider)
+                            )
+                    })
+                    .map(|task| {
+                        format!(
+                            "{}/{}/{}/{}",
+                            self.session_id, self.projection_id, task.branch_id, id
+                        )
+                    })
+            })
+    }
+
+    pub fn select_mouse_item(&mut self, row: usize) -> bool {
+        self.shows_list() && self.list.select_mouse_item(row)
+    }
+
     /// Whether the panel shows a member's conversation.
     pub fn shows_member(&self) -> bool {
         matches!(

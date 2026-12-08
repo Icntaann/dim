@@ -1505,6 +1505,86 @@ const scenarios = [
     },
   },
   {
+    name: 'fullscreen_resume_click_opens_the_pointed_session',
+    area: 'commands',
+    title: 'Fullscreen resume clicks open the pointed session, never confirm deletion or activate padding',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      for (const title of ['Mouse session Alpha', 'Mouse session Beta']) {
+        const output = await tui.runCommandAsync([
+          '--home', tui.home, '--model-config', tui.modelFile, 'exec', '--json', '-p', title,
+        ]);
+        const id = output.trim().split('\n').map((line) => JSON.parse(line).params?.sessionId).find(Boolean);
+        assert(id, 'the fixture created a session');
+        tui.runCommand(['--home', tui.home, '--model-config', tui.modelFile, 'session', 'rename', id, title]);
+      }
+      const terminal = await tui.launch(['--fullscreen'], {waitForComposer: true, cols: 100, rows: 24});
+      terminal.send('/resume');
+      terminal.key('Enter');
+      await terminal.waitFor('Mouse session Alpha');
+      await terminal.waitFor('Mouse session Beta');
+      const cellOf = (text) => {
+        const lines = terminal.capture({join: false}).split('\n');
+        const row = lines.findIndex((line) => line.includes(text));
+        assert(row >= 0, `missing ${text}\n${lines.join('\n')}`);
+        return {col: lines[row].indexOf(text) + 1, row: row + 1};
+      };
+      const mouse = (button, {col, row}, release = false) =>
+        terminal.bytes(Buffer.from(`\x1b[<${button};${col};${row}${release ? 'm' : 'M'}`));
+      const click = (cell) => { mouse(0, cell); mouse(0, cell, true); };
+      const alpha = cellOf('Mouse session Alpha');
+      const beta = cellOf('Mouse session Beta');
+      mouse(0, alpha);
+      mouse(32, beta);
+      mouse(0, alpha, true);
+      mouse(0, alpha);
+      mouse(0, beta, true);
+      click({col: 1, row: alpha.row});
+      click({col: alpha.col, row: cellOf('╭─ Sessions').row + 1});
+      mouse(0, alpha);
+      mouse(65, alpha);
+      mouse(0, alpha, true);
+      await sleep(150);
+      assert(terminal.capture().includes('Enter open'), 'invalid gestures and wheel leave the list open');
+      terminal.key('C-x');
+      await terminal.waitFor('Enter confirm');
+      click(alpha);
+      await sleep(150);
+      assert(terminal.capture().includes('Enter confirm'), 'clicking a session cannot confirm deletion');
+      terminal.key('Escape');
+      await terminal.waitFor('Enter open');
+      terminal.send('Alpha');
+      await terminal.waitFor('> Alpha');
+      await terminal.waitFor('Mouse session Alpha');
+      click(cellOf('Mouse session Alpha'));
+      await terminal.waitForAbsent('Enter open');
+      await terminal.waitFor('Mouse session Alpha');
+      assert(!terminal.capture().includes('Mouse session Beta'), 'the clicked filtered session, not the old selection, opens');
+      await closeCommandPalette(terminal);
+      terminal.key('C-u');
+      terminal.send('/timeline');
+      terminal.key('Enter');
+      await terminal.waitFor('Enter actions');
+      click(cellOf('#1'));
+      await terminal.waitFor('╭─ Timeline actions');
+      click(cellOf('5. Fork session'));
+      await sleep(150);
+      assert(terminal.capture().includes('╭─ Timeline actions'), 'Timeline action choices remain keyboard-only');
+      terminal.key('Escape');
+      await terminal.waitFor('Enter actions');
+      terminal.key('Escape');
+      await terminal.waitForAbsent('Enter actions');
+      await closeCommandPalette(terminal);
+      terminal.key('C-u');
+      terminal.send('/lines');
+      terminal.key('Enter');
+      await terminal.waitFor('Enter show');
+      click(cellOf('the session itself'));
+      await terminal.waitForAbsent('Enter show');
+      await exitWith(terminal);
+    },
+  },
+  {
     name: 'devices_open_remote_directory_and_return_to_local',
     area: 'commands',
     title: 'Switch targets from Home, pair once, browse the target and return in both layouts',
@@ -2792,6 +2872,25 @@ const scenarios = [
       assert(title.indexOf('╭') > 15 && !title.slice(0, title.indexOf('╭')).includes('│'), list.join('\n'));
       assert(list.some((line) => line.includes('Ticker A')) && list.some((line) => line.includes('Ticker B')), list.join('\n'));
       assert.deepEqual(cellOf('◐ 2 tasks'), chip);
+      const a = cellOf('Ticker A');
+      const b = cellOf('Ticker B');
+      const mouse = (button, {col, row}, release = false) =>
+        full.bytes(Buffer.from(`\x1b[<${button};${col};${row}${release ? 'm' : 'M'}`));
+      mouse(0, a);
+      mouse(32, b);
+      mouse(0, a, true);
+      mouse(0, a);
+      mouse(0, b, true);
+      click(cellOf('╭─ Background tasks'));
+      click({col: a.col, row: a.row - 1});
+      click({col: 1, row: a.row});
+      await sleep(150);
+      assert(full.capture().includes('╭─ Background tasks'), 'drag, mismatched release, border and blank rows do not open details');
+      click(b);
+      await full.waitFor('╭─ Ticker B');
+      await full.waitFor(/tick-b-\d+/);
+      full.key('Escape');
+      await full.waitFor('╭─ Background tasks');
       full.send('Ticker B');
       await full.waitFor('> Ticker B');
       click(chip);
@@ -2958,7 +3057,10 @@ const scenarios = [
       await terminal.waitFor('╭─ Background tasks');
       await terminal.waitFor(/Keep command running\s+command · Running/);
       await terminal.waitFor('agent · fixture-member · Running');
-      terminal.key('Enter');
+      const taskRows = terminal.capture({join: false}).split('\n');
+      const memberRow = taskRows.findIndex((line) => line.includes('agent · fixture-member · Running'));
+      const memberMouse = `\x1b[<0;${taskRows[memberRow].indexOf('agent ·') + 1};${memberRow + 1}`;
+      terminal.bytes(Buffer.from(`${memberMouse}M${memberMouse}m`));
       await terminal.waitFor('Read-only: you can watch this agent or stop it.');
       await waitForRequest(tui.model, (request) => hasInput(request, 'dim-agent-message', assignment), {
         describe: 'the assignment in the member model request',
