@@ -1607,7 +1607,6 @@ async fn a_suggestion_request_after_a_search_turn_declares_no_search_tool() {
 
 #[tokio::test]
 async fn a_request_started_while_polling_the_stream_is_recorded_once() {
-    use aimux_core::recording::Recorder;
     use aimux_provider::options::CallOptions;
     use aimux_provider_utils::observe_leaf;
     use std::sync::atomic::{AtomicUsize, Ordering};
