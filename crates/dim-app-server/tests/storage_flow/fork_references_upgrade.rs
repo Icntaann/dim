@@ -1,8 +1,3 @@
-//! Forking an upgraded legacy store (#2659 review): the migration keeps the
-//! stored bodies verbatim, so a body written before v62 may carry its
-//! reference objects with spacing serde never emits. The fork must decide
-//! which rows to decode by the reference semantics, not by the bytes.
-
 use super::*;
 use dim_agent_runtime::testing::store_records;
 use dim_app_server::storage::migrate_store;
@@ -48,8 +43,6 @@ async fn a_fork_of_an_upgraded_store_keeps_whitespaced_references_and_trace_cont
     store.close().await.unwrap();
     db.close().await.unwrap();
 
-    // Downgrade to exact v61, then give the reference objects a layout serde
-    // never writes, as a body written years ago may have.
     {
         let connection = Connection::open(&database.0).unwrap();
         downgrade_v62_to_v61(&connection);

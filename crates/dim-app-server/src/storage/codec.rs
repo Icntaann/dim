@@ -416,9 +416,6 @@ impl WireEvent {
     }
 }
 
-/// Whether an encoded row holds any content reference, decided by the same
-/// reference semantics the fork's root walk reads (`WireEvent::references`
-/// and `array_references`), without decoding the event payload.
 pub(super) fn holds_references(encoded: &str) -> Result<bool> {
     #[derive(Deserialize)]
     #[serde(tag = "encoding", rename_all = "lowercase")]

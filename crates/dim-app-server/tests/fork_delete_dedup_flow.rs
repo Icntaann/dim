@@ -1,8 +1,3 @@
-//! #2653 §3 on the v62 layout: a fork copies every row it carries across its
-//! 256-row copy chunks without repeating work, and a delete leaves all 11
-//! Timeline tables empty. The text index is not part of the fork copy on v62
-//! (it is built by the watermark pass), so no text assertion lives here.
-
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_runtime::*;
 use dim_agent_types::*;
@@ -47,9 +42,6 @@ fn record(sequence: u64, kind: EventKind) -> StoredEvent {
         batch_end: sequence,
     }
 }
-/// One `step/text` delta. Deltas of one request merge into one physical row
-/// within 1000 ms of the row's start, so deltas that must stay separate rows
-/// get create times more than a second apart.
 fn delta(sequence: u64, request: &str, text: &str, create_at: u64) -> StoredEvent {
     let mut entry = record(
         sequence,
@@ -81,7 +73,6 @@ async fn append(
         .unwrap()
 }
 
-/// All 11 large Timeline tables a delete cleans on v62.
 const TIMELINE_TABLES: &[&str] = &[
     "timeline_output_ids",
     "timeline_member_roots",
@@ -96,10 +87,6 @@ const TIMELINE_TABLES: &[&str] = &[
     "timeline_array_elements",
 ];
 
-/// The tables the fork copy writes itself, compared row for row against the
-/// source. `timeline_text` and its watermark belong to the watermark indexer,
-/// not to the copy, so the copy runs do not compare them here; the fork's
-/// seeded watermark row is asserted separately.
 const COPIED_TABLES: &[&str] = &[
     "timeline_output_ids",
     "timeline_member_roots",
@@ -112,12 +99,6 @@ const COPIED_TABLES: &[&str] = &[
     "timeline_array_elements",
 ];
 
-/// The rows of `table` for `session`, every column but the name columns,
-/// sorted. `through` bounds `timeline_events` to the cut. The member tables'
-/// internal node ids differ between a source and its fork (each tree earns its
-/// own ids), so their rows compare by the values the ids stand for: a root by
-/// its node's sequence, a node by its sequence, height and the sequences of
-/// its children.
 fn table_rows(connection: &Connection, table: &str, session: &str, through: u64) -> Vec<String> {
     let sql = match table {
         "timeline_member_nodes" => {
@@ -165,7 +146,6 @@ fn table_rows(connection: &Connection, table: &str, session: &str, through: u64)
         .unwrap()
 }
 
-/// A model/call carrying message references (content refs, member origin).
 fn call(sequence: u64) -> StoredEvent {
     record(
         sequence,
@@ -187,9 +167,6 @@ fn call(sequence: u64) -> StoredEvent {
     )
 }
 
-/// An extension row whose `data.changes` array exceeds 4096 bytes, so the
-/// writer stores it as `timeline_array_elements` plus `array-element` content
-/// rows and the stored record carries an array reference.
 fn array_row(sequence: u64) -> StoredEvent {
     let changes: Vec<serde_json::Value> = (0..12)
         .map(|index| serde_json::json!({"index": index, "blob": "z".repeat(512)}))
@@ -202,10 +179,6 @@ fn array_row(sequence: u64) -> StoredEvent {
     )
 }
 
-/// A 601-row source whose rows split over the fork's three copy chunks. One
-/// input message pair and one model/call cover the member paths, the
-/// extension row covers arrays, and snapshots at 255 and 400 cover the
-/// snapshot copy (v62 anchors a snapshot on a stored non-output event id).
 struct SourceFixture {
     _database: Database,
     db: Arc<SqliteStorage>,
@@ -226,8 +199,6 @@ async fn build_source() -> SourceFixture {
         .create_session("source", &SessionConfig::default())
         .await
         .unwrap();
-    // One record per append call, so every row is its own physical row and
-    // the copy's 256-row chunks cut at known sequences.
     for sequence in 1..=601u64 {
         let event = if sequence == 201 {
             delta(sequence, "long", "coral-", 220_100)
@@ -289,9 +260,6 @@ async fn build_source() -> SourceFixture {
     }
 }
 
-/// A fork copies every row it carries across its chunk boundaries row for
-/// row, seeds the text watermark, and writes only its own `session/forked`
-/// row beyond the cut.
 #[tokio::test]
 async fn a_fork_copies_chunked_rows_identically_and_seeds_the_watermark() {
     let fixture = build_source().await;
@@ -303,7 +271,11 @@ async fn a_fork_copies_chunked_rows_identically_and_seeds_the_watermark() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(physical.len(), 601);
+    assert_eq!(
+        physical.len(),
+        601,
+        "each append must stay its own physical row so the copy's 256-row chunks cut at known sequences; deltas of one request merge only within 1000 ms of the row's start"
+    );
 
     let config = fixture
         .sessions
@@ -321,9 +293,13 @@ async fn a_fork_copies_chunked_rows_identically_and_seeds_the_watermark() {
         assert_eq!(
             table_rows(&connection, table, "fork", 601),
             table_rows(&connection, table, "source", 601),
-            "{table} must be copied row for row through the cut"
+            "{table} must be copied row for row through the cut; member rows compare by the values their ids stand for"
         );
     }
+    assert!(
+        !table_rows(&connection, "timeline_array_elements", "source", 601).is_empty(),
+        "changes over 4096 bytes must externalize to array elements"
+    );
     let forked_extra: Vec<String> = connection
         .prepare("SELECT sequence || ':' || kind FROM timeline_events WHERE session_id='fork' AND sequence>601 ORDER BY sequence")
         .unwrap()
@@ -345,9 +321,6 @@ async fn a_fork_copies_chunked_rows_identically_and_seeds_the_watermark() {
     fixture.db.close().await.unwrap();
 }
 
-/// A fork whose source has no snapshots skips the snapshot copy loop, and a
-/// delete leaves all 11 Timeline tables empty whether the row count cuts at a
-/// multiple of 256 (the trailing 0-row probe still runs) or not.
 #[tokio::test]
 async fn a_plain_fork_skips_the_snapshot_copy_and_a_delete_leaves_no_timeline_rows() {
     let fixture = build_plain().await;
@@ -403,9 +376,6 @@ async fn a_plain_fork_skips_the_snapshot_copy_and_a_delete_leaves_no_timeline_ro
     fixture.db.close().await.unwrap();
 }
 
-/// A fork interrupted after its first chunk cleans its committed rows up, and
-/// the same fork id retries without a collision and lands on the same rows a
-/// fork that was never interrupted made.
 #[tokio::test]
 async fn an_interrupted_fork_cleanup_and_retry_match_a_fresh_fork() {
     let fixture = build_source().await;
@@ -421,8 +391,6 @@ async fn an_interrupted_fork_cleanup_and_retry_match_a_fresh_fork() {
         .fork_session("source", "reference", 601, &config)
         .await
         .unwrap();
-    // The failing insert aborts the second copy chunk, after the first chunk
-    // committed (the copy's chunks are 256 rows).
     connection
         .execute_batch(
             "CREATE TRIGGER fail_fork_chunk BEFORE INSERT ON timeline_events \
@@ -472,9 +440,6 @@ async fn an_interrupted_fork_cleanup_and_retry_match_a_fresh_fork() {
     fixture.db.close().await.unwrap();
 }
 
-/// The no-snapshot fixture: exactly 256 rows, so the delete's last chunk is
-/// full (the trailing 0-row probe still runs), and no snapshots, so the
-/// fork's snapshot copy loop is skipped entirely.
 struct PlainFixture {
     _database: Database,
     db: Arc<SqliteStorage>,
