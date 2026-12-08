@@ -694,6 +694,19 @@ export type WithdrawalOutcome = {
   warnings?: SubmitWarning[]
 } & Withdrawal
 
+export type InputUpdateRequest = {
+  inputId: string
+  user: UserInput
+}
+
+export type InputUpdate =
+  | { status: "updated"; inputId: string; sequence: number | bigint }
+  | { status: "notHeld" }
+
+export type InputUpdateOutcome = {
+  warnings?: SubmitWarning[]
+} & InputUpdate
+
 export type PendingRequest = {
   inputId: string
   publishedCutoff?: number | bigint | null
@@ -706,6 +719,8 @@ export type PendingReply = {
 export interface InputQueue {
   /** @throws {AgentErrorThrown} */
   withdraw(command: InputWithdrawData): Promise<WithdrawalOutcome>
+  /** @throws {AgentErrorThrown} */
+  update(request: InputUpdateRequest): Promise<InputUpdateOutcome>
   /** @throws {AgentErrorThrown} */
   pending(request: PendingRequest): Promise<PendingReply>
 }

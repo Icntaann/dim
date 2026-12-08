@@ -1423,3 +1423,161 @@ async fn restored_selections_use_the_stored_protocol_for_image_admission() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_input_update_validates_and_replaces_attachments() {
+    let home = Home::new();
+    let cwd = home.0.join("work");
+    let model = Arc::new(HeldModel {
+        entered: Default::default(),
+        release: CancellationToken::new(),
+    });
+    let server = launch_with_model(&home, true, model.clone(), None).await;
+    let mut client = Client::version(&server, 4).await;
+    let session = client.create(&cwd).await;
+    let other = client.create(&cwd).await;
+    let base = json!({"sessionId": session, "branchId": "main"});
+
+    let first_put = client
+        .rpc(
+            "attachment.put",
+            json!({"sessionId": session, "name": "first.txt", "text": "first payload"}),
+        )
+        .await;
+    let first_file = first_put["result"]["attachmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second_put = client
+        .rpc(
+            "attachment.put",
+            json!({"sessionId": session, "name": "second.txt", "text": "second payload"}),
+        )
+        .await;
+    let second_file = second_put["result"]["attachmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let foreign_put = client
+        .rpc(
+            "attachment.put",
+            json!({"sessionId": other, "name": "foreign.txt", "text": "foreign payload"}),
+        )
+        .await;
+    let foreign_file = foreign_put["result"]["attachmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let started = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "text": "hold turn"}),
+        )
+        .await;
+    assert!(started.get("error").is_none(), "{started}");
+    tokio::time::timeout(Duration::from_secs(10), model.entered.notified())
+        .await
+        .unwrap();
+
+    let first_block = json!({
+        "type": "attachment",
+        "text": "[first.txt]",
+        "fileId": first_file,
+        "name": "first.txt",
+        "mediaType": "text/plain",
+        "bytes": 13
+    });
+    let second_block = json!({
+        "type": "attachment",
+        "text": "[second.txt]",
+        "fileId": second_file,
+        "name": "second.txt",
+        "mediaType": "text/plain",
+        "bytes": 14
+    });
+    let foreign_block = json!({
+        "type": "attachment",
+        "text": "[foreign.txt]",
+        "fileId": foreign_file,
+        "name": "foreign.txt",
+        "mediaType": "text/plain",
+        "bytes": 15
+    });
+
+    let queued_a = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "user": {"content": [{"type": "text", "text": "A old"}, first_block]}}),
+        )
+        .await;
+    let id_a = queued_a["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let queued_b = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "user": {"content": [{"type": "text", "text": "B keep"}, second_block]}}),
+        )
+        .await;
+    let id_b = queued_b["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let rejected = client
+        .rpc(
+            "session.input.update",
+            json!({
+                "sessionId": session,
+                "branchId": "main",
+                "inputId": id_a,
+                "user": {"content": [{"type": "text", "text": "bad"}, foreign_block]}
+            }),
+        )
+        .await;
+    assert!(rejected.get("error").is_some(), "{rejected}");
+
+    let updated = client
+        .rpc(
+            "session.input.update",
+            json!({
+                "sessionId": session,
+                "branchId": "main",
+                "inputId": id_a,
+                "user": {"content": [{"type": "text", "text": "A new"}, second_block]}
+            }),
+        )
+        .await;
+    assert_eq!(updated["result"]["status"], "updated", "{updated}");
+    let new_id_a = updated["result"]["inputId"].as_str().unwrap().to_owned();
+
+    let pending = client.rpc("session.input.pending", base.clone()).await;
+    let held: Vec<_> = pending["result"]["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["applied"] == false)
+        .collect();
+    assert_eq!(held.len(), 2, "{pending}");
+    assert_eq!(held[0]["inputId"], new_id_a);
+    assert_eq!(held[0]["user"]["content"][0]["text"], "A new");
+    assert_eq!(held[1]["user"]["content"][0]["text"], "B keep");
+    let new_id_b = held[1]["inputId"].as_str().unwrap().to_owned();
+    assert_ne!(new_id_b, id_b);
+
+    let sources = client.rpc("session.sources", base.clone()).await;
+    let items = sources["result"]["items"].as_array().unwrap();
+    let for_a = items.iter().find(|item| item["eventId"] == new_id_a);
+    let for_b = items.iter().find(|item| item["eventId"] == new_id_b);
+    assert_eq!(for_a.unwrap()["fileId"], second_file, "{sources}");
+    assert_eq!(for_b.unwrap()["fileId"], second_file, "{sources}");
+
+    model.release.cancel();
+    let active = server.agent().unwrap().get_session(&session).unwrap();
+    active.idle("main").await.unwrap();
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

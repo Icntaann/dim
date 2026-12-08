@@ -45,8 +45,36 @@ pub struct WithdrawalOutcome {
     pub warnings: Vec<SubmitWarning>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InputUpdateRequest {
+    pub input_id: String,
+    pub user: UserInput,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum InputUpdate {
+    #[serde(rename_all = "camelCase")]
+    Updated {
+        input_id: String,
+        sequence: u64,
+    },
+    NotHeld,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputUpdateOutcome {
+    #[serde(flatten)]
+    pub update: InputUpdate,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<SubmitWarning>,
+}
+
 struct Entry {
     id: String,
+    sequence: u64,
     kind: EntryKind,
 }
 enum EntryKind {
@@ -82,6 +110,7 @@ impl QueueState {
         match &event.kind {
             EventKind::InputMessage(data) => self.input(
                 &event.id,
+                event.sequence,
                 data.effective_mode(),
                 data.handover
                     .as_ref()
@@ -113,13 +142,20 @@ impl QueueState {
             _ => Vec::new(),
         }
     }
-    fn input(&mut self, id: &str, mode: InputMode, handover: Option<&str>) -> Vec<Decision> {
+    fn input(
+        &mut self,
+        id: &str,
+        sequence: u64,
+        mode: InputMode,
+        handover: Option<&str>,
+    ) -> Vec<Decision> {
         if let Some(turn_id) = handover {
             if !self.turn.is_open_id(turn_id) {
                 return vec![Decision::Delete(id.to_owned(), None)];
             }
             self.entries.push(Entry {
                 id: id.to_owned(),
+                sequence,
                 kind: EntryKind::Handover {
                     turn_id: turn_id.to_owned(),
                 },
@@ -129,6 +165,7 @@ impl QueueState {
         self.queued += 1;
         self.entries.push(Entry {
             id: id.to_owned(),
+            sequence,
             kind: EntryKind::Input {
                 mode,
                 released: false,
@@ -198,6 +235,33 @@ impl QueueState {
         }
         vec![Decision::Apply(entry.id.clone(), mode)]
     }
+    fn held_queue_suffix(&self, id: &str) -> Option<Vec<(String, u64)>> {
+        let index = self.entries.iter().position(|entry| {
+            entry.id == id
+                && matches!(
+                    entry.kind,
+                    EntryKind::Input {
+                        mode: InputMode::Queue,
+                        released: false,
+                    }
+                )
+        })?;
+        Some(
+            self.entries[index..]
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry.kind,
+                        EntryKind::Input {
+                            mode: InputMode::Queue,
+                            released: false,
+                        }
+                    )
+                })
+                .map(|entry| (entry.id.clone(), entry.sequence))
+                .collect(),
+        )
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -221,6 +285,7 @@ pub struct InputQueue {
     dispatcher: Arc<Dispatcher>,
     answers: Mutex<HashMap<u64, Option<(u64, WithdrawalAnswer)>>>,
     answered: tokio::sync::Notify,
+    update_gate: tokio::sync::Mutex<()>,
     lifecycle: CancellationToken,
     scope: Arc<dim_agent_runtime::SessionScope>,
 }
@@ -240,6 +305,10 @@ impl Drop for WithdrawalWaiter<'_> {
 impl InputQueue {
     pub async fn withdraw(&self, command: InputWithdrawData) -> Result<WithdrawalOutcome> {
         self.withdraw_outcome(command).await
+    }
+
+    pub async fn update(&self, request: InputUpdateRequest) -> Result<InputUpdateOutcome> {
+        self.update_outcome(request).await
     }
 
     fn publish(&self, through: u64, queued: usize) {
@@ -336,43 +405,219 @@ impl InputQueue {
         }
     }
 
+    async fn run_submit_checks(
+        &self,
+        entry: SubmitEntry,
+        mode: InputMode,
+        user: &mut Option<UserInput>,
+    ) -> Result<Vec<SubmitWarning>> {
+        let check = SubmitCheckRequest {
+            entry,
+            branch_id: self.timeline.branch_id(),
+            user: user.clone(),
+            mode,
+        };
+        let call = self.scope.call(dim_agent_runtime::SessionCall::new(
+            "submitChecksFace",
+            "check",
+            vec![
+                serde_json::to_value(&check)
+                    .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?,
+            ],
+        ));
+        let reply = tokio::select! {
+            biased;
+            _ = self.lifecycle.cancelled() => return Err(AgentError::Closed("InputQueue".into())),
+            reply = call => reply?,
+        };
+        match serde_json::from_value(reply.unwrap_or_default())
+            .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?
+        {
+            SubmitDecision::Block { message } => Err(AgentError::InputBlocked(message)),
+            SubmitDecision::Proceed { blocks, warnings } => {
+                append_blocks(user, blocks);
+                Ok(warnings)
+            }
+        }
+    }
+
+    async fn update_outcome(&self, request: InputUpdateRequest) -> Result<InputUpdateOutcome> {
+        if request.input_id.is_empty() {
+            return Err(AgentError::InvalidInput("inputId must not be empty".into()));
+        }
+        if !request.user.has_operator_content() {
+            return Err(AgentError::InvalidInput(
+                "user input content must not be empty".into(),
+            ));
+        }
+        let candidate = InputMessageData {
+            user: Some(request.user),
+            mode: Some(InputMode::Queue),
+            ..Default::default()
+        };
+        candidate
+            .validate()
+            .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
+        let mut updated_user = candidate.user;
+
+        let _guard = tokio::select! {
+            biased;
+            _ = self.lifecycle.cancelled() => return Err(AgentError::Closed("InputQueue".into())),
+            guard = self.update_gate.lock() => guard,
+        };
+
+        self.wait_dispatched(self.timeline.sequence()).await?;
+        let target_sequence = {
+            let state = self.state.lock().unwrap();
+            let Some(suffix) = state.held_queue_suffix(&request.input_id) else {
+                return Ok(InputUpdateOutcome {
+                    update: InputUpdate::NotHeld,
+                    warnings: Vec::new(),
+                });
+            };
+            suffix[0].1
+        };
+        let target_original = self
+            .load_original(&request.input_id, target_sequence)
+            .await?;
+        if !target_original
+            .user
+            .as_ref()
+            .is_some_and(UserInput::has_operator_content)
+        {
+            return Err(AgentError::InvalidInput(
+                "cannot update a non-operator input".into(),
+            ));
+        }
+        let mut loaded = HashMap::from([(request.input_id.clone(), target_original)]);
+
+        let warnings = self
+            .run_submit_checks(SubmitEntry::Submit, InputMode::Queue, &mut updated_user)
+            .await?;
+
+        let (new_id, new_sequence, last_sequence) = loop {
+            self.wait_dispatched(self.timeline.sequence()).await?;
+            let missing: Vec<(String, u64)> = {
+                let state = self.state.lock().unwrap();
+                let Some(suffix) = state.held_queue_suffix(&request.input_id) else {
+                    return Ok(InputUpdateOutcome {
+                        update: InputUpdate::NotHeld,
+                        warnings: Vec::new(),
+                    });
+                };
+                suffix
+                    .into_iter()
+                    .filter(|(id, _)| !loaded.contains_key(id))
+                    .collect()
+            };
+            for (id, sequence) in missing {
+                let original = self.load_original(&id, sequence).await?;
+                loaded.insert(id, original);
+            }
+
+            let mut state = self.state.lock().unwrap();
+            let Some(suffix) = state.held_queue_suffix(&request.input_id) else {
+                return Ok(InputUpdateOutcome {
+                    update: InputUpdate::NotHeld,
+                    warnings: Vec::new(),
+                });
+            };
+            if suffix.iter().any(|(id, _)| !loaded.contains_key(id)) {
+                continue;
+            }
+
+            let mut deleted_ids = Vec::with_capacity(suffix.len());
+            let mut drafts = Vec::with_capacity(suffix.len() * 2);
+            for (index, (id, _)) in suffix.into_iter().enumerate() {
+                let original = loaded.get(&id).expect("loaded held input");
+                if index == 0 {
+                    deleted_ids.push(id);
+                    drafts.push(
+                        EventKind::InputMessage(InputMessageData {
+                            submission_id: None,
+                            user: updated_user.clone(),
+                            blocks: original.blocks.clone(),
+                            mode: Some(InputMode::Queue),
+                            web_search: original.web_search,
+                            handover: None,
+                        })
+                        .into(),
+                    );
+                } else if original
+                    .user
+                    .as_ref()
+                    .is_some_and(UserInput::has_operator_content)
+                {
+                    deleted_ids.push(id);
+                    drafts.push(
+                        EventKind::InputMessage(InputMessageData {
+                            submission_id: None,
+                            user: original.user.clone(),
+                            blocks: original.blocks.clone(),
+                            mode: Some(InputMode::Queue),
+                            web_search: original.web_search,
+                            handover: None,
+                        })
+                        .into(),
+                    );
+                }
+            }
+            for input_id in &deleted_ids {
+                drafts.push(
+                    EventKind::InputDeleted(InputDeletedData {
+                        input_id: input_id.clone(),
+                    })
+                    .into(),
+                );
+            }
+            let events = self.timeline.append_batch_registered(drafts, |_| Ok(()))?;
+            let removed: std::collections::HashSet<&str> =
+                deleted_ids.iter().map(String::as_str).collect();
+            state
+                .entries
+                .retain(|entry| !removed.contains(entry.id.as_str()));
+            state.queued -= deleted_ids.len();
+            let replacement = &events[0];
+            let last = events.last().expect("nonempty update batch").sequence;
+            break (replacement.id.clone(), replacement.sequence, last);
+        };
+
+        let unknown = || {
+            AgentError::PublicationUnknown(format!(
+                "update {last_sequence} was accepted, but its outcome was not published; check the input after recovery"
+            ))
+        };
+        tokio::select! {
+            result = self.timeline.published(last_sequence) => {
+                if result.is_err() {
+                    return Err(unknown());
+                }
+            }
+            _ = self.lifecycle.cancelled() => {
+                if self.timeline.sequence() < last_sequence {
+                    return Err(unknown());
+                }
+            }
+        }
+        let _ = self.wait_dispatched(last_sequence).await;
+        Ok(InputUpdateOutcome {
+            update: InputUpdate::Updated {
+                input_id: new_id,
+                sequence: new_sequence,
+            },
+            warnings,
+        })
+    }
+
     async fn withdraw_outcome(&self, mut request: InputWithdrawData) -> Result<WithdrawalOutcome> {
         let mut warnings = Vec::new();
         if let Some(steer) = request.steer.as_mut() {
             steer
                 .validate()
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
-            let check = SubmitCheckRequest {
-                entry: SubmitEntry::Steer,
-                branch_id: self.timeline.branch_id(),
-                user: steer.user.clone(),
-                mode: InputMode::Steer,
-            };
-            let reply = self
-                .scope
-                .call(dim_agent_runtime::SessionCall::new(
-                    "submitChecksFace",
-                    "check",
-                    vec![
-                        serde_json::to_value(&check)
-                            .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?,
-                    ],
-                ))
+            warnings = self
+                .run_submit_checks(SubmitEntry::Steer, InputMode::Steer, &mut steer.user)
                 .await?;
-            match serde_json::from_value(reply.unwrap_or_default())
-                .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?
-            {
-                SubmitDecision::Block { message } => {
-                    return Err(AgentError::InputBlocked(message));
-                }
-                SubmitDecision::Proceed {
-                    blocks,
-                    warnings: raised,
-                } => {
-                    append_blocks(&mut steer.user, blocks);
-                    warnings = raised;
-                }
-            }
         }
         let (withdrawal, replacement) = self.withdraw_commit(request).await?;
         let warnings = if replacement.is_some() {
@@ -498,6 +743,7 @@ impl DynPlugin for InputQueuePlugin {
                 dispatcher: dispatcher.clone(),
                 answers: Mutex::new(HashMap::new()),
                 answered: tokio::sync::Notify::new(),
+                update_gate: tokio::sync::Mutex::new(()),
                 lifecycle: ctx.cancellation_token(),
             });
             let owner = queue.clone();
@@ -703,6 +949,16 @@ pub fn append_blocks(user: &mut Option<UserInput>, blocks: Vec<String>) {
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateParams {
+    #[serde(rename = "sessionId")]
+    _session_id: String,
+    branch_id: String,
+    input_id: String,
+    user: UserInput,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WithdrawParams {
     #[serde(rename = "sessionId")]
     _session_id: String,
@@ -767,6 +1023,7 @@ impl DynPlugin for InputMethodsPlugin {
                 INPUT_METHODS,
                 vec![
                     MethodDecl::new("session.input.withdraw", true, Interruption::Report),
+                    MethodDecl::new("session.input.update", true, Interruption::Report),
                     MethodDecl::new("session.input.pending", false, Interruption::Report),
                 ],
                 Arc::new(move |call, cancel, _| {
@@ -777,6 +1034,38 @@ impl DynPlugin for InputMethodsPlugin {
                     Box::pin(async move {
                         if method == "session.input.pending" {
                             return pending::read(&tree, value, &cancel).await;
+                        }
+                        if method == "session.input.update" {
+                            let p: UpdateParams = params(value)?;
+                            SessionFiles::validate_uploads(
+                                files.as_deref(),
+                                &scope.session_id(),
+                                &p.user.content,
+                                &cancel,
+                            )
+                            .await?;
+                            let update = scope.line_call(LineCall::new(
+                                p.branch_id,
+                                "inputQueue",
+                                "update",
+                                vec![
+                                    serde_json::to_value(InputUpdateRequest {
+                                        input_id: p.input_id,
+                                        user: p.user,
+                                    })
+                                    .expect("an update request is data"),
+                                ],
+                            ));
+                            let outcome: InputUpdateOutcome = serde_json::from_value(
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+                                    reply = update => reply?,
+                                }
+                                .unwrap_or_default(),
+                            )
+                            .map_err(|error| RpcError::app(-32603, "update", error.to_string()))?;
+                            return reply(outcome);
                         }
                         let p: WithdrawParams = params(value)?;
                         let (user, web_search) = match (p.steer, p.steer_sequence) {
