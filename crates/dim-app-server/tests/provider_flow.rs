@@ -11178,13 +11178,17 @@ async fn a_v25_seed_upgrades_to_the_fresh_bundle_record() {
                  DROP TRIGGER timeline_text_delete;
                  DROP TABLE timeline_text;
                  DROP TABLE timeline_text_fts;
-                 DROP TABLE timeline_text_tails;
+                 DROP TABLE timeline_text_watermarks;
                  DROP TABLE timeline_array_elements;
                  DROP TABLE timeline_output_ids;
                  DROP TABLE timeline_member_roots;
                  DROP TABLE timeline_member_origins;
                  DROP TABLE timeline_member_terminals;
                  DROP TABLE timeline_member_nodes;
+                 DROP TABLE timeline_content;
+                 CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id));
+                 DROP TABLE timeline_snapshots;
+                 CREATE TABLE timeline_snapshots (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), interpreter TEXT NOT NULL, event_id TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (session_id, branch_id, interpreter, sequence), FOREIGN KEY (session_id, branch_id, sequence) REFERENCES timeline_events(session_id, branch_id, sequence));
                  CREATE TEMP TABLE events_rows AS SELECT session_id, branch_id, sequence, last_sequence, kind, body, event_id FROM timeline_events;
                  DROP TABLE timeline_events;
                  CREATE TABLE timeline_events (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= sequence), kind TEXT NOT NULL, body TEXT NOT NULL, event_id TEXT, PRIMARY KEY (session_id, branch_id, sequence), FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id));
@@ -11198,6 +11202,8 @@ async fn a_v25_seed_upgrades_to_the_fresh_bundle_record() {
             )
             .unwrap();
     }
+    let migrated = dim_app_server::storage::migrate_store(home.join("native.sqlite")).unwrap();
+    assert_eq!(migrated.from, 25);
     let (root, plugins) = start(home.clone());
     for plugin in &plugins {
         active(plugin).await;

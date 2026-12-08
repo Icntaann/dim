@@ -557,14 +557,222 @@ async fn create_postgres_session(pg: &Arc<PostgresStorage>, id: &str) {
     timeline.shutdown().await.unwrap();
 }
 
-fn rewrite_sqlite_format(path: &std::path::Path, version: u32, drop_launch_keys: bool) {
-    let connection = rusqlite::Connection::open(path).unwrap();
+fn downgrade_v62_to_legacy(connection: &rusqlite::Connection) {
+    use rusqlite::OptionalExtension;
+    let is_v62 = connection
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('timeline_events') WHERE name='uuid_id'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .unwrap()
+        .is_some();
+    if !is_v62 {
+        return;
+    }
+    let decode = |uuid_id: i64, bytes: &[u8]| -> String {
+        if uuid_id == 1 {
+            uuid::Uuid::from_bytes(bytes.try_into().unwrap())
+                .as_hyphenated()
+                .to_string()
+        } else {
+            String::from_utf8(bytes.to_vec()).unwrap()
+        }
+    };
+    type EventRow = (
+        String,
+        String,
+        i64,
+        i64,
+        String,
+        String,
+        i64,
+        Option<Vec<u8>>,
+        i64,
+        i64,
+    );
+    type SnapshotRow = (String, String, i64, String, i64, Vec<u8>, String);
+    let events: Vec<EventRow> = connection
+        .prepare(
+            "SELECT session_id, branch_id, sequence, last_sequence, kind, body, \
+                 uuid_id, event_id, context_render, context_state FROM timeline_events",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let snapshots: Vec<SnapshotRow> = connection
+        .prepare(
+            "SELECT session_id, branch_id, sequence, interpreter, uuid_id, event_id, state \
+             FROM timeline_snapshots",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let output_ids: Vec<(String, i64, Vec<u8>, String, i64, i64)> = connection
+        .prepare(
+            "SELECT session_id, uuid_id, event_id, branch_id, physical_sequence, logical_sequence \
+             FROM timeline_output_ids",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let content: Vec<(String, String, String, String)> = connection
+        .prepare("SELECT session_id, lower(hex(hash)), kind, body FROM timeline_content")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let array_elements: Vec<(String, String, i64, String, Option<i64>)> = connection
+        .prepare(
+            "SELECT session_id, lower(hex(array_id)), element_index, lower(hex(content_ref)), array_length \
+             FROM timeline_array_elements",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
     connection
         .execute_batch(
-            "CREATE INDEX IF NOT EXISTS timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
-             CREATE INDEX IF NOT EXISTS timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');",
+            "PRAGMA foreign_keys=OFF;
+             DROP INDEX IF EXISTS timeline_history_anchors;
+             DROP INDEX IF EXISTS timeline_events_by_kind;
+             DROP INDEX IF EXISTS timeline_policy_turns;
+             DROP TRIGGER IF EXISTS timeline_text_delete;
+             DROP TABLE IF EXISTS timeline_text;
+             DROP TABLE IF EXISTS timeline_text_fts;
+             DROP TABLE IF EXISTS timeline_text_watermarks;
+             DROP TABLE IF EXISTS timeline_output_ids;
+             DROP TABLE IF EXISTS timeline_array_elements;
+             DROP TABLE IF EXISTS timeline_content;
+             DROP TABLE IF EXISTS timeline_snapshots;
+             DROP TABLE IF EXISTS timeline_events;
+             CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id));
+             CREATE TABLE timeline_events (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= sequence), kind TEXT NOT NULL, body TEXT NOT NULL, event_id TEXT, context_render INTEGER NOT NULL DEFAULT 0, context_state INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, branch_id, sequence), FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id));
+             CREATE TABLE timeline_snapshots (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), interpreter TEXT NOT NULL, event_id TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (session_id, branch_id, interpreter, sequence), FOREIGN KEY (session_id, branch_id, sequence) REFERENCES timeline_events(session_id, branch_id, sequence));
+             CREATE INDEX timeline_events_by_id ON timeline_events(session_id, event_id) WHERE event_id IS NOT NULL;
+             CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch';
+             CREATE INDEX timeline_events_requests ON timeline_events(session_id, branch_id, kind, coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')), sequence) WHERE coalesce(json_extract(body,'$.record.event.data.request_id'),json_extract(body,'$.request_id')) IS NOT NULL;
+             CREATE INDEX timeline_events_inputs ON timeline_events(session_id, branch_id, kind, json_extract(body,'$.record.event.data.input_id'), sequence) WHERE json_extract(body,'$.record.event.data.input_id') IS NOT NULL;
+             CREATE INDEX timeline_events_users ON timeline_events(session_id, branch_id, kind, json_type(body,'$.record.event.data.user'), sequence) WHERE json_type(body,'$.record.event.data.user') IS NOT NULL;
+             CREATE INDEX timeline_input_submissions ON timeline_events(session_id, branch_id, json_extract(body, '$.record.event.data.submission_id'), sequence) WHERE kind = 'input/message';
+             CREATE INDEX timeline_events_turns ON timeline_events(session_id,branch_id,kind,coalesce(json_extract(body,'$.record.event.data.turn_id'),json_extract(body,'$.turn_id')),sequence) WHERE coalesce(json_extract(body,'$.record.event.data.turn_id'),json_extract(body,'$.turn_id')) IS NOT NULL;
+             CREATE INDEX timeline_events_scopes ON timeline_events(session_id,branch_id,kind,json_extract(body,'$.record.event.data.scope.kind'),json_extract(body,'$.record.event.data.scope.timeline'),json_extract(body,'$.record.event.data.scope.id'),json_extract(body,'$.record.event.data.status'),sequence) WHERE kind='context/scope';
+             CREATE INDEX timeline_events_source_positions ON timeline_events(session_id,branch_id,kind,json_extract(body,'$.record.event.data.epoch'),json_extract(body,'$.record.event.data.current.at.branch'),json_extract(body,'$.record.event.data.current.at.sequence'),sequence) WHERE kind='context-usage/recovered';
+             CREATE INDEX timeline_events_context ON timeline_events(session_id, branch_id, sequence) WHERE context_render = 1 OR context_state = 1;
+             CREATE TABLE timeline_array_elements (session_id TEXT NOT NULL, array_id TEXT NOT NULL, element_index INTEGER NOT NULL CHECK(element_index >= 0), content_ref TEXT NOT NULL, array_length INTEGER, PRIMARY KEY(session_id, array_id, element_index), CHECK((element_index = 0 AND array_length IS NOT NULL AND array_length > 0) OR (element_index > 0 AND array_length IS NULL)));
+             CREATE TABLE timeline_output_ids (session_id TEXT NOT NULL,event_id TEXT NOT NULL,branch_id TEXT NOT NULL,physical_sequence INTEGER NOT NULL CHECK(physical_sequence > 0),logical_sequence INTEGER NOT NULL CHECK(logical_sequence >= physical_sequence),PRIMARY KEY(session_id,event_id));
+             CREATE INDEX timeline_output_ids_by_position ON timeline_output_ids(session_id,branch_id,physical_sequence,logical_sequence,event_id);
+             CREATE TABLE timeline_text (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL, physical_sequence INTEGER NOT NULL, property TEXT NOT NULL, partition_key TEXT NOT NULL, UNIQUE(session_id, branch_id, sequence, property));
+             CREATE INDEX timeline_text_partition ON timeline_text(session_id, branch_id, property, partition_key, sequence);
+             CREATE VIRTUAL TABLE timeline_text_fts USING fts5(text, content='', contentless_delete=1, detail=none, tokenize='trigram case_sensitive 1');
+             CREATE TRIGGER timeline_text_delete AFTER DELETE ON timeline_text BEGIN DELETE FROM timeline_text_fts WHERE rowid=old.id; END;
+             CREATE TABLE timeline_text_tails (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, request_id TEXT NOT NULL, tail TEXT NOT NULL, PRIMARY KEY(session_id, branch_id, request_id));",
         )
         .unwrap();
+    for (session, hash, kind, body) in content {
+        connection
+            .execute(
+                "INSERT INTO timeline_content VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![session, hash, kind, body],
+            )
+            .unwrap();
+    }
+    for (session, branch, seq, last, kind, body, uuid_id, event_id, render, state) in events {
+        let id = event_id.map(|bytes| decode(uuid_id, &bytes));
+        connection
+            .execute(
+                "INSERT INTO timeline_events VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                rusqlite::params![session, branch, seq, last, kind, body, id, render, state],
+            )
+            .unwrap();
+    }
+    for (session, branch, seq, interpreter, uuid_id, event_id, state) in snapshots {
+        let id = decode(uuid_id, &event_id);
+        connection
+            .execute(
+                "INSERT INTO timeline_snapshots VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![session, branch, seq, interpreter, id, state],
+            )
+            .unwrap();
+    }
+    for (session, uuid_id, event_id, branch, physical, logical) in output_ids {
+        let id = decode(uuid_id, &event_id);
+        connection
+            .execute(
+                "INSERT INTO timeline_output_ids VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![session, id, branch, physical, logical],
+            )
+            .unwrap();
+    }
+    for (session, array_id, element_index, content_ref, array_length) in array_elements {
+        connection
+            .execute(
+                "INSERT INTO timeline_array_elements VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![session, array_id, element_index, content_ref, array_length],
+            )
+            .unwrap();
+    }
+    connection.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+}
+
+fn rewrite_sqlite_format(path: &std::path::Path, version: u32, drop_launch_keys: bool) {
+    let connection = rusqlite::Connection::open(path).unwrap();
+    if version < crate::storage::STORE_FORMAT {
+        downgrade_v62_to_legacy(&connection);
+    }
+    if version <= 60 {
+        connection
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
+                 CREATE INDEX IF NOT EXISTS timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');",
+            )
+            .unwrap();
+    }
     if drop_launch_keys {
         connection
             .execute_batch("DROP TABLE session_launch_keys")
@@ -1947,7 +2155,7 @@ async fn sqlite_other_source_formats_are_rejected_explicitly() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
 async fn historical_sqlite_request_import_matches_direct_and_forks_own_their_cut() {
-    for format in [57, 58, crate::storage::STORE_FORMAT] {
+    for format in [57, 58, 61, crate::storage::STORE_FORMAT] {
         let fixture = Fixture::new().await;
         let database = fixture.home.join("dimcode.sqlite");
         let key = TimelineKey {
@@ -1975,11 +2183,8 @@ async fn historical_sqlite_request_import_matches_direct_and_forks_own_their_cut
             .unwrap();
         fixture.timeline.close().await.unwrap();
         fixture.db.close().await.unwrap();
-        if format == 57 {
-            fixture.connection().execute_batch("CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start'; CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction'); DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57)); INSERT INTO agent_store_format VALUES(57)").unwrap();
-        }
-        if format == 58 {
-            fixture.connection().execute_batch("CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start'; CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction'); DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 58)); INSERT INTO agent_store_format VALUES(58)").unwrap();
+        if format < crate::storage::STORE_FORMAT {
+            rewrite_sqlite_format(&database, format, false);
         }
         let before = std::fs::read(&database).unwrap();
         let (mut pg, schema, url) = isolated_schema().await;

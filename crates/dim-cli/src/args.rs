@@ -210,6 +210,11 @@ Commands:
                                   rewrite an offline database to reclaim
                                   space; --database defaults to the home's
                                   rust/dimcode.sqlite
+  daemon migrate [--database PATH]
+                                  Migrate an offline native database to the
+                                  current storage format via a verified copy
+                                  with backup; --database defaults to the
+                                  home's rust/dimcode.sqlite
   migration [run|inspect] [--source OLD_HOME]
                                   Import or inspect Global and CN separately;
                                   Global stays in ~/.dim, CN in ~/.dimcode;
@@ -444,6 +449,11 @@ pub enum Action {
     /// `daemon vacuum`: remove unreachable content rows, then rewrite an
     /// offline database to reclaim space (#600, #1697).
     DaemonVacuum {
+        database: Option<PathBuf>,
+    },
+    /// `daemon migrate`: migrate an offline native SQLite store to the current
+    /// storage format via a verified copy with backup (#2403).
+    DaemonMigrate {
         database: Option<PathBuf>,
     },
     /// `login [PROVIDER]`: without one, list the described accounts.
@@ -761,8 +771,15 @@ impl Options {
                 "--database" => {
                     let database = match &mut options.action {
                         Action::Timeline { database, .. } => database,
-                        Action::DaemonVacuum { database } => database,
-                        _ => return Err("--database requires export or daemon vacuum".into()),
+                        Action::DaemonVacuum { database } | Action::DaemonMigrate { database } => {
+                            database
+                        }
+                        _ => {
+                            return Err(
+                                "--database requires export, daemon vacuum or daemon migrate"
+                                    .into(),
+                            );
+                        }
                     };
                     if database.replace(PathBuf::from(value(&mut args)?)).is_some() {
                         return Err("Supply the database path only once".into());
@@ -1650,8 +1667,12 @@ impl Options {
                     options.action = match value(&mut args)?.as_str() {
                         "stop" => Action::DaemonStop,
                         "vacuum" => Action::DaemonVacuum { database: None },
+                        "migrate" => Action::DaemonMigrate { database: None },
                         _ => {
-                            return Err("Use daemon stop or daemon vacuum [--database PATH]".into());
+                            return Err(
+                                "Use daemon stop, daemon vacuum [--database PATH] or daemon migrate [--database PATH]"
+                                    .into(),
+                            );
                         }
                     };
                 }
@@ -2294,6 +2315,7 @@ impl Options {
             | Action::Worktree(_)
             | Action::Timeline { .. }
             | Action::DaemonVacuum { .. }
+            | Action::DaemonMigrate { .. }
             | Action::Login(_)
             | Action::Account(_)
             | Action::Logout(_)

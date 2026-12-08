@@ -1717,7 +1717,7 @@ mod understand_tests {
 
     /// An adapter that declares the categories a build implements and serves
     /// no model: the classification only needs the declaration.
-    struct DeclaredCategories(&'static [&'static str]);
+    pub(super) struct DeclaredCategories(pub(super) &'static [&'static str]);
     impl ModalityAdapter for DeclaredCategories {
         fn available(&self) -> bool {
             true

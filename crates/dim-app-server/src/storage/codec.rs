@@ -233,6 +233,7 @@ fn encode_response_output(
     connection: &Connection,
     session: &str,
     event: &mut Value,
+    binary_hashes: bool,
 ) -> Result<Option<String>> {
     if !is_model_content(event) {
         return Ok(None);
@@ -248,13 +249,21 @@ fn encode_response_output(
         return Ok(None);
     }
     let reference = hash("response-output", &body);
-    connection
+    let mut statement = connection
         .prepare_cached(
             "INSERT OR IGNORE INTO timeline_content(session_id,hash,kind,body) VALUES(?1,?2,'response-output',?3)",
         )
-        .map_err(error)?
-        .execute(params![session, reference, body])
         .map_err(error)?;
+    if binary_hashes {
+        let hash_bytes = super::compact::decode_hex32(&reference)?;
+        statement
+            .execute(params![session, &hash_bytes[..], body])
+            .map_err(error)?;
+    } else {
+        statement
+            .execute(params![session, reference, body])
+            .map_err(error)?;
+    }
     event["data"]
         .as_object_mut()
         .expect("response_output belongs to data")
@@ -262,6 +271,17 @@ fn encode_response_output(
     Ok(Some(reference))
 }
 impl WireEvent {
+    pub(super) fn plain(event: Value, batch_end: u64) -> Self {
+        Self {
+            event,
+            refs: None,
+            changes: None,
+            response_output: None,
+            trace: None,
+            batch_end,
+        }
+    }
+
     fn drafts_mut(&mut self) -> impl Iterator<Item = &mut WireDraft> {
         self.trace.iter_mut().flat_map(|trace| {
             std::iter::once(&mut trace.original).chain(
@@ -278,14 +298,29 @@ impl WireEvent {
         connection: &Connection,
         session: &str,
     ) -> Result<bool> {
+        self.externalize_arrays_with_format(connection, session, true)
+    }
+
+    pub(super) fn externalize_arrays_with_format(
+        &mut self,
+        connection: &Connection,
+        session: &str,
+        binary_hashes: bool,
+    ) -> Result<bool> {
         let mut changed = false;
         if self.changes.is_none() {
-            self.changes = arrays::encode(connection, session, &mut self.event)?;
+            self.changes =
+                arrays::encode_with_format(connection, session, &mut self.event, binary_hashes)?;
             changed |= self.changes.is_some();
         }
         for draft in self.drafts_mut() {
             if draft.changes.is_none() {
-                draft.changes = arrays::encode(connection, session, &mut draft.event)?;
+                draft.changes = arrays::encode_with_format(
+                    connection,
+                    session,
+                    &mut draft.event,
+                    binary_hashes,
+                )?;
                 changed |= draft.changes.is_some();
             }
         }
@@ -297,15 +332,25 @@ impl WireEvent {
         connection: &Connection,
         session: &str,
     ) -> Result<bool> {
+        self.externalize_response_output_with_format(connection, session, true)
+    }
+
+    pub(super) fn externalize_response_output_with_format(
+        &mut self,
+        connection: &Connection,
+        session: &str,
+        binary_hashes: bool,
+    ) -> Result<bool> {
         let mut changed = false;
         if self.response_output.is_none() {
-            self.response_output = encode_response_output(connection, session, &mut self.event)?;
+            self.response_output =
+                encode_response_output(connection, session, &mut self.event, binary_hashes)?;
             changed |= self.response_output.is_some();
         }
         for draft in self.drafts_mut() {
             if draft.response_output.is_none() {
                 draft.response_output =
-                    encode_response_output(connection, session, &mut draft.event)?;
+                    encode_response_output(connection, session, &mut draft.event, binary_hashes)?;
                 changed |= draft.response_output.is_some();
             }
         }
@@ -812,13 +857,15 @@ struct ContentCache {
     entries: foldhash::HashMap<String, Content>,
     bytes: usize,
     budget: usize,
+    binary_hashes: bool,
 }
 impl ContentCache {
-    fn new(budget: usize) -> Self {
+    fn new(budget: usize, binary_hashes: bool) -> Self {
         Self {
             entries: Default::default(),
             bytes: 0,
             budget,
+            binary_hashes,
         }
     }
     fn get(&self, reference: &str) -> Option<Content> {
@@ -837,17 +884,34 @@ impl ContentCache {
         session: &str,
         reference: &str,
     ) -> Result<Content> {
-        let (kind, body): (String, String) = connection
-            .prepare_cached(
-                "SELECT kind, body FROM timeline_content WHERE session_id = ?1 AND hash = ?2",
-            )
-            .map_err(error)?
-            .query_row(params![session, reference], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .optional()
-            .map_err(error)?
-            .ok_or_else(|| error(format!("missing request content {reference}")))?;
+        let row: Option<(String, String)> = if self.binary_hashes {
+            match super::compact::decode_hex32(reference) {
+                Ok(hash_bytes) => connection
+                    .prepare_cached(
+                        "SELECT kind, body FROM timeline_content WHERE session_id = ?1 AND hash = ?2",
+                    )
+                    .map_err(error)?
+                    .query_row(params![session, &hash_bytes[..]], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .optional()
+                    .map_err(error)?,
+                Err(_) => None,
+            }
+        } else {
+            connection
+                .prepare_cached(
+                    "SELECT kind, body FROM timeline_content WHERE session_id = ?1 AND hash = ?2",
+                )
+                .map_err(error)?
+                .query_row(params![session, reference], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()
+                .map_err(error)?
+        };
+        let (kind, body) =
+            row.ok_or_else(|| error(format!("missing request content {reference}")))?;
         if hash(&kind, &body) != reference {
             return Err(error(format!("request content hash mismatch {reference}")));
         }
@@ -968,16 +1032,18 @@ impl Default for Reader {
 }
 impl Reader {
     pub(super) fn new(budget: usize) -> Self {
-        Self::with_request_bodies(budget, RequestBodies::Rebuild)
+        Self::with_options(budget, RequestBodies::Rebuild, true)
     }
-    /// A reader that does not rebuild the requests it returns.
-    pub(super) fn without_request_bodies(budget: usize) -> Self {
-        Self::with_request_bodies(budget, RequestBodies::Unused)
+    pub(super) fn with_binary_hashes(budget: usize, binary_hashes: bool) -> Self {
+        Self::with_options(budget, RequestBodies::Rebuild, binary_hashes)
     }
-    fn with_request_bodies(budget: usize, request_bodies: RequestBodies) -> Self {
+    pub(super) fn without_request_bodies_with_format(budget: usize, binary_hashes: bool) -> Self {
+        Self::with_options(budget, RequestBodies::Unused, binary_hashes)
+    }
+    fn with_options(budget: usize, request_bodies: RequestBodies, binary_hashes: bool) -> Self {
         Self {
             request_bodies,
-            cache: ContentCache::new(budget),
+            cache: ContentCache::new(budget, binary_hashes),
             kept: vec![],
             kept_nodes: vec![],
             walk: None,
@@ -1048,8 +1114,9 @@ impl Reader {
         array: &arrays::Reference,
         index: u64,
     ) -> Result<Option<Value>> {
-        let reference = arrays::content_ref(connection, session, array, index)?
-            .ok_or_else(|| error("array element is outside its source"))?;
+        let reference =
+            arrays::content_ref(connection, session, array, index, self.cache.binary_hashes)?
+                .ok_or_else(|| error("array element is outside its source"))?;
         let Some(content) = self.content(connection, session, &reference)? else {
             return Ok(None);
         };
@@ -1068,7 +1135,7 @@ impl Reader {
         session: &str,
         array: &arrays::Reference,
     ) -> Result<Option<Value>> {
-        arrays::check(connection, session, array)?;
+        arrays::check(connection, session, array, self.cache.binary_hashes)?;
         let mut walk = self.array_walk.take().unwrap_or_else(|| ArrayWalk {
             id: array.id.clone(),
             values: Vec::new(),
@@ -1254,7 +1321,7 @@ impl Reader {
                 return Err(error("array reference also has inline changes"));
             }
             if let Some(rest) = path.strip_prefix("data.changes") {
-                arrays::check(connection, session, array)?;
+                arrays::check(connection, session, array, self.cache.binary_hashes)?;
                 if rest.is_empty() || rest.starts_with("[]") {
                     let Some(value) = self.array(connection, session, array)? else {
                         return Ok(None);

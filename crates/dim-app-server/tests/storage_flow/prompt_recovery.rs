@@ -109,7 +109,7 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         drop(store);
         drop(db);
         let connection = Connection::open(&database.0).unwrap();
-        connection.execute("UPDATE timeline_content SET body='{}' WHERE session_id=?1 AND kind='array-element' AND hash NOT IN (SELECT content_ref FROM timeline_array_elements WHERE session_id=?1 AND array_id=?2 AND element_index IN (2,7))",params![id,array]).unwrap();
+        connection.execute("UPDATE timeline_content SET body='{}' WHERE session_id=?1 AND kind='array-element' AND hash NOT IN (SELECT content_ref FROM timeline_array_elements WHERE session_id=?1 AND array_id=unhex(?2) AND element_index IN (2,7))",params![id,array]).unwrap();
         drop(connection);
         let db = SqliteStorage::open(database.0.clone()).unwrap();
         let store = SqliteTimelineStore::new(db.clone());

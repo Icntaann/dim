@@ -29,11 +29,13 @@ fn content_hash(kind: &str, body: &str) -> String {
 
 fn insert_content(connection: &Connection, session: &str, kind: &str, body: &str) -> String {
     let hash = content_hash(kind, body);
+    let sql = if is_v62_store(connection) {
+        "INSERT INTO timeline_content (session_id, hash, kind, body) VALUES (?1, unhex(?2), ?3, ?4)"
+    } else {
+        "INSERT INTO timeline_content (session_id, hash, kind, body) VALUES (?1, ?2, ?3, ?4)"
+    };
     connection
-        .execute(
-            "INSERT INTO timeline_content (session_id, hash, kind, body) VALUES (?1, ?2, ?3, ?4)",
-            params![session, hash, kind, body],
-        )
+        .execute(sql, params![session, hash, kind, body])
         .unwrap();
     hash
 }
@@ -45,11 +47,12 @@ fn insert_event(
     kind: &str,
     data: serde_json::Value,
 ) {
+    let event_id = format!("event-{session}-{sequence}");
     let body = json!({
         "encoding": "event",
         "record": {
             "event": {
-                "id": format!("event-{session}-{sequence}"),
+                "id": event_id,
                 "sequence": sequence,
                 "create_at": 1000 + sequence,
                 "type": kind.split_once('/').unwrap().0,
@@ -61,19 +64,33 @@ fn insert_event(
             "batch_end": sequence,
         }
     });
-    connection
-        .execute(
-            "INSERT INTO timeline_events (session_id, branch_id, sequence, last_sequence, kind, body, event_id, context_render, context_state) \
-             VALUES (?1, 'main', ?2, ?2, ?3, ?4, ?5, 1, 0)",
-            params![session, sequence as i64, kind, body.to_string(), format!("event-{session}-{sequence}")],
-        )
-        .unwrap();
+    if is_v62_store(connection) {
+        connection
+            .execute(
+                "INSERT INTO timeline_events (session_id, branch_id, sequence, last_sequence, batch_end, kind, body, uuid_id, event_id, context_render, context_state) \
+                 VALUES (?1, 'main', ?2, ?2, ?2, ?3, ?4, 0, ?5, 1, 0)",
+                params![session, sequence as i64, kind, body.to_string(), event_id.as_bytes()],
+            )
+            .unwrap();
+    } else {
+        connection
+            .execute(
+                "INSERT INTO timeline_events (session_id, branch_id, sequence, last_sequence, kind, body, event_id, context_render, context_state) \
+                 VALUES (?1, 'main', ?2, ?2, ?3, ?4, ?5, 1, 0)",
+                params![session, sequence as i64, kind, body.to_string(), event_id],
+            )
+            .unwrap();
+    }
 }
 
 /// Every content row of `session`, as `hash|kind|body`.
 fn content_rows(connection: &Connection, session: &str) -> Vec<String> {
     connection
-        .prepare("SELECT hash || '|' || kind || '|' || body FROM timeline_content WHERE session_id=?1 ORDER BY hash")
+        .prepare(
+            "SELECT CASE WHEN typeof(hash)='blob' THEN lower(hex(hash)) ELSE hash END \
+             || '|' || kind || '|' || body FROM timeline_content WHERE session_id=?1 \
+             ORDER BY CASE WHEN typeof(hash)='blob' THEN lower(hex(hash)) ELSE hash END",
+        )
         .unwrap()
         .query_map([session], |row| row.get::<_, String>(0))
         .unwrap()
@@ -125,13 +142,15 @@ fn reachable(connection: &Connection, session: &str) -> std::collections::BTreeS
     }
     let mut closure = roots.clone();
     let mut pending: Vec<String> = roots.into_iter().collect();
+    let v61 = is_v62_store(connection);
+    let node_sql = if v61 {
+        "SELECT body FROM timeline_content WHERE session_id=?1 AND hash=unhex(?2) AND kind='node'"
+    } else {
+        "SELECT body FROM timeline_content WHERE session_id=?1 AND hash=?2 AND kind='node'"
+    };
     while let Some(address) = pending.pop() {
         let body: Option<String> = connection
-            .query_row(
-                "SELECT body FROM timeline_content WHERE session_id=?1 AND hash=?2 AND kind='node'",
-                params![session, address],
-                |row| row.get(0),
-            )
+            .query_row(node_sql, params![session, address], |row| row.get(0))
             .ok();
         let Some(body) = body else { continue };
         let Ok(body) = serde_json::from_str::<serde_json::Value>(&body) else {
@@ -438,11 +457,10 @@ fn v49_store_with_replaced_content(database: &Database) -> Connection {
             )
             .unwrap();
     }
-    dim_app_server::storage::rebuild_text_index(&connection).unwrap();
     connection
 }
 
-/// #1697: the v50 conversion removes the rows whose addresses it replaced, in
+/// #1697: the v50 conversion removes the content rows whose addresses it replaced, in
 /// the same transaction as the rewrite. Every live address still resolves, an
 /// untouched Session keeps even its unreachable row, and the image bytes stay
 /// reachable through the file.
@@ -463,8 +481,11 @@ async fn the_v50_conversion_removes_the_content_it_replaced() {
         .await
         .unwrap();
 
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 49);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(49));
     db.close().await.unwrap();
 
     assert_eq!(
@@ -570,6 +591,8 @@ async fn the_v50_conversion_removes_the_content_it_replaced() {
 async fn the_offline_entry_repairs_a_store_that_already_committed_v50() {
     let database = Database::new();
     drop(v49_store_with_replaced_content(&database));
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 49);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let connection = Connection::open(&database.0).unwrap();
     dim_app_server::storage::initialize_session_member_index(&connection, "converted").unwrap();
@@ -742,6 +765,8 @@ async fn the_offline_entry_repairs_a_store_that_already_committed_v50() {
 async fn a_repair_refuses_a_session_that_names_missing_content() {
     let database = Database::new();
     drop(v49_store_with_replaced_content(&database));
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 49);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     db.close().await.unwrap();
 
@@ -754,7 +779,7 @@ async fn a_repair_refuses_a_session_that_names_missing_content() {
         .collect();
     connection
         .execute(
-            "DELETE FROM timeline_content WHERE session_id='converted' AND hash=?1",
+            "DELETE FROM timeline_content WHERE session_id='converted' AND hash=unhex(?1)",
             [&live],
         )
         .unwrap();
@@ -783,6 +808,8 @@ async fn a_repair_refuses_a_session_that_names_missing_content() {
 async fn a_repair_removes_rows_and_no_external_file() {
     let database = Database::new();
     drop(v49_store_with_replaced_content(&database));
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 49);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     db.close().await.unwrap();
     let files = image_files(&database);
@@ -819,8 +846,11 @@ async fn a_repair_removes_rows_and_no_external_file() {
 async fn a_repair_refuses_the_whole_store_when_one_session_is_damaged() {
     let database = Database::new();
     drop(v49_store_with_replaced_content(&database));
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, 49);
+    assert_eq!(migrated.to, STORE_FORMAT);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(49));
     db.close().await.unwrap();
 
     // `shared` sorts after `converted`, so a per-Session repair would have
@@ -877,7 +907,7 @@ async fn a_repair_refuses_the_whole_store_when_one_session_is_damaged() {
             .collect();
         connection
             .execute(
-                "DELETE FROM timeline_content WHERE session_id='shared' AND hash=?1",
+                "DELETE FROM timeline_content WHERE session_id='shared' AND hash=unhex(?1)",
                 [&tools],
             )
             .unwrap();
@@ -951,7 +981,7 @@ async fn a_repair_refuses_the_whole_store_when_one_session_is_damaged() {
             let body = fields.next().unwrap();
             connection
                 .execute(
-                    "INSERT INTO timeline_content(session_id,hash,kind,body) VALUES ('shared',?1,?2,?3)",
+                    "INSERT INTO timeline_content(session_id,hash,kind,body) VALUES ('shared',unhex(?1),?2,?3)",
                     params![hash, kind, body],
                 )
                 .unwrap();

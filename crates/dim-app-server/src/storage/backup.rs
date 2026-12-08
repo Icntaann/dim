@@ -189,6 +189,12 @@ pub(super) fn lock_database(database: &Path) -> Result<fs::File> {
 pub fn backup_store(database: PathBuf, destination: PathBuf) -> Result<()> {
     let database = database.canonicalize().map_err(error)?;
     let _lease = lock_database(&database)?;
+    if super::migrate::has_pending_cutover(&database) {
+        return Err(error(format!(
+            "native store at {} has an interrupted offline migration cutover; run `dimcode daemon migrate` to complete recovery",
+            database.display()
+        )));
+    }
     super::binding::needs_binding(&database, None)?;
     let connection = Connection::open(&database).map_err(error)?;
     validate(&connection)?;

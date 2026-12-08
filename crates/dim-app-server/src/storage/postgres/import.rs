@@ -95,6 +95,11 @@ fn fingerprint(connection: &mut Connection) -> Result<String> {
                         hash.update((text.len() as u64).to_be_bytes());
                         hash.update(text);
                     }
+                    ValueRef::Blob(blob) => {
+                        hash.update([3]);
+                        hash.update((blob.len() as u64).to_be_bytes());
+                        hash.update(blob);
+                    }
                     _ => return Err(error("Unexpected SQLite field type in the Session import")),
                 }
             }
