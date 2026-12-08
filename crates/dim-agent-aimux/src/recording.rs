@@ -57,13 +57,7 @@ fn redact_provider_options(options: &mut SharedProviderOptions) {
 }
 
 impl Recorder for StartupRecorder {
-    fn record_input(
-        &self,
-        call_id: &str,
-        options: &CallOptions,
-        provider: &str,
-        model_id: &str,
-    ) {
+    fn record_input(&self, call_id: &str, options: &CallOptions, provider: &str, model_id: &str) {
         let mut options = options.clone();
         if let Some(headers) = &mut options.headers {
             for value in headers.values_mut() {
@@ -193,8 +187,10 @@ pub(crate) fn capture(call_id: String, startup: bool) -> Option<Capture> {
     if startup {
         recorder = Arc::new(StartupRecorder(recorder));
     }
-    let observer: Arc<dyn FetchObserver> =
-        Arc::new(RecorderFetchObserver::for_call(call_id.clone(), recorder.clone()));
+    let observer: Arc<dyn FetchObserver> = Arc::new(RecorderFetchObserver::for_call(
+        call_id.clone(),
+        recorder.clone(),
+    ));
     let scope = DiagnosticScope::new(call_id.clone(), vec![observer]);
     Some(Capture {
         recorder,

@@ -1294,7 +1294,9 @@ fn overlapping_recorders_append_complete_jsonl_lines() {
         .collect();
     let options = aimux_provider::options::CallOptions::new(
         aimux_core::prompt::convert_to_language_model_prompt(
-            &[aimux_provider_utils::message::ModelMessage::user("x".repeat(16_384))],
+            &[aimux_provider_utils::message::ModelMessage::user(
+                "x".repeat(16_384),
+            )],
             None,
             None,
         )

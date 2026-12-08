@@ -221,9 +221,7 @@ async fn native_content_and_tools_convert_in_order_to_agent_chunks() {
         Ok(StreamPart::ReasoningDelta {
             id: "reasoning".into(),
             delta: "thinking".into(),
-            provider_metadata: Some(
-                provider_namespace("openai", json!({"new_key":true})).unwrap(),
-            ),
+            provider_metadata: Some(provider_namespace("openai", json!({"new_key":true})).unwrap()),
         }),
         Ok(StreamPart::ReasoningEnd {
             id: "reasoning".into(),
@@ -1210,7 +1208,9 @@ async fn a_text_block_can_reopen_after_its_end() {
 
 #[test]
 fn a_failure_kind_follows_one_precedence_rule() {
-    use aimux_provider::ApiCallErrorOrigin::{HttpResponse as Http, StreamEvent as Event, Transport};
+    use aimux_provider::ApiCallErrorOrigin::{
+        HttpResponse as Http, StreamEvent as Event, Transport,
+    };
 
     let cases: [(ApiCallErrorOrigin, Option<u16>, &[&str], ModelFailureKind); 22] = [
         (
@@ -1668,7 +1668,9 @@ fn classified(failure: AiMuxError) -> (HostErrorKind, ModelFailureFacts) {
 
 #[test]
 fn a_stream_event_status_decides_after_a_condition_and_a_response_status() {
-    use aimux_provider::ApiCallErrorOrigin::{HttpResponse as Http, StreamEvent as Event, Transport};
+    use aimux_provider::ApiCallErrorOrigin::{
+        HttpResponse as Http, StreamEvent as Event, Transport,
+    };
 
     type Case = (
         ApiCallErrorOrigin,

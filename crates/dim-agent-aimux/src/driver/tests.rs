@@ -1637,7 +1637,9 @@ async fn a_request_started_while_polling_the_stream_is_recorded_once() {
     capture.input(&CallOptions::new(vec![]), "recording.test", "test-model");
     let mut pending = capture.pending();
     let calls = Arc::new(AtomicUsize::new(0));
-    let fetch: FetchFunction = Arc::new(CountingFetch { calls: calls.clone() });
+    let fetch: FetchFunction = Arc::new(CountingFetch {
+        calls: calls.clone(),
+    });
     let fetch = observe_leaf(Some(fetch));
     let url = url::Url::parse("http://recording.test/v1/chat/completions").unwrap();
     let lazy = futures_util::stream::once(async move {
