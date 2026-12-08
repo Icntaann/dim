@@ -27,8 +27,6 @@ impl ResolveModalityConnection for HeldConnection {
     }
 }
 
-/// The same pending connection fails once during normal operation and once
-/// after generation cancellation but before Modality's shutdown effect runs.
 #[tokio::test]
 async fn a_connection_refusal_during_unload_leaves_the_terminal_write_to_shutdown() {
     let home = std::env::temp_dir().join(format!("dim-modality-close-{}", uuid::Uuid::new_v4()));

@@ -6,13 +6,9 @@ use dim_agent_types::ToolDefinition;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// The child-call surface a program sees. The production implementation wraps
-/// `ToolExecutor`; a test supplies its own.
 pub trait NestedToolHost: Send + Sync + 'static {
-    /// The declarations the request pinned, without the `codemode` tool.
     fn definitions(&self, request_id: &str) -> Result<Vec<ToolDefinition>, String>;
 
-    /// Opens the gate for one outer call.
     fn open(
         &self,
         parent_call_id: String,

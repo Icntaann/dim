@@ -1,7 +1,4 @@
 #![cfg(unix)]
-//! DimOAuth through the process's ManagedProviders: login, catalog, leases,
-//! recovery and the `auth.json` account record, against a local account
-//! service.
 #[path = "fixtures/dim_oauth.rs"]
 mod oauth;
 
@@ -52,8 +49,6 @@ use tokio_util::sync::CancellationToken;
 
 const PROVIDER: &str = "dimcode-api-oauth";
 
-/// Bounds a wait whose only failure is a deadlock: correct code returns in
-/// milliseconds once the held lease is released.
 const HANG: Duration = Duration::from_secs(30);
 
 struct Capture(Arc<OnceLock<Arc<ManagedProviders>>>);
@@ -113,7 +108,6 @@ fn home() -> PathBuf {
     home.canonicalize().unwrap()
 }
 
-/// One App Server process's provider over `home`.
 struct Process {
     root: Ctx,
     providers: Arc<ManagedProviders>,
@@ -128,7 +122,6 @@ async fn process(home: &Path) -> Process {
         global: "global-client".into(),
         cn: "cn-client".into(),
     };
-    // The management table the process providers register with.
     root.plugin(dim_app_server::methods::ManagementMethodsPlugin::typed(&catalog).unwrap());
     let views = [
         root.plugin(FileStoragePlugin::new(vec![home.to_path_buf()])),
@@ -431,7 +424,6 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
         providers.status(PROVIDER, &cancel()).await.unwrap(),
         account
     );
-    // The record is plain JSON with private permissions.
     let stored = auth(&home);
     assert_eq!(stored["dimAccountState"]["state"], "authenticated");
     assert_eq!(stored["nextApiOauth"]["clientId"], "cn-client");
@@ -471,14 +463,11 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
         model("fixture-gemini").unavailable_reason.as_deref(),
         Some("unsupported_endpoint")
     );
-    // An unavailable status names the entry before its kind does.
     assert_eq!(
         model("fixture-image-off").unavailable_reason.as_deref(),
         Some("server_unavailable")
     );
 
-    // A non-chat model still leases: its stored reason excludes a
-    // conversational use, not a non-conversational one.
     let image = providers
         .credential(PROVIDER, "fixture-image", &cancel())
         .await
@@ -514,7 +503,6 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
     assert_eq!(credits.total_units, Some(300000));
     assert_eq!(credits.remaining_units, Some(275000));
     assert_eq!(credits.resets_at.as_deref(), Some("2026-10-28T00:00:00Z"));
-    // Incomplete windows and meters without a key are skipped.
     assert_eq!(usage.windows.len(), 1);
     assert_eq!(usage.features.len(), 1);
     assert_eq!(usage.features[0].key, "web_search");
@@ -571,8 +559,6 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A completed device login is published from the account transition itself:
-/// neither the attempt nor the account is read after the login starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn account_transitions_publish_without_a_client_read() {
     let fixture = oauth::start().await;
@@ -629,8 +615,6 @@ async fn account_transitions_publish_without_a_client_read() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A completed login attempt is history: polling it after logout must not
-/// republish its account over the watch's signed-out transition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_completed_login_attempt_does_not_reenable_search_after_logout() {
     let fixture = oauth::start().await;
@@ -653,8 +637,6 @@ async fn a_completed_login_attempt_does_not_reenable_search_after_logout() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A signed-in `auth.json`, as a completed login in another process leaves
-/// it.
 async fn signed_in_record(fixture: &oauth::Fixture) -> Vec<u8> {
     let source = home();
     let Process { root, providers } = process(&source).await;
@@ -665,7 +647,6 @@ async fn signed_in_record(fixture: &oauth::Fixture) -> Vec<u8> {
     bytes
 }
 
-/// A signed-out `auth.json` a host without Dim's writer may leave.
 fn signed_out_record() -> Vec<u8> {
     serde_json::to_vec_pretty(&json!({
         "dimAccountState": {
@@ -679,8 +660,6 @@ fn signed_out_record() -> Vec<u8> {
     .unwrap()
 }
 
-/// Another process's login and logout reach this process's published account
-/// at its next account read, in both directions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn account_reads_follow_another_process_writes() {
     let fixture = oauth::start().await;
@@ -719,8 +698,6 @@ async fn account_reads_follow_another_process_writes() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A new Session on one server observes a sign-in or sign-out another server
-/// wrote to the shared product home, without an `account.status` call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_session_sees_an_account_change_another_server_wrote() {
     let fixture = oauth::start().await;
@@ -734,8 +711,6 @@ async fn a_new_session_sees_an_account_change_another_server_wrote() {
         cn: "cn-client".into(),
     };
 
-    // Start the observing server first and wait for its startup observation,
-    // so its watch holds that reading before the other server signs in.
     let (model, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let model = Arc::new(RecordingModel(model));
     let mut second_builder = AgentBuilder::new(AgentConfig::default());
@@ -835,9 +810,6 @@ async fn a_new_session_sees_an_account_change_another_server_wrote() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A new Session's assembly and a switch to managed search both await one
-/// account observation; a renewal holding the account lease must not stall
-/// either of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_session_and_a_search_switch_do_not_wait_for_the_renewal_lease() {
     let fixture = oauth::start().await;
@@ -871,9 +843,6 @@ async fn a_new_session_and_a_search_switch_do_not_wait_for_the_renewal_lease() {
         .get()
         .expect("the server's managed provider was not captured")
         .clone();
-    // The login grant is already inside the freshness window, so the
-    // background renewal refreshes it and keeps the account lease across the
-    // refresh request.
     *fixture.service.expires_in.lock().unwrap() = Some(json!("0"));
     fixture.service.refresh_wait.store(true, Ordering::SeqCst);
     login(&providers, &fixture.base).await;
@@ -884,7 +853,6 @@ async fn a_new_session_and_a_search_switch_do_not_wait_for_the_renewal_lease() {
     .await
     .expect("the background renewal did not start");
 
-    // A switch to managed search reconciles through this call.
     let switched = Instant::now();
     assert!(providers.refresh_usable(&cancel()).await);
     assert!(
@@ -892,7 +860,6 @@ async fn a_new_session_and_a_search_switch_do_not_wait_for_the_renewal_lease() {
         "a search switch waited for the renewal's account lease"
     );
 
-    // Session assembly awaits the same call before it decides its declaration.
     let started = Instant::now();
     let mut client = client_for(&server).await;
     select_model(&mut client).await;
@@ -916,8 +883,6 @@ async fn a_new_session_and_a_search_switch_do_not_wait_for_the_renewal_lease() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Records the tool names of every model request and answers like the mock
-/// model.
 struct RecordingModel(tokio::sync::mpsc::UnboundedSender<Vec<String>>);
 impl ModelDriver for RecordingModel {
     fn invoke(
@@ -1269,9 +1234,6 @@ async fn submit_and_record(
     tools
 }
 
-/// An account read that waits for the account lease must publish what the
-/// store holds when it reads: a logout that commits meanwhile is not reopened
-/// by the observation it saw first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_read_waiting_for_the_store_does_not_reopen_search_after_a_logout() {
     let fixture = oauth::start().await;
@@ -1279,8 +1241,6 @@ async fn a_read_waiting_for_the_store_does_not_reopen_search_after_a_logout() {
     let home = home();
     std::fs::write(home.join("auth.json"), signed_out_record()).unwrap();
     let Process { root, providers } = process(&home).await;
-    // The startup observation publishes before this test changes the shared
-    // file, so no observation left from startup can publish a later state.
     let mut account = root
         .get::<dyn ManagedProvider>()
         .unwrap()
@@ -1298,15 +1258,12 @@ async fn a_read_waiting_for_the_store_does_not_reopen_search_after_a_logout() {
     providers.logout(PROVIDER, &cancel()).await.unwrap();
     await_usable(&providers, false).await;
 
-    // Another process signs in while this store's watch stays withdrawn.
     std::fs::write(home.join("auth.json"), record).unwrap();
     assert!(!providers.usable());
     let reading = tokio::spawn({
         let providers = providers.clone();
         async move { providers.status(PROVIDER, &cancel()).await }
     });
-    // A status read is lock-free: it answers the current record even while
-    // this process holds the account claim.
     std::fs::write(home.join("auth.json"), signed_out_record()).unwrap();
     let status = reading.await.unwrap().unwrap();
     assert!(
@@ -1448,8 +1405,6 @@ async fn a_relay_model_without_declared_limits_is_published_as_undeclared() {
             .unwrap()
             .clone()
     };
-    // No relay value and no bundled match: the limit stays absent and the
-    // model keeps a reason instead of being given a substitute window.
     let undeclared = model("zzzz-relay-undisclosed");
     assert_eq!(
         undeclared.entry.capabilities.missing_limits(),
@@ -1466,9 +1421,6 @@ async fn a_relay_model_without_declared_limits_is_published_as_undeclared() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The relay's own descriptors, projected through the account catalog's
-/// boundary: an empty `modalities` array states nothing, so the bundled row's
-/// set applies and `vision` decides only for a model no row declares (#1980).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_empty_relay_modalities_array_is_the_undeclared_value() {
     let fixture = oauth::start().await;
@@ -1526,27 +1478,18 @@ async fn an_empty_relay_modalities_array_is_the_undeclared_value() {
             .capabilities
             .vision
     };
-    // The relay's empty array does not overwrite the shipped declaration.
     assert_eq!(modalities("deepseek-v4.1-flash"), ["text", "image"]);
     assert_eq!(
         modalities("gemini-2.5-flash"),
         ["text", "image", "audio", "video"]
     );
-    // No row declares these, so `vision` is the statement that decides.
     assert_eq!(modalities("zzzz-relay-vision"), ["text", "image"]);
     assert_eq!(modalities("zzzz-relay-text"), ["text"]);
-    // An explicit non-empty array stays authoritative.
     assert_eq!(modalities("zzzz-relay-declared"), ["text"]);
-    // An empty top-level array hides neither the nested declaration nor the
-    // nested `vision` flag (#1980).
     assert_eq!(modalities("zzzz-relay-nested"), ["text", "image"]);
     assert_eq!(modalities("zzzz-relay-nested-vision"), ["text", "image"]);
-    // An explicit `vision: false` denies image input, so neither an empty nor
-    // an absent array takes the row's set (#1980).
     assert_eq!(modalities("deepseek-flash"), ["text"]);
     assert_eq!(modalities("google/gemini-2.5-flash"), ["text"]);
-    // A null top-level flag leaves the nested boolean as the effective one for
-    // the published capability and the modalities alike (#1980).
     assert!(vision("zzzz-relay-null-nested"));
     assert_eq!(modalities("zzzz-relay-null-nested"), ["text", "image"]);
     assert!(!vision("google/gemini-2.5-pro"));
@@ -1555,8 +1498,6 @@ async fn an_empty_relay_modalities_array_is_the_undeclared_value() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The distinct model ids the shipped catalog lists, in catalog order. A case
-/// picks the id it asserts on from here by property, never by name.
 fn listed_ids(catalog: &BundledCatalog) -> Vec<String> {
     let mut seen = HashSet::new();
     catalog
@@ -1566,10 +1507,6 @@ fn listed_ids(catalog: &BundledCatalog) -> Vec<String> {
         .collect()
 }
 
-/// The shipped id a case uses as a media-only name: the lookup takes it with
-/// no kind, its own kind is not `chat`, and stating it as `chat` leaves no row
-/// to join. Every account serving asserts that a listing of this name takes no
-/// limit from the media rows it matches.
 fn media_only_id(catalog: &BundledCatalog) -> String {
     let projection = ProviderProjection::default();
     listed_ids(catalog)
@@ -1589,9 +1526,6 @@ fn media_only_id(catalog: &BundledCatalog) -> String {
         .expect("a shipped id whose name matches only media rows")
 }
 
-/// The shipped id a case uses as a chat-only name: the lookup takes it with no
-/// kind, its own kind is `chat`, and stating it as an image-generation model
-/// leaves no row to join.
 fn chat_only_id(catalog: &BundledCatalog) -> String {
     let projection = ProviderProjection::default();
     listed_ids(catalog)
@@ -1614,10 +1548,6 @@ fn chat_only_id(catalog: &BundledCatalog) -> String {
         .expect("a shipped id whose name matches only chat rows")
 }
 
-/// The model one account listing publishes for `id`. The listing states
-/// `endpoint_type` and no limit and no reasoning, so a limit the published
-/// model carries can only have come from a bundled row the lookup found. Each
-/// serving needs its own process, because a listing cannot carry one id twice.
 async fn published_account_model(id: &str, mut dim: Value) -> ManagedModel {
     dim["id"] = json!(id);
     let fixture = oauth::start().await;
@@ -1636,8 +1566,6 @@ async fn published_account_model(id: &str, mut dim: Value) -> ManagedModel {
     model
 }
 
-/// The `type` the account published for a model, read as the one reader reads
-/// any stated kind.
 fn published_kind(model: &ManagedModel) -> Option<String> {
     model
         .entry
@@ -1715,11 +1643,9 @@ async fn rejected_credentials_recover_once_and_only_the_owner_signs_out() {
     assert_eq!(recovered.bearer, "access-1");
     assert_eq!(recovered.account, lease.account);
     assert_eq!(fixture.service.refreshes.load(Ordering::SeqCst), 1);
-    // A second rejection of the original grant adopts the newer one.
     let again = providers.recover(&lease, &cancel()).await.unwrap();
     assert_eq!(again.bearer, "access-1");
     assert_eq!(fixture.service.refreshes.load(Ordering::SeqCst), 1);
-    // Final rejection of a superseded grant never removes its successor.
     providers.finish_rejected(&lease, &cancel()).await.unwrap();
     assert!(
         providers
@@ -1737,7 +1663,6 @@ async fn rejected_credentials_recover_once_and_only_the_owner_signs_out() {
     assert!(out.account.is_none());
     assert!(auth(&home).get("nextApiOauth").is_none());
 
-    // A rejected refresh signs the account out instead of retrying.
     login(&providers, &fixture.base).await;
     let lease = providers
         .credential(PROVIDER, "fixture-model", &cancel())
@@ -1764,8 +1689,6 @@ async fn an_expired_grant_rotates_once_in_one_process() {
     let fixture = oauth::start().await;
     let home = home();
     let first = process(&home).await;
-    // The issued grant is already inside the freshness window: the background
-    // refresher and both requests contend for it.
     *fixture.service.expires_in.lock().unwrap() = Some(json!("0"));
     login(&first.providers, &fixture.base).await;
     let token = cancel();
@@ -1792,10 +1715,8 @@ async fn an_idle_process_renews_its_grant_before_it_expires() {
     let fixture = oauth::start().await;
     let home = home();
     let Process { root, providers } = process(&home).await;
-    // Enters the freshness window about a second after login.
     *fixture.service.expires_in.lock().unwrap() = Some(json!(31));
     login(&providers, &fixture.base).await;
-    // No request asks for it: the process renews and persists the grant.
     tokio::time::timeout(Duration::from_secs(10), async {
         while auth(&home)["nextApiOauth"]["refresh"] != "refresh-1" {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1804,7 +1725,6 @@ async fn an_idle_process_renews_its_grant_before_it_expires() {
     .await
     .expect("the grant is renewed in the background");
     assert_eq!(fixture.service.refreshes.load(Ordering::SeqCst), 1);
-    // The renewed grant is fresh: a request uses it without another refresh.
     let lease = providers
         .credential(PROVIDER, "fixture-model", &cancel())
         .await
@@ -1812,7 +1732,6 @@ async fn an_idle_process_renews_its_grant_before_it_expires() {
     assert_eq!(lease.bearer, "access-1");
     assert_eq!(fixture.service.refreshes.load(Ordering::SeqCst), 1);
     drop(lease);
-    // Shutdown ends the refresher instead of waiting out the hour.
     tokio::time::timeout(HANG, root.shutdown())
         .await
         .unwrap()
@@ -1820,8 +1739,6 @@ async fn an_idle_process_renews_its_grant_before_it_expires() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An account file written by the TypeScript plugin 0.2.0: a PluginFiles
-/// record whose token digest that implementation computed.
 fn typescript_record(issuer: &str, digest: &str) -> Vec<u8> {
     let tokens = json!({"type":"oauth","access":"legacy-access","refresh":"legacy-refresh",
         "expires":4102444800000u64,"issuer":issuer,"tokenEndpoint":format!("{issuer}/oauth/token"),
@@ -1842,7 +1759,6 @@ fn typescript_record(issuer: &str, digest: &str) -> Vec<u8> {
 async fn typescript_account_files_load_and_other_owners_fields_survive() {
     let fixture = oauth::start().await;
     let home = home();
-    // A file holding only another owner's record is signed out for Dim.
     std::fs::write(
         home.join("auth.json"),
         serde_json::to_vec(&json!({"openaiCodex":{"type":"oauth","access":"codex"}})).unwrap(),
@@ -1873,7 +1789,6 @@ async fn typescript_account_files_load_and_other_owners_fields_survive() {
         legacy.uid, None,
         "an identity stored without uid stays valid"
     );
-    // Another owner's field beside the Dim record is kept on the next write.
     let mut doc = auth(&home);
     let text: Value = serde_json::from_str(doc["text"].as_str().unwrap()).unwrap();
     doc["openaiCodex"] = json!({"type":"oauth","access":"codex"});
@@ -1888,7 +1803,6 @@ async fn typescript_account_files_load_and_other_owners_fields_survive() {
     );
     assert!(stored.get("text").is_none());
 
-    // A digest mismatch needs explicit recovery, which confirms the identity online.
     std::fs::write(
         home.join("auth.json"),
         typescript_record(&fixture.base, &"0".repeat(64)),
@@ -1928,7 +1842,6 @@ async fn corrupt_records_reset_once_with_a_backup_and_unknown_schema_is_kept() {
         corrupt
     );
     assert_eq!(auth(&home)["otherProvider"]["secret"], "kept");
-    // An existing backup blocks another reset.
     std::fs::write(home.join("auth.json"), &corrupt).unwrap();
     let blocked = providers.logout(PROVIDER, &cancel()).await.err().unwrap();
     assert_eq!(blocked.code, "account_reset_blocked");
@@ -1947,11 +1860,6 @@ async fn corrupt_records_reset_once_with_a_backup_and_unknown_schema_is_kept() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Holds the account lease from outside the server, as another process's
-/// account writer does. The root keeps its FileStorage alive while the lease
-/// is held.
-/// The startup observation leaves an empty home signed out without creating
-/// `auth.json`: a missing Dim record is published, not persisted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_empty_home_starts_signed_out_without_creating_the_account_file() {
     let home = home();
@@ -1975,10 +1883,6 @@ async fn an_empty_home_starts_signed_out_without_creating_the_account_file() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A shared `auth.json` that an external writer populated while the startup
-/// observation waited for the account lease keeps its bytes.
-/// The account observation a new Session or a Settings change triggers
-/// publishes the stored state without creating or rewriting `auth.json`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_account_observation_does_not_create_the_account_file() {
     let home = home();
@@ -2002,19 +1906,11 @@ async fn an_account_observation_does_not_create_the_account_file() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The background account paths leave a legacy record's bytes alone: neither
-/// the startup observation nor the renewal task normalizes `auth.json`.
-/// A signed-in record whose grant still stores a legacy `clientSecret`, with
-/// An unchanged observation answers from the atomic read while a renewal
-/// holds the account lease, and publishes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unchanged_account_observation_does_not_wait_for_the_renewal_lease() {
     let fixture = oauth::start().await;
     let home = home();
     let Process { root, providers } = process(&home).await;
-    // The login grant is already inside the freshness window, so the
-    // background renewal refreshes it and keeps the account lease across the
-    // refresh request.
     *fixture.service.expires_in.lock().unwrap() = Some(json!("0"));
     fixture.service.refresh_wait.store(true, Ordering::SeqCst);
     login(&providers, &fixture.base).await;
@@ -2047,16 +1943,6 @@ async fn an_unchanged_account_observation_does_not_wait_for_the_renewal_lease() 
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A changed observation waits for the account lease, rereads the file and
-/// publishes what that read holds.
-/// A signed-in record that still stores a `clientSecret` is observed without
-/// the account lease: validation must not exclude the legacy field.
-/// A home without an account file is signed out, and observing that state
-/// does not take the account lease either.
-/// The bounded wait a Session puts on its account observation also ends the
-/// observation: after the timeout nothing keeps polling the account lease.
-/// Dropping a caller's observation ends its lease wait instead of leaving a
-/// retry behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn browser_login_checks_the_callback_and_quiesce_stops_admission() {
     let fixture = oauth::start().await;
@@ -2142,8 +2028,6 @@ async fn browser_login_checks_the_callback_and_quiesce_stops_admission() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A fresh grant answers without a token request, and a grant inside the
-/// freshness window is rotated once by concurrent in-process callers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fresh_grant_is_read_and_an_expired_one_rotates_once() {
     let fixture = oauth::start().await;
@@ -2183,9 +2067,6 @@ async fn a_fresh_grant_is_read_and_an_expired_one_rotates_once() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Timing harness for #604: a fresh-grant lookup must not wait for the
-/// account lease. Run with `cargo test -p dim-oauth --test dim_oauth_flow
-/// fresh_credential_lookup_benchmark -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "timing harness"]
 async fn fresh_credential_lookup_benchmark() {
@@ -2218,7 +2099,6 @@ async fn fresh_credential_lookup_benchmark() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Provider's process-level model host is never invoked by these flows.
 struct UnusedModel;
 impl ModelDriver for UnusedModel {
     fn invoke(
@@ -2243,8 +2123,6 @@ impl DynPlugin for ModelHostFixture {
     }
 }
 
-/// The process with Provider mounted over the managed account's SQLite
-/// storage, as the App Server mounts it.
 async fn provider_process(home: &Path) -> Process {
     let process = process(home).await;
     let catalog = dim_app_server::catalog();
@@ -2407,8 +2285,6 @@ async fn managed_catalog_writes_distinguish_account_changes_from_version_conflic
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A managed bundle's media model leases for its non-conversational use, and
-/// a chat request for the same model is refused before the lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_media_model_leases_for_modality_and_chat_refuses_it() {
     let fixture = oauth::start().await;
@@ -2481,9 +2357,6 @@ async fn managed_media_model_leases_for_modality_and_chat_refuses_it() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A record persisted before the projection fix stores a chat-kind reason for
-/// a model the relay marked unavailable; the status alone excludes it from
-/// every use, so neither read lists it and no credential is leased.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stored_unavailable_media_model_is_excluded_from_every_use() {
     let fixture = oauth::start().await;
@@ -2504,8 +2377,6 @@ async fn a_stored_unavailable_media_model_is_excluded_from_every_use() {
         )
         .unwrap();
     let mut model: Value = serde_json::from_str(&body).unwrap();
-    // The refresh wrote the kind reason; the status is the only unavailable
-    // fact, exactly as a record from before the projection fix could hold it.
     assert_eq!(model["unavailableReason"], "unsupported_model_type");
     model["entry"]["status"] = json!("unavailable");
     database

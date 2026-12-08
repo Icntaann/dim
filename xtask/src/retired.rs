@@ -1,8 +1,3 @@
-//! Fails when source or type declarations still name an operation this
-//! repository retired: `xtask/retired-names.json` is the list, and a line that
-//! states the migration itself (`old -> new`, or `retired`/`replaced` beside
-//! both) stays legal, so history can keep naming what it replaced.
-
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
@@ -11,7 +6,6 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// The scanned trees, relative to the repository root.
 const SCOPES: [&str; 3] = ["npm", "runtime", "crates"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,14 +120,10 @@ fn is_scanned(relative: &str) -> bool {
         || (relative.starts_with("crates/") && relative.ends_with(".rs"))
 }
 
-/// Adapters and fixtures other languages compile keep their own spelling; the
-/// check reads prose and comments, so a `.ts` file is read as text.
 fn is_comment_bearing(_file: &Path) -> bool {
     true
 }
 
-/// Whether `text` names `name` as a whole: a longer identifier that starts
-/// with it (`TimelineTree::pageEnd` for `TimelineTree::page`) is another name.
 fn occurs(text: &str, name: &str) -> bool {
     let mut start = 0;
     while let Some(found) = text[start..].find(name) {
@@ -141,8 +131,6 @@ fn occurs(text: &str, name: &str) -> bool {
         let after = text[at + name.len()..].chars().next();
         let before = text[..at].chars().next_back();
         let continues = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-        // The word before a name may end at a boundary (`the`) or a sigil
-        // (`:`), so only the name's own tail decides whether it is longer.
         let _ = before;
         if !continues(after) {
             return true;
@@ -152,9 +140,6 @@ fn occurs(text: &str, name: &str) -> bool {
     false
 }
 
-/// Whether `line` still names a retired operation. A line that states the
-/// migration (the old name, the new one and an arrow or the words "retired"/
-/// "replaced") is the record of the change and stays legal.
 pub fn hits_on(names: &[Retired], file: &Path, line: usize, text: &str) -> Vec<Hit> {
     let migration = names.iter().any(|name| {
         text.contains(&name.old)

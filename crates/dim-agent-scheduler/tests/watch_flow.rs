@@ -1,8 +1,3 @@
-//! The connection-bound change stream of `schedule.watch` (design §11.2)
-//! through a real App Server: the call stays open, a change reaches the
-//! watching connection alone as one numbered progress item, run states in
-//! the order the record took them, nothing after the connection closes, and
-//! a reload answers the open call `operation_interrupted`.
 use crate::support;
 
 use dim_agent_capabilities::{defaults, history::HistoryRenderer};
@@ -19,8 +14,6 @@ use std::{
     time::Duration,
 };
 
-/// A `management.progress` item of a `schedule.watch` call: its call's id
-/// and the item's data.
 fn watch_item(method: &str, params: &Value) -> Option<(u64, Value)> {
     (method == "management.progress" && params["method"] == json!("schedule.watch")).then(|| {
         (
@@ -30,7 +23,6 @@ fn watch_item(method: &str, params: &Value) -> Option<(u64, Value)> {
     })
 }
 
-/// The next `schedule.watch` progress item on this connection, with its call.
 async fn next_item(client: &mut Client) -> (u64, Value) {
     loop {
         let Message::Notice { method, params } = client.next().await.unwrap() else {
@@ -42,7 +34,6 @@ async fn next_item(client: &mut Client) -> (u64, Value) {
     }
 }
 
-/// The next item of the watch call `id`.
 async fn wait_item(client: &mut Client, id: u64, what: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -56,21 +47,17 @@ async fn wait_item(client: &mut Client, id: u64, what: &str) -> Value {
     .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
 }
 
-/// The first item of a watch call: `{seq: 0, kind: "watching"}`.
 async fn wait_watching(client: &mut Client, id: u64) -> Value {
     let item = wait_item(client, id, "the watching item").await;
     assert_eq!(item, json!({"kind": "watching", "seq": 0}), "{item}");
     item
 }
 
-/// Asserts that no `schedule.watch` item arrives within `window`.
 async fn no_item(client: &mut Client, window: Duration, what: &str) {
     let seen = tokio::time::timeout(window, next_item(client)).await;
     assert!(seen.is_err(), "{what}: {seen:?}");
 }
 
-/// Saves one job through Settings and returns its id; the write is the
-/// `schedule` source's change the jobs item announces.
 async fn save_job(client: &mut Client, name: &str, cwd: &Path) -> String {
     let saved: Value = client
         .typed(
@@ -84,8 +71,6 @@ async fn save_job(client: &mut Client, name: &str, cwd: &Path) -> String {
     saved["job"]["id"].as_str().unwrap().to_owned()
 }
 
-/// Only the watching connection receives items: `seq` 0 `watching`, then
-/// `{seq: 1, kind: "jobs"}` after a job is added through Settings.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_jobs_change_reaches_only_the_watching_connection() {
     let home = support::home();
@@ -100,7 +85,6 @@ async fn a_jobs_change_reaches_only_the_watching_connection() {
     let item = wait_item(&mut a, watch, "the jobs item").await;
     assert_eq!(item, json!({"kind": "jobs", "seq": 1}), "{item}");
 
-    // B never watched: its next reply is preceded by no schedule.watch item.
     let id = b.send("schedule.list", json!({})).await.unwrap();
     b.response(id).await.unwrap();
     let leaked = b.notices.iter().any(|message| {
@@ -114,8 +98,6 @@ async fn a_jobs_change_reaches_only_the_watching_connection() {
     server.join().await.unwrap();
 }
 
-/// A later watch takes over: the first call answers `{}`, and one change
-/// sends one item, to the second call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn watching_twice_answers_the_first_and_sends_one_item() {
     let home = support::home();
@@ -144,8 +126,6 @@ async fn watching_twice_answers_the_first_and_sends_one_item() {
     server.join().await.unwrap();
 }
 
-/// The run's record states reach the watcher in order, with consecutive
-/// `seq`, ending terminal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_states_reach_the_watcher_in_order() {
     let home = support::home();
@@ -196,9 +176,6 @@ async fn run_states_reach_the_watcher_in_order() {
     server.join().await.unwrap();
 }
 
-/// Concurrent jobs and run sources keep one watch's items in `seq` order:
-/// several jobs are saved through Settings while runs that started together
-/// move through their states, and every item arrives with the next number.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_sources_deliver_each_watch_item_in_sequence() {
     const RUNS: usize = 6;
@@ -211,7 +188,6 @@ async fn concurrent_sources_deliver_each_watch_item_in_sequence() {
     let watch = watcher.send("schedule.watch", json!({})).await.unwrap();
     wait_watching(&mut watcher, watch).await;
 
-    // The jobs the concurrent run tasks use; their items are read first.
     let mut driver = support::connect(&server).await;
     let mut jobs = Vec::new();
     for name in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"] {
@@ -222,8 +198,6 @@ async fn concurrent_sources_deliver_each_watch_item_in_sequence() {
         assert_eq!(item, json!({"kind": "jobs", "seq": expected}), "{item}");
     }
 
-    // The run tasks and the save driver start together, so the jobs source
-    // and the run sources emit concurrently on the same watch.
     let mut run_clients = Vec::new();
     for _ in 0..RUNS {
         run_clients.push(support::connect(&server).await);
@@ -256,8 +230,6 @@ async fn concurrent_sources_deliver_each_watch_item_in_sequence() {
         }));
     }
 
-    // Every item after the setup arrives in arrival order; its number must be
-    // exactly the next one, with no gap and no inversion.
     let mut expected = jobs.len() as u64 + 1;
     let mut jobs_items = 0;
     let mut run_items = 0;
@@ -303,9 +275,6 @@ async fn concurrent_sources_deliver_each_watch_item_in_sequence() {
     server.join().await.unwrap();
 }
 
-/// A closed connection fails nothing, and another watcher still gets its
-/// item: the gone connection's entry is dropped instead of erroring on every
-/// later change, and the survivor's changes keep arriving.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_connection_fails_nothing_and_another_watcher_gets_its_item() {
     let home = support::home();
@@ -318,15 +287,11 @@ async fn a_closed_connection_fails_nothing_and_another_watcher_gets_its_item() {
     wait_watching(&mut gone, gone_watch).await;
     wait_watching(&mut survivor, survivor_watch).await;
     drop(gone);
-    // The close is observed and the entry removed by the watch's own call;
-    // the change below is delivered to the survivor whether or not that
-    // removal has run yet, which is the contract.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     save_job(&mut survivor, "nightly", home.path()).await;
     let item = wait_item(&mut survivor, survivor_watch, "the survivor's jobs item").await;
     assert_eq!(item, json!({"kind": "jobs", "seq": 1}), "{item}");
-    // The change after the close failed nothing: the next one is served too.
     save_job(&mut survivor, "morning", home.path()).await;
     let item = wait_item(
         &mut survivor,
@@ -341,17 +306,6 @@ async fn a_closed_connection_fails_nothing_and_another_watcher_gets_its_item() {
     server.join().await.unwrap();
 }
 
-/// A Scheduler reload answers the open watch call `operation_interrupted`,
-/// and a watch made after the reload starts again at `seq` 0.
-///
-/// A watch belongs to the generation that admitted it, and the stopping
-/// generation cannot announce the end itself: rutis cancels a consumer's
-/// generation token before any listener or task of the stopping generation
-/// can run (the status event is dispatched asynchronously), and its callers
-/// answer `gone` from then on (methods contract A.2). The end a client can
-/// observe is the call's `operation_interrupted` reply. After the client
-/// watches again, the namespace answers `service_reloading` (retryable)
-/// until the new generation serves it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reload_answers_the_open_call_and_a_new_watch_starts_at_zero() {
     let home = support::home();
@@ -362,9 +316,6 @@ async fn a_reload_answers_the_open_call_and_a_new_watch_starts_at_zero() {
     let first = client.send("schedule.watch", json!({})).await.unwrap();
     wait_watching(&mut client, first).await;
 
-    // The Scheduler reloads when a row it injects restarts: PluginFiles
-    // provides its FileScope. The restart is the row's own, so
-    // the test drives it through the probe's runtime context.
     let generation = scheduler_generation(&server);
     let files = server
         .diagnostics()
@@ -405,8 +356,6 @@ async fn a_reload_answers_the_open_call_and_a_new_watch_starts_at_zero() {
     server.join().await.unwrap();
 }
 
-/// A process plugin that keeps the runtime context, so the test can restart a
-/// row by name the way a reload does.
 struct Probe(Arc<OnceLock<Ctx>>);
 
 impl DynPlugin for Probe {
@@ -424,7 +373,6 @@ impl DynPlugin for Probe {
     }
 }
 
-/// [`support::start`] with the probe that exposes the runtime context.
 async fn start_with_probe(
     home: &Path,
     model: Arc<support::Script>,
@@ -459,8 +407,6 @@ fn scheduler_generation(server: &RunningServer) -> u64 {
         .unwrap_or(0)
 }
 
-/// Waits until the `schedule` namespace answers again, since an owner reloads
-/// between generations.
 async fn wait_served(client: &mut Client) {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {

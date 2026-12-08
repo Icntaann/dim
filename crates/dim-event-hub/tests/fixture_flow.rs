@@ -1,9 +1,3 @@
-//! The EventHub flows that need to observe or control input writes: delivery
-//! concurrency, a failed subscription-file write, a refused partial creation,
-//! the publish's one `lastFailure` transaction, the subscription limits, a
-//! source's row lifetime, an EventHub reload, a producer that applied first,
-//! the subscribe/unsubscribe race, the lock order of an omitted branch, and a
-//! host without `sessionFiles` (design Appendix D items 3–5, 7–8, 12).
 use crate::support;
 
 use dim_agent_types::InputMode;
@@ -79,8 +73,6 @@ async fn mounted() -> (tempfile::TempDir, Fixture) {
     (directory, fixture)
 }
 
-/// A publish to ten branches holds at most eight `sessions.input` calls in
-/// flight (design §2.5, Appendix D item 3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ten_targets_never_run_more_than_eight_inputs() {
     let (_directory, fixture) = mounted().await;
@@ -111,8 +103,6 @@ async fn ten_targets_never_run_more_than_eight_inputs() {
     assert_eq!(fixture.sessions.calls().len(), 10);
 }
 
-/// A subscribe whose subscription-file write fails retires the guide it wrote
-/// and answers `storage` (design §3.3, Appendix D item 6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_subscription_file_write_retires_the_guide() {
     let (_directory, fixture) = mounted().await;
@@ -157,9 +147,6 @@ async fn a_failed_subscription_file_write_retires_the_guide() {
     assert!(!fixture.file().exists());
 }
 
-/// A publish whose `sessions.input` call fails at the transport level answers
-/// `transport`, keeps the subscription and records it (design §2.3, Appendix
-/// C): the call says nothing about whether the write happened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_transport_failure_answers_transport_and_keeps_the_subscription() {
     let (_directory, fixture) = mounted().await;
@@ -178,9 +165,6 @@ async fn a_transport_failure_answers_transport_and_keeps_the_subscription() {
     );
 }
 
-/// A subscribe whose guide write fails at the transport level answers
-/// `transport`, stores nothing, and retires the guide in doubt after the ones
-/// it wrote (design §3.3, Appendix C).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscribe_whose_guide_write_fails_in_transport_stores_nothing() {
     let (_directory, fixture) = mounted().await;
@@ -210,9 +194,6 @@ async fn a_subscribe_whose_guide_write_fails_in_transport_stores_nothing() {
     );
 }
 
-/// One publish's `lastFailure` changes land in one transaction, after its
-/// deliveries settle; a failed write leaves the whole set as it was, and the
-/// next publish writes again (design §2.3, Appendix B).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_publish_last_failure_changes_are_one_transaction() {
     let (_directory, fixture) = mounted().await;
@@ -244,8 +225,6 @@ async fn a_publish_last_failure_changes_are_one_transaction() {
             .all(|subscription| subscription["lastFailure"]["code"] == json!("session_closed"))
     );
 
-    // The change batch fails as a whole: nothing is written, and the
-    // in-memory set keeps the old value.
     fixture.sessions.fail("a", "reloading");
     fixture.sessions.fail("b", "reloading");
     fixture.sessions.accept("c");
@@ -264,7 +243,6 @@ async fn a_publish_last_failure_changes_are_one_transaction() {
     drop(blocked);
     assert_eq!(std::fs::read(fixture.file()).unwrap(), before);
 
-    // The next publish whose outcome changes the value writes it.
     let receipt = fixture.producer.publish(event("third")).await.unwrap();
     assert_eq!(receipt["deliveries"][2]["status"], json!("delivered"));
     let stored = fixture.subscriptions(None).await;
@@ -279,8 +257,6 @@ async fn a_publish_last_failure_changes_are_one_transaction() {
     );
 }
 
-/// The per-Session and total limits answer `limit_reached` (design §2.2),
-/// decided under the store's lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_subscription_limits_answer_limit_reached() {
     let per_session = directory();
@@ -289,7 +265,6 @@ async fn the_subscription_limits_answer_limit_reached() {
     full.producer.declare(im_declaration()).await.unwrap();
     let error = full.subscribe("full", &["im.*"], None).await.unwrap_err();
     assert_eq!(app_code(&error), "limit_reached");
-    // Another Session still has room.
     full.subscribe("room", &["im.*"], None).await.unwrap();
     assert_eq!(full.subscriptions(Some("full")).await.len(), 32);
 
@@ -301,8 +276,6 @@ async fn the_subscription_limits_answer_limit_reached() {
     assert_eq!(app_code(&error), "limit_reached");
 }
 
-/// `count` subscriptions for `session`, split over as few Sessions as the
-/// 32-per-Session limit allows, written before the host starts.
 fn seed(directory: &Path, count: usize, session: &str) {
     let subscriptions: Vec<Value> = (0..count)
         .map(|index| {
@@ -329,9 +302,6 @@ fn seed(directory: &Path, count: usize, session: &str) {
     .unwrap();
 }
 
-/// Another row's source is `duplicate_source`, and a source whose row
-/// unloads loses its types while stored subscriptions remain (design §2.1,
-/// Appendix D item 8).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_rows_source_is_duplicate_and_an_unloaded_source_loses_its_types() {
     let (_directory, fixture) = mounted().await;
@@ -346,9 +316,7 @@ async fn another_rows_source_is_duplicate_and_an_unloaded_source_loses_its_types
         }],
     };
     second.declare(ci.clone()).await.unwrap();
-    // The same row declaring again replaces its own declaration.
     second.declare(ci.clone()).await.unwrap();
-    // Another row's source is refused.
     let error = fixture.producer.declare(ci).await.unwrap_err();
     assert_eq!(error.code, "duplicate_source");
 
@@ -368,16 +336,11 @@ async fn another_rows_source_is_duplicate_and_an_unloaded_source_loses_its_types
         sources.iter().any(|source| source["source"] == json!("im")),
         "{sources:?}"
     );
-    // The stored subscription outlives its producer.
     let stored = fixture.subscriptions(None).await;
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0]["id"], json!(subscription));
 }
 
-/// Every guide a subscribe names is read before the first guide is written:
-/// a source whose producer unloads while the first write is held does not
-/// refuse the subscribe, because its guide was already in hand
-/// (design §3.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscribe_reads_every_guide_before_it_writes_one() {
     let (_directory, fixture) = mounted().await;
@@ -403,7 +366,6 @@ async fn a_subscribe_reads_every_guide_before_it_writes_one() {
         })
     };
     wait_for("the first guide write held", || gate.max() >= 1).await;
-    // The second source's producer unloads while the first write is held.
     view.shutdown().await.unwrap();
     gate.release();
     let subscription = subscribing.await.unwrap().unwrap();
@@ -430,14 +392,10 @@ async fn a_subscribe_reads_every_guide_before_it_writes_one() {
     );
 }
 
-/// A producer that applied before EventHub declares on `eventhub/ready`, and
-/// its events arrive (design §2.1, Appendix D item 12).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_producer_that_applied_first_declares_on_the_notice() {
     let directory = directory();
     let fixture = Fixture::mount_producer_first(directory.path()).await;
-    // Its own apply found no service; the notice gave it one and it declared
-    // then.
     wait_for("the ready notice", || fixture.producer.hub().is_some()).await;
     let im = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -465,19 +423,12 @@ async fn a_producer_that_applied_first_declares_on_the_notice() {
     );
 }
 
-/// The subscribe and the unsubscribe of one branch serialize under the
-/// creation lock: the unsubscribe never retires the guide of a subscription
-/// being created (design §3.3, Appendix B). The assertion is the order of the
-/// recorded inputs, not the timing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_concurrent_unsubscribe_does_not_retire_a_guide_being_written() {
     let (_directory, fixture) = mounted().await;
     let fixture = Arc::new(fixture);
-    // The only other subscription naming `im` on the branch.
     let other = fixture.subscribe("branch", &["im.*"], None).await.unwrap();
     fixture.sessions.clear();
-    // The new subscription's guide write is held in flight; a retire passes
-    // the gate, so an unguarded removal would write it.
     let gate = fixture.sessions.gate_live();
     let subscribing = {
         let fixture = fixture.clone();
@@ -488,9 +439,6 @@ async fn a_concurrent_unsubscribe_does_not_retire_a_guide_being_written() {
         let fixture = fixture.clone();
         tokio::spawn(async move { fixture.unsubscribe(&other).await })
     };
-    // Without the lock the removal runs through and retires the key; with it
-    // the removal waits for the creation to store. The 500 ms window is the
-    // assertion: a removal waiting on the lock has no signal of its own.
     let finished = tokio::select! {
         result = &mut unsubscribing => Some(result),
         _ = tokio::time::sleep(Duration::from_millis(500)) => None,
@@ -522,24 +470,15 @@ async fn a_concurrent_unsubscribe_does_not_retire_a_guide_being_written() {
     assert_eq!(stored[0]["id"], json!(created));
 }
 
-/// A subscribe that omits its branch resolves it before it takes the
-/// Session's lock. A delivery whose guide is stale holds a delivery permit
-/// while it waits for that lock (design §2.5, §3.3), so a subscribe that held
-/// the lock first and then waited for a permit would deadlock the two and keep
-/// all eight permits, stalling every publish of the install.
 #[tokio::test]
 async fn an_omitted_branch_is_resolved_before_the_session_lock() {
     let (_directory, fixture) = mounted().await;
-    // A stored subscription with a stale guide record: every delivery to the
-    // branch refreshes the guide first, and so waits for the Session lock
-    // while it holds a permit.
     fixture.subscribe("session", &["im.*"], None).await.unwrap();
     let mut redeclared = im_declaration();
     redeclared.guide = "The IM guide, second.".into();
     fixture.producer.declare(redeclared).await.unwrap();
     let fixture = Arc::new(fixture);
 
-    // One subscribe holds the Session lock across its guide write.
     let gate = fixture.sessions.gate_live();
     let holding = {
         let fixture = fixture.clone();
@@ -554,9 +493,6 @@ async fn an_omitted_branch_is_resolved_before_the_session_lock() {
     .await
     .expect("the first subscribe holds the Session lock across its guide write");
 
-    // A subscribe that omits its branch queues behind it. The handshake is
-    // sent before the call, so the test resumes only once the call has run up
-    // to the Session lock.
     let service = fixture.root.get::<EventSubscriptions>().unwrap();
     let (called, queued) = tokio::sync::oneshot::channel();
     let subscribing = tokio::spawn(async move {
@@ -573,7 +509,6 @@ async fn an_omitted_branch_is_resolved_before_the_session_lock() {
     });
     queued.await.unwrap();
 
-    // Eight deliveries of the install's eight permits wait for the same lock.
     let mut publishing = Vec::new();
     for index in 0..8 {
         let producer = fixture.producer.clone();
@@ -622,14 +557,11 @@ async fn an_omitted_branch_is_resolved_before_the_session_lock() {
     );
 }
 
-/// A creation refused after it wrote one of its guides retires that guide by
-/// the `storage` rule, stores nothing, and answers the refusal (design §3.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_partial_creation_retires_the_guides_it_wrote() {
     let (_directory, fixture) = mounted().await;
     fixture.producer.declare(ci_declaration()).await.unwrap();
     fixture.sessions.clear();
-    // Sources are written in name order: `ci` first, then `im`.
     fixture.sessions.refuse(":im", "rejected");
     let error = fixture
         .subscribe("branch", &["ci.*", "im.*"], None)
@@ -652,9 +584,6 @@ async fn a_refused_partial_creation_retires_the_guides_it_wrote() {
     );
 }
 
-/// Without `sessionFiles`, an overflowed body is `truncated="true"` with the
-/// preview only, and the delivery reports it (design §3.2, Appendix D
-/// item 5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_host_without_session_files_truncates() {
     let (_directory, fixture) = mounted().await;
@@ -810,9 +739,6 @@ async fn the_subscription_service_answers_the_same_through_the_binding_and_the_f
     );
 }
 
-/// A publish refused before it is admitted resolves no target branch: the
-/// source's row and the type answer first, so a cold target is never restored
-/// and its `defaultBranchId` is never read (timeline branches §20.22).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_publish_reads_no_target_default() {
     let (_directory, fixture) = mounted().await;
@@ -845,7 +771,6 @@ async fn a_refused_publish_reads_no_target_default() {
         "no target branch was resolved"
     );
 
-    // An admitted publish resolves one omitted branch per Session, once.
     let receipt = fixture
         .producer
         .publish(event_to("admitted", &["cold-c", "cold-c"]))
@@ -863,7 +788,6 @@ async fn a_refused_publish_reads_no_target_default() {
     );
 }
 
-/// The delivery a receipt names for `session`.
 fn delivery_for<'a>(receipt: &'a Value, session: &str) -> &'a Value {
     receipt["deliveries"]
         .as_array()
@@ -873,10 +797,6 @@ fn delivery_for<'a>(receipt: &'a Value, session: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("a delivery for {session}: {receipt}"))
 }
 
-/// One target whose omitted branch cannot be resolved answers in its own
-/// receipt entry: every other target and every matching subscription is
-/// planned and delivered as usual (design §2.3, §3.1, §3.2; timeline
-/// branches §20.22).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_unresolvable_target_keeps_the_rest_of_the_publish() {
     let (_directory, fixture) = mounted().await;
@@ -935,9 +855,6 @@ async fn one_unresolvable_target_keeps_the_rest_of_the_publish() {
     );
 }
 
-/// A Session named by two omitted targets is read once even when the first
-/// read fails: the failure is that Session's receipt entry, and a second
-/// read cannot turn the duplicate into a delivery (timeline branches §20.22).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplicate_omitted_targets_read_the_default_once_after_a_failure() {
     let (_directory, fixture) = mounted().await;
@@ -967,9 +884,6 @@ async fn duplicate_omitted_targets_read_the_default_once_after_a_failure() {
     );
 }
 
-/// The declared types answer before an omitted branch is resolved, so a
-/// refused subscribe never reads the target's default and never restores a
-/// cold Session for it (design §3.3; timeline branches §20.22).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscribe_checks_the_type_before_it_resolves_the_branch() {
     let (_directory, fixture) = mounted().await;
