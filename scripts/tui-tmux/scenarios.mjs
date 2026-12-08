@@ -1081,7 +1081,7 @@ const scenarios = [
         pending.delete(screen.slice(screen.lastIndexOf('Permission required')).match(command)[1]);
         terminal.key('y');
       }
-      await terminal.waitFor('◐ 3 tasks');
+      await terminal.waitFor(' 3 tasks');
       terminal.resize(54, 10);
 
       const wrappedRowWidth = 47;
@@ -2164,6 +2164,39 @@ const scenarios = [
       }
     },
   },
+  ...['scrollback', 'fullscreen'].map((mode) => ({
+    name: `${mode}_slash_at_draft_start_stays_literal`,
+    area: 'commands',
+    title: 'A slash typed at Home in a non-empty draft never executes as a command',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      const args = ['--cwd', path.join(tui.root, 'workspace')];
+      if (mode === 'fullscreen') args.push('--fullscreen');
+      const terminal = await tui.launch(args, {waitForComposer: true});
+      for (const suffix of ['', ' ']) {
+        const after = tui.model.requests.length;
+        terminal.send(`keys${suffix}`);
+        terminal.key('Home');
+        terminal.send('/');
+        const draft = /^\s*│ (?:› )?\/keys\s*│/m;
+        const screen = await terminal.waitFor(draft);
+        assert(!/type filter|Command Palette/.test(screen), 'the draft did not open a command palette');
+        for (let i = 0; i < 2; i += 1) {
+          terminal.key('Escape');
+          await sleep(100);
+          assert.match(terminal.capture(), draft);
+        }
+        terminal.key('Enter');
+        await waitForRequest(tui.model, (request) => request.tools?.length && userText(request).trim() === '/keys', {after});
+        await terminal.waitFor(ANSWER);
+        await terminal.untilComposer();
+      }
+      assert(!terminal.capture({history: true}).includes('Enter submit when idle'), 'a literal /keys did not run');
+      terminal.send('/keys');
+      terminal.key('Enter');
+      await terminal.waitFor('Enter submit when idle', {history: true});
+    },
+  })),
   {
     name: 'palette_tab_completes_and_enter_runs_the_command',
     area: 'commands',
@@ -2460,7 +2493,7 @@ const scenarios = [
   ...['scrollback', 'fullscreen'].map((mode) => ({
     name: `${mode}_dollar_opens_the_skill_picker`,
     area: 'skills',
-    title: '$ opens a Skills-only picker and Enter fills the draft before sending',
+    title: '$ opens a Skills-only picker without replacing the draft',
     async run(tui) {
       await tui.setup({
         files: {
@@ -2486,29 +2519,57 @@ const scenarios = [
       assert(await settleWithout(tui.model, (request) => userText(request).includes('$draft')), 'Enter does not send an unmatched query');
       assert.match(terminal.capture(), /\$draft\b/, 'Enter keeps an unmatched query');
       terminal.key('Escape');
-      await terminal.waitFor('Review a draft');
-      terminal.key('Escape');
-      await terminal.waitForAbsent('Review a draft');
+      await terminal.waitForAbsent('No matches');
+      await terminal.waitFor('$draft');
+      terminal.key('C-u');
 
       terminal.send('$review-');
-      await terminal.waitFor('$review-');
+      await terminal.waitFor('Review a note');
       terminal.key('Down', 'Enter');
       terminal.send('check this note');
       await terminal.waitFor('/skill:review-note check this note');
+      terminal.key('C-c');
+      await terminal.untilComposer();
+
+      terminal.send('准备  after');
+      terminal.paste('\nfirst\nsecond\nthird');
+      await terminal.waitFor('[... 4 lines]');
+      terminal.key('Home', 'Right', 'Right', 'Right');
+      terminal.send('$review-n');
+      await terminal.waitFor('Review a note');
+      assert.match(terminal.capture(), /准备 \$review-n after.*\[\.\.\. 4 lines\]/);
+      terminal.key('Escape');
+      await terminal.waitForAbsent('Review a note');
+      terminal.send('!');
+      await terminal.waitFor('准备 $review-n! after');
+      terminal.key(...Array('$review-n!'.length).fill('BSpace'));
+      terminal.send('$review-n');
+      await terminal.waitFor('Review a note');
+      terminal.key('Tab');
+      await terminal.waitFor('准备 /skill:review-note after');
+      await terminal.waitFor('[... 4 lines]');
       assert.equal(turnRequests(tui.model).length, 0, 'completing the Skill does not send');
       terminal.key('Enter');
-      const turn = await waitForRequest(tui.model, (request) => request.tools?.length && userText(request).includes('check this note'));
+      const turn = await waitForRequest(tui.model, (request) => request.tools?.length && userText(request).includes('准备 /skill:review-note after'));
       assert(userText(turn.body).includes('Read the selected review note.'), 'the submitted reference loads the selected Skill');
+      const paste = /\[Pasted text: (.+?\/paste\.txt) \(4 lines\)\]/.exec(userText(turn.body));
+      assert(paste, 'the submitted draft keeps the paste attachment');
+      assert.equal(fs.readFileSync(paste[1], 'utf8'), '\nfirst\nsecond\nthird');
       await terminal.waitFor(ANSWER);
       await terminal.untilComposer();
 
-      terminal.send('review-note');
-      terminal.key('Home');
-      terminal.send('$');
-      await terminal.waitFor('$review-note');
-      assert(!terminal.capture().includes('Tab / Enter complete'), '$ in an existing draft stays literal');
+      terminal.send('literal$');
+      await terminal.waitFor('literal$');
+      assert(!terminal.capture().includes('Tab / Enter complete'), 'word-internal $ stays literal');
+      terminal.key('C-p');
+      terminal.send('_');
+      await terminal.waitFor('_literal$');
+      terminal.key('End');
+      terminal.send(' /tmp/notes.md');
+      await terminal.waitFor('_literal$ /tmp/notes.md');
+      assert(!terminal.capture().includes('start a new session'), 'mid-draft / does not open commands');
 
-      terminal.key('End', 'C-u');
+      terminal.key('C-u');
       terminal.paste('$review-note');
       terminal.key('Enter');
       await waitForRequest(tui.model, (request) => request.tools?.length && userText(request) === '$review-note');
@@ -2555,6 +2616,8 @@ const scenarios = [
         terminal.send('/skills');
         terminal.key('Enter');
         await terminal.waitFor('Enter use');
+        terminal.send('review-demo');
+        await terminal.waitFor('> review-demo');
         terminal.key('Enter');
         terminal.key('Home');
         terminal.send('check the draft ');
@@ -2717,7 +2780,14 @@ const scenarios = [
       await terminal.waitFor('Permission required');
       terminal.key('a');
       await terminal.waitFor('✓ Fixture background work · sleep');
-      await terminal.waitFor('◐ 1 task');
+      await terminal.waitFor('Started the fixture task.');
+      await terminal.waitForAbsent('esc interrupt');
+      const chip = /^ *([\u2801-\u28ff]) 1 task\b/m;
+      const first = (await terminal.waitFor(chip)).match(chip)[1];
+      await waitUntil(() => {
+        const mark = terminal.capture().match(chip)?.[1];
+        return mark && mark !== first;
+      }, {describe: 'the silent background task spinner advancing'});
 
       terminal.send('/tasks');
       terminal.key('Enter');
@@ -2727,8 +2797,8 @@ const scenarios = [
       await terminal.waitFor('command · Cancelled');
       terminal.key('Escape');
       await terminal.waitForAbsent('╭─ Background tasks');
-      await terminal.waitForAbsent('◐ 1 task');
-      assert(!terminal.capture({history: true}).includes('◐ 1 task'));
+      await terminal.waitForAbsent(' 1 task');
+      assert(!chip.test(terminal.capture({history: true})));
       terminal.key('Escape');
       terminal.key('Escape');
       await terminal.untilComposer();
@@ -2766,7 +2836,7 @@ const scenarios = [
           terminal.key('y');
         }
         await terminal.waitFor('Started both tickers.');
-        await terminal.waitFor('◐ 2 tasks');
+        await terminal.waitFor(' 2 tasks');
       };
 
       const full = await tui.launch(['--fullscreen'], {waitForComposer: true, cols: 140, rows: 40});
@@ -2784,21 +2854,22 @@ const scenarios = [
       full.send('keep this draft');
       await full.waitFor('keep this draft');
 
-      const chip = cellOf('◐ 2 tasks');
+      const label = cellOf('2 tasks');
+      const chip = {...label, col: label.col - 2};
       click(chip);
       await full.waitFor('╭─ Background tasks');
       const list = full.capture({join: false}).split('\n');
       const title = list.find((line) => line.includes('╭─ Background tasks'));
       assert(title.indexOf('╭') > 15 && !title.slice(0, title.indexOf('╭')).includes('│'), list.join('\n'));
       assert(list.some((line) => line.includes('Ticker A')) && list.some((line) => line.includes('Ticker B')), list.join('\n'));
-      assert.deepEqual(cellOf('◐ 2 tasks'), chip);
+      assert.deepEqual(cellOf('2 tasks'), label);
       full.send('Ticker B');
       await full.waitFor('> Ticker B');
       click(chip);
       full.key('Enter');
       await full.waitFor('╭─ Ticker B');
       await full.waitFor('x stop command · Esc back');
-      assert(!full.capture().includes('◐ 2 tasks'));
+      assert(!full.capture().includes(' 2 tasks'));
       await full.waitFor(/tick-b-\d+/);
       const first = Number(full.capture().match(/tick-b-(\d+)/g).at(-1).split('-').at(-1));
       await full.waitFor(new RegExp(`tick-b-${first + 1}\\b`), {describe: 'the next live output line'});
@@ -2809,14 +2880,14 @@ const scenarios = [
       full.key('Escape');
       await full.waitForAbsent('╭─ Background tasks');
       await full.waitFor('keep this draft');
-      await full.waitFor('◐ 2 tasks');
+      await full.waitFor(' 2 tasks');
       for (let index = 0; index < 'keep this draft'.length; index += 1) full.key('BSpace');
       await full.untilComposer();
       await exitWith(full);
 
       const scroll = await tui.launch([], {waitForComposer: true, cols: 100, rows: 32});
       await start(scroll);
-      const statusRow = scroll.capture({join: false}).split('\n').findIndex((line) => line.includes('◐ 2 tasks'));
+      const statusRow = scroll.capture({join: false}).split('\n').findIndex((line) => line.includes(' 2 tasks'));
       scroll.bytes(Buffer.from(`\u001b[<0;3;${statusRow + 1}M\u001b[<0;3;${statusRow + 1}m`));
       assert(!scroll.capture().includes('╭─ Background tasks'));
       scroll.send('/tasks');
@@ -2826,7 +2897,7 @@ const scenarios = [
       const panel = inline.findIndex((line) => line.includes('╭─ Background tasks'));
       const composer = inline.findLastIndex((line) => line.includes('› Ask anything'));
       assert(panel >= 0 && panel < composer, inline.join('\n'));
-      assert(!inline.some((line) => line.includes('◐ 2 tasks')), inline.join('\n'));
+      assert(!inline.some((line) => line.includes(' 2 tasks')), inline.join('\n'));
       scroll.key('Enter');
       await scroll.waitFor('x stop command · Esc back');
       await scroll.waitFor(/tick-[ab]-\d+/);
@@ -2941,19 +3012,19 @@ const scenarios = [
       await terminal.waitFor('Permission required');
       await terminal.waitFor('sleep 180');
       terminal.key('y');
-      await terminal.waitFor('◐ 1 task');
+      await terminal.waitFor(' 1 task');
 
       terminal.send('delegate-member-task');
       terminal.key('Enter');
       await terminal.waitFor('Permission required');
       await terminal.waitFor('Tool `agent` requires approval');
       terminal.key('y');
-      await terminal.waitFor('◉ 1 subagent');
+      await terminal.waitFor(' 1 subagent');
 
       const lines = terminal.capture({join: false}).split('\n');
-      const chip = lines.findIndex((line) => line.includes('◉ 1 subagent'));
+      const chip = lines.findIndex((line) => line.includes(' 1 subagent'));
       assert(chip >= 0, lines.join('\n'));
-      const mouse = `\x1b[<0;${lines[chip].indexOf('◉ 1 subagent') + 1};${chip + 1}`;
+      const mouse = `\x1b[<0;${lines[chip].indexOf('1 subagent') - 1};${chip + 1}`;
       terminal.bytes(Buffer.from(`${mouse}M${mouse}m`));
       await terminal.waitFor('╭─ Background tasks');
       await terminal.waitFor(/Keep command running\s+command · Running/);
@@ -2969,15 +3040,15 @@ const scenarios = [
       terminal.key('x');
       await terminal.waitFor(/Fixture member task\s+agent · fixture-member · Cancelled/);
       await terminal.waitFor(/Keep command running\s+command · Running/);
-      await terminal.waitForAbsent('◉ 1 subagent');
+      await terminal.waitForAbsent(' 1 subagent');
       terminal.key('C-x');
       await terminal.waitFor('attempted 1, errors 0, unavailable');
-      await terminal.waitForAbsent('◐ 1 task');
+      await terminal.waitForAbsent(' 1 task');
       terminal.key('Escape');
       await terminal.waitForAbsent('╭─ Background tasks');
       await terminal.untilComposer();
       await terminal.waitFor('Noted the cancellation.', {timeout: 30_000});
-      await terminal.waitForAbsent('◉ 1 subagent');
+      await terminal.waitForAbsent(' 1 subagent');
       await exitWith(terminal);
     },
   },

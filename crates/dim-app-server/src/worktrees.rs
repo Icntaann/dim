@@ -171,10 +171,30 @@ pub struct Creation<T: CreationOutcome> {
 }
 
 impl<T: CreationOutcome> Creation<T> {
+    pub fn value(&self) -> &T {
+        &self
+            .pending
+            .as_ref()
+            .expect("a creation has one result")
+            .value
+    }
+
     pub fn adopt(mut self) -> (CreatedWorktree, T) {
         let mut pending = self.pending.take().expect("a creation is adopted once");
         pending.guard.disarm();
         (pending.worktree, pending.value)
+    }
+
+    pub async fn discard(mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        pending.value.discard().await;
+        if let Some(rollback) = pending.guard.rollback()
+            && let Err(join) = rollback.await
+        {
+            tracing::warn!(%join, "the unadopted worktree rollback task failed");
+        }
     }
 }
 

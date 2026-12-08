@@ -22,6 +22,7 @@ const MULTILINE_PASTE_MIN_LINES: usize = 4;
 const MULTILINE_PASTE_MIN_CHARS: usize = 201;
 const LONG_TEXT_PASTE_MIN_CHARS: usize = 5000;
 const TOKEN_KIND: ElementKind = ElementKind(1);
+const COMMAND_TRIGGER: ElementKind = ElementKind(2);
 
 #[derive(Debug, Clone)]
 struct Token {
@@ -98,7 +99,7 @@ pub struct Composer {
     shell: Option<Shell>,
     saved_shell: Option<Shell>,
     palette: PaletteState,
-    dollar_palette: bool,
+    skill_query_start: Option<usize>,
     palette_return: Option<(String, usize)>,
     context: crate::ui::commands::Context,
     skills: Vec<palette::Skill>,
@@ -122,7 +123,7 @@ impl Composer {
             shell: None,
             saved_shell: None,
             palette: PaletteState::default(),
-            dollar_palette: false,
+            skill_query_start: None,
             palette_return: None,
             context: crate::ui::commands::Context::default(),
             skills: Vec::new(),
@@ -190,7 +191,7 @@ impl Composer {
     }
 
     pub(super) fn put_draft(&mut self, draft: SavedDraft) {
-        self.dollar_palette = false;
+        self.skill_query_start = None;
         self.history_index = draft.recalled.map(|entry| {
             self.history
                 .iter()
@@ -212,6 +213,16 @@ impl Composer {
         self.clear();
         self.area.set_text(text);
         self.area.set_cursor(text.len());
+    }
+
+    pub(super) fn set_command_draft(&mut self, text: &str) {
+        self.set_draft(text);
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('/') {
+            let start = text.len() - trimmed.len();
+            self.area
+                .restore_element(start..start + 1, COMMAND_TRIGGER, Some(Line::raw("/")));
+        }
     }
 
     pub fn restore(&mut self, input: dim_agent_types::UserInput) {
@@ -427,7 +438,7 @@ impl Composer {
         self.shell = None;
         self.saved_shell = None;
         self.palette = PaletteState::default();
-        self.dollar_palette = false;
+        self.skill_query_start = None;
         self.palette_return = None;
         self.picker = mentions::Picker::default();
         self.state = TextAreaState::default();
@@ -444,11 +455,28 @@ impl Composer {
     }
 
     fn palette_query(&self) -> Option<&str> {
+        self.skill_query()
+            .or_else(|| self.slash_palette_open().then(|| self.area.text()))
+    }
+
+    fn skill_query(&self) -> Option<&str> {
+        let start = self.skill_query_start?;
+        let query = self.area.text().get(start..self.area.cursor())?;
+        (query.starts_with('$') && !query.contains(char::is_whitespace)).then_some(query)
+    }
+
+    pub(super) fn command_entry(&self) -> bool {
         let text = self.area.text();
-        (self.shell.is_none()
-            && (text.starts_with('/') || (self.dollar_palette && text.starts_with('$')))
-            && !text.contains(char::is_whitespace))
-        .then_some(text)
+        self.shell.is_none()
+            && self.area.elements().first().is_some_and(|element| {
+                element.kind == COMMAND_TRIGGER
+                    && element.range.start == text.len() - text.trim_start().len()
+            })
+    }
+
+    pub(super) fn slash_palette_open(&self) -> bool {
+        let text = self.area.text();
+        self.command_entry() && !text.contains(char::is_whitespace)
     }
 
     pub fn palette_open(&self) -> bool {
@@ -460,10 +488,8 @@ impl Composer {
     }
 
     pub(crate) fn restore_palette(&mut self, query: &str, selected: usize) {
-        self.clear();
         let text = format!("/{query}");
-        self.area.set_text(&text);
-        self.area.set_cursor(text.len());
+        self.set_command_draft(&text);
         self.palette.set_query(&text);
         self.palette.selected = selected;
     }
@@ -488,11 +514,24 @@ impl Composer {
         if let Some(outcome) = self.mention_key(key) {
             return outcome;
         }
+        if key.code == KeyCode::Char('$') && plain && self.shell.is_none() {
+            let start = self
+                .area
+                .selection_range()
+                .map_or_else(|| self.area.cursor(), |range| range.start);
+            if start == 0 || self.area.text()[..start].ends_with(char::is_whitespace) {
+                self.area.insert_str_replacing_selection("$");
+                self.prune_tokens();
+                self.skill_query_start = Some(start);
+                self.palette = PaletteState::default();
+                return Outcome::Handled;
+            }
+        }
         if self.area.text().is_empty() {
             match key.code {
-                KeyCode::Char('$') if plain && self.shell.is_none() => {
-                    self.dollar_palette = true;
-                    self.area.insert_str("$");
+                KeyCode::Char('/') if plain && self.shell.is_none() => {
+                    self.area
+                        .insert_element("/", COMMAND_TRIGGER, Some(Line::raw("/")));
                     return Outcome::Handled;
                 }
                 KeyCode::Char('!') if plain && self.shell != Some(Shell::Private) => {
@@ -533,8 +572,14 @@ impl Composer {
         }
         match to_crossterm(key) {
             Some(event) => {
+                let cursor = self.area.cursor();
+                let len = self.area.text().len();
                 self.area.input(event);
-                self.dollar_palette &= self.area.text().starts_with('$');
+                if self.skill_query().is_none()
+                    || (self.area.text().len() == len && self.area.cursor() != cursor)
+                {
+                    self.skill_query_start = None;
+                }
                 self.prune_tokens();
                 Outcome::Handled
             }
@@ -543,6 +588,7 @@ impl Composer {
     }
 
     fn insert_newline(&mut self) {
+        self.skill_query_start = None;
         self.area.insert_str("\n");
     }
 
@@ -564,12 +610,12 @@ impl Composer {
                 Some(Outcome::Handled)
             }
             KeyCode::Esc => {
-                if filter.is_empty() {
+                if trigger == "$" {
+                    self.skill_query_start = None;
+                } else if filter.is_empty() {
                     self.clear();
                 } else {
-                    self.area.set_text(trigger);
-                    self.area.set_cursor(1);
-                    self.palette.set_query(trigger);
+                    self.restore_palette("", 0);
                 }
                 Some(Outcome::Handled)
             }
@@ -639,16 +685,31 @@ impl Composer {
             }
             crate::ui::rows::Kind::Command(command) => format!("/{}", command.name),
             crate::ui::rows::Kind::Skill { reference } => {
-                self.clear();
-                self.prepend_skill(reference);
+                if let Some(query) = self.skill_query() {
+                    let end = self.area.cursor();
+                    let start = end - query.len();
+                    self.skill_query_start = None;
+                    self.area
+                        .replace_range_with_element(start..end, reference, TOKEN_KIND, None);
+                    let cursor = self.area.cursor();
+                    match self.area.text()[cursor..].chars().next() {
+                        Some(ch) if ch.is_whitespace() => {
+                            self.area.set_cursor(cursor + ch.len_utf8());
+                        }
+                        _ => self.area.insert_str(" "),
+                    }
+                    self.skill_draft = true;
+                } else {
+                    self.clear();
+                    self.prepend_skill(reference);
+                }
                 return Outcome::Handled;
             }
             crate::ui::rows::Kind::Heading | crate::ui::rows::Kind::Item => {
                 return Outcome::Handled;
             }
         };
-        self.clear();
-        self.area.insert_str(&filled);
+        self.set_command_draft(&filled);
         Outcome::Handled
     }
 
@@ -841,7 +902,9 @@ impl Composer {
                 shell,
             };
         }
-        if let Some(rest) = expanded.trim().strip_prefix('/') {
+        if self.command_entry()
+            && let Some(rest) = expanded.trim().strip_prefix('/')
+        {
             let (name, args) = match rest.split_once(char::is_whitespace) {
                 Some((name, args)) => (name, args.trim()),
                 None => (rest, ""),
@@ -1153,7 +1216,7 @@ impl Composer {
         {
             let (shell, entry) = Shell::split(&entry);
             self.shell = shell;
-            self.dollar_palette = false;
+            self.skill_query_start = None;
             self.area.set_text(entry);
             self.area.set_cursor(cursor.min(entry.len()));
             self.tokens.clear();
@@ -1165,6 +1228,7 @@ impl Composer {
         if text.is_empty() {
             return;
         }
+        self.skill_query_start = None;
         let chars = text.chars().count();
         let lines = text
             .replace("\r\n", "\n")
@@ -1291,6 +1355,7 @@ impl Composer {
         {
             self.area.clear_selection();
             self.area.set_cursor(offset);
+            self.skill_query_start = None;
         }
     }
 
@@ -1367,7 +1432,7 @@ impl Composer {
     }
 
     fn argument_hint(&self) -> Option<&'static str> {
-        if self.shell.is_some() {
+        if !self.command_entry() {
             return None;
         }
         let name = self.area.text().strip_prefix('/')?.strip_suffix(' ')?;
@@ -2352,6 +2417,20 @@ mod tests {
                 }
             );
             assert!(c.is_empty());
+        }
+
+        for draft in ["keys", "keys "] {
+            let mut c = Composer::new(Vec::new());
+            typed(&mut c, draft);
+            c.handle_key(key(KeyCode::Home));
+            typed(&mut c, "/");
+            assert!(!c.palette_open());
+            c.handle_key(key(KeyCode::Esc));
+            assert_eq!(c.text(), format!("/{draft}"));
+            assert!(matches!(
+                c.handle_key(key(KeyCode::Enter)),
+                Outcome::Submit(text) if text == format!("/{draft}")
+            ));
         }
     }
 

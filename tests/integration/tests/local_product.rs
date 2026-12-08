@@ -1,7 +1,7 @@
 use crate::local_support;
 
 use dim_agent_capabilities::{
-    approval::Approval,
+    approval::{Approval, DecideRequest},
     defaults,
     execution_settings::{ExecutionSettings, Switches},
     history::HistoryRenderer,
@@ -105,13 +105,14 @@ async fn session(product: &Product, cwd: &Path) -> Session {
 async fn approval_request(session: &Session) -> ApprovalRequestData {
     for _ in 0..400 {
         let mut pending = None;
-        session
+        for request in session
             .line("main")
             .and_then(|owner| owner.service::<Approval>())
             .unwrap()
-            .replay(|request, _| {
-                pending.get_or_insert_with(|| request.clone());
-            });
+            .pending()
+        {
+            pending.get_or_insert(request);
+        }
         if let Some(data) = pending {
             return data;
         }
@@ -239,7 +240,10 @@ async fn workspace_write_asks_for_each_external_mutation() {
             .line("main")
             .and_then(|owner| owner.service::<Approval>())
             .unwrap()
-            .respond(&first.approval_id, ApprovalDecision::Allow)
+            .decide(DecideRequest::new(
+                first.approval_id.to_owned(),
+                ApprovalDecision::Allow,
+            ))
             .await
             .unwrap();
         session.idle("main").await.unwrap();
@@ -279,7 +283,7 @@ async fn workspace_write_asks_for_each_external_mutation() {
                 .line("main")
                 .and_then(|owner| owner.service::<Approval>())
                 .unwrap()
-                .respond(&request.approval_id, decision)
+                .decide(DecideRequest::new(request.approval_id.to_owned(), decision))
                 .await
                 .unwrap();
             session.idle("main").await.unwrap();
@@ -423,7 +427,10 @@ async fn a_turn_reads_writes_and_runs_an_approved_command_with_real_tools() {
         .line("main")
         .and_then(|owner| owner.service::<Approval>())
         .unwrap()
-        .respond(&request.approval_id, ApprovalDecision::Allow)
+        .decide(DecideRequest::new(
+            request.approval_id.to_owned(),
+            ApprovalDecision::Allow,
+        ))
         .await
         .unwrap();
     session.idle("main").await.unwrap();
@@ -531,7 +538,10 @@ async fn a_denied_command_has_no_side_effect() {
         .line("main")
         .and_then(|owner| owner.service::<Approval>())
         .unwrap()
-        .respond(&request.approval_id, ApprovalDecision::Deny)
+        .decide(DecideRequest::new(
+            request.approval_id.to_owned(),
+            ApprovalDecision::Deny,
+        ))
         .await
         .unwrap();
     session.idle("main").await.unwrap();

@@ -1,44 +1,9 @@
 {
   "allow": [
     {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/approval.rs",
-      "item": "Approval::admit"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/approval.rs",
-      "item": "Approval::replay"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/approval.rs",
-      "item": "Approval::respond"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/auxiliary_model.rs",
-      "item": "AuxiliaryModel"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/host.rs",
-      "item": "ModelSelectionHost"
-    },
-    {
       "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/host.rs",
       "item": "PromptHost"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/host.rs",
-      "item": "SelectableModelsHost"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/host_platform/confined.rs",
-      "item": "HostPlatform::spawn_confined_process"
     },
     {
       "kind": "host-dispatch",
@@ -54,26 +19,6 @@
       "kind": "rust-only-method",
       "file": "crates/dim-agent-capabilities/src/methods.rs",
       "item": "ReservedMethods::check_type"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/permission.rs",
-      "item": "Permission::admit_decision"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/permission.rs",
-      "item": "Permission::decide"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/permission.rs",
-      "item": "Permission::register_advice"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/permission.rs",
-      "item": "Permission::update"
     },
     {
       "kind": "service-skip",
@@ -129,11 +74,6 @@
       "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/tool_registry.rs",
       "item": "ToolSourcesView"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/workspace_tools/background.rs",
-      "item": "BackgroundExec::start"
     },
     {
       "kind": "session-forwarding",
@@ -232,11 +172,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/managed_provider.rs",
-      "item": "ManagedSearch"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/mcp/face.rs",
       "item": "McpService"
     },
@@ -274,16 +209,6 @@
       "kind": "host-dispatch",
       "file": "crates/dim-event-hub/src/bridge.rs",
       "item": "ForeignEventSubscriptions"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-modality/src/targets.rs",
-      "item": "ModalityTargets"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-oauth/src/session_title.rs",
-      "item": "DimOAuth"
     },
     {
       "kind": "host-dispatch",
@@ -438,10 +363,14 @@
   ],
   "removed": [
     "agentConfig",
+    "auxiliaryModel",
     "basePromptSettingsHost",
     "commandRules",
     "executionSettingsHost",
+    "managedSearch",
+    "modelSelectionHost",
     "promptSuggestionSettingsHost",
+    "selectableModelsHost",
     "sessionConfig",
     "sessionIdentity",
     "settingsService",

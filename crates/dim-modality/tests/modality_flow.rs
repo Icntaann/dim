@@ -1169,7 +1169,7 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
             operation: "recognize".into(),
             model: None,
         },
-        cancel,
+        dim_agent_capabilities::host::cancelled_on(&cancel),
     );
     tokio::pin!(native);
     let activity = fixture.activity();
@@ -1183,7 +1183,7 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
             .await
             .expect("the pending target read is cancelled")
             .unwrap_err()
-            .code,
+            .code(),
         "operation_interrupted"
     );
     until(&fixture.activity(), "the cancelled target read", || {
@@ -1200,6 +1200,7 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
             "resolve",
             ServiceValue::List(vec![
                 json!({"category":"ocr", "operation":"recognize"}).into(),
+                never_callback(),
             ]),
         )
         .unwrap();
@@ -1244,12 +1245,21 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+fn never_callback() -> ServiceValue {
+    ServiceValue::callback(|_| {
+        Ok(ServiceValue::cancellable_future(async {
+            std::future::pending::<()>().await;
+            Ok(ServiceValue::Undefined)
+        }))
+    })
+}
+
 async fn resolve_target(ctx: &Ctx, request: Value) -> Value {
     let targets = ctx.get::<ModalityTargets>().unwrap();
     let native = targets
         .resolve(
             serde_json::from_value(request.clone()).unwrap(),
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
         )
         .await
         .unwrap();
@@ -1257,8 +1267,11 @@ async fn resolve_target(ctx: &Ctx, request: Value) -> Value {
         .get_at::<dyn HostDispatch>(&host_key("modalityTargets"))
         .unwrap();
     let wire = rutis_bridge::session::settle(
-        face.invoke("resolve", ServiceValue::List(vec![request.into()]))
-            .unwrap(),
+        face.invoke(
+            "resolve",
+            ServiceValue::List(vec![request.into(), never_callback()]),
+        )
+        .unwrap(),
     )
     .await
     .unwrap()
@@ -1383,7 +1396,7 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     let after_removal = targets
         .resolve(
             serde_json::from_value(understand.clone()).unwrap(),
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
         )
         .await
         .unwrap();
@@ -1413,10 +1426,13 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     cancel.cancel();
     assert_eq!(
         targets
-            .resolve(serde_json::from_value(understand.clone()).unwrap(), cancel)
+            .resolve(
+                serde_json::from_value(understand.clone()).unwrap(),
+                dim_agent_capabilities::host::cancelled_on(&cancel),
+            )
             .await
             .unwrap_err()
-            .code,
+            .code(),
         "operation_interrupted"
     );
     let unknown = TargetRequest {
@@ -1426,22 +1442,62 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     };
     assert_eq!(
         targets
-            .resolve(unknown, CancellationToken::new())
+            .resolve(
+                unknown,
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+            )
             .await
             .unwrap_err()
-            .code,
+            .code(),
         "modality_unknown_operation"
     );
     let face = ctx
         .get_at::<dyn HostDispatch>(&host_key("modalityTargets"))
         .unwrap();
+    let cancelled_cb = || {
+        ServiceValue::callback(|_| {
+            Ok(ServiceValue::cancellable_future(async {
+                Ok(ServiceValue::Undefined)
+            }))
+        })
+    };
+    let wire_interrupted = rutis_bridge::session::settle(
+        face.invoke(
+            "resolve",
+            ServiceValue::List(vec![understand.clone().into(), cancelled_cb()]),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(wire_interrupted.code(), Some("operation_interrupted"));
+    let wire_unknown = rutis_bridge::session::settle(
+        face.invoke(
+            "resolve",
+            ServiceValue::List(vec![
+                json!({"category":"image", "operation":"unknown"}).into(),
+                never_callback(),
+            ]),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(wire_unknown.code(), Some("modality_unknown_operation"));
     for args in [
         json!([]),
         json!([{"category":"image"}]),
-        json!([{"category":"image", "operation":"understand", "credential":"not-allowed"}]),
+        json!([understand]),
+        json!([{"category":"image", "operation":"understand", "credential":"not-allowed"}, {}]),
         json!([understand, {}]),
     ] {
-        assert!(face.invoke("resolve", ServiceValue::from(args)).is_err());
+        let error = face
+            .invoke("resolve", ServiceValue::from(args))
+            .unwrap_err();
+        assert!(
+            matches!(error.code(), Some("bad-argument" | "bad-value")),
+            "unexpected malformed wire error: {error}"
+        );
     }
     assert_eq!(fixture.submits(), 0);
     let tasks = client.rpc("modality.task.list", json!({})).await;
@@ -1455,12 +1511,57 @@ async fn target_reads_follow_defaults_and_provider_changes_without_media_executi
     };
     assert_eq!(
         targets
-            .resolve(stopped, CancellationToken::new())
+            .resolve(
+                stopped,
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+            )
             .await
             .unwrap_err()
-            .code,
+            .code(),
         "service_reloading"
     );
+    let wire_stopped = face
+        .invoke(
+            "resolve",
+            ServiceValue::List(vec![understand.into(), never_callback()]),
+        )
+        .unwrap_err();
+    assert_eq!(wire_stopped.code(), Some("unavailable"));
+    for (error, code) in [
+        (
+            dim_modality::TargetError::InvalidParams {
+                message: "bad".into(),
+            },
+            "invalid_params",
+        ),
+        (
+            dim_modality::TargetError::ModalityUnknownOperation {
+                message: "unknown".into(),
+            },
+            "modality_unknown_operation",
+        ),
+        (
+            dim_modality::TargetError::ModalityFailed {
+                message: "failed".into(),
+            },
+            "modality_failed",
+        ),
+        (
+            dim_modality::TargetError::OperationInterrupted {
+                message: "cancelled".into(),
+            },
+            "operation_interrupted",
+        ),
+        (
+            dim_modality::TargetError::ServiceReloading {
+                message: "reloading".into(),
+            },
+            "service_reloading",
+        ),
+    ] {
+        assert_eq!(error.code(), code);
+        assert_eq!(serde_json::to_value(&error).unwrap()["code"], code);
+    }
     std::fs::remove_dir_all(home).unwrap();
 }
 

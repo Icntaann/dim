@@ -1,13 +1,13 @@
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
-    approval::{AdmitCall, Approval},
+    approval::{AdmitError, AdmitRequest, Approval, DecideRequest},
     defaults, file_access,
     host::*,
     host_platform::{HostFacts, HostPlatform, ShellStatus, testing},
     model_provider::ModelProviderPlugin,
     permission::{
-        AdmissionDecision, AdviseTool, Decision, Permission, PermissionRules, PermissionState,
-        PermissionUpdateError, ReadCommandRules, ToolAdviceReply, ToolAdviceRequest,
+        AdmitDecisionRequest, AdviceReply, AdviceRequest, Decision, DecisionError, DecisionRequest,
+        Permission, PermissionRules, PermissionState, PermissionUpdateError, ReadCommandRules,
     },
     prompt::InitialPromptConfiguration,
     session_grants::{ReadSessionGrants, SessionGrantsHost},
@@ -33,6 +33,34 @@ use std::{
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+
+async fn judge(
+    permission: &Permission,
+    call: &ApprovalCallData,
+    risk: Option<&str>,
+    cancel: &CancellationToken,
+) -> std::result::Result<Decision, DecisionError> {
+    permission
+        .decide(
+            DecisionRequest {
+                call: call.clone(),
+                risk: risk.map(str::to_owned),
+            },
+            cancelled_fn(cancel),
+        )
+        .await
+}
+
+fn cancelled_fn(token: &CancellationToken) -> dim_agent_capabilities::host::CancelledFn {
+    let token = token.clone();
+    std::sync::Arc::new(move || {
+        let token = token.clone();
+        Box::pin(async move {
+            token.cancelled().await;
+            Ok(())
+        })
+    })
+}
 
 #[derive(Default)]
 struct RiskTools {
@@ -447,8 +475,7 @@ async fn verdict(permission: &Permission, name: &str, risk: Option<&str>) -> &'s
         name: name.into(),
         input: JsonObject::new(),
     };
-    match permission
-        .decide(&call, risk, &CancellationToken::new())
+    match judge(permission, &call, risk, &CancellationToken::new())
         .await
         .unwrap()
     {
@@ -460,17 +487,17 @@ async fn verdict(permission: &Permission, name: &str, risk: Option<&str>) -> &'s
 async fn decide_write(permission: &Permission, path: &Path) -> Decision {
     let mut input = JsonObject::new();
     input.insert("path".into(), path.to_string_lossy().into_owned().into());
-    permission
-        .decide(
-            &ApprovalCallData {
-                name: "write".into(),
-                input,
-            },
-            Some("write_filesystem"),
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap()
+    judge(
+        permission,
+        &ApprovalCallData {
+            name: "write".into(),
+            input,
+        },
+        Some("write_filesystem"),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
 }
 async fn write_verdict(permission: &Permission, path: &Path) -> &'static str {
     match decide_write(permission, path).await {
@@ -484,17 +511,17 @@ async fn decide_read(permission: &Permission, name: &str, path: Option<&Path>) -
     if let Some(path) = path {
         input.insert("path".into(), path.to_string_lossy().into_owned().into());
     }
-    permission
-        .decide(
-            &ApprovalCallData {
-                name: name.into(),
-                input,
-            },
-            Some("read_filesystem"),
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap()
+    judge(
+        permission,
+        &ApprovalCallData {
+            name: name.into(),
+            input,
+        },
+        Some("read_filesystem"),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
 }
 async fn read_verdict(permission: &Permission, path: &Path) -> &'static str {
     match decide_read(permission, "read", Some(path)).await {
@@ -750,7 +777,9 @@ async fn file_read_facts_decide_each_path_by_preset() {
                     .unwrap();
                 loop {
                     let mut pending = false;
-                    approval.replay(|_, _| pending = true);
+                    for _ in approval.pending() {
+                        pending = true
+                    }
                     if pending {
                         break;
                     }
@@ -762,7 +791,9 @@ async fn file_read_facts_decide_each_path_by_preset() {
                     .unwrap();
                 session.idle("main").await.unwrap();
                 assert_eq!(text(&last_result(&session, "main").await), "read ran");
-                approval.replay(|request, _| panic!("stale read approval: {request:?}"));
+                if let Some(request) = approval.pending().into_iter().next() {
+                    panic!("stale read approval: {request:?}")
+                }
             }
             session.close().await.unwrap();
         }
@@ -1289,7 +1320,13 @@ async fn full_access_releases_all_waiting_calls_without_user_responses() {
                 };
                 async move {
                     approval
-                        .admit(exec_call(command), Some("execute_process"), cancel)
+                        .admit(
+                            AdmitRequest {
+                                risk: Some("execute_process".into()),
+                                ..exec_call(command)
+                            },
+                            cancelled_fn(&cancel),
+                        )
                         .await
                 }
             });
@@ -1317,7 +1354,7 @@ async fn full_access_releases_all_waiting_calls_without_user_responses() {
                     "Command denied by command rule `git push` (exact)"
                 );
             } else if command == "echo cancelled" {
-                assert!(matches!(result, Err(HostError::Cancelled(_))));
+                assert!(matches!(result, Err(AdmitError::Cancelled { .. })));
             } else {
                 result.unwrap();
             }
@@ -1345,9 +1382,14 @@ async fn full_access_releases_all_waiting_calls_without_user_responses() {
                 "each waiting request must end exactly once"
             );
         }
-        approval.replay(|request, _| panic!("stale approval: {request:?}"));
+        if let Some(request) = approval.pending().into_iter().next() {
+            panic!("stale approval: {request:?}")
+        }
         child_approval
-            .respond(&child_request, ApprovalDecision::Deny)
+            .decide(DecideRequest::new(
+                child_request.to_owned(),
+                ApprovalDecision::Deny,
+            ))
             .await
             .unwrap();
         session.idle(&child).await.unwrap();
@@ -1411,9 +1453,12 @@ async fn a_policy_denial_settles_a_waiting_call_without_a_user_response() {
         session.idle("main").await.unwrap();
         assert_eq!(
             approval
-                .respond(&approval_id, ApprovalDecision::Allow)
+                .decide(DecideRequest::new(
+                    approval_id.to_owned(),
+                    ApprovalDecision::Allow
+                ))
                 .await,
-            Err(dim_agent_capabilities::approval::ApprovalRespondError::Unknown)
+            Err(dim_agent_capabilities::approval::DecideError::Unknown)
         );
         assert!(last_result(&session, "main").await.is_error == Some(true));
         assert!(
@@ -1468,10 +1513,12 @@ impl rutis::host::DynPlugin for RespondOnStop {
                 vec!["stop/interrupt".to_owned()],
                 Arc::new(move |_| {
                     let mut pending = Vec::new();
-                    approval.replay(|request, _| pending.push(request.approval_id.clone()));
+                    for request in approval.pending() {
+                        pending.push(request.approval_id.clone());
+                    }
                     for id in pending {
                         let _ = approval
-                            .respond(&id, ApprovalDecision::Allow)
+                            .decide(DecideRequest::new(&id, ApprovalDecision::Allow))
                             .now_or_never();
                     }
                     Box::pin(async { Ok(()) })
@@ -1516,7 +1563,9 @@ async fn a_response_that_finds_its_batch_stopped_ends_as_an_interrupt() {
             .unwrap();
         loop {
             let mut pending = false;
-            approval.replay(|_, _| pending = true);
+            for _ in approval.pending() {
+                pending = true
+            }
             if pending {
                 break;
             }
@@ -1576,7 +1625,10 @@ async fn allow_rules_answer_approval_only_for_simple_commands_within_the_preset(
         for command in ["cargo test; rm x", "cargo test > out", "cargo testx"] {
             submit_exec(&session, command).await;
             let id = approval_request(&session, command).await;
-            approval.respond(&id, ApprovalDecision::Deny).await.unwrap();
+            approval
+                .decide(DecideRequest::new(id.to_owned(), ApprovalDecision::Deny))
+                .await
+                .unwrap();
             session.idle("main").await.unwrap();
         }
         assert_eq!(approval_requests(&session).await, 3);
@@ -1613,7 +1665,7 @@ async fn allow_rules_answer_approval_only_for_simple_commands_within_the_preset(
                 .line("main")
                 .and_then(|owner| owner.service::<Approval>())
                 .unwrap()
-                .respond(&id, ApprovalDecision::Deny)
+                .decide(DecideRequest::new(id.to_owned(), ApprovalDecision::Deny))
                 .await
                 .unwrap();
             session.idle("main").await.unwrap();
@@ -1708,7 +1760,7 @@ async fn a_deny_rule_written_while_approval_is_pending_cancels_the_allowed_call(
             .and_then(|owner| owner.service::<Approval>())
             .unwrap();
         approval
-            .respond(&id, ApprovalDecision::Allow)
+            .decide(DecideRequest::new(id.to_owned(), ApprovalDecision::Allow))
             .await
             .unwrap();
         session.idle("main").await.unwrap();
@@ -1833,7 +1885,7 @@ async fn a_policy_tightened_during_the_rules_read_decides_the_call() {
                 .unwrap();
             let version = if manual {
                 approval
-                    .respond(&id, ApprovalDecision::Allow)
+                    .decide(DecideRequest::new(id.to_owned(), ApprovalDecision::Allow))
                     .await
                     .unwrap();
                 0
@@ -1871,6 +1923,7 @@ async fn a_policy_tightened_during_the_rules_read_decides_the_call() {
     .expect("policy race flow completed");
 }
 
+#[derive(Clone)]
 enum Advice {
     Allow,
     Ask(&'static str),
@@ -1879,55 +1932,65 @@ enum Advice {
     Error,
     Pause,
     Hold,
-    Hang,
+}
+
+struct DropPermit(Arc<tokio::sync::Semaphore>);
+impl Drop for DropPermit {
+    fn drop(&mut self) {
+        self.0.add_permits(1);
+    }
 }
 
 struct TestAdvisor {
     label: &'static str,
     answer: Advice,
     asked: Arc<Mutex<Vec<&'static str>>>,
-    requests: Arc<Mutex<Vec<ToolAdviceRequest>>>,
+    requests: Arc<Mutex<Vec<AdviceRequest>>>,
     entered: Arc<tokio::sync::Semaphore>,
-    cancel: Arc<Mutex<Option<CancellationToken>>>,
+    dropped: Arc<tokio::sync::Semaphore>,
     release: Arc<Notify>,
 }
-impl AdviseTool for TestAdvisor {
+impl TestAdvisor {
     fn advise(
         &self,
-        request: ToolAdviceRequest,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, ToolAdviceReply> {
+        request: AdviceRequest,
+    ) -> BoxFuture<'static, std::result::Result<AdviceReply, rutis::Error>> {
         self.asked.lock().unwrap().push(self.label);
         self.requests.lock().unwrap().push(request);
-        *self.cancel.lock().unwrap() = Some(cancel.clone());
         self.entered.add_permits(1);
+        let answer = self.answer.clone();
+        let release = self.release.clone();
+        let dropped = self.dropped.clone();
         Box::pin(async move {
-            match self.answer {
+            let _dropped = DropPermit(dropped);
+            match answer {
                 Advice::Pause => {
-                    self.release.notified().await;
-                    Ok(ToolAdviceReply::None)
+                    release.notified().await;
+                    Ok(AdviceReply::None)
                 }
                 Advice::Hold => {
-                    cancel.cancelled().await;
-                    Ok(ToolAdviceReply::None)
-                }
-                Advice::Hang => {
                     std::future::pending::<()>().await;
-                    Ok(ToolAdviceReply::None)
+                    Ok(AdviceReply::None)
                 }
-                Advice::Allow => Ok(ToolAdviceReply::Allow),
-                Advice::Ask(reason) => Ok(ToolAdviceReply::Ask {
+                Advice::Allow => Ok(AdviceReply::Allow),
+                Advice::Ask(reason) => Ok(AdviceReply::Ask {
                     reason: reason.into(),
                 }),
-                Advice::Deny(reason) => Ok(ToolAdviceReply::Deny {
+                Advice::Deny(reason) => Ok(AdviceReply::Deny {
                     reason: reason.into(),
                 }),
-                Advice::None => Ok(ToolAdviceReply::None),
-                Advice::Error => Err(HostError::failed("the advisor failed")),
+                Advice::None => Ok(AdviceReply::None),
+                Advice::Error => Err(rutis::Error::msg("the advisor failed")),
             }
         })
     }
 }
+
+type Advisor = Arc<
+    dyn Fn(AdviceRequest) -> BoxFuture<'static, std::result::Result<AdviceReply, rutis::Error>>
+        + Send
+        + Sync,
+>;
 
 #[derive(Default)]
 struct Advised {
@@ -1949,7 +2012,7 @@ impl Advised {
 
 struct AdvicePart {
     permission: Key<Permission>,
-    entries: Vec<(String, Arc<dyn AdviseTool>)>,
+    entries: Vec<(String, Advisor)>,
     registered: Arc<Mutex<Vec<bool>>>,
 }
 impl DynPlugin for AdvicePart {
@@ -1963,9 +2026,10 @@ impl DynPlugin for AdvicePart {
         Box::pin(async move {
             let permission = ctx.require_at(&self.permission)?;
             for (name, advise) in &self.entries {
+                let advise = advise.clone();
                 self.registered.lock().unwrap().push(
                     permission
-                        .register_advice(ctx, name, advise.clone())
+                        .advise(ctx, name.clone(), move |request| advise(request))
                         .is_ok(),
                 );
             }
@@ -2004,7 +2068,7 @@ impl DynPlugin for AdviceOwner {
 async fn advised_agent(
     tools: Arc<RiskTools>,
     rules: Arc<PermissionRules>,
-    advisors: Vec<(&'static str, Arc<dyn AdviseTool>)>,
+    advisors: Vec<(&'static str, Advisor)>,
 ) -> (MinimalHost, Advised) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
@@ -2018,7 +2082,7 @@ async fn advised_agent(
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);
     let mounted = Advised::default();
-    let entries: Vec<(String, Arc<dyn AdviseTool>)> = advisors
+    let entries: Vec<(String, Advisor)> = advisors
         .into_iter()
         .map(|(name, advise)| (name.to_owned(), advise))
         .collect();
@@ -2043,13 +2107,20 @@ async fn advised_agent(
 
 async fn admit(
     approval: &Approval,
-    call: AdmitCall,
+    call: AdmitRequest,
     risk: Option<&str>,
     cancel: CancellationToken,
-) -> std::result::Result<(), HostError> {
-    tokio::time::timeout(Duration::from_secs(10), approval.admit(call, risk, cancel))
-        .await
-        .expect("the admission did not settle")
+) -> std::result::Result<(), AdmitError> {
+    let request = AdmitRequest {
+        risk: risk.map(str::to_owned),
+        ..call
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        approval.admit(request, cancelled_fn(&cancel)),
+    )
+    .await
+    .expect("the admission did not settle")
 }
 
 async fn asked_approval(session: &Session, command: &str) -> String {
@@ -2062,25 +2133,26 @@ fn advisor(
     label: &'static str,
     answer: Advice,
     asked: Arc<Mutex<Vec<&'static str>>>,
-) -> (Arc<dyn AdviseTool>, AdvisorHandles) {
+) -> (Advisor, AdvisorHandles) {
     let handles = AdvisorHandles::default();
-    let advisor = TestAdvisor {
+    let advisor = Arc::new(TestAdvisor {
         label,
         answer,
         asked,
         requests: handles.requests.clone(),
         entered: handles.entered.clone(),
-        cancel: handles.cancel.clone(),
+        dropped: handles.dropped.clone(),
         release: handles.release.clone(),
-    };
-    (Arc::new(advisor), handles)
+    });
+    let advise: Advisor = Arc::new(move |request| advisor.advise(request));
+    (advise, handles)
 }
 
 #[derive(Clone)]
 struct AdvisorHandles {
-    requests: Arc<Mutex<Vec<ToolAdviceRequest>>>,
+    requests: Arc<Mutex<Vec<AdviceRequest>>>,
     entered: Arc<tokio::sync::Semaphore>,
-    cancel: Arc<Mutex<Option<CancellationToken>>>,
+    dropped: Arc<tokio::sync::Semaphore>,
     release: Arc<Notify>,
 }
 async fn entered(handles: &AdvisorHandles) {
@@ -2090,33 +2162,39 @@ async fn entered(handles: &AdvisorHandles) {
         .unwrap()
         .forget();
 }
+async fn dropped(handles: &AdvisorHandles) {
+    tokio::time::timeout(Duration::from_secs(10), handles.dropped.acquire())
+        .await
+        .expect("the advisor future was not dropped")
+        .unwrap()
+        .forget();
+}
 impl Default for AdvisorHandles {
     fn default() -> Self {
         Self {
             requests: Arc::default(),
             entered: Arc::new(tokio::sync::Semaphore::new(0)),
-            cancel: Arc::default(),
+            dropped: Arc::new(tokio::sync::Semaphore::new(0)),
             release: Arc::default(),
         }
     }
 }
 
-fn exec_call(command: &str) -> AdmitCall {
+fn exec_call(command: &str) -> AdmitRequest {
     let mut input = JsonObject::new();
     input.insert("command".into(), command.to_owned().into());
-    AdmitCall {
-        source: BranchSource::Tool {
+    AdmitRequest::new(
+        ApprovalCallData {
+            name: "exec".into(),
+            input,
+        },
+        BranchSource::Tool {
             turn_id: "turn".into(),
             request_id: "request".into(),
             call_id: "call".into(),
         },
-        call: ApprovalCallData {
-            name: "exec".into(),
-            input,
-        },
-        mcp_origin: None,
-        mcp_owner: None,
-    }
+        None,
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2147,9 +2225,11 @@ async fn advisors_are_asked_in_name_order_and_an_ask_refines_an_allow() {
         async move {
             approval
                 .admit(
-                    exec_call("ls"),
-                    Some("execute_process"),
-                    CancellationToken::new(),
+                    AdmitRequest {
+                        risk: Some("execute_process".into()),
+                        ..exec_call("ls")
+                    },
+                    cancelled_fn(&CancellationToken::new()),
                 )
                 .await
         }
@@ -2168,7 +2248,10 @@ async fn advisors_are_asked_in_name_order_and_an_ask_refines_an_allow() {
         .unwrap();
     assert_eq!(reason, "alpha asks", "the first ask's reason is used");
     approval
-        .respond(&request, ApprovalDecision::Allow)
+        .decide(DecideRequest::new(
+            request.to_owned(),
+            ApprovalDecision::Allow,
+        ))
         .await
         .unwrap();
     admitted.await.unwrap().unwrap();
@@ -2183,7 +2266,7 @@ async fn advisors_are_asked_in_name_order_and_an_ask_refines_an_allow() {
             Some("ls")
         );
         assert_eq!(request.risk.as_deref(), Some("execute_process"));
-        assert_eq!(request.decision, AdmissionDecision::Allow);
+        assert_eq!(request.decision, Decision::Allow);
         assert!(matches!(
             &request.source,
             BranchSource::Tool { call_id, .. } if call_id == "call"
@@ -2223,9 +2306,11 @@ async fn full_access_keeps_advisor_questions_without_repeating_advice() {
         async move {
             approval
                 .admit(
-                    exec_call("ls"),
-                    Some("execute_process"),
-                    CancellationToken::new(),
+                    AdmitRequest {
+                        risk: Some("execute_process".into()),
+                        ..exec_call("ls")
+                    },
+                    cancelled_fn(&CancellationToken::new()),
                 )
                 .await
         }
@@ -2244,7 +2329,10 @@ async fn full_access_keeps_advisor_questions_without_repeating_advice() {
             .is_err()
     );
     approval
-        .respond(&request, ApprovalDecision::Allow)
+        .decide(DecideRequest::new(
+            request.to_owned(),
+            ApprovalDecision::Allow,
+        ))
         .await
         .unwrap();
     admitted.await.unwrap().unwrap();
@@ -2279,9 +2367,11 @@ async fn a_policy_change_during_advice_does_not_leave_a_stale_question() {
         async move {
             approval
                 .admit(
-                    exec_call("ls"),
-                    Some("execute_process"),
-                    CancellationToken::new(),
+                    AdmitRequest {
+                        risk: Some("execute_process".into()),
+                        ..exec_call("ls")
+                    },
+                    cancelled_fn(&CancellationToken::new()),
                 )
                 .await
         }
@@ -2300,7 +2390,9 @@ async fn a_policy_change_during_advice_does_not_leave_a_stale_question() {
         .expect("the policy change before request registration was lost")
         .unwrap()
         .unwrap();
-    approval.replay(|request, _| panic!("stale approval: {request:?}"));
+    if let Some(request) = approval.pending().into_iter().next() {
+        panic!("stale approval: {request:?}")
+    }
     assert_eq!(*asked.lock().unwrap(), ["hooks"]);
     session.close().await.unwrap();
     agent.close().await.unwrap();
@@ -2341,10 +2433,10 @@ async fn an_allow_advice_admits_a_call_the_preset_would_ask_about() {
         "an allowed call asked for approval"
     );
     assert_eq!(*asked.lock().unwrap(), ["hooks"]);
-    assert_eq!(
+    assert!(matches!(
         handles.requests.lock().unwrap()[0].decision,
-        AdmissionDecision::Ask
-    );
+        Decision::Ask { .. }
+    ));
     session.close().await.unwrap();
     agent.close().await.unwrap();
 }
@@ -2449,16 +2541,21 @@ async fn a_registration_is_withdrawn_when_its_part_unloads() {
         async move {
             approval
                 .admit(
-                    exec_call("pwd"),
-                    Some("execute_process"),
-                    CancellationToken::new(),
+                    AdmitRequest {
+                        risk: Some("execute_process".into()),
+                        ..exec_call("pwd")
+                    },
+                    cancelled_fn(&CancellationToken::new()),
                 )
                 .await
         }
     });
     let request = asked_approval(&session, "pwd").await;
     approval
-        .respond(&request, ApprovalDecision::Deny)
+        .decide(DecideRequest::new(
+            request.to_owned(),
+            ApprovalDecision::Deny,
+        ))
         .await
         .unwrap();
     assert!(admitted.await.unwrap().is_err());
@@ -2505,21 +2602,18 @@ async fn advisors_are_not_asked_when_the_policy_denies() {
             .unwrap();
         let error = approval
             .admit(
-                exec_call("ls"),
-                Some("execute_process"),
-                CancellationToken::new(),
+                AdmitRequest {
+                    risk: Some("execute_process".into()),
+                    ..exec_call("ls")
+                },
+                cancelled_fn(&CancellationToken::new()),
             )
             .await
             .expect_err("the policy denies the call");
         assert!(
             matches!(
                 &error,
-                HostError::Failed {
-                    message,
-                    kind: HostErrorKind::Other,
-                    model: None,
-                    ..
-                } if message == reason
+                AdmitError::Denied { reason: message } if *message == reason
             ),
             "the admission did not fail as the policy's own decision: {error}"
         );
@@ -2561,9 +2655,11 @@ async fn advisors_are_not_asked_when_a_command_rule_denies() {
         .unwrap();
     let error = approval
         .admit(
-            exec_call("rm -rf"),
-            Some("execute_process"),
-            CancellationToken::new(),
+            AdmitRequest {
+                risk: Some("execute_process".into()),
+                ..exec_call("rm -rf")
+            },
+            cancelled_fn(&CancellationToken::new()),
         )
         .await
         .expect_err("the command rule denies the call");
@@ -2605,16 +2701,21 @@ async fn advisors_are_not_asked_on_the_recheck_after_an_answer() {
         async move {
             approval
                 .admit(
-                    exec_call("ls"),
-                    Some("execute_process"),
-                    CancellationToken::new(),
+                    AdmitRequest {
+                        risk: Some("execute_process".into()),
+                        ..exec_call("ls")
+                    },
+                    cancelled_fn(&CancellationToken::new()),
                 )
                 .await
         }
     });
     let request = asked_approval(&session, "ls").await;
     approval
-        .respond(&request, ApprovalDecision::Allow)
+        .decide(DecideRequest::new(
+            request.to_owned(),
+            ApprovalDecision::Allow,
+        ))
         .await
         .unwrap();
     admitted.await.unwrap().unwrap();
@@ -2689,30 +2790,27 @@ async fn cancelling_the_batch_fails_the_admission_and_the_advisor_sees_it() {
         let cancel = cancel.clone();
         async move {
             approval
-                .admit(exec_call("ls"), Some("execute_process"), cancel)
+                .admit(
+                    AdmitRequest {
+                        risk: Some("execute_process".into()),
+                        ..exec_call("ls")
+                    },
+                    cancelled_fn(&cancel),
+                )
                 .await
         }
     });
     entered(&handles).await;
     cancel.cancel();
+    dropped(&handles).await;
     let error = tokio::time::timeout(Duration::from_secs(10), admitted)
         .await
         .expect("the cancelled admission settles")
         .unwrap()
         .expect_err("the admission was cancelled");
     assert!(
-        matches!(error, HostError::Cancelled(_)),
+        matches!(error, AdmitError::Cancelled { .. }),
         "the admission did not fail as cancelled: {error}"
-    );
-    assert!(
-        handles
-            .cancel
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .is_cancelled(),
-        "the advisor's token was not cancelled"
     );
     session.close().await.unwrap();
     agent.close().await.unwrap();
@@ -2721,7 +2819,7 @@ async fn cancelling_the_batch_fails_the_admission_and_the_advisor_sees_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_the_batch_drops_an_advice_that_never_answers() {
     let asked = Arc::new(Mutex::new(Vec::new()));
-    let (hooks, handles) = advisor("hooks", Advice::Hang, asked.clone());
+    let (hooks, handles) = advisor("hooks", Advice::Hold, asked.clone());
     let (agent, _mounted) = advised_agent(
         Arc::new(RiskTools::default()),
         Arc::new(PermissionRules::empty()),
@@ -2745,19 +2843,26 @@ async fn cancelling_the_batch_drops_an_advice_that_never_answers() {
         let cancel = cancel.clone();
         async move {
             approval
-                .admit(exec_call("ls"), Some("execute_process"), cancel)
+                .admit(
+                    AdmitRequest {
+                        risk: Some("execute_process".into()),
+                        ..exec_call("ls")
+                    },
+                    cancelled_fn(&cancel),
+                )
                 .await
         }
     });
     entered(&handles).await;
     cancel.cancel();
+    dropped(&handles).await;
     let error = tokio::time::timeout(Duration::from_secs(10), admitted)
         .await
         .expect("the admission waited for an advice that never answers")
         .unwrap()
         .expect_err("the admission was cancelled");
     assert!(
-        matches!(error, HostError::Cancelled(_)),
+        matches!(error, AdmitError::Cancelled { .. }),
         "the admission did not fail as cancelled: {error}"
     );
     assert_eq!(approval_requests(&session).await, 0);
@@ -2791,9 +2896,11 @@ async fn an_advisor_withdrawn_while_its_advice_is_pending_counts_as_none() {
         async move {
             approval
                 .admit(
-                    exec_call("ls"),
-                    Some("execute_process"),
-                    CancellationToken::new(),
+                    AdmitRequest {
+                        risk: Some("execute_process".into()),
+                        ..exec_call("ls")
+                    },
+                    cancelled_fn(&CancellationToken::new()),
                 )
                 .await
         }
@@ -2802,21 +2909,14 @@ async fn an_advisor_withdrawn_while_its_advice_is_pending_counts_as_none() {
     mounted.unload().await;
     let request = asked_approval(&session, "ls").await;
     approval
-        .respond(&request, ApprovalDecision::Deny)
+        .decide(DecideRequest::new(
+            request.to_owned(),
+            ApprovalDecision::Deny,
+        ))
         .await
         .unwrap();
     assert!(admitted.await.unwrap().is_err());
     assert_eq!(*asked.lock().unwrap(), ["hooks"]);
-    assert!(
-        !handles
-            .cancel
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .is_cancelled(),
-        "withdrawing an advisor must not cancel the batch token"
-    );
     session.close().await.unwrap();
     agent.close().await.unwrap();
 }
@@ -3091,9 +3191,9 @@ async fn a_pending_approval_keeps_its_saved_verdict_when_the_registry_rotates() 
                 .line("main")
                 .and_then(|line| line.service::<Approval>())
                 .unwrap()
-                .respond(&request, ApprovalDecision::Allow)
+                .decide(DecideRequest::new(&request, ApprovalDecision::Allow))
                 .await,
-            Err(dim_agent_capabilities::approval::ApprovalRespondError::Unknown)
+            Err(dim_agent_capabilities::approval::DecideError::Unknown)
         );
         session.close().await.unwrap();
         agent.close().await.unwrap();
@@ -3137,15 +3237,222 @@ async fn a_pending_approval_keeps_its_saved_verdict_when_the_registry_rotates() 
                 .line("main")
                 .and_then(|line| line.service::<Approval>())
                 .unwrap()
-                .respond(&request, ApprovalDecision::Allow)
+                .decide(DecideRequest::new(&request, ApprovalDecision::Allow))
                 .await,
-            Err(dim_agent_capabilities::approval::ApprovalRespondError::Unknown)
+            Err(dim_agent_capabilities::approval::DecideError::Unknown)
         );
         session.close().await.unwrap();
         agent.close().await.unwrap();
     })
     .await
     .expect("the pending approval settled by the rule it was saved for");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_or_reloading_permission_or_approval_returns_closed() {
+    struct BlockingRules {
+        entered: Arc<tokio::sync::Semaphore>,
+        release: Arc<Notify>,
+    }
+    impl ReadCommandRules for BlockingRules {
+        fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                entered.add_permits(1);
+                tokio::select! {
+                    _ = release.notified() => Ok(Vec::new()),
+                    _ = cancel.cancelled() => Err(HostError::Cancelled("rules read cancelled".into())),
+                }
+            })
+        }
+    }
+
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (hooks, _) = advisor("hooks", Advice::Ask("hook asked"), asked.clone());
+    let rules_entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let rules_release = Arc::new(Notify::new());
+    let rules = Arc::new(PermissionRules::new(Arc::new(BlockingRules {
+        entered: rules_entered.clone(),
+        release: rules_release.clone(),
+    })));
+    let (agent, _mounted) = advised_agent(
+        Arc::new(RiskTools::default()),
+        rules,
+        vec![("hooks", hooks)],
+    )
+    .await;
+    let session = agent
+        .create_session(
+            config(preset(PermissionPreset::FullAccess)),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
+    let call = exec_call("ls").call;
+    let source = BranchSource::Tool {
+        turn_id: "turn".into(),
+        request_id: "request".into(),
+        call_id: "call".into(),
+    };
+
+    let plain = tokio::spawn({
+        let permission = permission.clone();
+        let call = call.clone();
+        async move {
+            permission
+                .decide(
+                    DecisionRequest {
+                        call,
+                        risk: Some("execute_process".into()),
+                    },
+                    cancelled_fn(&CancellationToken::new()),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), rules_entered.acquire())
+        .await
+        .expect("decide entered rules read")
+        .unwrap()
+        .forget();
+    rules_release.notify_one();
+    assert_eq!(plain.await.unwrap(), Ok(Decision::Allow));
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "permission.decide must not invoke registered advisors"
+    );
+
+    let admission = tokio::spawn({
+        let permission = permission.clone();
+        let call = call.clone();
+        let source = source.clone();
+        async move {
+            permission
+                .admit_decision(
+                    AdmitDecisionRequest {
+                        call,
+                        risk: Some("execute_process".into()),
+                        source,
+                    },
+                    cancelled_fn(&CancellationToken::new()),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), rules_entered.acquire())
+        .await
+        .expect("admit_decision entered rules read")
+        .unwrap()
+        .forget();
+    rules_release.notify_one();
+    let reply = admission.await.unwrap().unwrap();
+    assert_eq!(
+        reply.decision,
+        Decision::Ask {
+            reason: "hook asked".into()
+        }
+    );
+    assert!(reply.advisor_approval);
+    assert_eq!(*asked.lock().unwrap(), ["hooks"]);
+
+    let in_flight_decide = tokio::spawn({
+        let permission = permission.clone();
+        let call = call.clone();
+        async move {
+            permission
+                .decide(
+                    DecisionRequest {
+                        call,
+                        risk: Some("execute_process".into()),
+                    },
+                    cancelled_fn(&CancellationToken::new()),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), rules_entered.acquire())
+        .await
+        .expect("decide blocked on rules read")
+        .unwrap()
+        .forget();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
+    let in_flight_admit = tokio::spawn({
+        let approval = approval.clone();
+        async move {
+            approval
+                .admit(
+                    AdmitRequest {
+                        risk: Some("network".into()),
+                        ..exec_call("curl")
+                    },
+                    cancelled_fn(&CancellationToken::new()),
+                )
+                .await
+        }
+    });
+    asked_approval(&session, "curl").await;
+    session.close().await.unwrap();
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), in_flight_decide)
+            .await
+            .expect("decide settles on close")
+            .unwrap(),
+        Err(DecisionError::Closed)
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), in_flight_admit)
+            .await
+            .expect("admit settles on close")
+            .unwrap(),
+        Err(AdmitError::Closed)
+    );
+    assert_eq!(
+        permission
+            .decide(
+                DecisionRequest {
+                    call: call.clone(),
+                    risk: Some("network".into()),
+                },
+                cancelled_fn(&CancellationToken::new()),
+            )
+            .await,
+        Err(DecisionError::Closed)
+    );
+    assert_eq!(
+        permission
+            .admit_decision(
+                AdmitDecisionRequest {
+                    call,
+                    risk: Some("network".into()),
+                    source,
+                },
+                cancelled_fn(&CancellationToken::new()),
+            )
+            .await,
+        Err(DecisionError::Closed)
+    );
+    assert_eq!(
+        approval
+            .admit(
+                AdmitRequest {
+                    risk: Some("network".into()),
+                    ..exec_call("after-close")
+                },
+                cancelled_fn(&CancellationToken::new()),
+            )
+            .await,
+        Err(AdmitError::Closed)
+    );
+    agent.close().await.unwrap();
 }
 
 #[cfg(unix)]

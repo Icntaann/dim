@@ -22,7 +22,9 @@ use std::{
 use tokio::sync::{oneshot, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-pub struct StartRequest {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdoptRequest {
     pub turn_id: String,
     pub request_id: String,
     pub call_id: String,
@@ -33,10 +35,13 @@ pub struct StartRequest {
     pub output_path: String,
 }
 
-#[derive(Debug)]
-pub enum StartError {
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AdoptError {
+    #[error("the branch is closing")]
     Closing,
-    Timeline(AgentError),
+    #[error("{reason}")]
+    Timeline { reason: String },
 }
 
 #[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
@@ -214,7 +219,7 @@ struct State {
     tasks: HashMap<String, Task>,
 }
 
-pub struct BackgroundExec {
+struct Inner {
     platform: Arc<crate::host_platform::HostPlatform>,
     timeline: Arc<Timeline>,
     from: Option<TimelinePosition>,
@@ -225,24 +230,27 @@ pub struct BackgroundExec {
     state: Mutex<State>,
 }
 
+pub struct BackgroundExec {
+    inner: Arc<Inner>,
+}
+
 #[rutis::service]
 impl BackgroundExec {
-    #[service(skip)]
-    pub async fn start(self: &Arc<Self>, request: StartRequest) -> Result<String, StartError> {
+    pub async fn adopt(&self, request: AdoptRequest) -> Result<String, AdoptError> {
         #[cfg(feature = "testing")]
         testing::pause(&request.output_path).await;
-        let _handover = self.tasks.token();
-        if self.state.lock().unwrap().closing {
-            stop_owner(&self.platform, &request.host_task_id).await;
-            return Err(StartError::Closing);
+        let _handover = self.inner.tasks.token();
+        if self.inner.state.lock().unwrap().closing {
+            stop_owner(&self.inner.platform, &request.host_task_id).await;
+            return Err(AdoptError::Closing);
         }
         let (acquired_tx, acquired_rx) = oneshot::channel::<()>();
         let release_hold = CancellationToken::new();
         let wait_hold = release_hold.clone();
         let release_hold = release_hold.drop_guard();
-        let hold_scope = self.scope.clone();
-        let hold_ctx = self.ctx.clone();
-        let hold_task = self.tasks.spawn(async move {
+        let hold_scope = self.inner.scope.clone();
+        let hold_ctx = self.inner.ctx.clone();
+        let hold_task = self.inner.tasks.spawn(async move {
             let _ = hold_scope
                 .keep(&hold_ctx, move || {
                     Box::pin(async move {
@@ -256,14 +264,14 @@ impl BackgroundExec {
         if acquired_rx.await.is_err() {
             drop(release_hold);
             let _ = hold_task.await;
-            stop_owner(&self.platform, &request.host_task_id).await;
-            return Err(StartError::Closing);
+            stop_owner(&self.inner.platform, &request.host_task_id).await;
+            return Err(AdoptError::Closing);
         }
-        let cancel = self.lifecycle.child_token();
+        let cancel = self.inner.lifecycle.child_token();
         let description = request.description.clone();
         let host_task_id = request.host_task_id.clone();
         let mut registered = None;
-        let committed = self.timeline.append_registered(
+        let committed = self.inner.timeline.append_registered(
             EventKind::ExecStarted(ExecStartedData {
                 turn_id: request.turn_id,
                 request_id: request.request_id,
@@ -278,7 +286,7 @@ impl BackgroundExec {
                 let EventKind::ExecStarted(data) = &event.kind else {
                     unreachable!("exec/started kind is preserved")
                 };
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.inner.state.lock().unwrap();
                 if state.closing {
                     return Err(AgentError::Closed("BackgroundExec".into()));
                 }
@@ -299,15 +307,17 @@ impl BackgroundExec {
             Ok(event) => event,
             Err(error) => {
                 if let Some(task_id) = registered {
-                    self.state.lock().unwrap().tasks.remove(&task_id);
+                    self.inner.state.lock().unwrap().tasks.remove(&task_id);
                 }
-                stop_owner(&self.platform, &host_task_id).await;
+                stop_owner(&self.inner.platform, &host_task_id).await;
                 drop(release_hold);
                 let _ = hold_task.await;
-                return Err(if self.state.lock().unwrap().closing {
-                    StartError::Closing
+                return Err(if self.inner.state.lock().unwrap().closing {
+                    AdoptError::Closing
                 } else {
-                    StartError::Timeline(error)
+                    AdoptError::Timeline {
+                        reason: error.to_string(),
+                    }
                 });
             }
         };
@@ -316,12 +326,12 @@ impl BackgroundExec {
         };
         let task_id = data.task_id.clone();
         let output_path = data.output_path.clone();
-        let owner = self.clone();
-        let platform = self.platform.clone();
+        let owner = Arc::clone(&self.inner);
+        let platform = self.inner.platform.clone();
         let supervised = task_id.clone();
         let parent = dim_agent_runtime::core::current_parent_call_id();
         let pending = self.pending_stop(&supervised);
-        self.tasks.spawn(async move {
+        self.inner.tasks.spawn(async move {
             let run = async {
                 let reply = wait_owner(&platform, &host_task_id, &cancel, pending.as_ref()).await;
                 if let Some(reply) = &reply {
@@ -377,7 +387,7 @@ impl BackgroundExec {
 
     pub async fn output(&self, task_id: String) -> Result<String, TaskError> {
         let (host_task_id, _) = {
-            let state = self.state.lock().unwrap();
+            let state = self.inner.state.lock().unwrap();
             if state.closed {
                 return Err(TaskError::Closed);
             }
@@ -393,6 +403,7 @@ impl BackgroundExec {
             return Err(TaskError::Unknown);
         };
         match self
+            .inner
             .platform
             .tail(TaskRequest {
                 task_id: host_task_id.clone(),
@@ -402,6 +413,7 @@ impl BackgroundExec {
             Ok(tail) => Ok(tail.text),
             Err(HostPlatformError::TaskUnknown | HostPlatformError::OutputUnavailable(_)) => {
                 let done = self
+                    .inner
                     .state
                     .lock()
                     .unwrap()
@@ -446,7 +458,7 @@ impl BackgroundExec {
         limit: usize,
     ) -> Result<OutputPage, OutputPageError> {
         let current = {
-            let state = self.state.lock().unwrap();
+            let state = self.inner.state.lock().unwrap();
             if state.closed {
                 return Err(OutputPageError::Closed);
             }
@@ -459,11 +471,11 @@ impl BackgroundExec {
             Some(current) => current,
             None => {
                 let start = self
-                    .started(task_id, self.timeline.committed())
+                    .started(task_id, self.inner.timeline.committed())
                     .await
                     .map_err(OutputPageError::Read)?
                     .ok_or(OutputPageError::Unknown)?;
-                if self.state.lock().unwrap().closed {
+                if self.inner.state.lock().unwrap().closed {
                     return Err(OutputPageError::Closed);
                 }
                 (None, start.output_path)
@@ -471,6 +483,7 @@ impl BackgroundExec {
         };
         if let Some(host_task_id) = host_task_id {
             match self
+                .inner
                 .platform
                 .output(OutputRequest {
                     task_id: host_task_id,
@@ -504,14 +517,14 @@ impl BackgroundExec {
 
     pub async fn wait(&self, task_id: String, timeout_ms: u64) -> Result<ExecEndedData, WaitError> {
         let current = {
-            let state = self.state.lock().unwrap();
+            let state = self.inner.state.lock().unwrap();
             if state.closed {
                 return Err(WaitError::Closed);
             }
             state.tasks.get(&task_id).map(|task| task.ended.subscribe())
         };
         let Some(mut ended) = current else {
-            let through = self.timeline.committed();
+            let through = self.inner.timeline.committed();
             if self
                 .started(&task_id, through)
                 .await
@@ -524,7 +537,7 @@ impl BackgroundExec {
                 .terminal(&task_id, through)
                 .await
                 .map_err(WaitError::Read)?;
-            if self.state.lock().unwrap().closed {
+            if self.inner.state.lock().unwrap().closed {
                 return Err(WaitError::Closed);
             }
             return ended.ok_or_else(|| {
@@ -550,7 +563,8 @@ impl BackgroundExec {
     }
 
     fn pending_stop(&self, task_id: &str) -> Option<watch::Sender<bool>> {
-        self.state
+        self.inner
+            .state
             .lock()
             .unwrap()
             .tasks
@@ -560,7 +574,7 @@ impl BackgroundExec {
 
     pub async fn stop(&self, task_id: String) -> Result<ExecEndedData, TaskError> {
         let current = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.inner.state.lock().unwrap();
             if state.closed {
                 return Err(TaskError::Closed);
             }
@@ -573,7 +587,7 @@ impl BackgroundExec {
         };
         let Some((mut ended, mut pending)) = current else {
             if self
-                .started(&task_id, self.timeline.committed())
+                .started(&task_id, self.inner.timeline.committed())
                 .await
                 .map_err(TaskError::Read)?
                 .is_none()
@@ -581,10 +595,10 @@ impl BackgroundExec {
                 return Err(TaskError::Unknown);
             }
             let ended = self
-                .terminal(&task_id, self.timeline.committed())
+                .terminal(&task_id, self.inner.timeline.committed())
                 .await
                 .map_err(TaskError::Read)?;
-            if self.state.lock().unwrap().closed {
+            if self.inner.state.lock().unwrap().closed {
                 return Err(TaskError::Closed);
             }
             return ended.ok_or_else(|| {
@@ -621,8 +635,8 @@ impl BackgroundExec {
     ) -> BoxFuture<'static, dim_agent_runtime::Result<()>> {
         match &event.kind {
             EventKind::StopInterrupt(data) if data.scope == InterruptScope::Branch => {
-                self.state.lock().unwrap().closing = true;
-                self.lifecycle.cancel();
+                self.inner.state.lock().unwrap().closing = true;
+                self.inner.lifecycle.cancel();
             }
             EventKind::ExecEnded(data) => {
                 let this = self.clone();
@@ -636,7 +650,7 @@ impl BackgroundExec {
 
     async fn ended(&self, event_id: &str, data: ExecEndedData) -> dim_agent_runtime::Result<()> {
         let (name, done) = {
-            let state = self.state.lock().unwrap();
+            let state = self.inner.state.lock().unwrap();
             let task = state.tasks.get(&data.task_id);
             (
                 task.map(|task| task.description.clone()),
@@ -647,11 +661,11 @@ impl BackgroundExec {
             let name = match name {
                 Some(name) => name,
                 None => self
-                    .started(&data.task_id, self.timeline.committed())
+                    .started(&data.task_id, self.inner.timeline.committed())
                     .await?
                     .map_or_else(|| data.task_id.clone(), |start| start.description),
             };
-            let closing = self.state.lock().unwrap().closing;
+            let closing = self.inner.state.lock().unwrap().closing;
             if !closing && let Err(error) = self.wake(event_id, &data, name).await {
                 tracing::warn!(%error, task_id = data.task_id, "exec wake was not posted");
             }
@@ -668,7 +682,7 @@ impl BackgroundExec {
         data: &ExecEndedData,
         name: String,
     ) -> dim_agent_runtime::Result<()> {
-        match self.timeline.append(wake_input(event_id, data, name)) {
+        match self.inner.timeline.append(wake_input(event_id, data, name)) {
             Err(AgentError::Closed(_)) => Ok(()),
             result => result.map(|_| ()),
         }
@@ -677,7 +691,7 @@ impl BackgroundExec {
     fn query(&self, through: u64, filter: QueryFilter) -> TimelineQuery {
         TimelineQuery {
             scope: TimelineQueryScope::Branch,
-            from: self.from.clone(),
+            from: self.inner.from.clone(),
             through: Some(through),
             include_publishing: true,
             query: QuerySpec {
@@ -715,7 +729,7 @@ impl BackgroundExec {
             limit: std::num::NonZeroU64::MIN,
             after: None,
         });
-        let QueryOutput::Events { events } = self.timeline.query(query).await?.result else {
+        let QueryOutput::Events { events } = self.inner.timeline.query(query).await?.result else {
             unreachable!("task event selection");
         };
         Ok(events
@@ -759,7 +773,7 @@ impl BackgroundExec {
     async fn rebuild(
         &self,
     ) -> dim_agent_runtime::Result<(u64, Vec<(String, ExecEndedData, String)>)> {
-        let through = self.timeline.committed();
+        let through = self.inner.timeline.committed();
         let mut pending = self.query(
             through,
             QueryFilter::And {
@@ -787,7 +801,7 @@ impl BackgroundExec {
             },
         );
         loop {
-            let reply = self.timeline.query(pending.clone()).await?;
+            let reply = self.inner.timeline.query(pending.clone()).await?;
             let QueryOutput::Events { events } = reply.result else {
                 unreachable!("unfinished task selection");
             };
@@ -795,7 +809,7 @@ impl BackgroundExec {
                 let EventKind::ExecStarted(data) = Arc::unwrap_or_clone(row.event).kind else {
                     unreachable!("unfinished task start");
                 };
-                self.state.lock().unwrap().tasks.insert(
+                self.inner.state.lock().unwrap().tasks.insert(
                     data.task_id.clone(),
                     Task::new(
                         data.description,
@@ -804,7 +818,7 @@ impl BackgroundExec {
                         data.output_path.clone(),
                     ),
                 );
-                self.timeline.append(
+                self.inner.timeline.append(
                     EventKind::ExecEnded(ExecEndedData {
                         result: recovered_result(&data.task_id, &data.output_path),
                         task_id: data.task_id,
@@ -821,7 +835,7 @@ impl BackgroundExec {
         let mut unposted = Vec::new();
         let mut pending = self.query(through, unposted_filter());
         loop {
-            let reply = self.timeline.query(pending.clone()).await?;
+            let reply = self.inner.timeline.query(pending.clone()).await?;
             let QueryOutput::Events { events } = reply.result else {
                 unreachable!("unposted task result selection");
             };
@@ -846,18 +860,22 @@ impl BackgroundExec {
 
     fn repost(&self, unposted: Vec<(String, ExecEndedData, String)>) {
         for (event_id, data, name) in unposted {
-            if let Err(error) = self.timeline.append(wake_input(&event_id, &data, name)) {
+            if let Err(error) = self
+                .inner
+                .timeline
+                .append(wake_input(&event_id, &data, name))
+            {
                 tracing::warn!(%error, task_id = data.task_id, "lost exec wake was not posted");
             }
         }
     }
 
     async fn unload(&self) {
-        self.state.lock().unwrap().closing = true;
-        self.lifecycle.cancel();
-        self.tasks.close();
-        self.tasks.wait().await;
-        let mut state = self.state.lock().unwrap();
+        self.inner.state.lock().unwrap().closing = true;
+        self.inner.lifecycle.cancel();
+        self.inner.tasks.close();
+        self.inner.tasks.wait().await;
+        let mut state = self.inner.state.lock().unwrap();
         state.closed = true;
         state.tasks.clear();
     }
@@ -1089,14 +1107,16 @@ impl DynPlugin for BackgroundExecPlugin {
                 position
             });
             let service = Arc::new(BackgroundExec {
-                platform: ctx.require_at(&self.platform)?,
-                timeline,
-                from,
-                scope,
-                ctx: ctx.clone(),
-                lifecycle: CancellationToken::new(),
-                tasks: TaskTracker::new(),
-                state: Mutex::new(State::default()),
+                inner: Arc::new(Inner {
+                    platform: ctx.require_at(&self.platform)?,
+                    timeline,
+                    from,
+                    scope,
+                    ctx: ctx.clone(),
+                    lifecycle: CancellationToken::new(),
+                    tasks: TaskTracker::new(),
+                    state: Mutex::new(State::default()),
+                }),
             });
             let owner = service.clone();
             ctx.effect(move || async move {
@@ -1141,7 +1161,7 @@ pub mod testing {
     use tokio::sync::oneshot;
 
     pub fn completion_watches(background: &super::BackgroundExec, task_id: &str) -> usize {
-        background.state.lock().unwrap().tasks[task_id]
+        background.inner.state.lock().unwrap().tasks[task_id]
             .ended
             .receiver_count()
     }
