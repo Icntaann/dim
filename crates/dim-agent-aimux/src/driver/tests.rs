@@ -1629,9 +1629,22 @@ async fn a_request_started_while_polling_the_stream_is_recorded_once() {
         }
     }
 
-    let directory =
-        std::env::temp_dir().join(format!("dim-recording-lazy-{}", uuid::Uuid::new_v4()));
-    crate::recording::set_request_recording(Some(&directory)).unwrap();
+    struct Recording {
+        directory: std::path::PathBuf,
+    }
+
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            let _ = crate::recording::set_request_recording(None);
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    let recording = Recording {
+        directory: std::env::temp_dir()
+            .join(format!("dim-recording-lazy-{}", uuid::Uuid::new_v4())),
+    };
+    crate::recording::set_request_recording(Some(&recording.directory)).unwrap();
     let capture =
         crate::recording::capture("lazy-call".into(), false).expect("recording is enabled");
     capture.input(
@@ -1669,10 +1682,9 @@ async fn a_request_started_while_polling_the_stream_is_recorded_once() {
     drop(pending);
     drop(stream);
     capture.recorder.try_flush().unwrap();
-    crate::recording::set_request_recording(None).unwrap();
     drop(capture);
 
-    let content = std::fs::read_to_string(directory.join("recordings.jsonl")).unwrap();
+    let content = std::fs::read_to_string(recording.directory.join("recordings.jsonl")).unwrap();
     let lines: Vec<Value> = content
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'))
@@ -1692,5 +1704,4 @@ async fn a_request_started_while_polling_the_stream_is_recorded_once() {
     );
     assert_eq!(lines[0]["exchanges"][0]["response"]["status"], 200);
     assert!(lines[0]["complete"].as_bool().unwrap());
-    std::fs::remove_dir_all(directory).unwrap();
 }
