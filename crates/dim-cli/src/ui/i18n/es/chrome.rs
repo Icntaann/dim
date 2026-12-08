@@ -134,7 +134,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "That message has already left the queue." => "Ese mensaje ya ha salido de la cola.",
         "Exported {format}: {path}" => "Exportado {format}: {path}",
-        // tui.rs
         "Enter output / interrupt member · x stop command · Esc close" => {
             "Enter salida / interrumpir miembro · x parar comando · Esc cerrar"
         }
@@ -509,7 +508,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "To resume this session:" => "Para reanudar esta sesión:",
 
-        // commands.rs: descriptions
         "start a new session" => "iniciar nueva sesión",
         "show or set the reasoning effort" => "ver o ajustar esfuerzo de razonamiento",
         "show or set the priority service tier (on|off)" => {
@@ -544,7 +542,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "open settings" => "abrir ajustes",
         "exit" => "salir",
 
-        // composer/palette.rs
         "Default for new sessions in {folder}: {model}" => {
             "Modelo por defecto para sesiones nuevas en {folder}: {model}"
         }
@@ -563,14 +560,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No matches" => "Sin coincidencias",
         " (unavailable)" => " (no disponible)",
 
-        // composer/mod.rs
         "[Text: {preview} ({count} chars)]" => "[Texto: {preview} ({count} caracteres)]",
         "[... {count} lines]" => "[… {count} líneas]",
         "pasted text" => "texto pegado",
 
-        // list_panel.rs
-
-        // settings_panel.rs
         "on" => "sí",
         "off" => "no",
         "Interface" => "Interfaz",
@@ -594,20 +587,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "↑↓ mover · Enter elegir · ←→/Space cambiar · Esc cerrar"
         }
 
-        // language_panel.rs
         "↑↓ preview · Enter save · Esc restore" => {
             "↑↓ vista previa · Enter guardar · Esc restaurar"
         }
         "System default ({locale})" => "Del sistema ({locale})",
 
-        // theme_panel.rs
         "↑↓ preview · Enter apply · Esc cancel" => {
             "↑↓ vista previa · Enter aplicar · Esc cancelar"
         }
         "System" => "Sistema",
         "Could not save the theme: {error}" => "No se pudo guardar el tema: {error}",
 
-        // sessions_panel.rs
         "Sessions" => "Sesiones",
         "Recent sessions unavailable: {error}" => "Sesiones recientes no disponibles: {error}",
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
@@ -633,7 +623,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count}h ago" => "hace {count} h",
         "{count}d ago" => "hace {count} d",
 
-        // models_panel.rs
         "Select a model" => "Elige un modelo",
         "Loading models..." => "Cargando modelos…",
         "No models available. Connect a provider first." => {
@@ -732,7 +721,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Subagent model policy: {error}" => "Política de modelos de subagentes: {error}",
         "drawing diagram… {count} lines" => "dibujando diagrama… {count} líneas",
-        // notify.rs
         "Task complete" => "Tarea completada",
         "Background task finished: {label}" => "Tarea en segundo plano completada: {label}",
         "Background task failed: {label}" => "Tarea en segundo plano fallida: {label}",
@@ -749,7 +737,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Suggestions are paused in this session because offers went unused. Turn them off and on in /settings to resume." => {
             "Las sugerencias están en pausa en esta sesión porque algunas propuestas quedaron sin usar. Desactívalas y vuelve a activarlas en /settings para reanudar."
         }
-        // keys.rs
         "show the key bindings" => "ver atajos de teclado",
         "check for a newer version" => "buscar una versión más reciente",
         "Application keys" => "Atajos de la app",
