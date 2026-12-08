@@ -1155,7 +1155,10 @@ a.rw-centered-line:is(:hover, :focus-visible) span { text-decoration: underline;
 .rw-branch-shortcut[aria-current] > svg { color: inherit; }
 .rw-branch-shortcut:not([aria-current], :disabled):hover { background: var(--rw-wash); }
 .rw-branch-shortcut:disabled { opacity: .55; }
-.rw-details-section > .rw-delegation-list { padding: .25rem .45rem; }
+.rw-history-task-dialog { max-height: min(42rem, 84dvh); }
+.rw-history-task-dialog .modal__heading { padding-inline-end: 1.75rem; overflow-wrap: anywhere; }
+.rw-history-task-dialog .modal__body { display: flex; flex-direction: column; gap: .75rem; }
+.rw-history-task-dialog .modal__body > button { align-self: start; }
 .rw-delegation-dialog {
   width: min(30rem, calc(100vw - 1.5rem));
   max-height: min(36rem, 80dvh);

@@ -280,8 +280,9 @@ Transcript                            ╭─────────────
 task inventory is supported. It is not a header button, a popover, or a
 collapsible section. Show an empty state when there are no recent results.
 On narrow screens, the details surface is available as a single sheet; the
-sections remain inline within it. Selecting a settled task shows its details
-in the same surface, and Back returns to the section list.
+sections remain inline within it. Both surfaces contain shortcut rows only.
+Selecting a settled task opens an independent dialog with a scrollable body.
+Closing it returns to the same shortcuts without replacing their contents.
 
 **Branches** is a separate section above history when the Session has a visible
 child branch. Show the root and non-archived child branches as compact shortcut

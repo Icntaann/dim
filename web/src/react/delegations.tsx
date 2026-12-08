@@ -205,7 +205,8 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
     return <ul>{group.map((task) => {
       const Icon = "prompt" in task ? Bot : Terminal
       return <li key={`${"prompt" in task}:${task.branchId}:${task.id}`}>
-        <button className="rw-delegation-row" type="button" onClick={() => setPanel({ area, task })}>
+        <button className="rw-delegation-row" type="button" aria-haspopup={area === "history" ? "dialog" : undefined}
+          onClick={() => setPanel({ area, task })}>
           <Icon size={15} aria-hidden="true" /><span title={area === "history" ? task.title || text.task : undefined}>{task.title || text.task}{task.line && <small>{task.line}</small>}</span>
           <small data-live={isLive(task) || undefined}>{text[task.state]}</small><ChevronRight size={14} aria-hidden="true" />
         </button>
@@ -213,10 +214,8 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
     })}</ul>
   }
 
-  function taskDetails(current: Task, back: () => void) {
+  function taskDetails(current: Task) {
     return <>
-      <Button autoFocus size="sm" variant="tertiary" onPress={back}><ArrowLeft size={14} aria-hidden="true" /> {text.back}</Button>
-      <h3>{current.title || text.task}</h3>
       <p className="rw-muted">{[current.line, "agentId" in current ? current.agentId : undefined, text[current.state]].filter(Boolean).join(" · ")}</p>
       {"prompt" in current && current.prompt && <p className="rw-delegation-text">{current.prompt}</p>}
       {"reason" in current && current.reason && <p className="rw-error">{current.reason}</p>}
@@ -238,22 +237,33 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
         <span className="rw-queue-count">{count}</span><span className="rw-dock-chip-caret" aria-hidden="true"><ChevronDown size={13} /></span>
       </Button>}>
       {open && <section className="rw-delegation-list">
-        {current ? taskDetails(current, () => setPanel({ area })) : <><h2>{text[area]}</h2>{body}</>}
+        {current ? <>
+          <Button autoFocus size="sm" variant="tertiary" onPress={() => setPanel({ area })}><ArrowLeft size={14} aria-hidden="true" /> {text.back}</Button>
+          <h3>{current.title || text.task}</h3>
+          {taskDetails(current)}
+        </> : <><h2>{text[area]}</h2>{body}</>}
       </section>}
     </DelegationPanel>
   }
 
   const historyTask = activeArea === "history" ? current : undefined
-  const closeHistoryTask = () => setPanel((previous) => historyTask ? undefined : previous)
   return {
     history: active && (subagents || background) ? <section className="rw-details-section" aria-labelledby={historyHeading}>
       <h2 id={historyHeading}>{text.history}</h2>
-      {historyTask ? <div className="rw-delegation-list">{taskDetails(historyTask, closeHistoryTask)}</div>
-        : recent.length ? taskList(recent, "history")
-          : loading ? <p role="status">{text.loading}</p> : <p className="rw-muted">{text.empty}</p>}
+      {recent.length ? taskList(recent, "history")
+        : loading ? <p role="status">{text.loading}</p> : <p className="rw-muted">{text.empty}</p>}
     </section> : undefined,
-    historyTask,
-    closeHistoryTask,
+    historyDialog: active && historyTask && <Modal isOpen onOpenChange={(open) => { if (!open) setPanel(undefined) }}>
+      <Modal.Backdrop>
+        <Modal.Container placement="center" scroll="inside" size="lg">
+          <Modal.Dialog className="rw-history-task-dialog">
+            <Modal.CloseTrigger aria-label={text.close} />
+            <Modal.Header><Modal.Heading>{historyTask.title || text.task}</Modal.Heading></Modal.Header>
+            <Modal.Body>{taskDetails(historyTask)}</Modal.Body>
+          </Modal.Dialog>
+        </Modal.Container>
+      </Modal.Backdrop>
+    </Modal>,
     chips: active && (liveAgents.length > 0 || liveCommands.length > 0 || reminders && jobs.length > 0) ? <>
       {liveAgents.length > 0 && render("subagents", taskList(liveAgents, "subagents"), liveAgents.length)}
       {liveCommands.length > 0 && render("background", taskList(liveCommands, "background"), liveCommands.length)}

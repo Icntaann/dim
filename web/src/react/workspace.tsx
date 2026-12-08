@@ -619,7 +619,6 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   const sessionPane = useRef<HTMLDivElement>(null)
   const [sheet, setSheet] = useState(false)
   const [compactDetails, setCompactDetails] = useState(false)
-  const historySelected = delegations.historyTask !== undefined
   useEffect(() => {
     const pane = sessionPane.current!
     if (typeof ResizeObserver === "undefined") return
@@ -633,11 +632,7 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   }, [])
   useEffect(() => {
     if (!active || !compactDetails) setSheet(false)
-    if (active && historySelected) {
-      ui.closeDetail()
-      if (compactDetails) setSheet(true)
-    }
-  }, [active, historySelected, compactDetails])
+  }, [active, compactDetails])
 
   const visibleLines = view?.lines.filter(({ id: branchId }) => branchId === ROOT_BRANCH_ID || !hiddenBranches.some((entry) =>
     entry.sessionId === id && entry.branchId === branchId)) ?? []
@@ -646,7 +641,7 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   const showDetails = hasDetails && !showExtension
   const detailsLabel = text("Session details", "会话详情")
   const details = <>
-    {hasBranches && !historySelected && <section className="rw-details-section" aria-labelledby={branchHeading}>
+    {hasBranches && <section className="rw-details-section" aria-labelledby={branchHeading}>
       <h2 id={branchHeading}>{text("Branches", "分支")}</h2>
       <ul>{visibleLines.map((line) => <li key={line.id}>
         <button type="button" className="rw-branch-shortcut" aria-current={line.id === center ? "page" : undefined}
@@ -684,16 +679,12 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
                 </span>}
                 {hasExtensions && <ExtensionMenu sessionId={id} directory={directory} directoryError={directoryError} connected={connected} active={active} trigger={extensionTrigger}
                   select={(value) => {
-                    delegations.closeHistoryTask()
                     ui.extension = value
                     ui.detailSessionId = id
                     ui.detailOpen = true
                     ui.detailFocused = true
                   }} />}
-                {compactDetails && showDetails && <Modal isOpen={active && sheet} onOpenChange={(next) => {
-                  setSheet(next)
-                  if (!next) delegations.closeHistoryTask()
-                }}>
+                {compactDetails && showDetails && <Modal isOpen={active && sheet} onOpenChange={setSheet}>
                   <Button size="sm" variant="tertiary" isIconOnly aria-label={detailsLabel}><PanelRight size={16} aria-hidden="true" /></Button>
                   <Modal.Backdrop>
                     <Modal.Container placement="bottom">
@@ -727,6 +718,7 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
               </div>)}
             </div>
           </div>
+          {delegations.historyDialog}
           {showExtension && <aside className="rw-workspace-extension" aria-label="Session extension">
             <ExtensionPanel sessionId={id} branchId={center}
               extension={extension} panel={panel} connected={connected} close={() => {
