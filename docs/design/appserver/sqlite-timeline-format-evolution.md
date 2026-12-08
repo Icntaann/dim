@@ -29,7 +29,7 @@ Issue: [#2403](https://github.com/arcships/dim/issues/2403)、[#2402](https://gi
 
 | 类别 | v53 实测问题 | 现行 v58 代码中的结构成因 |
 | --- | --- | --- |
-| JSON 表达式索引 | 事件索引约 517 MiB；回放去表达式索引降 WAL 2.7 MB/s | `SqliteStorage::SCHEMA` 共定义 **9 个**求值 `json_extract`/`json_type` 的索引：`timeline_events_branch_interrupts`（`sqlite.rs:210`）、`timeline_events_requests`（`:214`）、`timeline_events_inputs`（`:218`）、`timeline_events_users`（`:222`）、`timeline_input_submissions`（`:226`）、`timeline_events_turns`（`:230`）、`timeline_events_scopes`（`:234`）、`timeline_events_source_positions`（`:238`）、`timeline_tool_use_starts`（`:250`）；其中 8 个有活跃读者，1 个（`timeline_tool_use_starts`）无活跃读者（详见 §4.1） |
+| JSON 表达式索引 | 事件索引约 517 MiB；回放去表达式索引降 WAL 2.7 MB/s | v61 前 `SqliteStorage::SCHEMA` 共定义 **9 个**求值 `json_extract`/`json_type` 的索引：`timeline_events_branch_interrupts`（`sqlite.rs:210`）、`timeline_events_requests`（`:214`）、`timeline_events_inputs`（`:218`）、`timeline_events_users`（`:222`）、`timeline_input_submissions`（`:226`）、`timeline_events_turns`（`:230`）、`timeline_events_scopes`（`:234`）、`timeline_events_source_positions`（`:238`）、`timeline_tool_use_starts`（`:250`）；其中 8 个有活跃读者，1 个（`timeline_tool_use_starts`）无活跃读者（详见 §4.1）。v61 已退役 `timeline_tool_use_starts`，现行 `SCHEMA` 保留其余 8 个 |
 | 文本标识重复 | 标识符文本合计约 1,114 MiB（占全库 32%） | 36 B 文本 UUID（`event_id`）与 64 B 十六进制内容哈希（`timeline_content.hash`）在表和索引中重复 |
 | 顶层大对象重复 | `capabilitySnapshot` 占 78 MB（全库不同内容约 4 KB）；v58 新增 `response_output` 可同时出现在 `step/model-content` 与助手消息节点 | 目前仅对请求消息链表、`tools`、`system` 与大数组元素做内容寻址 |
 | 边界读解析 `body` | `batch_end_at` 须解析物理行 JSON；`latest_snapshot` 须解析 `$.record.event.id/sequence` | `batch_end` 未独立成列；检查点锚点查询同时读列与 `body` JSON |
