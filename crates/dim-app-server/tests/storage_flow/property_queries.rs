@@ -4097,7 +4097,9 @@ async fn unicode_candidate_counts(
         panic!("candidate count")
     };
     let statistics = store.take_query_statistics();
-    let dim_agent_runtime::QueryOutput::Count { count: memory_count } = memory
+    let dim_agent_runtime::QueryOutput::Count {
+        count: memory_count,
+    } = memory
         .query(&scope(through), &query, None)
         .await
         .unwrap()
@@ -4267,10 +4269,8 @@ async fn unicode_candidate_slicing_counts_characters_not_bytes() {
             Box::new(|result| result.unwrap()),
         )
         .unwrap();
-    for (terms, expected) in [
-        (vec!["𠀀𠀀𠀀".to_owned()], 1),
-        (vec!["𠀀𠀀".to_owned()], 3),
-    ] {
+    for (terms, expected) in [(vec!["𠀀𠀀𠀀".to_owned()], 1), (vec!["𠀀𠀀".to_owned()], 3)]
+    {
         let (count, memory_count, statistics) =
             unicode_candidate_counts(&store, &memory, 3, &terms).await;
         assert_eq!(count, expected, "terms={terms:?}");

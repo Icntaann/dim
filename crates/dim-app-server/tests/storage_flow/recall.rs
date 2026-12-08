@@ -284,9 +284,7 @@ async fn recall_selects_a_caseless_unicode_candidate_and_uses_the_index() {
             let at = history
                 .iter()
                 .rposition(|event| matches!(event.kind, EventKind::ToolResult(_)))
-                .unwrap_or_else(|| {
-                    panic!("Recall returned no tool result for {arguments}")
-                });
+                .unwrap_or_else(|| panic!("Recall returned no tool result for {arguments}"));
             let EventKind::ToolResult(data) = &history[at].kind else {
                 unreachable!()
             };
@@ -303,13 +301,13 @@ async fn recall_selects_a_caseless_unicode_candidate_and_uses_the_index() {
                 Narrative::new(&history[..at]).answer(calling, arguments.as_object().unwrap());
             assert_eq!(actual.content, expected.content, "{arguments}");
             let uses_index = statistics.iter().any(|statement| {
-                statement
-                    .plan
-                    .iter()
-                    .any(|line| line.contains("timeline_text_fts") && line.contains("VIRTUAL TABLE INDEX"))
+                statement.plan.iter().any(|line| {
+                    line.contains("timeline_text_fts") && line.contains("VIRTUAL TABLE INDEX")
+                })
             });
             assert_eq!(
-                uses_index, indexed,
+                uses_index,
+                indexed,
                 "Recall {arguments} must {} the trigram index: {statistics:?}",
                 if indexed { "use" } else { "skip" }
             );

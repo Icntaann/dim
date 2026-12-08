@@ -141,8 +141,7 @@ pub fn text_candidate_terms(terms: &[String]) -> Vec<String> {
                         byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'=')
                     })
             } else {
-                (3..=200).contains(&term.chars().count())
-                    && term.chars().all(caseless_letter)
+                (3..=200).contains(&term.chars().count()) && term.chars().all(caseless_letter)
             }
         })
         .collect()
