@@ -9162,10 +9162,10 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
     upgrades_in_place_once(&database, connection, 41).await;
     let connection = Connection::open(&database.0).unwrap();
     for (name, sql) in &referencing {
-        let expected = if name == "session_worktrees" {
-            SESSION_WORKTREES_V55
-        } else {
-            sql.as_str()
+        let expected = match name.as_str() {
+            "session_worktrees" => SESSION_WORKTREES_V55,
+            "timeline_content" => TIMELINE_CONTENT_V62,
+            _ => sql.as_str(),
         };
         assert_eq!(
             connection

@@ -250,6 +250,12 @@ async fn catalog_projection_preserves_the_preview_window_and_commits_atomically(
     }
     old.execute("INSERT INTO agent_store_format VALUES (21)", [])
         .unwrap();
+    // The copy below writes the four pre-v62 columns, so a body stored
+    // compressed is decoded back to text first.
+    {
+        let source = Connection::open(&database.0).unwrap();
+        super::content_encoding::without_content_encoding(&source);
+    }
     old.execute_batch(&format!(
         "ATTACH DATABASE '{}' AS source",
         database.0.display()
@@ -272,6 +278,7 @@ async fn catalog_projection_preserves_the_preview_window_and_commits_atomically(
             "timeline_events" => {
                 "session_id, branch_id, sequence, last_sequence, kind, body, event_id"
             }
+            "timeline_content" => "session_id, hash, kind, body",
             _ => "*",
         };
         old.execute_batch(&format!(
