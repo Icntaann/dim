@@ -130,7 +130,7 @@ Session 数据面 `permissionRules`（Rust：`PermissionRules`）。App Server �
 操作，返回 `Result<PermissionRulesReply, PermissionRulesError>`。Rust 调用方与跨语言插件调用
 同一个操作；`HostError::Failed`/`Cancelled` 映射为 `PermissionRulesError::Failed`/`Cancelled`
 （wire 码 `failed`/`cancelled`）。仅能力宿主通过 `AgentBuilder::session_value` 提供
-`PermissionRules::empty()`，产品的 `PermissionRules` Session 部件通过 `ctx.provide_as::<PermissionRules>`
+`PermissionRules::empty()`，产品的 `PermissionRules` Session 部件在共享 Session 实例键上通过 `ctx.provide_at`
 提供同一个数据面；都不新增读取或缓存。
 
 在 `dim-agent-types::permission` 中，紧挨 `PermissionPolicy`（一个类型，端口和 App Server 文档共用）：

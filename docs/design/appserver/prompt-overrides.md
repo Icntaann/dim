@@ -19,15 +19,16 @@ capability read a second source.
 ## 1. Summary
 
 The App Server registers one Settings source, `prompts` (user scope only), with three independent
-optional strings: `base`, `summary` and `skills`. It provides three optional host ports, one per
-owning capability. Each Session part reads its own port while it applies and keeps the text it
-adopted. Precedence is:
+optional strings: `base`, `summary` and `skills`. It provides one optional process data face,
+`promptSettings`, with one method per owning capability (`base`, `summary`, `skills`). Each
+Session part calls its corresponding method while it applies and keeps the text it adopted.
+Precedence is:
 
 ```text
 factory configuration (a candidate assembly) > user setting > built-in text
 ```
 
-A missing field, a missing port or a read failure keeps the built-in text. A change applies to a
+A missing field, an absent service or a read failure keeps the built-in text. A change applies to a
 new Session. A restored Session keeps the `base` and `skills` System entries it persisted; the
 summary strategy reads its setting when the restored Session's part applies, so a changed
 summary prompt applies to that Session's next compaction. A loaded Session keeps the text it
@@ -190,16 +191,16 @@ Rules: [design rules](../../architecture/rust-agent/principles.md) §1 and §4, 
 
 | Rule | How this design complies |
 | --- | --- |
-| §1 Plugins and capabilities bounded | Each text stays in its owner; the App Server owns only the Settings document and the ports |
-| §4 rule 4 No business meaning in core | No core type gains a prompt text; the ports are capability-level contracts |
+| §1 Plugins and capabilities bounded | Each text stays in its owner; the App Server owns only the Settings document and the `promptSettings` face |
+| §4 rule 4 No business meaning in core | No core type gains a prompt text; the `promptSettings` data face is a capability-level contract |
 | §4 rule 6 Context from consumed events | The text reaches the model through the existing adopted prompt sources; no new context path |
 | §4 rule 7 Public events and services | No new event, client method or Timeline fact; the existing Settings methods and the optional `promptSettings` process service are used |
 | §4 rule 8 Infrastructure unchanged | No change to Timeline, Dispatcher, rutis or the assembly mechanism |
-| ADR 002 D1 Scope | The document and ports live at the process scope where the shared configuration is; the texts live in their Session parts |
+| ADR 002 D1 Scope | The document and the `promptSettings` service live at the process scope where the shared configuration is; the texts live in their Session parts |
 | ADR 002 D4 Configuration | Business configuration stays with its owner; the document is the App Server's source, as `execution` and `prompt-suggestion` are |
 | ADR 007 D5 Owner registration | A dedicated App Server row registers the source; Settings and the assembly declare none |
 | ADR 008 D2 No delivery status | This document states the design; the issue tracks delivery |
-| ADR 008 D3 Own scope only | The owner documents state their own port; this page states the product setting and the client entry |
+| ADR 008 D3 Own scope only | The owner documents state how each capability consumes its `promptSettings` method; this page states the product setting and the client entry |
 
 ## 7. Binding appendix
 

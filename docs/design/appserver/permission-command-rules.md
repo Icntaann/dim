@@ -174,7 +174,7 @@ operation and returns `Result<PermissionRulesReply, PermissionRulesError>`. Both
 foreign plugins invoke the same operation; `HostError::Failed`/`Cancelled` map to
 `PermissionRulesError::Failed`/`Cancelled` (`failed`/`cancelled`). Capability-only hosts bind
 `PermissionRules::empty()` with `AgentBuilder::session_value`; the product's `PermissionRules`
-Session part provides `PermissionRules` via `ctx.provide_as::<PermissionRules>`. Neither path adds
+Session part provides `PermissionRules` at its shared Session instance key via `ctx.provide_at`. Neither path adds
 a Settings read or caches rules.
 
 Bindings per profile (exactly one each):
