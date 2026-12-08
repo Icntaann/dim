@@ -291,17 +291,8 @@ pub(super) fn row(
     branch: &str,
     physical: u64,
     body: &str,
-    encoded: bool,
 ) -> Result<()> {
-    row_through(
-        connection,
-        session,
-        branch,
-        physical,
-        body,
-        u64::MAX,
-        encoded,
-    )
+    row_through(connection, session, branch, physical, body, u64::MAX)
 }
 
 pub(super) fn row_through(
@@ -311,7 +302,6 @@ pub(super) fn row_through(
     physical: u64,
     body: &str,
     through: u64,
-    encoded: bool,
 ) -> Result<()> {
     let row: super::timeline::Row = serde_json::from_str(body).map_err(error)?;
     match row {
@@ -328,11 +318,7 @@ pub(super) fn row_through(
             if (record.changes.is_some() || record.response_output.is_some())
                 && indexed(&kind, "data")
             {
-                let mut reader = if encoded {
-                    super::codec::Reader::new(0)
-                } else {
-                    super::codec::Reader::before_v62(0)
-                };
+                let mut reader = super::codec::Reader::new(0);
                 loop {
                     match reader.property(connection, session, &record, "data")? {
                         Some(dim_agent_runtime::QueryValue::Value { value }) => {
@@ -381,7 +367,6 @@ pub(super) fn rewrite_event(
     session: &str,
     branch: &str,
     physical: u64,
-    encoded: bool,
 ) -> Result<bool> {
     let body: Option<String> = connection
         .prepare_cached(
@@ -399,7 +384,7 @@ pub(super) fn rewrite_event(
         .map_err(error)?
         .execute(params![session, branch, physical as i64])
         .map_err(error)?;
-    row(connection, session, branch, physical, &body, encoded)?;
+    row(connection, session, branch, physical, &body)?;
     connection
         .prepare_cached(
             "SELECT count(*) FROM timeline_text WHERE session_id=?1 AND branch_id=?2 AND physical_sequence=?3",
@@ -412,7 +397,7 @@ pub(super) fn rewrite_event(
         .map_err(error)
 }
 
-pub(super) fn backfill(connection: &Connection, encoded: bool) -> Result<()> {
+pub(super) fn backfill(connection: &Connection) -> Result<()> {
     let mut statement=connection.prepare("SELECT session_id,branch_id,sequence,body FROM timeline_events ORDER BY session_id,branch_id,sequence").map_err(error)?;
     let mut rows = statement.query([]).map_err(error)?;
     while let Some(item) = rows.next().map_err(error)? {
@@ -422,7 +407,6 @@ pub(super) fn backfill(connection: &Connection, encoded: bool) -> Result<()> {
             &item.get::<_, String>(1).map_err(error)?,
             super::timeline::read_sequence(item, 2).map_err(error)?,
             &item.get::<_, String>(3).map_err(error)?,
-            encoded,
         )?;
     }
     Ok(())
@@ -440,7 +424,6 @@ pub fn initialize_session_text_index(connection: &Connection, session: &str) -> 
             &item.get::<_, String>(0).map_err(error)?,
             super::timeline::read_sequence(item, 1).map_err(error)?,
             &item.get::<_, String>(2).map_err(error)?,
-            true,
         )?;
     }
     Ok(())

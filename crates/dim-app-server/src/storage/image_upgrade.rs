@@ -50,7 +50,7 @@ pub(super) fn upgrade(
     };
     let mut changed = Changed::default();
     let mut cursor = 0i64;
-    let mut reader = codec::Reader::before_v62(codec::CONTENT_BUDGET);
+    let mut reader = codec::Reader::default();
     loop {
         let row = connection.query_row(
             "SELECT e.rowid, e.session_id, e.branch_id, e.sequence, e.kind, e.body FROM timeline_events e JOIN agent_sessions s ON s.session_id=e.session_id WHERE e.rowid > ?1 ORDER BY e.rowid LIMIT 1",
@@ -177,7 +177,7 @@ pub(super) fn upgrade(
         .values()
         .any(|kind| super::timeline::output_row(kind))
     {
-        super::text::backfill(connection, false)?;
+        super::text::backfill(connection)?;
         return Ok(Converted::default());
     }
     if let Some(progress) = progress {
@@ -186,7 +186,7 @@ pub(super) fn upgrade(
     let mut indexed = 0;
     for (session, branch, sequence) in changed.rows.keys() {
         indexed += usize::from(super::text::rewrite_event(
-            connection, session, branch, *sequence, false,
+            connection, session, branch, *sequence,
         )?);
     }
     Ok(Converted { indexed })

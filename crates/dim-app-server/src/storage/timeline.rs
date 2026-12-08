@@ -4388,7 +4388,6 @@ fn copy_fork_rows(
                     read_sequence(row, 0).map_err(error)?,
                     &row.get::<_, String>(2).map_err(error)?,
                     at,
-                    true,
                 )?;
                 let kind: String = row.get(1).map_err(error)?;
                 if output_row(&kind) {

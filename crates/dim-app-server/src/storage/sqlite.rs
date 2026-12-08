@@ -1895,7 +1895,7 @@ impl SqliteStorage {
                         super::catalog::backfill(&connection)?;
                     }
                     if *from == 35 {
-                        super::text::backfill(&connection, false)?;
+                        super::text::backfill(&connection)?;
                     }
                     if *from == 40
                         && actual.iter().any(|(name, sql)| {
