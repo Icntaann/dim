@@ -480,8 +480,9 @@ impl Worker {
                 self.task_history[&branch_id].window.params_with_display(
                     &self.session_id,
                     &branch_id,
-                    self.client.offers("session.history.display.tail"),
-                    self.client.offers("session.history.display.transcript"),
+                    dim_client::window::DisplayMode::negotiate(|feature| {
+                        self.client.offers(feature)
+                    }),
                 ),
             )
         };
@@ -3416,5 +3417,85 @@ mod tests {
             LineState::Waiting,
             "the source's line is still open"
         );
+    }
+
+    #[tokio::test]
+    async fn entries_mode_negotiates_on_all_five_features_and_falls_back_to_transcript() {
+        const ENTRIES_FEATURES: [&str; 9] = [
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.history.display",
+            "session.history.detail",
+            "session.history.display.tail",
+            "session.history.display.transcript",
+            "session.history.display.entries",
+        ];
+        async fn wait_sent(
+            sent: &std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+            index: usize,
+        ) -> serde_json::Value {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Some(value) = sent.lock().unwrap().get(index).cloned() {
+                    return value;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for sent request #{index}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        let (mut worker, _receiver, sent) =
+            crate::session_host::test_worker(&ENTRIES_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.discover_branch("main");
+        worker.poll_task_history().await.unwrap();
+        let initial = wait_sent(&sent, 0).await;
+        assert_eq!(initial["method"], "session.history.display");
+        assert_eq!(initial["params"]["tail"], true);
+        assert_eq!(initial["params"]["transcript"], true);
+        assert_eq!(
+            initial["params"]["entries"],
+            dim_client::window::INITIAL_ENTRIES
+        );
+        assert_eq!(
+            initial["params"]["limit"],
+            dim_client::window::INITIAL_ENTRIES_LIMIT
+        );
+        answer(&mut worker, transcript_page(asked_page(10, 1), 10, false)).await;
+        worker.task_history_queue.clear();
+        worker.task_history.get_mut("main").unwrap().done = true;
+
+        worker.earlier("main", false);
+        worker.poll_task_history().await.unwrap();
+        let earlier = wait_sent(&sent, 1).await;
+        assert_eq!(earlier["method"], "session.history.display");
+        assert_eq!(earlier["params"]["tail"], true);
+        assert_eq!(earlier["params"]["transcript"], true);
+        assert_eq!(
+            earlier["params"]["entries"],
+            dim_client::window::EARLIER_ENTRIES
+        );
+        assert_eq!(
+            earlier["params"]["limit"],
+            dim_client::window::EARLIER_ENTRIES_LIMIT
+        );
+        assert_eq!(earlier["params"]["before"], 10);
+
+        let (mut fallback, _receiver, sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        fallback.session_id = "s1".into();
+        fallback.discover_branch("main");
+        fallback.poll_task_history().await.unwrap();
+        let initial = wait_sent(&sent, 0).await;
+        assert_eq!(initial["method"], "session.history.display");
+        assert_eq!(initial["params"]["tail"], true);
+        assert_eq!(initial["params"]["transcript"], true);
+        assert!(initial["params"].get("entries").is_none());
+        assert_eq!(initial["params"]["limit"], 32);
     }
 }
