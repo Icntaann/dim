@@ -245,8 +245,6 @@ async fn capability_snapshot_and_response_output_dedup_round_trip_and_query() {
     store.close().await.unwrap();
     db.close().await.unwrap();
 
-    // Reopen so the writer memo is cold and `matches_list` validates v60 refs
-    // (`capability_snapshot` + `Node.response_output`) from SQLite.
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
     let seq6 = record(6, call_kind(second_request.clone()));
@@ -519,8 +517,6 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
     store.close().await.unwrap();
     db.close().await.unwrap();
 
-    // Insert one unreachable row of each reclaimable kind plus one unreachable
-    // `array-element` row (which sits outside `CANDIDATE_KINDS`).
     let connection = Connection::open(&database.0).unwrap();
     let unreachable_reclaimable = [
         (
@@ -580,8 +576,6 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
     assert_eq!(dead_array_present, 1);
     drop(connection);
 
-    // Fork `src` -> `fork`, verify FTS on `fork`, then delete `src` and verify
-    // `fork` reads back and exports cleanly without `src`.
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
     store.fork_session("src", "fork", 3, &config).await.unwrap();
@@ -654,8 +648,6 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
 
     assert_eq!(vacuum_store(database.0.clone()).unwrap().reclaimed.rows, 0);
 
-    // Tampering or deleting reachable `capability-snapshot`, `response-output`,
-    // or `array-element` rows must be refused by both `read` and `vacuum_store`.
     for kind in ["capability-snapshot", "response-output", "array-element"] {
         let connection = Connection::open(&database.0).unwrap();
         let (hash, saved_body, saved_refs, saved_encoding): (
@@ -731,13 +723,6 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         drop(connection);
     }
 
-    // Validly hashed targets of the wrong kind must be refused by both `read`
-    // and `vacuum_store` without deleting any content row (including the
-    // original unreferenced target). Covers:
-    // 1. Shared wrong-kind target (`refs.capability_snapshot` -> live `response-output`)
-    // 2. Unshared wrong-kind target (`refs.capability_snapshot` -> unused valid `response-output`)
-    // 3. Child-edge wrong-kind target (`Node.response_output` -> valid `capability-snapshot`)
-    // 4. Array-locator wrong-kind target (`timeline_array_elements.content_ref` -> unused valid `response-output`)
     {
         let connection = Connection::open(&database.0).unwrap();
         let unshared_resp_body = r#"{"modelId":"wrong-kind","endpoint":"e","items":[]}"#;
@@ -817,8 +802,6 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
             )
             .unwrap();
 
-        // Node child-edge wrong kind: re-hashed valid `node` whose `$.response_output`
-        // points to `cap_hash` (`capability-snapshot`).
         let bad_node_body = serde_json::to_string(&json!({
             "parent": Value::Null,
             "message": {"role": "assistant", "content": "bad edge"},
@@ -871,7 +854,6 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
             )
             .unwrap();
 
-        // Array-locator wrong kind: point element 0's `content_ref` to `unshared_resp_hash`.
         let orig_elem_ref: String = connection
             .query_row(
                 "SELECT lower(hex(content_ref)) FROM timeline_array_elements WHERE session_id='fork' AND element_index=0",
@@ -918,7 +900,6 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
             .unwrap();
         drop(connection);
 
-        // Restoring original references leaves the store healthy and readable.
         assert_eq!(vacuum_store(database.0.clone()).unwrap().reclaimed.rows, 0);
         let db = SqliteStorage::open(database.0.clone()).unwrap();
         let store = SqliteTimelineStore::new(db.clone());
@@ -930,8 +911,6 @@ async fn unified_reachability_vacuum_fork_delete_and_corruption_refusal() {
         db.close().await.unwrap();
     }
 
-    // Dual-present corruption (both reference and inline field) must be refused
-    // by both `read` and `query`.
     for (sequence, sql) in [
         (
             1i64,
@@ -1076,8 +1055,6 @@ async fn column_header_latest_snapshot_hits_checkpoint_without_reading_anchor_bo
     store.close().await.unwrap();
     db.close().await.unwrap();
 
-    // Strip `id` and `sequence` from the anchor's JSON body: `latest_snapshot`
-    // must still match strictly from header columns without parsing `e.body`.
     let connection = Connection::open(&database.0).unwrap();
     let anchor_body: String = connection
         .query_row(
@@ -1107,8 +1084,6 @@ async fn column_header_latest_snapshot_hits_checkpoint_without_reading_anchor_bo
     store.close().await.unwrap();
     db.close().await.unwrap();
 
-    // Restore seq 5's body and corrupt seq 1 (before resume=4): `context` must
-    // hit the saved checkpoint at seq 4 instead of silently replaying seq 1.
     let connection = Connection::open(&database.0).unwrap();
     connection
         .execute(
@@ -1196,9 +1171,6 @@ async fn a_format_59_store_with_inline_capability_snapshot_and_response_output_u
     store.close().await.unwrap();
     db.close().await.unwrap();
 
-    // Rewrite stored rows into exact v59 encoding: inline `capabilitySnapshot`
-    // in `event.data.request`, inline `response_output` in `step/model-content`,
-    // and inline `Message.response_output` inside `Node.message`, with marker 59.
     let connection = Connection::open(&database.0).unwrap();
     downgrade_v62_to_v60(&connection);
     connection
@@ -1231,7 +1203,6 @@ async fn a_format_59_store_with_inline_capability_snapshot_and_response_output_u
         )
         .unwrap();
 
-    // Rebuild v59 nodes with inline `Message.response_output` and remove v60 content rows.
     connection
         .execute(
             "DELETE FROM timeline_content WHERE session_id='v59' AND kind IN ('node','capability-snapshot','response-output')",
@@ -1319,7 +1290,6 @@ async fn a_format_59_store_with_inline_capability_snapshot_and_response_output_u
     }
     drop(connection);
 
-    // Legacy v59 inline rows must decode and query identically.
     let read_legacy = store_records(store.as_ref(), &key("v59", "main"), 1..=2)
         .await
         .unwrap();
@@ -1362,9 +1332,6 @@ async fn a_format_59_store_with_inline_capability_snapshot_and_response_output_u
         }
     );
 
-    // Appending a new v60 request extending the legacy v59 prefix reuses the
-    // legacy v59 prefix node and externalizes its own capability_snapshot and
-    // new large response_output.
     let extended_output = response_output("deepseek-reasoner", 1500, "new-v60-output");
     let extended_request = sample_request(
         "deepseek-reasoner",

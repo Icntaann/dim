@@ -63,7 +63,6 @@ struct Code {
     delegation_code: String,
 }
 
-/// Serves the local sharing process a login snapshot or a single-use host delegation.
 pub fn run(
     home: Option<OsString>,
     account_build: bool,

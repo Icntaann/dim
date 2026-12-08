@@ -1,8 +1,3 @@
-//! The `sessions` process service, see
-//! `docs/design/appserver/sessions-service.md`: named, data-only access to
-//! Sessions for process plugins in any language. The typed methods live on
-//! [`AgentIndex`]; Agents' directory part, which never reloads, serves them by
-//! name and looks up the index on each call.
 use super::{AgentHost, AgentIndex, Session};
 use crate::protocol::{Empty, PROTOCOL_VERSION, SessionId, SessionOrigin, session_cwd};
 use dim_agent_capabilities::{
@@ -26,22 +21,18 @@ use std::{
     },
 };
 
-/// A call by id to a data face of a Session, or of one of its lines.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CallRequest {
     pub session_id: String,
-    /// The line whose faces this call reaches; absent: the Session's own.
     #[serde(default)]
     pub line_id: Option<String>,
     pub service: String,
     pub method: String,
-    /// The method's arguments, in order.
     #[serde(default)]
     pub args: Vec<serde_json::Value>,
 }
 
-/// A branch of a Session.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRef {
@@ -49,11 +40,9 @@ pub struct SessionRef {
     pub branch_id: String,
 }
 
-/// Read-only policy access through the stable Agents directory.
 pub struct SessionPermissions(pub(crate) Ctx);
 #[rutis::service]
 impl SessionPermissions {
-    /// Reads the branch's dispatched policy while holding its Session lease.
     pub async fn permission(
         &self,
         request: SessionRef,
@@ -74,7 +63,6 @@ impl SessionPermissions {
             .await
     }
 
-    /// Reads the current host bound without creating or choosing a Session.
     pub async fn permission_defaults(
         &self,
         _request: Empty,
@@ -92,14 +80,11 @@ impl SessionPermissions {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LaunchRequest {
-    /// Stable caller key for a retryable launch; absent: create every time.
     #[serde(default)]
     pub launch_id: Option<String>,
-    /// Agent id; absent: the default Agent.
     #[serde(default)]
     pub agent: Option<String>,
     pub cwd: String,
-    /// Replaces the Agent profile's model.
     #[serde(default)]
     pub model: Option<ModelId>,
     #[serde(
@@ -108,33 +93,18 @@ pub struct LaunchRequest {
         deserialize_with = "dim_agent_types::optional_non_null"
     )]
     pub reasoning_effort: Option<String>,
-    /// The effective policy: the request capped by the bound; absent: the
-    /// starter's policy, or read-only without a starter. The bound without a
-    /// starter is the host's Session defaults.
     #[serde(default)]
     pub policy: Option<PermissionPolicy>,
-    /// The branch whose current policy bounds the launch; absent: the host's
-    /// Session defaults.
     #[serde(default)]
     pub starter: Option<SessionRef>,
-    /// The class of work the launch runs; absent: the caller's own work, which
-    /// makes the Session `internal`.
     #[serde(default)]
     pub origin: Option<LaunchOrigin>,
-    /// The title the caller knows for the Session before its first input
-    /// (#1421). Agents only checks that it is a string; SessionTitle applies
-    /// its text rules and writes it as the first manual title.
     #[serde(default)]
     pub title: Option<String>,
-    /// The tools the Session declares, in this order; absent: every tool
     #[serde(default)]
     pub tools: Option<Vec<String>>,
-    /// The Skills the Session offers; absent: every Skill available to its
-    /// cwd.
     #[serde(default)]
     pub skills: Option<Vec<String>>,
-    /// The workspace to create; requires the `sessions.launch.worktree` feature.
-    /// See [managed worktrees §3](https://github.com/arcships/dim/blob/main/docs/design/worktree-management.md#3-创建).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -142,7 +112,6 @@ pub struct LaunchRequest {
     )]
     pub worktree: Option<crate::protocol::CreateWorktree>,
 }
-/// The selection inputs accepted by the read-only launch check.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LaunchModelRequest {
@@ -159,16 +128,12 @@ pub struct LaunchModelRequest {
     pub reasoning_effort: Option<String>,
 }
 
-/// The creation origins a `sessions.launch` caller may declare: work a saved
-/// configuration runs with no person present. A closed enum, so a caller
-/// names a purpose the App Server owns rather than a free-form visibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LaunchOrigin {
     Automation,
 }
 impl LaunchOrigin {
-    /// The stored origin this declared class names.
     pub const fn session_origin(self) -> SessionOrigin {
         match self {
             Self::Automation => SessionOrigin::Automation,
@@ -179,10 +144,7 @@ impl LaunchOrigin {
 #[serde(rename_all = "camelCase")]
 pub struct LaunchReply {
     pub session_id: String,
-    /// The effective policy the Session was created with.
     pub policy: PermissionPolicy,
-    /// The created workspace for `sessions.launch.worktree`; omitted if not requested.
-    /// See [managed worktrees §3](https://github.com/arcships/dim/blob/main/docs/design/worktree-management.md#3-创建).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<crate::worktrees::CreatedWorktreeReply>,
 }
@@ -265,8 +227,6 @@ struct LaunchFingerprint<'a> {
     starter: &'a Option<SessionRef>,
     origin: &'a Option<LaunchOrigin>,
     title: &'a Option<String>,
-    /// A launch stored before these fields existed omits both keys; an omitted
-    /// list must keep that fingerprint, while a present one changes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: &'a Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -292,7 +252,6 @@ fn launch_fingerprint(request: &LaunchRequest) -> Result<String, SessionsError> 
         .map_err(|error| SessionsError::rejected(format!("launchId fingerprint: {error}")))
 }
 
-/// Refuses a launch whose `field` list names one thing twice or names nothing.
 fn distinct_names(names: &Option<Vec<String>>, field: &str) -> Result<(), SessionsError> {
     let Some(names) = names else {
         return Ok(());
@@ -313,10 +272,6 @@ fn distinct_names(names: &Option<Vec<String>>, field: &str) -> Result<(), Sessio
     Ok(())
 }
 
-/// The requested tools the Session declares none of: a name no tool source
-/// offers is a mistyped mount list, not a tool the Session runs without.
-/// `None` when the Session's tools cannot be read, which leaves the mount list
-/// as the Session reads it.
 fn unknown_tools(
     session: &crate::agents::Session,
     tools: Option<&[String]>,
@@ -346,8 +301,6 @@ fn unix_millis() -> i64 {
         .unwrap_or(0)
 }
 
-/// One Session named by its id: `exists` (§6.9) and `defaultBranchId`
-/// (§6.10).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRequest {
@@ -358,7 +311,6 @@ pub struct SessionRequest {
 pub struct ExistsReply {
     pub exists: bool,
 }
-/// The line the Session's conversation is on (§6.10).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DefaultBranchReply {
@@ -370,54 +322,37 @@ pub struct DefaultBranchReply {
 pub struct HistoryRequest {
     pub session_id: String,
     pub branch_id: String,
-    /// Exclusive lower bound that ends a batch; absent: the branch start.
     #[serde(default)]
     pub after: Option<u64>,
-    /// At most the published head; absent: the head.
     #[serde(default)]
     pub through: Option<u64>,
-    /// A fixed-prefix read: `through` is the published head, which must
-    /// reach this sequence.
     #[serde(default)]
     pub at_least: Option<u64>,
-    /// Events per page before the page runs to the end of its batch;
-    /// 1 to 256, absent: 256.
     #[serde(default)]
     pub limit: Option<usize>,
 }
-/// The default and largest `history` page: paging bounds each reply that
-/// crosses the bridge (sessions service D11).
 const HISTORY_PAGE_LIMIT: usize = 256;
-/// The branch's own events in `(after, through]`, ending on a batch boundary.
 #[derive(Debug, Serialize)]
 pub struct HistoryPage {
     pub through: u64,
     pub events: Vec<Arc<AgentEvent>>,
 }
 
-/// A Session service failure; generated exports throw this serde value.
 #[derive(Debug, Clone, Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum SessionsError {
     #[error("{message}")]
     Rejected { message: String },
-    /// A routed call could not select its target. These are the same codes a
-    /// Session's own scope answers: `no_session`, `session_closing`,
-    /// `session_reloading` (retryable), `session_unavailable`, `no_line`,
-    /// `no_service`, `not_data_face`, `method_not_routable` and `wrong_scope`.
     #[error("{message}")]
     NoSession { message: String },
     #[error("{message}")]
     SessionClosing { message: String },
     #[error("{message}")]
     SessionReloading { message: String },
-    /// The Session exists but cannot load; `reason` says why.
     #[error("{message}")]
     SessionUnavailable { message: String, reason: String },
-    /// The line is not the Session's, or it is gone; `line` names it.
     #[error("{message}")]
     NoLine { message: String, line: String },
-    /// The target was selected but does not provide `service`.
     #[error("{message}")]
     NoService { message: String, service: String },
     #[error("{message}")]
@@ -434,16 +369,11 @@ pub enum SessionsError {
         service: String,
         group: String,
     },
-    /// The target owner's own failure, with the name and message it wrote and
-    /// whether the owner says it may be retried.
     #[error("{message}")]
     Routed {
         name: String,
-        /// The code the owner reported, when its error carries one.
         owner_code: Option<String>,
         message: String,
-        /// The owner's failure as data, when its error type carries a serde
-        /// value.
         data: Option<Box<serde_json::Value>>,
         retryable: bool,
     },
@@ -477,7 +407,6 @@ impl SessionsError {
             message: format!("{what} is reloading"),
         }
     }
-    /// The caller may retry, after lookup/history where a write may have committed.
     pub fn retryable(&self) -> bool {
         matches!(
             self,
@@ -508,8 +437,6 @@ impl From<AgentError> for SessionsError {
 }
 
 impl AgentIndex {
-    /// Ends a call with `reloading` when this index generation unloads; the
-    /// `sessions` service and its callers stay (§8.3).
     async fn until_unloaded<T>(
         &self,
         call: impl Future<Output = Result<T, SessionsError>>,
@@ -604,10 +531,6 @@ impl AgentIndex {
         .await
     }
 
-    /// Creates a non-interactive Session whose policy is the request capped
-    /// by the bound: the starter branch's current policy, or the host's
-    /// Session defaults without a starter. A request that names neither a
-    /// starter nor a policy is read-only.
     pub async fn launch(
         self: &Arc<Self>,
         request: LaunchRequest,
@@ -869,9 +792,6 @@ impl AgentIndex {
         })
     }
 
-    /// Keeps a created Session only when every tool its caller named is one
-    /// the Session declares: a name no tool source offers is a mistyped mount
-    /// list, so the Session is discarded instead of running without it.
     async fn admit_tools(
         &self,
         session: &Session,
@@ -958,12 +878,6 @@ impl AgentIndex {
         })
     }
 
-    /// Answers whether Session `id` still exists (§6.9): it has an owner or
-    /// SessionStore records, the facts `acquire` reads before it restores
-    /// anything. A read: it creates no slot, takes no lease, acquires
-    /// nothing, restores nothing and writes no event, so idle unload sees no
-    /// effect. `false` means the Session was deleted; a closed, restorable
-    /// Session is `true` because its rows remain.
     pub async fn exists(&self, request: SessionRequest) -> Result<ExistsReply, SessionsError> {
         self.until_unloaded(async {
             let id = &request.session_id;
@@ -992,10 +906,6 @@ impl AgentIndex {
         .await
     }
 
-    /// The line the Session's conversation is on (§6.10): the tree's current
-    /// default, read from the tree owner and not from history. Like every
-    /// method except `launch`, `delete` and `exists`, it acquires the Session,
-    /// so an idle-unloaded one is restored for the answer.
     pub async fn default_branch_id(
         &self,
         request: SessionRequest,
@@ -1010,9 +920,6 @@ impl AgentIndex {
         .await
     }
 
-    /// Pages the branch's own events through a fixed sequence. A caller pages
-    /// with `after` set to the last returned sequence until it reaches
-    /// `through`.
     pub async fn history(&self, request: HistoryRequest) -> Result<HistoryPage, SessionsError> {
         self.until_unloaded(async {
             let limit = request.limit.unwrap_or(HISTORY_PAGE_LIMIT);
@@ -1027,8 +934,6 @@ impl AgentIndex {
                 ));
             }
             self.acquire(&request.session_id).await?;
-            // An ended line is paged at its fixed head, from the archive the
-            // tree keeps for it ([#2227]).
             let head = match self.line(&request.session_id, &request.branch_id) {
                 Ok(line) => line.sequence(),
                 Err(error) => {
@@ -1071,9 +976,6 @@ impl AgentIndex {
     }
 }
 
-/// `sessions` by name for every language: each call decodes one request
-/// object, calls the current index and replies with one envelope,
-/// `{ok: true, value}` or `{ok: false, error: {code, message, retryable}}`.
 pub(crate) struct SessionsService(pub(crate) Ctx);
 impl HostDispatch for SessionsService {
     fn methods(&self) -> Option<serde_json::Value> {
@@ -1083,8 +985,6 @@ impl HostDispatch for SessionsService {
         }))
     }
     fn invoke(&self, method: &str, args: Value) -> Reply {
-        // A routed call from a runtime row is admitted only while that row
-        // lives (S2 §6.2).
         let row = (method == "call")
             .then(caller_row)
             .flatten()
@@ -1095,10 +995,6 @@ impl HostDispatch for SessionsService {
         let args = args.json();
         let operation = async move {
             match (index, args) {
-                // A routed call to a Session whose index is being replaced is
-                // transient: the caller retries the Session it knows (#2127).
-                // A read or a wait on a Session that stays loaded across the
-                // reload is served by the directory meanwhile (#2227).
                 (None, Ok(args)) if method == "call" => held_read(&directory, args).await,
                 (None, _) if method == "call" => Err(index_reloading()),
                 (None, _) => Err(SessionsError::reloading("the Agents index")),
@@ -1115,9 +1011,6 @@ impl HostDispatch for SessionsService {
     }
 }
 
-/// A routed call while the Agents index is being replaced: a read or a wait on
-/// a Session the directory still holds loaded runs there; anything else, or a
-/// Session that is not loaded, answers the transient `session_reloading`.
 async fn held_read(
     directory: &Option<Arc<crate::agents::AgentDirectory>>,
     args: serde_json::Value,
@@ -1136,17 +1029,12 @@ async fn held_read(
         .map(call_reply)
 }
 
-/// What a routed call answers while the Agents index is being replaced: the
-/// one transient answer, so a caller retries instead of treating the Session as
-/// gone.
 fn index_reloading() -> SessionsError {
     SessionsError::SessionReloading {
         message: "the Agents index is reloading".into(),
     }
 }
 
-/// The routing answer as this face reports it: its own kind for a target that
-/// could not be selected, and the owner's failure as the owner wrote it.
 fn routed_error(error: dim_agent_runtime::RouteError) -> SessionsError {
     use dim_agent_runtime::RouteError;
     let message = error.to_string();
@@ -1213,9 +1101,6 @@ fn reply(value: impl Serialize) -> Result<serde_json::Value, SessionsError> {
     Ok(serde_json::to_value(value).expect("sessions replies are JSON data"))
 }
 
-/// A routed call's success envelope. A method that answers nothing leaves
-/// `value` out: a caller reads absent as `undefined`, while `null` stays the
-/// owner's reply.
 fn call_reply(value: Option<serde_json::Value>) -> serde_json::Value {
     let mut reply = serde_json::Map::new();
     reply.insert("ok".into(), serde_json::Value::Bool(true));
@@ -1244,10 +1129,6 @@ async fn call(
         }
         "call" => {
             let request: CallRequest = request(args)?;
-            // Only the operations this PR migrated to InputQueue race the
-            // index generation: an admitted `timelineContext.idle` wait and
-            // the other routed reads belong to the Session and must finish
-            // across an Agents reload.
             let migrated = request.service == "inputQueue";
             let operation = async { index.call(request, row).await.map_err(routed_error) };
             let result = if migrated {

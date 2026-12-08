@@ -380,8 +380,6 @@ async fn large_prompt_arrays_seek_paired_elements_and_preserve_trace_search_and_
                     }
                 );
             } else {
-                // Fork starts at watermark 0 without rebuilding FTS; the tail pass
-                // returns a valid K1 superset that always includes the matching row.
                 assert!(
                     rows.iter().any(|row| row.values[0]
                         == QueryValue::Value {

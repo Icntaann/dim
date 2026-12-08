@@ -30,15 +30,9 @@ const PNG: &str =
 const REFERENCE: &str = "img:12c5f2d047c10416";
 const PROVIDER: &str = "176ea61e-7705-491f-b005-e2085d52b431";
 const GEMINI_PROVIDER: &str = "b5f2c4b6-31d6-4a9a-9f0b-7a3f0c1a2d64";
-/// A 1x1 GIF: a format Gemini does not take.
 const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
-/// A 1x1 WebP: a format only the compatible, Chat and Responses protocols take.
 const WEBP: &str = "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==";
-/// The two native xAI driver kinds. The built-in `xai` and `grok-build`
-/// providers route through the compatible protocol, so only a custom provider
-/// reaches these.
 const NATIVE_XAI: [&str; 2] = ["xai", "xai-responses"];
-/// The New API route whose model the reuse tests re-point.
 const ROUTED_PROVIDER: &str = "2b0f6f5c-6b8f-4a3e-9a02-5e5b1f9c7d31";
 
 fn image() -> ImageSource {
@@ -435,8 +429,6 @@ impl Fixture {
         let revision = self.rpc("modality.capabilities", json!({})).await["revision"].clone();
         self.rpc("modality.configure", json!({"expectedRevision":revision,"category":"image","operation":"understand","model":model.map(|id| json!({"providerId":provider,"modelId":id}))})).await;
     }
-    /// A custom provider of one native xAI driver kind, serving a vision
-    /// model on this fixture's endpoint.
     async fn native_xai(&self, driver: &str) -> String {
         let provider = uuid::Uuid::new_v4().to_string();
         let mut vision = CatalogCapabilities::with_limits(128_000, 1024);
@@ -451,9 +443,6 @@ impl Fixture {
         .await;
         provider
     }
-    /// Points the built-in `xai` provider at this fixture's endpoint: the
-    /// catalog entry serves xAI over the compatible protocol, so this keeps its
-    /// identity and driver while the wire goes to the fixture.
     async fn builtin_xai(&self) {
         let view = self
             .rpc("provider.management", json!({"providerId":"xai"}))
@@ -472,9 +461,6 @@ impl Fixture {
         )
         .await;
     }
-    /// A New API route that serves `openai` at first: its model's protocol is
-    /// the route metadata, which a model edit can move without changing the
-    /// provider or the model id.
     async fn routed(&self) {
         let mut vision = CatalogCapabilities::with_limits(128_000, 1024);
         vision.vision = true;
@@ -488,7 +474,6 @@ impl Fixture {
         }))
         .await;
     }
-    /// Moves the routed model's protocol, keeping its provider and model id.
     async fn move_route(&self, endpoint: &str) {
         let catalog = self
             .rpc("provider.catalog", json!({"providerId":ROUTED_PROVIDER}))
@@ -781,9 +766,6 @@ fn request_texts(request: &ModelRequest) -> Vec<String> {
     texts
 }
 
-/// A standalone image question has no history a content reference could
-/// resolve against, so a target that does not take the image's format fails
-/// the call instead of answering without seeing the image.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_image_the_target_cannot_take_fails_without_an_answer() {
     let fixture = Fixture::new().await;
@@ -1567,8 +1549,6 @@ async fn a_compacted_image_resolves_from_history_after_the_index_is_rebuilt() {
     fixture.close().await;
 }
 
-/// A standalone call has no history a content reference could resolve against,
-/// so both native xAI routes refuse a WebP before they send anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_image_the_native_xai_target_cannot_take_fails_without_a_request() {
     let fixture = Fixture::new().await;
@@ -1607,8 +1587,6 @@ async fn an_image_the_native_xai_target_cannot_take_fails_without_a_request() {
     fixture.close().await;
 }
 
-/// The built-in `xai` target is an xAI destination served over the compatible
-/// protocol, so a WebP fails the standalone call before it sends anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_image_the_builtin_xai_target_cannot_take_fails_without_a_request() {
     let fixture = Fixture::new().await;
@@ -1645,10 +1623,6 @@ async fn an_image_the_builtin_xai_target_cannot_take_fails_without_a_request() {
     fixture.close().await;
 }
 
-/// An answer already committed for the built-in `xai` target is not reused for
-/// an image the destination does not take: the reference names the content, so
-/// the same bytes re-attached as a WebP still find the committed answer, and the
-/// format rule of the route that serves the target judges it first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_committed_for_the_builtin_xai_target_is_not_reused_for_an_unsupported_format() {
     let fixture = Fixture::new().await;
@@ -1694,9 +1668,6 @@ async fn an_answer_committed_for_the_builtin_xai_target_is_not_reused_for_an_uns
     fixture.close().await;
 }
 
-/// An answer stamped on a route that took the image is not reused after the
-/// same provider and model id move to a route that does not, while a format the
-/// new route still takes keeps its answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_is_not_reused_after_the_route_stops_taking_the_image_format() {
     let fixture = Fixture::new().await;
@@ -1736,8 +1707,6 @@ async fn an_answer_is_not_reused_after_the_route_stops_taking_the_image_format()
     fixture.close().await;
 }
 
-/// A call that arrives after the route moved is not handed the answer another
-/// caller's older route is still producing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_in_flight_is_not_shared_with_a_route_that_cannot_take_the_image() {
     let fixture = Fixture::new().await;
@@ -1782,8 +1751,6 @@ async fn an_answer_in_flight_is_not_shared_with_a_route_that_cannot_take_the_ima
                 break result;
             }
             if fixture.script.selections.load(Ordering::SeqCst) > selections {
-                // The second call has read the moved route; let the answer in
-                // flight settle so the call returns either way.
                 gate.cancel();
             }
             tokio::task::yield_now().await;

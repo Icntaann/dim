@@ -120,7 +120,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "That message has already left the queue." => "該訊息已離開佇列。",
         "Exported {format}: {path}" => "已匯出 {format}：{path}",
-        // tui.rs
         "Enter output / interrupt member · x stop command · Esc close" => {
             "Enter 輸出/中斷成員 · x 停止指令 · Esc 關閉"
         }
@@ -437,7 +436,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Feedback or ideas? Join us on Discord:" => "有意見或想法？加入我們的 Discord：",
         "To resume this session:" => "繼續此工作階段：",
 
-        // commands.rs: descriptions
         "start a new session" => "開始新工作階段",
         "show or set the reasoning effort" => "檢視或設定推理強度",
         "show or set the priority service tier (on|off)" => "檢視或設定優先服務層級（on|off）",
@@ -466,7 +464,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "open settings" => "開啟設定",
         "exit" => "離開",
 
-        // composer/palette.rs
         "Default for new sessions in {folder}: {model}" => {
             "新工作階段在 {folder} 的預設模型：{model}"
         }
@@ -485,14 +482,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No matches" => "無相符項目",
         " (unavailable)" => "（無法使用）",
 
-        // composer/mod.rs
         "[Text: {preview} ({count} chars)]" => "[文字：{preview}（{count} 個字元）]",
         "[... {count} lines]" => "[… {count} 行]",
         "pasted text" => "貼上的文字",
 
-        // list_panel.rs
-
-        // settings_panel.rs
         "on" => "開啟",
         "off" => "關閉",
         "Interface" => "介面",
@@ -516,16 +509,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "↑↓ 移動 · Enter 選擇 · ←→/Space 變更 · Esc 關閉"
         }
 
-        // language_panel.rs
         "↑↓ preview · Enter save · Esc restore" => "↑↓ 預覽 · Enter 儲存 · Esc 還原",
         "System default ({locale})" => "系統預設（{locale}）",
 
-        // theme_panel.rs
         "↑↓ preview · Enter apply · Esc cancel" => "↑↓ 預覽 · Enter 套用 · Esc 取消",
         "System" => "系統",
         "Could not save the theme: {error}" => "無法儲存主題：{error}",
 
-        // sessions_panel.rs
         "Sessions" => "工作階段",
         "Recent sessions unavailable: {error}" => "無法讀取最近工作階段：{error}",
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
@@ -551,7 +541,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count}h ago" => "{count} 小時前",
         "{count}d ago" => "{count} 天前",
 
-        // models_panel.rs
         "Select a model" => "選擇模型",
         "Loading models..." => "正在載入模型…",
         "No models available. Connect a provider first." => "沒有可用的模型。請先連線供應商。",
@@ -646,7 +635,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Subagent model policy: {error}" => "子代理模型原則：{error}",
         "drawing diagram… {count} lines" => "正在繪製圖表… {count} 行",
-        // notify.rs
         "Task complete" => "任務已完成",
         "Background task finished: {label}" => "後台任務已完成：{label}",
         "Background task failed: {label}" => "後台任務失敗：{label}",
@@ -663,7 +651,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Suggestions are paused in this session because offers went unused. Turn them off and on in /settings to resume." => {
             "本工作階段因提示建議未被採用而暫停。在 /settings 中關閉再開啟即可恢復。"
         }
-        // keys.rs
         "show the key bindings" => "顯示快速鍵",
         "check for a newer version" => "檢查新版本",
         "Application keys" => "應用程式快速鍵",

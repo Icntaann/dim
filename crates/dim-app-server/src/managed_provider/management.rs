@@ -1,4 +1,3 @@
-//! Managed provider account wire boundary.
 use super::ManagedProviders;
 use crate::{
     methods::ManagementMethods,
@@ -73,10 +72,6 @@ pub struct DeviceLogin {
     pub user_code: String,
     pub expires_at: u64,
 }
-/// The account's plan and consumption, as the plugin projects the account
-/// service's usage report. Every part is optional: a plan without credits,
-/// an unlimited bucket (its totals read 0) and a feature meter without an
-/// allowance are all valid.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Usage {

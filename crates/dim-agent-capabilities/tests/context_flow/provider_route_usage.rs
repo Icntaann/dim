@@ -1,6 +1,3 @@
-//! History usage across a route change: one accumulated total keeps plain
-//! content and replayed provider bytes apart, and a read folds the replay
-//! bytes in only on the route that hands the record back.
 use super::context_reads::CountContextReads;
 use super::*;
 use dim_agent_capabilities::{
@@ -133,8 +130,6 @@ impl ResolveModelConnection for Local {
     }
 }
 
-/// The live route fact a resolved connection carries, independent of the
-/// selection's frozen snapshot: the same fact the sending side rebuilds.
 struct FlagRoute {
     window: u64,
     official: Arc<AtomicBool>,
@@ -242,8 +237,6 @@ async fn completions(session: &Session) -> usize {
         .count()
 }
 
-/// The epoch of the latest saved usage result: the accumulated total a route
-/// change must keep instead of replacing it with a recount.
 async fn usage_epoch(session: &Session) -> String {
     chain_events(session, "main", ..)
         .await
@@ -259,8 +252,6 @@ async fn usage_epoch(session: &Session) -> String {
         .expect("the Session saved a usage result")
 }
 
-/// The retained assistant message carrying the record, from the same
-/// projection the budget counts.
 async fn recorded_message(session: &Session) -> Message {
     use dim_agent_capabilities::history::{context_messages, project_context_history};
     let through = session.sequence("main").unwrap();
@@ -298,9 +289,6 @@ async fn record_tokens(session: &Session, model_id: &str) -> f64 {
     (with - without) as f64 / 4.
 }
 
-/// The route a configuration adopts is read at send and count time; changing
-/// it keeps the one accumulated total, folding the replay bytes by the current
-/// route without recounting history or replacing the epoch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_route_change_keeps_the_epoch_and_reads_no_history() {
     let store = Arc::new(CountContextReads::default());
@@ -411,8 +399,6 @@ async fn a_route_change_keeps_the_epoch_and_reads_no_history() {
     drop(agent);
 }
 
-/// A model change that neither side can replay for is not a route fact: it
-/// keeps the accumulated total and reads no history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_non_replaying_model_switch_reads_no_history() {
     let store = Arc::new(CountContextReads::default());
@@ -477,8 +463,6 @@ async fn a_non_replaying_model_switch_reads_no_history() {
     drop(agent);
 }
 
-/// Runs one manual compaction and waits for its result: the Loop processes
-/// the command on the branch's next publication.
 async fn compact_and_wait(session: &Session) -> ContextCompactionData {
     let command = compact(
         &session
@@ -512,8 +496,6 @@ async fn compact_and_wait(session: &Session) -> ContextCompactionData {
     .expect("the compaction result is committed")
 }
 
-/// A compaction cut recorded before a later route change stays addressable:
-/// its removal and the growth before the change remain usable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_manual_cut_before_a_switch_keeps_usage_available() {
     let driver = Arc::new(Driver::default());
@@ -598,8 +580,6 @@ fn restored_builder(
     builder
 }
 
-/// A restored Session folds the persisted replay bytes by the route it
-/// resolves now, not by the route that wrote the saved total.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restore_folds_replay_bytes_by_the_current_route() {
     let store = Arc::new(CountContextReads::default());
@@ -697,8 +677,6 @@ async fn restore_folds_replay_bytes_by_the_current_route() {
     agent.close().await.unwrap();
 }
 
-/// A result saved as `context-usage/v5` restores under `v6` with zero replay
-/// bytes, keeps its epoch, and stays addressable across a later compaction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_v5_usage_result_restores_and_compacts_under_v6() {
     let store = Arc::new(CountContextReads::default());

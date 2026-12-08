@@ -57,9 +57,6 @@ const TOOLS_FACTORY: &str = r#"
 })
 "#;
 
-/// Runs one program in a fresh context. The context receives only the
-/// `tools` object; every child call goes through the branch's `ToolExecutor`
-/// with its pinned binding and Approval.
 pub(crate) async fn run_program(
     executor: Arc<dyn NestedToolHost>,
     config: Arc<CodeModeConfig>,

@@ -1,5 +1,3 @@
-//! The EventHub flows of design Appendix D items 1–6, 8, 9, 10's entry and
-//! tool halves and 11, over a real App Server.
 use crate::support;
 
 use dim_agent_types::ToolCall;
@@ -23,7 +21,6 @@ fn event_to(id: &str, session: &str, mode: Option<&str>) -> PublishRequest {
     event
 }
 
-/// The delivery of a receipt that names `session`.
 fn delivery_for<'a>(receipt: &'a Value, session: &str) -> &'a Value {
     receipt["deliveries"]
         .as_array()
@@ -35,7 +32,6 @@ fn delivery_for<'a>(receipt: &'a Value, session: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("a delivery for {session}: {receipt}"))
 }
 
-/// Appendix D item 1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_published_event_reaches_a_subscribed_branch() {
     let home = home();
@@ -77,8 +73,6 @@ async fn a_published_event_reaches_a_subscribed_branch() {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 2: a republish with the same id writes nothing, and a
-/// branch reached by `to` and by a subscription receives the event once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_republished_event_is_delivered_once() {
     let home = home();
@@ -109,7 +103,6 @@ async fn a_republished_event_is_delivered_once() {
     let events = history(&mut client, &session).await;
     assert_eq!(inputs(&events, "<dim-event ").len(), 1, "{events:?}");
 
-    // Reached by `to` and by the subscription: one input, both named.
     let merged = producer
         .publish(event_to("merged", &session, None))
         .await
@@ -133,9 +126,6 @@ async fn a_republished_event_is_delivered_once() {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 3: `to` targets and subscriptions combine; zero targets is
-/// no delivery; the mode is the `to` entry's, else the strongest effective
-/// mode; two subscriptions give one input whose receipt lists both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn to_targets_and_subscriptions_choose_the_strongest_mode() {
     let home = home();
@@ -147,7 +137,6 @@ async fn to_targets_and_subscriptions_choose_the_strongest_mode() {
     let empty = producer.publish(im_event("nobody")).await.unwrap();
     assert_eq!(empty["deliveries"], json!([]), "{empty}");
 
-    // An `append` delivery never starts a turn.
     let quiet = create_session(&mut client, home.path()).await;
     let receipt = producer
         .publish(event_to("quiet", &quiet, Some("append")))
@@ -160,7 +149,6 @@ async fn to_targets_and_subscriptions_choose_the_strongest_mode() {
     assert_eq!(messages[0]["data"]["mode"], json!("append"));
     assert_eq!(model.count(), 0, "an append input starts no turn");
 
-    // One append and one steer subscription: one steer input, both ids.
     let session = create_session(&mut client, home.path()).await;
     let append = subscribe(&mut client, &session, vec!["im.*"], Some("append")).await;
     let steer = subscribe(&mut client, &session, vec!["im.message"], Some("steer")).await;
@@ -182,7 +170,6 @@ async fn to_targets_and_subscriptions_choose_the_strongest_mode() {
     assert_eq!(messages.len(), 1, "{events:?}");
     assert_eq!(messages[0]["data"]["mode"], json!("steer"));
 
-    // The `to` entry's own mode overrides the subscriptions'.
     let receipt = producer
         .publish(event_to("explicit", &session, Some("append")))
         .await
@@ -198,9 +185,6 @@ async fn to_targets_and_subscriptions_choose_the_strongest_mode() {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 4: a delivery restores an unloaded Session; an ended
-/// branch is `gone` and removes its subscriptions; a closed Session is
-/// `failed: session_closed`, keeps its subscription, and shows the failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gone_and_failed_deliveries_change_the_subscriptions() {
     let home = home();
@@ -209,7 +193,6 @@ async fn gone_and_failed_deliveries_change_the_subscriptions() {
     let mut client = connect(&server).await;
     producer.declare(im_declaration("")).await.unwrap();
 
-    // Unloaded target: the input restores it and is delivered.
     let cold = create_session(&mut client, home.path()).await;
     subscribe(&mut client, &cold, vec!["im.*"], None).await;
     let agent = server.agent().unwrap();
@@ -221,8 +204,6 @@ async fn gone_and_failed_deliveries_change_the_subscriptions() {
         1
     );
 
-    // Ended branch: gone, and the subscription is removed. Only a child
-    // branch ends; closing the Session is not an end.
     let ended = create_session(&mut client, home.path()).await;
     let child = open_branch(&server, &mut client, &ended).await;
     subscribe_on(&mut client, &ended, &child, vec!["im.*"], None).await;
@@ -240,8 +221,6 @@ async fn gone_and_failed_deliveries_change_the_subscriptions() {
     assert_eq!(delivery["branchId"], json!(child), "{receipt}");
     assert!(listed(&mut client, &ended).await.is_empty());
 
-    // Closed Session with rows: failed, the subscription stays, the failure
-    // is visible.
     let closed = create_session(&mut client, home.path()).await;
     let subscription = subscribe(&mut client, &closed, vec!["im.*"], None).await;
     client
@@ -266,9 +245,6 @@ async fn gone_and_failed_deliveries_change_the_subscriptions() {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 5: a body over the marker limit is one Session file per
-/// target Session, with `file` and `bytes` in the marker and the whole body
-/// readable through it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_overflowing_body_is_a_session_file() {
     let home = home();
@@ -308,8 +284,6 @@ async fn an_overflowing_body_is_a_session_file() {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 6: the guide input carries the source's guide under
-/// `eventhub:guide:<source>`, and the last unsubscribe retires it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribing_writes_and_retires_the_sources_guide() {
     let home = home();
@@ -340,7 +314,6 @@ async fn subscribing_writes_and_retires_the_sources_guide() {
         ))
     );
 
-    // A subscribe naming an ended branch is refused and stores nothing.
     let ended = create_session(&mut client, home.path()).await;
     let child = open_branch(&server, &mut client, &ended).await;
     client
@@ -363,7 +336,6 @@ async fn subscribing_writes_and_retires_the_sources_guide() {
     assert_eq!(dim_client::app_error(&error), Some("branch_missing"));
     assert!(listed(&mut client, &ended).await.is_empty());
 
-    // Unsubscribing the last subscription of the source retires its guide.
     client
         .rpc(
             "eventhub.unsubscribe",
@@ -400,9 +372,6 @@ async fn subscribing_writes_and_retires_the_sources_guide() {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 7: the management namespace works over the local
-/// connection, is not offered to Session method lists, and is absent from the
-/// web entry's management allowlist.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_management_namespace_manages_subscriptions() {
     let home = home();
@@ -444,7 +413,6 @@ async fn the_management_namespace_manages_subscriptions() {
         .unwrap();
     assert!(listed(&mut client, &session).await.is_empty());
 
-    // Session method lists leave management names to the management plane.
     let methods: Value = client
         .rpc("session.methods", json!({"sessionId": session}))
         .await
@@ -471,9 +439,6 @@ async fn the_management_namespace_manages_subscriptions() {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 8: declared types gate publish and subscribe; a source
-/// that unloads loses its types while stored subscriptions remain (the
-/// unload half runs on the fixture host, where a row can be shut down).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_declared_type_is_required() {
     let home = home();
@@ -509,8 +474,6 @@ async fn a_declared_type_is_required() {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 9: deleting a Session removes its subscriptions, loaded
-/// or unloaded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_a_subscribed_session_removes_its_subscriptions() {
     let home = home();
@@ -537,7 +500,6 @@ async fn deleting_a_subscribed_session_removes_its_subscriptions() {
         .unwrap();
     assert!(listed(&mut client, &unloaded).await.is_empty());
 
-    // A close keeps them: it is not a delete.
     let closed = create_session(&mut client, home.path()).await;
     subscribe(&mut client, &closed, vec!["im.*"], None).await;
     client
@@ -551,13 +513,6 @@ async fn deleting_a_subscribed_session_removes_its_subscriptions() {
     server.join().await.unwrap();
 }
 
-/// EventHub §9.1 with a delete and a subscribe in flight. A write held on
-/// the store keeps the delete inside `delete_session` with the Session's
-/// admission gate in hand; the subscribe names its branch, takes the EventHub
-/// Session lock and then waits for that gate in `acquire`, across
-/// `sessions.input`. The delete must release the gate before it announces: its
-/// listener takes that lock, so announcing under the gate would deadlock the
-/// two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delete_announces_after_its_gate_is_released() {
     let home = home();
@@ -619,8 +574,6 @@ async fn a_delete_announces_after_its_gate_is_released() {
         .await
         .expect("the subscribe returns: the delete's gate is free")
         .unwrap();
-    // The subscribe either failed or its subscription was removed by the
-    // delete (design §3.3); nothing of it remains either way.
     match subscribed {
         Ok(reply) => assert!(
             reply["subscriptionId"].is_string(),
@@ -641,9 +594,6 @@ async fn a_delete_announces_after_its_gate_is_released() {
     server.join().await.unwrap();
 }
 
-/// A `steer` delivery reaches the running turn at its next step and, like
-/// every steer, ends a wait without a `taskId`; the marker arrives in the
-/// same turn (design 3.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_steered_event_ends_a_wait() {
     let home = home();
@@ -661,9 +611,6 @@ async fn a_steered_event_ends_a_wait() {
         name: "wait".into(),
         input: json!({"timeoutMs": 20000}).as_object().unwrap().clone(),
     }]);
-    // An ordinary queued user input opens the turn; the model waits in it. A
-    // steer that arrives before the wait begins is kept for the turn and taken
-    // first, so the event ends the wait either way.
     client
         .rpc(
             "session.submit",
@@ -683,8 +630,6 @@ async fn a_steered_event_ends_a_wait() {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 10's entry half: a request carrying the marker carries the
-/// order-130 entry with its material sentence and its reply path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_request_carries_the_marker_entry() {
     let home = home();
@@ -717,9 +662,6 @@ async fn the_request_carries_the_marker_entry() {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 10's tool half: the model subscribes through `events`, and
-/// the record names origin `tool`, its own Session and `main`; the guide input
-/// is written and a published event reaches the branch (design A.4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_model_subscribes_through_the_tool() {
     let home = home();
@@ -789,9 +731,6 @@ async fn the_model_subscribes_through_the_tool() {
     server.join().await.unwrap();
 }
 
-/// The tool acts on its own Session only: `list` in A shows none of B's
-/// subscriptions, and A's `unsubscribe` of B's id answers
-/// `subscription_unknown`, leaving B's subscription stored (design A.4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_tool_acts_on_its_own_session_only() {
     let home = home();
@@ -806,8 +745,6 @@ async fn the_tool_acts_on_its_own_session_only() {
         .unwrap();
     let b_subscription = subscribe(&mut client, &b, vec!["im.*"], None).await;
 
-    // Turn one lists A's subscriptions. A's list result carries no trace of
-    // B's, which no later request can hide.
     model.push(vec![ToolCall {
         id: "events-1".into(),
         name: "events".into(),
@@ -827,7 +764,6 @@ async fn the_tool_acts_on_its_own_session_only() {
         model.texts()
     );
 
-    // Turn two unsubscribes B's id from A.
     model.push(vec![ToolCall {
         id: "events-2".into(),
         name: "events".into(),
@@ -858,8 +794,6 @@ async fn the_tool_acts_on_its_own_session_only() {
     server.join().await.unwrap();
 }
 
-/// A branch the caller's Session never had refuses the subscribe with
-/// `branch_missing`, and nothing is stored (design A.3's creation order).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_branch_the_session_lacks_is_refused() {
     let home = home();
@@ -899,10 +833,6 @@ async fn a_branch_the_session_lacks_is_refused() {
     server.join().await.unwrap();
 }
 
-/// The schema leaves `types` optional because `sources`, `unsubscribe` and
-/// `list` take none: a `subscribe` without it, with an empty list or with
-/// more than 16 entries answers `invalid_params` and stores nothing (design
-/// A.4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscribe_without_a_valid_type_list_is_refused() {
     let home = home();
@@ -951,10 +881,6 @@ async fn a_subscribe_without_a_valid_type_list_is_refused() {
     server.join().await.unwrap();
 }
 
-/// The risk per action on Approval's path (design §7, Appendix D item 10):
-/// `sources` and `list` are admitted under `session`, while `subscribe` and
-/// `unsubscribe` are `persistent_configuration`, which the read-only preset
-/// denies.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_tool_declares_its_risk_per_action() {
     let home = home();
@@ -1035,9 +961,6 @@ async fn the_tool_declares_its_risk_per_action() {
     server.join().await.unwrap();
 }
 
-/// Appendix D item 11: without EventHub, a producer's optional read finds
-/// nothing, it publishes nothing, and the host and its Sessions behave as
-/// they do today.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_host_without_event_hub_is_unchanged() {
     let home = home();
@@ -1071,10 +994,6 @@ async fn the_host_without_event_hub_is_unchanged() {
     server.join().await.unwrap();
 }
 
-/// Turning the built-in `eventhub` row off and on keeps the install's state:
-/// the one declaration survives the factory rebuild, and a publish after the
-/// cycle is delivered without a second declaration (design §2.1, Appendix D
-/// item 12). PluginManager is the product's own switch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn turning_the_row_off_and_on_keeps_the_declaration() {
     let home = home();
@@ -1092,7 +1011,6 @@ async fn turning_the_row_off_and_on_keeps_the_declaration() {
         .rpc("plugin.disable", json!({"name": "eventhub"}))
         .await
         .unwrap();
-    // While EventHub is off the producer reads no service and cannot publish.
     wait_for("eventHub off", || producer.hub().is_none()).await;
     assert!(
         producer.publish(im_event("off")).await.is_err(),
@@ -1119,9 +1037,6 @@ async fn turning_the_row_off_and_on_keeps_the_declaration() {
     server.join().await.unwrap();
 }
 
-/// A notice missed while EventHub was off is repaired at the next apply: the
-/// deleted Session's subscriptions are removed, and a closed, restorable
-/// Session's stay (design §3.4, Appendix D item 13).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscription_deleted_while_off_is_removed_at_the_next_apply() {
     let home = home();
@@ -1139,8 +1054,6 @@ async fn a_subscription_deleted_while_off_is_removed_at_the_next_apply() {
         .await
         .unwrap();
     wait_for("eventHub off", || producer.hub().is_none()).await;
-    // While EventHub cannot hear, one Session is deleted and the other is
-    // closed with its rows kept.
     client
         .rpc("session.delete", json!({"sessionId": deleted}))
         .await
@@ -1160,9 +1073,6 @@ async fn a_subscription_deleted_while_off_is_removed_at_the_next_apply() {
         .unwrap();
     assert_eq!(enabled["status"], json!("running"), "{enabled}");
 
-    // The reconciliation runs in a task of the new generation once the
-    // service is provided (design §3.4): read until it has removed the
-    // deleted Session's subscription.
     let listed: Value = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let listed: Value = client
@@ -1202,9 +1112,6 @@ async fn a_subscription_deleted_while_off_is_removed_at_the_next_apply() {
     server.join().await.unwrap();
 }
 
-/// The `eventHub` service from another language: a TypeScript row declares a
-/// source and publishes through the bridge, and a subscribed branch receives
-/// the marker (design Appendix F, Appendix D item 1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_a_typescript_row_declares_and_publishes_through_the_service() {
@@ -1214,8 +1121,6 @@ async fn node_a_typescript_row_declares_and_publishes_through_the_service() {
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path()).await;
 
-    // The row started once EventHub provided the service, then declared
-    // through it.
     let mut sources = Vec::new();
     for _ in 0..600 {
         let reply: Value = client.rpc("eventhub.sources", json!({})).await.unwrap();
@@ -1236,8 +1141,6 @@ async fn node_a_typescript_row_declares_and_publishes_through_the_service() {
     );
 
     subscribe(&mut client, &session, vec!["tsproducer.*"], None).await;
-    // The row reloads with EventHub, declares and publishes `ts-1` again; it
-    // subscribed after the first publish, so this one reaches the branch.
     client
         .rpc("plugin.disable", json!({"name": "eventhub"}))
         .await
@@ -1259,8 +1162,6 @@ async fn node_a_typescript_row_declares_and_publishes_through_the_service() {
     })
     .await
     .expect("the marker reaches the subscribed branch");
-    // The delivered input drives one turn; settling it reads the finished
-    // batch, so the count below sees every marker the row published.
     wait_for("the event's turn", || model.count() >= 1).await;
     let events = history(&mut client, &session).await;
     let markers = inputs(&events, "<dim-event source=\"tsproducer\"");
@@ -1273,8 +1174,6 @@ async fn node_a_typescript_row_declares_and_publishes_through_the_service() {
     server.join().await.unwrap();
 }
 
-/// A publish `to` entry and a subscription that name a Session but no branch
-/// reach the line the Session's conversation is on (timeline branches §20.22).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_publish_without_a_branch_reaches_the_default_branch() {
     let home = home();

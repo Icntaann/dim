@@ -55,9 +55,6 @@ pub(crate) use sqlite::{
 pub use text::initialize_session_text_index;
 #[cfg(feature = "testing")]
 pub use timeline::testing as timeline_testing;
-/// Derives every text candidate from the stored rows, in order: what an upgrade
-/// from a format before the index ran. A flow test compares a per-row rebuild
-/// against it. Feature `testing` only.
 #[cfg(feature = "testing")]
 pub fn rebuild_text_index(connection: &rusqlite::Connection) -> dim_agent_runtime::Result<()> {
     text::backfill(connection)
@@ -68,8 +65,4 @@ pub use timeline::{
     WorktreeDirectoryRecord, WorktreeOrigin, WorktreeUsage, insert_imported_event,
 };
 
-/// The directory below the database directory where WorkspaceTools keeps each
-/// Session's command output, `command-output/<sessionId>/`. The daemon gives
-/// it to WorkspaceTools as its output root; a Session delete removes the
-/// Session's directory.
 pub const COMMAND_OUTPUT_DIRECTORY: &str = "command-output";

@@ -50,8 +50,6 @@ async fn summaries_read_dormant_sessions_without_loading_them() {
     assert_eq!(reply["result"].as_array().unwrap().len(), 64);
     for row in reply["result"].as_array().unwrap() {
         let id = row["sessionId"].as_str().unwrap();
-        // The projection's activity time: the newest Session-activity event
-        // on `main` (issue #1099), not the last event of any kind.
         let body: String = database.query_row("SELECT body FROM timeline_events WHERE session_id=?1 AND branch_id='main' AND kind IN ('input/message','turn/end','branch/create','session/forked') AND NOT (kind='input/message' AND json_extract(body,'$.record.event.data.user') IS NULL) ORDER BY sequence DESC LIMIT 1", [id], |r| r.get(0)).unwrap();
         let stored: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(row["preview"], expected[id]);
@@ -436,9 +434,6 @@ async fn summaries_read_atomic_configuration_tails_and_survive_restart() {
     let reply = client.rpc("session.summaries", json!({})).await;
     assert_ok(&reply);
     assert_eq!(reply["result"][0]["sequence"], through);
-    // #1099: the trailing configuration batch is housekeeping, so the row
-    // holds the newest activity event, or the stored creation time when
-    // there is none — not the last event.
     let created_at_ms: i64 = Connection::open(directory.join("dimcode.sqlite"))
         .unwrap()
         .query_row(
@@ -1014,10 +1009,6 @@ async fn agent_sessions_restore_owners_branches_and_continue_with_original_ids()
     tokio::fs::remove_dir_all(directory).await.unwrap();
 }
 
-/// `session.create {interactive}` takes only a boolean and is creation data
-/// of the stored Session record on v13: only `false` is written, an
-/// interactive record keeps the fields written before `interactive` existed,
-/// and a record written before the field existed restores as interactive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interactive_is_stored_with_the_session_and_absence_means_interactive() {
     let directory = std::env::temp_dir().join(format!("dim-interactive-{}", uuid::Uuid::new_v4()));
@@ -1084,8 +1075,6 @@ async fn interactive_is_stored_with_the_session_and_absence_means_interactive() 
         ]
     );
     assert_eq!(stored(&automated)["interactive"], false);
-    // The record a daemon before C2 wrote for this Session: its six fields,
-    // stored directly so that restore reads bytes this code never produced.
     let pre_c2 = json!({
         "permissionPolicy": {"preset": "read-only", "allowedTools": ["echo", "wait"], "disallowedTools": []},
         "cwd": std::env::temp_dir(),
@@ -1123,9 +1112,6 @@ async fn interactive_is_stored_with_the_session_and_absence_means_interactive() 
     tokio::fs::remove_dir_all(directory).await.unwrap();
 }
 
-/// The process seeds the default Agent, so a stored default profile from an
-/// earlier version (a mount list frozen before tools were added) follows the
-/// current process default on the next start, and its row is rewritten.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_stored_default_agent_follows_the_process_default_profile() {
     let directory =
@@ -1473,8 +1459,6 @@ async fn failed_creation_rolls_back_storage_but_failed_restore_preserves_it() {
     tokio::fs::remove_dir_all(directory).await.unwrap();
 }
 
-/// `--vacuum` is the offline maintenance entry: it refuses a store a daemon
-/// owns and rewrites an idle one, reporting its size before and after (#600).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vacuum_mode_reclaims_an_offline_store_and_refuses_a_held_one() {
     use dim_app_server::storage::SqliteStorage;
@@ -1539,9 +1523,6 @@ async fn vacuum_mode_reclaims_an_offline_store_and_refuses_a_held_one() {
     tokio::fs::remove_dir_all(directory).await.unwrap();
 }
 
-/// `storage.report` answers the store's own bytes and the space an offline
-/// `VACUUM` returns; the vacuum is the one-shot the daemon refuses while it
-/// serves (`native-storage-format.md`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn storage_report_counts_the_pages_the_offline_vacuum_returns() {
     async fn vacuum(database: &std::path::Path) -> std::process::Output {
@@ -1593,8 +1574,6 @@ async fn storage_report_counts_the_pages_the_offline_vacuum_returns() {
     server.shutdown();
     server.join().await.unwrap();
 
-    // A restart folds the WAL into the file, so both reports are about the
-    // committed store rather than a checkpoint in flight.
     let (server, agent) = launch_with_agent(Arc::new(MockTools), config.clone()).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let before = client.rpc("storage.report", json!({})).await;
@@ -1636,10 +1615,6 @@ async fn storage_report_counts_the_pages_the_offline_vacuum_returns() {
     tokio::fs::remove_dir_all(directory).await.unwrap();
 }
 
-/// A profile with no native storage registers no store owner, so the name is
-/// not served. `--model-config` is not such a profile: it requires `--home` or
-/// `--database` (`lib.rs` configuration), so every daemon this repository
-/// starts has a store; an embedded host may start without one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn storage_report_needs_native_storage() {
     let server = launch(Arc::new(MockTools), ServerConfig::default()).await;

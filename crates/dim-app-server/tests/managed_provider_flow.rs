@@ -40,11 +40,8 @@ struct Fixture {
     entered: AtomicUsize,
     resume: Notify,
     quiesced: AtomicBool,
-    /// The lease field the next issued lease gets wrong, if any.
     malformed: Mutex<Option<&'static str>>,
-    /// Recoveries and final rejections this provider was asked for.
     settled: AtomicUsize,
-    /// The account recovery reports.
     recovered_generation: Mutex<u64>,
     searches: Mutex<Vec<WebSearchRequest>>,
     search_entered: Notify,
@@ -52,22 +49,14 @@ struct Fixture {
     pause_status: AtomicBool,
     status_entered: Notify,
     status_resume: Notify,
-    /// Whether the next account observation waits for the test to resume it.
     pause_observe: AtomicBool,
     observe_entered: Notify,
     observe_resume: Notify,
     empty_catalog: AtomicBool,
-    /// The number of models the fixture's catalog lists; 0 means the single
-    /// bundled fixture model existing tests expect.
     catalog_size: AtomicUsize,
-    /// The service tier the fixture's catalog states for its model.
     service_tier: Mutex<Option<dim_app_server::model_catalog::ModelServiceTier>>,
-    /// The account transitions this provider reports, when it reports them.
     watch: Mutex<Option<watch::Sender<Option<bool>>>>,
-    /// Account reads, which an installed watch must make unnecessary.
     status_reads: AtomicUsize,
-    /// Whether `attempt_status` reports a completed login with the fixture
-    /// account.
     completed_attempt: AtomicBool,
 }
 fn account(generation: u64) -> AccountSnapshot {
@@ -120,8 +109,6 @@ impl Fixture {
             owner,
         )
     }
-    /// Issues a lease from owned work that waits for `resume`, as a provider
-    /// owns its accepted operations.
     fn issue(self: &Arc<Self>, generation: u64) -> ManagedFuture<CredentialLease> {
         let owner = self.clone();
         let task = tokio::spawn(async move {
@@ -511,8 +498,6 @@ async fn an_unobserved_replacement_binding_does_not_inherit_the_previous_observa
         let owner = captured.get().unwrap().clone();
         assert!(owner.usable(), "the signed-in watch installs");
 
-        // The replacement has not read its store yet; the retired binding's
-        // signed-in state must not survive the swap.
         watch.0.send_replace(None);
         let replacement = root.plugin(ManagedProviderBinding);
         active(&replacement).await;
@@ -581,8 +566,6 @@ async fn an_older_account_refresh_does_not_overwrite_a_newer_watch_update() {
         })
         .await
         .expect("the watch sign-out was not published");
-        // The refresh's next subscription replays an observation older than
-        // the one the binding's watch has already published.
         *fixture.watch.lock().unwrap() = Some(watch::channel(Some(true)).0);
         fixture.observe_resume.notify_one();
         assert!(
@@ -1053,9 +1036,6 @@ async fn model_pages_survive_refresh_removal_and_an_unbound_empty_account() {
     .expect("model page operations settle across refresh and unbind");
 }
 
-/// An account catalog's service-tier declaration is a capability too: a
-/// supported declaration with no options reads as unavailable, and the
-/// preference write refuses every tier of it (#2248).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_account_catalogs_service_tier_states_only_a_usable_set() {
     use dim_app_server::model_catalog::ModelServiceTier;
@@ -1161,8 +1141,6 @@ async fn an_account_catalogs_service_tier_states_only_a_usable_set() {
     .expect("the account catalog's service tier settles");
 }
 
-/// A known-target summary write on a 4096-model account catalog decodes and
-/// rewrites only the target, exactly as a static Provider does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_account_catalog_summary_write_scopes_to_its_target() {
     use dim_app_server::provider::{ModelQuery, ProviderPlugin, ProviderService};

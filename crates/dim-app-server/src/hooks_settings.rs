@@ -1,11 +1,7 @@
-//! Hooks configuration: the `hooks`, `hooks-projects` and `hooks-plugins`
-//! Settings sources, the project file `.dimcode/hooks.json`, the `hooks.*`
-//! management methods and the Session binding of Hooks' `HookSourcesHost`
-//! (Hooks A.1, A.2, A.7).
 use crate::{
     methods::{ManagementMethods, SelectionScope},
     protocol::canonical_cwd,
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService, SettingsSnapshot},
+    settings::{BusinessDocument, Settings, SettingsError, SettingsScope, SettingsSnapshot},
 };
 use dim_agent_capabilities::{
     file_storage::{FileError, FileStorage, ReadRequest},
@@ -26,25 +22,18 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// The project's hook document in its repository (A.1).
 const PROJECT_FILE: &str = ".dimcode/hooks.json";
-/// A hook document larger than this is refused without reading it.
-const PROJECT_FILE_LIMIT: usize = 1024 * 1024;
+const PROJECT_FILE_LIMIT_BYTES: u64 = 1024 * 1024;
 
 impl BusinessDocument for HooksDocument {
     const NAMESPACE: &'static str = "hooks";
     const USER_FILE: &'static str = "hooks.json";
 
-    /// Every handler is checked separately and reported by the catalog, so a
-    /// document is valid whenever it parses.
     fn validate(&self) -> crate::settings::Result<()> {
         Ok(())
     }
 }
 
-/// The user's enablement of project hooks (ADR 003 D3), keyed by canonical
-/// workspace. A project source starts disabled: its own document cannot
-/// enable it, and only this user-local record does.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HooksProjects {
@@ -70,10 +59,6 @@ impl BusinessDocument for HooksProjects {
     }
 }
 
-/// The hook documents plugins registered, by plugin id (A.2). PluginManager's
-/// owner operations write them and Hooks keeps them here, so a registration
-/// survives Hooks' reload; its commands read the entry's `dir` as
-/// `DIM_PLUGIN_ROOT`.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HooksPlugins {
@@ -105,9 +90,6 @@ impl BusinessDocument for HooksPlugins {
     }
 }
 
-/// The sources plugins registered, after the user's and the project's (A.2).
-/// A plugin source is enabled while PluginManager keeps it registered, so it
-/// needs no workspace enablement.
 fn plugin_sources(documents: HooksPlugins) -> Vec<HookSourceSnapshot> {
     documents
         .plugins
@@ -125,16 +107,12 @@ fn plugin_sources(documents: HooksPlugins) -> Vec<HookSourceSnapshot> {
         .collect()
 }
 
-/// Reads the effective sources for a working directory. The user document is
-/// a Settings source; the project file is read through fsHost under the
-/// root Settings authorized for the workspace.
 struct SettingsHookSources {
-    settings: Arc<SettingsService>,
+    settings: Arc<Settings>,
     files: Arc<FileStorage>,
     home: Option<PathBuf>,
 }
 
-/// The user source of one read: missing until something is stored.
 fn user_source(revision: &str, document: HooksDocument) -> HookSourceSnapshot {
     let missing = revision == "missing";
     HookSourceSnapshot {
@@ -158,25 +136,35 @@ impl ReadHookSources for SettingsHookSources {
     ) -> dim_agent_capabilities::host::HostFuture<'_, HookSourcesSnapshot> {
         let cwd = cwd.to_path_buf();
         Box::pin(async move {
-            let user = self
-                .settings
-                .read::<HooksDocument>(SettingsScope::User, &cancel)
-                .await
-                .map_err(host_error)?;
-            let projects = self
-                .settings
-                .read::<HooksProjects>(SettingsScope::User, &cancel)
-                .await
-                .map_err(host_error)?;
-            let plugins = self
-                .settings
-                .read::<HooksPlugins>(SettingsScope::User, &cancel)
-                .await
-                .map_err(host_error)?;
+            let user = crate::settings::read_typed::<HooksDocument>(
+                &self.settings,
+                SettingsScope::User,
+                &cancel,
+            )
+            .await
+            .map_err(host_error)?;
+            let projects = crate::settings::read_typed::<HooksProjects>(
+                &self.settings,
+                SettingsScope::User,
+                &cancel,
+            )
+            .await
+            .map_err(host_error)?;
+            let plugins = crate::settings::read_typed::<HooksPlugins>(
+                &self.settings,
+                SettingsScope::User,
+                &cancel,
+            )
+            .await
+            .map_err(host_error)?;
             let mut sources = vec![user_source(&user.revision, user.document)];
-            // A hook point reads; it never authorizes. The Session's own
-            // creation registered its root.
-            if let Some(root) = self.settings.project_root(&cwd) {
+            if let Some(root) = self
+                .settings
+                .authorized_projects()
+                .into_iter()
+                .find(|project| Path::new(&project.cwd) == cwd)
+                .map(|project| project.root)
+            {
                 sources.push(self.project(root, &projects.document, &cancel).await?);
             }
             sources.extend(plugin_sources(plugins.document));
@@ -190,7 +178,6 @@ impl ReadHookSources for SettingsHookSources {
 }
 
 impl SettingsHookSources {
-    /// The sources of a workspace whose root the caller authorized.
     async fn authorized(
         &self,
         root: usize,
@@ -207,16 +194,20 @@ impl SettingsHookSources {
         Ok(HookSourcesSnapshot { sources })
     }
 
-    /// The workspace's source, from the root Settings authorized for it.
     async fn project(
         &self,
         root: usize,
         projects: &HooksProjects,
         _cancel: &CancellationToken,
     ) -> Result<HookSourceSnapshot, dim_agent_capabilities::host::HostError> {
-        let workspace = self.settings.project_path(root).map_err(host_error)?;
-        let workspace_key = workspace.to_string_lossy().into_owned();
-        let path = workspace.join(PROJECT_FILE);
+        let workspace_key = self
+            .settings
+            .authorized_projects()
+            .into_iter()
+            .find(|project| project.root == root)
+            .map(|project| project.cwd)
+            .ok_or_else(|| host_error(SettingsError::Invalid("unauthorized project")))?;
+        let path = PathBuf::from(&workspace_key).join(PROJECT_FILE);
         let state = match self
             .files
             .read(ReadRequest {
@@ -227,7 +218,7 @@ impl SettingsHookSources {
             .await
         {
             Ok(reply) if reply.data.is_none() => HookSourceState::Missing,
-            Ok(reply) if reply.size > PROJECT_FILE_LIMIT as u64 => {
+            Ok(reply) if reply.size > PROJECT_FILE_LIMIT_BYTES => {
                 HookSourceState::Invalid("file exceeds read byte limit".into())
             }
             Ok(reply) => match reply.data.and_then(|data| data.decode().ok()) {
@@ -278,8 +269,6 @@ fn host_error_message(message: String) -> dim_agent_capabilities::host::HostErro
     dim_agent_capabilities::host::HostError::failed(message)
 }
 
-/// Registers the Session part that binds the hook sources; the host registers
-/// `HooksSettingsPlugin` with its Settings.
 pub fn install(builder: &mut AgentBuilder, product_home: Option<PathBuf>) {
     crate::register_names(builder.catalog_mut());
     builder.require_feature(
@@ -294,7 +283,7 @@ pub fn install(builder: &mut AgentBuilder, product_home: Option<PathBuf>) {
 
 struct HookSourcesPlugin {
     host: Key<HookSourcesHost>,
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     files: Key<FileStorage>,
     home: Option<PathBuf>,
 }
@@ -341,8 +330,6 @@ struct Revision {
 #[serde(rename_all = "camelCase")]
 struct Catalog {
     user_revision: String,
-    /// The user's document as stored, so a client can edit and replace it
-    /// with the revision it read.
     user_document: HooksDocument,
     projects_revision: String,
     disable_all_hooks: bool,
@@ -393,6 +380,18 @@ struct SetHookProject {
     expected_revision: String,
 }
 
+fn face_error(error: crate::settings::SettingsFaceError) -> RpcError {
+    let kind = match &error {
+        crate::settings::SettingsFaceError::Closed => return RpcError::reloading(),
+        crate::settings::SettingsFaceError::Cancelled => "operation_interrupted",
+        crate::settings::SettingsFaceError::Conflict => "hooks_conflict",
+        crate::settings::SettingsFaceError::Invalid
+        | crate::settings::SettingsFaceError::InvalidDocument { .. } => "hooks_invalid",
+        _ => "hooks_failed",
+    };
+    RpcError::app(-32000, kind, error.to_string())
+}
+
 fn error(error: SettingsError) -> RpcError {
     let kind = match &error {
         SettingsError::Closed => return RpcError::reloading(),
@@ -404,9 +403,8 @@ fn error(error: SettingsError) -> RpcError {
     RpcError::app(-32000, kind, error.to_string())
 }
 
-/// The port over this host's Settings and files.
 fn reader(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     files: &Arc<FileStorage>,
     home: Option<PathBuf>,
 ) -> Arc<SettingsHookSources> {
@@ -417,18 +415,11 @@ fn reader(
     })
 }
 
-/// A refused plugin document's error and optional credential-safe reason.
 pub type HookRefusal = (String, Option<&'static str>);
 
-/// Hooks' owner operations (PluginManager §3.7): PluginManager registers and
-/// withdraws a plugin's hook document here, and Hooks keeps it in
-/// `hooks-plugins`.
 #[derive(Clone)]
 pub struct HooksService {
-    settings: Arc<SettingsService>,
-    /// Why the last registration of a plugin was refused, by plugin id: the
-    /// raw error, and its static reason when the cause has one
-    /// (PluginManager A.2).
+    settings: Arc<Settings>,
     refused: Arc<Mutex<BTreeMap<String, HookRefusal>>>,
 }
 #[derive(Deserialize)]
@@ -542,11 +533,6 @@ impl rutis_bridge::session::HostDispatch for HooksService {
 }
 
 impl HooksService {
-    /// Adds or replaces the hook document of `plugin` (a plugin id, §3.7),
-    /// whose commands read `dir` as `DIM_PLUGIN_ROOT` (Hooks A.2, A.3). The
-    /// registration is kept in `hooks-plugins.json` and survives Hooks'
-    /// reload. A document that does not parse is refused: the plugin then has
-    /// none, and [`Self::plugin_refusal`] reports why.
     pub async fn register_plugin(
         &self,
         plugin: String,
@@ -586,8 +572,6 @@ impl HooksService {
         result
     }
 
-    /// Withdraws the hook document of `plugin`; nothing when it registered
-    /// none.
     pub async fn withdraw_plugin(
         &self,
         plugin: String,
@@ -597,32 +581,28 @@ impl HooksService {
         self.set_plugin(plugin, None, cancel).await
     }
 
-    /// Why Hooks refused the last document `plugin` registered: the raw
-    /// error, and its static reason when the cause has one (PluginManager
-    /// A.2). Both under one lock, so a registration between two reads cannot
-    /// pair one cause's error with another's reason.
     pub fn plugin_refusal(&self, plugin: &str) -> Option<HookRefusal> {
         self.refused.lock().unwrap().get(plugin).cloned()
     }
 
-    /// The plugin ids whose hook documents Hooks holds.
     pub async fn plugins(
         &self,
         cancel: &CancellationToken,
     ) -> crate::settings::Result<Vec<String>> {
-        Ok(self
-            .settings
-            .read::<HooksPlugins>(SettingsScope::User, cancel)
+        Ok(
+            crate::settings::read_typed::<HooksPlugins>(
+                &self.settings,
+                SettingsScope::User,
+                cancel,
+            )
             .await?
             .document
             .plugins
             .into_keys()
-            .collect())
+            .collect(),
+        )
     }
 
-    /// Registers or withdraws one entry. Registrations of different plugins
-    /// commute, so a lost race on the shared document is retried rather than
-    /// reported as a conflict the caller cannot observe.
     async fn set_plugin(
         &self,
         plugin: String,
@@ -630,10 +610,12 @@ impl HooksService {
         cancel: &CancellationToken,
     ) -> crate::settings::Result<()> {
         loop {
-            let current = self
-                .settings
-                .read::<HooksPlugins>(SettingsScope::User, cancel)
-                .await?;
+            let current = crate::settings::read_typed::<HooksPlugins>(
+                &self.settings,
+                SettingsScope::User,
+                cancel,
+            )
+            .await?;
             let mut document = current.document;
             if document.plugins.get(&plugin) == registration.as_ref() {
                 return Ok(());
@@ -648,10 +630,14 @@ impl HooksService {
                     document.plugins.remove(&plugin);
                 }
             }
-            match self
-                .settings
-                .update(SettingsScope::User, &current.revision, document, cancel)
-                .await
+            match crate::settings::replace_typed(
+                &self.settings,
+                SettingsScope::User,
+                &current.revision,
+                document,
+                cancel,
+            )
+            .await
             {
                 Ok(_) => return Ok(()),
                 Err(SettingsError::Conflict) => continue,
@@ -661,9 +647,8 @@ impl HooksService {
     }
 }
 
-/// Process owner of the `hooks` sources and their management methods.
 pub struct HooksSettingsPlugin {
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     files: Key<FileStorage>,
     methods: Key<ManagementMethods>,
     product_home: Option<PathBuf>,
@@ -694,9 +679,9 @@ impl DynPlugin for HooksSettingsPlugin {
             let settings = ctx.require_at(&self.settings)?;
             let files = ctx.require_at(&self.files)?;
             let methods = ctx.require_at(&self.methods)?;
-            settings.register::<HooksDocument>(ctx)?;
-            settings.register::<HooksProjects>(ctx)?;
-            settings.register::<HooksPlugins>(ctx)?;
+            crate::settings::register_typed::<HooksDocument>(&settings, ctx)?;
+            crate::settings::register_typed::<HooksProjects>(&settings, ctx)?;
+            crate::settings::register_typed::<HooksPlugins>(&settings, ctx)?;
             let service = Arc::new(HooksService {
                 settings: settings.clone(),
                 refused: Arc::default(),
@@ -728,25 +713,45 @@ impl DynPlugin for HooksSettingsPlugin {
                         match method.as_str() {
                             "hooks.catalog" => {
                                 let p: SelectionScope = params(value)?;
-                                let user = settings
-                                    .read::<HooksDocument>(SettingsScope::User, &stopping)
-                                    .await
-                                    .map_err(error)?;
-                                let projects = settings
-                                    .read::<HooksProjects>(SettingsScope::User, &stopping)
-                                    .await
-                                    .map_err(error)?;
-                                let plugins = settings
-                                    .read::<HooksPlugins>(SettingsScope::User, &stopping)
-                                    .await
-                                    .map_err(error)?;
+                                let user = crate::settings::read_typed::<HooksDocument>(
+                                    &settings,
+                                    SettingsScope::User,
+                                    &stopping,
+                                )
+                                .await
+                                .map_err(error)?;
+                                let projects = crate::settings::read_typed::<HooksProjects>(
+                                    &settings,
+                                    SettingsScope::User,
+                                    &stopping,
+                                )
+                                .await
+                                .map_err(error)?;
+                                let plugins = crate::settings::read_typed::<HooksPlugins>(
+                                    &settings,
+                                    SettingsScope::User,
+                                    &stopping,
+                                )
+                                .await
+                                .map_err(error)?;
                                 let snapshot = match p.cwd {
                                     Some(cwd) => {
                                         let cwd = canonical_cwd(&cwd).await?;
+                                        let cwd =
+                                            cwd.to_str().map(str::to_owned).ok_or_else(|| {
+                                                error(SettingsError::Invalid(
+                                                    "project cwd must be UTF-8",
+                                                ))
+                                            })?;
                                         let root = settings
-                                            .authorize_project(cwd, &stopping)
+                                            .authorize_project(
+                                                crate::settings::AuthorizeProject { cwd },
+                                                dim_agent_capabilities::host::cancelled_on(
+                                                    &stopping,
+                                                ),
+                                            )
                                             .await
-                                            .map_err(error)?;
+                                            .map_err(face_error)?;
                                         reader
                                             .authorized(root, &user, &projects, &plugins, &stopping)
                                             .await
@@ -784,15 +789,15 @@ impl DynPlugin for HooksSettingsPlugin {
                             }
                             "hooks.save" => {
                                 let p: SaveHooks = params(value)?;
-                                let snapshot = settings
-                                    .update(
-                                        SettingsScope::User,
-                                        &p.expected_revision,
-                                        p.document,
-                                        &stopping,
-                                    )
-                                    .await
-                                    .map_err(error)?;
+                                let snapshot = crate::settings::replace_typed(
+                                    &settings,
+                                    SettingsScope::User,
+                                    &p.expected_revision,
+                                    p.document,
+                                    &stopping,
+                                )
+                                .await
+                                .map_err(error)?;
                                 reply(Revision {
                                     revision: snapshot.revision,
                                 })
@@ -800,19 +805,31 @@ impl DynPlugin for HooksSettingsPlugin {
                             "hooks.set_enabled" => {
                                 let p: SetHookProject = params(value)?;
                                 let cwd = canonical_cwd(&p.cwd).await?;
+                                let cwd = cwd.to_str().map(str::to_owned).ok_or_else(|| {
+                                    error(SettingsError::Invalid("project cwd must be UTF-8"))
+                                })?;
                                 let root = settings
-                                    .authorize_project(cwd, &stopping)
+                                    .authorize_project(
+                                        crate::settings::AuthorizeProject { cwd },
+                                        dim_agent_capabilities::host::cancelled_on(&stopping),
+                                    )
                                     .await
-                                    .map_err(error)?;
+                                    .map_err(face_error)?;
                                 let workspace = settings
-                                    .project_path(root)
-                                    .map_err(error)?
-                                    .to_string_lossy()
-                                    .into_owned();
-                                let snapshot = settings
-                                    .read::<HooksProjects>(SettingsScope::User, &stopping)
-                                    .await
-                                    .map_err(error)?;
+                                    .authorized_projects()
+                                    .into_iter()
+                                    .find(|project| project.root == root)
+                                    .map(|project| project.cwd)
+                                    .ok_or_else(|| {
+                                        error(SettingsError::Invalid("unauthorized project"))
+                                    })?;
+                                let snapshot = crate::settings::read_typed::<HooksProjects>(
+                                    &settings,
+                                    SettingsScope::User,
+                                    &stopping,
+                                )
+                                .await
+                                .map_err(error)?;
                                 if snapshot.revision != p.expected_revision {
                                     return Err(error(SettingsError::Conflict));
                                 }
@@ -827,15 +844,15 @@ impl DynPlugin for HooksSettingsPlugin {
                                         revision: snapshot.revision,
                                     });
                                 }
-                                let snapshot = settings
-                                    .update(
-                                        SettingsScope::User,
-                                        &snapshot.revision,
-                                        document,
-                                        &stopping,
-                                    )
-                                    .await
-                                    .map_err(error)?;
+                                let snapshot = crate::settings::replace_typed(
+                                    &settings,
+                                    SettingsScope::User,
+                                    &snapshot.revision,
+                                    document,
+                                    &stopping,
+                                )
+                                .await
+                                .map_err(error)?;
                                 reply(Revision {
                                     revision: snapshot.revision,
                                 })
@@ -861,9 +878,6 @@ mod tests {
     use rutis_loader::resolve::Build;
     use std::time::Duration;
 
-    /// A hook point reads the sources of the workspace the Session was created
-    /// in; it never registers a root or emits an authorization. Only the
-    /// management methods authorize.
     #[tokio::test]
     async fn a_hook_point_reads_sources_without_authorizing_a_project() {
         let home = std::env::temp_dir().join(format!("dim-hooks-read-{}", uuid::Uuid::new_v4()));
@@ -892,7 +906,7 @@ mod tests {
         wait_active(&root, &views, Duration::from_secs(5), &cancel)
             .await
             .unwrap();
-        let settings = root.get::<SettingsService>().unwrap();
+        let settings = root.get::<Settings>().unwrap();
         let files = root.get::<FileStorage>().unwrap();
         let sources = SettingsHookSources {
             settings: settings.clone(),
@@ -906,13 +920,20 @@ mod tests {
             "an unauthorized workspace has no project source"
         );
         assert!(
-            settings.project_root(&project).is_none(),
+            !settings
+                .authorized_projects()
+                .iter()
+                .any(|authorized| Path::new(&authorized.cwd) == project),
             "a hook point authorized a project"
         );
 
-        // The management path authorizes, then the same read sees the source.
         settings
-            .authorize_project(project.clone(), &cancel)
+            .authorize_project(
+                crate::settings::AuthorizeProject {
+                    cwd: project.to_string_lossy().into_owned(),
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
+            )
             .await
             .unwrap();
         let snapshot = sources.sources(&project, cancel.clone()).await.unwrap();

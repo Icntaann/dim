@@ -3,11 +3,13 @@ mod network;
 
 use crate::{
     managed_provider::{ManagedSearch, ManagedSearchError, WebSearchRequest},
-    settings::{Settings, SettingsChanged, SettingsScope, SourceDeclaration, settings_changes},
+    settings::{
+        ReadUser, Settings, SettingsChanged, SettingsScope, SourceDeclaration, settings_changes,
+    },
 };
 use content::{convert, plain_text, redact};
 use dim_agent_capabilities::{
-    host::{HostFuture, ToolExecutionContext},
+    host::{HostFuture, ToolExecutionContext, cancelled_on},
     tool_registry::{
         ToolConcurrency, ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged,
         ToolRegistry, ToolSourceSet, tool_provider_changes,
@@ -40,8 +42,6 @@ use uuid::Uuid;
 const CACHE_LIMIT: usize = 50 * 1024 * 1024;
 const CACHE_TTL_MS: u64 = 15 * 60_000;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-/// The `web` Settings source and the name the `web_search` source registers
-/// under.
 const SOURCE: &str = "web";
 const SEARCH_TOOL: &str = "web_search";
 
@@ -340,16 +340,10 @@ fn definition(name: &str, description: &str, schema: Value) -> ToolDefinition {
     }
 }
 
-/// The dynamic source that offers `web_search` while a search service is
-/// usable. It owns the set and the tool; the Session state owns no reference
-/// back, so neither outlives the registration.
 struct SearchSource {
     state: Arc<SessionState>,
     tool: Arc<ToolContribution>,
     set: Mutex<Option<Arc<ToolSourceSet>>>,
-    /// Whether the Session's current managed-search need already asked the
-    /// owner for its one observation. Cleared when the configuration stops
-    /// needing the managed account, so a later switch observes again.
     observed: AtomicBool,
 }
 
@@ -374,9 +368,6 @@ impl SearchSource {
         })
     }
 
-    /// Offers or withdraws the set, returning whether it changed. A new set
-    /// carries a new version; an unchanged declaration keeps its version, so
-    /// adoption does not repeat.
     fn set_available(&self, available: bool) -> bool {
         let mut set = self.set.lock().unwrap();
         if available == set.is_some() {
@@ -392,11 +383,6 @@ impl SearchSource {
         true
     }
 
-    /// Re-evaluates the declaration from configuration and the managed
-    /// account, announcing the source when the offered set changed. The first
-    /// evaluation that needs the managed account observes it once through the
-    /// owner, so another process's login or logout is visible without an
-    /// account RPC; afterwards that provider's watch is the source.
     async fn reconcile(&self, cancel: &CancellationToken, session: InstanceId, ctx: &Ctx) {
         let Ok(document) = self.state.document(cancel).await else {
             return;
@@ -434,8 +420,6 @@ struct WebToolHandler {
 }
 
 impl ToolHandler for WebToolHandler {
-    /// A fetch or a search reads a remote page and writes only this Session's
-    /// private page cache.
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
         ToolConcurrency::Concurrent
     }
@@ -524,7 +508,6 @@ struct Hit {
 struct SessionState {
     settings: Arc<Settings>,
     managed: Arc<ManagedSearch>,
-    /// Whether the Session's mount list names `web_search`.
     mounted: bool,
     cache: Mutex<PageCache>,
     closing: CancellationToken,
@@ -532,11 +515,16 @@ struct SessionState {
 }
 
 impl SessionState {
-    /// Reads the business document a declaration decision or a call uses.
     async fn document(&self, cancel: &CancellationToken) -> Result<WebDocument, WebError> {
         let snapshot = self
             .settings
-            .read(SOURCE, SettingsScope::User, cancel)
+            .read_user(
+                ReadUser {
+                    source: SOURCE.into(),
+                    scope: SettingsScope::User,
+                },
+                cancelled_on(cancel),
+            )
             .await
             .map_err(|_| {
                 WebError::new("settings_unavailable", "Web settings could not be read.")
@@ -1016,11 +1004,6 @@ impl SessionState {
     }
 }
 
-/// Whether a `web_search` call would have a service to use: the signed-in
-/// managed account for the default or `dim-oauth` configuration, or an adapter
-/// with its API key for `brave`. An adapter's call-time configuration errors
-/// (an unparsable endpoint or proxy) keep it declared and are reported by the
-/// call.
 fn search_configured(document: &WebDocument, signed_in: bool) -> bool {
     match document.search_service.as_ref() {
         None => signed_in,
@@ -1029,9 +1012,6 @@ fn search_configured(document: &WebDocument, signed_in: bool) -> bool {
     }
 }
 
-/// Whether deciding the declaration needs the managed account: the default
-/// service, or `dim-oauth` without an endpoint or key. An explicit adapter or
-/// an unusable `dim-oauth` configuration answers without an account read.
 fn managed_search_needed(document: &WebDocument) -> bool {
     match document.search_service.as_ref() {
         None => true,

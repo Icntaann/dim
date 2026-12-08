@@ -1,7 +1,3 @@
-//! The auxiliary model call in the model-config profile: the configured
-//! catalog and its declared configuration, the configured connection, and the
-//! shared model host. The run and the binding are the ones every owner of
-//! model selection uses ([AuxiliaryModel §4.3](../../../docs/design/appserver/auxiliary-model.md#43-named-binding)).
 use crate::AimuxModels;
 use dim_agent_capabilities::auxiliary_model::{self, AuxiliaryTarget};
 use dim_agent_capabilities::host::{
@@ -12,8 +8,6 @@ use dim_agent_types::ModelId;
 use std::{future::Future, pin::Pin, sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-/// The configured profile's owner of the operation: the file's catalog, the
-/// connection its `apiKeyEnv` names, and the Aimux model host.
 pub(crate) struct ConfiguredAuxiliary {
     pub(crate) models: Arc<AimuxModels>,
     pub(crate) connection: Arc<dyn ResolveModelConnection>,
@@ -54,8 +48,6 @@ impl CompleteAuxiliary for ConfiguredAuxiliary {
     }
 }
 
-/// The code a model the file does not declare gets, the same one Provider
-/// answers with.
 fn unavailable() -> AuxiliaryError {
     AuxiliaryError {
         code: AuxiliaryErrorCode::ModelUnavailable,

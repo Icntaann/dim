@@ -1,7 +1,3 @@
-//! Timeline export acceptance (ADR 005 D3; timeline-export design §13):
-//! `dim-app-server --export-timeline` reads a store a real App Server wrote,
-//! live and from copies, without changing it.
-
 use super::*;
 use axum::{Json, Router, extract::State, routing::post};
 use dim_agent_runtime::{Timeline, TimelineKey, TimelineStore};
@@ -65,8 +61,6 @@ fn without_array_references(database: &Path) {
     connection.execute_batch("DELETE FROM timeline_content WHERE kind='array-element'; DROP TABLE timeline_array_elements;").unwrap();
 }
 
-/// An OpenAI-compatible provider: the first conversation request reads a
-/// file, the summarizer gets a summary, every other request an answer.
 #[derive(Default)]
 struct Provider {
     requests: AtomicUsize,
@@ -124,7 +118,6 @@ async fn connect(socket: &Path) -> Client {
     );
     client
 }
-/// Submits `text` on `branch` and returns its sequence once idle.
 async fn turn(client: &mut Client, sid: &Value, branch: &str, text: &str) -> u64 {
     assert_ok(
         &client
@@ -144,7 +137,6 @@ async fn idle(client: &mut Client, sid: &Value, branch: &str) -> u64 {
     idle["result"]["sequence"].as_u64().unwrap()
 }
 
-/// Runs the binary's export mode.
 async fn export(database: &Path, session: &str) -> std::process::Output {
     tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
         .args(["--export-timeline", session, "--database"])
@@ -153,7 +145,6 @@ async fn export(database: &Path, session: &str) -> std::process::Output {
         .await
         .unwrap()
 }
-/// The lines of a successful export.
 async fn exported(database: &Path, session: &str) -> Vec<Value> {
     let output = export(database, session).await;
     assert!(
@@ -168,14 +159,12 @@ async fn exported(database: &Path, session: &str) -> Vec<Value> {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
 }
-/// A failed export that wrote nothing; its error line.
 async fn rejected(database: &Path, session: &str) -> String {
     let output = export(database, session).await;
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     String::from_utf8(output.stderr).unwrap()
 }
-/// The branch and event lines of `session` as the TimelineStore reads them.
 async fn stored(database: &Path, session: &str) -> Vec<Value> {
     let db = SqliteStorage::open(database.to_owned()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
@@ -214,14 +203,12 @@ fn kind(line: &Value) -> String {
         line["event"]["name"].as_str().unwrap()
     )
 }
-/// Copies `database` to `path` with SQLite's backup API.
 fn backup(database: &Path, path: &Path) {
     rusqlite::Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .unwrap()
         .backup(rusqlite::MAIN_DB, path, rusqlite::backup::NO_PROGRESS)
         .unwrap();
 }
-/// Decodes a v62 `(uuid_id, event_id BLOB)` pair back into its canonical text ID.
 fn decode_v62_id(uuid_id: i64, bytes: &[u8]) -> String {
     if uuid_id == 1 {
         let arr: [u8; 16] = bytes.try_into().expect("16-byte canonical UUID");
@@ -231,8 +218,6 @@ fn decode_v62_id(uuid_id: i64, bytes: &[u8]) -> String {
     }
 }
 
-/// A content row's plaintext body at any format above v61: v63 may hold a
-/// zstd frame.
 fn stored_content_text(body: rusqlite::types::Value, encoding: i64) -> String {
     let bytes = match body {
         rusqlite::types::Value::Text(text) => text.into_bytes(),
@@ -246,9 +231,6 @@ fn stored_content_text(body: rusqlite::types::Value, encoding: i64) -> String {
     };
     String::from_utf8(plain).unwrap()
 }
-
-/// Downgrades a v62 or v63 copy to exact v61 layout so legacy read-only export
-/// tests can strip further format steps cleanly.
 fn downgrade_v62_to_v61(path: &Path) {
     let connection = rusqlite::Connection::open(path).unwrap();
     type EventRow = (
@@ -463,7 +445,6 @@ fn downgrade_v62_to_v61(path: &Path) {
         .unwrap();
 }
 
-/// A copy of `database` changed by `sql`.
 fn changed(database: &Path, path: &Path, sql: &str) {
     std::fs::copy(database, path).unwrap();
     rusqlite::Connection::open(path)
@@ -471,10 +452,6 @@ fn changed(database: &Path, path: &Path, sql: &str) {
         .execute_batch(sql)
         .unwrap();
 }
-/// Removes what v26 adds from a copy, so that its schema is the v25 one: an
-/// older daemon's store, which the read-only export still reads.
-/// Every format before v30 has no Session origin column; the table is rebuilt
-/// at its v27 text, which the format gate compares character by character.
 fn without_origin_column(database: &Path) {
     rusqlite::Connection::open(database)
         .unwrap()
@@ -490,9 +467,6 @@ fn without_origin_column(database: &Path) {
         .unwrap();
 }
 
-/// Every format before v31 has no reading switches on `timeline_events`: the
-/// table is rebuilt at its v30 text, which the format gate compares character
-/// by character, and its other indexes are recreated.
 fn without_switch_columns(database: &Path) {
     let connection = rusqlite::Connection::open(database).unwrap();
     let indexes: Vec<String> = connection
@@ -555,8 +529,6 @@ fn without_v38_protocol(database: &Path) {
         )
         .unwrap();
 }
-/// Every format before v42 has no `automation` origin: the table is rebuilt at
-/// its v41 text, which the format gate compares character by character.
 fn without_automation_origin(database: &Path) {
     rusqlite::Connection::open(database)
         .unwrap()
@@ -811,49 +783,38 @@ async fn timeline_export_reads_a_live_product_home_and_its_copies() {
             let catalog = if version < 23 {
                 "DROP TABLE session_catalog;"
             } else {
-                // The live store is v55; every copy below it lacks the
-                // workspace index that step adds.
                 "DROP INDEX session_catalog_by_workspace;"
             };
-            // Every format before v28 lacks the grants table.
             let grants = if version < 28 {
                 "DROP TABLE session_grants;"
             } else {
                 ""
             };
-            // Every format before v29 lacks the output ownership table.
             let output = if version < 29 {
                 "DROP TABLE session_output_owners;"
             } else {
                 ""
             };
-            // v25 dropped the end-sequence index; every earlier version has it.
             let end_index = if end_index {
                 "CREATE INDEX timeline_events_by_end ON timeline_events(session_id, branch_id, last_sequence, sequence);"
             } else {
                 ""
             };
-            // A4 retires the tool-use-start index and the position index every
-            // format from v13 and v31 carried, so a copy below A4 restores them.
             let legacy = if version >= 31 {
                 "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start'; CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');"
             } else {
                 "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';"
             };
-            // Every format before v33 lacks the worktree tables.
             let worktrees = if version < 33 {
                 "DROP TABLE session_worktrees; DROP TABLE worktree_directories;"
             } else {
                 ""
             };
-            // v45 adds the directory's last-used time; earlier formats lack it.
             let worktree_time = if (33..45).contains(&version) {
                 "ALTER TABLE worktree_directories DROP COLUMN last_used_at_ms;"
             } else {
                 ""
             };
-            // v55 records the managed worktree's source workspace; earlier
-            // formats lack the column and the index over it.
             let worktree_source = if (33..55).contains(&version) {
                 "DROP INDEX session_worktrees_origins; ALTER TABLE session_worktrees DROP COLUMN source_cwd;"
             } else {
@@ -913,8 +874,6 @@ async fn timeline_export_reads_a_live_product_home_and_its_copies() {
             if version < 30 {
                 without_origin_column(&older);
             } else if version < 42 {
-                // Its text names the columns v26 adds, so it comes before the
-                // rebuild that removes them.
                 without_automation_origin(&older);
             }
             if version < 27 {
@@ -954,7 +913,6 @@ async fn timeline_export_reads_a_live_product_home_and_its_copies() {
     .unwrap();
 }
 
-/// Tags every input message, so its events carry a before trace.
 struct TagInput {
     timeline: rutis::host::Key<Timeline>,
 }

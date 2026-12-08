@@ -136,8 +136,6 @@ fn source_repository(home: &std::path::Path) -> PathBuf {
     repo
 }
 
-/// A real Node plugin reads the same `storageReport` the public client gets
-/// from `storage.report` on one temporary database.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_storage_report_matches_the_plugin_face() {
@@ -160,9 +158,6 @@ async fn node_storage_report_matches_the_plugin_face() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
-
-/// A real Node process plugin returns the documented `{result, discard}` object
-/// through `managedWorktrees.create`; the result and branch cross back.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
@@ -194,11 +189,6 @@ async fn node_managed_worktree_callback_returns_result() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A caller that leaves after a real Node callback returned `{result,
-/// discard}` while the plugin stays reachable: the owner reads `discard` from
-/// the Node object and calls it, then removes the checkout and branch
-/// (#2018). A Node caller itself cannot give up its wait (a JS Promise is not
-/// cancelled), so the test makes the caller leave at the handoff hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_managed_worktree_discard_runs_when_the_caller_leaves() {
@@ -248,11 +238,6 @@ async fn node_managed_worktree_discard_runs_when_the_caller_leaves() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A real Node plugin calls the generated `store` service with its positional
-/// arguments (#2564, #2606): a catalog read selected by one workspace returns
-/// the Rust owner's page, a removal of a directory a Session uses is refused
-/// before its callback runs, and a removal of an unused one runs the plugin's
-/// callback on the checked path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_store_calls_the_generated_service() {
@@ -863,8 +848,6 @@ async fn node_process_typescript_owner_reload_keeps_native_session_work_running(
                 && result.result.is_error != Some(true)
         }))
     }), "the admitted native tool must finish across the optional owner's reload");
-    // The existing Session adopts the replacement owner's tool for its next
-    // request; only the retained old handler stays retired (#241).
     session_typescript::submit(
         &mut client,
         &sessions[0],
@@ -1127,9 +1110,9 @@ async fn node_process_typescript_held_apply_does_not_hold_native_startup() {
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_reads_the_five_host_ports_through_the_product_owners() {
     use dim_agent_capabilities::{
-        execution_settings::ExecutionSettingsHost,
-        host::{ModelSelectionHost, ModelSelectionRequest, SelectableModelsHost},
-        prompt_suggestion::PromptSuggestionSettingsHost,
+        execution_settings::ExecutionSettings,
+        host::{ModelSelectionHost, ModelSelectionRequest, SelectableModelsHost, cancelled_on},
+        prompt_suggestion::PromptSuggestionSettings,
         toolchain::ToolchainSourceHost,
     };
     let home = home();
@@ -1167,9 +1150,9 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
     assert_eq!(
         reply,
         json!({
-            "execution": server.service::<ExecutionSettingsHost>().unwrap().read(cancel.clone()).await.unwrap(),
+            "execution": server.service::<ExecutionSettings>().unwrap().read(cancelled_on(&cancel)).await.unwrap(),
             "toolchains": server.service::<ToolchainSourceHost>().unwrap().list(dim_agent_capabilities::Empty {}).unwrap(),
-            "suggestions": server.service::<PromptSuggestionSettingsHost>().unwrap().read(cancel.clone()).await.unwrap(),
+            "suggestions": server.service::<PromptSuggestionSettings>().unwrap().read(cancelled_on(&cancel)).await.unwrap(),
             "models": models.selectable_models(cancel.clone()).await.unwrap(),
             "modalities": models.selectable_for_modality(cancel).await.unwrap()
         })
@@ -1890,10 +1873,7 @@ async fn node_skills_registration_uses_the_native_catalog_owner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
-    use dim_agent_capabilities::{
-        prompt_sources::BasePromptSettingsHost, skills::SkillsInstructionsSettingsHost,
-        summary_strategy::SummaryPromptSettingsHost,
-    };
+    use dim_agent_capabilities::{host::cancelled_on, prompt_settings::PromptSettings};
     let home = home();
     let mut parts = session_typescript::fixture();
     parts.rows = vec![json!({
@@ -1905,7 +1885,7 @@ async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
     let mut client = Client::new_version(&server, false, 3).await;
     assert_eq!(
         files_available(&mut client, "promptsettingsprobe.read", json!({})).await,
-        json!({"base":null,"skills":null,"summary":null})
+        json!({"base":{"text":null},"skills":{"text":null},"summary":{"text":null}})
     );
     for document in [json!({"base":"B","skills":"K","summary":"S"}), json!({})] {
         let current = client
@@ -1924,20 +1904,23 @@ async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
                 .await,
         );
         let read = files_available(&mut client, "promptsettingsprobe.read", json!({})).await;
-        let base = server.service::<BasePromptSettingsHost>().unwrap();
-        let skills = server.service::<SkillsInstructionsSettingsHost>().unwrap();
-        let summary = server.service::<SummaryPromptSettingsHost>().unwrap();
+        let prompts = server.service::<PromptSettings>().unwrap();
+        let cancel = CancellationToken::new();
         assert_eq!(
             read,
             json!({
-                "base":base.0.base(CancellationToken::new()).await.unwrap(),
-                "skills":skills.0.instructions(CancellationToken::new()).await.unwrap(),
-                "summary":summary.0.system_prompt(CancellationToken::new()).await.unwrap()
+                "base": prompts.base(cancelled_on(&cancel)).await.unwrap(),
+                "skills": prompts.skills(cancelled_on(&cancel)).await.unwrap(),
+                "summary": prompts.summary(cancelled_on(&cancel)).await.unwrap()
             })
         );
         assert_eq!(
             read,
-            json!({"base":document["base"],"skills":document["skills"],"summary":document["summary"]})
+            json!({
+                "base": { "text": document["base"] },
+                "skills": { "text": document["skills"] },
+                "summary": { "text": document["summary"] }
+            })
         );
     }
     drop(client);
@@ -2027,11 +2010,6 @@ async fn node_hooks_registration_uses_the_native_content_owner() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// A TypeScript process part submits through `modalityTasks` (#1878): the one
-// 100 MiB raw-byte budget holds across the bridge, which chunks a large frame.
-// ---------------------------------------------------------------------------
-
 use dim_agent_capabilities::host::ModalityConnection;
 use dim_agent_types::{ModelId, ModelProtocol};
 use dim_modality::{
@@ -2043,8 +2021,6 @@ use rutis::Ctx;
 
 const MODALITY_PROVIDER: &str = "018ec73f-0000-7000-8000-0000000000dd";
 
-/// Serves `image.generate` for the fixture model and settles every job with no
-/// result file: the flow only reads the stored input and the terminal state.
 struct BudgetAdapter;
 
 impl ModalityAdapter for BudgetAdapter {

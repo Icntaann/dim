@@ -174,15 +174,12 @@ async fn unix_bind(
     Ok((listener, owned))
 }
 
-/// Addresses actually bound by the transport plugin.
 pub struct ListenAddresses {
     pub unix_path: Option<PathBuf>,
     pub pipe_name: Option<String>,
     pub websocket_address: Option<SocketAddr>,
 }
 
-/// The `read` reply: the addresses as UTF-8 text, as every path that crosses
-/// is ([service faces §1](../../../docs/design/service-faces.md#1-规则)).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BoundAddresses {
@@ -191,7 +188,6 @@ pub struct BoundAddresses {
     pub websocket_address: Option<String>,
 }
 
-/// What `listenAddresses.read` fails with: `{code, message}`.
 #[derive(Debug, serde::Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum ListenAddressesError {
@@ -201,7 +197,6 @@ pub enum ListenAddressesError {
 
 #[rutis::service]
 impl ListenAddresses {
-    /// The addresses this process bound, if any.
     pub fn read(&self) -> std::result::Result<BoundAddresses, ListenAddressesError> {
         let unix_path = match &self.unix_path {
             Some(path) => Some(path.to_str().map(str::to_owned).ok_or_else(|| {
@@ -219,18 +214,13 @@ impl ListenAddresses {
     }
 }
 
-/// Owns the listeners and accept tasks. Accepting starts once the server is
-/// ready and stops at shutdown intent or unload; a listener failure becomes
-/// the process fault.
 pub(crate) struct TransportPlugin {
     config: Arc<ServerConfig>,
     hub: Key<ConnectionHub>,
     control: Key<ServerControl>,
-    /// With native storage, endpoints bind only once the database lock is held.
     storage: Option<Key<SqliteStorage>>,
 }
 impl TransportPlugin {
-    /// The database lock is a dependency only with native storage.
     pub fn new(names: &Names<'_>, config: Arc<ServerConfig>) -> rutis::Result<Self> {
         Ok(Self {
             hub: names.key()?,
@@ -609,10 +599,6 @@ async fn run_connection(
                     if (1..=PROTOCOL_VERSION).contains(&params.protocol_version)
                         && (entry != Entry::Web || params.protocol_version == PROTOCOL_VERSION) =>
                 {
-                    // An idle shutdown that found the daemon idle has decided
-                    // to close it; the handshake is refused instead of joining
-                    // a daemon that is leaving. Before the decision, this
-                    // connection is counted by it.
                     let _admitted = match hub.admit() {
                         Ok(admitted) => admitted,
                         Err(error) => {
@@ -775,6 +761,7 @@ async fn run_connection(
                                             if params.protocol_version >= 3 {
                                                 features.push("session.history.display.tail");
                                                 features.push("session.history.display.transcript");
+                                                features.push("session.history.display.entries");
                                             }
                                         }
                                     }

@@ -18,11 +18,8 @@ use dim_app_server::session_typescript::SessionTypeScriptConfig;
 use rutis::host::{CtxHost, InstanceId};
 use std::path::PathBuf;
 
-/// Bounds a flow step that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 const FLOW_GUARD: Duration = Duration::from_secs(60);
 
-/// Waits for `step` and fails the flow naming the predicate it missed.
 async fn guard<T>(what: &str, step: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(FLOW_GUARD, step)
         .await
@@ -282,8 +279,6 @@ fn observers(lifecycle_file: &std::path::Path) -> SessionTypeScriptConfig {
     parts
 }
 
-/// Drain real bootstrap broadcasts before publication so the loading-time
-/// sampling assertion does not depend on scheduler timing.
 struct DrainLoadingBroadcast {
     dispatcher: rutis::host::Key<dim_agent_runtime::Dispatcher>,
     identity: rutis::host::Key<dim_agent_runtime::BranchLifecycle>,
@@ -724,12 +719,6 @@ async fn node_session_typescript_broadcast_isolation_fences_and_cleanup() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A Session row's `sessionScope.keep(work)` holds the Session against idle
-/// release while `work` runs, then releases the hold when `work` returns, when
-/// `work` rejects while the row stays alive, or when the calling row unloads
-/// with a hung callback. Single-call bridge interruption while the caller row
-/// stays alive is verified in `session_lifecycle.rs`, since the Node JS runtime
-/// does not cancel outbound Promises.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
@@ -763,7 +752,6 @@ async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
         reply["result"].clone()
     }
 
-    // 1. Normal completion returns `work`'s value and releases the hold.
     let id = new_session(&mut client, json!(["echo"])).await;
     controls.recv().await.unwrap();
     let session = server.agent().unwrap().get_session(&id).unwrap();
@@ -805,7 +793,6 @@ async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
     drop(worker);
     super::collaboration::unload(&server.agent().unwrap(), &id).await;
 
-    // 2. Rejecting `work` while the observer row stays alive releases the hold.
     let id = new_session(&mut client, json!(["echo"])).await;
     controls.recv().await.unwrap();
     let session = server.agent().unwrap().get_session(&id).unwrap();
@@ -870,7 +857,6 @@ async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
     );
     super::collaboration::unload(&server.agent().unwrap(), &id).await;
 
-    // 3. Restarting the calling row releases a hold whose JS callback never settles.
     let id = new_session(&mut client, json!(["echo"])).await;
     let (session_instance, ctx, _, _) = controls.recv().await.unwrap();
     let session = server.agent().unwrap().get_session(&id).unwrap();
@@ -899,13 +885,6 @@ async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Idle unload §13 item 4, the C4 part: with a grace of
-/// 200 ms, a Session that Session TypeScript parts observe unloads once
-/// nothing holds it, the parts' generation ends, and nothing keeps the
-/// released instance alive, even when the Session's own leaf is stalled in a
-/// listener: that leaf's generation ends with the unload, so the listener
-/// returns. Restored, the Session's new events reach the observers again,
-/// and the restored instance is released in the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_observes_a_session_across_idle_unloads() {
@@ -1172,7 +1151,6 @@ async fn node_session_typescript_creation_config_and_misplaced_rows() {
 
 struct CheckedModel {
     names: tokio::sync::mpsc::UnboundedSender<Vec<String>>,
-    /// The full definitions each request carries; a dropped receiver is fine.
     tools: tokio::sync::mpsc::UnboundedSender<Vec<ToolDefinition>>,
 }
 impl ModelDriver for CheckedModel {
@@ -1287,9 +1265,7 @@ impl ToolDriver for SlowTools {
     }
 }
 
-/// The tool names each model request offers.
 type ModelRequests = tokio::sync::mpsc::UnboundedReceiver<Vec<String>>;
-/// The full tool definitions each model request offers.
 type RecordedTools = tokio::sync::mpsc::UnboundedReceiver<Vec<ToolDefinition>>;
 
 pub(super) async fn start(
@@ -1298,8 +1274,6 @@ pub(super) async fn start(
     start_with(config, |_| {}).await
 }
 
-/// `start` with the fixture builder exposed before the server is served, so a
-/// test installs its own parts next to the default ones.
 pub(super) async fn start_with(
     config: ServerConfig,
     install: impl FnOnce(&mut AgentBuilder),
@@ -1310,8 +1284,6 @@ pub(super) async fn start_with(
     (server, requests, release)
 }
 
-/// `start` that also returns the full tool definitions each model request
-/// carries.
 pub(super) async fn start_recording(
     config: ServerConfig,
 ) -> (
@@ -1364,11 +1336,6 @@ fn setup_recording() -> (
     (builder, requests, release, recorded)
 }
 
-/// Waits until the configured plugin row `row` is Active, so the parts its
-/// `apply` registers exist. A plugin row is an optional extension: `serve`
-/// returns while it may still be loading, and a Session that opens before its
-/// parts are registered mounts them only after it is published (process
-/// TypeScript §2.1, ADR 006 D3).
 pub(super) async fn plugin_active(server: &RunningServer, row: &Value) {
     let name = row["name"].as_str().unwrap();
     let loader = server
@@ -1394,10 +1361,6 @@ pub(super) async fn plugin_active(server: &RunningServer, row: &Value) {
     .unwrap_or_else(|_| panic!("plugin row {name} is not Active"));
 }
 
-/// The reply of `method` once the optional row that serves it has registered
-/// it: a Session is published without waiting for its optional rows, and a
-/// namespace is `unknown_method` until its row registers it.
-/// The availability deadline does not cancel an admitted call.
 pub(super) async fn when_served(client: &mut Client, method: &str, params: Value) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -1413,7 +1376,6 @@ pub(super) async fn when_served(client: &mut Client, method: &str, params: Value
     }
 }
 
-/// Whether `reply` says the row that serves its method is not serving yet.
 pub(super) fn waiting(reply: &Value) -> bool {
     ["unknown_method", "service_reloading"].contains(
         &reply["error"]["data"]["appError"]
@@ -1422,11 +1384,6 @@ pub(super) fn waiting(reply: &Value) -> bool {
     )
 }
 
-/// The copies of the registered part `part` that the Session `session`
-/// mounted so far: a part registered by a TypeScript row is a plugin
-/// definition, and a mounter of that Session mounts its own copy. The mounter
-/// is a child of the Session's scope row, so the walk reads the mounter's
-/// enclosing fibers rather than its immediate parent.
 pub(super) fn session_copies(
     ctx: &rutis::Ctx,
     session: InstanceId,
@@ -1457,13 +1414,6 @@ pub(super) fn session_copies(
         .collect()
 }
 
-/// Waits until a Session mounts `part` and the mounted copy is Active. A
-/// Session is published before its parts mount for it (process TypeScript
-/// §2.1, #207), and a row that contributes no method has no served call to
-/// wait on: the copy turns Active once its `apply`, which registers the row's
-/// tools, returns. Callers cover a single Session per server, as
-/// `node_session_typescript_tool_only_first_request_on_create_and_restore`
-/// does.
 pub(super) async fn session_part_active(server: &RunningServer, part: &str) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -1487,14 +1437,6 @@ pub(super) async fn session_part_active(server: &RunningServer, part: &str) {
     .unwrap_or_else(|_| panic!("the Session mounts an active copy of {part}"));
 }
 
-/// The one copy of `part` in the Session `session`, once it is mounted, in
-/// whatever state it reached: callers read copies that stay `Pending` behind a
-/// closed dependency gate or turn `Failed`, so this waits for the copy to
-/// appear, not to start.
-///
-/// A fiber mounted directly into `Pending` need not emit `FiberStatusChanged`,
-/// so the loop re-reads on a short tick besides waking on any status event; the
-/// event keeps the common case immediate and the tick closes the silent mount.
 pub(super) async fn session_copy(
     ctx: &rutis::Ctx,
     session: InstanceId,
@@ -1575,9 +1517,6 @@ async fn node_session_typescript_tools_methods_and_generation_lifetimes() {
     let mut client = Client::new_version(&server, false, 3).await;
     let first = new_session(&mut client, json!(["ts_echo", "native_slow", "echo"])).await;
     let second = new_session(&mut client, json!(["ts_echo", "echo"])).await;
-    // A published Session mounts the row's parts after it is published
-    // (process TypeScript §2.1), so the first turn must wait for them or its
-    // request goes out without the row's tools.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -1810,9 +1749,6 @@ async fn node_session_typescript_restore_fork_delete_and_disabled_parts() {
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session_id = new_session(&mut client, json!(["ts_echo", "echo"])).await;
-    // The Session is published before the row's parts mount (process
-    // TypeScript §2.1): wait for them, or the first request carries no
-    // `ts_echo`.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -1828,9 +1764,6 @@ async fn node_session_typescript_restore_fork_delete_and_disabled_parts() {
     plugin_active(&server, &fixture().rows[0]).await;
     assert!(server.agent().unwrap().get_session(&session_id).is_none());
     let mut client = Client::new_version(&server, false, 3).await;
-    // The call restores the Session and waits until the row's parts are
-    // mounted for it; the restored Session is published before they are
-    // (process TypeScript §2.1).
     when_served(
         &mut client,
         "session.typescript.status",
@@ -1940,7 +1873,6 @@ async fn node_session_typescript_restore_fork_delete_and_disabled_parts() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// The Session's instance, the gate's context, the loader and the registry.
 pub(super) type Control = (
     InstanceId,
     rutis::Ctx,
@@ -1967,7 +1899,6 @@ impl ControlledGate {
             registry: names.key()?,
         })
     }
-    /// A feature whose Session part sends each Session's [`Control`].
     pub(super) fn feature(controls: tokio::sync::mpsc::UnboundedSender<Control>) -> Feature {
         Feature::new("ControlledTypeScriptDependency")
             .session("ControlledTypeScriptDependency", move |names| {
@@ -2070,8 +2001,6 @@ async fn node_session_typescript_pending_parts_keep_native_sessions_available() 
             .await["result"],
         "active"
     );
-    // Once active, the late provider's tool is offered to this Session's
-    // next request without a reload (#241).
     submit(&mut client, &session, r#"tool:echo {"text":"after"}"#).await;
     let mut offered = false;
     while let Ok(names) = requests.try_recv() {
@@ -2254,8 +2183,6 @@ async fn node_session_typescript_rejects_invalid_boundaries_without_disabling_na
     );
 }
 
-/// A `type` array is admitted and offered to the model in canonical form; a
-/// schema the declaration parser still refuses names the tool and the path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_accepts_type_array_schemas_and_names_a_refused_one() {
@@ -2269,9 +2196,6 @@ async fn node_session_typescript_accepts_type_array_schemas_and_names_a_refused_
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut client, json!(["ts_echo", "ts_nullable", "echo"])).await;
-    // The Session is published before the row's parts mount (process
-    // TypeScript §2.1); the first request must wait for the row so it offers
-    // `ts_nullable`.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -2321,8 +2245,6 @@ async fn node_session_typescript_accepts_type_array_schemas_and_names_a_refused_
     server.join().await.unwrap();
 }
 
-/// The registration's third argument carries the ordering class, and an
-/// unknown value is refused at the boundary rather than silently ignored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_takes_the_ordering_class_as_a_registration_option() {
@@ -2365,9 +2287,6 @@ async fn node_session_typescript_takes_the_ordering_class_as_a_registration_opti
     server.join().await.unwrap();
 }
 
-/// A row registers tools through `toolRegistry`, so a plugin declaration may
-/// not assert the MCP identity the host's MCP session writes; the same row's
-/// tool without those fields is still registered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_refuses_a_tool_that_declares_mcp_identity() {
@@ -2406,10 +2325,6 @@ async fn node_session_typescript_refuses_a_tool_that_declares_mcp_identity() {
     server.join().await.unwrap();
 }
 
-/// #207: Session creation does not wait for TypeScript parts, so a published
-/// Session can hold a Failed part. A part that failed before registering its
-/// namespace never held it, so the namespace answers the non-retryable
-/// `unknown_method`, not `service_reloading`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_failed_part_namespace_stays_unknown() {
@@ -2482,12 +2397,6 @@ async fn node_session_typescript_required_tool_only_part_is_in_the_first_request
     };
     let mut saved: Option<String> = None;
     for text in ["created", "restored"] {
-        // A required tool-only part, with no method namespace, is in the
-        // immediate first request after create and after restore
-        // (docs/design/session-typescript.md:429-431). Declaring it required
-        // publishes each Session only once its copy is Active
-        // (`assembly.rs:1525-1538`), so this flow submits with no readiness
-        // wait and still carries the tool.
         let (mut builder, mut requests, _) = setup();
         builder.require_part("SessionToolOnlyFixture");
         let server = serve(
@@ -2515,9 +2424,6 @@ async fn node_session_typescript_required_tool_only_part_is_in_the_first_request
             }
             None => new_session(&mut client, json!(["ts_echo", "echo"])).await,
         };
-        // No readiness wait: the required copy is Active before the Session
-        // is published, both for the created Session and for the one this
-        // round restores by its saved id.
         submit(
             &mut client,
             &session_id,
@@ -2551,11 +2457,6 @@ async fn node_session_typescript_required_tool_only_part_is_in_the_first_request
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// An optional tool-only row may become Active after the Session that opens
-/// before it was published (process TypeScript §2.1, #207), and
-/// `docs/design/session-typescript.md:429-431` calls optional parts "once
-/// they serve": this flow waits for the copy before the turn that must offer
-/// its tool, which is the race the CI failures showed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_optional_tool_only_part_is_called_once_it_serves() {
@@ -2588,9 +2489,6 @@ async fn node_session_typescript_optional_tool_only_part_is_called_once_it_serve
             }
             None => new_session(&mut client, json!(["ts_echo", "echo"])).await,
         };
-        // This row contributes no method to wait on, so load the Session
-        // (`session.methods` pins it, restoring the one the previous round
-        // saved) and wait for the copy whose `apply` registers `ts_echo`.
         assert_ok(
             &client
                 .rpc("session.methods", json!({"sessionId": session_id}))
@@ -2636,7 +2534,6 @@ async fn node_session_typescript_row_reload_settles_tools_and_rejects_retained_h
     let (mut builder, _requests, _) = setup();
     let (send, mut controls) = tokio::sync::mpsc::unbounded_channel();
     builder.require_feature(ControlledGate::feature(send));
-    // This flow needs the fixture before publication, including a late registration.
     builder.require_part("SessionTypeScriptFixture");
     let server = serve(
         builder,
@@ -2654,8 +2551,6 @@ async fn node_session_typescript_row_reload_settles_tools_and_rejects_retained_h
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session_id = new_session(&mut client, json!(["ts_echo", "echo"])).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before reading it.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -2740,8 +2635,6 @@ async fn node_session_typescript_row_reload_settles_tools_and_rejects_retained_h
     server.join().await.unwrap();
 }
 
-/// `dim-app-server --session-rows` installs the file's rows as the
-/// Session TypeScript parts; without it the namespace is unknown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_rows_flag_installs_session_methods() {
@@ -2826,9 +2719,6 @@ async fn node_session_rows_flag_installs_session_methods() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// A tool a TypeScript row registers declares its call's effects, and the
-/// bridge carries them on the `step/tool-result` the Session records
-/// (session boundary A.6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_tool_result_carries_declared_effects() {
@@ -2840,8 +2730,6 @@ async fn node_session_typescript_tool_result_carries_declared_effects() {
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let id = new_session(&mut client, json!(["ts_echo", "echo"])).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first request.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -2880,11 +2768,6 @@ async fn node_session_typescript_tool_result_carries_declared_effects() {
     server.join().await.unwrap();
 }
 
-/// Methods contract A.2 and the C4 binding: a TypeScript method provider
-/// declares a notification, keeps `origin.connectionId`, replies, then sends
-/// the notification through `callChannel`; the client receives it after the
-/// reply. An undeclared name rejects with `undeclared`, and `closed` resolves
-/// after the client disconnects.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_sends_connection_bound_notifications() {
@@ -2897,8 +2780,6 @@ async fn node_session_typescript_sends_connection_bound_notifications() {
     let mut creator = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut creator, json!(["echo"])).await;
     let mut client = Client::new_version(&server, false, 3).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first call.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -2937,8 +2818,6 @@ async fn node_session_typescript_sends_connection_bound_notifications() {
     server.join().await.unwrap();
 }
 
-/// F1: a notification for a call that has replied is written before a later
-/// call's reply, not held behind it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_notification_of_a_replied_call_precedes_a_later_reply() {
@@ -2950,8 +2829,6 @@ async fn node_session_typescript_notification_of_a_replied_call_precedes_a_later
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut client, json!(["echo"])).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first call.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -2994,8 +2871,6 @@ async fn node_session_typescript_notification_of_a_replied_call_precedes_a_later
     server.join().await.unwrap();
 }
 
-/// F1: a call's notification follows that call's reply, not the newest
-/// call's, when two calls are in flight and the later one replies first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_notification_follows_its_own_call_not_the_newest() {
@@ -3007,8 +2882,6 @@ async fn node_session_typescript_notification_follows_its_own_call_not_the_newes
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut client, json!(["echo"])).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first call.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -3054,8 +2927,6 @@ async fn node_session_typescript_notification_follows_its_own_call_not_the_newes
     server.join().await.unwrap();
 }
 
-/// F1: a notification names its call (`callId` is required) and a connection
-/// the row received no call from is `gone`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_call_channel_checks_the_call_and_the_connection() {
@@ -3067,8 +2938,6 @@ async fn node_session_typescript_call_channel_checks_the_call_and_the_connection
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut client, json!(["echo"])).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first call.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -3099,10 +2968,6 @@ async fn node_session_typescript_call_channel_checks_the_call_and_the_connection
     server.join().await.unwrap();
 }
 
-/// A.2: an oversized notification from another language writes nothing and
-/// keeps the connection open. rutis 0.23 chunks frames over 16 MiB, so the
-/// bridge delivers the payload; the refusal a foreign provider observes is the
-/// App Server's own frame limit (`too_large`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_oversized_notification_writes_nothing_and_keeps_the_connection() {
@@ -3114,17 +2979,12 @@ async fn node_session_typescript_oversized_notification_writes_nothing_and_keeps
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut client, json!(["echo"])).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first call.
     when_served(
         &mut client,
         "session.typescript.status",
         json!({"sessionId": session}),
     )
     .await;
-    // The wait's own progress notices (`phase` started and settled, which the
-    // fixture writes before the reply) are the only frames this connection
-    // has taken; the call below must write nothing.
     client.notices.clear();
     let reply = client
         .rpc(
@@ -3149,8 +3009,6 @@ async fn node_session_typescript_oversized_notification_writes_nothing_and_keeps
     server.join().await.unwrap();
 }
 
-/// A.2: a notification for a call that has already replied is written
-/// directly, in order after that reply and before the next reply.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_notification_after_the_reply_goes_out_in_order() {
@@ -3162,8 +3020,6 @@ async fn node_session_typescript_notification_after_the_reply_goes_out_in_order(
     plugin_active(&server, &fixture().rows[0]).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut client, json!(["echo"])).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first call.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -3192,8 +3048,6 @@ async fn node_session_typescript_notification_after_the_reply_goes_out_in_order(
     server.join().await.unwrap();
 }
 
-/// A.2: after its connection closes, the foreign binding answers a name the
-/// generation did not declare `undeclared`, and a declared name `gone`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_closed_connection_does_not_hide_an_undeclared_name() {
@@ -3206,8 +3060,6 @@ async fn node_session_typescript_closed_connection_does_not_hide_an_undeclared_n
     let mut creator = Client::new_version(&server, false, 3).await;
     let session = new_session(&mut creator, json!(["echo"])).await;
     let mut client = Client::new_version(&server, false, 3).await;
-    // The Session is published before the row's parts mount for it (process
-    // TypeScript §2.1), so wait for the row before the first call.
     when_served(
         &mut client,
         "session.typescript.status",
@@ -3256,8 +3108,8 @@ async fn node_session_typescript_closed_connection_does_not_hide_an_undeclared_n
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_command_rules_share_the_native_owner_and_survive_another_session_closing() {
     use dim_agent_capabilities::{
-        host::{HostError, HostFuture},
-        permission::{CommandRules, ReadCommandRules},
+        host::{HostError, HostFuture, cancelled_on},
+        permission::{PermissionRules, ReadCommandRules},
     };
     use dim_agent_types::{CommandMatch, CommandRule, CommandRuleDecision};
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -3295,34 +3147,14 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
         mode: AtomicU8::new(0),
         started,
     });
-    let binding = Arc::new(CommandRules(owner.clone()));
-    let mut native_only = AgentBuilder::new(AgentConfig::default());
-    native_only
-        .catalog_mut()
-        .register_instance::<CommandRules>("commandRules", dim_agent_runtime::SESSION_GROUP);
-    native_only.session_value(binding.clone());
-    native_only
-        .install(&mut dim_agent_runtime::Modules::new(), [])
-        .await
-        .unwrap();
-    native_only.session_data_value(binding.clone());
-    let error = native_only
-        .install(&mut dim_agent_runtime::Modules::new(), [])
-        .await
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("commandRules is not a shared Session service"),
-        "{error}"
-    );
+    let binding = Arc::new(PermissionRules::new(owner.clone()));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install_with_prompt_capability(
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
     builder
-        .session_data_value(binding.clone())
+        .session_value(binding.clone())
         .session_data_value(Arc::new(dim_agent_capabilities::host::PromptHost(
             Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
         )))
@@ -3357,7 +3189,10 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
     process_typescript::select_model(&mut client).await;
     let first = new_session(&mut client, json!([])).await;
     let second = new_session(&mut client, json!([])).await;
-    let expected = binding.read(CancellationToken::new()).await.unwrap();
+    let expected = binding
+        .rules(cancelled_on(&CancellationToken::new()))
+        .await
+        .unwrap();
     for id in [&first, &second] {
         let reply = when_served(
             &mut client,
@@ -3368,7 +3203,12 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
         assert_eq!(reply["result"], json!({"sessionId":id, "reply":expected}));
     }
     owner.mode.store(1, Ordering::SeqCst);
-    assert!(binding.read(CancellationToken::new()).await.is_err());
+    assert!(
+        binding
+            .rules(cancelled_on(&CancellationToken::new()))
+            .await
+            .is_err()
+    );
     let failed = client
         .rpc("session.commandrules.read", json!({"sessionId":first}))
         .await;
@@ -3376,7 +3216,7 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
     assert_eq!(
         failed["result"]["error"],
         json!({
-            "code":"unavailable", "message":"command rules source unavailable"
+            "code":"failed", "message":"command rules source unavailable"
         })
     );
     owner.mode.store(2, Ordering::SeqCst);
@@ -3426,9 +3266,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         routing::get,
     };
     use dim_agent_capabilities::{
-        host::PromptHost,
-        permission::{CommandRules, NoCommandRules},
-        prompt::InitialPromptConfiguration,
+        host::PromptHost, permission::PermissionRules, prompt::InitialPromptConfiguration,
         prompt_registry::PromptRegistryPlugin,
     };
     use dim_agent_runtime::PromptSourceTarget;
@@ -3510,7 +3348,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
     builder
-        .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))))
+        .session_value(Arc::new(PermissionRules::empty()))
         .require_feature(
             Feature::new("PromptRegistry").session("PromptRegistry", |names| {
                 Ok(Box::new(PromptRegistryPlugin::new(names)?))

@@ -1,6 +1,3 @@
-//! A requested Session extension is the Session scope's: it mounts its
-//! plugins before the Session publishes, they leave with it, and an extension
-//! that fails fails creation with its own error (#602).
 use dim_agent_capabilities::defaults;
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::{
@@ -17,8 +14,6 @@ use std::time::Duration;
 
 const GROUP: &str = "extension-probe";
 
-/// What one extension part saw: that it ran, the Session's phase when it ran,
-/// and that it left with the Session.
 struct Probe {
     mounted: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,

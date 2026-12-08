@@ -1,8 +1,3 @@
-//! Prompt sources: the system prompt (`dim/base`, `dim/session`), the
-//! AGENTS.md rules (`dim/instructions/project`, `dim/instructions/user`) and
-//! the runtime environment, date and reply-language states. Prompt delivers
-//! them; each loaded branch checks the changing ones and has Prompt adopt
-//! changes.
 use crate::{
     context_block,
     host::{HostError, HostFuture, LoadPrompt, PromptHost},
@@ -36,9 +31,6 @@ pub const SESSION: &str = "dim/session";
 pub const ENVIRONMENT: &str = "dim/environment/context";
 pub const DATE: &str = "dim/environment/date";
 pub const LANGUAGE: &str = "dim/language";
-/// Sources whose content changes while a Session runs, compared by each
-/// loaded branch. The reply language is Session-wide: a side branch that was
-/// loaded before an update adopts it through this comparison.
 const CHECKED: [&str; 5] = [
     PROJECT_INSTRUCTIONS,
     USER_INSTRUCTIONS,
@@ -47,33 +39,18 @@ const CHECKED: [&str; 5] = [
     LANGUAGE,
 ];
 
-/// Today's date as `YYYY-MM-DD` in the process-local time zone.
 pub type Today = Arc<dyn Fn() -> String + Send + Sync>;
 
-/// How often a loaded branch compares the AGENTS.md files, the runtime
-/// environment and the local date with what it adopted. Polling the wall clock, instead of sleeping
-/// until midnight on the monotonic clock, follows system sleep and clock or
-/// zone changes; polling the files avoids watchers tied to branch lifetimes.
 pub(crate) const DATE_CHECK: Duration = Duration::from_secs(60);
 
-/// Registers PromptSources with the process-local clock.
 pub fn install(builder: &mut AgentBuilder) {
     install_with_clock(builder, Arc::new(local_today), DATE_CHECK);
 }
 
-/// Registers PromptSources with a replaceable date source, checked every
-/// `every`.
 pub fn install_with_clock(builder: &mut AgentBuilder, today: Today, every: Duration) {
     install_with_config(builder, today, every, PromptSourcesConfig::default());
 }
 
-/// [`install_with_clock`] with the policy texts at their factory
-/// configuration: a candidate replaces its built-in text, and the default
-/// configuration keeps every built-in text ([PromptSources §2],
-/// [model-prompts §8.1]).
-///
-/// [PromptSources §2]: ../../../docs/design/plugins/PromptSources.md
-/// [model-prompts §8.1]: ../../../docs/design/model-prompts.md
 pub fn install_with_config(
     builder: &mut AgentBuilder,
     today: Today,
@@ -106,7 +83,6 @@ pub fn install_with_config(
     );
 }
 
-/// Every source this capability provides, in delivery order.
 const SOURCES: [&str; 7] = [
     BASE,
     SESSION,
@@ -117,7 +93,6 @@ const SOURCES: [&str; 7] = [
     LANGUAGE,
 ];
 
-/// Refreshes dynamic sources without replacing adopted System entries.
 pub fn refresh_update() -> ConfigureUpdate {
     ConfigureUpdate {
         sources: targets(CHECKED),
@@ -125,7 +100,6 @@ pub fn refresh_update() -> ConfigureUpdate {
     }
 }
 
-/// The update that has Prompt adopt the reply-language state alone.
 pub fn language_update() -> ConfigureUpdate {
     ConfigureUpdate {
         sources: targets([LANGUAGE]),
@@ -133,10 +107,6 @@ pub fn language_update() -> ConfigureUpdate {
     }
 }
 
-/// The one sentence the `dim/language` state carries: the setting itself,
-/// never an instruction ([PromptSources §3]).
-///
-/// [PromptSources §3]: ../../../docs/design/plugins/PromptSources.md
 pub fn language_body(language: ReplyLanguage) -> String {
     format!(
         "The operator set this session's reply language to {}.",
@@ -144,9 +114,6 @@ pub fn language_body(language: ReplyLanguage) -> String {
     )
 }
 
-/// The `dim/language` entry the operator's selection contributes to `scope`, or
-/// `None` when the language was cleared. A caller that adopts the language
-/// source by name builds it here, so the body stays the owner's.
 pub fn language_entry(language: Option<ReplyLanguage>, scope: PromptScope) -> Option<PromptEntry> {
     let body = language.map(language_body)?;
     Some(PromptEntry {
@@ -159,7 +126,6 @@ pub fn language_entry(language: Option<ReplyLanguage>, scope: PromptScope) -> Op
     })
 }
 
-/// The Session System entry used by both creation and explicit profile adoption.
 pub fn session_entry(body: String, scope: PromptScope) -> Option<PromptEntry> {
     (!body.trim().is_empty()).then(|| PromptEntry {
         source: SESSION.into(),
@@ -171,7 +137,6 @@ pub fn session_entry(body: String, scope: PromptScope) -> Option<PromptEntry> {
     })
 }
 
-/// Mirrors TS `formatCurrentDate`.
 pub fn local_today() -> String {
     jiff::Zoned::now().strftime("%Y-%m-%d").to_string()
 }
@@ -263,8 +228,6 @@ fn xml_tag(name: &str, value: &str) -> String {
     format!("<{name}>{}</{name}>", context_block::text(value))
 }
 
-/// The runtime environment (TS `renderRuntimeEnvironment`): one tag per
-/// line, values escaped; the date is its own source.
 fn environment(
     platform: &HostInfo,
     cwd: &str,
@@ -379,62 +342,15 @@ async fn load_instructions(
         .map_err(|_| HostError::failed("AGENTS.md read task failed"))?
 }
 
-/// Factory configuration of the sources' policy texts ([PromptSources §2]).
-/// The product sets none of them, so the built-in texts are in force.
 #[derive(Clone, Default)]
 pub struct PromptSourcesConfig {
-    /// `dim/base` in place of the built-in identity and rules.
     pub base: Option<Arc<str>>,
-    /// The shell guidance the environment source carries, per edition.
     pub shell_guidance: Option<Arc<dyn Fn(ShellEdition) -> String + Send + Sync>>,
-    /// The file-encoding guidance the environment source carries.
     pub file_encoding_guidance: Option<Arc<str>>,
 }
 
-/// The host's user override of `dim/base`. `None` keeps this plugin's factory
-/// configuration or the built-in text.
-pub trait BasePromptSettings: Send + Sync + 'static {
-    fn base(&self, cancel: CancellationToken) -> HostFuture<'_, Option<Arc<str>>>;
-}
-
-pub struct BasePromptSettingsHost(pub Arc<dyn BasePromptSettings>);
-
-impl rutis_bridge::session::HostDispatch for BasePromptSettingsHost {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({"base":"async"}))
-    }
-
-    fn invoke(
-        &self,
-        method: &str,
-        args: rutis_bridge::session::Value,
-    ) -> rutis_bridge::session::Reply {
-        const NAME: &str = "basePromptSettingsHost";
-        if method != "base" {
-            return Err(crate::port_faces::unknown_method(NAME, method));
-        }
-        let crate::port_faces::Empty {} = crate::port_faces::request(NAME, args)?;
-        let owner = self.0.clone();
-        crate::port_faces::serving(NAME, async move {
-            let cancel = CancellationToken::new();
-            let _abandoned = cancel.clone().drop_guard();
-            owner
-                .base(cancel)
-                .await
-                .map_err(crate::host::ModelPortError::from)
-        })
-    }
-}
-/// The Session's reply language, when the operator selected one: the live
-/// value the `dim/language` source reads and the App Server's
-/// `session.language.*` methods change. It starts from `SessionConfig.language`
-/// when the Session is created or restored.
 pub struct SessionLanguage {
     language: std::sync::Mutex<Option<ReplyLanguage>>,
-    /// Serializes the Session's reads and updates of the value and its
-    /// adopted entry with each branch's own check: an update writes the
-    /// record and the value and then has Prompt adopt it, and a check that
-    /// ran between those steps would adopt the value the update replaces.
     gate: tokio::sync::Mutex<()>,
 }
 impl SessionLanguage {
@@ -444,20 +360,15 @@ impl SessionLanguage {
             gate: tokio::sync::Mutex::new(()),
         }
     }
-    /// The Session's language gate: held across a value's whole update and
-    /// across a branch's whole check, so the two never interleave.
     pub async fn gate(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.gate.lock().await
     }
-    /// Replaces the value with `language`.
     pub fn replace(&self, language: Option<ReplyLanguage>) -> Option<ReplyLanguage> {
         *self.language.lock().expect("session language") = language;
         language
     }
 }
 
-/// The `get` reply: the Session's reply language when the operator selected
-/// one, `null` otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionLanguageReply {
@@ -466,10 +377,6 @@ pub struct SessionLanguageReply {
 
 #[rutis::service]
 impl SessionLanguage {
-    /// The reply language the operator selected, as data. The App Server's
-    /// `session.language.get` answers the same value; its update also writes
-    /// the Session record and has Prompt adopt the source, so changing the
-    /// value is not this face's operation.
     pub fn get(&self) -> SessionLanguageReply {
         SessionLanguageReply {
             language: *self.language.lock().expect("session language"),
@@ -477,8 +384,6 @@ impl SessionLanguage {
     }
 }
 
-/// The Session's reply-language cell, reachable from its branches: the App
-/// Server's Session methods read and change it through `main`'s service.
 pub struct PromptSourcesBranch {
     language: Arc<SessionLanguage>,
 }
@@ -589,14 +494,13 @@ impl LoadPrompt for Sources {
     }
 }
 
-/// Session part: registers each of its sources with the prompt registry.
 pub struct PromptSourcesPlugin {
     platform: Key<HostPlatform>,
     config: Key<SessionScope>,
     tools: Key<ToolRegistry>,
     registry: Key<PromptRegistry>,
     language: Key<SessionLanguage>,
-    settings: Option<Key<BasePromptSettingsHost>>,
+    settings: Option<Key<crate::prompt_settings::PromptSettings>>,
     pub today: Today,
     policy: PromptSourcesConfig,
 }
@@ -604,8 +508,6 @@ impl PromptSourcesPlugin {
     pub fn new(names: &Names<'_>, today: Today) -> rutis::Result<Self> {
         Self::with_config(names, today, PromptSourcesConfig::default())
     }
-    /// The plugin with a candidate's policy texts at its factory
-    /// configuration ([PromptSources §2](../../../docs/design/plugins/PromptSources.md)).
     pub fn with_config(
         names: &Names<'_>,
         today: Today,
@@ -618,8 +520,8 @@ impl PromptSourcesPlugin {
             registry: names.key()?,
             language: names.key()?,
             settings: names
-                .registered::<BasePromptSettingsHost>()
-                .then(|| names.key::<BasePromptSettingsHost>())
+                .registered::<crate::prompt_settings::PromptSettings>()
+                .then(|| names.key::<crate::prompt_settings::PromptSettings>())
                 .transpose()?,
             today,
             policy,
@@ -651,9 +553,6 @@ impl DynPlugin for PromptSourcesPlugin {
             );
             let tools = ctx.require_at(&self.tools)?;
             let registry = ctx.require_at(&self.registry)?;
-            // Apply runs once per Session instance: builder rows cannot
-            // reload, and every rebuilt daemon or fork creates a new
-            // instance, each reading its record.
             let language = Arc::new(SessionLanguage::new(config.language));
             let mut policy = self.policy.clone();
             if policy.base.is_none() {
@@ -663,12 +562,16 @@ impl DynPlugin for PromptSourcesPlugin {
                 };
                 if let Some(settings) = settings {
                     match settings
-                        .0
-                        .base(ctx.cancellation_token().child_token())
+                        .base(crate::host::cancelled_on(
+                            &ctx.cancellation_token().child_token(),
+                        ))
                         .await
                     {
-                        Ok(Some(base)) => policy.base = Some(base),
-                        Ok(None) => {}
+                        Ok(reply) => {
+                            if let Some(base) = reply.text {
+                                policy.base = Some(Arc::from(base));
+                            }
+                        }
                         Err(error) => {
                             tracing::warn!(%error, "base prompt setting was not read")
                         }
@@ -693,11 +596,6 @@ impl DynPlugin for PromptSourcesPlugin {
     }
 }
 
-/// Branch part: while the branch is loaded, compares what the checked
-/// sources hold now (AGENTS.md, runtime environment, date, reply language)
-/// with what Prompt adopted on this branch, and has Prompt adopt any
-/// difference. Opening loads are reused; periodic checks begin one `every`
-/// later. A part reloaded on an active branch checks immediately.
 pub struct PromptSourcesBranchPlugin {
     branch: Key<BranchLifecycle>,
     host: Key<PromptHost>,

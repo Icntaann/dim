@@ -108,8 +108,6 @@ impl Drop for Database {
         let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
     }
 }
-/// A completed compaction replacing everything before `retain_from` with one
-/// summary message.
 fn completed(retain_from: &str, summary: &str, through: u64) -> ContextCompactionData {
     ContextCompactionData {
         turn_id: Some("completed-turn".into()),
@@ -188,13 +186,7 @@ async fn append(
         .unwrap()
         .unwrap()
 }
-/// How long a flow waits for the writer to publish a write before it fails
-/// instead of hanging. A hang guard, not a performance bound: the largest
-/// append a flow makes (14,336 records) takes about 2 s on a quiet machine,
-/// almost all of it the writer's own per-record work.
 const PUBLISHED: Duration = Duration::from_secs(180);
-/// Queues `records` and returns their publish result, which fails the test
-/// after `PUBLISHED`.
 fn queue(
     store: &SqliteTimelineStore,
     key: TimelineKey,
@@ -217,22 +209,13 @@ fn queue(
             .unwrap()
     }
 }
-/// How long a flow waits for the Session fact it asserts on, such as a close,
-/// before it fails instead of hanging.
 const SETTLED: Duration = Duration::from_secs(10);
-/// Bounds a whole flow that has no deadline of its own; a real hang still
-/// fails instead of holding the test binary.
 const FLOW_GUARD: Duration = Duration::from_secs(60);
-/// Waits for `fact` and fails the flow with `what` when it never holds.
 async fn settled<T>(what: &str, fact: impl Future<Output = T>) -> T {
     tokio::time::timeout(SETTLED, fact)
         .await
         .unwrap_or_else(|_| panic!("the flow never observed that {what}"))
 }
-/// Appends `records` and holds the writer thread in their publish callback,
-/// after their round committed, until the returned sender drops, which a
-/// failing test's unwinding also does. The batches queued meanwhile all meet
-/// in the writer's next round.
 async fn hold_writer(
     store: &SqliteTimelineStore,
     key: TimelineKey,
@@ -258,8 +241,6 @@ async fn hold_writer(
     release
 }
 
-/// The tables of the documented record example that hold business rows, in
-/// an order foreign keys accept.
 const BUSINESS_TABLES: &[&str] = &[
     "settings_documents",
     "providers",
@@ -281,15 +262,11 @@ const BUSINESS_TABLES: &[&str] = &[
     "session_metadata",
     "session_catalog",
 ];
-/// The business tables each upgrade step adds: v15's, then v16's, v28's and
-/// v29's; v17, v18, v19 through v22 and v24 add none; v27 only alters columns.
 const V15_TABLES: [&str; 2] = ["session_files", "session_file_owners"];
 const V16_TABLES: [&str; 1] = ["session_metadata"];
 const V28_TABLES: [&str; 1] = ["session_grants"];
 const V29_TABLES: [&str; 1] = ["session_output_owners"];
 const V33_TABLES: [&str; 2] = ["worktree_directories", "session_worktrees"];
-/// The columns `table` has, so a record example written for a later format
-/// contributes only the cells an older table can hold.
 fn table_columns(connection: &Connection, table: &str) -> Vec<String> {
     connection
         .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
@@ -300,22 +277,10 @@ fn table_columns(connection: &Connection, table: &str) -> Vec<String> {
         .unwrap()
 }
 
-/// Inserts the rows of `tables` from the complete record example in
-/// native-storage-format.md.
 fn insert_documented_records(connection: &Connection, tables: &[&str]) {
     use rusqlite::{params_from_iter, types::Value as SqlValue};
-    let document = include_str!("../../../docs/design/appserver/native-storage-format.md");
-    let json = document
-        .split_once("## 完整记录示例")
-        .unwrap()
-        .1
-        .split_once("```json\n")
-        .unwrap()
-        .1
-        .split_once("\n```")
-        .unwrap()
-        .0;
-    let example: serde_json::Value = serde_json::from_str(json).unwrap();
+    let example: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/native_storage_records.json")).unwrap();
     let v62 = is_v62_store(connection);
     for table in tables {
         for row in example[table].as_array().unwrap() {
@@ -385,8 +350,6 @@ fn insert_documented_records(connection: &Connection, tables: &[&str]) {
     }
 }
 
-/// The documented example predates the two context switches (v31): a store
-/// that holds it has them set from each row's kind, as the upgrade writes them.
 fn write_documented_context_switches(connection: &Connection) {
     let keys = |list: &[&str]| {
         list.iter()
@@ -408,8 +371,6 @@ fn write_documented_context_switches(connection: &Connection) {
         .unwrap();
 }
 
-/// The v13 schema exactly as v13 daemons wrote it, frozen here so that tests
-/// can build disposable v13 stores after the daemon moved on.
 const V13_SCHEMA: &[&str] = &[
     "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 13))",
     "CREATE TABLE settings_documents (source TEXT NOT NULL PRIMARY KEY, version INTEGER NOT NULL CHECK(version > 0), document TEXT NOT NULL, imported_revision TEXT NOT NULL)",
@@ -429,18 +390,14 @@ const V13_SCHEMA: &[&str] = &[
     "CREATE INDEX timeline_events_by_id ON timeline_events(session_id, event_id) WHERE event_id IS NOT NULL",
     "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start'",
 ];
-/// What v15 adds to v13 besides the marker, frozen likewise.
 const V15_ADDITIONS: &[&str] = &[
     "CREATE TABLE session_files (file_id TEXT NOT NULL PRIMARY KEY, node TEXT, writer TEXT)",
     "CREATE TABLE session_file_owners (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), file_id TEXT NOT NULL REFERENCES session_files(file_id), PRIMARY KEY (session_id, file_id))",
     "CREATE INDEX session_file_owners_by_file ON session_file_owners(file_id)",
 ];
-/// What v16 adds to v15 besides the marker.
 const V16_ADDITIONS: &[&str] = &[
     "CREATE TABLE session_metadata (session_id TEXT NOT NULL PRIMARY KEY REFERENCES agent_sessions(session_id), revision INTEGER NOT NULL CHECK (revision > 0), title TEXT, title_source TEXT CHECK (title_source IN ('auto', 'manual')), CHECK ((title IS NULL) = (title_source IS NULL)))",
 ];
-/// The v26 text of the two tables v27 adds a column to, and what v27 adds to
-/// them besides the marker.
 const AGENT_SESSIONS_V25: &str = "CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0))";
 const AGENT_SESSIONS_V27: &str = "CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id))";
 const AGENT_SESSIONS_V30: &str = "CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown')))";
@@ -463,7 +420,6 @@ const V29_ADDITIONS: &[&str] = &[
 const V31_ADDITIONS: &[&str] = &[
     "CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction')",
 ];
-/// The two indexes v31 added and v32 replaces with one.
 const V31_REPLACED: &[&str] = &[
     "CREATE INDEX timeline_events_render ON timeline_events(session_id, branch_id, sequence) WHERE context_render = 1",
     "CREATE INDEX timeline_events_state ON timeline_events(session_id, branch_id, sequence) WHERE context_state = 1",
@@ -476,8 +432,6 @@ const V33_ADDITIONS: &[&str] = &[
     "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))",
     "CREATE INDEX session_worktrees_by_directory ON session_worktrees(repository, root, session_id)",
 ];
-/// The same tables from v42, whose `worktree_directories` carries the
-/// last-used time; `schema_of` returns the schema a format actually has.
 const SESSION_WORKTREES_V45: &str = "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))";
 const SESSION_WORKTREES_V55: &str = "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, source_cwd TEXT, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))";
 const V33_ADDITIONS_V45: &[&str] = &[
@@ -551,8 +505,6 @@ const V57_ADDITIONS: &[&str] = &[
     "CREATE TABLE session_launch_keys (launch_id TEXT NOT NULL PRIMARY KEY, fingerprint TEXT NOT NULL, session_id TEXT, policy TEXT, worktree TEXT, published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0, 1)), created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0))",
 ];
 
-/// Takes a live store back to before v55: the worktree table without the
-/// recorded source and without the index over it.
 fn drop_v55(connection: &Connection) {
     connection
         .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
@@ -605,8 +557,6 @@ fn is_v62_store(connection: &Connection) -> bool {
         .is_some()
 }
 
-/// A content row's plaintext body at any format above v61: v63 may hold a
-/// zstd frame.
 fn stored_content_text(body: rusqlite::types::Value, encoding: i64) -> String {
     let bytes = match body {
         rusqlite::types::Value::Text(text) => text.into_bytes(),
@@ -620,10 +570,6 @@ fn stored_content_text(body: rusqlite::types::Value, encoding: i64) -> String {
     };
     String::from_utf8(plain).unwrap()
 }
-
-/// Rewrites a v62 store back to exact v61 physical schema and representations
-/// so legacy downgrade tests can build authentic pre-v62 fixtures from a fresh
-/// store.
 fn downgrade_v62_to_v61(connection: &Connection) {
     if !is_v62_store(connection) {
         return;
@@ -852,8 +798,6 @@ fn downgrade_v62_to_v61(connection: &Connection) {
         .unwrap();
 }
 
-/// Rewrites a v62 store back to exact v60 physical schema (including the two
-/// schema indexes retired in v61).
 fn downgrade_v62_to_v60(connection: &Connection) {
     downgrade_v62_to_v61(connection);
     connection
@@ -867,9 +811,6 @@ fn downgrade_v62_to_v60(connection: &Connection) {
         .unwrap();
 }
 
-/// Removes the provider tables v51 added, the worktree source v55 added and
-/// the workspace index v56 added; fixtures that take a live store back to an
-/// earlier format call this.
 fn drop_v51(connection: &Connection) {
     downgrade_v62_to_v60(connection);
     connection
@@ -928,17 +869,12 @@ fn drop_v40(connection: &Connection) {
     connection.execute_batch(&format!(
         "DROP INDEX session_owners_by_agent; ALTER TABLE session_owners RENAME TO session_owners_before_v41; {SESSION_OWNERS_V37}; INSERT INTO session_owners SELECT * FROM session_owners_before_v41; DROP TABLE session_owners_before_v41; CREATE INDEX session_owners_by_agent ON session_owners(agent_id, protocol_version, session_id);"
     )).unwrap();
-    // A store from before v42 has no last-used column; the downgraded copies
-    // those tests compare against `schema_of` below 42 must not carry it.
     connection
         .execute_batch("ALTER TABLE worktree_directories DROP COLUMN last_used_at_ms")
         .unwrap();
 }
 const SESSION_OWNERS_V37: &str = "CREATE TABLE session_owners(session_id TEXT PRIMARY KEY REFERENCES agent_sessions(session_id), agent_id TEXT NOT NULL REFERENCES agents(agent_id), protocol_version INTEGER NOT NULL CHECK(protocol_version IN (1, 2, 3)))";
 const SESSION_OWNERS_V38: &str = "CREATE TABLE session_owners(session_id TEXT PRIMARY KEY REFERENCES agent_sessions(session_id), agent_id TEXT NOT NULL REFERENCES agents(agent_id), protocol_version INTEGER NOT NULL CHECK(protocol_version IN (1, 2, 3, 4)))";
-/// Rewrites `agent_sessions` at its text before v42, as test fixtures do when
-/// they take a live store back to an earlier format: #1421 widened the
-/// column's CHECK, and the format gate compares the statement verbatim.
 fn without_automation_origin(connection: &Connection) {
     drop_v51(connection);
     connection
@@ -1079,7 +1015,6 @@ fn schema_of(version: u32) -> Vec<String> {
     statements.sort();
     statements
 }
-/// Builds a disposable v13 store, as a v13 daemon created it.
 fn v13_store(path: &std::path::Path) -> Connection {
     let connection = Connection::open(path).unwrap();
     for sql in V13_SCHEMA {
@@ -1090,8 +1025,6 @@ fn v13_store(path: &std::path::Path) -> Connection {
         .unwrap();
     connection
 }
-/// Builds a disposable store of v16's tables under `marker`, as a v16 daemon
-/// created it, or a v17 or v18 daemon, which added no table.
 fn v16_tables_store(path: &std::path::Path, marker: u32) -> Connection {
     let connection = Connection::open(path).unwrap();
     for sql in V13_SCHEMA.iter().chain(V15_ADDITIONS).chain(V16_ADDITIONS) {
@@ -1104,7 +1037,6 @@ fn v16_tables_store(path: &std::path::Path, marker: u32) -> Connection {
         .unwrap();
     connection
 }
-/// Builds the v23 table layout under its v23 or v24 marker.
 fn catalog_store(path: &std::path::Path, marker: u32) -> Connection {
     let connection = v16_tables_store(path, marker);
     for sql in V23_ADDITIONS {
@@ -1112,8 +1044,6 @@ fn catalog_store(path: &std::path::Path, marker: u32) -> Connection {
     }
     connection
 }
-/// Builds a disposable v25 store, as #674's daemon created it: the v24
-/// layout without `timeline_events_by_end`.
 fn v25_store(path: &std::path::Path) -> Connection {
     let connection = catalog_store(path, 25);
     connection
@@ -1121,7 +1051,6 @@ fn v25_store(path: &std::path::Path) -> Connection {
         .unwrap();
     connection
 }
-/// Builds a disposable v15 store, as a v15 daemon created it.
 fn v15_store(path: &std::path::Path) -> Connection {
     let connection = Connection::open(path).unwrap();
     for sql in V13_SCHEMA.iter().chain(V15_ADDITIONS) {
@@ -1134,8 +1063,6 @@ fn v15_store(path: &std::path::Path) -> Connection {
         .unwrap();
     connection
 }
-/// Whether the store has the schema object `name`.
-/// The schema statements of a store, sorted.
 fn schema(connection: &Connection) -> Vec<String> {
     let version = connection
         .query_row("SELECT version FROM agent_store_format", [], |row| {
@@ -1165,7 +1092,6 @@ fn schema(connection: &Connection) -> Vec<String> {
     statements.sort();
     statements
 }
-/// Whether the store holds the named index.
 fn indexed(connection: &Connection, name: &str) -> bool {
     connection
         .query_row(
@@ -1175,7 +1101,6 @@ fn indexed(connection: &Connection, name: &str) -> bool {
         )
         .unwrap()
 }
-/// Every row of `table`, rendered and sorted.
 fn rows(connection: &Connection, table: &str) -> Vec<String> {
     let v62 = is_v62_store(connection);
     if v62 && table == "timeline_events" {
@@ -1250,11 +1175,7 @@ fn rows(connection: &Connection, table: &str) -> Vec<String> {
         "timeline_array_elements" => {
             "session_id, CASE WHEN typeof(array_id)='blob' THEN lower(hex(array_id)) ELSE array_id END, element_index, CASE WHEN typeof(content_ref)='blob' THEN lower(hex(content_ref)) ELSE content_ref END, array_length"
         }
-        // v45 adds the nullable last-used time; the identity rows are the
-        // facts these upgrade tests compare.
         "worktree_directories" => "repository, root",
-        // v55 adds the nullable source workspace; the association facts these
-        // upgrade tests compare are the Session, directory and subtree.
         "session_worktrees" => "session_id, repository, root, subtree",
         _ => "*",
     };
@@ -1279,9 +1200,6 @@ fn rows(connection: &Connection, table: &str) -> Vec<String> {
     rows
 }
 
-/// Rewrites the request rows of `session` in the v16 shape, as a v16 daemon
-/// wrote them: a `message` content row and reference per message instead of
-/// a list. Rows without a before trace only.
 fn as_v16_rows(connection: &Connection, session: &str) {
     use sha2::{Digest, Sha256};
     #[derive(serde::Deserialize)]
@@ -1860,9 +1778,6 @@ async fn committed_history_round_trips_requests_outputs_traces_and_branch_direct
     db.close().await.unwrap();
 }
 
-/// A held read snapshot keeps the WAL from checkpointing; once it ends, the
-/// writer's checkpoint copies the frames and the size limit truncates the
-/// file, so the WAL stays bounded instead of at its high-water mark (#600).
 #[tokio::test]
 async fn the_wal_file_is_bounded_when_a_read_snapshot_ends() {
     const WAL_LIMIT: u64 = 64 * 1024 * 1024;
@@ -1925,8 +1840,6 @@ async fn the_wal_file_is_bounded_when_a_read_snapshot_ends() {
     db.close().await.unwrap();
 }
 
-/// Deleting a Session leaves free pages; `dimcode daemon vacuum` rewrites the
-/// offline store to reclaim them and refuses a store another process owns.
 #[tokio::test]
 async fn vacuum_reclaims_a_deleted_session_and_refuses_a_running_store() {
     let database = Database::new();
@@ -1973,8 +1886,6 @@ async fn vacuum_reclaims_a_deleted_session_and_refuses_a_running_store() {
     drop(connection);
 }
 
-/// A text block's identity is the first delta's event id, so the output-row
-/// merge and decode path must preserve that id.
 #[tokio::test]
 async fn output_block_start_id_roundtrips_through_the_merged_row() {
     let database = Database::new();
@@ -2015,8 +1926,6 @@ async fn output_block_start_id_roundtrips_through_the_merged_row() {
     db.close().await.unwrap();
 }
 
-/// A producer's preassigned draft id is runtime-only. A before trace must keep
-/// the old draft shape so an older reader can still open the store.
 #[tokio::test]
 async fn stored_trace_drafts_do_not_persist_producer_ids() {
     let database = Database::new();
@@ -2057,14 +1966,6 @@ async fn stored_trace_drafts_do_not_persist_producer_ids() {
     assert!(trace["steps"][0]["result"].get("id").is_none());
 }
 
-/// An extension event (#2) is stored and read like any other event: it gets a
-/// row of its own holding its data's bytes, so the output deltas around it are
-/// not merged across it, and a restored Session, whose TimelineTree reads each
-/// branch's history once as it opens, decodes it unchanged.
-/// A compaction cut may name any event, including one the stream never reads:
-/// the stream and the snapshot resolve it by position, not by looking for its
-/// row among the flagged ones.
-/// A cut on a stored event after the read window is outside the stream.
 #[tokio::test]
 async fn a_cut_after_the_read_window_fails_the_stream() {
     let database = Database::new();
@@ -2117,9 +2018,6 @@ async fn a_cut_after_the_read_window_fails_the_stream() {
     db.close().await.unwrap();
 }
 
-/// The cut check starts at the branch's last completed compaction: the store
-/// finds its `retain_from` without decoding the prefix, and the fold keeps the
-/// verdict of the whole prefix.
 #[tokio::test]
 async fn a_cut_check_starts_at_the_last_completed_compaction() {
     let database = Database::new();
@@ -2251,9 +2149,6 @@ async fn a_cut_check_starts_at_the_last_completed_compaction() {
     db.close().await.unwrap();
 }
 
-/// A completed compaction on a branch whose cut names an ancestor's event is
-/// not a resume point for that branch: the check replays the branch's segment
-/// and keeps the whole-prefix verdict.
 #[tokio::test]
 async fn a_cut_on_another_branch_replays_the_segment() {
     let database = Database::new();
@@ -2348,8 +2243,6 @@ async fn a_cut_on_another_branch_replays_the_segment() {
     db.close().await.unwrap();
 }
 
-/// A cut on an ancestor event after that ancestor's fork cut is outside the
-/// stream too.
 #[tokio::test]
 async fn a_cut_beyond_the_ancestor_cut_fails_the_stream() {
     let database = Database::new();
@@ -2402,8 +2295,6 @@ async fn a_cut_beyond_the_ancestor_cut_fails_the_stream() {
     db.close().await.unwrap();
 }
 
-/// A later compaction whose cut precedes the one in effect is damaged data:
-/// the stream reports it instead of draining nothing.
 #[tokio::test]
 async fn a_cut_that_precedes_the_cut_in_effect_fails_the_stream() {
     let database = Database::new();
@@ -2763,7 +2654,6 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             Some(input("loser", InputMode::Steer)),
         )));
         if committed {
-            // A before handler can change both the id and the final block positions.
             let rewrite = timeline
                 .before(&ctx, "rewrite", &["input/message"], |mut draft| {
                     let EventKind::InputMessage(input) = &mut draft.kind else {
@@ -3346,8 +3236,6 @@ async fn tree_read_keeps_batch_cutoff_and_rejects_sqlite_sequence_gaps() {
     db.close().await.unwrap();
 }
 
-/// A stored Session on its root and one open child line, as the next process
-/// finds it: the Session id and the child line's id, with the database closed.
 async fn stored_two_line_session(database: &Database) -> (String, String) {
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
@@ -3394,8 +3282,6 @@ async fn stored_two_line_session(database: &Database) -> (String, String) {
     (id, child)
 }
 
-/// The host that restores a stored Session, its opening bounded by `bound`, or
-/// by the Session's default bound when `None`.
 async fn restoring_host(
     database: &Database,
     bound: Option<Duration>,
@@ -3413,9 +3299,6 @@ async fn restoring_host(
     (agent, store, db)
 }
 
-/// A restore that reports no progress for longer than `startup_timeout` still
-/// names what it was running: every row is Active, so the message cannot list
-/// one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_restore_times_out_naming_the_restore_phase() {
     use dim_agent_capabilities::timeline_tree::testing::slow_restore_steps;
@@ -3444,8 +3327,6 @@ async fn a_silent_restore_times_out_naming_the_restore_phase() {
     db.close().await.unwrap();
 }
 
-/// Each restore step reports opening progress, so a restore whose steps are
-/// each shorter than `startup_timeout` and together longer still completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_restore_reports_progress_and_keeps_the_opening_alive() {
     use dim_agent_capabilities::timeline_tree::testing::slow_restore_steps;
@@ -3478,9 +3359,6 @@ async fn a_slow_restore_reports_progress_and_keeps_the_opening_alive() {
     db.close().await.unwrap();
 }
 
-/// A restore resolves the identity its opening progress is reported under once
-/// per tree, not once per step: the steps of a stored Session cost no complete
-/// process diagnostics snapshot each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restore_resolves_its_reporting_identity_once() {
     use dim_agent_capabilities::timeline_tree::testing::count_identity_resolutions;
@@ -3504,9 +3382,6 @@ async fn a_restore_resolves_its_reporting_identity_once() {
     db.close().await.unwrap();
 }
 
-/// Each tree resolves the identity its opening progress is reported under
-/// within its own generation: a Session whose tree closed and was restored
-/// again reports under the new tree's live fiber, never the previous one's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_tree_generation_resolves_its_own_reporting_identity() {
     use dim_agent_capabilities::timeline_tree::testing::count_identity_resolutions;
@@ -3560,9 +3435,6 @@ async fn each_tree_generation_resolves_its_own_reporting_identity() {
     db.close().await.unwrap();
 }
 
-/// A Session part that hands the flow the tree copy its Session's row mounts.
-/// Its declared inject makes it reload with that copy, so every tree it
-/// captures belongs to the generation that just applied.
 struct CaptureTree {
     tree: rutis::host::Key<dim_agent_capabilities::timeline_tree::TimelineTree>,
     captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineLifecycle>>,
@@ -3598,9 +3470,6 @@ impl rutis::host::DynPlugin for CaptureTree {
     }
 }
 
-/// A row reload rebuilds the tree for the Session that is already open: the
-/// new copy's tree reports under its own live fiber, and the disposed copy's
-/// fiber is no longer Active.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_reload_resolves_the_new_tree_reporting_identity() {
     use dim_agent_capabilities::timeline_tree::testing::count_identity_resolutions;
@@ -3683,11 +3552,6 @@ async fn a_row_reload_resolves_the_new_tree_reporting_identity() {
     db.close().await.unwrap();
 }
 
-/// A history whose requests cover every list case: a new list after a
-/// compaction, a request keeping part and one keeping all of the previous
-/// one, `tools` and `system` absent, reused and changed, request drafts, and
-/// lists shared from a parent and a grandparent while the parent writes past
-/// the cut. One batch per entry, in write order.
 fn request_history() -> Vec<(&'static str, StoredEvent)> {
     let text = |role, text: &str| Message::text(role, text);
     let tools = |names: &[&str]| -> Arc<Vec<ToolDefinition>> {
@@ -3896,7 +3760,6 @@ fn request_history() -> Vec<(&'static str, StoredEvent)> {
     }
     history
 }
-/// The rows of Session `session`, as stored.
 fn session_rows(connection: &Connection, session: &str) -> (Vec<String>, Vec<String>) {
     let column = |sql: &str| -> Vec<String> {
         connection
@@ -3917,11 +3780,6 @@ fn session_rows(connection: &Connection, session: &str) -> (Vec<String>, Vec<Str
     )
 }
 
-/// The writer encodes each request against the previous one in its
-/// branch's logical history, whether that request was written earlier in
-/// the same round, read back from the store after a restart or without a
-/// writer memo, or in a round another Session's failed commit split. Every
-/// way gives the same rows, and every event reads back as written.
 #[tokio::test]
 async fn request_lists_round_trip_with_the_same_bytes_however_writes_meet_rounds() {
     let history = request_history();
@@ -4055,12 +3913,6 @@ async fn request_lists_round_trip_with_the_same_bytes_however_writes_meet_rounds
     }
 }
 
-/// Only output deltas wait for a write round (timeline storage §3). A round
-/// that begins with them waits until the window after the previous round
-/// started, and any other batch or a close ends the wait; every other round
-/// starts at once. A round takes every pending batch, each branch in
-/// sequence order, and output rows hold the same bytes whether deltas meet
-/// in one round or each commits in its own.
 #[tokio::test]
 async fn only_output_deltas_wait_for_a_round_until_another_batch_or_close() {
     const WINDOW: Duration = Duration::from_secs(10);
@@ -4203,7 +4055,6 @@ async fn only_output_deltas_wait_for_a_round_until_another_batch_or_close() {
     assert_eq!(written[0], written[1]);
 }
 
-/// A model call at `sequence` whose request has `messages`.
 fn model_call(sequence: u64, messages: Vec<Message>) -> StoredEvent {
     record(
         sequence,
@@ -4218,10 +4069,6 @@ fn model_call(sequence: u64, messages: Vec<Message>) -> StoredEvent {
     )
 }
 
-/// §18 items 3 and 3a: a read loads each node it needs once, in connection
-/// holds of at most 256 node loads. A page that starts mid-history rebuilds
-/// only its first request's list, and a checkpoint read reads no row that
-/// ends before the checkpoint's `resume`.
 #[tokio::test]
 async fn reads_rebuild_lists_from_where_they_start_in_bounded_holds() {
     use dim_agent_capabilities::history::{projection_checkpoint, summary_message};
@@ -4445,8 +4292,6 @@ async fn paged_reads_decode_requested_events_and_check_request_content() {
     db.close().await.unwrap();
 }
 
-/// One page of `key`'s complete batches through `batch_end`, `batch_end_at`,
-/// and `query`.
 async fn try_page(
     store: &dyn TimelineStore,
     key: &TimelineKey,
@@ -4476,7 +4321,6 @@ async fn try_page(
     dim_agent_runtime::testing::store_events(store, key, after + 1..=end).await
 }
 
-/// One page of `branch`'s events through the timeline store.
 async fn page(
     store: &Arc<dyn TimelineStore>,
     id: &str,
@@ -4679,9 +4523,6 @@ async fn cold_request_writes_keep_equal_values_with_different_json_order() {
     );
 }
 
-/// The round's combined commit fails on Session `bad`, so the writer
-/// retries each Session alone: `bad` fails and is closed to writes with its
-/// directory unchanged, and the other Sessions of the round commit.
 #[tokio::test]
 async fn failed_session_rolls_back_directory_and_does_not_block_other_sessions() {
     let database = Database::new();
@@ -5425,7 +5266,6 @@ async fn invalid_ancestor_directory_rejects_only_its_session() {
 
 #[test]
 fn unsupported_legacy_or_changed_schema_is_rejected_without_migration() {
-    /// The store a case changes.
     enum Base {
         Empty,
         V13,
@@ -5470,7 +5310,6 @@ fn unsupported_legacy_or_changed_schema_is_rejected_without_migration() {
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 4));
             INSERT INTO agent_store_format VALUES (4);"#,
         ),
-        // v5 calls closed only by projection fill-ins have no closing fact (agent-029).
         (
             Base::V13,
             r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
@@ -5701,8 +5540,6 @@ fn read_startup_note(database: &std::path::Path) -> String {
     body.to_owned()
 }
 
-/// #1335: a store another process owns leaves a startup note that says so,
-/// and names the owner and the formats when the owner's progress note does.
 #[test]
 fn an_owned_store_leaves_a_note_that_names_the_owner() {
     let database = Database::new();
@@ -5730,8 +5567,6 @@ fn an_owned_store_leaves_a_note_that_names_the_owner() {
         note.contains("Wait for it to finish, then run the command again."),
         "{note}"
     );
-    // A running upgrade reports itself beside the store; the refusal then
-    // names the process and the formats to wait for.
     std::fs::write(
         startup_note(&database.0),
         format!(
@@ -6042,8 +5877,6 @@ async fn upgrades_in_place_once(database: &Database, connection: Connection, fro
                 [],
             )
             .unwrap();
-        // A real store has a catalog row from creation for every Session, so
-        // the v34 data-only step's backfill leaves this one as it is.
         connection
             .execute(
                 "INSERT INTO session_catalog (session_id, updated_at_ms, preview, cwd) \
@@ -6063,9 +5896,6 @@ async fn upgrades_in_place_once(database: &Database, connection: Connection, fro
     }
     let before: Vec<_> = kept.iter().map(|table| rows(&connection, table)).collect();
     assert!(before.iter().filter(|rows| !rows.is_empty()).count() >= 7);
-    // A store at or past v36 already holds the member index rows its writes
-    // built, which no later step recomputes; the documented records are
-    // inserted under a later format, so they get them here.
     if from >= 36 {
         let sessions = connection
             .prepare("SELECT session_id FROM agent_sessions")
@@ -6147,9 +5977,6 @@ async fn upgrades_in_place_once(database: &Database, connection: Connection, fro
             .query_row("SELECT count(*) FROM session_catalog", [], |row| row
                 .get::<_, i64>(0))
             .unwrap(),
-        // The v34 data-only step keeps the `member` catalog row that exists
-        // from `from >= 27` (a real store has one per Session), so the count
-        // follows the same gate as the row's creation.
         if member { 2 } else { 1 }
     );
 
@@ -6482,9 +6309,6 @@ async fn a_type_array_tool_schema_round_trips_on_the_current_store_without_an_up
     db.close().await.unwrap();
 }
 
-/// ADR 010 and 011: a daemon that finds the old isolation policy names it on
-/// stderr, where its default log filter would hide a tracing event, and runs
-/// with the user's switches instead.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_daemon_names_an_ignored_host_isolation_file() {
@@ -6547,9 +6371,6 @@ async fn the_daemon_names_an_ignored_host_isolation_file() {
     let _ = std::fs::remove_dir_all(socket.parent().unwrap());
 }
 
-/// A pre-v62 store is refused by the daemon with offline migration guidance;
-/// `dim-app-server --migrate` migrates it once and reports the transition, and
-/// a subsequent daemon start opens cleanly without repeating migration output.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_daemon_reports_a_v13_upgrade_on_stderr_once() {
@@ -7002,8 +6823,6 @@ async fn concurrent_and_cancelled_close_waits_for_the_same_durable_round() {
     db.close().await.unwrap();
 }
 
-/// A v3 snapshot is not selected, converted or rewritten: its interpreter no
-/// longer matches, so the read replays the facts and the row stays as stored.
 #[tokio::test]
 async fn a_v3_snapshot_is_bypassed_and_left_as_stored() {
     use dim_agent_capabilities::history::project_context_history;
@@ -7094,10 +6913,6 @@ async fn a_v3_snapshot_is_bypassed_and_left_as_stored() {
     );
 }
 
-/// When no history entry is kept, the checkpoint resumes at the context's last
-/// event, which can be inside a merged output row: that event's id is not in
-/// the identity index, so the read finds it through the page and begins there.
-/// The recovered context is the full replay's.
 #[tokio::test]
 async fn a_resume_inside_a_merged_output_row_restores_the_full_context() {
     use dim_agent_capabilities::history::{project_context_history, projection_checkpoint};
@@ -7483,8 +7298,6 @@ async fn recovery_ignores_disposable_snapshots_but_preserves_and_validates_facts
             .unwrap()
             .is_none()
     );
-    // Anchoring is structural (#130): any existing event with its id and
-    // sequence anchors a snapshot; its owner decides whether it is usable.
     let input_anchored = RecoverySnapshot {
         sequence: 1,
         event_id: "event-1".into(),
@@ -7630,8 +7443,6 @@ async fn recovery_ignores_disposable_snapshots_but_preserves_and_validates_facts
     connection
         .pragma_update(None, "foreign_keys", false)
         .unwrap();
-    // An anchor of another kind is structurally valid (#130) and is left to
-    // the owner's decode, so only identity mismatches are injected here.
     for (branch, sequence, event_id) in [("main", 3, "wrong"), ("orphan", 99, "missing")] {
         connection
             .execute(
@@ -8670,10 +8481,6 @@ async fn native_continuation_survives_sqlite_checkpoint_request_and_child_restor
     }
 }
 
-/// S5c §6.3 at the store: a fork copies `main` through the cut as stored,
-/// only the content rows its events and before traces reference, only the
-/// snapshots anchored on copied events, and the branches `main` created by
-/// then as directories without events; a missing source is closed.
 #[tokio::test]
 async fn a_fork_copies_main_through_the_cut_with_its_content_and_snapshots() {
     let database = Database::new();
@@ -8902,8 +8709,6 @@ async fn a_fork_copies_main_through_the_cut_with_its_content_and_snapshots() {
         Some(3)
     );
 
-    // The source can disappear after the caller's read; the copy still
-    // refuses a source the transaction cannot find.
     assert!(matches!(
         sessions.fork_session("missing", "orphan", 0, "{}").await,
         Err(AgentError::Closed(_))
@@ -8914,8 +8719,6 @@ async fn a_fork_copies_main_through_the_cut_with_its_content_and_snapshots() {
     db.close().await.unwrap();
 }
 
-/// #1330: the first thinking event of a block records the block's start, so
-/// the span it forms with the next event survives a reload and a fork.
 #[tokio::test]
 async fn a_thinking_blocks_start_survives_a_reload_and_a_fork() {
     let database = Database::new();
@@ -8969,7 +8772,6 @@ async fn a_v22_store_upgrades_in_place_once() {
     upgrades_in_place_once(&database, connection, 22).await;
 }
 
-/// An exact v23 store preserves its rows through subsequent format steps.
 #[tokio::test]
 async fn a_v23_store_upgrades_in_place_once() {
     let database = Database::new();
@@ -8985,7 +8787,6 @@ async fn a_v24_store_upgrades_in_place_once() {
     upgrades_in_place_once(&database, connection, 24).await;
 }
 
-/// An exact v25 store upgrades by rewriting Provider records only.
 #[tokio::test]
 async fn a_v25_store_upgrades_in_place_once() {
     let database = Database::new();
@@ -8994,14 +8795,6 @@ async fn a_v25_store_upgrades_in_place_once() {
     upgrades_in_place_once(&database, connection, 25).await;
 }
 
-/// #522: the upgrade deletes an unmarked stored limit only from projection
-/// output, the remote listing of a record with `remoteModels`, which is
-/// re-derived anyway. A record's own models and every user model hold what
-/// the client supplied, and the earlier formats wrote no mark there, so
-/// each field is decided on its own: a value equal to the old assumed pair
-/// is deleted as a possible probe fill, any other value is kept and marked
-/// as the declaration it is. A user model that matches a bundled entry keeps
-/// its own window over the bundle's.
 #[tokio::test]
 async fn a_v25_provider_record_keeps_supplied_limits_and_drops_assumed_ones() {
     use serde_json::json;
@@ -9024,7 +8817,6 @@ async fn a_v25_provider_record_keeps_supplied_limits_and_drops_assumed_ones() {
         }
         capabilities
     };
-    // `provider.refresh` wrote these from the remote listing.
     let listed_record = json!({
         "kind":"custom","displayName":"Listed","driverKind":"openai-compatible",
         "auth":{"type":"anonymous"},"credentialAuthority":"static",
@@ -9047,8 +8839,6 @@ async fn a_v25_provider_record_keeps_supplied_limits_and_drops_assumed_ones() {
             {"modelId":"override-marked","displayName":"Override","status":"active",
              "capabilities":caps(64_000,8_000),
              "metadata":{"capabilityOverrideFields":["contextWindow","maxOutputTokens"],"raw":{}}},
-            // The importer copied this override from the legacy data, which
-            // stored the limits a user typed and wrote no mark.
             {"modelId":"imported-override","displayName":"Imported","status":"active",
              "capabilities":caps(200_000,32_000),"metadata":{"raw":{}}}
         ],
@@ -9064,8 +8854,6 @@ async fn a_v25_provider_record_keeps_supplied_limits_and_drops_assumed_ones() {
         ],
         "disabledModelIds":[],"enabled":true,"definitionFingerprint":null,"version":1
     });
-    // `provider.create` wrote these from its probe; the user model came from
-    // `provider.models.create`. Neither path marked the limits.
     let custom_record = json!({
         "kind":"custom","displayName":"Hand Entered","driverKind":"openai-compatible",
         "auth":{"type":"anonymous"},"credentialAuthority":"static",
@@ -9083,8 +8871,6 @@ async fn a_v25_provider_record_keeps_supplied_limits_and_drops_assumed_ones() {
         "modelConfigOverrides":[],
         "disabledModelIds":[],"enabled":true,"definitionFingerprint":null,"version":1
     });
-    // A builtin whose listing does not hold the user's model ID: the bundled
-    // catalog declares 400000/128000 for it, the user's model 32000/4000.
     let builtin_record = json!({
         "kind":"builtin","displayName":"OpenAI","driverKind":"openai-responses",
         "auth":{"type":"api_key","headerName":"Authorization","prefix":"Bearer "},
@@ -9113,10 +8899,6 @@ async fn a_v25_provider_record_keeps_supplied_limits_and_drops_assumed_ones() {
             "protocol":"openai-compatible","zdr":false}],
         "modelConfigOverrides":[],"disabledModelIds":[],"modelPreferences":{},"version":1
     });
-    // A builtin record that never refreshed: its models are bundle-derived
-    // with `remoteModels` false. The bundle states the limits in `raw.limit`,
-    // so the strict rule keeps what the bundle declares and drops an unmarked
-    // limit no raw item declares.
     let seeded_record = json!({
         "kind":"builtin","displayName":"Anthropic","driverKind":"anthropic",
         "auth":{"type":"api_key","headerName":"x-api-key","prefix":""},
@@ -9298,9 +9080,6 @@ async fn a_v25_provider_record_keeps_supplied_limits_and_drops_assumed_ones() {
         assert_eq!(&stored, expected, "{id}");
     }
 
-    // The user's window is the one in force: the bundled catalog declares
-    // 400000/128000 for this ID, so only the mark the upgrade wrote keeps the
-    // user's 32000/4000 from being replaced on the next read.
     let stored: serde_json::Value = serde_json::from_str(&read("openai")).unwrap();
     let entries: Vec<dim_app_server::model_catalog::ModelEntry> = stored["models"]
         .as_array()
@@ -9327,7 +9106,6 @@ async fn a_v25_provider_record_keeps_supplied_limits_and_drops_assumed_ones() {
     assert_eq!(user.capabilities.context_window, Some(32_000));
     assert_eq!(user.capabilities.max_output_tokens, Some(4_000));
 
-    // A second open neither upgrades nor rewrites the records again.
     let before = (
         read("listed-provider"),
         read("custom-provider"),
@@ -9349,9 +9127,6 @@ async fn a_v25_provider_record_keeps_supplied_limits_and_drops_assumed_ones() {
     );
 }
 
-/// A streamed context folds pages of events, not atomic batches: the page that
-/// ends inside the batch at 255..=257 carries part of it, and the projection of
-/// the pages still equals the whole render.
 #[tokio::test]
 async fn a_streamed_context_folds_a_page_that_ends_inside_an_atomic_batch() {
     let database = Database::new();
@@ -9385,8 +9160,6 @@ async fn a_streamed_context_folds_a_page_that_ends_inside_an_atomic_batch() {
     db.close().await.unwrap();
 }
 
-/// A history page's limit is a target, not an edge: a page that would end inside
-/// an atomic batch reads the batch whole.
 #[tokio::test]
 async fn a_history_page_that_would_end_inside_a_batch_reads_it_whole() {
     let database = Database::new();
@@ -9418,8 +9191,6 @@ async fn a_history_page_that_would_end_inside_a_batch_reads_it_whole() {
     db.close().await.unwrap();
 }
 
-/// The step that adds a column to two tables alters them before v27's indexes
-/// exist, and keeps every business row.
 #[tokio::test]
 async fn a_v26_store_upgrades_in_place_once() {
     let database = Database::new();
@@ -9467,9 +9238,6 @@ async fn a_v28_store_upgrades_in_place_once() {
     assert!(rows(&connection, "session_output_owners").is_empty());
 }
 
-/// #557: the step that adds `agent_sessions.origin` alters the table, keeps
-/// every business row, marks the rows whose leader link it already has and
-/// leaves the rest unknown.
 #[tokio::test]
 async fn a_v29_store_upgrades_in_place_once() {
     let database = Database::new();
@@ -9486,8 +9254,6 @@ async fn a_v29_store_upgrades_in_place_once() {
     upgrades_in_place_once(&database, connection, 29).await;
 }
 
-/// #605: the two reading-switch indexes become one, and the switch values and
-/// every row stay.
 #[tokio::test]
 async fn a_v31_store_upgrades_in_place_once() {
     let database = Database::new();
@@ -9566,10 +9332,6 @@ async fn main_and_resume_formats_upgrade_once_preserving_rows_and_accepting_auto
     }
 }
 
-/// #1421: the step that rebuilds `agent_sessions` for the `automation` origin
-/// keeps every business row and every Session `internal`, recreates each
-/// object `SCHEMA` places on the table, and leaves the SQL of the tables that
-/// reference it unchanged.
 #[tokio::test]
 async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
     let database = Database::new();
@@ -9664,8 +9426,6 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
             [],
         )
         .unwrap();
-    // The catalog's own condition, over the upgraded table: the row a launch
-    // created before this format stays out of the automation class.
     let automation: Vec<String> = connection
         .prepare("SELECT session_id FROM agent_sessions WHERE origin != 'automation' ORDER BY session_id")
         .unwrap()
@@ -9686,9 +9446,6 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
     );
 }
 
-/// A v41 store whose upgrade runs with foreign keys off, as the startup
-/// transaction does, and whose rows are the documented example: the shape the
-/// interrupted-state tests start from.
 fn v41_store_with_example_rows(database: &Database) -> Connection {
     let connection = Connection::open(&database.0).unwrap();
     let mut statements = schema_of(41);
@@ -9717,11 +9474,6 @@ fn v41_store_with_example_rows(database: &Database) -> Connection {
     connection
 }
 
-/// #1421: an upgrade passes over the rows an interrupted `drop_session` left.
-/// It removes `timeline_branches` and `agent_sessions` in its first chunk and
-/// the events in later ones, so an interruption leaves `timeline_events`
-/// naming a branch and a Session that are gone. The store documents that state
-/// and a retry converges, so the upgrade must neither refuse it nor repair it.
 #[tokio::test]
 async fn a_v41_store_interrupted_mid_delete_upgrades_and_keeps_its_orphans() {
     let database = Database::new();
@@ -9741,7 +9493,6 @@ async fn a_v41_store_interrupted_mid_delete_upgrades_and_keeps_its_orphans() {
         [r#"[{"type":"image","source":{"type":"base64","mediaType":"image/png","data":"aW1hZ2U="}}]"#],
     ).unwrap();
     assert!(changed > 0);
-    // The first chunk committed; the event chunks did not.
     connection
         .execute_batch(
             "PRAGMA foreign_keys=OFF;
@@ -9805,16 +9556,10 @@ async fn a_v41_store_interrupted_mid_delete_upgrades_and_keeps_its_orphans() {
     );
 }
 
-/// #1421: the same for an interrupted `copy_fork_rows`, which writes the
-/// fork's branch rows before its Session row: an interruption leaves a branch
-/// naming a Session that does not exist yet.
 #[tokio::test]
 async fn a_v41_store_interrupted_mid_fork_upgrades_and_keeps_its_orphans() {
     let database = Database::new();
     let connection = v41_store_with_example_rows(&database);
-    // `copy_fork_rows` writes the branch row in its first chunk and the
-    // Session row in its last, so an interruption names exactly
-    // `timeline_branches → agent_sessions`.
     connection
         .execute_batch(
             "PRAGMA foreign_keys=OFF;
@@ -9856,9 +9601,6 @@ async fn a_v41_store_interrupted_mid_fork_upgrades_and_keeps_its_orphans() {
     assert_eq!(dangling, 1, "and it still dangles");
 }
 
-/// A pre-v62 store is refused at startup without mutating the file, writes a
-/// `.startup` note pointing to `dimcode daemon migrate`, and opens cleanly once
-/// offline migration finishes.
 #[tokio::test]
 async fn a_pre_v62_store_is_refused_at_startup_with_migration_guidance_and_left_untouched() {
     use tokio_util::sync::CancellationToken;
@@ -9923,8 +9665,6 @@ async fn a_pre_v62_store_is_refused_at_startup_with_migration_guidance_and_left_
     assert_eq!(marker(&connection), vec![i64::from(STORE_FORMAT)]);
 }
 
-/// Grants upsert without downgrading write, survive a restart, are absent
-/// from a fork, and remove takes the same path it added.
 #[tokio::test]
 async fn session_grants_upsert_remove_survive_restart_and_are_not_forked() {
     let database = Database::new();
@@ -9994,9 +9734,6 @@ async fn session_grants_upsert_remove_survive_restart_and_are_not_forked() {
     db.close().await.unwrap();
 }
 
-/// ADR 013 D4: output rows are registered, copied by a fork and deleted with
-/// their Session; a directory another Session still names is kept. `owns`
-/// answers from the output table and the Session file table.
 #[tokio::test]
 async fn output_ownership_survives_a_fork_and_a_source_delete() {
     let database = Database::new();
@@ -10104,9 +9841,6 @@ async fn output_ownership_survives_a_fork_and_a_source_delete() {
     root.shutdown().await.unwrap();
 }
 
-/// #2400 A4: one format step retires the four read indexes no query names.
-/// A store a v60 daemon wrote keeps their definitions until that step runs, the
-/// format gate still compares them, and the eleven indexes the reads use stay.
 #[tokio::test]
 async fn the_format_step_retires_the_four_dead_indexes_and_keeps_the_rest() {
     const DEAD: [&str; 4] = [
@@ -10164,7 +9898,6 @@ async fn the_format_step_retires_the_four_dead_indexes_and_keeps_the_rest() {
             .any(|step| step.contains("timeline_events_by_kind")),
         "the latest-turn read still answers from an index over its prefix: {plan:?}"
     );
-    // The definitions and the marker a v60 daemon left behind.
     downgrade_v62_to_v60(&connection);
     connection
         .execute_batch(
@@ -10187,7 +9920,6 @@ async fn the_format_step_retires_the_four_dead_indexes_and_keeps_the_rest() {
         .unwrap();
     assert!(String::from_utf8(exported).unwrap().contains("one"));
 
-    // A forged definition of a moved index is compared, not trusted by name.
     let connection = Connection::open(&database.0).unwrap();
     connection
         .execute_batch(
@@ -10272,9 +10004,6 @@ async fn the_derived_indexes_are_created_at_open_without_a_format_step() {
     read.close().await.unwrap();
 }
 
-/// A batch's edge is answered from the row that covers the sequence: an
-/// interior sequence is refused and a batch's last sequence passes, also when
-/// one physical row holds the records of several batches.
 #[tokio::test]
 async fn a_batch_edge_check_reads_the_row_covering_the_sequence() {
     let database = Database::new();
@@ -10333,8 +10062,6 @@ async fn a_batch_edge_check_reads_the_row_covering_the_sequence() {
     db.close().await.unwrap();
 }
 
-/// One stored fact for the query flows, with its atomic batch's last
-/// sequence.
 fn query_record(sequence: u64, batch_end: u64, id: &str, kind: EventKind) -> StoredEvent {
     StoredEvent {
         event: Arc::new(AgentEvent {
@@ -10350,7 +10077,6 @@ fn query_record(sequence: u64, batch_end: u64, id: &str, kind: EventKind) -> Sto
     }
 }
 
-/// Queues one batch and waits until the store publishes it.
 async fn publish_records(
     store: &Arc<dyn TimelineStore>,
     key: TimelineKey,
@@ -10385,9 +10111,6 @@ fn delta(text: &str) -> EventKind {
     })
 }
 
-/// The same facts in `store`: `main` with two singles, a branch create, one
-/// atomic batch of two text deltas and a closing single, and `child` cut at
-/// `main`'s second fact.
 async fn query_histories(store: Arc<dyn TimelineStore>) -> (Timeline, Timeline) {
     store
         .create_session("query", &SessionConfig::default())
@@ -10996,9 +10719,6 @@ async fn v51_provider_history_migrates_atomically_without_guessing_the_bundle() 
     );
 }
 
-/// The store's default branch for `session`, read the way restore reads it:
-/// the newest `branch/default` or `session/forked` on the root through the
-/// kind index.
 fn stored_default(connection: &Connection, session: &str) -> String {
     let row: Option<(String, Option<String>)> = connection
         .query_row(
@@ -11018,8 +10738,6 @@ fn stored_default(connection: &Connection, session: &str) -> String {
     }
 }
 
-/// A fork copies the root only and writes its `session/forked` after every
-/// copied fact, so its default branch is its root (design §5, §13, §20.24).
 #[tokio::test]
 async fn a_fork_copies_the_root_and_its_default_branch_is_the_root() {
     let database = Database::new();
@@ -11091,12 +10809,6 @@ async fn a_fork_copies_the_root_and_its_default_branch_is_the_root() {
     db.close().await.unwrap();
 }
 
-/// The catalog's recent activity follows the default branch: a batch that
-/// carries activity on the line the Session is now on moves the catalog's
-/// time; the move itself reports the new line's own latest activity, or that
-/// line's own opening when it has none (the Session's creation time answers
-/// only for the root or a line with no event); and a root batch after a move
-/// does not move it (design §5, §14, §15).
 #[tokio::test]
 async fn the_writer_thread_keeps_recent_activity_on_the_default_branch() {
     let database = Database::new();
@@ -11148,8 +10860,6 @@ async fn the_writer_thread_keeps_recent_activity_on_the_default_branch() {
         Arc::make_mut(&mut entry.event).create_at = at;
         entry
     };
-    // A line's opening input carries no user, so the activity predicate reads
-    // the line as having no activity of its own.
     let opening = |sequence: u64, at: u64| {
         let mut entry = record(
             sequence,
@@ -11243,11 +10953,6 @@ async fn the_writer_thread_keeps_recent_activity_on_the_default_branch() {
     db.close().await.unwrap();
 }
 
-/// The catalog preview follows the root, the line that holds the Session's
-/// first words, even after the conversation moved to another line: a root
-/// batch inside the preview window fills a missing preview and leaves the
-/// activity time, which follows the default branch, where it was (session
-/// catalog §3.2, design §5, §15).
 #[tokio::test]
 async fn the_catalog_preview_follows_the_root_after_the_default_branch_moves() {
     let database = Database::new();
@@ -11335,10 +11040,6 @@ async fn the_catalog_preview_follows_the_root_after_the_default_branch_moves() {
     db.close().await.unwrap();
 }
 
-/// A `FORMAT` 52 store is migrated in place by the v53 marker step and the
-/// v55 index step, so this daemon opens it and rewrites no business row; an
-/// older daemon refuses the store a newer one wrote, which is what each bump
-/// is for (design §15, §20.28).
 #[tokio::test]
 async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     let database = Database::new();
@@ -11390,10 +11091,6 @@ async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     );
 }
 
-/// A `FORMAT` 57 store is migrated in place by the v58 provider web-search
-/// step and the v59 title step (#2000): this daemon opens it and rewrites only
-/// the markers, no business row moves, and a store a newer daemon wrote is
-/// refused (design §15).
 #[tokio::test]
 async fn a_format_57_store_is_migrated_by_the_title_marker_alone() {
     let database = Database::new();
@@ -11454,10 +11151,6 @@ async fn a_format_57_store_is_migrated_by_the_title_marker_alone() {
     );
 }
 
-/// A `FORMAT` 58 store, as the daemon before the title step wrote it, is
-/// migrated in place by the v59 marker step (#2000): this daemon opens it,
-/// rewrites no business row, decodes the #1835 events it holds, and names the
-/// child line from the creation prompt a v58 daemon stored without a name.
 #[tokio::test]
 async fn a_format_58_store_written_before_the_title_step_upgrades_in_place() {
     let database = Database::new();
@@ -11531,8 +11224,6 @@ async fn a_format_58_store_written_before_the_title_step_upgrades_in_place() {
     store.close().await.unwrap();
     db.close().await.unwrap();
 
-    // The store a v58 daemon wrote: marker 58 with its CHECK, and a directory
-    // row without the name the title step adds.
     let connection = Connection::open(&database.0).unwrap();
     downgrade_v62_to_v60(&connection);
     connection
@@ -11615,9 +11306,6 @@ async fn a_format_58_store_written_before_the_title_step_upgrades_in_place() {
     store.close().await.unwrap();
     db.close().await.unwrap();
 }
-/// A `FORMAT` 53 store is migrated in place by the v54 marker-only step
-/// (#2235 PR 1b): this daemon opens it and rewrites only the marker, no
-/// business row moves (design §15, §20.28).
 #[tokio::test]
 async fn a_format_53_store_is_migrated_in_place_without_touching_business_rows() {
     let database = Database::new();
@@ -11656,8 +11344,6 @@ async fn a_format_53_store_is_migrated_in_place_without_touching_business_rows()
     drop(connection);
 }
 
-/// Asserts the requested-workspace aggregate reaches `session_catalog`
-/// through the workspace index as a search, not a scan.
 fn assert_workspace_index_plan(connection: &Connection) {
     let plan: Vec<String> = connection
         .prepare(
@@ -11696,10 +11382,6 @@ fn assert_workspace_index_plan(connection: &Connection) {
     );
 }
 
-/// #2245: a store written by main's v55 (the #1956 worktree source) opens at
-/// this format and gains the workspace catalog index in place. Sessions,
-/// settings, catalog data and both recorded and unknown worktree origins are
-/// preserved; the index is available and the aggregate searches it.
 #[tokio::test]
 async fn a_format_55_store_gains_the_workspace_index_in_place() {
     let database = Database::new();
@@ -11777,9 +11459,6 @@ async fn a_format_55_store_gains_the_workspace_index_in_place() {
     drop(connection);
 }
 
-/// #2245: a v54 store passes through main's v55 step and this format's index
-/// step and arrives at the same schema; its rows are preserved and the
-/// worktree source stays NULL where the old row had none.
 #[tokio::test]
 async fn a_format_54_store_reaches_the_same_schema_as_v55() {
     let database = Database::new();
@@ -11841,17 +11520,8 @@ async fn a_format_54_store_reaches_the_same_schema_as_v55() {
     drop(connection);
 }
 
-/// A v53 daemon must not read the store a v54 one wrote (#2235 PR 1b): the
-/// v54 rows' `auto_compact_window_explicit` fields fail its strict decode,
-/// so the marker boundary — a store whose format is beyond the daemon's —
-/// is what keeps the admission refusal ahead of the first business read.
 #[tokio::test]
 async fn a_format_54_store_is_refused_at_admission_by_an_older_daemon() {
-    // The refusal contract is the daemon's compile-time format boundary: a
-    // store whose marker is beyond it is refused without a business row
-    // being touched. The v54 boundary this daemon opens at is
-    // `STORE_FORMAT`; one beyond it stands for what a v53 daemon sees when
-    // it meets v54 rows.
     let newer = Database::new();
     let future = STORE_FORMAT + 1;
     Connection::open(&newer.0)
@@ -11867,8 +11537,6 @@ async fn a_format_54_store_is_refused_at_admission_by_an_older_daemon() {
     );
 }
 
-/// v57 to v58 is the marker-only step for the provider web-search events and
-/// fields; the schema and every stored row stay as they were.
 #[tokio::test]
 async fn a_v57_store_upgrades_in_place_once() {
     let database = Database::new();
@@ -11888,8 +11556,6 @@ async fn a_v57_store_upgrades_in_place_once() {
     upgrades_in_place_once(&database, connection, 57).await;
 }
 
-/// The replay record is an event-body field: a fork copies it verbatim and the
-/// v1 export envelope carries it unchanged.
 #[tokio::test]
 async fn a_response_record_survives_fork_and_export() {
     use dim_agent_types::ProviderResponseOutput;

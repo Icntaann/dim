@@ -6,7 +6,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 const root = path.resolve(import.meta.dirname, '..');
-test('packed plugin service types compile the author guide and enforce the public call shapes', (t) => {
+test('packed plugin service types compile the fixtures and enforce the public call shapes', (t) => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'dim plugin sdk '));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const npmCli = path.join(path.dirname(process.execPath), process.platform === 'win32'
@@ -21,14 +21,13 @@ test('packed plugin service types compile the author guide and enforce the publi
   assert.equal(extracted.status, 0, extracted.stderr);
   cpSync(path.join(root, 'runtime/node_modules/@arcships/rutis'),
     path.join(directory, 'node_modules/@arcships/rutis'), { recursive: true });
-  const guide = readFileSync(path.join(root, 'docs/typescript-plugin-authoring.md'), 'utf8');
-  const examples = [...guide.matchAll(/```ts\n([\s\S]*?)```/g)];
-  assert(examples.length > 0);
-  const files = examples.map(([, source], index) => {
-    const file = path.join(directory, `guide-${index}.mts`);
-    writeFileSync(file, source);
-    return file;
-  });
+  const sdkContract = path.join(directory, 'sdk-contract.mts');
+  writeFileSync(sdkContract, readFileSync(path.join(root, 'runtime/fixtures/sdk-contract.ts'), 'utf8')
+    .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
+  const extensionEvents = path.join(directory, 'extension-events.mts');
+  writeFileSync(extensionEvents, readFileSync(path.join(root, 'runtime/fixtures/extension-events.ts'), 'utf8')
+    .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'")
+    .replace("'./part-row.ts'", "'./part-row.mjs'"));
   const branchFixture = path.join(directory, 'branch-part.mts');
   writeFileSync(branchFixture, readFileSync(path.join(root, 'runtime/fixtures/branch-part.ts'), 'utf8')
     .replace("'../../npm/plugin.js'", "'dimcode/plugin'").replace("'./part-row.ts'", "'./part-row.mjs'"));
@@ -55,7 +54,7 @@ test('packed plugin service types compile the author guide and enforce the publi
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SettingsResult, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, AuxiliaryModel, AuxiliaryReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
+import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, AuxiliaryModel, AuxiliaryReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
 import type { ModalityTasks } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
@@ -143,16 +142,39 @@ void permissions.permission({ sessionId: 'session' });
 const permissionEnvelope: { ok: boolean } = await permissions.permission(at);
 // @ts-expect-error generated permission versions preserve number | bigint.
 const lossyPermissionVersion: number = permission.version;
-void settings.read({ source: 'web', scope: 'user' });
-void settings.update({ source: 'web', scope: { project: 1 }, expectedRevision: 'opaque', document: { maxResults: 10 } });
-const projects: SettingsResult<{ projects: { root: number; cwd: string }[] }> = settings.projects({});
-void projects;
+declare const executionSettings: ExecutionSettings;
+declare const promptSettings: PromptSettings;
+declare const promptSuggestionSettings: PromptSuggestionSettings;
+declare const permissionRules: PermissionRules;
+const neverCancel = () => new Promise<void>(() => {});
+const switches: Switches = await executionSettings.read(neverCancel);
+const promptBase: PromptText = await promptSettings.base(neverCancel);
+const promptSummary: PromptText = await promptSettings.summary(neverCancel);
+const promptSkills: PromptText = await promptSettings.skills(neverCancel);
+const suggestionConfig: PromptSuggestionConfig = await promptSuggestionSettings.read(neverCancel);
+const commandRules: PermissionRulesReply = await permissionRules.rules(neverCancel);
+void [switches, promptBase, promptSummary, promptSkills, suggestionConfig, commandRules];
+const registeredId: SourceId = await settings.register({ source: 'web', userFile: 'web.json', schema: { type: 'object' } });
+const settingsDoc: BridgeJsonValue = await settings.read({ source: registeredId, scope: 'user' }, neverCancel);
+const changedDoc: BridgeJsonValue = await settings.change({ source: registeredId, scope: { project: 1 } }, async doc => doc, neverCancel);
+const userRead = await settings.readUser({ source: 'web', scope: 'user' }, neverCancel);
+const userReplaced = await settings.replaceUser({ source: 'web', scope: { project: 1 }, expectedRevision: userRead.revision, document: { maxResults: 10 } }, neverCancel);
+const agentDoc = await settings.agentRead({ source: 'web', scope: 'user' }, neverCancel);
+const agentSetDoc = await settings.agentSet({ source: 'web', scope: 'user', pointer: '/maxResults', value: 10 }, neverCancel);
+const declaredSources = await settings.declaredSources({});
+const projectRoot: number | bigint = await settings.authorizeProject({ cwd: '/workspace' }, neverCancel);
+const projects: ProjectAuthorized[] = await settings.authorizedProjects();
+declare const settingsError: SettingsFaceErrorThrown;
+const settingsErrorCode: 'invalid' | 'unknown_source' | 'invalid_scope' | 'invalid_document' | 'user_only' | 'conflict' | 'rejected' | 'unsynced' | 'storage' | 'closed' | 'cancelled' = settingsError.code;
+void [settingsDoc, changedDoc, userReplaced, agentDoc, agentSetDoc, declaredSources, projectRoot, projects, settingsErrorCode];
 // @ts-expect-error the project scope contains the process-local root number.
-void settings.read({ source: 'web', scope: { project: '/workspace' } });
-// @ts-expect-error CAS requires the revision the owner read.
-void settings.update({ source: 'web', scope: 'user', document: {} });
-// @ts-expect-error Settings documents are JSON objects.
-void settings.update({ source: 'web', scope: 'user', expectedRevision: 'opaque', document: [] });
+void settings.read({ source: registeredId, scope: { project: '/workspace' } }, neverCancel);
+// @ts-expect-error owner read requires a SourceId, not a bare source name.
+void settings.read({ source: 'web', scope: 'user' }, neverCancel);
+// @ts-expect-error CAS requires the revision the client read.
+void settings.replaceUser({ source: 'web', scope: 'user', document: {} }, neverCancel);
+// @ts-expect-error Settings read takes a cancellation callback.
+void settings.read({ source: registeredId, scope: 'user' });
 void sessions.launch({ cwd: '/workspace', policy: { preset: 'read-only' } });
 const selection: import('dimcode/plugin').LaunchModelRequest = {
   cwd: '/workspace', model: { providerId: 'fixture', modelId: 'pinned' }, reasoningEffort: 'high',
@@ -441,7 +463,7 @@ void panel;
   assert.equal(declarations.status, 0, declarations.stdout + declarations.stderr);
   const checked = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
-    ...files, ...promptFixtures, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, uiFixture], { encoding: 'utf8' });
+    sdkContract, extensionEvents, ...promptFixtures, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, uiFixture], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr);
 });
 

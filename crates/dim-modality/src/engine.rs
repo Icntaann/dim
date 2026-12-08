@@ -1,12 +1,3 @@
-//! The task layer of Modality (Modality §2, §3.1, A.3–A.6): submission,
-//! the per-category scheduler, `modality.task.*` and the `modalityTasks`
-//! service.
-//!
-//! A task's record in `pluginFiles` is its only durable state; this module
-//! keeps a mirror of it in memory for the methods, and every write goes
-//! through the record's file lock comparing `revision`. Running work belongs
-//! to the plugin's generation: the scheduler and the running tasks are
-//! `ctx.effect` work that stops with the plugin.
 use crate::ModalityAdapterService;
 use crate::adapter::{
     AdapterOperation, AdapterOutput, AdapterProgress, Job, JobFile, ProgressSink, RemoteCancel,
@@ -31,7 +22,7 @@ use dim_agent_capabilities::host_platform::{
 use dim_agent_capabilities::methods::{Progress, RpcError};
 use dim_agent_types::ModelId;
 use dim_app_server::plugin_files::{NameRequest, PAGE_BYTES, PluginFiles, Read as PluginRead};
-use dim_app_server::settings::SettingsService;
+use dim_app_server::settings::Settings;
 use jiff::{SignedDuration, Timestamp};
 use rutis::Ctx;
 use rutis::host::{CtxHost, Key};
@@ -49,58 +40,31 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-/// At most this many tasks run per category; the rest stay queued in
-/// submission order (A6).
 pub const MAX_RUNNING_PER_CATEGORY: usize = 4;
-/// Every input of one submission, in raw bytes (A5).
 pub const MAX_SUBMISSION_BYTES: u64 = 100 * 1024 * 1024;
-/// The largest `modality.task.list` page (A.3).
 pub const MAX_LIST_LIMIT: u64 = 100;
-/// The default `modality.task.list` page size (A.3).
 pub const DEFAULT_LIST_LIMIT: u64 = 50;
-/// The largest `modality.task.result` chunk (A.3).
 pub const MAX_RESULT_BYTES: u64 = 4 * 1024 * 1024;
-/// The largest `modality.task.wait` timeout (A.3).
 pub const MAX_WAIT_MS: u64 = 600_000;
-/// Progress is written to the record at most once per second (A10).
 pub const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
-/// How long a drive keeps waiting for `submit` after a cancel, and how long a
-/// cancel waits for the submit phase to end. It stays below rutis's unload
-/// bound (`RUTIS_SHUTDOWN_TIMEOUT`, 10 s by default, rutis 0.19.3
-/// `fiber.rs:1193`), leaving room for the cancel's own write and the rest of
-/// an unload; past it a stuck adapter holds up neither.
 pub const SUBMIT_CANCEL_GRACE: Duration = Duration::from_secs(3);
-/// The persisted executor name for the family adapter copy (A.4).
 pub const ADAPTER_NAME: &str = "modalityAdapter";
-/// The time one OCR helper call may take (decision 7): a 500-page PDF at
-/// 200 dpi is the slowest input the contract accepts.
 const OCR_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-/// The most bytes the OCR helper may write to standard output.
-const OCR_STDOUT_LIMIT: usize = 64 * 1024;
-/// The most bytes the OCR helper may write to standard error.
-const OCR_STDERR_LIMIT: usize = 64 * 1024;
+const OCR_STDOUT_LIMIT_BYTES: usize = 64 * 1024;
+const OCR_STDERR_LIMIT_BYTES: usize = 64 * 1024;
 
-/// What one host task starts (A.2.1): the build's own helper, or the
-/// description a plugin's `ocrHelper` returned at the task's start.
 enum HostHelper {
     AppleVision(PathBuf),
     Plugin(dim_ocr::HelperDescription),
 }
-/// The most page text `data.pages` carries in one task record; later pages
-/// keep their number only and `data.textTruncated` points at `text.txt`.
 const MAX_DATA_TEXT_BYTES: u64 = 1024 * 1024;
 
-/// Terminal tasks older than this many days are deleted (A.4, A2).
-const RETENTION_DAYS: i64 = 30;
-/// At most this many terminal tasks are kept; older ones are deleted (A.4,
-/// A2).
+const TERMINAL_TASK_RETENTION: SignedDuration = SignedDuration::from_hours(30 * 24);
 const MAX_TERMINAL_TASKS: usize = 200;
 
-/// The clock a generation reads: the wall clock, or a test's.
 pub trait Clock: Send + Sync + 'static {
     fn now(&self) -> Timestamp;
 }
-/// The wall clock.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
 impl Clock for SystemClock {
@@ -109,14 +73,9 @@ impl Clock for SystemClock {
     }
 }
 
-/// A hook a generation calls after the host path has opened and counted one
-/// artifact and before it copies that artifact: the product's does nothing,
-/// and a test injects one to change the work file in the window the size cap
-/// must cover. It is the same seam shape as [`Clock`].
 pub trait ArtifactHook: Send + Sync + 'static {
     fn after_count(&self, work: &Path, name: &str);
 }
-/// The product's hook: it does nothing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoArtifactHook;
 impl ArtifactHook for NoArtifactHook {
@@ -149,16 +108,10 @@ fn no_default_model(detail: impl Into<String>) -> RpcError {
     RpcError::app(-32000, "no_default_model", detail)
 }
 
-/// One reason of a refusal, as `modality.capabilities` shows it: the owner's
-/// display text, never parsed by a client (A.3).
 fn reason_line(reason: &crate::Reason) -> String {
     format!("{}: {}", reason.dimension, reason.detail)
 }
 
-/// The refusal for an operation the evaluation marks unavailable (A.3,
-/// Appendix C): the operation, then one line per reason in the snapshot's
-/// order. A `build` reason means this build does not implement the operation,
-/// which `modality_unavailable` names.
 fn operation_unavailable(
     category: &str,
     row: &crate::OperationRow,
@@ -181,9 +134,6 @@ fn empty_object() -> Value {
     json!({})
 }
 
-/// The model a task uses, resolved like the capabilities snapshot (§3.4):
-/// the explicit model, then the operation default, then automatic resolution.
-/// Nothing ever falls back to another model.
 pub(crate) fn resolve_task_model(
     evaluation: &Evaluation,
     category: &str,
@@ -242,9 +192,6 @@ pub(crate) fn resolve_task_model(
     }
 }
 
-/// The model a host task runs (decision 4, A.2.1): one of the operation's
-/// host targets, which the caller may name explicitly and which the persisted
-/// default must also name.
 pub(crate) fn resolve_host_model(
     evaluation: &Evaluation,
     category: &str,
@@ -295,16 +242,11 @@ pub(crate) fn resolve_host_model(
     }
 }
 
-/// The parameters `ocr.recognize` accepts (A.1): the requested output mode.
-/// The record also carries the reserved `files` metadata, which is read with
-/// the record, not here.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct OcrParams {
     #[serde(default)]
     output_mode: dim_ocr::OutputMode,
-    /// The record's reserved input metadata; present at run time, never read
-    /// here.
     #[expect(
         dead_code,
         reason = "deserialized so `deny_unknown_fields` accepts the record's reserved metadata; nothing reads it here"
@@ -313,19 +255,16 @@ pub(crate) struct OcrParams {
     files: Option<Value>,
 }
 
-/// Parses and validates `ocr.recognize` parameters (decision 4).
 fn ocr_params(params: &Value) -> Result<OcrParams, RpcError> {
     serde_json::from_value(params.clone())
         .map_err(|error| invalid_input(format!("Invalid ocr.recognize parameters: {error}")))
 }
 
-/// The success line the helper prints: `{ "ok": true, "pageCount": N }`.
 #[derive(Debug, Deserialize)]
 struct HelperSuccess {
     ok: bool,
 }
 
-/// A typed failure line the helper prints for exit 2.
 #[derive(Debug, Deserialize)]
 struct HelperFailure {
     ok: bool,
@@ -337,8 +276,6 @@ struct HelperFailureBody {
     message: String,
 }
 
-/// Validates an operation's parameters against the schema its adapter
-/// declares (A.2, decision 3), once per submission or session.
 pub(crate) fn check_spec_params(
     spec: &AdapterOperation,
     params: &Value,
@@ -356,7 +293,6 @@ pub(crate) fn check_spec_params(
         .map_err(|error| invalid_input(format!("Invalid {name} parameters: {error}")))
 }
 
-/// `modality.task.submit` (A.3).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskSubmit {
@@ -374,10 +310,6 @@ pub struct TaskSubmit {
     pub client_task_id: Option<String>,
 }
 
-/// One input of a submission (decision 1): inline base64 bytes, or the
-/// caller's absolute `node_path`. Both are admitted against the submission
-/// budget before anything is written and streamed into
-/// `modality/tasks/<task_id>/input/<name>`, hashed while they are copied.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskInput {
@@ -389,14 +321,12 @@ pub struct TaskInput {
     pub node_path: Option<String>,
 }
 
-/// `modality.task.status` (A.3).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskStatus {
     pub task_id: String,
 }
 
-/// `modality.task.list` (A.3).
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskList {
@@ -406,12 +336,10 @@ pub struct TaskList {
     pub category: Option<String>,
     #[serde(default)]
     pub limit: Option<u64>,
-    /// The last task id of the previous page.
     #[serde(default)]
     pub after: Option<String>,
 }
 
-/// `modality.task.wait` (A.3).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskWait {
@@ -420,14 +348,12 @@ pub struct TaskWait {
     pub timeout_ms: Option<u64>,
 }
 
-/// `modality.task.cancel` (A.3).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskCancel {
     pub task_id: String,
 }
 
-/// `modality.task.result` (A.3).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskResultQuery {
@@ -445,36 +371,26 @@ pub struct TaskExport {
     pub name: String,
 }
 
-/// `{ task }` (A.3).
 #[derive(Debug, Serialize)]
 pub struct TaskReply {
     pub task: TaskRecord,
 }
-/// `{ tasks, next? }`, newest first (A.3).
 #[derive(Debug, Serialize)]
 pub struct TaskListReply {
     pub tasks: Vec<TaskRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
 }
-/// `{ data_base64, eof }` (A.3).
 #[derive(Debug, Serialize)]
 pub struct TaskResultReply {
     pub data_base64: String,
     pub eof: bool,
 }
 
-/// The store caller for plugin-owned task records. These writes belong to the
-/// loaded generation, not to the request that started the task, so they keep
-/// settling while a caller is gone.
 fn store_caller() -> Ctx {
     Ctx::root().expect("task storage runs inside the runtime")
 }
 
-/// Copies `input` into the task's `input/<name>` and answers its metadata. A
-/// source that ends early or grew past its admitted length, invalid base64
-/// and a storage failure all remove the task directory, so a failed import
-/// leaves neither a record nor stored input bytes.
 async fn import_input(
     files: &PluginFiles,
     task_id: &str,
@@ -513,25 +429,18 @@ async fn import_input(
     })
 }
 
-/// The plugin's shared state: everything the scheduler, the methods and the
-/// running tasks read.
 pub(crate) struct Shared {
     pub(crate) files: Arc<PluginFiles>,
-    pub(crate) settings: Arc<SettingsService>,
+    pub(crate) settings: Arc<Settings>,
     pub(crate) selection: Arc<ModelSelectionHost>,
     pub(crate) selectable: Arc<SelectableModelsHost>,
     pub(crate) ctx: Ctx,
-    /// The generation's stop signal; running work and the scheduler stop with
-    /// it.
     pub(crate) stop: CancellationToken,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) tasks: TaskTracker,
     pub(crate) wake: Notify,
     pub(crate) state: Mutex<State>,
-    /// The executable host targets run (`ocr-helper`), from the installer.
     pub(crate) ocr_helper: Option<PathBuf>,
-    /// The seam a test uses after one host artifact is counted and before it
-    /// is copied.
     pub(crate) artifacts: Arc<dyn ArtifactHook>,
 }
 
@@ -585,7 +494,7 @@ impl Shared {
     )]
     pub(crate) fn new(
         files: Arc<PluginFiles>,
-        settings: Arc<SettingsService>,
+        settings: Arc<Settings>,
         selection: Arc<ModelSelectionHost>,
         selectable: Arc<SelectableModelsHost>,
         ctx: Ctx,
@@ -617,14 +526,10 @@ impl Shared {
         rfc3339(self.now())
     }
 
-    /// The in-memory record of `slot`.
     fn record(&self, slot: &Slot) -> TaskRecord {
         slot.record.lock().unwrap().clone()
     }
 
-    /// Publishes `record` to the mirror when it is newer than what the mirror
-    /// holds; writes complete out of order relative to each other, and the
-    /// highest revision is the one on disk.
     fn observe(&self, slot: &Slot, record: TaskRecord) {
         let latest = {
             let mut mirror = slot.record.lock().unwrap();
@@ -636,14 +541,10 @@ impl Shared {
         slot.changed.send_replace(latest);
     }
 
-    /// The slot of `task_id`, if this generation knows it.
     fn slot(&self, task_id: &str) -> Option<Arc<Slot>> {
         self.state.lock().unwrap().slots.get(task_id).cloned()
     }
 
-    /// A write that does not change the terminal outcome (the running state,
-    /// a handle, progress): built from the current record and retried while a
-    /// concurrent write moves the revision, stopping once it is terminal.
     async fn put(
         &self,
         slot: &Arc<Slot>,
@@ -690,9 +591,6 @@ impl Shared {
         Write::Discarded(Some(self.record(slot)))
     }
 
-    /// The terminal write (§4): it applies only while the record is still at
-    /// `base`, the revision the outcome was decided at; the first terminal
-    /// write wins and a later outcome is discarded with the files it wrote.
     async fn finish(
         &self,
         slot: &Arc<Slot>,
@@ -713,9 +611,6 @@ impl Shared {
             .await
             {
                 Ok(Write::Written(record)) => {
-                    // Retention runs after every terminal write, before the
-                    // terminal state becomes visible to `wait`/`status`
-                    // (A.4).
                     if record.state.is_terminal() {
                         self.retain(Some(&record)).await;
                     }
@@ -742,8 +637,6 @@ impl Shared {
         Write::Discarded(Some(self.record(slot)))
     }
 
-    /// Fails a host task after its work directory exists: the directory is
-    /// removed first, so a failed host task leaves nothing behind.
     async fn fail_host(
         self: &Arc<Self>,
         slot: &Arc<Slot>,
@@ -755,8 +648,6 @@ impl Shared {
         self.fail(slot, code, message).await;
     }
 
-    /// Fails a task from `settle_files`: the host call (`cap` set) removes
-    /// its work directory first, the adapter call (`cap` none) does not.
     async fn fail_settled(
         self: &Arc<Self>,
         slot: &Arc<Slot>,
@@ -771,18 +662,11 @@ impl Shared {
         self.fail(slot, code, message).await;
     }
 
-    /// Fails a task whose outcome is still open.
     async fn fail(&self, slot: &Arc<Slot>, code: impl Into<String>, message: impl Into<String>) {
         let current = self.record(slot);
         if current.state.is_terminal() {
             return;
         }
-        // The generation's token is cancelled before any of its services are
-        // withdrawn, so a call that loses a service while the generation
-        // unloads fails here after that cancellation. That failure is the
-        // unload talking, not the task: A.6 gives the unload write the
-        // terminal fact for every provider task without a handle, and a task
-        // that never reached its executor is `interrupted`, not `failed`.
         if self.ctx.cancellation_token().is_cancelled() {
             return;
         }
@@ -800,8 +684,6 @@ impl Shared {
             .await;
     }
 
-    /// Settles a task this generation cannot continue observing: the adapter
-    /// copy that issued its handle is gone, so no one can report the outcome.
     async fn interrupt(&self, slot: &Arc<Slot>, message: impl Into<String>) {
         let current = self.record(slot);
         if current.state.is_terminal() {
@@ -821,8 +703,6 @@ impl Shared {
             .await;
     }
 
-    /// Records whether the helper ran confined, on the task's host executor
-    /// (A.4, A14), before the terminal write.
     async fn record_confined(&self, slot: &Arc<Slot>, confined: bool) {
         let _ = self
             .put(slot, ExpectKind::NonTerminal, |record| {
@@ -836,7 +716,6 @@ impl Shared {
             .await;
     }
 
-    /// Writes `cancelled`, if this generation's cancel gets there first.
     async fn settled_cancelled(
         &self,
         slot: &Arc<Slot>,
@@ -853,8 +732,6 @@ impl Shared {
         .await
     }
 
-    /// Resolves one connection for one adapter call (§3.4, #799): never
-    /// stored, logged or returned.
     async fn connection(
         &self,
         record: &TaskRecord,
@@ -884,28 +761,16 @@ enum ExpectKind {
     NonTerminal,
 }
 
-/// The tasks this generation knows: the record mirror, the live progress and
-/// the signals a waiter reads.
 struct Slot {
     id: String,
-    /// The submission order within this generation (A6).
     sequence: u64,
     record: Mutex<TaskRecord>,
-    /// Persisted changes, for `wait`.
     changed: watch::Sender<TaskRecord>,
-    /// The adapter's latest progress, before it is persisted (A10).
     progress: watch::Sender<Option<AdapterProgress>>,
     progress_written: Mutex<Option<Instant>>,
-    /// The local abort of this task's running work.
     cancel: CancellationToken,
     cancel_requested: AtomicBool,
-    /// The submit phase: `false` from just after `running` until the handle
-    /// is written (or `submit` ended without one), so a cancel can wait for
-    /// the handle an accepted job produces (A.6).
     submit_ended: watch::Sender<bool>,
-    /// The adapter copy this drive submitted through, fixed at submit: a
-    /// provider copy may be removed or reloading while its job still runs, and
-    /// a handle is only meaningful to the copy that issued it (A.2).
     adapter: Mutex<Option<Arc<ModalityAdapterService>>>,
 }
 
@@ -947,27 +812,18 @@ impl Slot {
 #[derive(Default)]
 pub(crate) struct State {
     slots: BTreeMap<String, Arc<Slot>>,
-    /// `client_task_id` to task id, rebuilt on `apply` (A.3). The key is the
-    /// submitting Session and the id, so two Sessions may use one id.
     client_index: HashMap<(Option<String>, String), String>,
-    /// Tasks the scheduler has picked but not yet written `running` for.
     starting: BTreeSet<String>,
-    /// One lock per caller and client task id, so duplicate submissions
-    /// serialize; the entry goes away when the last submit using it ends.
     client_locks: HashMap<(Option<String>, String), ClientLock>,
     sequence: u64,
 }
 
-/// The submission lock of one `client_task_id` and the number of submits
-/// holding or waiting on it.
 #[derive(Default)]
 struct ClientLock {
     lock: Arc<tokio::sync::Mutex<()>>,
     users: usize,
 }
 
-/// Holds a caller's submission lock; dropping the last guard removes the
-/// entry.
 struct ClientGuard {
     shared: Arc<Shared>,
     client_key: (Option<String>, String),
@@ -986,13 +842,6 @@ impl Drop for ClientGuard {
     }
 }
 
-/// Who a `modalityTasks` call serves (Modality A.3, [#2242]). A process
-/// caller — the management methods, the Web entry and another process plugin
-/// — sees every task. A Session sees the tasks it submitted. `Granted` is the
-/// Session tool's call once it has confirmed the caller's file grant on the
-/// task directory; only this crate constructs it.
-///
-/// [#2242]: https://github.com/arcships/dim/issues/2242
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Caller {
     Process,
@@ -1001,7 +850,6 @@ pub(crate) enum Caller {
 }
 
 impl Caller {
-    /// The caller of `ctx`: its Session when the calling row belongs to one.
     fn of(ctx: &Ctx) -> Self {
         match dim_agent_runtime::SessionScope::from_ctx(ctx) {
             Some(scope) => Self::Session(scope.session_id().clone()),
@@ -1010,17 +858,12 @@ impl Caller {
     }
 }
 
-/// One input the Session tool opened and verified under the Session's read
-/// boundary (ADR 014): the owner imports this handle instead of reopening a
-/// path, so a swap between the check and the import cannot change the bytes.
 pub(crate) struct AdmittedInput {
     pub name: String,
     pub media_type: String,
     pub file: std::fs::File,
 }
 
-/// The `modalityTasks` process service and the `modality.task.*` methods:
-/// one implementation for both entries (A.3, Appendix G).
 pub struct ModalityTasks {
     shared: Arc<Shared>,
 }
@@ -1030,8 +873,6 @@ impl ModalityTasks {
         Self { shared }
     }
 
-    /// The answer a task call of this generation gets once the owner starts
-    /// unloading (A.6).
     fn stop_error(&self) -> ModalityTasksError {
         let message = "Modality is reloading; this call was not made. The task methods are available once the new owner is active.";
         ModalityTasksError::ServiceReloading {
@@ -1039,8 +880,6 @@ impl ModalityTasks {
         }
     }
 
-    /// Refuses a call of a generation that is unloading: the scheduler is
-    /// stopping and nothing this call wrote would be scheduled.
     fn ready(&self) -> Result<(), RpcError> {
         if self.shared.stop.is_cancelled() {
             return Err(self.stop_error().into());
@@ -1048,9 +887,6 @@ impl ModalityTasks {
         Ok(())
     }
 
-    /// Whether `caller` may read or cancel `record` (A.3, #2242). An
-    /// unauthorized task answers as an unknown one, so a Session cannot learn
-    /// that another Session's task exists.
     fn visible(caller: &Caller, record: &TaskRecord) -> bool {
         match caller {
             Caller::Process | Caller::Granted => true,
@@ -1058,15 +894,10 @@ impl ModalityTasks {
         }
     }
 
-    /// The deduplication key of one submission: a client id is unique within
-    /// its submitting Session, and a management submission is its own bucket.
     fn client_key(session_id: Option<&str>, client_task_id: &str) -> (Option<String>, String) {
         (session_id.map(str::to_owned), client_task_id.to_owned())
     }
 
-    /// `modality.task.submit` (A.3): validates the boundary, resolves the
-    /// model, writes `queued` and the inputs, and leaves the scheduler to
-    /// start it.
     async fn submit_inner(
         &self,
         caller: &Caller,
@@ -1095,8 +926,6 @@ impl ModalityTasks {
                     category.name, params.operation
                 ))
             })?;
-        // Operations that are not tasks (decision 6): understanding is a
-        // selection, and every `realtime.*` operation is a session.
         if is_understand(category.name, row.operation) || crate::is_realtime(category.name) {
             return Err(crate::unknown_operation(format!(
                 "{} is not a task",
@@ -1113,17 +942,11 @@ impl ModalityTasks {
         if !params.params.is_object() {
             return Err(invalid_input("params must be an object"));
         }
-        // `params.files` is Modality's own channel in the record (A.4); a
-        // caller supplies files at the top level only. This runs before the
-        // adapter's schema, so the answer never depends on it.
         if params.params.get("files").is_some() {
             return Err(invalid_input(
                 "params.files is reserved; pass input files in files",
             ));
         }
-        // Duplicate `client_task_id`: the lock serializes concurrent submits,
-        // and the index answers with the task that already exists. The bucket
-        // is the submitting Session, so two Sessions may use one id.
         let client_key = params
             .client_task_id
             .as_ref()
@@ -1150,8 +973,6 @@ impl ModalityTasks {
             &shared.ctx,
             shared.ocr_helper.as_deref(),
             cancel,
-            // Only a submit that resolves to a host OCR operation reaches the
-            // plugin-supplied target (A.2.1).
             if host {
                 crate::OcrLookup::Read
             } else {
@@ -1159,10 +980,6 @@ impl ModalityTasks {
             },
         )
         .await?;
-        // Availability is the operation's own answer and comes before model
-        // resolution: a build that cannot run the operation says so with the
-        // listing's reasons instead of reporting a missing model (A.3,
-        // Appendix C).
         let snapshot = evaluation.operation(category.name, row);
         if !snapshot.available {
             return Err(operation_unavailable(category.name, row, &snapshot.reasons));
@@ -1178,8 +995,6 @@ impl ModalityTasks {
             None
         };
         if host_target.is_some() {
-            // A host operation validates its own parameters; there is no
-            // adapter schema (decision 4).
             ocr_params(&params.params)?;
         } else {
             let spec = evaluation
@@ -1193,7 +1008,6 @@ impl ModalityTasks {
                 })?;
             check_spec_params(&spec, &params.params, &row.id(category.name))?;
         }
-        // Boundary: names, media types and sizes (decision 1, decision 2).
         let allowed = allowed_media_types(category.name, row.operation);
         let mut total_bytes: u64 = 0;
         let mut names = BTreeSet::new();
@@ -1257,10 +1071,6 @@ impl ModalityTasks {
                 }
             }
         }
-        // Inputs the Session tool opened and verified under its read boundary
-        // (ADR 014): the owner imports these handles, never a path a later open
-        // could resolve to another file. Names, media types and budgets are the
-        // same boundary as the wire inputs above.
         for input in admitted {
             if !valid_file_name(&input.name) {
                 return Err(invalid_input(format!(
@@ -1381,9 +1191,6 @@ impl ModalityTasks {
         };
         {
             let mut state = shared.state.lock().unwrap();
-            // The unload runs `shutdown` after cancelling `stop`; a record
-            // written into a generation that is stopping would never be
-            // scheduled, so the task is discarded instead of acknowledged.
             if shared.stop.is_cancelled() {
                 drop(state);
                 let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
@@ -1400,7 +1207,6 @@ impl ModalityTasks {
         Ok(TaskReply { task: record })
     }
 
-    /// `modality.task.status` (A.3).
     async fn status_inner(
         &self,
         caller: &Caller,
@@ -1418,8 +1224,6 @@ impl ModalityTasks {
         Ok(TaskReply { task: record })
     }
 
-    /// `modality.task.list` (A.3): newest first, one page at a time. A Session
-    /// reads its own tasks; a process caller reads every task.
     async fn list_inner(
         &self,
         caller: &Caller,
@@ -1485,8 +1289,6 @@ impl ModalityTasks {
         Ok(TaskListReply { tasks, next })
     }
 
-    /// `modality.task.wait` (A.3): returns the record when it reaches a
-    /// terminal state or the timeout; progress goes to the caller's sink.
     async fn wait_inner(
         &self,
         caller: &Caller,
@@ -1546,8 +1348,6 @@ impl ModalityTasks {
         }
     }
 
-    /// `modality.task.cancel` (A.3): idempotent; the first terminal write
-    /// wins.
     async fn cancel_inner(
         &self,
         caller: &Caller,
@@ -1568,11 +1368,6 @@ impl ModalityTasks {
         }
         slot.cancel_requested.store(true, Ordering::SeqCst);
         slot.cancel.cancel();
-        // A cancel waits for the submit phase to end (A.6): a job the
-        // executor accepted yields its handle first, so the terminal write
-        // records the executor's answer. The wait is bounded by the same
-        // grace the drive uses, and by this call's token and the
-        // generation's stop.
         let mut ended = slot.submit_ended.subscribe();
         if !*ended.borrow_and_update() {
             tokio::select! {
@@ -1593,7 +1388,6 @@ impl ModalityTasks {
                 .pinned_adapter()
                 .or_else(|| self.shared.adapter_for(&record))
         {
-            // A hung provider must not keep the client or an unload waiting.
             remote = tokio::select! {
                 answer = adapter.0.cancel_remote(handle, connection) => answer.ok(),
                 _ = cancel.cancelled() => None,
@@ -1646,8 +1440,6 @@ impl ModalityTasks {
         })
     }
 
-    /// `modality.task.result` (A.3): a chunk of one result file, read
-    /// through the streaming read.
     async fn result_inner(
         &self,
         caller: &Caller,
@@ -1675,8 +1467,6 @@ impl ModalityTasks {
             return Err(not_found(format!("Unknown result file {}", params.name)));
         };
         let name = task::result_name(&params.task_id, &params.name);
-        // The first page answers whether the file exists and how large it is;
-        // the record's length is only an upper bound (A.4).
         let probe = tokio::select! {
             biased;
             _ = self.shared.stop.cancelled() => return Err(self.stop_error().into()),
@@ -1728,7 +1518,6 @@ impl ModalityTasks {
         })
     }
 
-    /// The per-caller submission lock.
     async fn client_guard(
         &self,
         client_key: Option<&(Option<String>, String)>,
@@ -1740,8 +1529,6 @@ impl ModalityTasks {
             entry.users += 1;
             entry.lock.clone()
         };
-        // The guard exists before the lock is awaited, so a cancelled call
-        // still gives its reference back.
         let mut client_guard = ClientGuard {
             shared: self.shared.clone(),
             client_key: client_key.clone(),
@@ -1751,8 +1538,6 @@ impl ModalityTasks {
         Some(client_guard)
     }
 
-    /// The availability snapshot `modality.capabilities` answers, read at call
-    /// time.
     async fn capabilities_inner(&self, cancel: &CancellationToken) -> Result<Snapshot, RpcError> {
         self.ready()?;
         let shared = &self.shared;
@@ -1773,14 +1558,8 @@ impl ModalityTasks {
     }
 }
 
-/// The `modalityTasks` data face (Modality A.3): the task operations and the
-/// availability snapshot as data, served by name to other process plugins and
-/// called directly by Rust readers that hold `Key<ModalityTasks>`. Each method
-/// delegates to the one implementation above; a call that can wait takes the
-/// caller's cancellation function.
 #[rutis::service]
 impl ModalityTasks {
-    /// The snapshot `modality.capabilities` answers.
     pub async fn capabilities(
         &self,
         cancelled: CancelledFn,
@@ -1795,8 +1574,6 @@ impl ModalityTasks {
         .await
     }
 
-    /// `modality.task.submit` (A.3). The submitting Session is recorded in the
-    /// task (format 2); a process caller records none (format 1).
     pub async fn submit(
         &self,
         ctx: &Ctx,
@@ -1806,7 +1583,6 @@ impl ModalityTasks {
         submit_as(self, Caller::of(ctx), request, Vec::new(), cancelled).await
     }
 
-    /// `modality.task.status` (A.3).
     pub async fn status(
         &self,
         ctx: &Ctx,
@@ -1817,7 +1593,6 @@ impl ModalityTasks {
             .map_err(ModalityTasksError::from)
     }
 
-    /// `modality.task.list` (A.3); an omitted request lists the default page.
     pub async fn list(
         &self,
         ctx: &Ctx,
@@ -1828,9 +1603,6 @@ impl ModalityTasks {
             .map_err(ModalityTasksError::from)
     }
 
-    /// `modality.task.wait` (A.3): the record when it reaches a terminal state
-    /// or the timeout. A routed caller reads no progress; the management
-    /// method's sink is its own.
     pub async fn wait(
         &self,
         ctx: &Ctx,
@@ -1847,7 +1619,6 @@ impl ModalityTasks {
         .await
     }
 
-    /// `modality.task.cancel` (A.3).
     pub async fn cancel(
         &self,
         ctx: &Ctx,
@@ -1864,8 +1635,6 @@ impl ModalityTasks {
         .await
     }
 
-    /// `modality.task.export` (A.3): the result file's real path, without
-    /// copying it.
     pub async fn export(
         &self,
         ctx: &Ctx,
@@ -1876,7 +1645,6 @@ impl ModalityTasks {
             .map_err(ModalityTasksError::from)
     }
 
-    /// `modality.task.result` (A.3): a chunk of one result file.
     pub async fn result(
         &self,
         ctx: &Ctx,
@@ -1894,9 +1662,6 @@ impl ModalityTasks {
     }
 }
 
-/// The task directory the Session tool checks a file grant against; `None`
-/// when this generation does not know the task, so an unknown id never creates
-/// a directory.
 pub(crate) async fn task_directory(tasks: &ModalityTasks, task_id: &str) -> Option<PathBuf> {
     tasks.shared.slot(task_id)?;
     tasks
@@ -1910,8 +1675,6 @@ pub(crate) async fn task_directory(tasks: &ModalityTasks, task_id: &str) -> Opti
         .map(PathBuf::from)
 }
 
-/// `modality.task.submit` with inputs the Session tool opened and verified
-/// (ADR 014); the handles are imported as given, never reopened by path.
 pub(crate) async fn submit_as(
     tasks: &ModalityTasks,
     caller: Caller,
@@ -1930,7 +1693,6 @@ pub(crate) async fn submit_as(
     .await
 }
 
-/// `modality.task.status` for the Session tool's chosen caller.
 pub(crate) async fn status_as(
     tasks: &ModalityTasks,
     caller: Caller,
@@ -1942,7 +1704,6 @@ pub(crate) async fn status_as(
         .map_err(ModalityTasksError::from)
 }
 
-/// `modality.task.wait` for the Session tool's chosen caller.
 pub(crate) async fn wait_as(
     tasks: &ModalityTasks,
     caller: Caller,
@@ -1960,7 +1721,6 @@ pub(crate) async fn wait_as(
     .await
 }
 
-/// `modality.task.cancel` for the Session tool's chosen caller.
 pub(crate) async fn cancel_as(
     tasks: &ModalityTasks,
     caller: Caller,
@@ -1978,7 +1738,6 @@ pub(crate) async fn cancel_as(
     .await
 }
 
-/// `modality.task.export` for the Session tool's chosen caller.
 pub(crate) async fn export_as(
     tasks: &ModalityTasks,
     caller: Caller,
@@ -1990,9 +1749,6 @@ pub(crate) async fn export_as(
         .map_err(ModalityTasksError::from)
 }
 
-/// `modality.task.wait` for one management call, with its per-call progress
-/// sink: the routed `wait` carries no sink, and this is the management
-/// method's entry into the same implementation.
 pub(crate) async fn wait_with_progress(
     tasks: &ModalityTasks,
     caller: &Caller,
@@ -2003,11 +1759,6 @@ pub(crate) async fn wait_with_progress(
     tasks.wait_inner(caller, params, cancel, progress).await
 }
 
-/// A `modalityTasks` failure: the owner's code and message, as data. Every
-/// code the owner produces has its own variant; `ModalityFailed` remains the
-/// fallback for a code this type does not know (a future owner code, or an
-/// error with no application code), which it reports as `modality_failed`
-/// with the original message.
 #[derive(Debug, Serialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum ModalityTasksError {
@@ -2030,7 +1781,6 @@ pub enum ModalityTasksError {
     ModalityFailed { message: String },
 }
 impl ModalityTasksError {
-    /// The owner's application code this error reports.
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidInput { .. } => "invalid_input",
@@ -2128,7 +1878,6 @@ struct ResolvedInput {
     source: Box<dyn Read + Send>,
 }
 
-/// The last component of a listed task directory name.
 fn entry_task_id(name: &str) -> Option<String> {
     name.rsplit('/')
         .next()
@@ -2136,14 +1885,11 @@ fn entry_task_id(name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// When a terminal record was finished, for retention (A.4).
 fn record_time(record: &TaskRecord) -> Option<Timestamp> {
     let text = record.finished_at.as_deref().unwrap_or(&record.updated_at);
     text.parse::<Timestamp>().ok()
 }
 
-/// The terminal tasks retention deletes (A.4, A2): everything older than 30
-/// days and everything beyond the newest 200, oldest first.
 fn retention_expired(mut terminal: Vec<(String, Timestamp)>, now: Timestamp) -> Vec<String> {
     terminal.sort_by_key(|(_, time)| *time);
     let over = terminal.len().saturating_sub(MAX_TERMINAL_TASKS);
@@ -2151,15 +1897,12 @@ fn retention_expired(mut terminal: Vec<(String, Timestamp)>, now: Timestamp) -> 
         .into_iter()
         .enumerate()
         .filter(|(index, (_, time))| {
-            *index < over
-                || now.duration_since(*time) > SignedDuration::from_hours(RETENTION_DAYS * 24)
+            *index < over || now.duration_since(*time) > TERMINAL_TASK_RETENTION
         })
         .map(|(_, (task_id, _))| task_id)
         .collect()
 }
 
-/// The media type prefixes an operation accepts (decision 2); an empty list
-/// refuses files.
 fn allowed_media_types(category: &str, operation: &str) -> &'static [&'static str] {
     match (category, operation) {
         ("image", _) => &["image/"],
@@ -2171,7 +1914,6 @@ fn allowed_media_types(category: &str, operation: &str) -> &'static [&'static st
     }
 }
 
-/// Whether `name` is one valid `pluginFiles` component (decision 2).
 fn valid_file_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -2181,9 +1923,6 @@ fn valid_file_name(name: &str) -> bool {
         && !name.contains('\0')
 }
 
-/// The raw bytes a canonical base64 string decodes to, from the string's
-/// length alone: whole 4-byte groups and trailing padding. The bytes are
-/// still validated while they are streamed.
 fn inline_raw_len(name: &str, data: &str) -> Result<u64, RpcError> {
     let length = data.len();
     if !length.is_multiple_of(4) {
@@ -2199,8 +1938,6 @@ fn inline_raw_len(name: &str, data: &str) -> Result<u64, RpcError> {
     Ok((length as u64 / 4) * 3 - padding)
 }
 
-/// Charges `bytes` to the submission's one raw-byte budget, refusing before
-/// anything is decoded or written when the total would pass it.
 fn admit_bytes(total: &mut u64, bytes: u64) -> Result<(), RpcError> {
     if bytes > MAX_SUBMISSION_BYTES.saturating_sub(*total) {
         return Err(invalid_input(format!(
@@ -2242,10 +1979,6 @@ async fn open_input(path: &str, remaining: u64) -> Result<(std::fs::File, u64), 
     .map_err(|error| invalid_input(format!("node_path could not be read: {error}")))
 }
 
-/// Opens `parent`/`leaf` for reading without following a link below the root:
-/// `parent` is walked from `/` one directory at a time, and the leaf is opened
-/// without following it. A parent swapped for a link after the path was settled
-/// is refused instead of followed; the leaf must be a regular file.
 pub(crate) fn open_leaf(parent: &Path, leaf: &std::ffi::OsStr) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
@@ -2284,9 +2017,6 @@ pub(crate) fn open_leaf(parent: &Path, leaf: &std::ffi::OsStr) -> std::io::Resul
     }
 }
 
-/// Opens a settled path: its parent, then its leaf, without following a link
-/// in either. A Session input uses this where the opened handle's identity can
-/// be compared with the one the read boundary admitted.
 #[cfg(unix)]
 pub(crate) fn open_verified(path: &Path) -> std::io::Result<std::fs::File> {
     let parent = path.parent().unwrap_or(Path::new("/"));
@@ -2325,8 +2055,6 @@ fn open_at(
     Ok(fd)
 }
 
-/// Whether `metadata` names the file `file` holds open: the identity a
-/// verified handle was opened for, checked after the read boundary answered.
 #[cfg(unix)]
 pub(crate) fn same_file(
     file: &std::fs::File,
@@ -2338,8 +2066,6 @@ pub(crate) fn same_file(
 }
 
 impl Shared {
-    /// Runs the scheduler for this generation: `ctx.effect` work that starts
-    /// queued tasks as category slots free (A.6).
     pub(crate) fn spawn_scheduler(self: &Arc<Self>) {
         let shared = self.clone();
         self.tasks.spawn(async move {
@@ -2353,10 +2079,6 @@ impl Shared {
         });
     }
 
-    /// Startup on every `apply` (A.6): rebuild the slots and the client
-    /// index from the records, apply retention, settle what this generation
-    /// cannot continue, and observe the running tasks a stored handle can
-    /// still resume. A `queued` task never starts after a restart (A11).
     pub(crate) async fn recover(self: &Arc<Self>) {
         let _ = self
             .files
@@ -2395,14 +2117,11 @@ impl Shared {
             }
             dim_agent_runtime::opening_advanced(&self.ctx);
         }
-        // Slots are ordered by creation, so `list` stays newest first.
         records.sort_by(|left, right| {
             left.created_at
                 .cmp(&right.created_at)
                 .then_with(|| left.task_id.cmp(&right.task_id))
         });
-        // Settle before retention, so a task this `apply` interrupts counts
-        // toward the retained total (A.4).
         let mut settled = Vec::with_capacity(records.len());
         for record in records {
             settled.push(self.startup_settle(record).await);
@@ -2453,10 +2172,6 @@ impl Shared {
         }
     }
 
-    /// The startup rule for one record (A.6): `queued` and host `running`
-    /// tasks are interrupted; a provider task with a handle its adapter
-    /// still serves stays `running` for observation; anything else is
-    /// interrupted as not having survived recovery.
     async fn startup_settle(&self, record: TaskRecord) -> TaskRecord {
         if record.state.is_terminal() {
             return record;
@@ -2472,8 +2187,6 @@ impl Shared {
         self.write_interrupted(record, None).await
     }
 
-    /// The adapter that serves one provider: its own copy, else the family
-    /// copy (A.2), with the name the task record keeps.
     fn adapter_choice(&self, provider_id: &str) -> Option<(String, Arc<ModalityAdapterService>)> {
         if let Some(adapter) = self.ctx.get_at(&crate::adapter_key(provider_id)) {
             return Some((provider_id.to_owned(), adapter));
@@ -2483,8 +2196,6 @@ impl Shared {
             .map(|adapter| (ADAPTER_NAME.to_owned(), adapter))
     }
 
-    /// The copy a task recorded, without falling back to another one: a
-    /// handle is only meaningful to the copy that issued it.
     fn adapter_named(&self, name: &str) -> Option<Arc<ModalityAdapterService>> {
         if name == ADAPTER_NAME {
             self.ctx.get_at(&Key::<ModalityAdapterService>::of())
@@ -2493,7 +2204,6 @@ impl Shared {
         }
     }
 
-    /// The adapter that runs `record`.
     fn adapter_for(&self, record: &TaskRecord) -> Option<Arc<ModalityAdapterService>> {
         let Executor::Provider { adapter, .. } = &record.executor else {
             return None;
@@ -2501,9 +2211,6 @@ impl Shared {
         self.adapter_named(adapter)
     }
 
-    /// Whether the adapter this task recorded is available and serves its
-    /// operation. Recovery asks the recorded copy, never a newly preferred
-    /// one: a handle is only meaningful to the copy that issued it (A.2).
     fn record_serves(&self, record: &TaskRecord) -> bool {
         let Executor::Provider { provider, .. } = &record.executor else {
             return false;
@@ -2511,17 +2218,12 @@ impl Shared {
         let Some(adapter) = self.adapter_for(record) else {
             return false;
         };
-        // The record carries no route, and recovery must not re-resolve a
-        // connection to answer this: the adapter answers `None` with the
-        // operations its family rows could serve, and a route that no longer
-        // matches is the resumed wait's own `unavailable`.
         adapter.0.available()
             && adapter.0.operations(provider, None).iter().any(|served| {
                 served.category == record.category && served.operation == record.operation
             })
     }
 
-    /// Writes `interrupted` over a record loaded at startup.
     async fn write_interrupted(&self, record: TaskRecord, message: Option<&str>) -> TaskRecord {
         let finished = self.now_text();
         let mut next = record.clone();
@@ -2553,8 +2255,6 @@ impl Shared {
         }
     }
 
-    /// Continues watching a task this generation did not start (A12): waits
-    /// on the recorded handle, never submits again.
     async fn observe_resumed(self: &Arc<Self>, slot: Arc<Slot>) {
         let record = self.record(&slot);
         if record.state != TaskState::Running || slot.cancel_requested() {
@@ -2564,9 +2264,6 @@ impl Shared {
         self.wait_and_settle(&slot, record, handle).await;
     }
 
-    /// The unload rule (A.6): stop the scheduler and the local work, wait for
-    /// it, then write `interrupted` for every task without a handle. A task
-    /// with a handle stays `running` for the next generation's startup.
     pub(crate) async fn shutdown(self: &Arc<Self>) {
         self.stop.cancel();
         let slots: Vec<Arc<Slot>> = self.state.lock().unwrap().slots.values().cloned().collect();
@@ -2591,10 +2288,6 @@ impl Shared {
         }
     }
 
-    /// Deletes terminal tasks older than 30 days or beyond the newest 200,
-    /// oldest first, with their files (A.4, A2). `extra` is the terminal
-    /// record this write just produced; it participates in the count before
-    /// it becomes visible through its slot.
     async fn retain(&self, extra: Option<&TaskRecord>) {
         let mut terminal: Vec<(String, Timestamp)> = {
             let state = self.state.lock().unwrap();
@@ -2634,8 +2327,6 @@ impl Shared {
         }
     }
 
-    /// Picks queued tasks in submission order while a category has a free
-    /// slot, and starts each one.
     async fn start_ready(self: &Arc<Self>) {
         let picks = {
             let mut state = self.state.lock().unwrap();
@@ -2676,8 +2367,6 @@ impl Shared {
         }
     }
 
-    /// Runs one task: `running`, `submit`, then `wait`, and one terminal
-    /// write.
     async fn drive(self: &Arc<Self>, slot: Arc<Slot>) {
         let record = self.record(&slot);
         if record.state != TaskState::Queued {
@@ -2692,9 +2381,6 @@ impl Shared {
             Write::Written(record) => record,
             Write::Discarded(_) => return,
         };
-        // The submit phase opens before the cancel check: a cancel that
-        // arrives now waits for it to end and then sees the handle a job the
-        // executor accepted produced (A.6).
         slot.begin_submit();
         if slot.cancel_requested() {
             slot.end_submit();
@@ -2705,29 +2391,18 @@ impl Shared {
         let Some(handle) = submitted else {
             return;
         };
-        // A cancel request stops the drive; `modality.task.cancel` owns the
-        // terminal `cancelled` write, because only it can ask the executor
-        // for the remote answer the record keeps.
         if slot.cancel_requested() {
             return;
         }
         self.wait_and_settle(&slot, record, handle).await;
     }
 
-    /// One submit phase (A.6): the adapter checks, the connection, `submit`
-    /// and the handle write. It returns the handle to wait on, or `None`
-    /// when the task must not continue and a cancel owns its terminal write.
-    /// After a cancel the phase keeps waiting for `submit` up to
-    /// [`SUBMIT_CANCEL_GRACE`], so a job the executor accepted still yields
-    /// its handle.
     async fn submit_phase(
         self: &Arc<Self>,
         slot: &Arc<Slot>,
         record: &TaskRecord,
     ) -> Option<Option<String>> {
         if matches!(record.executor, Executor::Host { .. }) {
-            // A host task runs to its terminal outcome here; `None` keeps
-            // the drive from waiting on an executor handle.
             self.run_host(slot, record).await;
             return None;
         }
@@ -2786,8 +2461,6 @@ impl Shared {
             files,
             work_dir,
         };
-        // A missing or refused connection before the task starts fails it
-        // `unavailable` with the provider's reason (decision 5).
         let connection = match self.connection(record, &slot.cancel).await {
             Ok(connection) => connection,
             Err(error) => {
@@ -2797,9 +2470,6 @@ impl Shared {
                 return None;
             }
         };
-        // The adapter's answer is per (model, protocol): the check runs on
-        // the route this resolution just read, which is the one `submit`
-        // dispatches on (A.2).
         if !adapter
             .0
             .operations(provider, Some(connection.protocol))
@@ -2818,9 +2488,6 @@ impl Shared {
             }
             return None;
         }
-        // From here the adapter may already hold the job; a cancel must not
-        // drop `submit`, because the handle it returns is the only way to
-        // reach that job.
         let mut submit = Box::pin(adapter.0.submit(job, connection, slot.cancel.child_token()));
         let mut submitted = None;
         tokio::select! {
@@ -2842,24 +2509,18 @@ impl Shared {
             }
             None => return None,
         };
-        if let Some(handle) = &handle {
-            // The handle is written before any running progress (A.4), even
-            // after a cancel: the cancel asks the executor about it.
-            if let Write::Discarded(_) = self
+        if let Some(handle) = &handle
+            && let Write::Discarded(_) = self
                 .put(slot, ExpectKind::NonTerminal, |record| {
                     record.remote_handle = Some(handle.clone());
                 })
                 .await
-            {
-                return None;
-            }
+        {
+            return None;
         }
         Some(handle)
     }
 
-    /// Waits for an already submitted task and settles its one outcome. Used
-    /// by a normal run and, after a restart, by observation: a task with a
-    /// stored handle is only ever waited for, never submitted again (A6).
     async fn wait_and_settle(
         self: &Arc<Self>,
         slot: &Arc<Slot>,
@@ -2928,9 +2589,6 @@ impl Shared {
         }
     }
 
-    /// Runs one host task on the control node (A.14, decision 4): the
-    /// helper under its confinement, then the terminal write its exit status
-    /// and artifacts decide (decision 7).
     async fn run_host(self: &Arc<Self>, slot: &Arc<Slot>, record: &TaskRecord) {
         let Executor::Host { node, target, .. } = &record.executor else {
             return;
@@ -2955,8 +2613,6 @@ impl Shared {
         };
         let plugin_target = target.provider_id == dim_ocr::PLUGIN_PROVIDER
             && target.model_id == dim_ocr::PLUGIN_MODEL;
-        // What to start for this target (A.2.1): the build's own helper, or
-        // the description the plugin service returns at this task's start.
         let helper = if target.provider_id == dim_ocr::APPLE_VISION_PROVIDER
             && target.model_id == dim_ocr::APPLE_VISION_MODEL
         {
@@ -2976,8 +2632,6 @@ impl Shared {
             };
             HostHelper::AppleVision(helper)
         } else if plugin_target {
-            // The description the service returns at this task's start; the
-            // task's own cancel interrupts a read still pending (A.2.1).
             match crate::plugin_target_state(&self.ctx, &slot.cancel).await {
                 crate::PluginTargetState::Ready(description) => HostHelper::Plugin(description),
                 crate::PluginTargetState::Outdated => {
@@ -3135,8 +2789,8 @@ impl Shared {
             env: env.into_iter().collect(),
             timeout_ms: OCR_TIMEOUT.as_millis() as u64,
             output_limit: OutputLimits {
-                stdout: OCR_STDOUT_LIMIT,
-                stderr: OCR_STDERR_LIMIT,
+                stdout: OCR_STDOUT_LIMIT_BYTES,
+                stderr: OCR_STDERR_LIMIT_BYTES,
             },
             services,
         };
@@ -3152,7 +2806,6 @@ impl Shared {
         };
         let outcome = platform.spawn_confined(request, cancelled).await;
         if slot.cancel_requested() {
-            // The helper was killed: nothing it wrote is published (A.2.1).
             let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
             return;
         }
@@ -3166,8 +2819,6 @@ impl Shared {
                 return;
             }
             Err(error) => {
-                // A path the description names that no longer exists is the
-                // copy becoming unreadable, not a request error (A.2.1).
                 let (code, message) = match &error {
                     HostPlatformError::InvalidPath { path, .. }
                         if plugin_target && Path::new(path) != input.path =>
@@ -3186,7 +2837,6 @@ impl Shared {
         self.settle_host(slot, output).await;
     }
 
-    /// The work, temporary and cache directories one host task uses.
     async fn host_directories(
         &self,
         record: &TaskRecord,
@@ -3219,15 +2869,12 @@ impl Shared {
         Ok((work, tmp, cache))
     }
 
-    /// Maps one finished helper call to a terminal outcome (decision 7):
-    /// exit 0 publishes the artifacts, exit 2 carries a typed code, anything
-    /// else is `executor_error` with the tail of standard error.
     async fn settle_host(self: &Arc<Self>, slot: &Arc<Slot>, output: ConfinedReply) {
         let stdout = STANDARD.decode(&output.stdout).unwrap_or_default();
         let stderr = STANDARD.decode(&output.stderr).unwrap_or_default();
         let stdout = String::from_utf8_lossy(&stdout);
         match output.status {
-            Some(0) => {
+            Some(dim_ocr::EXIT_SUCCESS) => {
                 let ok = serde_json::from_str::<HelperSuccess>(stdout.trim())
                     .is_ok_and(|payload| payload.ok);
                 if !ok {
@@ -3244,7 +2891,7 @@ impl Shared {
                 }
                 self.publish_host(slot).await;
             }
-            Some(2) => {
+            Some(dim_ocr::EXIT_TYPED_ERROR) => {
                 let failure = serde_json::from_str::<HelperFailure>(stdout.trim())
                     .ok()
                     .filter(|payload| !payload.ok);
@@ -3280,18 +2927,6 @@ impl Shared {
         }
     }
 
-    /// Publishes the artifacts one successful call wrote: `result.json`,
-    /// `text.txt` and the rasterized page images, in that order, with
-    /// `data.pages` read from `result.json` and bounded by
-    /// [`MAX_DATA_TEXT_BYTES`] (decision 8). Each artifact is opened through
-    /// the plugin files storage when it is its turn: that walk never follows
-    /// a link and accepts only a regular file, so a FIFO left at an artifact
-    /// name cannot block the read and a link cannot point it outside the work
-    /// directory. The opened length is added to the running total before that
-    /// file is copied, and the task fails before copying the file that would
-    /// pass [`dim_ocr::MAX_ARTIFACT_BYTES`]; at most one artifact reader is
-    /// open at a time, and the bytes copied are the bytes counted even when a
-    /// late writer changes the names afterwards.
     async fn publish_host(self: &Arc<Self>, slot: &Arc<Slot>) {
         let record = self.record(slot);
         let work_name = task::work_name(&record.task_id);
@@ -3348,9 +2983,6 @@ impl Shared {
         .await;
     }
 
-    /// Streams an adapter's output files into `result/` and writes the
-    /// terminal `succeeded` record (decision 7). A file outside the work
-    /// directory fails the task with `provider_error` and writes no result.
     async fn settle_output(self: &Arc<Self>, slot: &Arc<Slot>, output: AdapterOutput) {
         let files = output
             .files
@@ -3365,15 +2997,6 @@ impl Shared {
             .await;
     }
 
-    /// The one publication routine both paths use: copies each file into
-    /// `result/` from its source and writes the terminal `succeeded` record.
-    /// Every source is opened through the plugin files storage when its turn
-    /// comes and dropped before the next file opens, so a publication holds
-    /// one source reader at a time; the host path's `cap` adds each opened
-    /// length to a running total and fails before copying the file that would
-    /// pass it, so the bytes published are exactly the bytes counted. Before
-    /// opening each file it reads the in-memory record, and once another
-    /// writer has settled the task it discards what it copied and returns.
     async fn settle_files(
         self: &Arc<Self>,
         slot: &Arc<Slot>,
@@ -3385,8 +3008,6 @@ impl Shared {
         if record.state.is_terminal() {
             return;
         }
-        // The outcome is decided now; the terminal write applies only while
-        // the record is still at this revision (§4).
         let base = record.revision;
         let work = match self
             .files
@@ -3425,12 +3046,6 @@ impl Shared {
         let mut results: Vec<ResultFile> = Vec::new();
         let mut total: u64 = 0;
         for file in files {
-            // Before opening each file, stop once another writer has settled
-            // the task: a terminal record is what `finish` finally discards
-            // on, through the `Expect::NonTerminal` check `task::write`
-            // applies, while a plain revision move -- a progress update --
-            // is retried by `finish` rather than lost. Read from the
-            // in-memory mirror, so no storage read is added per file.
             let current = self.record(slot);
             if current.state.is_terminal() {
                 self.discard_results(&record.task_id, &written).await;
@@ -3609,8 +3224,6 @@ impl Shared {
             .await
         {
             Write::Discarded(_) => {
-                // Another terminal write won; remove what this outcome wrote
-                // unless the winner refers to the same names.
                 let winner = self.record(slot);
                 let keep: BTreeSet<String> = winner
                     .result
@@ -3628,9 +3241,6 @@ impl Shared {
         self.wake.notify_one();
     }
 
-    /// The record's `data` from the `result.json` this call just published,
-    /// parsed from the published file with the same text budget, so the record
-    /// describes exactly the bytes it names (decision 8).
     async fn published_result_pages(&self, task_id: &str) -> Result<Value, String> {
         let files = self.files.clone();
         let name = task::result_name(task_id, dim_ocr::RESULT_FILE);
@@ -3665,8 +3275,6 @@ impl Shared {
         }
     }
 
-    /// The inputs of `record` as files the adapter reads (A.2): inline ones
-    /// under `input/`, or the caller's `node_path`.
     async fn job_files(&self, record: &TaskRecord) -> Result<Vec<JobFile>, String> {
         let metadata: Vec<InputFile> = record
             .params
@@ -3697,8 +3305,6 @@ impl Shared {
             .collect())
     }
 
-    /// Records an adapter progress report (A10): the waiters see every
-    /// report, the record sees at most one per second.
     fn report_progress(self: &Arc<Self>, slot: &Arc<Slot>, progress: AdapterProgress) {
         let _ = slot.progress.send_replace(Some(progress.clone()));
         let write = {
@@ -3727,8 +3333,6 @@ impl Shared {
     }
 }
 
-/// The record error code of a confinement failure (decision 7): a path the
-/// call cannot resolve is the caller's input, everything else the executor.
 fn platform_error_code(error: &HostPlatformError) -> &'static str {
     match error {
         HostPlatformError::Invalid(_) | HostPlatformError::InvalidPath { .. } => "invalid_input",
@@ -3744,10 +3348,6 @@ fn confinement_code(error: &dim_agent_capabilities::host_platform::ConfinedError
     }
 }
 
-/// The work-relative name of a `JobFile` path: the lexical remainder after the
-/// work directory, accepted only when it is non-empty and every component is
-/// normal. No filesystem call is made, so a work directory replaced by a link
-/// after the adapter ran cannot move the path this checks against.
 fn work_relative_name(work: &Path, path: &Path) -> Option<String> {
     let mut name = String::new();
     for component in path.strip_prefix(work).ok()?.components() {
@@ -3763,31 +3363,22 @@ fn work_relative_name(work: &Path, path: &Path) -> Option<String> {
     if name.is_empty() { None } else { Some(name) }
 }
 
-/// One file to publish: its name, its media type and where its bytes come
-/// from.
 struct OutputFile {
     name: String,
     media_type: String,
     source: OutputSource,
 }
 
-/// Where an output file's bytes come from: a path an adapter named, or a name
-/// in the task's work directory the host path publishes. Both are opened
-/// through the plugin files storage when their turn comes.
 enum OutputSource {
     Path(PathBuf),
     Work,
 }
 
-/// Where the terminal record's `data` comes from: the adapter's own value, or
-/// the `result.json` the host path just published, parsed after publication
-/// so the record describes the published bytes.
 enum OutputData {
     Given(Option<Value>),
     ResultJson,
 }
 
-/// The tail of a helper's standard error, for a failure message.
 fn stderr_tail(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let text = text.trim();
@@ -3874,7 +3465,6 @@ mod import_tests {
     use std::sync::atomic::AtomicU64;
     use std::time::Duration;
 
-    /// A test home under the crate's target directory, removed on drop.
     struct Home(std::path::PathBuf);
     impl Home {
         fn new() -> Self {
@@ -3891,8 +3481,6 @@ mod import_tests {
         }
     }
 
-    /// A bounded source: it yields `data` and records every byte the copy
-    /// pulls from it.
     struct CountingSource {
         data: Vec<u8>,
         at: usize,
@@ -3921,8 +3509,6 @@ mod import_tests {
         root.get::<PluginFiles>().expect("pluginFiles is mounted")
     }
 
-    /// Creates what `submit_inner` creates before it imports its inputs, with
-    /// `input` false to leave the input directory missing.
     async fn prepare(files: &PluginFiles, task_id: &str, input: bool) {
         let name = if input {
             task::input_dir_name(task_id)
@@ -3947,10 +3533,6 @@ mod import_tests {
         let files = mount(&home.0).await;
         let admitted = 4096u64;
 
-        // One byte past the admitted length: the copy reads the admitted
-        // bytes plus one probe byte, refuses the excess before handing it to
-        // the store, and removes the task directory. The source records every
-        // byte the copy pulls, so 4097 proves it stopped at the probe.
         prepare(&files, "mt_over", true).await;
         let pulled = Arc::new(AtomicU64::new(0));
         let refused = import_input(
@@ -3981,7 +3563,6 @@ mod import_tests {
             "a refused import removes the task directory"
         );
 
-        // A source shorter than the admitted length is refused the same way.
         prepare(&files, "mt_short", true).await;
         let pulled = Arc::new(AtomicU64::new(0));
         let refused = import_input(
@@ -4005,8 +3586,6 @@ mod import_tests {
         assert_eq!(pulled.load(Ordering::SeqCst), admitted - 1);
         assert!(!home.0.join(task::task_dir("mt_short")).exists());
 
-        // Exactly the admitted length succeeds, and the stored bytes and
-        // SHA-256 describe what was copied.
         prepare(&files, "mt_exact", true).await;
         let data = vec![0x7c; admitted as usize];
         let stored = import_input(
@@ -4024,7 +3603,6 @@ mod import_tests {
         );
         assert!(home.0.join(task::task_dir("mt_exact")).exists());
 
-        // Invalid base64 keeps its own kind and message.
         prepare(&files, "mt_decode", true).await;
         let refused = import_input(
             &files,
@@ -4042,7 +3620,6 @@ mod import_tests {
         assert_eq!(error.message(), "bad.png is not valid base64");
         assert!(!home.0.join(task::task_dir("mt_decode")).exists());
 
-        // A storage failure keeps its own kind too.
         prepare(&files, "mt_store", false).await;
         let refused = import_input(
             &files,

@@ -1,12 +1,3 @@
-//! The script Workflow process owner: the `workflowRuns` data face the
-//! Session tool calls, the `workflow` management namespace, the run archive
-//! and the report queue.
-//!
-//! A run's own task writes its record while it executes; this owner creates
-//! runs, applies control to the task that runs them, reads status from the
-//! archive and delivers reports. Run and activity state live only in the
-//! archive, so a status read never repairs or rewrites a record.
-
 use crate::run_archive::{
     ArchiveError, CallerRef, ReportState, ReportTarget, RunArchive, RunRecord, RunSource, RunState,
     StartedBy, now,
@@ -38,10 +29,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 const NAMESPACE: &str = "workflow";
-/// The Skill that carries the authoring guidance: offered on demand through
-/// the process Skills catalog, never part of a request.
 const AUTHORING_SKILL: &str = include_str!("../skills/workflow-authoring/SKILL.md");
-/// The plugin id the Skill root is registered under.
 const AUTHORING_PLUGIN: &str = "workflow";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
@@ -72,7 +60,6 @@ impl WorkflowError {
     }
 }
 
-/// The tool's caller, from trusted Session metadata.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Caller {
@@ -110,7 +97,6 @@ impl From<ControlAction> for Control {
     }
 }
 
-/// The `workflow` tool's arguments, as the model writes them.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunRequest {
@@ -137,8 +123,6 @@ pub struct RunRequest {
 }
 
 impl RunRequest {
-    /// Rejects fields that belong to another action. The flat tool schema
-    /// keeps providers compatible; the action contract is enforced here.
     fn validate_action_fields(&self) -> Result<(), WorkflowError> {
         let allowed: &[&str] = match self.action {
             RunAction::List => &[],
@@ -194,7 +178,6 @@ impl RunAction {
     }
 }
 
-/// What the model reads and what the Session keeps.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunReply {
     pub content: String,
@@ -211,26 +194,20 @@ impl RunReply {
     }
 }
 
-/// One control per run this process is executing.
 pub type RunControls = std::sync::Mutex<BTreeMap<String, Arc<RunControl>>>;
 
-/// The state every request of this owner shares.
 pub struct Shared {
     pub archive: Arc<RunArchive>,
     pub engine: Arc<RunEngine>,
     pub sessions: Arc<dyn HostDispatch>,
-    /// The host's Session defaults and live branch policies.
     pub permissions: Arc<SessionPermissions>,
     pub activity: Arc<ProcessActivity>,
     pub closing: CancellationToken,
     pub tasks: TaskTracker,
-    /// Holds run admission and run creation together.
     pub admission: tokio::sync::Mutex<()>,
-    /// One control per run this process is executing.
     pub runs: RunControls,
     pub reports: Arc<Reports>,
     pub events: Arc<Events>,
-    /// Legacy artifacts already reported, so one process logs each once.
     legacy_logged: Mutex<BTreeSet<String>>,
 }
 
@@ -242,8 +219,6 @@ impl Shared {
         Ok(())
     }
 
-    /// The host's Session default policy, which a management-started run
-    /// records before its stages start.
     pub async fn host_policy(&self) -> Result<PermissionPolicy, WorkflowError> {
         self.permissions
             .permission_defaults(Empty {})
@@ -251,7 +226,6 @@ impl Shared {
             .map_err(|error| WorkflowError::new("service_reloading", error.to_string()))
     }
 
-    /// Spawns work that holds process admission.
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
         if self.closing.is_cancelled() {
             return false;
@@ -266,7 +240,6 @@ impl Shared {
         true
     }
 
-    /// Spawns long-lived timer work that takes its own admission per pass.
     pub fn spawn_unheld(&self, task: impl Future<Output = ()> + Send + 'static) {
         if !self.closing.is_cancelled() {
             self.tasks.spawn(task);
@@ -281,10 +254,6 @@ impl Shared {
         }
     }
 
-    /// Reports legacy data this version keeps but never reads.
-    ///
-    /// Each artifact is logged once per process; a repeated list does not
-    /// repeat it.
     pub fn log_legacy(&self, artifacts: &[LegacyArtifact]) {
         for artifact in artifacts {
             if !self
@@ -304,7 +273,6 @@ impl Shared {
     }
 }
 
-/// The `workflowRuns` data face the Session tool calls.
 pub struct WorkflowRuns {
     shared: Arc<Shared>,
 }
@@ -313,8 +281,6 @@ impl PublicService for WorkflowRuns {}
 
 #[rutis::service]
 impl WorkflowRuns {
-    /// Serves the declared cross-language request and replaces its Session with
-    /// the calling row's trusted scope.
     pub async fn call(&self, ctx: &Ctx, mut request: RunRequest) -> Value {
         let Some(scope) = dim_agent_runtime::SessionScope::from_ctx(ctx) else {
             return json!({
@@ -326,7 +292,6 @@ impl WorkflowRuns {
         self.call_local(request).await
     }
 
-    /// The in-process Session tool's entry, already carrying trusted metadata.
     pub(crate) async fn call_local(&self, request: RunRequest) -> Value {
         match self.call_checked(request).await {
             Ok(reply) => {
@@ -562,11 +527,7 @@ pub struct WorkflowPlugin {
     activity: Key<ProcessActivity>,
     methods: Key<ManagementMethods>,
     sessions: Key<dyn HostDispatch>,
-    /// The read-only permission service: management starts record the host
-    /// default, and a tool-started run checks its starting branch.
     permissions: Key<SessionPermissions>,
-    /// The process Skills catalog, when the product installs one. The plugin
-    /// works without it; the authoring Skill is simply not offered.
     skills: Key<dyn HostDispatch>,
     parts: Key<PartRegistry>,
     product: Option<PathBuf>,
@@ -750,12 +711,6 @@ impl DynPlugin for WorkflowPlugin {
     }
 }
 
-/// The bundled `workflow-authoring` Skill: its file under the product
-/// workflow directory and the Skills catalog that offers its root.
-///
-/// The root is materialized from the crate, so a release and a source build
-/// offer the same text; it is registered under the product's own plugin id and
-/// withdrawn when this plugin unloads.
 #[derive(Clone)]
 struct Authoring {
     root: PathBuf,
@@ -802,7 +757,6 @@ impl Authoring {
     }
 }
 
-/// Writes `text` to `path` unless it already holds it.
 fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     if std::fs::read(path).is_ok_and(|current| current == text.as_bytes()) {
         return Ok(());
@@ -813,15 +767,12 @@ fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
-/// The terminal runs whose stage Sessions startup recovery left for the
-/// owner's background cleanup.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PendingCleanup {
     runs: Vec<String>,
 }
 
 impl PendingCleanup {
-    /// The runs to clean, in the order recovery found them.
     pub fn runs(&self) -> &[String] {
         &self.runs
     }
@@ -830,9 +781,6 @@ impl PendingCleanup {
         self.runs.is_empty()
     }
 
-    /// Deletes each listed run's recorded stage Sessions. A refused or
-    /// unconfirmed delete leaves that run unmarked, so the next start retries
-    /// it.
     pub async fn run(&self, archive: &RunArchive, sessions: &dyn HostDispatch) {
         for run_id in &self.runs {
             crate::script_stage::delete_stage_sessions(archive, sessions, run_id).await;
@@ -840,19 +788,6 @@ impl PendingCleanup {
     }
 }
 
-/// Reads the archive at startup: rebuilds the index from the run directories so
-/// a crash between a run write and its index update hides nothing, turns
-/// unfinished runs into a resumable state, arms the reports a previous process
-/// left pending, restores event tracking for the runs whose next change must
-/// reach their Session, and returns the terminal runs whose stage Sessions
-/// still need deleting. A run whose result committed before its terminal write
-/// is completed from that result, unless its starting branch is gone; no run is
-/// resumed automatically.
-///
-/// Cleanup is returned instead of performed here so the owner can make its
-/// management methods and report delivery available first. A run already
-/// marked cleaned is skipped; an unmarked terminal run stays pending until its
-/// recorded Sessions are confirmed deleted.
 pub async fn recover_archive(
     engine: &RunEngine,
     reports: &Reports,
@@ -907,8 +842,6 @@ pub async fn recover_archive(
             archive.write_run(&run)?;
             archive.update_index(&run)?;
         }
-        // A recovered run is not announced now, but the state and report
-        // changes that follow must reach the Session it belongs to.
         if run.state == RunState::Paused || run.report.state == ReportState::Pending {
             events.track(&run);
         }
@@ -1145,7 +1078,6 @@ struct SubmitParams {
 struct StatusParams {
     #[serde(default)]
     run_id: Option<String>,
-    /// Scopes the recent-runs form to the runs this Session owns.
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]

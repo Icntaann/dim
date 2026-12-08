@@ -1,4 +1,3 @@
-//! Reproducible acceptance measurements over the public TimelineStore API.
 mod allocation {
     include!("../../../xtask/src/allocation.rs");
     pub fn reset_peak() {
@@ -165,7 +164,6 @@ impl ContextModel for BoundedContext {
             / 4.
     }
 }
-/// Replaces the history before the retained turns with a fixed summary.
 struct FixedSummary;
 impl CompactionStrategy for FixedSummary {
     fn name(&self) -> &str {
@@ -359,9 +357,6 @@ async fn memory(steps: usize) -> std::result::Result<(), Error> {
     db.close().await?;
     Ok(())
 }
-/// Appends `kind` at `sequence` to `session`'s `main`; the receiver yields
-/// the publish result, the delay in ms, and the WAL syncs so far, which
-/// identify the write round that published it.
 fn timed(
     store: &SqliteTimelineStore,
     session: &str,
@@ -385,11 +380,6 @@ enum ChainKind {
     Turn,
     Consumed,
 }
-/// `rounds [BRANCHES [PER_SECOND [CHAINS [EVENT]]]]`: for five seconds each of
-/// BRANCHES Sessions appends a 128-byte `step/text` delta PER_SECOND times a
-/// second, the branches spread over the period, while each of CHAINS more
-/// Sessions runs chains of ten EVENT writes, each appended once the previous
-/// one is published, 20 to 80 ms apart.
 async fn rounds(
     branches: usize,
     per_second: f64,
@@ -572,12 +562,6 @@ async fn paged_reads() -> std::result::Result<(), Error> {
     db.close().await?;
     Ok(())
 }
-/// `read-load [STREAMS [PER_SECOND [EVENTS]]]`: STREAMS Sessions append a
-/// 128-byte delta PER_SECOND times a second, two readers read the head and a
-/// 64-event page of a Session of EVENTS 2 KiB events, and two Sessions each
-/// append the next `turn/start` once the previous one is published. It
-/// reports read and publication latency over an idle window, during a fork of
-/// the large Session and during a delete of the fork.
 async fn read_load(
     streams: usize,
     per_second: f64,
@@ -1106,7 +1090,6 @@ async fn crash_parent() -> std::result::Result<(), Error> {
     }
     Ok(())
 }
-/// An input and the request prepared from it, one atomic batch.
 fn interrupted_batch() -> Vec<EventDraft> {
     vec![
         EventKind::InputMessage(InputMessageData::text("durable input", None)).into(),
@@ -1123,7 +1106,6 @@ fn interrupted_batch() -> Vec<EventDraft> {
         .into(),
     ]
 }
-/// The first `messages` messages of the interrupted Session's requests.
 fn interrupted_request(messages: usize) -> Arc<ModelRequest> {
     Arc::new(ModelRequest::new(
         "mock",
@@ -1133,7 +1115,6 @@ fn interrupted_request(messages: usize) -> Arc<ModelRequest> {
             .collect(),
     ))
 }
-/// The rows of the interrupted Session, as stored.
 fn interrupted_rows(path: &Path) -> std::result::Result<Vec<String>, Error> {
     let connection = Connection::open(path)?;
     let mut rows = vec![];
@@ -1147,11 +1128,6 @@ fn interrupted_rows(path: &Path) -> std::result::Result<Vec<String>, Error> {
     }
     Ok(rows)
 }
-/// Recovery after an interruption: the Session validates (contiguous
-/// sequences, every request list's nodes present) and its events read
-/// back. A request written after the restart, with a cold writer memo,
-/// leaves the same rows as the same events written without interruption.
-/// Returns the recovered head.
 async fn continue_after_recovery(path: &Path, label: &str) -> std::result::Result<u64, Error> {
     let db = SqliteStorage::open(path.to_owned())?;
     let store = SqliteTimelineStore::new(db.clone());
