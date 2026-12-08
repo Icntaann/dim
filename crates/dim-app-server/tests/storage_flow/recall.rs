@@ -574,7 +574,11 @@ async fn recall_prefers_a_short_safe_word_over_a_longer_case_bearing_word() {
             .await
             .unwrap();
         session
-            .submit("tool:collect {\"tag\":\"abc\"}".into(), InputMode::Queue, "main")
+            .submit(
+                "tool:collect {\"tag\":\"abc\"}".into(),
+                InputMode::Queue,
+                "main",
+            )
             .await
             .unwrap();
         session.idle("main").await.unwrap();
@@ -616,7 +620,8 @@ async fn recall_prefers_a_short_safe_word_over_a_longer_case_bearing_word() {
             })
             .unwrap();
         let arguments = json!({"about":"abc überraschung"});
-        let expected = Narrative::new(&history[..at]).answer(calling, arguments.as_object().unwrap());
+        let expected =
+            Narrative::new(&history[..at]).answer(calling, arguments.as_object().unwrap());
         assert_eq!(actual.content, expected.content, "{arguments}");
         agent.close().await.unwrap();
         store.close().await.unwrap();
