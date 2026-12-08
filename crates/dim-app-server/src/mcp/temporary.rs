@@ -445,11 +445,12 @@ impl DynPlugin for BindingPlugin {
                     Arc::new(McpConnection::temporary(service)),
                 ));
             }
-            let (ready, changed, ctx, session) = (
+            let (ready, changed, ctx, session, snapshotter) = (
                 self.ready.clone(),
                 self.changed.clone(),
                 ctx.clone(),
                 self.session,
+                registry.clone(),
             );
             let owner = self.owner.clone();
             let files = self.files.clone();
@@ -482,7 +483,7 @@ impl DynPlugin for BindingPlugin {
                             let next = connections
                                 .iter()
                                 .zip(&lists)
-                                .map(|((id, name, connection), tools)| {
+                                .map(|((id, display_server, connection), tools)| {
                                     Arc::new(ToolSourceSet {
                                         key: format!("{prefix}:{id}"),
                                         version: uuid::Uuid::new_v4().to_string(),
@@ -499,7 +500,7 @@ impl DynPlugin for BindingPlugin {
                                                     McpToolProvenance {
                                                         origin: McpToolOrigin {
                                                             source: McpToolSource::Temporary,
-                                                            server: name.clone(),
+                                                            server: display_server.clone(),
                                                             tool: tool.name.clone(),
                                                             owner: None,
                                                         },
@@ -518,6 +519,7 @@ impl DynPlugin for BindingPlugin {
                             ctx.emit(changed).map_err(|_| failed())?;
                             previous = Some(lists);
                         }
+                        snapshotter.snapshot();
                         ready.send_replace(Some(Ok(())));
                         tokio::select! {
                             () = stop.cancelled()=>return Ok(()),

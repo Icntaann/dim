@@ -162,17 +162,26 @@ async fn run_child(
         )
         .map_err(|error| HostError::failed(error.to_string()))?;
     let child_call_id = call.id.clone();
+    let mut disposition = None;
     let outcome = AssertUnwindSafe(dim_agent_runtime::core::with_parent_call_id(
         child_call_id,
         async {
-            let admitted = admit(
+            let admitted = match admit(
                 &executor.binding,
                 &executor.approval,
                 call.clone(),
                 &context,
                 cancel.clone(),
             )
-            .await?;
+            .await
+            {
+                Ok(admitted) => admitted,
+                Err(AdmissionFailure::Unoffered(message)) => {
+                    disposition = Some(SettlementDisposition::Unoffered);
+                    return Ok(ToolResult::error(message));
+                }
+                Err(AdmissionFailure::Failed(error)) => return Err(error),
+            };
             let publication = ToolCallPublication::default();
             publication.assign(&executor.timeline, batch.sequence);
             run(admitted, context.clone(), cancel, Some(publication)).await
@@ -182,26 +191,32 @@ async fn run_child(
     .await;
     let result = match outcome {
         Ok(Ok(result)) => result,
-        Ok(Err(error)) => ToolResult::error(error.to_string()),
+        Ok(Err(error)) => {
+            if matches!(&error, HostError::Cancelled(reason) if reason == CAPABILITY_RELOADING) {
+                disposition = Some(SettlementDisposition::Reload);
+            }
+            ToolResult::error(error.to_string())
+        }
         Err(panic) => ToolResult::error(panic_message(panic)),
     };
     if let Some(child_effects) = result.effects.clone() {
         effects.lock().unwrap().push((sequence, child_effects));
     }
+    let mut draft = EventDraft::from(EventKind::ToolResult(ToolResultData {
+        turn_id: context.turn_id,
+        request_id: context.request_id,
+        call_event_id: Some(batch.id.clone()),
+        results: vec![ToolCallResult {
+            call_id: call.id.clone(),
+            result: result.clone(),
+        }],
+    }));
+    if let Some(settled) = disposition {
+        draft.tags = Some(vec![settled.tag(&call.id)]);
+    }
     executor
         .timeline
-        .append(
-            EventDraft::from(EventKind::ToolResult(ToolResultData {
-                turn_id: context.turn_id,
-                request_id: context.request_id,
-                call_event_id: Some(batch.id.clone()),
-                results: vec![ToolCallResult {
-                    call_id: call.id,
-                    result: result.clone(),
-                }],
-            }))
-            .with_parent_call_id(parent_call_id),
-        )
+        .append(draft.with_parent_call_id(parent_call_id))
         .map_err(|error| HostError::failed(error.to_string()))?;
     Ok(result)
 }
@@ -410,10 +425,10 @@ impl DynPlugin for ToolExecutorPlugin {
                         owner.tasks.spawn(async move {
                             let outcome = AssertUnwindSafe(async {
                                 if cancel.is_cancelled() {
-                                    let results = batch.calls.iter().map(|call| ToolCallResult {
+                                    let results = batch.calls.iter().map(|call| (ToolCallResult {
                                         call_id: call.id.clone(),
                                         result: ToolResult::error("Tool cancelled before execution"),
-                                    }).collect::<Vec<_>>();
+                                    }, None)).collect::<Vec<_>>();
                                     return Ok((results, Vec::new()));
                                 }
                                 let count = batch.calls.len();
@@ -455,6 +470,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                                     call_id: call.id,
                                                     result: ToolResult::error("Tool cancelled before execution"),
                                                 },
+                                                None,
                                                 vec![],
                                             );
                                         }
@@ -475,11 +491,13 @@ impl DynPlugin for ToolExecutorPlugin {
                                                         "Tool was not executed: progress admission failed",
                                                     ),
                                                 },
+                                                None,
                                                 vec![error],
                                             );
                                         }
                                         let span = tracing::info_span!("tool.execute", session_id = %session_id, branch_id = %context.branch_id, turn_id = %context.turn_id, request_id = %context.request_id, call_id = %call.id, outcome = tracing::field::Empty);
                                         let interrupt = cancel.clone();
+                                        let mut how = None;
                                         let (result, outcome) = if cancel.is_cancelled() {
                                             (ToolResult::error("Tool cancelled before execution"), "interrupted")
                                         } else {
@@ -524,7 +542,9 @@ impl DynPlugin for ToolExecutorPlugin {
                                                             ))
                                                             .catch_unwind()
                                                             .await;
-                                                            settle(outcome)
+                                                            let call = settle(outcome);
+                                                            how = call.2;
+                                                            (call.0, call.1)
                                                         }
                                                     } else {
                                                         let outcome = AssertUnwindSafe(run(
@@ -535,10 +555,16 @@ impl DynPlugin for ToolExecutorPlugin {
                                                         ))
                                                         .catch_unwind()
                                                         .await;
-                                                        settle(outcome)
+                                                        let call = settle(outcome);
+                                                        how = call.2;
+                                                        (call.0, call.1)
                                                     }
                                                 }
-                                                Ok(Err(error)) => {
+                                                Ok(Err(AdmissionFailure::Unoffered(message))) => {
+                                                    how = Some(SettlementDisposition::Unoffered);
+                                                    (ToolResult::error(message), "failure")
+                                                }
+                                                Ok(Err(AdmissionFailure::Failed(error))) => {
                                                     let outcome = if matches!(
                                                         error,
                                                         HostError::Cancelled(_)
@@ -553,12 +579,15 @@ impl DynPlugin for ToolExecutorPlugin {
                                                         }
                                                         _ => false,
                                                     };
-                                                    let result = if reloading {
-                                                        reload_cancelled()
+                                                    if reloading {
+                                                        how = Some(SettlementDisposition::Reload);
+                                                        (reload_cancelled(), outcome)
                                                     } else {
-                                                        ToolResult::error(error.to_string())
-                                                    };
-                                                    (result, outcome)
+                                                        (
+                                                            ToolResult::error(error.to_string()),
+                                                            outcome,
+                                                        )
+                                                    }
                                                 }
                                                 Err(panic) => {
                                                     let message = panic_message(panic);
@@ -579,14 +608,15 @@ impl DynPlugin for ToolExecutorPlugin {
                                             errors.push(error);
                                         }
                                         span.record("outcome", if errors.is_empty() { outcome } else { "defect" });
-                                        (index, ToolCallResult { call_id: call.id, result }, errors)
+                                        let call = ToolCallResult { call_id: call.id, result };
+                                        (index, call, how, errors)
                                     }
                                 });
                                 let results = futures_util::future::join_all(calls).await;
                                 let mut ordered = vec![None; count];
                                 let mut errors = Vec::new();
-                                for (index, result, failures) in results {
-                                    ordered[index] = Some(result);
+                                for (index, result, disposition, failures) in results {
+                                    ordered[index] = Some((result, disposition));
                                     errors.extend(failures);
                                 }
                                 Ok::<_, AgentError>((
@@ -607,20 +637,20 @@ impl DynPlugin for ToolExecutorPlugin {
                             let (mut results, mut errors) = match outcome {
                                 Ok(settled) => settled,
                                 Err(error) => {
-                                    let results = batch.calls.iter().map(|call| ToolCallResult {
+                                    let results = batch.calls.iter().map(|call| (ToolCallResult {
                                         call_id: call.id.clone(),
                                         result: ToolResult::error(format!(
                                             "Tool was not executed: {error}"
                                         )),
-                                    }).collect();
+                                    }, None)).collect();
                                     (results, vec![error])
                                 }
                             };
                             if unloading {
                                 let through = timeline.committed();
                                 let parents = results.iter()
-                                    .filter(|item| item.result.effects.is_none())
-                                    .map(|item| item.call_id.clone())
+                                    .filter(|(item, _)| item.result.effects.is_none())
+                                    .map(|(item, _)| item.call_id.clone())
                                     .collect::<Vec<_>>();
                                 let mut children = match child_effects(
                                     &timeline,
@@ -636,7 +666,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                         BTreeMap::new()
                                     }
                                 };
-                                for item in &mut results {
+                                for (item, disposition) in &mut results {
                                     let mut effects = item.result.effects.take();
                                     if effects.is_none()
                                         && let Some((_, child)) = children.remove(&item.call_id)
@@ -646,15 +676,27 @@ impl DynPlugin for ToolExecutorPlugin {
                                     }
                                     item.result = reload_cancelled();
                                     item.result.effects = effects;
+                                    *disposition = Some(SettlementDisposition::Reload);
                                 }
                             }
+                            let tags: Vec<String> = results
+                                .iter()
+                                .filter_map(|(item, disposition)| {
+                                    disposition.map(|settled| settled.tag(&item.call_id))
+                                })
+                                .collect();
                             let published = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                timeline.append(EventKind::ToolResult(ToolResultData {
+                                let data = ToolResultData {
                                     turn_id: batch.turn_id,
                                     request_id: batch.request_id,
                                     call_event_id: Some(call_event_id),
-                                    results,
-                                }).into())
+                                    results: results.into_iter().map(|(item, _)| item).collect(),
+                                };
+                                let mut draft = EventDraft::from(EventKind::ToolResult(data));
+                                if !tags.is_empty() {
+                                    draft.tags = Some(tags);
+                                }
+                                timeline.append(draft)
                             }))
                             .map_err(|panic| AgentError::fault("ToolExecutor settlement", panic_message(panic)))
                             .and_then(|result| result);
@@ -686,6 +728,19 @@ struct Admitted {
     call: ToolCall,
 }
 
+/// Why admission refused a call. Only a name outside the request's set is a
+/// corrective refusal the model can recover from; every other refusal is an
+/// ordinary call failure and keeps its Hook behavior.
+enum AdmissionFailure {
+    Unoffered(String),
+    Failed(HostError),
+}
+impl From<HostError> for AdmissionFailure {
+    fn from(error: HostError) -> Self {
+        Self::Failed(error)
+    }
+}
+
 /// Admits one call through Approval. It starts the moment the batch starts
 /// and settles on its own, whatever step is running, so a batch's approval
 /// questions appear together and one call never waits for a sibling's.
@@ -695,15 +750,22 @@ async fn admit(
     call: ToolCall,
     context: &ToolExecutionContext,
     cancel: CancellationToken,
-) -> Result<Admitted, HostError> {
+) -> Result<Admitted, AdmissionFailure> {
     let child = dim_agent_runtime::core::current_parent_call_id().is_some();
     binding
         .admit(&context.request_id, &call.name, child)
-        .map_err(HostError::failed)?;
+        .map_err(|error| match error {
+            crate::tool_binding::AdmitError::Unbound(message) => {
+                AdmissionFailure::Failed(HostError::failed(message))
+            }
+            crate::tool_binding::AdmitError::Unoffered(message) => {
+                AdmissionFailure::Unoffered(message)
+            }
+        })?;
     let tool = match binding.handler(&context.request_id, &call.name) {
         Ok(tool) => tool,
         // An unknown tool is denied here, without an approval question.
-        Err(message) => return Err(HostError::failed(message)),
+        Err(message) => return Err(AdmissionFailure::Failed(HostError::failed(message))),
     };
     let claim = binding.take_claim(&context.request_id, &call.id);
     let risk = tool.handler.risk(&call).or(tool.definition.risk.as_deref());
@@ -714,8 +776,9 @@ async fn admit(
     } else {
         call
     };
+    let pinned_legacy = binding.legacy_alias(&context.request_id, &call.name);
     approval
-        .admit(
+        .admit_pinned(
             AdmitCall {
                 source: BranchSource::Tool {
                     turn_id: context.turn_id.clone(),
@@ -731,6 +794,7 @@ async fn admit(
             },
             risk,
             cancel.clone(),
+            pinned_legacy,
         )
         .await?;
     Ok(Admitted { tool, claim, call })
@@ -836,7 +900,7 @@ fn settled(
     outcome: Result<Result<ToolResult, HostError>, Box<dyn std::any::Any + Send>>,
     interrupted: bool,
     errors: &mut Vec<AgentError>,
-) -> (ToolResult, &'static str) {
+) -> (ToolResult, &'static str, Option<SettlementDisposition>) {
     match outcome {
         Ok(Ok(result)) => {
             let label = if interrupted {
@@ -846,7 +910,7 @@ fn settled(
             } else {
                 "returned"
             };
-            (result, label)
+            (result, label, None)
         }
         Ok(Err(error)) => {
             let label = if matches!(error, HostError::Cancelled(_)) {
@@ -861,12 +925,13 @@ fn settled(
             } else {
                 ToolResult::error(error.to_string())
             };
-            (result, label)
+            let disposition = reloading.then_some(SettlementDisposition::Reload);
+            (result, label, disposition)
         }
         Err(panic) => {
             let message = panic_message(panic);
             errors.push(AgentError::fault("ToolExecutor host", &message));
-            (ToolResult::error(message), "defect")
+            (ToolResult::error(message), "defect", None)
         }
     }
 }
@@ -1186,6 +1251,7 @@ async fn rebuild(owner: &ToolExecutor, timeline: &Timeline) -> dim_agent_runtime
         } else {
             BTreeMap::new()
         };
+        let mut tags = Vec::with_capacity(batch.calls.len());
         let results = batch
             .calls
             .into_iter()
@@ -1203,15 +1269,17 @@ async fn rebuild(owner: &ToolExecutor, timeline: &Timeline) -> dim_agent_runtime
                 if !effects.is_empty() {
                     result.effects = Some(effects);
                 }
+                tags.push(SettlementDisposition::Reload.tag(&call_id));
                 ToolCallResult { call_id, result }
             })
             .collect();
-        let event = EventDraft::from(EventKind::ToolResult(ToolResultData {
+        let mut event = EventDraft::from(EventKind::ToolResult(ToolResultData {
             turn_id: batch.turn_id,
             request_id: batch.request_id,
             call_event_id: Some(batch.call_event_id),
             results,
         }));
+        event.tags = Some(tags);
         let event = match batch.parent_call_id {
             Some(parent_call_id) => event.with_parent_call_id(parent_call_id),
             None => event,
@@ -1221,27 +1289,58 @@ async fn rebuild(owner: &ToolExecutor, timeline: &Timeline) -> dim_agent_runtime
     Ok(through)
 }
 
+/// How the executor settled one call of a batch. It is carried in the
+/// `step/tool-result` envelope's private tags, keyed by call id, so a reader
+/// learns the host's disposition without reading the call's business result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettlementDisposition {
+    Reload,
+    Unoffered,
+}
+
+impl SettlementDisposition {
+    const PREFIX: &str = "settlement:";
+
+    fn tag(self, call_id: &str) -> String {
+        let kind = match self {
+            Self::Reload => "reload",
+            Self::Unoffered => "unoffered",
+        };
+        format!("{}{kind}:{call_id}", Self::PREFIX)
+    }
+
+    /// This call's disposition in the envelope tags, when the executor
+    /// recorded one.
+    pub(crate) fn of(tags: Option<&[String]>, call_id: &str) -> Option<Self> {
+        tags?.iter().find_map(|tag| {
+            let (kind, id) = tag.strip_prefix(Self::PREFIX)?.split_once(':')?;
+            if id != call_id {
+                return None;
+            }
+            match kind {
+                "reload" => Some(Self::Reload),
+                "unoffered" => Some(Self::Unoffered),
+                _ => None,
+            }
+        })
+    }
+}
+
 /// The result of a call cancelled by a capability reload.
 fn reload_cancelled() -> ToolResult {
     reload_settled(ToolResult::error(format!(
         "Tool execution cancelled: {CAPABILITY_RELOADING}"
     )))
 }
-/// Marks a result settled by a capability reload. The mark is internal state
-/// (`structuredContent`); the turn that receives it ends Failed.
+/// Marks a result settled by a capability reload. The mark is kept on the
+/// executor's own synthesized result; readers decide by the envelope
+/// disposition, never by this field.
 fn reload_settled(mut result: ToolResult) -> ToolResult {
     result
         .structured_content
         .get_or_insert_with(Default::default)
         .insert("settlement".into(), CAPABILITY_RELOADING.into());
     result
-}
-pub(crate) fn is_reload_settled(result: &ToolResult) -> bool {
-    result
-        .structured_content
-        .as_ref()
-        .and_then(|content| content.get("settlement"))
-        .is_some_and(|value| value == CAPABILITY_RELOADING)
 }
 
 #[cfg(test)]

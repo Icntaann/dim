@@ -57,6 +57,7 @@ test('packed plugin service types compile the author guide and enforce the publi
   writeFileSync(calls, `
 import type { Settings, SettingsResult, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, AuxiliaryModel, AuxiliaryReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
 import type { ModalityTasks } from 'dimcode/plugin';
+import type { ToolMetadata } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
 import type { ConfigureUpdate, InitialPromptConfiguration } from 'dimcode/branch-services.js';
 declare const initial: InitialPromptConfiguration;
@@ -303,6 +304,11 @@ const invalidResult: ToolResult = { content: { handle: 'owned-id' } };
 void tools.register({ name: 'example_echo', description: '', source: 'extension', inputSchema: { type: 'object' }, risk: 'session' }, execute);
 // @ts-expect-error registered tools declare a Permission risk.
 void tools.register({ name: 'example_echo', description: '', source: 'extension', inputSchema: { type: 'object' } }, execute);
+// @ts-expect-error MCP identity is host-supplied; a plugin declaration cannot assert a server id.
+const forgedServerMetadata: ToolMetadata = { mcpServerId: 'docs' };
+// @ts-expect-error MCP identity is host-supplied; a plugin declaration cannot assert an original tool name.
+const forgedOriginalMetadata: ToolMetadata = { mcpOriginalToolName: 'lookup/item' };
+void [forgedServerMetadata, forgedOriginalMetadata];
 // @ts-expect-error C4 does not implement a handoff reply.
 const handoff: Awaited<ReturnType<SessionMethodHandler>> = { kind: 'handedOff' };
 const record: SessionBroadcast = { kind: 'event', branchId: at.branchId, event: {

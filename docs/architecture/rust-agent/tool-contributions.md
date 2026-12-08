@@ -136,6 +136,7 @@ toolHost.execute(call: ToolCall, caller: ToolExecutionContext, cancelled: () => 
 | 挂载列表列出的工具没有部件注册 | 该工具不进入声明，记录一次 `tool.attach` 进程日志 span；有部件注册后从下一个请求起声明；Session 照常创建，ToolRegistry 与 Loop 正常工作 |
 | 工具名不满足语法、为宿主工具名或已被注册 | `register` 返回错误：`invalid tool name <name>`、`tool <name> is a host tool`、`<name> is registered already` |
 | 其他语言的声明不是有效的 `ToolDefinition` 或缺少 `risk` | `register` 被拒绝：`invalid tool declaration: …`、`tool <name> must declare its risk` |
+| 注册的声明带 `metadata.mcpServerId` 或 `metadata.mcpOriginalToolName`（含只填其一、空串） | `register` 返回 `InvalidInput` 并点名该字段；不静默剥除。MCP 身份只由宿主的 MCP 会话写入 |
 | 来源名不满足工具名语法 | `register_source` 返回错误：`tool source name <name> must match [A-Za-z0-9_-]{1,64}` |
 | 挂载列表（`SessionConfig.tools`）含重复名称 | Session 构建失败：`duplicate tool <name>` |
 
@@ -161,7 +162,7 @@ remain. Replacements retain old connections for existing bindings; disabling or
 removing an entry closes its instances across Sessions, even with bindings.
 New bindings automatically adopt the replacement through the existing flow below.
 
-- **收集来源**：宿主工具（`S:ToolHost`）、注册的工具（部件经 `register` 注册，如 `skill`、`branch`、`wait`）、注册的动态来源（部件经 `register_source` 注册；当前有三处：App Server 的 McpSession，来源名 `mcp`，键 `mcp:<serverId>`，版本随连接代次与工具列表变化且不复用，工具名带 server 前缀避免跨来源重名，连接失败时撤销该键；临时 MCP 的每个绑定，来源名 `temporary_mcp_<绑定 id>`，键为 `<来源名>:<连接 id>`，工具名与 McpSession 同一格式；Web 部件，来源名与键都是 `web`，只在搜索服务可用时提供 `web_search`）。挂载列表（`SessionConfig.tools`）只涉及宿主工具与注册的工具；动态来源的可见性由来源方自己的配置决定。挂载列表列出某个名称不会阻止动态来源提供它：只有宿主工具与已注册工具的名称归各自所有者，来源不能占用。
+- **收集来源**：宿主工具（`S:ToolHost`）、注册的工具（部件经 `register` 注册，如 `skill`、`branch`、`wait`）、注册的动态来源（部件经 `register_source` 注册；当前有三处：App Server 的 McpSession，来源名 `mcp`，键 `mcp:<serverId>`，版本随连接代次与工具列表变化且不复用，连接失败时撤销该键，工具名为 `mcp_<server>_<tool>_h<12 位小写十六进制>`：可读部分是清洗后的 server 名与工具原名（超长截断，工具名至少保留 24 字符，原名本身不足 24 字符时整名保留），唯一性只靠对完整 server id 与工具原名的哈希；权限规则与 Hook 匹配器对改名前保存的旧铸名格式仍命中同一工具——旧拼写由同一身份纯推导；同一 `(server id, 原名)` 被多个现行声明共同持有时，旧拼写只作用于本分支链上第一条声明该身份且已持久化的 `context/configured` 里记下的那个持有者：归属按分支各一份，只从该配置派生（同一事件的 `tool_sources` 让改名前写下的旧声明认出原持有者和它现在的可读名），所以兄弟分支以任一顺序恢复或打开不改变另一方的判定。本分支链上没有该身份的配置时，按该请求绑定的唯一声明判，第二个声明即歧义。当前声明里该身份唯一、且就是记下的持有者时，旧 allow 与旧拼写精确 Hook 命中它；第一条配置里就同时有两个持有者时永不恢复；剩下的一方不是记下的持有者时不转移给后来发布的一方；显式 deny 仍按字面名生效；临时 MCP 的每个绑定，来源名 `temporary_mcp_<绑定 id>`，键为 `<来源名>:<连接 id>`，工具名与 McpSession 同一格式；Web 部件，来源名与键都是 `web`，只在搜索服务可用时提供 `web_search`）。挂载列表（`SessionConfig.tools`）只涉及宿主工具与注册的工具；动态来源的可见性由来源方自己的配置决定。挂载列表列出某个名称不会阻止动态来源提供它：只有宿主工具与已注册工具的名称归各自所有者，来源不能占用。
 - **MCP 启用**：已配置的服务器启用即运行，没有宿主本地批准（[ADR 003](../../adr/003-approval-scope.md)）；项目 `.mcp.json` 的条目默认禁用，只由用户的本地记录启用。已禁用或删除的服务器不发现、不连接，McpSession 不提供其集合（状态 `Disabled`）；配置或启用变化时立即撤销旧集合（仅刷新时保留旧集合至替换就绪）。配置替换时，已绑定请求所持的旧版本 handler 保留其代次直到释放；停用、删除或显式断开会在所有 Session 中关闭它，包括已绑定的请求；停用在来源文件不可读时也生效，被撤回的条目报告为 `Disabled` 而非连接失败。协调者的应用状态变化时各 McpSession 重读选择，外部编辑经目录读取或连接操作被发现后到达每个 Session；Session 开始关闭后不再发现或创建连接。文件根授权、工具权限预设与 Session 回放都不启用条目。McpSession 在首次发现及任何目录或设置读取之前先订阅 settings/applied，避免在初次读取与订阅之间提交的变更永远不被观察。
 - **维护变化**：动态来源按整组校验、原子替换；分支采用新的工具集合，作为 `context/configured` 的工具部分写入 Timeline（工具声明属于模型上下文）。
 - **请求一致**：在 Loop 构造请求时固定本请求的声明与实现（同一版本），供 ToolExecutor 按名取实现；本请求结算后释放。Loop 在 `turn/end` 统一 `retain_only(None)`，不在每种结束路径各自释放。

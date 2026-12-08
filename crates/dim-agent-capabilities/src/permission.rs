@@ -15,6 +15,8 @@ use crate::{
     file_access::FileAccessFacts,
     host::{CancelledFn, HostError, HostFuture, call_until_cancelled},
     host_platform::HostPlatform,
+    mcp_names::LegacyAlias,
+    tool_binding::ToolBinding,
     workspace_tools::files::{Access, canonical_prefix, resolve_path},
 };
 use dim_agent_runtime::{
@@ -205,10 +207,29 @@ pub struct Permission {
     ctx: Ctx,
     facts: Key<FileAccessFacts>,
     platform: Key<HostPlatform>,
+    binding: Key<ToolBinding>,
     session_id: String,
     cwd: PathBuf,
     inner: Mutex<Inner>,
     advisors: Arc<Registrations<Arc<dyn AdviseTool>>>,
+}
+
+/// The former opaque spelling the tool registered under `name` answers to,
+/// by its MCP identity's ownership among the current declarations of this
+/// branch. The alias comes from the contribution's own metadata, never from
+/// the name's shape, so a rule written before the readable minting governs
+/// only the tool it was written for. `None` is no alias: a name nothing
+/// declares, a tool that is not an MCP contribution, or a composition without
+/// a tool binding, and none of those can answer a legacy rule — the rule never
+/// matches by name either, so nothing without the metadata answers it. Only
+/// the unpinned public path reads the branch's binding here; an admission
+/// decides from the spelling its pinned request snapshot derives instead, so a
+/// rotation mid-admission cannot rebind it.
+fn legacy_alias(binding: Option<&Arc<ToolBinding>>, name: &str) -> LegacyAlias {
+    match binding {
+        Some(binding) => binding.current_alias(name),
+        None => LegacyAlias::None,
+    }
 }
 #[rutis::service]
 impl Permission {
@@ -258,7 +279,21 @@ impl Permission {
         risk: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<ToolAdmission, HostError> {
-        let decision = self.decide(call, risk, cancel).await?;
+        self.admit_decision_pinned(call, source, risk, cancel, &None)
+            .await
+    }
+
+    /// `admit_decision` with the legacy alias the caller's binding pins, or
+    /// `None` for the unpinned form that reads the registry of the moment.
+    pub(crate) async fn admit_decision_pinned(
+        &self,
+        call: &ApprovalCallData,
+        source: &BranchSource,
+        risk: Option<&str>,
+        cancel: &CancellationToken,
+        pinned: &Option<LegacyAlias>,
+    ) -> Result<ToolAdmission, HostError> {
+        let decision = self.decide_pinned(call, risk, cancel, pinned).await?;
         let own = match decision {
             Decision::Deny { .. } => {
                 return Ok(ToolAdmission {
@@ -323,6 +358,23 @@ impl Permission {
         risk: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Decision, HostError> {
+        self.decide_pinned(call, risk, cancel, &None).await
+    }
+
+    /// `decide` with the legacy alias the caller's binding pins: the outer
+    /// `None` is the unpinned form that reads the registry of the moment, a
+    /// `Some` carries the ownership of the identity the pinned request
+    /// snapshot holds (`LegacyAlias::None` when the tool has no MCP binding).
+    /// One admission decides every step, recheck and retry from the same
+    /// pinned spelling, so a registry rotation mid-admission cannot unbind a
+    /// saved rule from the registration it governs.
+    pub(crate) async fn decide_pinned(
+        &self,
+        call: &ApprovalCallData,
+        risk: Option<&str>,
+        cancel: &CancellationToken,
+        pinned: &Option<LegacyAlias>,
+    ) -> Result<Decision, HostError> {
         let category = PermissionRisk::of(risk);
         let write = category == PermissionRisk::WriteFilesystem;
         let needs_home = write || category == PermissionRisk::ReadFilesystem;
@@ -365,16 +417,40 @@ impl Permission {
             },
             None => None,
         };
+        let legacy = match pinned {
+            Some(pinned) => pinned.clone(),
+            None => legacy_alias(self.ctx.get_at(&self.binding).as_ref(), &call.name),
+        };
         let dispatched = self.state.get();
         let policy = dispatched.policy;
         let access = policy.preset.file_access();
         let name = &call.name;
-        if policy.disallowed_tools.contains(name) {
+        // A grant written against the tool's exact name governs the call,
+        // unless the spelling itself has the former opaque shape: that shape
+        // is reserved for the identity a registration derives, so a
+        // contribution that merely occupies it is granted only by its own
+        // rules. The former opaque spelling governs the call through the
+        // alias only while one handler owns that identity; a second handler
+        // makes it ambiguous and neither one is granted through it.
+        let alias = legacy.spelling();
+        let unique = legacy.unique();
+        let matches_allow = |item: &String| {
+            (item == name && !crate::mcp_names::is_legacy_spelling(item))
+                || Some(item.as_str()) == unique
+        };
+        // A deny keeps its literal name as well: where a stored rule's origin
+        // is ambiguous the compatibility path keeps an existing deny
+        // effective, in an ordinary Session and in a child that kept the rule
+        // verbatim, instead of letting the call fall through to the preset.
+        let matches_deny = |item: &String| item == name || Some(item.as_str()) == alias;
+        if policy.disallowed_tools.iter().any(matches_deny) {
             return Ok(Decision::Deny {
                 reason: format!("Tool `{name}` is disallowed by the permission policy"),
             });
         }
-        if write && let decision @ Decision::Deny { .. } = decide(&policy, name, risk) {
+        if write
+            && let decision @ Decision::Deny { .. } = decide(&policy, name, risk, &matches_allow)
+        {
             return Ok(decision);
         }
         if write && access == FileAccess::ReadOnly {
@@ -408,7 +484,7 @@ impl Permission {
                     }
                 };
                 if self.state.get().version != dispatched.version {
-                    return Box::pin(self.decide(call, risk, cancel)).await;
+                    return Box::pin(self.decide_pinned(call, risk, cancel, pinned)).await;
                 }
                 let scope = match access {
                     FileAccess::ReadOnly => "the read-only preset",
@@ -429,7 +505,7 @@ impl Permission {
                 }
                 if access == FileAccess::WorkspaceReadWrite {
                     if facts.workspace || facts.grant {
-                        return Ok(decide(&policy, name, risk));
+                        return Ok(decide(&policy, name, risk, &matches_allow));
                     }
                     return Ok(Decision::Ask {
                         reason: format!(
@@ -446,7 +522,7 @@ impl Permission {
             } else if access == FileAccess::WorkspaceReadWrite {
                 return Ok(match target {
                     Some(Ok((workspace, target))) if target.starts_with(&workspace) => {
-                        decide(&policy, name, risk)
+                        decide(&policy, name, risk, &matches_allow)
                     }
                     Some(Ok((_, target))) => Decision::Ask {
                         reason: format!(
@@ -504,7 +580,7 @@ impl Permission {
                 }
             };
             if self.state.get().version != dispatched.version {
-                return Box::pin(self.decide(call, risk, cancel)).await;
+                return Box::pin(self.decide_pinned(call, risk, cancel, pinned)).await;
             }
             if !(facts.workspace || facts.system || facts.owned || facts.grant) {
                 return Ok(Decision::Ask {
@@ -521,7 +597,7 @@ impl Permission {
             }
         }
         let (Some(command), Some(rules)) = (command, rules) else {
-            return Ok(decide(&policy, name, risk));
+            return Ok(decide(&policy, name, risk, &matches_allow));
         };
         let rules = match rules {
             Ok(rules) => rules,
@@ -548,7 +624,7 @@ impl Permission {
                 ),
             });
         }
-        Ok(match decide(&policy, name, risk) {
+        Ok(match decide(&policy, name, risk, &matches_allow) {
             Decision::Ask { .. }
                 if !command.contains(COMMAND_SEPARATORS)
                     && rules.iter().any(|rule| {
@@ -771,8 +847,19 @@ fn matches(rule: &CommandRule, command: &str) -> bool {
 }
 
 /// `allowedTools`, then the preset by risk; `disallowedTools` comes first.
-fn decide(policy: &PermissionPolicy, name: &str, risk: Option<&str>) -> Decision {
-    if policy.allowed_tools.iter().any(|item| item == name) {
+/// `matches_allow` is the caller's grant match: the exact call name (never a
+/// spelling of the former opaque shape, which only the identity alias may
+/// answer) and, while one handler owns the identity, its legacy spelling —
+/// from the admission's pinned request or the registry on the unpinned public
+/// path. A deny is matched separately, where the literal name keeps deciding
+/// even in that shape.
+fn decide(
+    policy: &PermissionPolicy,
+    name: &str,
+    risk: Option<&str>,
+    matches_allow: &dyn Fn(&String) -> bool,
+) -> Decision {
+    if policy.allowed_tools.iter().any(matches_allow) {
         return Decision::Allow;
     }
     let risk = PermissionRisk::of(risk);
@@ -815,6 +902,7 @@ pub struct PermissionPlugin {
     facts: Key<FileAccessFacts>,
     identity: Key<SessionScope>,
     platform: Key<HostPlatform>,
+    binding: Key<ToolBinding>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
 }
@@ -828,6 +916,7 @@ impl PermissionPlugin {
             facts: names.key()?,
             identity: names.key()?,
             platform: names.key()?,
+            binding: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
         })
@@ -870,6 +959,7 @@ impl DynPlugin for PermissionPlugin {
                 ctx: ctx.clone(),
                 facts: self.facts.clone(),
                 platform: self.platform.clone(),
+                binding: self.binding.clone(),
                 session_id: identity.session_id().clone(),
                 cwd: PathBuf::from(&config.cwd),
                 inner: Mutex::new(Inner::default()),

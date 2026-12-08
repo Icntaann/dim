@@ -3049,3 +3049,103 @@ async fn frozen_configuration_rejects_mismatched_identity_and_nonbranch_system_e
     }
     agent.close().await.unwrap();
 }
+
+/// A before-commit hook that narrows the declaration decides what may
+/// execute: the committed `model/call` carries the narrowed list, and the
+/// call to the removed tool settles as its own error result instead of
+/// running.
+#[tokio::test]
+async fn a_call_a_before_hook_removed_is_refused() {
+    struct NarrowTools {
+        timeline: Key<Timeline>,
+    }
+    impl DynPlugin for NarrowTools {
+        fn name(&self) -> &str {
+            "NarrowTools"
+        }
+        fn injects(&self) -> Vec<TypeKey> {
+            vec![self.timeline.erase()]
+        }
+        fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+            Box::pin(async move {
+                let timeline = ctx.require_at(&self.timeline)?;
+                timeline.before(ctx, "narrow", &["model/call"], |mut draft| {
+                    if let EventKind::ModelCall(call) = &mut draft.kind {
+                        let request = Arc::make_mut(&mut call.request);
+                        if let Some(tools) = request.tools.take() {
+                            request.tools = Some(Arc::new(
+                                tools
+                                    .iter()
+                                    .filter(|tool| tool.name == "wait")
+                                    .cloned()
+                                    .collect::<Vec<_>>(),
+                            ));
+                        }
+                    }
+                    Ok(draft)
+                })?;
+                Ok(Effect::Done)
+            })
+        }
+    }
+    let mut builder = builder(Arc::new(Prompts(Mutex::new(BTreeMap::new()))));
+    builder.require_feature(Feature::new("NarrowTools").branch("NarrowTools", |names| {
+        Ok(Box::new(NarrowTools {
+            timeline: names.key()?,
+        }))
+    }));
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = agent
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["echo".into(), "wait".into()]),
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    session
+        .submit(
+            "tool:echo {\"text\":\"narrowed\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let mut declared: Vec<String> = Vec::new();
+    for event in &events {
+        if let EventKind::ModelCall(call) = &event.kind
+            && let Some(tools) = call.request.tools.as_ref()
+        {
+            declared.extend(tools.iter().map(|tool| tool.name.clone()));
+        }
+    }
+    assert!(
+        !declared.iter().any(|name| name == "echo"),
+        "echo was never offered: {declared:?}"
+    );
+    let refused = events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            EventKind::ToolResult(batch) if batch.results.iter().any(|entry|
+                entry.result.is_error == Some(true)
+                    && serde_json::to_string(&entry.result.content).unwrap().contains("Unknown tool: echo")
+            )
+        )
+    });
+    assert!(refused, "the removed call is refused: {events:?}");
+    let executed = events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            EventKind::ToolResult(batch) if batch.results.iter().any(|entry|
+                entry.result.is_error != Some(true)
+                    && serde_json::to_string(&entry.result.content).unwrap().contains("narrowed")
+            )
+        )
+    });
+    assert!(!executed, "the removed call never ran: {events:?}");
+    agent.close().await.unwrap();
+}
