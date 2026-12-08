@@ -605,6 +605,7 @@ fn text_candidates(words: &[String]) -> Option<QueryFilter> {
         .filter(|word| {
             (3..=200).contains(&word.chars().count())
                 && word.chars().all(|character| character.is_alphanumeric())
+                && !word.chars().any(|character| character.is_numeric())
                 && !LABELS.contains(word.as_str())
         })
         .max_by_key(|word| word.chars().count())?;
