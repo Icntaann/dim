@@ -1154,29 +1154,90 @@ pub(super) fn ordered_models(
     Ok(result)
 }
 
+pub(super) fn catalog_activation(connection: &rusqlite::Connection) -> Result<i64> {
+    connection
+        .query_row(
+            "SELECT activation FROM provider_catalog_revision WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(storage)
+}
+
+struct InstalledBundle {
+    fingerprint: Option<String>,
+    pending: bool,
+    attempted: i64,
+    naming_revision: String,
+}
+
+impl InstalledBundle {
+    fn is_source_current(&self, id: &str, bundled: &BundledCatalog, activation: i64) -> bool {
+        ((self.fingerprint.as_deref() == bundled.fingerprint(id)
+            || self.fingerprint.as_deref() == Some(bundled.revision()))
+            && !self.pending)
+            || (self.pending && self.attempted == activation)
+    }
+
+    fn is_fully_current(&self, id: &str, bundled: &BundledCatalog, activation: i64) -> bool {
+        self.naming_revision == bundled.revision()
+            && self.is_source_current(id, bundled, activation)
+    }
+}
+
+fn bundle_row(connection: &rusqlite::Connection, id: &str) -> Result<Option<InstalledBundle>> {
+    connection
+        .query_row(
+            "SELECT fingerprint,pending,attempted,naming_revision FROM provider_bundle WHERE provider_id=?1",
+            [id],
+            |r| {
+                Ok(InstalledBundle {
+                    fingerprint: r.get(0)?,
+                    pending: r.get(1)?,
+                    attempted: r.get(2)?,
+                    naming_revision: r.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(storage)
+}
+
+pub(super) fn needs_adopt(
+    connection: &rusqlite::Connection,
+    id: &str,
+    bundled: &BundledCatalog,
+    activation: i64,
+) -> Result<bool> {
+    if bundle_row(connection, id)?
+        .as_ref()
+        .is_some_and(|row| row.is_fully_current(id, bundled, activation))
+    {
+        return Ok(false);
+    }
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM providers WHERE provider_id=?1)",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    if !exists {
+        return Ok(false);
+    }
+    Ok(matches!(read(connection, id, Models::Header), Ok(Some(_))))
+}
+
 pub(super) fn adopt(
     connection: &rusqlite::Connection,
     id: &str,
     bundled: &BundledCatalog,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let activation: i64 = connection
-        .query_row(
-            "SELECT activation FROM provider_catalog_revision WHERE id=1",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(storage)?;
-    let installed: Option<(Option<String>, bool, i64, String)> = connection
-        .query_row(
-            "SELECT fingerprint,pending,attempted,naming_revision FROM provider_bundle WHERE provider_id=?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .map_err(storage)?;
-    if let Some((fingerprint, pending, attempted, generation)) = &installed {
-        if generation != bundled.revision() {
+    let activation = catalog_activation(connection)?;
+    let installed = bundle_row(connection, id)?;
+    if let Some(installed) = &installed {
+        if installed.naming_revision != bundled.revision() {
             if let Ok(Some(record)) = read(connection, id, Models::Mutable) {
                 let body = serde_json::to_value(&record).map_err(storage)?;
                 write_names(
@@ -1198,11 +1259,7 @@ pub(super) fn adopt(
                 )
                 .map_err(storage)?;
         }
-        if ((fingerprint.as_deref() == bundled.fingerprint(id)
-            || fingerprint.as_deref() == Some(bundled.revision()))
-            && !pending)
-            || (*pending && *attempted == activation)
-        {
+        if installed.is_source_current(id, bundled, activation) {
             return Ok(());
         }
     }
