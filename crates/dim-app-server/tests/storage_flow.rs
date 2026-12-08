@@ -65,6 +65,9 @@ mod prompt_migration;
 #[path = "storage_flow/reclaim.rs"]
 mod reclaim;
 
+#[path = "storage_flow/content_compression.rs"]
+mod content_compression;
+
 #[path = "storage_flow/admission.rs"]
 mod admission;
 

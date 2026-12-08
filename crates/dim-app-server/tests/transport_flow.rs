@@ -30,9 +30,6 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
-#[path = "fixtures/content_encoding.rs"]
-mod content_encoding;
-
 /// Bounds a flow step that has no deadline of its own; a real hang still
 /// fails instead of holding the test binary.
 pub(crate) const FLOW_GUARD: Duration = Duration::from_secs(30);

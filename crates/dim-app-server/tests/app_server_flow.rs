@@ -1,6 +1,3 @@
-#[path = "fixtures/content_encoding.rs"]
-mod content_encoding;
-
 #[path = "fixtures/mcp_host.rs"]
 mod mcp_host;
 

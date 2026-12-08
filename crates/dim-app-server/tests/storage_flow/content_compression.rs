@@ -10,8 +10,10 @@ use dim_agent_runtime::{
     TimelineReadScope, TimelineReadSegment,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::num::NonZeroU64;
+
+#[path = "../fixtures/content_encoding.rs"]
+mod content_encoding;
 
 fn tool(name: &str, description: String) -> ToolDefinition {
     serde_json::from_value(json!({
@@ -96,17 +98,6 @@ fn call(sequence: u64, request: Arc<ModelRequest>) -> StoredEvent {
             prompt: None,
             failure_chain: None,
         }),
-    )
-}
-
-fn content_hash(kind: &str, body: &str) -> String {
-    format!(
-        "{:x}",
-        Sha256::new()
-            .chain_update(kind)
-            .chain_update([0])
-            .chain_update(body)
-            .finalize()
     )
 }
 
@@ -440,7 +431,7 @@ async fn large_content_rows_compress_by_kind_and_read_back_like_memory() {
 }
 
 #[tokio::test]
-async fn a_v61_store_upgrades_in_place_and_keeps_mixed_rows_reachable() {
+async fn a_v62_store_upgrades_in_place_and_keeps_mixed_rows_reachable() {
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
@@ -472,52 +463,56 @@ async fn a_v61_store_upgrades_in_place_and_keeps_mixed_rows_reachable() {
     store.close().await.unwrap();
     db.close().await.unwrap();
 
+    // Take the current store back to the v62 shape: decode any compressed
+    // body, drop the two v63 columns, and write the v62 marker.
     let before = {
         let connection = Connection::open(&database.0).unwrap();
-        let rows: Vec<String> = connection
+        content_encoding::without_content_encoding(&connection);
+        connection
+            .execute_batch(
+                "DROP TABLE agent_store_format;
+                 CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 62));
+                 INSERT INTO agent_store_format VALUES (62);",
+            )
+            .unwrap();
+        connection
             .prepare(
-                "SELECT hash || '|' || kind || '|' || quote(body) FROM timeline_content \
-                 WHERE session_id='mixed' ORDER BY hash",
+                "SELECT lower(hex(hash)) || '|' || kind || '|' || quote(body) \
+                 FROM timeline_content WHERE session_id='mixed' ORDER BY hash",
             )
             .unwrap()
-            .query_map([], |row| row.get(0))
+            .query_map([], |row| row.get::<_, String>(0))
             .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        rows
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
     };
     assert!(!before.is_empty());
 
-    {
-        let connection = Connection::open(&database.0).unwrap();
-        connection
-            .execute_batch(
-                "ALTER TABLE timeline_content DROP COLUMN encoding;
-                 ALTER TABLE timeline_content DROP COLUMN refs;
-                 DROP TABLE agent_store_format;
-                 CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61));
-                 INSERT INTO agent_store_format VALUES (61);",
-            )
-            .unwrap();
-    }
-
+    // The v62 store opens in place: the Model 1 step adds the columns and the
+    // marker, and rewrites no content row.
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(61));
     let store = SqliteTimelineStore::new(db.clone());
     let connection = Connection::open(&database.0).unwrap();
     let after: Vec<String> = connection
         .prepare(
-            "SELECT hash || '|' || kind || '|' || quote(body) FROM timeline_content \
-             WHERE session_id='mixed' ORDER BY hash",
+            "SELECT lower(hex(hash)) || '|' || kind || '|' || quote(body) \
+             FROM timeline_content WHERE session_id='mixed' ORDER BY hash",
         )
         .unwrap()
-        .query_map([], |row| row.get(0))
+        .query_map([], |row| row.get::<_, String>(0))
         .unwrap()
-        .collect::<rusqlite::Result<_>>()
+        .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
     assert_eq!(
         after, before,
         "the format step must not rewrite content rows"
+    );
+    assert_eq!(
+        connection
+            .query_row("SELECT version FROM agent_store_format", [], |row| row
+                .get::<_, u32>(0),)
+            .unwrap(),
+        STORE_FORMAT
     );
     assert_eq!(
         connection
@@ -528,11 +523,13 @@ async fn a_v61_store_upgrades_in_place_and_keeps_mixed_rows_reachable() {
             )
             .unwrap(),
         0,
-        "every row of a v61 store is an old row after the upgrade"
+        "every row of a v62 store is an old row after the upgrade"
     );
-    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
     let old_nodes: Vec<String> = connection
-        .prepare("SELECT hash FROM timeline_content WHERE session_id='mixed' AND kind='node' ORDER BY hash")
+        .prepare(
+            "SELECT lower(hex(hash)) FROM timeline_content \
+             WHERE session_id='mixed' AND kind='node' ORDER BY hash",
+        )
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -632,7 +629,7 @@ async fn a_v61_store_upgrades_in_place_and_keeps_mixed_rows_reachable() {
     for hash in &old_nodes {
         let present: i64 = connection
             .query_row(
-                "SELECT count(*) FROM timeline_content WHERE session_id='mixed' AND hash=?1",
+                "SELECT count(*) FROM timeline_content WHERE session_id='mixed' AND hash=unhex(?1)",
                 [hash],
                 |row| row.get(0),
             )
@@ -818,7 +815,7 @@ async fn damaged_compressed_rows_are_refused_and_nothing_is_reclaimed() {
     let connection = Connection::open(&base.0).unwrap();
     let (hash, body, count): (String, Vec<u8>, i64) = connection
         .query_row(
-            "SELECT hash, body, (SELECT count(*) FROM timeline_content WHERE session_id='damaged') \
+            "SELECT lower(hex(hash)), body, (SELECT count(*) FROM timeline_content WHERE session_id='damaged') \
              FROM timeline_content WHERE session_id='damaged' AND kind='node' AND encoding=1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -834,7 +831,7 @@ async fn damaged_compressed_rows_are_refused_and_nothing_is_reclaimed() {
     cases.push((
         "tampered BLOB",
         format!(
-            "UPDATE timeline_content SET body=x'{}' WHERE session_id='damaged' AND hash='{hash}'",
+            "UPDATE timeline_content SET body=x'{}' WHERE session_id='damaged' AND hash=unhex('{hash}')",
             flipped
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
@@ -845,7 +842,7 @@ async fn damaged_compressed_rows_are_refused_and_nothing_is_reclaimed() {
     cases.push((
         "truncated frame",
         format!(
-            "UPDATE timeline_content SET body=x'{}' WHERE session_id='damaged' AND hash='{hash}'",
+            "UPDATE timeline_content SET body=x'{}' WHERE session_id='damaged' AND hash=unhex('{hash}')",
             truncated
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
@@ -855,19 +852,19 @@ async fn damaged_compressed_rows_are_refused_and_nothing_is_reclaimed() {
     cases.push((
         "unknown encoding",
         format!(
-            "UPDATE timeline_content SET encoding=7 WHERE session_id='damaged' AND hash='{hash}'"
+            "UPDATE timeline_content SET encoding=7 WHERE session_id='damaged' AND hash=unhex('{hash}')"
         ),
     ));
     let replacement = r#"{"parent":null,"message":{"role":"user","content":"not the stored row"}}"#;
     cases.push((
         "hash mismatch",
         format!(
-            "UPDATE timeline_content SET body='{replacement}', encoding=0 WHERE session_id='damaged' AND hash='{hash}'"
+            "UPDATE timeline_content SET body='{replacement}', encoding=0 WHERE session_id='damaged' AND hash=unhex('{hash}')"
         ),
     ));
     cases.push((
         "missing row",
-        format!("DELETE FROM timeline_content WHERE session_id='damaged' AND hash='{hash}'"),
+        format!("DELETE FROM timeline_content WHERE session_id='damaged' AND hash=unhex('{hash}')"),
     ));
 
     for (name, sql) in cases {

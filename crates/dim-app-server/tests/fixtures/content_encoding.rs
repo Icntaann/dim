@@ -1,4 +1,4 @@
-//! Fixtures that take a current store back to a format before v62 stored a
+//! Fixtures that take a current store back to a format before v63 stored a
 //! content row's links and body encoding. A compressed body is decoded first,
 //! so the copy is readable at every earlier format.
 
@@ -21,7 +21,7 @@ fn stored(row: &rusqlite::Row<'_>) -> Vec<u8> {
 }
 
 /// Takes `timeline_content` back to its four columns. A store that never had
-/// the two v62 columns is left as it is.
+/// the two v63 columns is left as it is.
 pub(crate) fn without_content_encoding(connection: &Connection) {
     let columns: Vec<String> = connection
         .prepare("SELECT name FROM pragma_table_info('timeline_content')")
@@ -33,7 +33,7 @@ pub(crate) fn without_content_encoding(connection: &Connection) {
     if !columns.iter().any(|name| name == "encoding") {
         return;
     }
-    let rows: Vec<(String, String, Vec<u8>, i64)> = connection
+    let rows: Vec<(String, Vec<u8>, Vec<u8>, i64)> = connection
         .prepare(
             "SELECT session_id, hash, body, encoding FROM timeline_content WHERE encoding != 0",
         )
