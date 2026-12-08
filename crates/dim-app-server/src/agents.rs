@@ -2,7 +2,7 @@ use crate::session_tree::{default_line, ended_head};
 use crate::{
     ProcessActivity, ProcessHold, ServerConfig,
     protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
-    settings::SettingsService,
+    settings::Settings,
     storage::{LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionStore},
     worktrees::{
         CreateError as WorktreeCreateError, CreatedWorktreeReply, ManagedWorktrees, WorktreeError,
@@ -474,7 +474,7 @@ pub(crate) struct AgentDirectory {
     /// The Settings of the newest generation that provided one. An ownership
     /// can settle after that generation reloaded, so the directory keeps the
     /// weak reference rather than the service.
-    settings: Mutex<Weak<SettingsService>>,
+    settings: Mutex<Weak<Settings>>,
     /// The first generation that loads a store removes unfinished delegations;
     /// later generations may run while a creation is in flight.
     finished: AtomicBool,
@@ -554,7 +554,7 @@ impl AgentDirectory {
         };
         let settings = self.settings.lock().unwrap().upgrade();
         if let Some(settings) = settings {
-            settings.release_project(Path::new(&cwd));
+            crate::settings::release_project(&settings, Path::new(&cwd));
         }
     }
     /// Ends every ownership `agent` registered. An Agent close settles the
@@ -581,12 +581,12 @@ impl AgentDirectory {
             return;
         };
         for cwd in released {
-            settings.release_project(Path::new(&cwd));
+            crate::settings::release_project(&settings, Path::new(&cwd));
         }
     }
     /// Records the Settings of the newest generation that provides one. An
     /// ownership that settles after a reload releases through it.
-    fn set_settings(&self, settings: Option<&Arc<SettingsService>>) {
+    fn set_settings(&self, settings: Option<&Arc<Settings>>) {
         *self.settings.lock().unwrap() = settings.map(Arc::downgrade).unwrap_or_default();
     }
 }
@@ -669,7 +669,7 @@ pub struct AgentIndex {
     startup_timeout: Duration,
     records: Option<Arc<SessionStore>>,
     session_store: Option<Arc<SessionStore>>,
-    settings: Option<Arc<SettingsService>>,
+    settings: Option<Arc<Settings>>,
     stopping: CancellationToken,
     /// Notified once an `idle` call on this generation is admitted and
     /// waiting on its branch. Feature `testing` only.
@@ -1415,7 +1415,12 @@ impl AgentIndex {
                     }
                     if let Some(settings) = &self.settings {
                         settings
-                            .authorize_project(config.cwd.clone().into(), &self.stopping)
+                            .authorize_project(
+                                crate::settings::AuthorizeProject {
+                                    cwd: config.cwd.clone(),
+                                },
+                                dim_agent_capabilities::host::cancelled_on(&self.stopping),
+                            )
                             .await
                             .map_err(|error| {
                                 AgentError::fault("project authorization", error.to_string())
@@ -2040,7 +2045,10 @@ impl AgentIndex {
             Box::pin(async move {
                 if let Some(settings) = settings {
                     settings
-                        .authorize_project(cwd.into(), &stopping)
+                        .authorize_project(
+                            crate::settings::AuthorizeProject { cwd },
+                            dim_agent_capabilities::host::cancelled_on(&stopping),
+                        )
                         .await
                         .map_err(|error| {
                             AgentError::fault("project authorization", error.to_string())
@@ -3053,7 +3061,7 @@ pub(crate) struct AgentsPlugin {
     /// Native storage only with a database.
     stored: Option<StoredKeys>,
     /// Settings only with local execution.
-    settings: Option<Key<SettingsService>>,
+    settings: Option<Key<Settings>>,
     loader: Key<Loader>,
     directory: Key<AgentDirectory>,
     activity: Key<ProcessActivity>,
@@ -3074,7 +3082,7 @@ impl AgentsPlugin {
                 .transpose()?,
             settings: config
                 .local_execution()
-                .then(|| names.key::<SettingsService>())
+                .then(|| names.key::<Settings>())
                 .transpose()?,
             loader: names.key()?,
             directory: Key::of(),

@@ -2,9 +2,7 @@
 //! name through its `dyn HostDispatch` key as a process plugin calls it.
 
 use super::*;
-use dim_agent_capabilities::permission::{
-    CommandRules, Decision, NoCommandRules, Permission, PermissionState,
-};
+use dim_agent_capabilities::permission::{Decision, Permission, PermissionRules, PermissionState};
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
 use dim_agent_runtime::{Agent, Session};
@@ -309,7 +307,7 @@ struct HeldRules {
 }
 struct HeldRulesPart(
     HeldRules,
-    Key<CommandRules>,
+    Key<PermissionRules>,
     rutis::host::Key<dim_app_server::collaboration::Collaboration>,
 );
 impl rutis::host::DynPlugin for HeldRulesPart {
@@ -329,10 +327,7 @@ impl rutis::host::DynPlugin for HeldRulesPart {
                 self.0.held.notify_one();
                 let _ = hold.wait_for(|held| !held).await;
             }
-            ctx.provide_at(
-                self.1.clone(),
-                Arc::new(CommandRules(Arc::new(NoCommandRules))),
-            )?;
+            ctx.provide_at(self.1.clone(), Arc::new(PermissionRules::empty()))?;
             Ok(rutis::host::Effect::Done)
         })
     }

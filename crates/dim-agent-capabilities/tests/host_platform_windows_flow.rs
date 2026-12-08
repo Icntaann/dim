@@ -3,9 +3,9 @@
 //! no confinement backend, so the timeout, output caps and cancellation apply
 //! and the result reports `confined: false`.
 use base64::Engine;
-use dim_agent_capabilities::execution_settings::{ExecutionSettings, ExecutionSettingsHost};
+use dim_agent_capabilities::execution_settings::{ExecutionSettings, Switches};
 use dim_agent_capabilities::host_platform::*;
-use std::{ffi::OsString, path::PathBuf, time::Duration};
+use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 /// A platform whose Process isolation switch is off.
@@ -15,7 +15,7 @@ fn platform() -> HostPlatform {
         reason: String::new(),
     })
     .unwrap();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches::default())));
     testing::platform_with(facts)
 }
 

@@ -37,32 +37,6 @@ export interface PluginFiles {
 export type BridgeJsonValue = null | boolean | number | bigint | string | BridgeJsonValue[] | BridgeJsonObject;
 export type BridgeJsonObject = { [key: string]: BridgeJsonValue };
 
-/** Project roots are process-local numbers, not durable identities. */
-export type SettingsScope = 'user' | { project: number };
-export interface SettingsSnapshot { revision: string; document: JsonObject }
-export type SettingsErrorCode = 'unknown_source' | 'invalid_scope' | 'invalid_document' |
-  'user_only_field' | 'conflict' | 'unsynced' | 'failed' | 'closed' | 'cancelled';
-export type SettingsResult<T> = { ok: true; value: T } |
-  { ok: false; error: { code: SettingsErrorCode; message: string } };
-
-/** A JSON Schema source: `schema` is draft 2020-12 with an object root; `userOnly` lists
- * JSON Pointers to members only the user changes. */
-export interface SourceDeclaration {
-  source: string; userFile: string; projectFile?: string; schema: JsonObject; userOnly?: string[];
-}
-
-/** Process service `settings`. */
-export interface Settings {
-  declaredBy(request: { instanceId: string }): SourceDeclaration[];
-  /** Registers a source for as long as the calling row is loaded; its documents stay in the
-   * home when the row unloads. Rejects (failing the caller's apply) when the declaration is
-   * invalid or its name or a file is registered already. Call it from a row's own `apply`. */
-  register(declaration: SourceDeclaration): Promise<void>;
-  read(request: { source: string; scope: SettingsScope }): Promise<SettingsResult<SettingsSnapshot>>;
-  update(request: { source: string; scope: SettingsScope; expectedRevision: string; document: JsonObject }): Promise<SettingsResult<SettingsSnapshot>>;
-  projects(request: Record<string, never>): SettingsResult<{ projects: { root: number; cwd: string }[] }>;
-}
-
 export type TitleSource = 'auto' | 'manual';
 export interface Title { text: string; source: TitleSource }
 
@@ -217,11 +191,6 @@ export interface ModalityTasks {
 }
 
 export type PermissionPreset = 'read-only' | 'workspace-write' | 'full-access';
-/** Session command-rule read; the owner checks the current user source on each call. */
-export type CommandRule = { command: string; match: 'exact' | 'prefix'; decision: 'allow' | 'deny' }
-export type CommandRulesReply = { rules: CommandRule[] }
-export interface CommandRulesError extends Error { code: 'unavailable' | 'cancelled' }
-export interface CommandRules { read(request: Record<string, never>): Promise<CommandRulesReply> }
 
 /** Model configuration's existing serde form; numeric fields are finite numbers. */
 export interface ModelConfig {
@@ -354,6 +323,15 @@ export type {
   SpawnWithStdinRequest, SpawnWithStdinReply, ConfinedRequest, ConfinedReply, ChildPathRequest,
   RemoveOutputDirectoryRequest,
   UiResources, PublishFile, ResourceRef, ResourceErrorThrown,
+  Settings, SourceDeclaration, SourceId, SettingsScope, SettingsSnapshot, ReadSettings, Change,
+  ReadUser, ReplaceUser, AgentDocument, AgentSet, DeclaredSources, DeclaredSource,
+  AuthorizeProject, ProjectAuthorized, SettingsFaceError, SettingsFaceErrorThrown,
+  ExecutionSettings, Switches, ExecutionSettingsError, ExecutionSettingsErrorThrown,
+  PromptSettings, PromptText, PromptSettingsError, PromptSettingsErrorThrown,
+  PromptSuggestionConfig, PromptSuggestionSettings,
+  PromptSuggestionSettingsError, PromptSuggestionSettingsErrorThrown,
+  PermissionRules, PermissionRulesReply, PermissionRulesError, PermissionRulesErrorThrown,
+  CommandRule, CommandMatch, CommandRuleDecision,
 } from './branch-services.js';
 export interface HistoryPage { through: number; events: AgentEvent[] }
 export type SessionsErrorCode = import('./branch-services.js').SessionsErrorThrown['code'];
@@ -855,17 +833,6 @@ export interface SkillsCatalog {
   withdraw(request: { plugin: string }): Promise<null>;
   plugins(request: Record<string, never>): Promise<string[]>;
   issues(request: { plugin: string }): Promise<SkillIssue[]>;
-}
-
-/** The existing user override; null keeps the consumer's factory or built-in text. */
-export interface BasePromptSettingsHost {
-  base(request: Record<string, never>): Promise<string | null>;
-}
-export interface SkillsInstructionsSettingsHost {
-  instructions(request: Record<string, never>): Promise<string | null>;
-}
-export interface SummaryPromptSettingsHost {
-  systemPrompt(request: Record<string, never>): Promise<string | null>;
 }
 
 /** Hooks-owned plugin content registration; see Hooks A.2. */

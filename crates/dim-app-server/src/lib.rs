@@ -1268,20 +1268,14 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 names,
             )?))
         })?);
+        dim_agent_runtime::names::register::<
+            dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettings,
+        >(builder.catalog_mut(), None);
         builder
             .catalog_mut()
             .register_shared(dim_agent_runtime::names::name_of::<
-                dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettingsHost,
+                dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettings,
             >());
-        builder
-            .catalog_mut()
-            .register_shared("basePromptSettingsHost");
-        builder
-            .catalog_mut()
-            .register_shared("skillsInstructionsSettingsHost");
-        builder
-            .catalog_mut()
-            .register_shared("summaryPromptSettingsHost");
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(
                 prompt_suggestion_settings::PromptSuggestionSettingsPlugin::new(names)?,
@@ -1786,7 +1780,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<ui_host::UiHost>(catalog, None);
     register::<ui_extensions::UiExtensions>(catalog, None);
     register::<ui_extensions::UiResources>(catalog, Some(SESSION_GROUP));
-    register::<settings::SettingsService>(catalog, None);
     register::<settings::Settings>(catalog, None);
     register::<managed_provider::ManagedSearch>(catalog, None);
     register::<dyn managed_provider::ManagedProvider>(catalog, None);
@@ -1848,7 +1841,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("providerService", "secret"),
         ("serverControl", "control"),
         ("sessionStore", "owner-api"),
-        ("settingsService", "owner-api"),
         ("timelineFactory", "control"),
         ("toolBinding", "hot-path"),
         ("toolExecutor", "hot-path"),

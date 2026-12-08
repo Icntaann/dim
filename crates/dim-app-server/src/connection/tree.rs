@@ -334,9 +334,23 @@ impl Connection {
         rpc: &RpcService,
         params: History,
         display: bool,
-        tail: bool,
-        transcript: bool,
+        options: crate::protocol::DisplayOptions,
     ) -> Result<Reply, RpcError> {
+        let crate::protocol::DisplayOptions {
+            tail,
+            transcript,
+            entries,
+        } = options;
+        if let Some(entries) = entries {
+            if !tail || !transcript {
+                return Err(RpcError::invalid("entries requires tail and transcript"));
+            }
+            if !(1..=HISTORY_ENTRY_LIMIT).contains(&entries) {
+                return Err(RpcError::invalid(format!(
+                    "entries must be between 1 and {HISTORY_ENTRY_LIMIT}"
+                )));
+            }
+        }
         if transcript && !tail {
             return Err(RpcError::invalid("transcript requires tail"));
         }
@@ -483,7 +497,7 @@ impl Connection {
                 ),
             };
             let reply = if transcript {
-                display_transcript(&read, branch, before, limit, through).await
+                display_transcript(&read, branch, before, limit, through, entries).await
             } else if tail {
                 display_tail(&read, branch, before, limit, through).await
             } else {
@@ -506,7 +520,7 @@ impl Connection {
                         self.web_search_input(),
                     );
                     if transcript {
-                        display_transcript(&ended, branch, before, limit, through).await
+                        display_transcript(&ended, branch, before, limit, through, entries).await
                     } else if tail {
                         display_tail(&ended, branch, before, limit, through).await
                     } else {
@@ -1074,6 +1088,26 @@ impl Connection {
 
 /// The default page of a `session.history` read without `latestTurn`.
 const HISTORY_PAGE_LIMIT: usize = 256;
+/// The largest entry count accepted by `session.history.display` in `entries`
+/// mode (session-display-entry-range §2.1).
+const HISTORY_ENTRY_LIMIT: u32 = 64;
+/// Boundary anchor kinds that delimit entry ranges in `session.history.display`
+/// without touching merged output bodies (session-display-entry-range §2.2).
+const DISPLAY_ANCHOR_KINDS: [&str; 13] = [
+    "input/message",
+    "input/withdraw",
+    "input/deleted",
+    "step/model-output-end",
+    "step/tool-result",
+    "turn/end",
+    "exec/ended",
+    "collaboration/result",
+    "branch/create",
+    "branch/create-failed",
+    "branch/end",
+    "branch/ended",
+    "context/compaction",
+];
 /// The default and largest page of a `latestTurn` read.
 const HISTORY_TURN_LIMIT: usize = 4096;
 /// Encoded `ProductEvent` bytes a history reply aims for, in a `latestTurn`
@@ -1585,6 +1619,7 @@ async fn display_transcript(
     before: u64,
     limit: usize,
     through: u64,
+    entries: Option<u32>,
 ) -> Result<wire::HistoryResult, RpcError> {
     let top = before.saturating_sub(1).min(through);
     if top == 0 {
@@ -1603,6 +1638,59 @@ async fn display_transcript(
         },
         values: values.iter().map(|value| (*value).into()).collect(),
     };
+    let mut template = TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from: None,
+        through: Some(top),
+        include_publishing: false,
+        query: QuerySpec {
+            filter: None,
+            select: QuerySelect::Fields {
+                fields: vec!["position.sequence".into()],
+            },
+            group_by: Vec::new(),
+            pick: None,
+            order_by: vec![QueryOrder {
+                key: QueryOrderKey::Position,
+                direction: TimelineQueryDirection::Descending,
+            }],
+        },
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::new(limit as u64).unwrap(),
+            after: None,
+        }),
+    };
+    let mut more = false;
+    if let Some(entries) = entries {
+        let anchor_limit = u64::from(entries) + 1;
+        let mut anchor_query = template.clone();
+        anchor_query.query.filter = Some(kinds(&DISPLAY_ANCHOR_KINDS));
+        anchor_query.page = Some(QueryPage {
+            limit: std::num::NonZeroU64::new(anchor_limit).unwrap(),
+            after: None,
+        });
+        let page = read
+            .read(branch, anchor_query)
+            .await
+            .map_err(history_error)?;
+        let QueryOutput::Rows { rows } = page.result else {
+            unreachable!("entry anchor positions")
+        };
+        if rows.len() == anchor_limit as usize {
+            let [QueryValue::Value { value }] =
+                <[_; 1]>::try_from(rows.into_iter().last().expect("anchor").values)
+                    .expect("one anchor position")
+            else {
+                unreachable!("anchor position value")
+            };
+            let boundary = value.as_u64().expect("anchor event position");
+            template.from = Some(TimelinePosition {
+                branch_id: branch.to_owned(),
+                sequence: boundary + 1,
+            });
+            more = true;
+        }
+    }
     let filters = [
         (
             false,
@@ -1636,30 +1724,7 @@ async fn display_transcript(
         ),
         (true, kinds(&["context/compaction"])),
     ];
-    let template = TimelineQuery {
-        scope: TimelineQueryScope::Branch,
-        from: None,
-        through: Some(top),
-        include_publishing: false,
-        query: QuerySpec {
-            filter: None,
-            select: QuerySelect::Fields {
-                fields: vec!["position.sequence".into()],
-            },
-            group_by: Vec::new(),
-            pick: None,
-            order_by: vec![QueryOrder {
-                key: QueryOrderKey::Position,
-                direction: dim_agent_runtime::TimelineQueryDirection::Descending,
-            }],
-        },
-        page: Some(QueryPage {
-            limit: std::num::NonZeroU64::new(limit as u64).unwrap(),
-            after: None,
-        }),
-    };
     let mut candidates = std::collections::BTreeMap::new();
-    let mut more = false;
     for (compaction, filter) in filters {
         let mut query = template.clone();
         query.query.filter = Some(filter);

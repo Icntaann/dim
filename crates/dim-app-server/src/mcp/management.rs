@@ -9,7 +9,7 @@ use super::{McpChange, McpError, McpService, McpSource};
 use crate::{
     methods::{ManagementMethods, SelectionScope},
     protocol::{canonical_cwd, optional_non_null},
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService},
+    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
@@ -553,16 +553,33 @@ pub(crate) fn error(error: McpError) -> RpcError {
 /// canonical path and the string the request named it by. Claude Code records
 /// its local store under either spelling, so both are carried.
 async fn authorized_workspace(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     cwd: Option<String>,
     stopping: &CancellationToken,
 ) -> Result<Option<(usize, discovery::Workspace)>, RpcError> {
     let Some(cwd) = cwd else { return Ok(None) };
     let canonical = canonical_cwd(&cwd).await?;
+    let canonical_str = canonical
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| error(SettingsError::Invalid("project cwd must be UTF-8").into()))?;
     let root = settings
-        .authorize_project(canonical.clone(), stopping)
+        .authorize_project(
+            crate::settings::AuthorizeProject { cwd: canonical_str },
+            dim_agent_capabilities::host::cancelled_on(stopping),
+        )
         .await
-        .map_err(|e| error(e.into()))?;
+        .map_err(|face| match face {
+            crate::settings::SettingsFaceError::Closed => RpcError::reloading(),
+            crate::settings::SettingsFaceError::Cancelled => {
+                RpcError::app(-32000, "operation_interrupted", face.to_string())
+            }
+            crate::settings::SettingsFaceError::Invalid
+            | crate::settings::SettingsFaceError::InvalidDocument { .. } => {
+                RpcError::app(-32000, "mcp_invalid_config", face.to_string())
+            }
+            _ => RpcError::app(-32000, "mcp_settings_read", face.to_string()),
+        })?;
     Ok(Some((
         root,
         discovery::Workspace {
@@ -573,7 +590,7 @@ async fn authorized_workspace(
 }
 
 async fn project(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     cwd: Option<String>,
     stopping: &CancellationToken,
 ) -> Result<Option<usize>, RpcError> {
@@ -662,7 +679,7 @@ pub(super) fn provide(
     ctx: &Ctx,
     methods: &ManagementMethods,
     directory: Arc<McpService>,
-    settings: Arc<SettingsService>,
+    settings: Arc<Settings>,
     auth: Arc<McpAuth>,
 ) -> Result<(), Error> {
     let context = ctx.clone();

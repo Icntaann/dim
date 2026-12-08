@@ -24,18 +24,31 @@ export class HistoryWindow {
 
   private initial: boolean
 
-  constructor(before?: number, through?: number, private tail = false, private transcript = false) {
+  constructor(
+    before?: number,
+    through?: number,
+    private tail = false,
+    private transcript = false,
+    private entries = false,
+  ) {
     this.initial = before === undefined
     this.before = before
     this.through = through
   }
 
   params(sessionId: string, branchId: string): Record<string, unknown> {
-    return { sessionId, branchId, limit: this.transcript && this.initial ? (this.pages.length === 0 ? 32 : 64) : 256,
+    const useTranscript = this.transcript || this.entries
+    const useTail = this.tail || useTranscript
+    const entries = this.entries ? (this.before === undefined ? 16 : 32) : undefined
+    const limit = this.entries
+      ? (this.before === undefined ? 128 : 256)
+      : (this.transcript && this.initial ? (this.pages.length === 0 ? 32 : 64) : 256)
+    return { sessionId, branchId, limit,
       ...(this.through === undefined ? {} : { through: this.through }),
-      ...(this.before === undefined ? (this.tail || this.transcript ? {} : { latestTurn: true }) : { before: this.before }),
-      ...(this.tail || this.transcript ? { tail: true } : {}),
-      ...(this.transcript ? { transcript: true } : {}) }
+      ...(this.before === undefined ? (useTail ? {} : { latestTurn: true }) : { before: this.before }),
+      ...(useTail ? { tail: true } : {}),
+      ...(useTranscript ? { transcript: true } : {}),
+      ...(entries === undefined ? {} : { entries }) }
   }
 
   push(page: HistoryPage): boolean {
@@ -48,7 +61,7 @@ export class HistoryWindow {
     this.before = page.nextBefore !== undefined && page.nextBefore > 1 ? page.nextBefore : undefined
     this.pages.unshift(page)
     const count = identities(this.pages.flatMap(page => page.events)).size
-    return this.before === undefined || this.pages.length >= 4 || count >= 100 || (this.transcript && this.initial && count > 0)
+    return this.before === undefined || this.pages.length >= 4 || count >= 100 || ((this.transcript || this.entries) && this.initial && count > 0)
   }
 
   take(): SessionEvent[] {

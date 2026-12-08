@@ -130,7 +130,7 @@ This index is navigation. Delivery status lives in issues, not here.
 - [ChatGPT plan provider](design/appserver/chatgpt-plan.md)
 - [Google AI Ultra plan provider](design/appserver/google-ai-ultra.md)
 - [Settings service](design/appserver/settings-service.md)（[中文](zh/design/appserver/settings-service.md)）
-- [Prompt overrides](design/appserver/prompt-overrides.md) (#1314): the `prompts` Settings source, three owner ports and the client entry
+- [Prompt overrides](design/appserver/prompt-overrides.md) (#1314): the `prompts` Settings source, the `promptSettings` data face and the client entry
 - [MCP OAuth](design/appserver/mcp-oauth.md)（[中文](zh/design/appserver/mcp-oauth.md)）
 - [MCP Apps host contract](design/appserver/mcp-apps.md) (#451): the document a tool declares, a view's tool call and its admission, what a client renders
 - [Session files](design/appserver/session-files.md)（[中文](zh/design/appserver/session-files.md)）

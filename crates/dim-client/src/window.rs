@@ -1,6 +1,105 @@
 use crate::wire::{Event, EventContent, HistoryWindow};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
+
+pub const INITIAL_ENTRIES: u32 = 16;
+pub const INITIAL_ENTRIES_LIMIT: usize = 128;
+pub const EARLIER_ENTRIES: u32 = 32;
+pub const EARLIER_ENTRIES_LIMIT: usize = 256;
+
+/// Display-window mode negotiated from `hello.features`
+/// (session-display-entry-range §2.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayMode {
+    #[default]
+    Legacy,
+    Tail,
+    Transcript,
+    Entries,
+}
+
+impl DisplayMode {
+    pub fn negotiate(offers: impl Fn(&str) -> bool) -> Self {
+        if !(offers("session.history.display") && offers("session.history.detail")) {
+            return Self::Legacy;
+        }
+        let tail = offers("session.history.display.tail");
+        let transcript = offers("session.history.display.transcript");
+        if tail && transcript && offers("session.history.display.entries") {
+            Self::Entries
+        } else if transcript {
+            Self::Transcript
+        } else if tail {
+            Self::Tail
+        } else {
+            Self::Legacy
+        }
+    }
+
+    pub fn is_transcript(self) -> bool {
+        matches!(self, Self::Transcript | Self::Entries)
+    }
+
+    /// Builds parameters for a single backward page read when the caller picks
+    /// its own cursor and optional event cap.
+    pub fn page_params(
+        self,
+        session: &str,
+        branch: &str,
+        before: Option<u64>,
+        through: Option<u64>,
+        limit: usize,
+    ) -> Value {
+        let (latest_turn, tail, transcript, entries) = match self {
+            Self::Entries => (
+                None,
+                Some(true),
+                Some(true),
+                Some(if before.is_none() {
+                    INITIAL_ENTRIES
+                } else {
+                    EARLIER_ENTRIES
+                }),
+            ),
+            Self::Transcript => (None, Some(true), Some(true), None),
+            Self::Tail => (None, Some(true), None, None),
+            Self::Legacy => (before.is_none().then_some(true), None, None, None),
+        };
+        serde_json::to_value(WindowParams {
+            session_id: session,
+            branch_id: branch,
+            limit,
+            through,
+            before,
+            latest_turn,
+            tail,
+            transcript,
+            entries,
+        })
+        .expect("window params serialize")
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowParams<'a> {
+    session_id: &'a str,
+    branch_id: &'a str,
+    limit: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    through: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_turn: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tail: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcript: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entries: Option<u32>,
+}
 
 #[derive(Default)]
 struct ThoughtBoundary {
@@ -148,42 +247,38 @@ impl Window {
     }
 
     pub fn params(&self, session: &str, branch: &str) -> Value {
-        self.params_with_tail(session, branch, false)
+        self.params_with_display(session, branch, DisplayMode::Legacy)
     }
 
-    pub fn params_with_tail(&self, session: &str, branch: &str, tail: bool) -> Value {
-        let mut params =
-            json!({"sessionId":session,"branchId":branch,"limit":if self.initial {64} else {256}});
-        if let Some(through) = self.through {
-            params["through"] = json!(through);
-        }
-        if let Some(before) = self.before {
-            params["before"] = json!(before);
-        } else if !tail {
-            params["latestTurn"] = json!(true);
-        }
-        if tail {
-            params["tail"] = json!(true);
-        }
-        params
-    }
-
-    /// Selects indexed display kinds when the server advertises transcript pages.
-    pub fn params_with_display(
-        &self,
-        session: &str,
-        branch: &str,
-        tail: bool,
-        transcript: bool,
-    ) -> Value {
-        let mut params = self.params_with_tail(session, branch, tail || transcript);
-        if transcript {
-            params["transcript"] = json!(true);
-            if self.initial && self.pages.is_empty() {
-                params["limit"] = json!(32);
+    /// Builds `session.history` / `session.history.display` parameters for the
+    /// negotiated display mode.
+    pub fn params_with_display(&self, session: &str, branch: &str, mode: DisplayMode) -> Value {
+        let limit = match mode {
+            DisplayMode::Entries => {
+                if self.before.is_none() {
+                    INITIAL_ENTRIES_LIMIT
+                } else {
+                    EARLIER_ENTRIES_LIMIT
+                }
             }
-        }
-        params
+            DisplayMode::Transcript => {
+                if self.initial && self.pages.is_empty() {
+                    32
+                } else if self.initial {
+                    64
+                } else {
+                    256
+                }
+            }
+            DisplayMode::Tail | DisplayMode::Legacy => {
+                if self.initial {
+                    64
+                } else {
+                    256
+                }
+            }
+        };
+        mode.page_params(session, branch, self.before, self.through, limit)
     }
 
     /// Consumes a wire page; true means this load has reached its budget or

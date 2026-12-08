@@ -208,25 +208,28 @@ async fn the_environment_value_wins_over_the_configured_identity() {
         );
 
         let settings = server
-            .service::<dim_app_server::settings::SettingsService>()
+            .service::<dim_app_server::settings::Settings>()
             .expect("the Server serves settings");
         let cancel = CancellationToken::new();
         let current = settings
-            .read_declared(
-                "provider",
-                dim_app_server::settings::SettingsScope::User,
-                &cancel,
+            .read_user(
+                dim_app_server::settings::ReadUser {
+                    source: "provider".into(),
+                    scope: dim_app_server::settings::SettingsScope::User,
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
             )
             .await
             .unwrap();
         settings
-            .update_declared(
-                "provider",
-                dim_app_server::settings::SettingsScope::User,
-                &current.revision,
-                json!({}),
-                dim_app_server::settings::Writer::Client,
-                &cancel,
+            .replace_user(
+                dim_app_server::settings::ReplaceUser {
+                    source: "provider".into(),
+                    scope: dim_app_server::settings::SettingsScope::User,
+                    expected_revision: current.revision,
+                    document: json!({}),
+                },
+                dim_agent_capabilities::host::cancelled_on(&cancel),
             )
             .await
             .unwrap();

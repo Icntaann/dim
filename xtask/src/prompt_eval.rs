@@ -59,7 +59,7 @@ use crate::summary_eval::complete_detailed;
 use dim_agent_capabilities::history::fold_output_parts;
 use dim_agent_capabilities::host::{ModelHost, ProviderConnectionResolver};
 use dim_agent_capabilities::prompt_suggestion::{
-    PromptSuggestionSettings, compaction_due, instruction, last_user_text, part_text, refusal_rule,
+    PromptSuggestionConfig, compaction_due, instruction, last_user_text, part_text, refusal_rule,
     suggestion_request, validate_reply,
 };
 use dim_agent_types::{
@@ -1118,7 +1118,7 @@ async fn replay_one(
     replay
         .prefix_checks
         .retain(|check| known.contains(check.turn_id.as_str()));
-    let max_chars = PromptSuggestionSettings::default().max_chars as usize;
+    let max_chars = PromptSuggestionConfig::default().max_chars as usize;
     let instruction = instruction(max_chars as u32);
     let mut skips = Vec::new();
     let mut unused = 0u32;
@@ -2101,7 +2101,7 @@ real request up to its last message on {}/{} boundaries.\n",
     let mut refusals: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
     let mut arm_a_refused = 0u64;
     let mut arm_a_abstained = 0u64;
-    let max_chars = PromptSuggestionSettings::default().max_chars as usize;
+    let max_chars = PromptSuggestionConfig::default().max_chars as usize;
     for replay in replays.values() {
         for prediction in &replay.predictions {
             let Some(text) = &prediction.refused else {

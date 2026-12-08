@@ -405,9 +405,9 @@ home. Rows carry no `settings` member.
 
 ```ts
 import { definePlugin } from '@arcships/rutis'
-import type { PartRegistry, Settings, SourceDeclaration } from 'dimcode/plugin'
+import type { PartRegistry, Settings, SourceDeclaration, SourceId } from 'dimcode/plugin'
 
-const settings: SourceDeclaration = {
+const declaration: SourceDeclaration = {
   source: 'web',
   userFile: 'web.json',
   schema: {
@@ -417,18 +417,21 @@ const settings: SourceDeclaration = {
   },
 }
 
-const part = definePlugin({
+const part = (source: SourceId) => definePlugin({
   name: 'WebSession',
   inject: ['settings'],
-  async apply() {},
+  async apply(ctx) {
+    void source
+    void ctx.use<Settings>('settings')
+  },
 })
 
 export default definePlugin({
   name: 'Web',
   inject: ['settings', 'partRegistry'],
   async apply(ctx) {
-    await ctx.use<Settings>('settings').register(settings)
-    await ctx.use<PartRegistry>('partRegistry').registerDefinition('session', 'Web', part)
+    const source = await ctx.use<Settings>('settings').register(declaration)
+    await ctx.use<PartRegistry>('partRegistry').registerDefinition('session', 'Web', part(source))
   },
 })
 ```
@@ -442,32 +445,40 @@ sources such as `mcp` are not served by this named API. See the
 and the working [owner fixture](../runtime/fixtures/settings-owner.ts) and its
 [Settings declaration](../runtime/fixtures/settings-owner.settings.json).
 
-`read` and `update` are asynchronous and return `SettingsResult<SettingsSnapshot>`.
-`projects({})` is synchronous and returns the same envelope around
-`{projects: [{root, cwd}]}`. Scope is `'user'` or `{project: root}`; root numbers
-belong to this process and must not be persisted as project identities.
+`register(declaration)` returns a `SourceId` (`{instance, source}`) bound to the
+registering row. `read({source, scope}, cancelled)` returns the stored document
+with defaults filled in; `change({source, scope}, fn, cancelled)` serializes
+owner writes, applies `fn(current) => next`, fills defaults, validates against
+the schema and retries on concurrent revisions without exposing revisions to the
+owner. Both reject with `SettingsFaceErrorThrown` (`error.code`, `error.data`).
+`authorizedProjects()` returns the current `[{root, cwd}]` list. Scope is
+`'user'` or `{project: root}`; root numbers belong to this process and must not
+be persisted as project identities.
 
 For a row declaring the Web source above:
 
 ```ts
-import type { Settings } from 'dimcode/plugin';
+import type { BridgeJsonObject, Settings, SourceId } from 'dimcode/plugin';
 
 declare const settings: Settings;
-const current = await settings.read({ source: 'web', scope: 'user' });
-if (!current.ok) throw new Error(current.error.code);
-const updated = await settings.update({
-  source: 'web', scope: 'user', expectedRevision: current.value.revision,
-  document: { ...current.value.document, maxResults: 10 },
-});
-if (!updated.ok) throw new Error(updated.error.code);
+declare const source: SourceId;
+const cancelled = () => new Promise<void>(() => {});
+const current = await settings.read({ source, scope: 'user' }, cancelled);
+void current;
+const updated = await settings.change(
+  { source, scope: 'user' },
+  (document) => ({ ...(document as BridgeJsonObject), maxResults: 10 }),
+  cancelled,
+);
+void updated;
 ```
 
-An update compares the opaque revision and validates the complete document after
-defaults. Owner writes cannot change user-only fields; local client
-`settings.update` is the separate path allowed to change them. `conflict` requires
-reading the current snapshot before deciding what to write. `unsynced` means the
-write is already installed and announced; read before retrying. Dropping a call
-cancels its wait, but does not undo a committed write. Settings emits
+Owner writes through `change` cannot modify user-only fields (`user_only`);
+local client `settings.update` (or `replaceUser`) is the separate path allowed
+to change them, using the opaque revision returned by `readUser` where a stale
+revision rejects with `conflict`. `unsynced` means the write is already
+installed and announced; read before retrying. Dropping a call does not undo a
+committed write. Settings emits
 its events on the bus after commit. Listen to `settings/{source}` with
 `ctx.on('settings/example', listener)` for `{source, scope, revision}`, and to
 `settings/projects` for a newly authorized project's `{root, cwd}`. Register

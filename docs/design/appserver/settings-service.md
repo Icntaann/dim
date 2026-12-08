@@ -17,8 +17,9 @@ each source with Settings when it starts ([ADR 007](../../adr/007-plugin-configu
 the source name, its files, a JSON Schema (with `default` values) and its user-only fields
 (§3.1). Settings then offers three things over JSON documents:
 
-- the process service `settings`, which the owner uses: `register`, `read`, `update` (CAS on
-  the revision) and `projects`;
+- the process service `settings`, which the owner uses: `register`, `read`, `change`,
+  `read_user`, `replace_user`, `agent_read`, `agent_set`, `declared_sources`,
+  `authorize_project` and `authorized_projects`;
 - the client management methods `settings.read`, `settings.update`, `settings.sources` and
   `settings.projects`;
 - the same rutis events as S8a, `settings.changed` and `settings.project_authorized`. Their
@@ -90,16 +91,15 @@ depended on a store nobody owned. That service and the `*Ref` rule are withdrawn
  Process scope
  +-------------------------------------------------------------------------+
  |  Settings (existing plugin)                                             |
- |   SettingsService                                                       |
+ |   `settings` (`Settings`, #[rutis::service(name = "settings")])         |
  |     registered sources, each until its registering plugin unloads:      |
  |       BusinessDocument types (Rust owners)                              |
  |       declared sources: schema, defaults, files, user-only pointers     |
- |   named service `settings` (HostDispatch)  <-- owner writes             |
  |   managementMethods `settings`             <-- client writes            |
  |   emits settings.changed on settings/<source>,                          |
  |         settings.project_authorized on settings/projects                |
  +------^-------------------------------^----------------------------------+
-        | register/read/update/projects | settings.read / settings.update
+        | register/read/change/...      | settings.read / settings.update
         |                               | settings.sources / settings.projects
         |                               |
   TypeScript owner (rutis runtime row)  Rpc  <--  local client
@@ -114,7 +114,7 @@ owner depends on `settings`.
 
 Every owner, built-in Rust and TypeScript alike, registers its sources from its own process row's
 `apply`. Declared sources use `settings.register(declaration)` through their language binding
-(§4.2, §4.5); native `BusinessDocument` sources use `SettingsService::register::<D>` (§4.5). Neither the App Server's assembly nor PluginManager
+(§4.2, §4.5); native `BusinessDocument` sources use the Rust binding `register_typed` (§4.5). Neither the App Server's assembly nor PluginManager
 declares sources. A registration belongs to the plugin that made it and is withdrawn when that
 plugin unloads (turned off, removed or reloaded); a reload registers again from the new
 generation. The stored documents stay in the home whether or not their source is registered: an
@@ -208,26 +208,37 @@ plugin unloads. Nothing else is new. Nothing enters the Timeline.
 
 Process scope, no instance key, provided by Settings.
 
-| Method | Mode | Request | Reply |
+| Method (wire / Rust) | Mode | Request | Reply |
 | --- | --- | --- | --- |
-| `register` | async | a declaration (§3.1) | nothing; rejects when refused |
-| `read` | async | `{source, scope: Scope}` | `Snapshot` |
-| `update` | async | `{source, scope: Scope, expectedRevision, document}` | `Snapshot` (the stored document) |
-| `declaredBy` | sync | `{instanceId: string}` (the live loader instance ID in decimal) | The JSON Schema declarations registered by that instance, ordered by source name. An instance with no live declarations returns an empty array. |
-| `projects` | sync | `{}` | `{projects: [{root, cwd}]}`: the authorized project roots now |
+| `register` | sync | a declaration (§3.1) | `{instance, source}`: the id its owner reads and changes the source by |
+| `read` | async | `{source: id, scope: Scope}`, `cancelled` | the stored document, with defaults |
+| `change` | async | `{source: id, scope: Scope}`, change callback, `cancelled` | the stored document after the change |
+| `readUser` / `read_user` | async | `{source, scope: Scope}`, `cancelled` | `Snapshot`: the document and its revision |
+| `replaceUser` / `replace_user` | async | `{source, scope: Scope, expectedRevision, document}`, `cancelled` | `Snapshot` (the stored document) |
+| `agentRead` / `agent_read` | async | `{source, scope: Scope}`, `cancelled` | `{document, writeOnly}`: the document with `writeOnly` members hidden |
+| `agentSet` / `agent_set` | async | `{source, scope: Scope, pointer, value}`, `cancelled` | `{document, writeOnly}`, as `agentRead` answers |
+| `declaredSources` / `declared_sources` | sync | `{instance?}` (the live loader instance ID in decimal) | The JSON Schema declarations registered by that instance, each with its id, or every declaration when `instance` is absent |
+| `authorizeProject` / `authorize_project` | async | `{cwd}`, `cancelled` | the root number of this process generation; the same `cwd` answers the same number |
+| `authorizedProjects` / `authorized_projects` | sync | none | `[{root, cwd}]`: the authorized project roots now |
 
 - `register` is a registration of the calling row, withdrawn when that row unloads. It is called
-  from the row's own `apply`; a refusal (§3.1) rejects the call rather than returning an
-  envelope, so it fails that `apply` as every owner's `register` does.
-- `update` is CAS: it fails with `conflict` unless `expectedRevision` is the current revision.
-- `update` is an owner write. It fails with `user_only_field` when the stored document and the new
-  one differ at any `userOnly` pointer (a value changed, added or removed). The comparison uses
-  the documents after defaults.
-- `projects` is what an owner reads first. Afterwards it follows `settings/projects` (§4.4).
-- Cancellation: the caller drops the call. A write that has already committed stays committed,
-  as in S8a.
-- Errors of `read`, `update` and `projects` (§6): `unknown_source`, `invalid_scope`,
-  `invalid_document`, `user_only_field`, `conflict`, `unsynced`, `failed`, `closed`, `cancelled`.
+  from the row's own `apply`; a refusal (§3.1) fails that `apply` as every owner's `register`
+  does. The answer names the id `read` and `change` take; an id of another row is `invalid`.
+- `change` is an owner write: the callback states `current → next`, Settings fills defaults,
+  checks the schema and runs the callback again when the stored document moved, so an owner
+  never states a revision and never sees a conflict. A user-only pointer the change touches
+  fails it with `user_only`. A change its owner refuses answers `rejected`, with the owner's own
+  code in `reason`.
+- `read_user`/`replace_user` are the client draft path: a client edit carries the revision it read
+  and fails with `conflict` when the stored document moved. A client write may change user-only
+  fields.
+- `agent_read`/`agent_set` are the agent path (§1.2): `writeOnly` members are hidden and refused.
+- `authorized_projects` is what an owner reads first; `authorize_project` admits a working
+  directory and announces it once on `settings/projects` (§4.4).
+- Cancellation: async methods accept a cancellation function (`cancelled`). A write that has
+  already committed stays committed, as in S8a.
+- Errors (§6): `invalid`, `unknown_source`, `invalid_scope`, `invalid_document`, `user_only`,
+  `conflict`, `rejected`, `unsynced`, `storage`, `closed`, `cancelled`.
 
 Only `register` uses the caller's identity, to withdraw the registration with the calling row.
 Ownership comes from the registering row: each source has one owner, and only that package is
@@ -244,7 +255,7 @@ with `managementMethods` (§4.5). They are never served to paired devices (overv
 | `settings.read` | `{source, scope}` | `{revision, document}` | invalid params (bad scope), `settings_unknown_source`, `settings_failed` |
 | `settings.update` | `{source, scope, expectedRevision, document}` | `{revision, document}` | invalid params (bad scope, schema violation), `settings_unknown_source`, `settings_conflict`, `settings_unsynced`, `settings_failed` |
 | `settings.sources` | `{}` | `{dialect, sources: [...]}` (`Sources`, §4.1) | invalid params |
-| `settings.projects` | `{}` | `{projects: [{root, cwd}]}`: the authorized project roots now, as the service's `projects` answers them (§4.2) | invalid params |
+| `settings.projects` | `{}` | `{projects: [{root, cwd}]}`: the authorized project roots now, wrapping the list returned by `settings.authorizedProjects()` / `Settings::authorized_projects()` (§4.2) | invalid params |
 
 - Only registered declared sources are served. A Rust source (for example `mcp`) is
   `settings_unknown_source`.
@@ -268,10 +279,11 @@ with `managementMethods` (§4.5). They are never served to paired devices (overv
 - `settings.sources` is never served to paired devices (§4.3 opening) and is absent from the
   Web entry's allowlist, so the Web entry answers `unknown_method` (§11 items 7–8): discovery
   is local-only like the rest of the namespace.
-- `settings.projects` is the read a client needs before it can pass `{project: root}`: it
-  answers the same `{projects: [{root, cwd}]}` as the owner-facing `projects` service (§4.2),
-  in cwd order, and the same Web-entry and paired-device rule applies (absent from the
-  allowlist, so `unknown_method`). **`root` is a process-local number** (§4.1): it holds for the
+- `settings.projects` is the read a client needs before it can pass `{project: root}`: it takes
+  `{}` and wraps the `[{root, cwd}]` list from `settings.authorizedProjects()` /
+  `Settings::authorized_projects()` (§4.2) into `{projects: [{root, cwd}]}`, in cwd order, and the
+  same Web-entry and paired-device rule applies (absent from the allowlist, so `unknown_method`).
+  **`root` is a process-local number** (§4.1): it holds for the
   life of the daemon process, is not a durable identity, and a client re-reads
   `settings.projects` after it reconnects to a restarted daemon rather than storing a root. The
   list only grows while the process runs — authorizing the same cwd again adds no item and
@@ -311,72 +323,71 @@ Permission does).
 
 ### 4.5 Rust binding
 
-The `Settings` binding exposes the owner operations of the public `settings` data face.
-It provides `register(ctx, declaration)`, `read(source, scope, cancel)`,
-`update(source, scope, expected, document, cancel)` and `projects()`.
-The dispatcher calls these same operations, and native consumers call them directly
-without JSON conversion. Registration retains the caller's lifetime; updates are owner
-writes and preserve user-only fields. The existing Settings owner still supplies the
-source registry, validation and persistence.
+`Settings` is the single `#[rutis::service(name = "settings")]` data face in `dim-app-server::settings`.
+Rust callers invoke its `snake_case` methods directly (`register`, `read`, `change`, `read_user`,
+`replace_user`, `agent_read`, `agent_set`, `declared_sources`, `authorize_project` and
+`authorized_projects`), and foreign plugins invoke the same operations under their `camelCase` wire
+names (`readUser`, `replaceUser`, `agentRead`, `agentSet`, `declaredSources`, `authorizeProject`,
+`authorizedProjects`). Registration retains the caller's lifetime; `change` is an owner write that
+preserves user-only fields. The private `SettingsEngine` holds the source registry, validation and
+persistence.
 
-`SettingsService` retains the native `BusinessDocument` and client management paths below.
-PluginManager's declared-source tools also use it for reads and owner writes.
-This binding does not make native sources visible through declared-source operations or
+Native `BusinessDocument` owners use the typed generic helpers (`register_typed`, `read_typed`,
+`replace_typed`, `change_typed`) and `register_declared_checked` for a Rust owner rule beyond JSON
+Schema. This binding does not make native sources visible through declared-source operations or
 change the local-client boundary in §4.3 and §7.
 
-In `dim-app-server::settings` (S8a types, changed only where noted):
+In `dim-app-server::settings`:
 
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum SettingsScope { User, Project(usize) }            // + Serialize/Deserialize
+pub enum SettingsScope { User, Project(usize) }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SettingsChanged { pub source: String,           // was &'static str
+pub struct SettingsChanged { pub source: String,
                              pub scope: SettingsScope, pub revision: String }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectAuthorized { pub root: usize, pub cwd: PathBuf }   // + Serialize/Deserialize
+pub struct ProjectAuthorized { pub root: usize, pub cwd: String }
 
 /// A declaration (§3.1), as `register` receives it.
 pub struct SourceDeclaration { pub source: String, pub user_file: String,
                                pub project_file: Option<String>, pub schema: serde_json::Value,
                                pub user_only: Vec<String> }
 
-pub enum Writer { Owner, Client }
-
-impl SettingsService {
-    /// Registers `D` (or a declaration) until the plugin owning `ctx` unloads.
-    pub fn register<D: BusinessDocument>(&self, ctx: &Ctx) -> rutis::Result<()>;
-    pub fn register_declared(&self, ctx: &Ctx, declaration: SourceDeclaration) -> rutis::Result<()>;
-    pub fn declarations(&self) -> Vec<SourceDeclaration>;
-    pub async fn read_declared(&self, source: &str, scope: SettingsScope,
-                               cancel: &CancellationToken) -> Result<SettingsSnapshot<Value>>;
-    pub async fn update_declared(self: &Arc<Self>, source: &str, scope: SettingsScope,
-                                 expected: &str, document: Value, writer: Writer,
-                                 cancel: &CancellationToken) -> Result<SettingsSnapshot<Value>>;
+impl Settings {
+    pub fn register(&self, caller: &Ctx, declaration: SourceDeclaration) -> Result<SourceId, SettingsFaceError>;
+    pub async fn read(&self, request: ReadSettings, cancelled: CancelledFn) -> Result<Value, SettingsFaceError>;
+    pub async fn change<F>(&self, request: Change, change: F, cancelled: CancelledFn) -> Result<Value, SettingsFaceError>;
+    pub async fn read_user(&self, request: ReadUser, cancelled: CancelledFn) -> Result<SettingsSnapshot<Value>, SettingsFaceError>;
+    pub async fn replace_user(&self, request: ReplaceUser, cancelled: CancelledFn) -> Result<SettingsSnapshot<Value>, SettingsFaceError>;
+    pub async fn agent_read(&self, request: ReadUser, cancelled: CancelledFn) -> Result<AgentDocument, SettingsFaceError>;
+    pub async fn agent_set(&self, request: AgentSet, cancelled: CancelledFn) -> Result<AgentDocument, SettingsFaceError>;
+    pub fn declared_sources(&self, request: DeclaredSources) -> Vec<DeclaredSource>;
+    pub async fn authorize_project(&self, request: AuthorizeProject, cancelled: CancelledFn) -> Result<usize, SettingsFaceError>;
+    pub fn authorized_projects(&self) -> Vec<ProjectAuthorized>;
 }
 ```
 
-- `declarations()` is the registry-wide listing behind `settings.sources` (§4.3): every
-  registered declared source in name order, never a Rust source. Unlike `declared_by`, it does
-  not filter to one registering fiber.
+- `declared_sources(DeclaredSources { instance: None })` is the registry-wide listing behind
+  `settings.sources` (§4.3): every registered declared source in name order, never a Rust source.
+  Passing `instance: Some(id)` filters to one registering row.
 - Both registrations are effects of the plugin owning `ctx`, withdrawn when it unloads, and are
-  checked under one registry state (§3.1). `register_declared` compiles the schema with
+  checked under one registry state (§3.1). `Settings::register` compiles the schema with
   `jsonschema`. The process owners register in their `apply`: Mcp (`mcp`, `mcp-projects`, `mcp-plugins`),
   SkillsCatalog (`skills`), PermissionRules (`permission`), CollaborationModelPolicy
   (`collaboration`) and the App Server's ExecutionSettings (`execution`). The App Server also
   registers `compaction` (`compaction.json`, user scope only): the default compaction window
   and per-model overrides whose selection order, soft cap and shaping floor belong to
   [ContextCompaction](../plugins/ContextCompaction.md#511-the-persisted-window-2235-pr-1b) (#2235 PR 1b). Readers in other plugins
-  only read; `read::<D>`/`update::<D>` of a type that is not the registered one for its name is
-  `UnknownSource`. The `settings` service's `register` calls `register_declared` with the calling
-  row's context.
+  only read; `read_typed::<D>`/`replace_typed::<D>` of a type that is not the registered one for its name is
+  `UnknownSource`.
 - `execution` is user scope only: it declares no project file, so a project-scope read or write is
   refused. It holds two booleans, `sandbox` and `network`, both defaulting to `false`, and its
   revisions are the ordinary CAS ones. The TUI's `Process isolation` control and any local management client use
   `settings.read`/`settings.update`; the owner's reader reaches the document through the
-  `ExecutionSettingsHost` port, which is an in-process read contract and not a management method
+  `executionSettings` read, which is an in-process read contract and not a management method
   ([ADR 011](../../adr/011-execution-settings.md) D1). The visible choices map to these existing
   booleans as defined by [process isolation](../host-platform-isolation.md#process-isolation);
   Permission presets and tool lists do not write this source.
@@ -396,9 +407,8 @@ impl SettingsService {
   `None` for every other variant, `Document` included, whose text is arbitrary. The
   client path maps `Document` and `DocumentShape` to invalid params. A persisted document
   that breaks the schema stays `Invalid` (`invalid_document` / `settings_failed`).
-- The `settings` service is a `HostDispatch` under `host_key("settings")`, and assembly registers
-  `settings` in the `ServiceCatalog`, as `pluginFiles` is done today. Replies use
-  the envelope of `sessions`: `{ok: true, value}` or `{ok: false, error: {code, message}}`.
+- The `settings` service is a `#[rutis::service(name = "settings")]` data face, registered as
+  shared in the `ServiceCatalog`. Failures throw `SettingsFaceErrorThrown` (`{code, message, data}`).
 - The `ManagementMethods` for `settings` come from `SettingsMethods`, a process part that depends
   on Settings (module `settings_methods`), the way PermissionRules owns `permission`. Settings
   itself cannot own a namespace: Rpc reaches Settings through Agents, Rpc may not reach a
@@ -407,21 +417,21 @@ impl SettingsService {
   owner of `settings`.
 ## 5. Flows
 
-### 5.1 Owner reads and updates
+### 5.1 Owner reads and changes
 
 ```
- TS owner                 settings (HostDispatch)      SettingsService            storage
-   | read {web, "user"} ---->| decode request           |                          |
-   |                         | read_declared ---------->| file / user/web row ---->|
-   |                         |                          | defaults, schema check   |
-   |<-- {revision r1, document} -------------------------|                          |
-   | update {web, "user", r1, doc'} ->| update_declared(Owner)                       |
-   |                         |                          | defaults, schema         |
-   |                         |                          | user-only diff vs current|
-   |                         |                          |   differs: user_only_field
-   |                         |                          | CAS r1 ------------------>| replace
-   |                         |                          | emit settings.changed {web, "user", r2}
-   |<-- {revision r2, document} -------------------------|                          |
+ TS owner                     settings (#[rutis::service])   SettingsEngine             storage
+   | read {id, "user"} -------->| decode request              |                          |
+   |                            | declared_of + read_source ->| file / user/web row ---->|
+   |                            |                             | defaults, schema check   |
+   |<-- document ---------------------------------------------|                          |
+   | change {id, "user"}, fn -->| declared_of + change loop ->| read -> fn(cur) -> next  |
+   |                            |                             | defaults, schema         |
+   |                            |                             | user-only diff vs current|
+   |                            |                             |   differs: user_only     |
+   |                            |                             | CAS --------------------->| replace
+   |                            |                             | emit settings.changed {web, "user", r2}
+   |<-- document ---------------------------------------------|                          |
 ```
 
 The user-only diff is checked under the same lease (or native transaction) as CAS, against the
@@ -432,23 +442,23 @@ document it replaces.
 ```
  Client            Rpc              Settings (managementMethods)
    | settings.read {web, "user"} ---->| {r2, doc}
-   | settings.update {web, "user", r2, doc with searchService} -> update_declared(Client)
+   | settings.update {web, "user", r2, doc with searchService} -> replace_user
    |<-- {r3, doc}                     | emit settings.changed {web, "user", r3}
  TS owner (its tool asks to change searchService)
-   | update {web, "user", r3, doc with another searchService} -> user_only_field, nothing written
+   | change {id, "user"}, fn -------->| user_only, nothing written
 ```
 
 ### 5.3 Registration
 
 ```
- owner row apply                  settings (HostDispatch)      SettingsService
-   | register(declaration) ------->| caller = calling row       |
-   |                               | register_declared -------->| parse (unknown fields rejected)
-   |                               |                            | check name, files, pointers
-   |                               |                            | compile schema; {} with defaults valid
-   |                               |                            | name or file registered? refuse
-   |                               |                            | record; withdrawal = caller's unload
-   |<-- resolved (or rejected: the row's apply fails) ----------|
+ owner row apply                  settings (#[rutis::service])  SettingsEngine
+   | register(declaration) ------->| caller = calling row        |
+   |                               | register_declared_checked ->| parse (unknown fields rejected)
+   |                               |                             | check name, files, pointers
+   |                               |                             | compile schema; {} with defaults valid
+   |                               |                             | name or file registered? refuse
+   |                               |                             | record; withdrawal = caller's unload
+   |<-- SourceId {instance, source} (or rejected: apply fails) --|
  owner row unloads -> its sources are withdrawn; their documents stay in the home
 ```
 
@@ -459,16 +469,18 @@ a source needs it.
 
 | Code (service / wire) | When | Retry |
 | --- | --- | --- |
+| `invalid` | `SourceId` does not belong to the registering row | No |
 | `unknown_source` / `settings_unknown_source` | No source of that name is registered, or (on these paths) it is a Rust source | After its owner registers it |
 | `invalid_scope` / invalid params | Project scope for a source without `projectFile`, or a root not authorized | After authorizing the project |
 | `invalid_document` / invalid params | Schema violation or a non-object document | No; nothing written |
 | `invalid_document` / `settings_failed` | The persisted file or row is invalid (on read) | After the user repairs it |
-| `user_only_field` | An owner write changes a user-only field | No; the user changes it through the client |
-| `conflict` / `settings_conflict` | Stale `expectedRevision` | Read and retry |
+| `user_only` | An owner write changes a user-only field | No; the user changes it through the client |
+| `rejected` | An owner's `change` callback refused the change, or an agent wrote a `writeOnly` member | No |
+| `conflict` / `settings_conflict` | Stale `expectedRevision` on `replace_user` | Read and retry |
 | `unsynced` / `settings_unsynced` | The new content is in place and announced, but could not be synced | Read before retrying |
-| `failed` / `settings_failed` | Storage, persistence or worker failure | Read before retrying |
+| `storage` / `settings_failed` | Storage, persistence or worker failure | Read before retrying |
 | `closed` / reloading | Settings is unloading | Yes |
-| `cancelled` | Call dropped or cancelled | Caller's choice |
+| `cancelled` | Call cancelled | Caller's choice |
 
 ## 7. Security
 
@@ -528,7 +540,7 @@ F2 left open whether to fold its methods into `settings.read/update`. They stay:
 | §4 rule 5 (batches) | No Timeline writes |
 | §4 rule 6 (context) | Nothing enters model context. A tool's view of settings is its owner's business |
 | §4 rule 7 (public interfaces only) | Owners use the `settings` service; clients use management methods, and read the declarations through `settings.sources`, never from a plugin package |
-| §4 rule 8 (infrastructure unchanged) | No change to Timeline, Dispatcher, event envelope, rutis, loader, Agent assembly or Session facade. Existing `HostDispatch`, `ServiceCatalog`, `managementMethods` and rutis events are used as they are |
+| §4 rule 8 (infrastructure unchanged) | No change to Timeline, Dispatcher, event envelope, rutis, loader, Agent assembly or Session facade. Existing `#[rutis::service]`, `ServiceCatalog`, `managementMethods` and rutis events are used as they are |
 | §4 rule 9 (only needed facts in Timeline) | No event is added; settings are not Timeline facts |
 | ADR 002 D1 (scope) | Settings is a process plugin; the sources outlive Sessions |
 | ADR 002 D2 (no wiring modules) | No new plugin. The service and methods live in Settings, the owner of the data |
@@ -565,11 +577,12 @@ App Server flow tests (`crates/dim-app-server/tests/settings_flow.rs` and a Type
 through C4's path):
 
 1. A TypeScript test package registers source `example` (user file, project file, schema with a
-   `default`, one user-only pointer). Its first `read` returns the default document with revision
-   `missing`. An `update` with that revision stores the document and returns a new revision. A
-   stale revision fails with `conflict`. A schema violation fails and writes nothing.
-2. A client `settings.update` changes the user-only field. The owner's next `update` that changes
-   it fails with `user_only_field`; one that keeps it succeeds.
+   `default`, one user-only pointer) and receives its `SourceId`. Its first `read` returns the
+   default document; `readUser` returns revision `missing`. An owner `change` stores the document
+   and advances the revision; `replaceUser` with a stale revision fails with `conflict`. A schema
+   violation fails and writes nothing.
+2. A client `settings.update` changes the user-only field. The owner's next `change` that modifies
+   it fails with `user_only`; one that keeps it succeeds.
 3. A Rust listener on `settings_changes("example")` receives `{source, scope, revision}` after
    each successful write on both paths, and none after a rejected one. The payload serializes to
    the §4.4 JSON shape.
@@ -613,11 +626,13 @@ Corrections made against the code (reflected in §4.3 and §4.5):
   can tell invalid params from a persisted failure; `reason()` reports the static message
   behind `Invalid` and `DocumentShape`, and `DocumentShape`'s `Display` stays byte for
   byte what `Document` printed.
-- The service reply envelope is the one of `sessions`.
+- Historically, S8b-1 used `sessions`'s `{ok, value}` reply envelope and a hand-written
+  `HostDispatch`; both have since been superseded by the `#[rutis::service(name = "settings")]`
+  data face and `SettingsFaceErrorThrown` (§4.2, §4.5).
 
-Acceptance (§11) covered by Rust flow tests, with the owner calling the `settings` service through
-its `HostDispatch`: items 1–5 and 9 in `settings_flow.rs`, and items 7–8 in
-`transport_flow/settings_methods.rs` on its paired-device and Web entry connections.
+Acceptance (§11) covered by Rust flow tests, originally written against S8b-1's `HostDispatch` and
+now exercised through the `settings` data face: items 1–5 and 9 in `settings_flow.rs`, and items
+7–8 in `transport_flow/settings_methods.rs` on its paired-device and Web entry connections.
 
 **Part 2 (S8b-2).** Implemented on C4's path:
 

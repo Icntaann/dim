@@ -16,7 +16,7 @@ pub use approvals::ApprovalDestination;
 use crate::agents::{AgentHost, AgentIndex, AgentProfile, SessionRestored, UnloadedSessionDeleted};
 use crate::collaboration_model_policy::ModelPolicy;
 use crate::protocol::SessionOrigin;
-use crate::settings::{SettingsScope, SettingsService};
+use crate::settings::{Settings, SettingsScope};
 use dim_agent_capabilities::{
     context_block,
     host::{
@@ -273,6 +273,11 @@ impl Plugin for CollaborationDirectoryPlugin {
     }
 }
 
+/// A parked report write: the leader Session it names and the release that
+/// lets the write run. Feature `testing` only.
+#[cfg(feature = "testing")]
+pub(crate) type HeldAdoptWrite = (String, tokio::sync::oneshot::Sender<()>);
+
 /// Member management over stable records. Calls no Session capability and
 /// writes no Timeline; observes Sessions only via `closed()` and Agents'
 /// [`SessionRestored`] and [`UnloadedSessionDeleted`].
@@ -288,11 +293,13 @@ pub struct Collaboration {
     sessions: Arc<dyn HostDispatch>,
     directory: Arc<CollaborationDirectory>,
     /// The subagent model policy's source; local execution only.
-    settings: Option<Arc<SettingsService>>,
+    settings: Option<Arc<Settings>>,
     tasks: TaskTracker,
     #[cfg(feature = "testing")]
     approval_forward_hold:
         Mutex<Option<tokio::sync::oneshot::Sender<approvals::HeldApprovalForward>>>,
+    #[cfg(feature = "testing")]
+    adopt_write_hold: Mutex<Option<tokio::sync::oneshot::Sender<HeldAdoptWrite>>>,
     stop: CancellationToken,
 }
 struct Peer {
@@ -328,6 +335,15 @@ impl Collaboration {
         self.directory
             .defer_stops
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Pauses the next report adoption after it saw its line open and before
+    /// it writes the report input. The receiver names the leader Session and
+    /// supplies the sender that releases the write. Feature `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn hold_next_adopt_write(&self) -> tokio::sync::oneshot::Receiver<HeldAdoptWrite> {
+        let (hold, reached) = tokio::sync::oneshot::channel();
+        *self.adopt_write_hold.lock().unwrap() = Some(hold);
+        reached
     }
     #[cfg(feature = "testing")]
     pub fn recorded_stops(&self) -> Vec<String> {
@@ -544,11 +560,14 @@ impl Collaboration {
         let policy = match &self.settings {
             _ if startup => ModelPolicy::Inherit {},
             Some(settings) => {
-                settings
-                    .read::<ModelPolicy>(SettingsScope::User, &self.stop)
-                    .await
-                    .map_err(|error| member_create_failed(error.to_string()))?
-                    .document
+                crate::settings::read_typed::<ModelPolicy>(
+                    settings,
+                    SettingsScope::User,
+                    &self.stop,
+                )
+                .await
+                .map_err(|error| member_create_failed(error.to_string()))?
+                .document
             }
             None => ModelPolicy::Agent {},
         };
@@ -1005,7 +1024,7 @@ impl Collaboration {
 /// with it, and the Session and branch parts it registers.
 pub(crate) struct CollaborationPlugin {
     /// The subagent model policy's source; local execution only, as Agents.
-    settings: Option<Key<SettingsService>>,
+    settings: Option<Key<Settings>>,
     index: Key<AgentIndex>,
     sessions: Key<dyn HostDispatch>,
     directory: Key<CollaborationDirectory>,
@@ -1015,7 +1034,7 @@ impl CollaborationPlugin {
     pub fn new(names: &Names<'_>, local_execution: bool) -> rutis::Result<Self> {
         Ok(Self {
             settings: local_execution
-                .then(|| names.key::<SettingsService>())
+                .then(|| names.key::<Settings>())
                 .transpose()?,
             index: names.key()?,
             sessions: host_key("sessions"),
@@ -1056,6 +1075,8 @@ impl DynPlugin for CollaborationPlugin {
                 tasks: TaskTracker::new(),
                 #[cfg(feature = "testing")]
                 approval_forward_hold: Mutex::default(),
+                #[cfg(feature = "testing")]
+                adopt_write_hold: Mutex::default(),
                 stop: CancellationToken::new(),
             });
             let owner = service.clone();
@@ -2967,6 +2988,15 @@ impl CollaborationSession {
             mode: Some(InputMode::Steer),
             ..Default::default()
         };
+        #[cfg(feature = "testing")]
+        {
+            let hold = self.collaboration.adopt_write_hold.lock().unwrap().take();
+            if let Some(hold) = hold {
+                let (release, released) = tokio::sync::oneshot::channel();
+                let _ = hold.send((self.session_id.clone(), release));
+                let _ = released.await;
+            }
+        }
         let written = self
             .scope
             .line_call(LineCall::new(
@@ -2978,11 +3008,11 @@ impl CollaborationSession {
             .await;
         match written {
             Ok(_) => Ok(()),
-            Err(
-                RouteError::NoLine { .. }
-                | RouteError::LineEnded { .. }
-                | RouteError::SessionClosing(_),
-            ) if closing => Ok(()),
+            // The Session close can start after the line check above, and then
+            // the write is refused. That is the close's answer, not a handler
+            // failure: the report is dropped with the rest of the close.
+            Err(RouteError::SessionClosing(_)) => Ok(()),
+            Err(RouteError::NoLine { .. } | RouteError::LineEnded { .. }) if closing => Ok(()),
             Err(RouteError::Owner { .. }) if closing => Ok(()),
             Err(error) => Err(AgentError::from(error)),
         }

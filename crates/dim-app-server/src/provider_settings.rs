@@ -6,9 +6,11 @@
 //! here. It holds no Provider record: a record's own `headers` stay the
 //! record's, and a User-Agent there still wins for that Provider alone.
 use crate::settings::{
-    Settings, SettingsChanged, SettingsScope, SourceDeclaration, settings_changes,
+    ReadSettings, Settings, SettingsChanged, SettingsScope, SourceDeclaration, SourceId,
+    settings_changes,
 };
 use dim_agent_aimux::ModelIdentity;
+use dim_agent_capabilities::host::cancelled_on;
 use dim_agent_runtime::Names;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
@@ -86,8 +88,8 @@ impl DynPlugin for ProviderSettingsPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let identity = self.identity.clone();
-            settings.register(ctx, source_declaration())?;
-            if let Err(error) = apply(&settings, &identity, &self.order).await {
+            let source = settings.register(ctx, source_declaration())?;
+            if let Err(error) = apply(&settings, &source, &identity, &self.order).await {
                 return Err(rutis::Error::from(ErrorKind::PluginFailed(error)));
             }
             if let Err(error) = ctx.effect(|| {
@@ -107,10 +109,11 @@ impl DynPlugin for ProviderSettingsPlugin {
                 .name(settings_changes(SOURCE))
                 .on(move |_, _| {
                     let settings = settings.clone();
+                    let source = source.clone();
                     let identity = identity.clone();
                     let order = order.clone();
                     async move {
-                        if let Err(error) = apply(&settings, &identity, &order).await {
+                        if let Err(error) = apply(&settings, &source, &identity, &order).await {
                             tracing::warn!(%error, "the model request User-Agent was not updated");
                         }
                         Ok(None)
@@ -128,13 +131,22 @@ impl DynPlugin for ProviderSettingsPlugin {
 /// reading the source propagates the error, as the model-log source's does.
 async fn apply(
     settings: &Settings,
+    source: &SourceId,
     identity: &ModelIdentity,
     order: &Mutex<()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _order = order.lock().await;
     let cancel = CancellationToken::new();
-    let snapshot = settings.read(SOURCE, SettingsScope::User, &cancel).await?;
-    let document: Document = serde_json::from_value(snapshot.document)?;
+    let value = settings
+        .read(
+            ReadSettings {
+                source: source.clone(),
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&cancel),
+        )
+        .await?;
+    let document: Document = serde_json::from_value(value)?;
     identity.set_configured(document.user_agent);
     Ok(())
 }

@@ -62,7 +62,7 @@ StorageMethods serves `storage.report` through the native binding of the same SQ
 MCP owns its configuration types in `mcp/config.rs`; the Skills owner supplies
 the existing `SkillSettingsHost`. App Server's SkillsCatalog mounts the reusable catalog
 and publishes both catalog and management interfaces in one plugin, with the
-host's `HostPlatform`/`SettingsService` dependencies and the catalog's original effects;
+host's `HostPlatform`/`Settings` dependencies and the catalog's original effects;
 the Skill settings adapter stays private to that owner. The capabilities crate does not depend on
 App Server's wire protocol. Management request and response DTOs belong to their
 business owners; `protocol` retains the envelope and built-in Session contracts.

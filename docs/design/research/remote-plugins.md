@@ -311,8 +311,8 @@ B/C 里“资源节点”不是“远程插件”的自由市场：每个节点�
 | 依赖类别 | 例子 | 放哪 | 原因 |
 | --- | --- | --- | --- |
 | Session/branch 服务 | `sessionConfig`、`sessionIdentity`、`sessionLifecycle`、`timeline`、`dispatcher`、`toolRegistry`、`sessionMethods`、`timelineTree` | 跟实例一起搬 | 由实例的 SessionScope/BranchScope 提供，只能在实例所在内核解析 |
-| 宿主资源 | `hostPlatform`、`fileStorage`、`toolchainSourceHost`、`executionSettingsHost` | 节点本地 | 文件、进程、沙箱、本机配置就在节点；而且都是 Rust-only |
-| 其他 Rust-only 进程服务 | `sqliteStorage`、`sessionStore`、`loader`、`settingsService`、`skillsCatalog`、`mcpService`、`uiHost`、`uiExtensions`、`modelHost` | 节点本地，或改写成数据接口 | 跨链只认 `host_key` 上的 dispatcher；不改写就必须在节点挂 |
+| 宿主资源 | `hostPlatform`、`fileStorage`、`toolchainSourceHost`、`executionSettings` | 节点本地 | 文件、进程、沙箱、本机配置就在节点；而且都是 Rust-only |
+| 其他 Rust-only 进程服务 | `sqliteStorage`、`sessionStore`、`loader`、`skillsCatalog`、`mcpService`、`uiHost`、`uiExtensions`、`modelHost` | 节点本地，或改写成数据接口 | 跨链只认 `host_key` 上的 dispatcher；不改写就必须在节点挂 |
 | 可跨的进程服务 | `sessions`、`settings`、`pluginFiles`、`sessionMetadata`、`managementMethods`、`auxiliaryModel` | 可留在控制节点，按调用取 | 进程作用域 + dispatcher |
 
 闭包会级联。以 WorkspaceTools 为例：它注入 `HostPlatform`（进程，Rust-only）和 `MentionIndex`（进程，由 WorkspaceToolsOwner 提供）；WorkspaceToolsOwner 又注入 `PartRegistry`；再往下是工具、模型、设置。所以“在节点上跑一个 Session”实际接近“在节点上跑一个 Dim daemon”，不是一个最小插件宿主。节点要挂什么，由闭包决定，不由偏好决定。
@@ -356,15 +356,15 @@ leaf 是 rutis 里对端的一种角色，不是实例：
 | --- | --- | --- |
 | 已经是 leaf | WorkflowSession | 本来就是 TypeScript，`workflowRuns` 是 `call: async` 数据面；把 runtime 连接换成远程即可 |
 | 纯逻辑 leaf（今天） | Questions | inject 可借，只用 dispatched 方法，且不提供宿主按类型查的服务；移植到 TS/Python 或 Rust leaf host |
-| 用了 skipped/私有 API，需数据面 | Goal（`Changes` 捕获、`TimelineTree::line`）、Recall（`get`、`branch.sequence/query`）、BranchTool（`get`、`branch.service::<BranchLine>()`）、TreeTimeline（私有 tree）、SessionBroadcast（内部状态）、SessionBroadcastEnd（`SessionIdentity.unloading` 是 `#[serde(skip)]`） | 先给 `tree.info`/`tree.query`、`branchLine`、Goal 的 change 写入、SessionBroadcastEnd 的 idle release 补数据面，或把这些部件留在宿主；GoalBranch 的 `settingsService` 换现有的 `settings` |
+| 用了 skipped/私有 API，需数据面 | Goal（`Changes` 捕获、`TimelineTree::line`）、Recall（`get`、`branch.sequence/query`）、BranchTool（`get`、`branch.service::<BranchLine>()`）、TreeTimeline（私有 tree）、SessionBroadcast（内部状态）、SessionBroadcastEnd（`SessionIdentity.unloading` 是 `#[serde(skip)]`） | 先给 `tree.info`/`tree.query`、`branchLine`、Goal 的 change 写入、SessionBroadcastEnd 的 idle release 补数据面，或把这些部件留在宿主；GoalBranch 已改用 `settings` 数据面 |
 | 提供类型服务，需操作面 | Wait（`wait` 返回 `WaitResult`、收 `CancellationToken`）、BranchLine（`branchLine`）、InputQueue（`inputQueue`）、InputMethods（`submitChecks`）、PrepareModelHost（`prepareModelHost`） | 宿主用 `branch.service::<T>()` 或 `Key<T>` 查；先加操作面/数据面，或改由宿主自己跑 |
-| 换现有数据面后可 leaf | SessionTitle（`settingsService` → `settings`，`sessionStore` → `sessionMetadata`，`auxiliaryModelHost` → `auxiliaryModel`）、SchedulerSession（`scheduleJobs`、`loops`）、Attachments（`sessionFilesHost`，目标名 `sessionFiles`）、PromptSuggestion（`modelHost`、`providerConnectionResolver`、`promptSuggestionSettingsHost`） | 把 Rust 类型键的注入换成已有数据面的名字；没有对应数据面的先加 |
+| 换现有数据面后可 leaf | SessionTitle（`sessionStore` → `sessionMetadata`，`auxiliaryModelHost` → `auxiliaryModel`；设置读取已用 `settings`）、SchedulerSession（`scheduleJobs`、`loops`）、Attachments（`sessionFilesHost`，目标名 `sessionFiles`）、PromptSuggestion（`modelHost`、`providerConnectionResolver`、`promptSuggestionSettings`） | 把 Rust 类型键的注入换成已有数据面的名字；没有对应数据面的先加 |
 | 资源 leaf | HostPlatform、FileStorage、SqliteStorage、WorkspaceTools、ShellSession、SkillsCatalog、Mcp、Modality、ExternalAgent、PluginManager、RuntimeManager | 在资源所在机器上跑，本地 I/O，对外提供数据服务；现有 Rust 实现放进 Rust leaf host 复用 |
 | 不是 leaf | SessionScope、BranchScope、mounter、SessionLoader、Rpc、Transport、ServerControl、Connection | 它们定义实例和入口，是 leaf 被挂载、被服务的一方 |
 
 之前把“不能借”说成“不能 leaf”是错的：宿主资源能 leaf，只是不能把现有的对象接口借过去。资源 leaf 的代价是它自己实现本地执行（TS/Python 重写，或 Rust leaf host 复用 `HostPlatform`），宿主侧的使用者改成调用它提供的数据服务。
 
-SessionTitle 不在第一档：它的根部件注入 `SettingsService` 和 `PartRegistry`，Session 部件注入 `SettingsService`、`SessionStore`、`AuxiliaryModelHost`（`crates/dim-session-title/src/lib.rs:79`、`:134`–`:143`）。这四个服务要的操作都已有数据面：`SettingsService` 的 `read_declared`/`register_declared` 是 `settings.read`/`settings.register`，`SessionStore` 的 `metadata`/`set_title` 是 `sessionMetadata.read`/`sessionMetadata.setTitle`，`AuxiliaryModelHost::complete` 是 `auxiliaryModel.complete`（`crates/dim-session-title/src/lib.rs:286`、`:297`、`:368`、`:441`–`:450`）；`PartRegistry::register` 对应跨语言的 `partRegistry.registerDefinition`，其余注入 `sessions`、`sessionIdentity`、`sessionConfig`、`sessionLifecycle`、`sessionMethods` 本来就跨语言。所以它不需要新 dispatcher，只要把这些类型键的调用换成数据面的名字——和 GoalBranch 的 `settingsService` → `settings` 是同一个动作。
+SessionTitle 不在第一档：它的根部件注入 `Settings` 和 `PartRegistry`，Session 部件注入 `Settings`、`SessionStore`、`AuxiliaryModelHost`（`crates/dim-session-title/src/lib.rs`）。这四个服务要的操作都已有数据面：`Settings` 已统一为 `settings` 数据面（`settings.register`/`settings.read`），`SessionStore` 的 `metadata`/`set_title` 是 `sessionMetadata.read`/`sessionMetadata.setTitle`，`AuxiliaryModelHost::complete` 是 `auxiliaryModel.complete`；`PartRegistry::register` 对应跨语言的 `partRegistry.registerDefinition`，其余注入 `sessions`、`sessionIdentity`、`sessionConfig`、`sessionLifecycle`、`sessionMethods` 本来就跨语言。所以它不需要新 dispatcher，只要把剩余的类型键调用换成数据面的名字即可。
 
 上面这份注入清单对应 main `842ceb5f`。[#1305](https://github.com/arcships/dim/pull/1305) 合并后 SessionTitle 不再注入 `sessions`，改用 `Key<TimelineTree>` 并调 `TimelineTree::read`；`timelineTree` 同样是跨语言的 session 数据面，所以换成它就是换名字，结论不变。
 
@@ -497,7 +497,7 @@ flowchart TB
 | 形状 | 例子 | 动作 |
 | --- | --- | --- |
 | 数据形 | `sessions`、`settings`、`timelineTree`、`timeline`、`toolRegistry`、`sessionMethods`、`sessionMetadata`、`auxiliaryModel`、`guideEntries`、`partRegistry`；`managementMethods` 也有 dispatcher | 直接代理，无工作 |
-| 数据内容、未标记 | `executionSettingsHost`、`toolchainSourceHost`、`sessionFilesHost`、`historyRenderer`、`selectableModelsHost` | 加 dispatcher；涉及 secret 的（provider/auth）先决定暴露面 |
+| 数据内容、未标记 | `executionSettings`、`toolchainSourceHost`、`sessionFilesHost`、`historyRenderer`、`selectableModelsHost` | 加 dispatcher；涉及 secret 的（provider/auth）先决定暴露面 |
 | 对象/句柄形 | `hostPlatform`、`fileStorage`、`sqliteStorage`、`timelineStore`、`toolHost`、`sessionLoader`、`mcpSession` | 拆成操作加句柄 id；实现留在所有者 |
 | 状态机/热路径 | `loopState`、`agentLoop`、`permission`、`approval`、`toolBinding`、`toolExecutor` | 不跨；需要时由所有者加数据面 |
 
@@ -518,12 +518,12 @@ flowchart TB
 | Questions | inject 可借，只用 dispatched 方法 | 移植 |
 | SessionBroadcastEnd | 只依赖 `sessionIdentity`，但在卸载 effect 读 `unloading`（`#[serde(skip)]`）区分 idle release 与业务关闭 | 先给 idle release/close 加数据面，再移植 |
 | SessionTitle | 三个 Rust 类型键，数据面已存在 | 换 `settings`、`sessionMetadata`、`auxiliaryModel`，再移植 |
-| Goal | `GoalSession` 捕获 `Changes`、调 `TimelineTree::line`（skip）；`GoalBranch` 要 `settingsService` | `GoalBranch` 换现有的 `settings`；给 change 写入、`tree.info`/`tree.query` 补数据面，或留宿主 |
+| Goal | `GoalSession` 捕获 `Changes`、调 `TimelineTree::line`（skip）；`GoalBranch` 已使用 `settings` 数据面 | 给 change 写入、`tree.info`/`tree.query` 补数据面，或留宿主 |
 | Recall、BranchTool | `TimelineTree::line`、`branch.sequence/query`、`branch.service::<BranchLine>()` | 补 `tree.info`/`tree.query` 和 `branchLine` 数据面，或留宿主 |
 | TreeTimeline、SessionBroadcast | 私有 tree / 内部状态 | 留宿主，或先设计数据面 |
 | Wait、BranchLine、InputQueue、InputMethods、PrepareModelHost | 提供 `wait`/`branchLine`/`inputQueue`/`submitChecks`/`prepareModelHost`；Wait 收 `CancellationToken`、返回 `WaitResult` | 先加操作面/数据面，或留宿主 |
 | SchedulerSession | `scheduleJobs`、`loops` | 换现有数据面的名字 |
-| PromptSuggestion | `modelHost`、`providerConnectionResolver`、`promptSuggestionSettingsHost` | 换 `auxiliaryModel`，其余加数据面或留宿主 |
+| PromptSuggestion | `modelHost`、`providerConnectionResolver`、`promptSuggestionSettings` | 换 `auxiliaryModel`，其余加数据面或留宿主 |
 | Attachments | `sessionFilesHost`（当前名） | 加数据面；目标名 `sessionFiles` |
 | Web | `managedProviders` | 加数据面，或留在宿主 |
 | Skills、Hooks、ShellInput/ShellSession、WorkspaceTools、Mcp、Modality | 本机 FS/进程 | 资源 leaf |
@@ -590,7 +590,7 @@ flowchart TB
 
 | 类型 | 名字 | 改法 |
 | --- | --- | --- |
-| 数据内容、未标记 | `executionSettingsHost`、`toolchainSourceHost`、`sessionFilesHost`、`historyRenderer`、`selectableModelsHost`、`auxiliaryModelHost`、`promptSuggestionSettingsHost`、`worktreeAssociations`、`listenAddresses`、`sessionClientsHost`、`hooksService`、`mcpService`、`skillsCatalog`、`uiExtensions`、`loader`、`agentIndex`、`collaborationDirectory`、`credentialVariablesHost`、`reservedMethods`、`agentConfig`、`collaborationConfig`、`skillsConfig`、`initialPromptConfiguration`、`promptRegistry`、`toolSourcesView`、`faultReporter`、`branchOpening`、`configurationPublisher`、`configureControl`、`fileReads` | 定义 serde 类型加 `#[rutis::service]`，catalog 标 `data`。带回调的（`submitChecks`、`uiExtensions` 的部分方法）回调按引用跨，但不能在锁里同步调用 |
+| 数据内容、未标记 | `executionSettings`、`toolchainSourceHost`、`sessionFilesHost`、`historyRenderer`、`selectableModelsHost`、`auxiliaryModelHost`、`promptSuggestionSettings`、`worktreeAssociations`、`listenAddresses`、`sessionClientsHost`、`hooksService`、`mcpService`、`skillsCatalog`、`uiExtensions`、`loader`、`agentIndex`、`collaborationDirectory`、`credentialVariablesHost`、`reservedMethods`、`agentConfig`、`collaborationConfig`、`skillsConfig`、`initialPromptConfiguration`、`promptRegistry`、`toolSourcesView`、`faultReporter`、`branchOpening`、`configurationPublisher`、`configureControl`、`fileReads` | 定义 serde 类型加 `#[rutis::service]`，catalog 标 `data`。带回调的（`submitChecks`、`uiExtensions` 的部分方法）回调按引用跨，但不能在锁里同步调用 |
 | 操作服务 / 类型面 | `wait`、`branchLine`、`submitChecks`、`prepareModelHost` | 先设计操作面（`start`/`wait`/`result`）或留宿主；`wait` 收 `CancellationToken`、返回 `WaitResult`，不是 serde 数据 |
 | 对象→操作 | `hostPlatform`、`fileStorage`、`sqliteStorage`、`sessionStore`、`timelineStore`、`toolHost`、`sessionLoader`、`timelineFactory`、`mcpSession`、`collaborationSession`、`backgroundExec`、`approval`、`permission` | 发 id，拆成 `start`/`wait`/`kill`、`open`/`read`/`write`/`close`、`append`/`query`/`ack`、`decide`/`cancel`；实现留在所有者 |
 | 新接口直接按数据设计 | `execHost`、`fsHost`、`dbHost` | 资源 leaf 和远程 DB 不包旧对象，直接定义操作 |
@@ -649,7 +649,7 @@ flowchart TB
 ### 阶段 0b：远程 leaf
 
 - 把 Node/Python runtime row 的 `Launcher`（本机 pipe）换成 websocket 连接，或新增一条远程 runtime 行；同一个 Dim 插件在远端 leaf 里跑，它的 Session/branch 部件挂进宿主实例。
-- 先选 WorkflowSession（它已经是 TS leaf），或移植 Questions；不要选依赖 `HostPlatform` 或 `SettingsService` 的。
+- 先选 WorkflowSession（它已经是 TS leaf），或移植 Questions；不要选依赖 `HostPlatform` 的。
 - 这一步不需要 Rust leaf host；Rust 插件另说。
 
 ### 阶段 1：一次性 exec

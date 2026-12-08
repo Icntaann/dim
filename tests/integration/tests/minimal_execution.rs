@@ -7,7 +7,7 @@ use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::toolchain::ToolchainSourceHost;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
-    execution_settings::{ExecutionSettings, ExecutionSettingsHost},
+    execution_settings::{ExecutionSettings, Switches},
     file_storage::FileStoragePlugin,
     history::HistoryRenderer,
     host::*,
@@ -16,7 +16,7 @@ use dim_agent_capabilities::{
         OutputEncoding, ShellEdition, ShellSource, ShellStatus, resolve_shell, testing,
     },
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, NoCommandRules},
+    permission::PermissionRules,
     skill_settings::SkillSettingsHost,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
 };
@@ -157,7 +157,7 @@ async fn platform(extra: &[(&str, &str)]) -> HostFacts {
     env.retain(|(key, _)| key != "SHELL");
     env.push(("SHELL".into(), "/bin/bash".into()));
     let mut facts = HostFacts::from_process(resolve_shell(Ok(None), &env).await).unwrap();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches::default())));
     facts.env.extend(
         extra
             .iter()
@@ -221,7 +221,7 @@ impl Harness {
             .session_value(Arc::new(ContextModelHost(compacting.then(|| {
                 Arc::new(compaction_support::Window::default()) as Arc<dyn ResolveContextModel>
             }))))
-            .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))))
+            .session_value(Arc::new(PermissionRules::empty()))
             .session_value(Arc::new(CompactionStrategyHost(compacting.then(|| {
                 Arc::new(compaction_support::Window::default()) as Arc<dyn CompactionStrategy>
             }))))
@@ -239,8 +239,8 @@ impl Harness {
             root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(Arc::new(
                 MemorySkillSettings::default(),
             ))))?;
-            root.provide_as::<ExecutionSettingsHost>(Arc::new(ExecutionSettingsHost::fixed(
-                ExecutionSettings::default(),
+            root.provide_as::<ExecutionSettings>(Arc::new(ExecutionSettings::fixed(
+                Switches::default(),
             )))?;
             root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
             Ok(())
@@ -1307,7 +1307,7 @@ fn zsh_platform() -> Option<HostFacts> {
         output_encoding: OutputEncoding::Utf8,
     };
     let mut facts = HostFacts::from_process(ShellStatus::Available(runtime)).unwrap();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches::default())));
     Some(facts)
 }
 

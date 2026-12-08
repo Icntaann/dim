@@ -1192,32 +1192,9 @@ pub struct ModelHost(pub Arc<dyn ModelDriver>);
 /// takes it in ([service faces §1](../../../docs/design/service-faces.md#1-规则)):
 /// it completes when the caller cancels the call, and the result the call
 /// produces after observing it stands.
-pub type CancelledFn = Arc<
-    dyn Fn() -> rutis::host::BoxFuture<'static, std::result::Result<(), rutis::Error>>
-        + Send
-        + Sync,
->;
-
-/// Runs `call`, which observes `cancel`, until it returns or the caller's
-/// `cancelled` function completes: then `cancel` ends the call and the call's
-/// own result is the answer.
-pub async fn call_until_cancelled<'a, T, E, F>(
-    cancelled: CancelledFn,
-    cancel: CancellationToken,
-    call: F,
-) -> Result<T, E>
-where
-    F: Future<Output = Result<T, E>> + Send + 'a,
-{
-    tokio::pin!(call);
-    tokio::select! {
-        result = &mut call => result,
-        _ = cancelled() => {
-            cancel.cancel();
-            call.await
-        }
-    }
-}
+pub use dim_agent_runtime::{
+    CancelledFn, call_until_cancelled, cancelled_on, read_until_cancelled,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

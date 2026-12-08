@@ -373,8 +373,7 @@ impl Worker {
             let params = observation.window.params_with_display(
                 &id,
                 DEFAULT_BRANCH_ID,
-                self.client.offers("session.history.display.tail"),
-                self.client.offers("session.history.display.transcript"),
+                dim_client::window::DisplayMode::negotiate(|feature| self.client.offers(feature)),
             );
             let method = if self
                 .client

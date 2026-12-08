@@ -16,7 +16,7 @@ use dim_app_server::{
         config::McpServerSettings,
         server::{McpServerError, McpServerState},
     },
-    settings::{SettingsPlugin, SettingsScope, SettingsService},
+    settings::{Settings, SettingsPlugin, SettingsScope},
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -1745,9 +1745,14 @@ async fn node_stdio_sdk_discovery_call_cancel_and_process_cleanup() {
             Some(
                 fixture
                     .root
-                    .get::<SettingsService>()
+                    .get::<Settings>()
                     .unwrap()
-                    .authorize_project(workspace, &cancel)
+                    .authorize_project(
+                        dim_app_server::settings::AuthorizeProject {
+                            cwd: workspace.to_string_lossy().into_owned(),
+                        },
+                        dim_agent_capabilities::host::cancelled_on(&cancel),
+                    )
                     .await
                     .unwrap(),
             )

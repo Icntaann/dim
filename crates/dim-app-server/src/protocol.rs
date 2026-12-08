@@ -112,7 +112,7 @@ pub enum Call {
     Submit(Submit),
     InputLookup(InputLookup),
     History(History),
-    HistoryDisplay(History, bool, bool),
+    HistoryDisplay(History, DisplayOptions),
     HistoryDetail(HistoryDetail),
     Keys(Keys),
     Stop(Stop),
@@ -900,6 +900,13 @@ pub struct History {
     pub before: Option<u64>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DisplayOptions {
+    pub tail: bool,
+    pub transcript: bool,
+    pub entries: Option<u32>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HistoryDetail {
@@ -1131,7 +1138,19 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                     .map(params::<bool>)
                     .transpose()?
                     .unwrap_or(false);
-                Call::HistoryDisplay(params(value)?, tail, transcript)
+                let entries = value
+                    .as_object_mut()
+                    .and_then(|object| object.remove("entries"))
+                    .map(params::<u32>)
+                    .transpose()?;
+                Call::HistoryDisplay(
+                    params(value)?,
+                    DisplayOptions {
+                        tail,
+                        transcript,
+                        entries,
+                    },
+                )
             }
             "session.history.detail" => Call::HistoryDetail(params(raw_params)?),
             "session.keys" => Call::Keys(params(raw_params)?),

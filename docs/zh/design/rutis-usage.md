@@ -92,8 +92,8 @@ builder 在两个宿主里建出的两个 Agent 不会挂上彼此的部件。
   的插件放成进程行，并以 `partRegistry` 提供 `AgentBuilder::parts()`（`AgentBuilder::plugin_rows`）；最小宿主也这样
   做，用它自己的登记处。必需部件尚未有人登记时，实例的创建像等必需行一样等它。
   持有进程状态的功能从持有它的那一行登记部件：Mcp、Collaboration、Agents、SkillsCatalog，以及持有文件写协调器的
-  WorkspaceTools。ConfiguredModels 与 ConfiguredModel、PermissionRules 与 CommandRules 仍是两个插件：由 profile
-  选择哪个部件为 Session 绑定 `PrepareModelHost` 或 `CommandRules`，与进程行是否运行无关。最小宿主在启动时
+  WorkspaceTools。ConfiguredModels 与 ConfiguredModel、PermissionRules 的进程与 Session 部件仍是两个插件：由 profile
+  选择哪个部件为 Session 绑定 `PrepareModelHost` 或 `PermissionRules`，与进程行是否运行无关。最小宿主在启动时
   启动它的插件。
 - 工具、工具来源和提示词来源已经向 ToolRegistry 和 PromptRegistry 登记，Session 方法和管理方法的命名空间向 Session 的 `sessionMethods` 和进程的 `managementMethods` 登记，Rpc 每次调用时读取它们（R6，[#382](https://github.com/arcships/dim/issues/382)）。
 - `partRegistry` 可以跨语言调用：TypeScript 或 Python 插件是进程里的一行，用 `registerDefinition` 登记自己的部件（附录 B，[#403](https://github.com/arcships/dim/issues/403)）；声明了组的行会被 App Server 拒绝。

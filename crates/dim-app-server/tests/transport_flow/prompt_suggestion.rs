@@ -2343,3 +2343,62 @@ async fn a_switch_withdraws_a_running_suggestion_and_its_cached_turn() {
     );
     fixture.end().await;
 }
+
+/// Reloading `PromptSuggestionSettings` reloads `PromptSuggestion` inside an
+/// existing Session so subsequent reads use the replacement provider instead
+/// of a retired `SourceId`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarting_prompt_suggestion_settings_rebinds_existing_sessions() {
+    let fixture = serve_fixture(Reply::Text("run the tests".into())).await;
+    let (mut client, id) = create(&fixture, true).await;
+    configure(&mut client, json!({"enabled": true})).await;
+    submit(&mut client, &id, "add a test").await;
+    let first_turn = latest_turn(&mut client, &id).await;
+    assert_eq!(
+        suggest(&mut client, &id, &first_turn).await,
+        json!({"accepted": true})
+    );
+    let offer = suggestion_notice(&mut client, "offer").await;
+    assert_eq!(offer["params"]["data"]["text"], "run the tests");
+
+    let loader = fixture
+        .server
+        .service::<rutis_loader::Loader>()
+        .expect("Loader process service");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        loader.restart("PromptSuggestionSettings"),
+    )
+    .await
+    .expect("restarting PromptSuggestionSettings completes")
+    .expect("PromptSuggestionSettings reloads cleanly");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = client
+            .rpc(
+                "session.suggestion.request",
+                json!({"sessionId": id, "turnId": first_turn}),
+            )
+            .await;
+        if reply["result"] == json!({"accepted": false, "reason": "not_latest_turn"}) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "PromptSuggestion did not finish reloading inside the existing Session: {reply}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    submit(&mut client, &id, "verify after reload").await;
+    let second_turn = latest_turn(&mut client, &id).await;
+    assert_eq!(
+        suggest(&mut client, &id, &second_turn).await,
+        json!({"accepted": true}),
+        "the existing Session must read from the replacement PromptSuggestionSettings provider"
+    );
+    let offer = suggestion_notice(&mut client, "offer").await;
+    assert_eq!(offer["params"]["data"]["text"], "run the tests");
+    fixture.end().await;
+}
