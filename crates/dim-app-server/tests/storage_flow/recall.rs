@@ -544,4 +544,84 @@ async fn recall_prefers_a_short_safe_word_over_a_longer_unsafe_unicode_word() {
     })
     .await
     .expect("short safe word wins over a longer unsafe word");
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recall_prefers_a_short_safe_word_over_a_longer_case_bearing_word() {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let database = Database::new();
+        let db = SqliteStorage::open(database.0.clone()).unwrap();
+        let store = SqliteTimelineStore::new(db.clone());
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::mock_model_hosts_with_model(
+            &mut builder,
+            HistoryRenderer::default(),
+            Arc::new(EchoModel),
+        );
+        defaults::tool_host(&mut builder, Arc::new(Collect));
+        defaults::install(&mut builder);
+        recall::install(&mut builder);
+        builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+        let agent = MinimalHost::start(&builder).await.unwrap();
+        let session = agent
+            .create_session(
+                SessionConfig {
+                    tools: None,
+                    ..SessionConfig::default()
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        session
+            .submit("tool:collect {\"tag\":\"abc\"}".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        store.record_query_statistics();
+        session
+            .submit(
+                "tool:recall {\"about\":\"abc überraschung\"}".into(),
+                InputMode::Queue,
+                "main",
+            )
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let statistics = store.take_query_statistics();
+        let uses_index = statistics.iter().any(|statement| {
+            statement.plan.iter().any(|line| {
+                line.contains("timeline_text_fts") && line.contains("VIRTUAL TABLE INDEX")
+            })
+        });
+        assert!(
+            uses_index,
+            "the short safe word must narrow through the index: {statistics:?}"
+        );
+        let history = chain_events(&session, "main", ..).await.unwrap();
+        let at = history
+            .iter()
+            .rposition(|event| matches!(event.kind, EventKind::ToolResult(_)))
+            .unwrap();
+        let EventKind::ToolResult(data) = &history[at].kind else {
+            unreachable!()
+        };
+        let actual = &data.results.last().unwrap().result;
+        let calling = history[..at]
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::TurnStart(data) => Some(data.turn_id.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        let arguments = json!({"about":"abc überraschung"});
+        let expected = Narrative::new(&history[..at]).answer(calling, arguments.as_object().unwrap());
+        assert_eq!(actual.content, expected.content, "{arguments}");
+        agent.close().await.unwrap();
+        store.close().await.unwrap();
+        db.close().await.unwrap();
+    })
+    .await
+    .expect("short safe word wins over a longer case-bearing word");
+}
 }
