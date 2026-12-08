@@ -61,7 +61,7 @@ fn response_output(payload: &str, needle: &str) -> ProviderResponseOutput {
     }
 }
 
-fn request(messages: Vec<Message>, large: bool) -> Arc<ModelRequest> {
+pub(super) fn request(messages: Vec<Message>, large: bool) -> Arc<ModelRequest> {
     let mut request = ModelRequest::new("mock", "test", messages);
     if large {
         request.tools = Some(Arc::new(vec![tool("probe", "t".repeat(3000))]));
@@ -71,7 +71,7 @@ fn request(messages: Vec<Message>, large: bool) -> Arc<ModelRequest> {
     Arc::new(request)
 }
 
-fn prepare(sequence: u64, request: Arc<ModelRequest>) -> StoredEvent {
+pub(super) fn prepare(sequence: u64, request: Arc<ModelRequest>) -> StoredEvent {
     record(
         sequence,
         EventKind::ContextPrepare(ContextPrepareData {
@@ -87,7 +87,7 @@ fn prepare(sequence: u64, request: Arc<ModelRequest>) -> StoredEvent {
     )
 }
 
-fn call(sequence: u64, request: Arc<ModelRequest>) -> StoredEvent {
+pub(super) fn call(sequence: u64, request: Arc<ModelRequest>) -> StoredEvent {
     record(
         sequence,
         EventKind::ModelCall(ModelCallData {
@@ -932,4 +932,53 @@ async fn damaged_compressed_rows_are_refused_and_nothing_is_reclaimed() {
         store.close().await.unwrap();
         db.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn content_past_the_decoded_limit_stays_text_and_reads_back() {
+    const LIMIT: usize = 16 << 20;
+    let pad = LIMIT - node_body_len("");
+    assert_eq!(node_body_len(&"a".repeat(pad)), LIMIT);
+    assert_eq!(node_body_len(&"a".repeat(pad + 1)), LIMIT + 1);
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    for (session, size, encoding) in [("at-limit", pad, 1), ("past-limit", pad + 1, 0)] {
+        store
+            .create_session(session, &SessionConfig::default())
+            .await
+            .unwrap();
+        let record = prepare(
+            1,
+            request(vec![Message::text(Role::User, "a".repeat(size))], false),
+        );
+        append(&store, key(session, "main"), vec![record.clone()])
+            .await
+            .unwrap();
+        let reread = store_records(store.as_ref(), &key(session, "main"), 1..=1)
+            .await
+            .unwrap();
+        assert_eq!(reread.len(), 1);
+        assert_eq!(reread[0].event, record.event);
+        let (stored, typeof_body, bytes): (i64, String, i64) = {
+            let connection = Connection::open(&database.0).unwrap();
+            connection
+                .query_row(
+                    "SELECT encoding, typeof(body), length(CAST(body AS BLOB)) \
+                     FROM timeline_content WHERE session_id=?1 AND kind='node'",
+                    [session],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(stored, encoding, "{session}: encoding");
+        assert_eq!(typeof_body, if encoding == 1 { "blob" } else { "text" });
+        if encoding == 1 {
+            assert!(bytes < LIMIT as i64, "{session}: compressed size {bytes}");
+        } else {
+            assert_eq!(bytes, (LIMIT + 1) as i64, "{session}: stored text size");
+        }
+    }
+    store.close().await.unwrap();
+    db.close().await.unwrap();
 }

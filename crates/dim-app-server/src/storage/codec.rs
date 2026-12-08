@@ -455,7 +455,9 @@ pub(super) fn store_content<'a>(kind: &str, body: &'a str) -> Result<StoredConte
     } else {
         "{}".into()
     });
-    let compressed = if body.len() > CONTENT_COMPRESSION_THRESHOLD {
+    let compressed = if body.len() > CONTENT_COMPRESSION_THRESHOLD
+        && body.len() <= CONTENT_DECODED_LIMIT
+    {
         Some(zstd::stream::encode_all(std::io::Cursor::new(body.as_bytes()), 3).map_err(error)?)
     } else {
         None
