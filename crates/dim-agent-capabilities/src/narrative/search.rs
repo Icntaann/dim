@@ -607,6 +607,7 @@ fn text_candidates(words: &[String]) -> Option<QueryFilter> {
                 && word.chars().all(|character| character.is_alphanumeric())
                 && !word.chars().any(|character| character.is_numeric())
                 && !LABELS.contains(word.as_str())
+                && !dim_agent_runtime::text_candidate_terms(std::slice::from_ref(*word)).is_empty()
         })
         .max_by_key(|word| word.chars().count())?;
     let text = |field: &str, partition_by: &[&str]| QueryFilter::TextCandidate {
