@@ -19,7 +19,7 @@ v62 是包 ⑥ 模型 2 的**离线写新库迁移**格式（对应 [SQLite Time
   - 查询侧对 `sequence > W_eff`（`W_eff = COALESCE(indexed_through, 0)`）及内存 `tail` 无条件放行，并在按 `request_id` 分区的顶层与相关 `EXISTS`（`inline_text`）路径中补齐同一 `request_id` 位于 `<= W_eff` 的其余成员，维持 `TextCandidate` 超集合同且对复用 `request_id` 的跨输出查询无假阴性。
 - **准入拒绝、离线迁移与兼容（§8.2）**：
   - `SqliteStorage::open` 打开 `v13..=v61` 库时**不修改原库**，返回迁移错误并写 `<database>.startup`（`Store format: v<from>`，指引执行 `dimcode daemon migrate [--database PATH]`）；更高版本或损坏结构仍按既有规则拒开。
-  - `dimcode daemon migrate [--database PATH]` 持维护锁在同目录临时文件 `<database>.migrate-staging` 上构建 v62 库（必要时先对源库副本跑 v13–v61 遗留步骤），全量校验表/索引/行数/内容可达性与 `PRAGMA integrity_check` 后，备份原库至 `<database>.v<from>.bak`（含 `-wal` 若存在）再原子替换；失败自动清理暂存文件并保证原库逐字节完好；对已是 v62 的库幂等返回。
+  - `dimcode daemon migrate [--database PATH]` 持维护锁在同目录临时文件 `<database>.migrate-staging` 上构建 v62 库（必要时先对源库副本跑 v13–v61 遗留步骤），全量校验表/索引/行数/内容可达性与 `PRAGMA integrity_check` 后，备份原库至 `<database>.v<from>.bak`（含 `-wal` 若存在）并持久化 `<database>.migrate-commit` 切换日志，先清理旧 `-wal`/`-shm` 再原子安装新库并校验；切入前失败自动清理暂存文件并保证原库逐字节完好，切入期间任意中断点（含旧 WAL 残留或 Windows 双 rename 间隔）下启动准入拒开并指引重试 `dimcode daemon migrate` 完成幂等恢复；对已是 v62 的库幂等返回。
   - 旧 daemon（v61 及更早）拒开 v62；降级单向。只读导出信封仍为 v1（头部 `store_format: 62`），支持 v13–v62；`--import-postgres` 只读支持 v57–v62，PostgreSQL 物理格式继续独立演进。
 
 **验证。** `storage_flow::v62_format_evolution` 与 `cli_tui_flow::daemon_migrate_migrates_an_offline_store` 核对无损往返、8 个热列索引命中与旧表达式索引移除、水位边界/分区完备性/有界补建/两阶段删除、离线迁移故障注入回滚、真实检查点命中与备份恢复闭环；`transport_flow::timeline_export` 与 `postgres_import` 同步验收 v62。

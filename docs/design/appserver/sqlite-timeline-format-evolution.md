@@ -371,9 +371,9 @@ session_content_roots(conn, session_id, branch_cut?)
   - [session-deletion-and-fork.md](session-deletion-and-fork.md)：同步统一内容可达性闭包覆盖的新增顶层内容种类；
   - [timeline-state-read-indexes.md](timeline-state-read-indexes.md) / [timeline-identity-reads.md](timeline-identity-reads.md)：同步 JSON 表达式索引转为热列索引后的读取路径。
 
-### 12.3 已拍板的设计决策
+### 12.3 待维护者确认的问题
 
-（注：双后端物理格式独立演进、`TextCandidate` 维持公开超集合同以及统一可达性下 `CANDIDATE_KINDS` 覆盖新增顶层内容种类均已落地并确认。）
+（注：双后端物理格式独立演进、`TextCandidate` 维持公开超集合同以及统一可达性下 `CANDIDATE_KINDS` 覆盖新增顶层内容种类已确认，不再列为待决项。）
 
-1. **模型 2 整数代理键（§9）**：**不引入** `sessions(sid)` / `branches(bid)` / `kinds(kind#)` 整数代理键，保持业务表的 `TEXT` `session_id`/`branch_id`/`kind` 外键与查询简洁（落地于 v62）。
-2. **模型 2 关联列紧凑编码（§4.2）**：**采用 1 字节标签编码**（`0x01 || 16B UUID` / `0x00 || raw UTF-8`）存放 `request_id`/`turn_id`/`input_id`/`submission_id`（`timeline_text.partition_key` 另以 `0x02 || sequence.to_be_bytes()` 编码无 `request_id` 的单事件分区），兼顾紧凑二级索引与全拼写无损比较（落地于 v62）。
+1. **模型 2 整数代理键（§9）**：在模型 2 离线重写中，是否仍不引入 `sessions(sid)` / `branches(bid)` / `kinds(kind#)` 整数代理键（保持 15+ 张业务表的 `TEXT` 外键简洁），待二进制 UUID/哈希 + 热列落地后视剩余体积再定？（当前 v62 实现提案按“不引入整数代理键”编写，待维护者在实现 PR 中确认。）
+2. **模型 2 关联列紧凑编码（§4.2）**：`request_id`/`turn_id`/`input_id`/`submission_id` 列采用 1 字节标签编码（`0x01 || 16B UUID` / `0x00 || raw UTF-8`）还是直接存原样 UTF-8 `BLOB`（更简单，但索引宽约 20 B）？（当前 v62 实现提案采用 1 字节标签编码，待维护者在实现 PR 中确认。）

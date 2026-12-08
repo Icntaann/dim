@@ -429,6 +429,58 @@ fn has_later_closing_event(
         .map_err(error)
 }
 
+fn safe_watermark(
+    open: &BTreeMap<String, OpenOutput>,
+    docs: &[PendingDoc],
+    scanned_through: u64,
+) -> u64 {
+    let mut safe_w = match open.values().map(|output| output.first_seq).min() {
+        Some(min_open) => min_open.saturating_sub(1),
+        None => scanned_through,
+    };
+    loop {
+        let mut next = safe_w;
+        for doc in docs {
+            if doc.first_seq <= next && doc.last_seq > next {
+                next = doc.first_seq.saturating_sub(1);
+            }
+        }
+        if next == safe_w {
+            return safe_w;
+        }
+        safe_w = next;
+    }
+}
+
+fn flush_ready_docs(
+    connection: &Connection,
+    session: &str,
+    branch: &str,
+    safe_w: u64,
+    flushed_w: &mut u64,
+    docs: &mut Vec<PendingDoc>,
+    emitted_delta_tails: &mut BTreeMap<Vec<u8>, String>,
+) -> Result<()> {
+    if safe_w <= *flushed_w {
+        return Ok(());
+    }
+    let mut deferred = Vec::new();
+    for doc in std::mem::take(docs) {
+        if doc.last_seq <= safe_w {
+            write_document(connection, session, branch, &doc)?;
+        } else {
+            deferred.push(doc);
+        }
+    }
+    *docs = deferred;
+    emitted_delta_tails.retain(|key, _| {
+        docs.iter()
+            .any(|doc| doc.property == PROPERTY_DELTA && doc.partition_key == *key)
+    });
+    *flushed_w = safe_w;
+    Ok(())
+}
+
 fn index_branch(
     connection: &Connection,
     session: &str,
@@ -443,6 +495,7 @@ fn index_branch(
     let mut open: BTreeMap<String, OpenOutput> = BTreeMap::new();
     let mut docs: Vec<PendingDoc> = Vec::new();
     let mut emitted_delta_tails: BTreeMap<Vec<u8>, String> = BTreeMap::new();
+    let mut flushed_w = w;
     let mut scanned_through = w;
     let mut cursor = w;
     let target = max_seqs.map(|limit| w.saturating_add(limit).min(head));
@@ -661,21 +714,28 @@ fn index_branch(
             scanned_through = effective_last;
             cursor = *seq;
 
-            if let Some(watched) = &extending_for {
-                if !open.contains_key(watched) {
+            if let Some(watched) = &extending_for
+                && !open.contains_key(watched)
+            {
+                extending_for = None;
+                if safe_watermark(&open, &docs, scanned_through) > w {
                     break 'scan;
                 }
-            } else if let Some(target) = target
+            }
+            if extending_for.is_none()
+                && let Some(target) = target
                 && scanned_through >= target
             {
+                if safe_watermark(&open, &docs, scanned_through) > w {
+                    break 'scan;
+                }
                 let earliest = open
                     .iter()
                     .min_by_key(|(_, output)| output.first_seq)
-                    .map(|(req, output)| (req.clone(), output.first_seq));
+                    .map(|(req, _)| req.clone());
                 match earliest {
                     None => break 'scan,
-                    Some((_, first)) if first > w + 1 => break 'scan,
-                    Some((req, _)) => {
+                    Some(req) => {
                         if has_later_closing_event(
                             connection,
                             session,
@@ -692,24 +752,35 @@ fn index_branch(
                 }
             }
         }
+        let page_safe = safe_watermark(&open, &docs, scanned_through);
+        flush_ready_docs(
+            connection,
+            session,
+            branch,
+            page_safe,
+            &mut flushed_w,
+            &mut docs,
+            &mut emitted_delta_tails,
+        )?;
         if scanned_through >= head {
             break;
         }
     }
 
-    let w_closed = match open.values().map(|output| output.first_seq).min() {
-        Some(min_open) => min_open.saturating_sub(1),
-        None => scanned_through,
-    };
-    if w_closed <= w {
+    let final_safe = safe_watermark(&open, &docs, scanned_through);
+    flush_ready_docs(
+        connection,
+        session,
+        branch,
+        final_safe,
+        &mut flushed_w,
+        &mut docs,
+        &mut emitted_delta_tails,
+    )?;
+    if flushed_w <= w {
         return Ok(false);
     }
-    for doc in docs {
-        if doc.last_seq <= w_closed {
-            write_document(connection, session, branch, &doc)?;
-        }
-    }
-    update_watermark(connection, session, branch, w_closed)?;
+    update_watermark(connection, session, branch, flushed_w)?;
     Ok(true)
 }
 
@@ -907,9 +978,9 @@ pub(super) fn populate_candidates(
                 "m.partition_key=hit.partition_key"
             };
             let kind_clause = if prop == PROPERTY_DELTA {
-                "AND e.kind='step/text'"
+                "AND e.kind='step/text' AND e.request_id=m.partition_key"
             } else {
-                "AND (m.first_sequence=m.last_sequence OR e.kind IN ('step/text','step/thinking'))"
+                "AND (m.first_sequence=m.last_sequence OR (e.kind IN ('step/text','step/thinking') AND e.request_id=m.partition_key))"
             };
             let sql = format!(
                 "WITH matching AS MATERIALIZED ({matching}) \

@@ -922,6 +922,7 @@ enum StartupFailure {
     NeedsMigration {
         found: u32,
     },
+    InterruptedMigration,
     Mismatched {
         schema: u32,
         marker: Option<i64>,
@@ -948,6 +949,9 @@ impl StartupFailure {
             ),
             Self::NeedsMigration { found } => format!(
                 "Cannot open native store {path}.\n  Store format: v{found}\n  Daemon format: v{FORMAT}\n  This store requires an offline format migration. Existing data was preserved.\n  Run `dimcode daemon migrate` (or `dimcode daemon migrate --database {path}`), or use --home PATH for a separate environment."
+            ),
+            Self::InterruptedMigration => format!(
+                "Cannot open native store {path}.\n  Daemon format: v{FORMAT}\n  An earlier offline format migration was interrupted during cutover. Existing data was preserved.\n  Run `dimcode daemon migrate` (or `dimcode daemon migrate --database {path}`) to complete recovery, or use --home PATH for a separate environment."
             ),
             Self::Mismatched { schema, marker } => {
                 let store = match marker {
@@ -1849,6 +1853,13 @@ impl SqliteStorage {
                 )));
             }
         };
+        if super::migrate::has_pending_cutover(&path) {
+            write_startup_failure(&path, StartupFailure::InterruptedMigration);
+            return Err(storage(format!(
+                "native store at {} has an interrupted offline migration cutover; run `dimcode daemon migrate` to complete recovery",
+                path.display()
+            )));
+        }
         let needs_binding = super::binding::needs_binding(&path, session_postgres_store)?;
         let mut connection = Connection::open(&path).map_err(storage)?;
         functions(&connection)?;
@@ -1985,6 +1996,18 @@ impl SqliteStorage {
     /// The pass is one read transaction, so it reads one snapshot; closing
     /// the connection ends it.
     pub fn open_read_only(path: PathBuf) -> Result<(Arc<Self>, u32)> {
+        if super::migrate::has_pending_cutover(&path)
+            || path
+                .canonicalize()
+                .ok()
+                .as_deref()
+                .is_some_and(super::migrate::has_pending_cutover)
+        {
+            return Err(storage(format!(
+                "native store at {} has an interrupted offline migration cutover; run `dimcode daemon migrate` to complete recovery",
+                path.display()
+            )));
+        }
         if !path.is_file() {
             return Err(storage(format!(
                 "No dimcode database at {}",
@@ -2701,6 +2724,12 @@ pub fn vacuum_store(path: PathBuf) -> Result<Vacuumed> {
         std::fs::TryLockError::Error(error) => storage(error),
     })?;
     let _lease = DatabaseLease(admission);
+    if super::migrate::has_pending_cutover(&path) {
+        return Err(storage(format!(
+            "native store at {} has an interrupted offline migration cutover; run `dimcode daemon migrate` to complete recovery",
+            path.display()
+        )));
+    }
     super::binding::needs_binding(&path, None)?;
     let mut connection = Connection::open(&path).map_err(storage)?;
     connection

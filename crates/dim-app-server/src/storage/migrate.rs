@@ -22,8 +22,11 @@ use super::{
 };
 use dim_agent_runtime::Result;
 use rusqlite::{Connection, OpenFlags, params, params_from_iter, types::Value as SqlValue};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -61,10 +64,217 @@ fn shm_path(path: &Path) -> PathBuf {
     sibling_with_suffix(path, "-shm")
 }
 
+pub(super) fn commit_path(path: &Path) -> PathBuf {
+    sibling_with_suffix(path, ".migrate-commit")
+}
+
+pub(super) fn has_pending_cutover(path: &Path) -> bool {
+    commit_path(path).is_file()
+}
+
 fn remove_sqlite_files(path: &Path) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(wal_path(path));
     let _ = std::fs::remove_file(shm_path(path));
+}
+
+fn remove_sidecars(path: &Path) -> Result<()> {
+    for sidecar in [wal_path(path), shm_path(path)] {
+        if let Err(failure) = std::fs::remove_file(&sidecar)
+            && failure.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error(failure));
+        }
+    }
+    sync_parent_dir(path)
+}
+
+fn file_sha256(path: &Path) -> Result<String> {
+    let mut file = File::open(path).map_err(error)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(error)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingCutover {
+    from: u32,
+    to: u32,
+    before_bytes: u64,
+    backup: PathBuf,
+    staging_sha256: String,
+}
+
+fn write_pending_cutover(path: &Path, cutover: &PendingCutover) -> Result<()> {
+    let target = commit_path(path);
+    let temp = sibling_with_suffix(path, ".migrate-commit.tmp");
+    let encoded = serde_json::to_vec(cutover).map_err(error)?;
+    {
+        let mut file = File::create(&temp).map_err(error)?;
+        file.write_all(&encoded).map_err(error)?;
+        file.sync_all().map_err(error)?;
+    }
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(&target);
+    std::fs::rename(&temp, &target).map_err(error)?;
+    sync_parent_dir(&target)
+}
+
+fn read_pending_cutover(path: &Path) -> Result<Option<PendingCutover>> {
+    let target = commit_path(path);
+    if !target.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&target).map_err(error)?;
+    let parsed: PendingCutover = serde_json::from_slice(&bytes).map_err(|failure| {
+        error(format!(
+            "corrupted migration cutover journal at {}: {failure}",
+            target.display()
+        ))
+    })?;
+    Ok(Some(parsed))
+}
+
+fn resolve_database_path(path: PathBuf) -> Result<PathBuf> {
+    if path.exists() {
+        return path.canonicalize().map_err(error);
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Err(error(format!("No dimcode database at {}", path.display())));
+    }
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| error(format!("No dimcode database at {}", path.display())))?;
+    Ok(parent.canonicalize().map_err(error)?.join(file_name))
+}
+
+fn verify_installed_database(path: &Path) -> Result<()> {
+    let check = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(error)?;
+    check.busy_timeout(Duration::from_secs(5)).map_err(error)?;
+    functions(&check)?;
+    check.execute_batch("BEGIN").map_err(error)?;
+    let schema_ok = known_format(&schema(&check)?, Some(i64::from(FORMAT))) == Some(FORMAT)
+        && markers(&check)? == [i64::from(FORMAT)];
+    let quick: String = check
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+        .map_err(error)?;
+    let _ = check.execute_batch("COMMIT");
+    check.close().map_err(|(_, failure)| error(failure))?;
+    if !schema_ok || quick != "ok" {
+        return Err(error(format!(
+            "installed v{FORMAT} database at {} failed verification ({quick})",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Idempotently completes an offline migration cutover once the source backup,
+/// verified staging database, and durable `.migrate-commit` journal exist.
+fn finish_cutover(
+    path: &Path,
+    cutover: &PendingCutover,
+    fault: Option<fn(&str) -> Result<()>>,
+) -> Result<MigratedStore> {
+    let staging_v61 = sibling_with_suffix(path, ".migrate-v61");
+    let staging_v62 = sibling_with_suffix(path, ".migrate-staging");
+    let old_path = sibling_with_suffix(path, ".migrate-old");
+    let commit_file = commit_path(path);
+
+    // Clear stale source WAL/SHM before installing or opening the new database so
+    // SQLite can never replay old-format WAL frames onto the installed v62 store.
+    remove_sidecars(path)?;
+    if let Some(fault) = fault {
+        fault("after_remove_wal")?;
+    }
+
+    if staging_v62.is_file() {
+        let staging_digest = file_sha256(&staging_v62)?;
+        if staging_digest != cutover.staging_sha256 {
+            return Err(error(format!(
+                "staged v{} database at {} does not match cutover journal; source backup is preserved at {}",
+                cutover.to,
+                staging_v62.display(),
+                cutover.backup.display()
+            )));
+        }
+        #[cfg(windows)]
+        {
+            if path.is_file() {
+                let _ = std::fs::remove_file(&old_path);
+                std::fs::rename(path, &old_path).map_err(error)?;
+                sync_parent_dir(path)?;
+            }
+            if let Some(fault) = fault {
+                fault("between_renames")?;
+            }
+            std::fs::rename(&staging_v62, path).map_err(error)?;
+            sync_parent_dir(path)?;
+            let _ = std::fs::remove_file(&old_path);
+            sync_parent_dir(path)?;
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(&staging_v62, path).map_err(error)?;
+            sync_parent_dir(path)?;
+            let _ = std::fs::remove_file(&old_path);
+        }
+    } else if path.is_file() {
+        let installed_digest = file_sha256(path)?;
+        if installed_digest != cutover.staging_sha256 {
+            return Err(error(format!(
+                "interrupted migration at {} cannot verify installed database; source backup is preserved at {}",
+                path.display(),
+                cutover.backup.display()
+            )));
+        }
+        let _ = std::fs::remove_file(&old_path);
+    } else {
+        return Err(error(format!(
+            "interrupted migration at {} is missing both staged and canonical files; source backup is preserved at {}",
+            path.display(),
+            cutover.backup.display()
+        )));
+    }
+
+    if let Some(fault) = fault {
+        fault("after_rename")?;
+    }
+
+    remove_sidecars(path)?;
+    verify_installed_database(path)?;
+    remove_sqlite_files(&staging_v61);
+    let _ = std::fs::remove_file(&old_path);
+    let _ = std::fs::remove_file(startup_note_path(path));
+    if let Err(failure) = std::fs::remove_file(&commit_file)
+        && failure.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error(failure));
+    }
+    sync_parent_dir(path)?;
+
+    Ok(MigratedStore {
+        from: cutover.from,
+        to: cutover.to,
+        before_bytes: cutover.before_bytes,
+        after_bytes: store_bytes(path),
+        backup: Some(cutover.backup.clone()),
+    })
 }
 
 fn copy_and_sync(source: &Path, destination: &Path) -> Result<()> {
@@ -106,14 +316,17 @@ fn sync_parent_dir(_path: &Path) -> Result<()> {
 struct StagingCleanup {
     staging_v61: PathBuf,
     staging_v62: PathBuf,
+    commit_file: PathBuf,
     startup_note: PathBuf,
 }
 
 impl Drop for StagingCleanup {
     fn drop(&mut self) {
         remove_sqlite_files(&self.staging_v61);
-        remove_sqlite_files(&self.staging_v62);
-        let _ = std::fs::remove_file(&self.startup_note);
+        if !self.commit_file.exists() {
+            remove_sqlite_files(&self.staging_v62);
+            let _ = std::fs::remove_file(&self.startup_note);
+        }
     }
 }
 
@@ -370,10 +583,7 @@ fn migrate_store_inner(
     path: PathBuf,
     fault: Option<fn(&str) -> Result<()>>,
 ) -> Result<MigratedStore> {
-    if !path.is_file() {
-        return Err(error(format!("No dimcode database at {}", path.display())));
-    }
-    let path = path.canonicalize().map_err(error)?;
+    let path = resolve_database_path(path)?;
     let _lease = match try_lock_database(&path)? {
         Ok(lease) => lease,
         Err(()) => {
@@ -384,6 +594,13 @@ fn migrate_store_inner(
         }
     };
     super::binding::needs_binding(&path, None)?;
+
+    if let Some(pending) = read_pending_cutover(&path)? {
+        return finish_cutover(&path, &pending, fault);
+    }
+    if !path.is_file() {
+        return Err(error(format!("No dimcode database at {}", path.display())));
+    }
 
     let before_bytes = store_bytes(&path);
     let (from, source_fk_violations) = {
@@ -426,12 +643,14 @@ fn migrate_store_inner(
 
     let staging_v61 = sibling_with_suffix(&path, ".migrate-v61");
     let staging_v62 = sibling_with_suffix(&path, ".migrate-staging");
+    let commit_file = commit_path(&path);
     let startup_note = startup_note_path(&path);
     remove_sqlite_files(&staging_v61);
     remove_sqlite_files(&staging_v62);
     let _cleanup = StagingCleanup {
         staging_v61: staging_v61.clone(),
         staging_v62: staging_v62.clone(),
+        commit_file,
         startup_note,
     };
 
@@ -630,6 +849,8 @@ fn migrate_store_inner(
     let _ = std::fs::remove_file(wal_path(&staging_v62));
     let _ = std::fs::remove_file(shm_path(&staging_v62));
 
+    let staging_sha256 = file_sha256(&staging_v62)?;
+
     if let Some(fault) = fault {
         fault("before_swap")?;
     }
@@ -642,30 +863,17 @@ fn migrate_store_inner(
     }
     sync_parent_dir(&backup_path)?;
 
-    #[cfg(windows)]
-    {
-        let old = sibling_with_suffix(&path, ".migrate-old");
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(&path, &old).map_err(error)?;
-        if let Err(failure) = std::fs::rename(&staging_v62, &path) {
-            let _ = std::fs::rename(&old, &path);
-            return Err(error(failure));
-        }
-        let _ = std::fs::remove_file(&old);
-    }
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(&staging_v62, &path).map_err(error)?;
-    }
-    let _ = std::fs::remove_file(wal_path(&path));
-    let _ = std::fs::remove_file(shm_path(&path));
-    sync_parent_dir(&path)?;
-
-    Ok(MigratedStore {
+    let pending = PendingCutover {
         from,
         to: FORMAT,
         before_bytes,
-        after_bytes: store_bytes(&path),
-        backup: Some(backup_path),
-    })
+        backup: backup_path,
+        staging_sha256,
+    };
+    write_pending_cutover(&path, &pending)?;
+    if let Some(fault) = fault {
+        fault("after_commit_marker")?;
+    }
+
+    finish_cutover(&path, &pending, fault)
 }

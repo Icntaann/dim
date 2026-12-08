@@ -1657,3 +1657,618 @@ async fn v62_offline_migration_fault_recovery_checkpoint_hit_and_backup_restore(
     store.close().await.unwrap();
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn v62_cutover_crash_recovery_preserves_committed_wal_across_rename_and_sidecar_boundaries() {
+    let base_dir = Database::new();
+    {
+        let db = SqliteStorage::open(base_dir.0.clone()).unwrap();
+        let store = SqliteTimelineStore::new(db.clone());
+        store
+            .create_session("base", &SessionConfig::default())
+            .await
+            .unwrap();
+        append(
+            &store,
+            key("base", "main"),
+            vec![record(
+                1,
+                EventKind::InputMessage(InputMessageData::text("in-base", None)),
+            )],
+        )
+        .await
+        .unwrap();
+        store.close().await.unwrap();
+        db.close().await.unwrap();
+    }
+
+    // Build an authentic v61 store with committed data residing only in its WAL
+    // (copying the base DB and uncheckpointed WAL before closing the writer so
+    // SQLite's clean-close checkpoint does not delete `-wal`).
+    let base_wal = PathBuf::from(format!("{}-wal", base_dir.0.display()));
+    let (base_db_bytes, wal_bytes) = {
+        let conn = Connection::open(&base_dir.0).unwrap();
+        downgrade_v62_to_v61(&conn);
+        let template_body: String = conn
+            .query_row(
+                "SELECT body FROM timeline_events WHERE session_id='base' AND sequence=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let wal_event_id = "01961234-5678-7abc-8def-0123456789cd";
+        let mut wal_wire: Value = serde_json::from_str(&template_body).unwrap();
+        wal_wire["record"]["event"]["id"] = json!(wal_event_id);
+        wal_wire["record"]["event"]["data"]["user"]["content"][0]["text"] =
+            json!("committed-in-wal");
+        let wal_body = wal_wire.to_string();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        conn.execute(
+            "INSERT INTO agent_sessions(session_id, config, created_at_ms) VALUES ('wal-only', '{}', 42)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO timeline_branches VALUES ('wal-only', 'main', '{}', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO timeline_events(session_id, branch_id, sequence, last_sequence, kind, body, event_id) \
+             VALUES ('wal-only', 'main', 1, 1, 'input/message', ?1, ?2)",
+            params![wal_body, wal_event_id],
+        )
+        .unwrap();
+        conn.execute_batch("COMMIT;").unwrap();
+        let db_bytes = std::fs::read(&base_dir.0).unwrap();
+        let wal = std::fs::read(&base_wal).expect("v61 source must have a non-empty WAL");
+        (db_bytes, wal)
+    };
+    assert!(
+        !wal_bytes.is_empty(),
+        "source WAL must carry committed frames"
+    );
+    // Confirm the uncheckpointed main file alone does not yet hold the WAL-only session.
+    assert!(
+        !base_db_bytes
+            .windows(b"committed-in-wal".len())
+            .any(|w| w == b"committed-in-wal"),
+        "committed-in-wal must reside only in the source WAL before cutover"
+    );
+
+    let clone_source = |name: &str| -> PathBuf {
+        let dir = base_dir.0.parent().unwrap().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("dimcode.sqlite");
+        std::fs::write(&db, &base_db_bytes).unwrap();
+        std::fs::write(PathBuf::from(format!("{}-wal", db.display())), &wal_bytes).unwrap();
+        db
+    };
+
+    fn fail_after_commit_marker(stage: &str) -> dim_agent_runtime::Result<()> {
+        if stage == "after_commit_marker" {
+            return Err(AgentError::Storage("injected after_commit_marker".into()));
+        }
+        Ok(())
+    }
+    fn fail_after_remove_wal(stage: &str) -> dim_agent_runtime::Result<()> {
+        if stage == "after_remove_wal" {
+            return Err(AgentError::Storage("injected after_remove_wal".into()));
+        }
+        Ok(())
+    }
+    fn fail_after_rename(stage: &str) -> dim_agent_runtime::Result<()> {
+        if stage == "after_rename" {
+            return Err(AgentError::Storage("injected after_rename".into()));
+        }
+        Ok(())
+    }
+
+    for (label, fault, post_fault) in [
+        (
+            "after-commit-marker",
+            fail_after_commit_marker as fn(&str) -> dim_agent_runtime::Result<()>,
+            "none",
+        ),
+        ("after-remove-wal", fail_after_remove_wal, "none"),
+        (
+            "after-rename-stale-wal",
+            fail_after_rename,
+            "inject_stale_wal",
+        ),
+        (
+            "windows-missing-canonical",
+            fail_after_commit_marker,
+            "move_canonical_to_old",
+        ),
+    ] {
+        let target = clone_source(label);
+        assert!(
+            migrate_store_with_fault(target.clone(), Some(fault)).is_err(),
+            "{label}: fault must abort mid-cutover"
+        );
+        let commit_marker = PathBuf::from(format!("{}.migrate-commit", target.display()));
+        assert!(
+            commit_marker.is_file(),
+            "{label}: cutover journal must remain on disk until recovery completes"
+        );
+
+        match post_fault {
+            "inject_stale_wal" => {
+                // Simulate a crash right after rename while the old v61 WAL still sits beside the installed v62 DB.
+                let stale_wal = PathBuf::from(format!("{}-wal", target.display()));
+                std::fs::write(&stale_wal, &wal_bytes).unwrap();
+            }
+            "move_canonical_to_old" => {
+                // Simulate Windows interruption between rename(db -> .migrate-old) and rename(staging -> db).
+                let old = PathBuf::from(format!("{}.migrate-old", target.display()));
+                std::fs::rename(&target, &old).unwrap();
+                let _ = std::fs::remove_file(format!("{}-wal", target.display()));
+                assert!(
+                    !target.exists(),
+                    "canonical path must be absent before retry"
+                );
+            }
+            _ => {}
+        }
+
+        assert!(
+            SqliteStorage::open(target.clone()).is_err(),
+            "{label}: runtime open must refuse an interrupted cutover"
+        );
+        assert!(
+            SqliteStorage::open_read_only(target.clone()).is_err(),
+            "{label}: read-only open must refuse an interrupted cutover"
+        );
+        if post_fault == "move_canonical_to_old" {
+            assert!(
+                !target.exists(),
+                "{label}: refused open must not create an empty database over a missing canonical path"
+            );
+        }
+
+        let recovered = migrate_store(target.clone()).expect("retry must recover cleanly");
+        assert_eq!(recovered.from, 61, "{label}");
+        assert_eq!(recovered.to, STORE_FORMAT, "{label}");
+        assert!(!commit_marker.exists(), "{label}: journal must be cleaned");
+        assert!(
+            recovered.backup.as_ref().is_some_and(|p| p.is_file()),
+            "{label}: backup must remain preserved"
+        );
+
+        let conn = Connection::open(&target).unwrap();
+        let quick: String = conn
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(quick, "ok", "{label}: quick_check");
+        assert_eq!(marker(&conn), [i64::from(STORE_FORMAT)], "{label}");
+        drop(conn);
+
+        let db = SqliteStorage::open(target.clone()).unwrap();
+        let store = SqliteTimelineStore::new(db.clone());
+        let wal_events = store_events(store.as_ref(), &key("wal-only", "main"), 1..=1)
+            .await
+            .unwrap();
+        assert_eq!(
+            wal_events.len(),
+            1,
+            "{label}: committed WAL record must survive"
+        );
+        assert!(
+            serde_json::to_string(&wal_events[0])
+                .unwrap()
+                .contains("committed-in-wal"),
+            "{label}: WAL payload must match"
+        );
+        let base_events = store_events(store.as_ref(), &key("base", "main"), 1..=1)
+            .await
+            .unwrap();
+        assert_eq!(base_events.len(), 1, "{label}: base record must survive");
+        store.close().await.unwrap();
+        db.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn v62_fts_interleaved_outputs_and_multipage_backfill_keep_full_prefix_searchable() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for backend in [&*store as &dyn TimelineStore, &memory] {
+        backend
+            .create_session("interleave", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+
+    let delta_query = |term: &str| QuerySpec {
+        filter: Some(QueryFilter::And {
+            conditions: vec![
+                eq("kind", json!("step/text")),
+                QueryFilter::TextCandidate {
+                    field: "data.delta".into(),
+                    partition_by: vec!["kind".into(), "data.request_id".into()],
+                    terms: vec![term.into()],
+                },
+            ],
+        }),
+        select: QuerySelect::Fields {
+            fields: vec!["id".into()],
+        },
+        group_by: vec![],
+        pick: None,
+        order_by: vec![QueryOrder {
+            key: QueryOrderKey::Position,
+            direction: TimelineQueryDirection::Ascending,
+        }],
+    };
+    let ids_of = |output: QueryOutput| -> Vec<String> {
+        let QueryOutput::Rows { rows } = output else {
+            panic!("expected rows");
+        };
+        rows.into_iter()
+            .map(|row| match &row.values[0] {
+                dim_agent_runtime::QueryValue::Value { value } => {
+                    value.as_str().unwrap().to_owned()
+                }
+                other => panic!("expected string event id, got {other:?}"),
+            })
+            .collect()
+    };
+
+    // Case 1 (A:1, B:2, A:3, close A at 4, close B at 5).
+    let phase1 = vec![
+        text_delta(1, "t1", "req-a", "apricot prefix ", "out-a-1"),
+        text_delta(2, "t1", "req-b", "banana middle ", "out-b-1"),
+        text_delta(3, "t1", "req-a", "cherry suffix", "out-a-2"),
+        output_end(4, "t1", "req-a"),
+    ];
+    append(&store, key("interleave", "main"), phase1.clone())
+        .await
+        .unwrap();
+    memory
+        .append(key("interleave", "main"), phase1, Box::new(|r| r.unwrap()))
+        .unwrap();
+    {
+        let conn = Connection::open(&database.0).unwrap();
+        let w: i64 = conn
+            .query_row(
+                "SELECT indexed_through FROM timeline_text_watermarks \
+                 WHERE session_id='interleave' AND branch_id='main'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            w, 0,
+            "watermark must not advance past an unindexed crossing output's first_seq"
+        );
+    }
+    let scope4 = single_scope("interleave", "main", 4);
+    let q_apricot = delta_query("apricot");
+    let before_close_sql = ids_of(
+        store
+            .query(&scope4, &q_apricot, Some(&page(10)))
+            .await
+            .unwrap()
+            .result,
+    );
+    let before_close_mem = ids_of(
+        memory
+            .query(&scope4, &q_apricot, Some(&page(10)))
+            .await
+            .unwrap()
+            .result,
+    );
+    for id in &before_close_mem {
+        assert!(
+            before_close_sql.contains(id),
+            "unindexed superset before B closes must contain {id}: got {before_close_sql:?}"
+        );
+    }
+
+    let phase2 = vec![output_end(5, "t1", "req-b")];
+    append(&store, key("interleave", "main"), phase2.clone())
+        .await
+        .unwrap();
+    memory
+        .append(key("interleave", "main"), phase2, Box::new(|r| r.unwrap()))
+        .unwrap();
+    {
+        let conn = Connection::open(&database.0).unwrap();
+        let w: i64 = conn
+            .query_row(
+                "SELECT indexed_through FROM timeline_text_watermarks \
+                 WHERE session_id='interleave' AND branch_id='main'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(w, 5);
+    }
+    let scope5 = single_scope("interleave", "main", 5);
+    for (term, want) in [
+        ("apricot", vec!["out-a-1", "out-a-2"]),
+        ("cherry", vec!["out-a-1", "out-a-2"]),
+        ("banana", vec!["out-b-1"]),
+    ] {
+        let q = delta_query(term);
+        let got = ids_of(
+            store
+                .query(&scope5, &q, Some(&page(10)))
+                .await
+                .unwrap()
+                .result,
+        );
+        let mem = ids_of(
+            memory
+                .query(&scope5, &q, Some(&page(10)))
+                .await
+                .unwrap()
+                .result,
+        );
+        assert_eq!(got, want, "immediate recall for {term}");
+        assert_eq!(got, mem, "parity for {term}");
+    }
+
+    // Case 2 (seq 1 non-output, A at 2,4,5, B at 3, close A at 6, close B at 8).
+    for backend in [&*store as &dyn TimelineStore, &memory] {
+        backend
+            .create_session("interleave2", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    let case2_part1 = vec![
+        record(
+            1,
+            EventKind::InputMessage(InputMessageData::text("prefix-note", None)),
+        ),
+        text_delta(2, "t2", "req-x", "kumquat alpha ", "out-x-1"),
+        text_delta(3, "t2", "req-y", "papaya beta ", "out-y-1"),
+        text_delta(4, "t2", "req-x", "quince gamma ", "out-x-2"),
+        text_delta(5, "t2", "req-x", "fig delta", "out-x-3"),
+        output_end(6, "t2", "req-x"),
+    ];
+    append(&store, key("interleave2", "main"), case2_part1.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("interleave2", "main"),
+            case2_part1,
+            Box::new(|r| r.unwrap()),
+        )
+        .unwrap();
+    {
+        let conn = Connection::open(&database.0).unwrap();
+        let w: i64 = conn
+            .query_row(
+                "SELECT indexed_through FROM timeline_text_watermarks \
+                 WHERE session_id='interleave2' AND branch_id='main'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            w, 1,
+            "watermark may advance over seq 1 but must stop before A's first_seq (2)"
+        );
+    }
+    let case2_part2 = vec![
+        record(
+            7,
+            EventKind::InputMessage(InputMessageData::text("mid-note", None)),
+        ),
+        output_end(8, "t2", "req-y"),
+    ];
+    append(&store, key("interleave2", "main"), case2_part2.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("interleave2", "main"),
+            case2_part2,
+            Box::new(|r| r.unwrap()),
+        )
+        .unwrap();
+    let scope8 = single_scope("interleave2", "main", 8);
+    let q_kumquat = delta_query("kumquat");
+    assert_eq!(
+        ids_of(
+            store
+                .query(&scope8, &q_kumquat, Some(&page(10)))
+                .await
+                .unwrap()
+                .result
+        ),
+        vec!["out-x-1", "out-x-2", "out-x-3"]
+    );
+    assert_eq!(
+        ids_of(
+            memory
+                .query(&scope8, &q_kumquat, Some(&page(10)))
+                .await
+                .unwrap()
+                .result
+        ),
+        vec!["out-x-1", "out-x-2", "out-x-3"]
+    );
+
+    // Multi-page streaming backfill (>300 events, reused request_id crossing page boundary).
+    for backend in [&*store as &dyn TimelineStore, &memory] {
+        backend
+            .create_session("multipage", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    let mut seq = 1u64;
+    let mut batch = Vec::new();
+    batch.push(text_delta(
+        seq,
+        "tm",
+        "reused-cross-page",
+        "crosspage_left_",
+        "mp-cross-1",
+    ));
+    seq += 1;
+    batch.push(output_end(seq, "tm", "reused-cross-page"));
+    seq += 1;
+    for i in 0..160u64 {
+        batch.push(record(
+            seq,
+            EventKind::InputMessage(InputMessageData::text(format!("filler-input-{i}"), None)),
+        ));
+        seq += 1;
+        batch.push(text_delta(
+            seq,
+            "tm",
+            &format!("req-mp-{i}"),
+            &format!("delta-body-{i}"),
+            &format!("mp-out-{i}"),
+        ));
+        seq += 1;
+        batch.push(output_end(seq, "tm", &format!("req-mp-{i}")));
+        seq += 1;
+    }
+    batch.push(text_delta(
+        seq,
+        "tm",
+        "reused-cross-page",
+        "right_token",
+        "mp-cross-2",
+    ));
+    seq += 1;
+    batch.push(output_end(seq, "tm", "reused-cross-page"));
+    let mp_head = seq;
+    append(&store, key("multipage", "main"), batch.clone())
+        .await
+        .unwrap();
+    memory
+        .append(key("multipage", "main"), batch, Box::new(|r| r.unwrap()))
+        .unwrap();
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    // Downgrade to v61 and run offline migration to exercise streaming multi-page backfill + reopen recall.
+    {
+        let conn = Connection::open(&database.0).unwrap();
+        downgrade_v62_to_v61(&conn);
+    }
+    migrate_store(database.0.clone()).unwrap();
+
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    assert_eq!(
+        ids_of(
+            store
+                .query(&scope5, &q_apricot, Some(&page(10)))
+                .await
+                .unwrap()
+                .result
+        ),
+        vec!["out-a-1", "out-a-2"],
+        "interleaved term must remain searchable after reopen and backfill"
+    );
+    assert_eq!(
+        ids_of(
+            store
+                .query(&scope8, &q_kumquat, Some(&page(10)))
+                .await
+                .unwrap()
+                .result
+        ),
+        vec!["out-x-1", "out-x-2", "out-x-3"],
+        "case 2 term must remain searchable after reopen and backfill"
+    );
+    let mp_scope = single_scope("multipage", "main", mp_head);
+    let q_cross = delta_query("left_right");
+    assert_eq!(
+        ids_of(
+            store
+                .query(&mp_scope, &q_cross, Some(&page(10)))
+                .await
+                .unwrap()
+                .result
+        ),
+        vec!["mp-cross-1", "mp-cross-2"],
+        "reused request_id overlap across backfill pages must recall both outputs"
+    );
+    assert_eq!(
+        ids_of(
+            memory
+                .query(&mp_scope, &q_cross, Some(&page(10)))
+                .await
+                .unwrap()
+                .result
+        ),
+        vec!["mp-cross-1", "mp-cross-2"]
+    );
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn v62_save_snapshot_rejects_packed_output_anchor_matching_latest_snapshot() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("snap-anchor", &SessionConfig::default())
+        .await
+        .unwrap();
+    let out1 = text_delta(1, "t1", "req-s", "packed delta", "packed-out-1");
+    let end2 = output_end(2, "t1", "req-s");
+    append(
+        &store,
+        key("snap-anchor", "main"),
+        vec![out1.clone(), end2.clone()],
+    )
+    .await
+    .unwrap();
+
+    // A packed output event has NULL timeline_events.event_id and cannot anchor a column-header snapshot (§4.5).
+    assert!(
+        store
+            .save_snapshot(
+                &key("snap-anchor", "main"),
+                RecoverySnapshot {
+                    sequence: 1,
+                    event_id: out1.event.id.clone(),
+                    interpreter: INTERPRETER.into(),
+                    state: "{}".into(),
+                },
+            )
+            .await
+            .is_err(),
+        "save_snapshot must reject a packed output anchor that latest_snapshot cannot read"
+    );
+
+    let valid = RecoverySnapshot {
+        sequence: 2,
+        event_id: end2.event.id.clone(),
+        interpreter: INTERPRETER.into(),
+        state: "{}".into(),
+    };
+    store
+        .save_snapshot(&key("snap-anchor", "main"), valid.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .latest_snapshot(&key("snap-anchor", "main"), 2, INTERPRETER)
+            .await
+            .unwrap(),
+        Some(valid)
+    );
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}

@@ -5062,11 +5062,7 @@ impl TimelineStore for SqliteTimelineStore {
                     let anchor: Option<(i64, Vec<u8>)> = connection
                         .prepare_cached(
                             "SELECT e.uuid_id, e.event_id FROM timeline_events e \
-                             WHERE e.session_id=?1 AND e.branch_id=?2 AND e.sequence=?3 AND e.event_id IS NOT NULL \
-                             UNION ALL \
-                             SELECT o.uuid_id, o.event_id FROM timeline_output_ids o \
-                             WHERE o.session_id=?1 AND o.branch_id=?2 AND o.physical_sequence=?3 AND o.logical_sequence=?3 \
-                             LIMIT 1",
+                             WHERE e.session_id=?1 AND e.branch_id=?2 AND e.sequence=?3 AND e.event_id IS NOT NULL",
                         )
                         .map_err(error)?
                         .query_row(params![key.session_id, key.branch_id, sequence], |row| {

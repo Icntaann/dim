@@ -2187,7 +2187,7 @@ fn sources<'a>(
                     .collect::<Vec<_>>()
                     .join(" AND ");
                 format!(
-                    "($last_sequence>COALESCE((SELECT w.indexed_through FROM timeline_text_watermarks w WHERE w.session_id={session} AND w.branch_id=$branch),0) OR EXISTS(SELECT 1 FROM timeline_text m WHERE m.session_id={session} AND m.branch_id=$branch AND m.first_sequence=$sequence AND m.property={} AND {predicates}))",
+                    "($last_sequence>COALESCE((SELECT w.indexed_through FROM timeline_text_watermarks w WHERE w.session_id={session} AND w.branch_id=$branch),0) OR EXISTS(SELECT 1 FROM timeline_text m WHERE m.session_id={session} AND m.branch_id=$branch AND m.property={} AND ((m.first_sequence=$sequence AND m.last_sequence=$sequence) OR ($request_id IS NOT NULL AND m.partition_key=$request_id AND m.first_sequence<=$sequence AND m.last_sequence>=$sequence)) AND {predicates}))",
                     super::text::PROPERTY_DATA
                 )
             } else {
