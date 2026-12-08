@@ -2,7 +2,10 @@ use dim_agent_capabilities::{file_storage::FileStoragePlugin, methods::Owner};
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
 use dim_app_server::{
-    hooks_settings::{HooksService, HooksSettingsPlugin},
+    hooks_settings::{
+        HookSourcesRequest, HooksPluginRequest, HooksService, HooksSettingsPlugin,
+        RegisterHooksPlugin,
+    },
     methods::{ManagementMethods, ManagementMethodsPlugin},
     settings::SettingsPlugin,
 };
@@ -13,6 +16,12 @@ use rutis_loader::resolve::Build;
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, time::Duration};
 use tokio_util::sync::CancellationToken;
+
+fn plugin(name: &str) -> HooksPluginRequest {
+    HooksPluginRequest {
+        plugin: name.into(),
+    }
+}
 
 struct Fixture {
     root: Ctx,
@@ -74,13 +83,14 @@ impl Fixture {
     async fn face(
         &self,
         method: &str,
-        request: Value,
+        args: Vec<Value>,
     ) -> Result<Value, rutis_bridge::session::Error> {
         let face = self
             .root
             .get_at::<dyn HostDispatch>(&host_key("hooksService"))
             .unwrap();
-        match face.invoke(method, RpcValue::List(vec![request.into()]))? {
+        let args = args.into_iter().map(Into::into).collect();
+        match face.invoke(method, RpcValue::List(args))? {
             RpcValue::Reference(reply) if reply.is_future() => reply.wait_async().await?.json(),
             value => value.json(),
         }
@@ -365,19 +375,19 @@ async fn plugin_documents_are_registered_listed_and_kept_by_their_owner() {
     fixture
         .face(
             "register",
-            json!({"plugin":"kit", "dir":dir, "document":document}),
+            vec![json!({"plugin":"kit", "dir":dir, "document":document})],
         )
         .await
         .unwrap();
-    assert!(service.plugin_refusal("kit").is_none());
-    assert_eq!(service.plugins(&fixture.cancel).await.unwrap(), ["kit"]);
+    assert!(service.refusal(plugin("kit")).is_none());
+    assert_eq!(service.plugins().await.unwrap(), ["kit"]);
     assert_eq!(
-        fixture.face("plugins", json!({})).await.unwrap(),
+        fixture.face("plugins", vec![]).await.unwrap(),
         json!(["kit"])
     );
     assert_eq!(
         fixture
-            .face("refusal", json!({"plugin":"kit"}))
+            .face("refusal", vec![json!({"plugin":"kit"})])
             .await
             .unwrap(),
         Value::Null
@@ -413,6 +423,20 @@ async fn plugin_documents_are_registered_listed_and_kept_by_their_owner() {
     assert_eq!(catalog["hooks"][0]["event"], "Stop");
     assert_eq!(catalog["hooks"][0]["state"], "ok");
 
+    let native_sources = service
+        .sources(HookSourcesRequest { cwd: cwd.clone() })
+        .await
+        .unwrap();
+    let wire_sources = fixture
+        .face("sources", vec![json!({"cwd": cwd})])
+        .await
+        .unwrap();
+    assert_eq!(
+        wire_sources,
+        serde_json::to_value(&native_sources).unwrap(),
+        "hooksService.sources binding and wire return the same snapshot"
+    );
+
     let kept = fs::read(fixture.home.join("hooks-plugins.json")).unwrap();
     let user_revision = catalog["userRevision"].as_str().unwrap().to_owned();
     fixture
@@ -438,72 +462,77 @@ async fn plugin_documents_are_registered_listed_and_kept_by_their_owner() {
     );
 
     let refused = service
-        .register_plugin(
-            "broken".into(),
-            dir.clone(),
-            json!({"hooks": []}),
-            &fixture.cancel,
-        )
+        .register(RegisterHooksPlugin {
+            plugin: "broken".into(),
+            dir: dir.to_string_lossy().into_owned(),
+            document: json!({"hooks": []}),
+        })
         .await
         .unwrap_err();
     assert!(
         refused.to_string().contains("invalid hook document"),
         "{refused}"
     );
-    assert!(service.plugin_refusal("broken").is_some());
+    let refusal = service.refusal(plugin("broken")).expect("the refusal");
+    assert_eq!(refusal.detail, refused.to_string());
+    assert_eq!(refusal.reason, refused.reason());
     let wire_error = fixture
         .face(
             "register",
-            json!({"plugin":"broken", "dir":dir, "document":{"hooks":[]}}),
+            vec![json!({"plugin":"broken", "dir":dir, "document":{"hooks":[]}})],
         )
         .await
         .unwrap_err();
-    assert_eq!(wire_error.code(), Some("invalid_document"));
+    assert_eq!(wire_error.code(), Some("invalid_document"), "{wire_error}");
     assert_eq!(
         wire_error.data().unwrap()["reason"],
-        refused.reason().unwrap()
+        refused.reason().unwrap(),
+        "{wire_error}"
     );
     assert_eq!(
         fixture
-            .face("refusal", json!({"plugin":"broken"}))
+            .face("refusal", vec![json!({"plugin":"broken"})])
             .await
             .unwrap(),
-        serde_json::to_value(service.plugin_refusal("broken")).unwrap()
+        serde_json::to_value(service.refusal(plugin("broken"))).unwrap(),
+        "the reason of a refused document crosses as data"
     );
-    assert_eq!(
-        fixture
-            .face("plugins", json!({"unexpected":true}))
-            .await
-            .unwrap_err()
-            .code(),
-        Some("invalid_request")
-    );
-
-    for request in [json!([]), json!(null), json!(["kit"])] {
-        assert_eq!(
-            fixture.face("plugins", request).await.unwrap_err().code(),
-            Some("invalid_request")
+    for extra in [json!({}), json!({"unexpected": true}), json!(["kit"])] {
+        let malformed = fixture.face("plugins", vec![extra]).await.unwrap_err();
+        assert!(
+            malformed.to_string().contains("0 arguments"),
+            "unexpected extra-argument error: {malformed}"
         );
     }
+    let unknown_field = fixture
+        .face(
+            "refusal",
+            vec![json!({"plugin": "kit", "unexpected": true})],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        unknown_field.to_string().contains("unknown field"),
+        "unexpected unknown-field error: {unknown_field}"
+    );
 
-    assert_eq!(service.plugins(&fixture.cancel).await.unwrap(), ["kit"]);
+    assert_eq!(service.plugins().await.unwrap(), ["kit"]);
 
     service
-        .register_plugin(
-            "kit".into(),
-            dir.clone(),
-            documents(json!({"Stop": [{"hooks": [handler("second")]}]})),
-            &fixture.cancel,
-        )
+        .register(RegisterHooksPlugin {
+            plugin: "kit".into(),
+            dir: dir.to_string_lossy().into_owned(),
+            document: documents(json!({"Stop": [{"hooks": [handler("second")]}]})),
+        })
         .await
         .unwrap();
     let catalog = fixture.call("hooks.catalog", json!({})).await.unwrap();
     assert_eq!(catalog["hooks"][1]["command"], "second", "{catalog}");
     fixture
-        .face("withdraw", json!({"plugin":"kit"}))
+        .face("withdraw", vec![json!({"plugin":"kit"})])
         .await
         .unwrap();
-    assert!(service.plugins(&fixture.cancel).await.unwrap().is_empty());
+    assert!(service.plugins().await.unwrap().is_empty());
     let catalog = fixture.call("hooks.catalog", json!({})).await.unwrap();
     assert_eq!(
         catalog["sources"],

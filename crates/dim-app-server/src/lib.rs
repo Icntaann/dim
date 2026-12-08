@@ -304,6 +304,12 @@ impl RunningServer {
     pub fn service<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.root.get::<T>()
     }
+    pub fn host_dispatch(
+        &self,
+        name: &str,
+    ) -> Option<Arc<dyn rutis_bridge::session::HostDispatch>> {
+        self.root.get_at(&rutis_bridge::session::host_key(name))
+    }
     #[cfg(feature = "testing")]
     pub fn managed_worktrees_face(&self) -> Option<Arc<dyn rutis_bridge::session::HostDispatch>> {
         let key = rutis_bridge::session::host_key("managedWorktrees");
@@ -1619,6 +1625,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<account::DimAccount>(catalog, None);
     catalog.register_shared("dimAccount");
     register::<provider::ProviderSecretHost>(catalog, None);
+    register::<mcp::McpService>(catalog, None);
     catalog.register_shared("mcpService");
     register::<hooks_settings::HooksService>(catalog, None);
     catalog.register_shared("hooksService");

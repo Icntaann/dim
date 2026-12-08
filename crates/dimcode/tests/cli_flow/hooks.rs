@@ -567,7 +567,7 @@ fn a_stop_hook_exports_its_session_from_dimcode_home() {
         let mut builder = AgentBuilder::new(AgentConfig::default());
         defaults::mock_hosts(&mut builder);
         defaults::install(&mut builder);
-        dim_app_server::hooks_settings::install(&mut builder, Some(home.0.clone()));
+        dim_app_server::hooks_settings::install(&mut builder);
         dim_agent_capabilities::hooks::install(&mut builder);
         let server = serve(
             builder,
@@ -605,7 +605,7 @@ fn a_stop_hook_exports_its_session_from_dimcode_home() {
         assert!(done.exists(), "the Stop hook did not finish its export");
         assert_eq!(
             fs::read_to_string(&received).unwrap_or_default(),
-            home.0.to_str().unwrap(),
+            fs::canonicalize(&home.0).unwrap().to_str().unwrap(),
             "the hook was given the daemon's own product home"
         );
         let text = fs::read_to_string(&exported).unwrap_or_default();

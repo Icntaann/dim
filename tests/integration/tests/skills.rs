@@ -6,7 +6,7 @@ use dim_agent_capabilities::{
     skill_settings::{SOURCE, SkillInstallSource, SkillInstallation, SkillSettings},
     skills::{
         CatalogChanged, MemorySkillSettings, RefreshTarget, Replace, SelectedSkill, SkillIssue,
-        SkillPreview, SkillStatus, SkillsBranch, SkillsError, catalog_changes,
+        SkillPreview, SkillStatus, SkillsBranch, SkillsError, SkillsFaceError, catalog_changes,
     },
 };
 use dim_agent_runtime::*;
@@ -845,7 +845,7 @@ async fn a_late_update_response_does_not_overwrite_a_newer_setting() {
         .await
         .unwrap();
     let catalog = root
-        .get_at(&dim_agent_capabilities::skills::owner_key())
+        .get_at(&dim_agent_capabilities::skills::management_key())
         .unwrap();
     let b = format!("workspace:{}:b", layout.project.to_string_lossy());
 
@@ -988,22 +988,78 @@ async fn unavailable_settings_isolate_skills_and_refresh_recovers_existing_sessi
         .and_then(|owner| owner.service::<SkillsBranch>())
         .unwrap();
     let native_error = skills.list().unwrap_err();
-    assert!(matches!(native_error, SkillsError::SettingsRead(_)));
-    let wire_error = rutis_bridge::session::HostDispatch::invoke(
-        skills.as_ref(),
-        "list",
-        rutis_bridge::session::Value::List(vec![serde_json::json!({}).into()]),
+    assert!(matches!(
+        native_error,
+        SkillsFaceError::SkillsUnavailable { .. }
+    ));
+    let routed = env.agent.routed_session(session.id()).unwrap();
+    let scope = routed.scope();
+    let wire_error = scope
+        .line_call(LineCall::new("main", "skillsBranch", "list", vec![]))
+        .await
+        .unwrap_err();
+    let RouteError::Owner {
+        code,
+        data,
+        message,
+        ..
+    } = wire_error
+    else {
+        panic!("unexpected error: {wire_error:?}");
+    };
+    assert_eq!(code.as_deref(), Some(native_error.code()));
+    assert_eq!(code.as_deref(), Some("skills_unavailable"));
+    assert_eq!(
+        data.as_deref(),
+        Some(&serde_json::to_value(&native_error).unwrap())
+    );
+    assert_eq!(message, native_error.to_string());
+    let catalog_face = env
+        .root
+        .get_at::<dyn rutis_bridge::session::HostDispatch>(&rutis_bridge::session::host_key(
+            "skillsCatalog",
+        ))
+        .unwrap();
+    let native_catalog_error = env
+        .root
+        .get::<dim_agent_capabilities::skills::SkillsCatalog>()
+        .unwrap()
+        .plugins()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        native_catalog_error,
+        SkillsFaceError::SkillsUnavailable { .. }
+    ));
+    let wire_catalog_error = rutis_bridge::session::settle(
+        catalog_face
+            .invoke("plugins", rutis_bridge::session::Value::List(vec![]))
+            .unwrap(),
     )
+    .await
     .unwrap_err();
-    assert_eq!(wire_error.code(), Some(native_error.code()));
-    assert!(wire_error.to_string().contains(&native_error.to_string()));
-    let invalid = rutis_bridge::session::HostDispatch::invoke(
-        skills.as_ref(),
-        "list",
-        rutis_bridge::session::Value::List(vec![serde_json::json!({"extra":true}).into()]),
-    )
-    .unwrap_err();
-    assert_eq!(invalid.code(), Some("invalid_request"));
+    assert_eq!(
+        wire_catalog_error.code(),
+        Some("skills_unavailable"),
+        "{wire_catalog_error}"
+    );
+    assert_eq!(
+        wire_catalog_error.data(),
+        Some(serde_json::to_value(&native_catalog_error).unwrap())
+    );
+    let invalid = scope
+        .line_call(LineCall::new(
+            "main",
+            "skillsBranch",
+            "list",
+            vec![serde_json::json!({"extra": true})],
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(invalid, RouteError::Owner { .. }),
+        "unexpected error: {invalid}"
+    );
 
     env.model.push(Step::Tool("gate", serde_json::json!({})));
     env.gate.release.notify_one();
@@ -1123,7 +1179,7 @@ async fn a_failed_read_back_is_reported_and_recovered_by_the_next_query() {
         .await
         .unwrap();
     let catalog = root
-        .get_at(&dim_agent_capabilities::skills::owner_key())
+        .get_at(&dim_agent_capabilities::skills::management_key())
         .unwrap();
     let b = format!("workspace:{}:b", layout.project.to_string_lossy());
 
@@ -1949,7 +2005,7 @@ async fn a_new_catalog_restores_installations_from_settings() {
         .await
         .unwrap();
     let restored = root
-        .get_at(&dim_agent_capabilities::skills::owner_key())
+        .get_at(&dim_agent_capabilities::skills::management_key())
         .unwrap();
     let installations = restored.installations().await.unwrap();
     assert_eq!(installations["acme-skills"].skills, ["writing/review"]);

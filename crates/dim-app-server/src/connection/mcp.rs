@@ -2,7 +2,7 @@ use super::*;
 pub(super) use crate::mcp::management::error;
 use crate::{
     agents::AgentHost,
-    mcp::{McpSession, McpSessionState},
+    mcp::{McpSession, McpSessionState, McpStateChanged, session_state_changes},
 };
 use dim_agent_capabilities::tool_registry::{ToolSourcesState, ToolSourcesView};
 use rutis::host::{FiberState, FiberStatusChanged};
@@ -92,8 +92,21 @@ impl Connection {
         }) else {
             return;
         };
+        let (mcp_signal, mut mcp_changed) = watch::channel(());
+        let Ok(state_listener) = host
+            .ctx
+            .listen::<McpStateChanged>()
+            .name(session_state_changes(session.id()))
+            .on(move |_, _| {
+                mcp_signal.send_replace(());
+                async { Ok(None) }
+            })
+        else {
+            let _ = listener.dispose().await;
+            return;
+        };
         let mut owners: Option<(Arc<McpSession>, Arc<ToolSourcesView>)> = None;
-        let mut watches = None;
+        let mut tools_watch = None;
         let mut last = None;
         loop {
             if let (Ok(mcp), Ok(tools)) = (
@@ -105,15 +118,13 @@ impl Connection {
                 })
             {
                 last = None;
-                watches = Some((mcp.subscribe(), tools.subscribe()));
+                let _ = mcp_changed.borrow_and_update();
+                tools_watch = Some(tools.subscribe());
                 owners = Some((mcp, tools));
             }
-            if let Some((mcp, tools)) = &mut watches {
-                let state = project_state(
-                    session.id(),
-                    mcp.borrow_and_update().clone(),
-                    tools.borrow_and_update().clone(),
-                );
+            if let (Some((mcp, _)), Some(tools)) = (&owners, &mut tools_watch) {
+                let state =
+                    project_state(session.id(), mcp.state(), tools.borrow_and_update().clone());
                 let closed = state.closed;
                 if last.as_ref() != Some(&state) {
                     last = Some(state.clone());
@@ -122,7 +133,7 @@ impl Connection {
                     }
                 }
                 if closed {
-                    watches = None;
+                    tools_watch = None;
                     owners = None;
                     continue;
                 }
@@ -133,22 +144,23 @@ impl Connection {
                 _ = session.closed() => break,
                 result = active.changed() => if result.is_err() { break },
                 result = async {
-                    match &mut watches {
-                        Some((mcp, tools)) => tokio::select! {
-                            r = mcp.changed() => r,
+                    match &mut tools_watch {
+                        Some(tools) => tokio::select! {
+                            r = mcp_changed.changed() => r,
                             r = tools.changed() => r,
                         },
                         None => std::future::pending().await,
                     }
                 } => {
                     if result.is_err() {
-                        watches = None;
+                        tools_watch = None;
                         owners = None;
                         continue;
                     }
                 }
             }
         }
+        let _ = state_listener.dispose().await;
         let _ = listener.dispose().await;
     }
 }

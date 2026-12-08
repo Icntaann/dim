@@ -2184,16 +2184,15 @@ async fn a_temporary_mcp_approval_names_its_owner_per_receiving_connection() {
         }
     })
     .await;
-    let mut sources = mcp.subscribe();
     settled("the configured MCP entry is ready", async move {
         loop {
             if matches!(
-                sources.borrow_and_update().servers.get("docs"),
+                mcp.state().servers.get("docs"),
                 Some(McpSourceState::Ready { .. })
             ) {
                 return;
             }
-            sources.changed().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;

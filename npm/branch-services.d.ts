@@ -1278,12 +1278,44 @@ export interface ShellSession {
   runCommand(request: ShellCommandRequest): Promise<import('./plugin.js').ToolResult>
 }
 
-export type SkillsConfigReply = {
-  instructions?: string | null
+export type SkillRoot = {
+  plugin: string
+  root: string
 }
 
-export interface SkillsConfig {
-  get(): Promise<SkillsConfigReply>
+export type SkillsFaceError =
+  | { code: "closed" }
+  | { code: "skills_unavailable"; message: string }
+  | { code: "skills_write_failed"; message: string }
+  | { code: "skills_conflict"; message: string }
+  | { code: "skills_sync_failed"; message: string }
+
+export type PluginRoot = {
+  plugin: string
+}
+
+export interface SkillsCatalog {
+  /** @throws {SkillsFaceErrorThrown} */
+  register(request: SkillRoot): Promise<import('./plugin.js').SkillIssue[]>
+  /** @throws {SkillsFaceErrorThrown} */
+  withdraw(request: PluginRoot): Promise<void>
+  /** @throws {SkillsFaceErrorThrown} */
+  plugins(): Promise<string[]>
+  /** @throws {SkillsFaceErrorThrown} */
+  issues(request: PluginRoot): Promise<import('./plugin.js').SkillIssue[]>
+  instructions(): Promise<string | null>
+}
+
+export type SkillSummary = {
+  id: string
+  name: string
+  description: string
+  userInvocable: boolean
+}
+
+export interface SkillsBranch {
+  /** @throws {SkillsFaceErrorThrown} */
+  list(): Promise<SkillSummary[]>
 }
 
 export type TimelineInfo = {
@@ -2259,6 +2291,81 @@ export interface ProcessActivity {
   release(id: number | bigint): Promise<boolean>
 }
 
+export type RegisterHooksPlugin = {
+  plugin: string
+  dir: string
+  document: import('./plugin.js').BridgeJsonValue
+}
+
+export type HooksFaceError =
+  | { code: "unknown_source"; message: string }
+  | { code: "invalid"; message: string }
+  | { code: "invalid_scope"; message: string }
+  | { code: "invalid_document"; message: string; reason?: string | null }
+  | { code: "user_only"; message: string }
+  | { code: "conflict"; message: string }
+  | { code: "unsynced"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "storage"; message: string }
+
+export type HooksPluginRequest = {
+  plugin: string
+}
+
+export type HookRefusal = {
+  detail: string
+  reason?: string | null
+}
+
+export type HookSourcesRequest = {
+  cwd: string
+}
+
+export type HookSourcesSnapshot = {
+  sources: import('./plugin.js').HookSourceSnapshot[]
+}
+
+export interface HooksService {
+  /** @throws {HooksFaceErrorThrown} */
+  register(request: RegisterHooksPlugin): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  withdraw(request: HooksPluginRequest): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  plugins(): Promise<string[]>
+  refusal(request: HooksPluginRequest): Promise<HookRefusal | null>
+  /** @throws {HooksFaceErrorThrown} */
+  sources(request: HookSourcesRequest): Promise<HookSourcesSnapshot>
+}
+
+export type RegisterMcpPlugin = {
+  plugin: string
+  dir: string
+  document: import('./plugin.js').BridgeJsonValue
+}
+
+export type McpFaceError =
+  | { code: "mcp_invalid_config"; message: string; reason?: string | null }
+  | { code: "mcp_settings_conflict"; message: string }
+  | { code: "mcp_settings_read"; message: string }
+  | { code: "service_reloading" }
+  | { code: "operation_interrupted"; message: string }
+  | { code: "mcp_unavailable"; message: string }
+
+export type McpPluginRequest = {
+  plugin: string
+}
+
+export interface McpService {
+  /** @throws {McpFaceErrorThrown} */
+  register(request: RegisterMcpPlugin): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  withdraw(request: McpPluginRequest): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  plugins(): Promise<string[]>
+  refusal(request: McpPluginRequest): Promise<[string, string | null] | null>
+}
+
 export type McpSourceState =
   | { state: "disabled" }
   | { state: "connecting" }
@@ -2656,6 +2763,9 @@ export type ExecutionSettingsErrorThrown = RustError<"ExecutionSettingsError", "
 /** What a method returning `Err(FileError)` throws. */
 export type FileErrorThrown = RustError<"FileError", "invalid" | "missing_parent" | "too_large" | "rejected" | "io" | "unsynced" | "cancelled" | "closed", FileError>
 
+/** What a method returning `Err(HooksFaceError)` throws. */
+export type HooksFaceErrorThrown = RustError<"HooksFaceError", "unknown_source" | "invalid" | "invalid_scope" | "invalid_document" | "user_only" | "conflict" | "unsynced" | "closed" | "cancelled" | "storage", HooksFaceError>
+
 /** What a method returning `Err(HostError)` throws. */
 export type HostErrorThrown = RustError<"HostError", "Failed" | "Cancelled", undefined>
 
@@ -2670,6 +2780,9 @@ export type McpAppErrorThrown = RustError<"McpAppError", "Absent" | "Unsupported
 
 /** What a method returning `Err(McpError)` throws. */
 export type McpErrorThrown = RustError<"McpError", "Settings" | "InvalidId" | "UnknownServer" | "InvalidEntry" | "MoveConflict" | "MovePartial" | "CredentialsAreUserScoped" | "StaleSecretRecord" | "ImportConflict" | "ImportPartial" | "Disabled" | "Unavailable" | "Server" | "Auth" | "Closed" | "Cancelled" | "Worker", undefined>
+
+/** What a method returning `Err(McpFaceError)` throws. */
+export type McpFaceErrorThrown = RustError<"McpFaceError", "mcp_invalid_config" | "mcp_settings_conflict" | "mcp_settings_read" | "service_reloading" | "operation_interrupted" | "mcp_unavailable", McpFaceError>
 
 /** What a method returning `Err(MetadataError)` throws. */
 export type MetadataErrorThrown = RustError<"MetadataError", "conflict" | "not_found" | "storage", MetadataError>
@@ -2722,6 +2835,9 @@ export type SettingsFaceErrorThrown = RustError<"SettingsFaceError", "invalid" |
 /** What a method returning `Err(ShellCommandError)` throws. */
 export type ShellCommandErrorThrown = RustError<"ShellCommandError", string, ShellCommandError>
 
+/** What a method returning `Err(SkillsFaceError)` throws. */
+export type SkillsFaceErrorThrown = RustError<"SkillsFaceError", "closed" | "skills_unavailable" | "skills_write_failed" | "skills_conflict" | "skills_sync_failed", SkillsFaceError>
+
 /** What a method returning `Err(StoreFault)` throws. */
 export type StoreFaultThrown = RustError<"StoreFault", "invalid" | "closed" | "cancelled" | "storage", StoreFault>
 
@@ -2765,7 +2881,8 @@ export interface Services {
   promptSuggestionSettings: PromptSuggestionSettings
   providerService: ProviderService
   shellSession: ShellSession
-  skillsConfig: SkillsConfig
+  skillsCatalog: SkillsCatalog
+  skillsBranch: SkillsBranch
   timelineTree: TimelineTree
   branchLine: BranchLine
   toolchainSourceHost: ToolchainSourceHost
@@ -2787,6 +2904,8 @@ export interface Services {
   collaborationConfig: CollaborationConfig
   collaborationDirectory: CollaborationDirectory
   processActivity: ProcessActivity
+  hooksService: HooksService
+  mcpService: McpService
   mcpSession: McpSession
   pluginFiles: PluginFiles
   settings: Settings
@@ -2807,6 +2926,7 @@ export type LineFaces = {
   permission: Omit<Permission, 'admitDecision' | 'advise' | 'decide'>
   prompt: Prompt
   shellSession: ShellSession
+  skillsBranch: SkillsBranch
   timeline: Timeline
   timelineContext: TimelineContext
   wait: Wait
@@ -2821,7 +2941,6 @@ export type SessionFaces = {
   questions: Questions
   sessionLanguage: SessionLanguage
   sessionLoader: SessionLoader
-  skillsConfig: SkillsConfig
   submitChecksFace: SubmitChecksFace
   timelineStore: Omit<TimelineStoreFace, 'commits'>
   timelineTree: Omit<TimelineTree, 'create'>

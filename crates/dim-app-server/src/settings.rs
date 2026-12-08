@@ -89,25 +89,6 @@ impl SettingsError {
     }
 }
 pub type Result<T> = std::result::Result<T, SettingsError>;
-impl SettingsError {
-    pub(crate) fn code(&self) -> &'static str {
-        match self {
-            Self::UnknownSource => "unknown_source",
-            Self::InvalidSource => "invalid",
-            Self::InvalidScope(_) => "invalid_scope",
-            Self::Document(_)
-            | Self::DocumentShape { .. }
-            | Self::Invalid(_)
-            | Self::Registration { .. } => "invalid_document",
-            Self::UserOnlyField(_) => "user_only",
-            Self::Conflict => "conflict",
-            Self::Storage(FileError::Unsynced { .. }) => "unsynced",
-            Self::Closed => "closed",
-            Self::Cancelled => "cancelled",
-            Self::Storage(_) | Self::Persistence | Self::Worker(_) => "storage",
-        }
-    }
-}
 
 pub use dim_agent_capabilities::settings::{SettingsChanged, SettingsScope, settings_changes};
 

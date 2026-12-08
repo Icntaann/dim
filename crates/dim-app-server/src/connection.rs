@@ -5,7 +5,7 @@ use crate::{
     control::ServerControl,
     outbound::{Admission, Frame, Sender},
     protocol::*,
-    skills_management::skills_error,
+    skills_management::skills_face_error,
 };
 use dim_agent_capabilities::{
     host::{HostError, HostErrorKind, ModelPortError},
@@ -1787,7 +1787,7 @@ impl Connection {
                     .line(&p.branch_id)
                     .and_then(|owner| owner.service::<SkillsBranch>())?
                     .list()
-                    .map_err(skills_error)?;
+                    .map_err(skills_face_error)?;
                 Reply::SessionSkills(SessionSkillsResult { skills })
             }
             Call::ModelUpdate(p) => {

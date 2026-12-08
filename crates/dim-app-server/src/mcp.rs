@@ -1,8 +1,6 @@
 mod auth;
 pub mod config;
 mod discovery;
-mod face;
-pub use face::McpService as McpServiceBinding;
 mod import;
 pub(crate) mod management;
 mod publication;
@@ -17,7 +15,7 @@ mod temporary;
 pub use publication::{McpApplication, McpOwner, McpPublication};
 pub use session::{
     McpAppCallResult, McpAppError, McpSession, McpSessionPlugin, McpSessionState, McpSourceState,
-    McpWidgetResult, install,
+    McpStateChanged, McpWidgetResult, install, state_changes as session_state_changes,
 };
 
 use crate::settings::{BusinessDocument, Settings, SettingsError, SettingsScope};
@@ -402,57 +400,217 @@ pub struct McpService {
     gate: Mutex<()>,
     tasks: TaskTracker,
 }
-pub fn owner_key() -> Key<McpService> {
-    Key::named("dim/mcp/owner")
+pub fn management_key() -> Key<McpOperations> {
+    Key::named("dim/mcp/management")
 }
 
-impl McpService {
-    pub(crate) fn protected(&self) -> BTreeSet<String> {
-        self.credentials.variables().variables
+#[derive(Clone)]
+pub struct McpOperations(Arc<McpService>);
+impl McpOperations {
+    pub fn new(owner: Arc<McpService>) -> Self {
+        Self(owner)
+    }
+
+    pub fn project_root(&self, cwd: &std::path::Path) -> Option<usize> {
+        self.0
+            .settings
+            .authorized_projects()
+            .into_iter()
+            .find(|project| std::path::Path::new(&project.cwd) == cwd)
+            .map(|project| project.root)
+    }
+
+    pub fn applied(&self) -> tokio::sync::watch::Receiver<BTreeMap<McpSource, McpApplication>> {
+        self.0.publication.applied()
+    }
+
+    pub fn refresh(&self) {
+        self.0.publication.refresh();
     }
 
     pub async fn server(
-        self: &Arc<Self>,
+        &self,
         instance_owner: McpOwner,
         project: Option<usize>,
         id: String,
         cancel: &CancellationToken,
     ) -> Result<Arc<McpConnection>> {
-        let owner = self.clone();
-        self.run(cancel, move |_, cancel| async move {
-            owner
-                .publication
-                .acquire(instance_owner, project, id, &cancel)
-                .await
-        })
-        .await
+        self.0
+            .clone()
+            .server(instance_owner, project, id, cancel)
+            .await
     }
 
     pub async fn disconnect(
-        self: &Arc<Self>,
+        &self,
         source: impl Into<McpSource>,
         id: String,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let source = source.into();
-        let owner = self.clone();
-        self.run(cancel, move |_, cancel| async move {
-            owner.publication.disconnect(source, id, &cancel).await
-        })
-        .await
+        self.0.clone().disconnect(source, id, cancel).await
     }
 
     pub fn application(&self, source: impl Into<McpSource>) -> McpApplication {
-        self.publication.application(source.into())
+        self.0.application(source)
     }
 
-    pub async fn register_plugin(
+    pub async fn catalog(
         &self,
-        plugin: String,
-        dir: std::path::PathBuf,
-        document: serde_json::Value,
+        project: Option<usize>,
+        cancel: &CancellationToken,
+    ) -> Result<McpCatalog> {
+        self.0.catalog(project, cancel).await
+    }
+
+    pub async fn entry(
+        &self,
+        source: McpSource,
+        id: String,
+        cancel: &CancellationToken,
+    ) -> Result<McpServerEntry> {
+        self.0.entry(source, id, cancel).await
+    }
+
+    pub async fn editable(
+        &self,
+        source: McpSource,
+        id: String,
+        cancel: &CancellationToken,
+    ) -> Result<McpEditableEntry> {
+        self.0.editable(source, id, cancel).await
+    }
+
+    pub async fn overlay(
+        &self,
+        source: SettingsScope,
+        id: String,
+        cancel: &CancellationToken,
+    ) -> Result<Option<McpSecretEntry>> {
+        self.0.overlay(source, id, cancel).await
+    }
+
+    pub async fn clear_secret_if(
+        &self,
+        source: SettingsScope,
+        id: String,
+        generation: String,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        self.0.clear_secret_if(source, id, generation, cancel).await
+    }
+
+    pub async fn update(
+        &self,
+        source: SettingsScope,
+        expected: String,
+        id: String,
+        change: McpChange,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        self.0.update(source, expected, id, change, cancel).await
+    }
+
+    pub async fn move_entry(
+        &self,
+        from: McpSource,
+        to: McpSource,
+        id: String,
+        expected_from: String,
+        expected_to: String,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.0
+            .move_entry(from, to, id, expected_from, expected_to, cancel)
+            .await
+    }
+}
+
+#[derive(Debug, serde::Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum McpFaceError {
+    #[error("{message}")]
+    McpInvalidConfig {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'static str>,
+    },
+    #[error("{message}")]
+    McpSettingsConflict { message: String },
+    #[error("{message}")]
+    McpSettingsRead { message: String },
+    #[error("Server service is reloading; retry")]
+    ServiceReloading,
+    #[error("{message}")]
+    OperationInterrupted { message: String },
+    #[error("{message}")]
+    McpUnavailable { message: String },
+}
+
+impl McpFaceError {
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::McpInvalidConfig { reason, .. } => *reason,
+            _ => None,
+        }
+    }
+}
+
+impl From<McpError> for McpFaceError {
+    fn from(error: McpError) -> Self {
+        match error {
+            McpError::Settings(SettingsError::Conflict) => Self::McpSettingsConflict {
+                message: SettingsError::Conflict.to_string(),
+            },
+            McpError::Settings(
+                error @ (SettingsError::Invalid(_)
+                | SettingsError::Document(_)
+                | SettingsError::DocumentShape { .. }),
+            ) => Self::McpInvalidConfig {
+                message: error.to_string(),
+                reason: error.reason(),
+            },
+            error @ (McpError::InvalidId | McpError::InvalidEntry(_)) => Self::McpInvalidConfig {
+                message: error.to_string(),
+                reason: None,
+            },
+            McpError::Closed
+            | McpError::Settings(SettingsError::Closed)
+            | McpError::Auth(McpAuthError::Closed) => Self::ServiceReloading,
+            error @ (McpError::Cancelled | McpError::Settings(SettingsError::Cancelled)) => {
+                Self::OperationInterrupted {
+                    message: error.to_string(),
+                }
+            }
+            McpError::Settings(SettingsError::Worker(_)) => Self::McpSettingsRead {
+                message: "MCP worker failed".into(),
+            },
+            McpError::Settings(error) => Self::McpSettingsRead {
+                message: error.to_string(),
+            },
+            McpError::Worker(_) => Self::McpUnavailable {
+                message: "MCP worker failed".into(),
+            },
+            error => Self::McpUnavailable {
+                message: error.to_string(),
+            },
+        }
+    }
+}
+
+#[rutis::service]
+impl McpService {
+    pub async fn register(
+        &self,
+        request: RegisterMcpPlugin,
+    ) -> std::result::Result<(), McpFaceError> {
+        let cancel = CancellationToken::new();
+        let _cancelled = cancel.clone().drop_guard();
+        let RegisterMcpPlugin {
+            plugin,
+            dir,
+            document,
+        } = request;
+        let dir = std::path::PathBuf::from(dir);
         let valid = McpSettings::from_value(document).and_then(|mut document| {
             if let Some(error) = document.invalid_entries().values().next() {
                 return Err(SettingsError::Document(error.to_string()));
@@ -472,11 +630,11 @@ impl McpService {
         });
         let result = match valid {
             Ok(registration) => {
-                self.set_plugin(plugin.clone(), Some(registration), cancel)
+                self.set_plugin(plugin.clone(), Some(registration), &cancel)
                     .await
             }
             Err(error) => {
-                let _ = self.set_plugin(plugin.clone(), None, cancel).await;
+                let _ = self.set_plugin(plugin.clone(), None, &cancel).await;
                 Err(error.into())
             }
         };
@@ -492,32 +650,95 @@ impl McpService {
                 refused.remove(&plugin);
             }
         };
-        result
+        Ok(result?)
     }
 
-    pub async fn withdraw_plugin(&self, plugin: String, cancel: &CancellationToken) -> Result<()> {
-        self.refused.lock().unwrap().remove(&plugin);
-        self.set_plugin(plugin, None, cancel).await
+    pub async fn withdraw(
+        &self,
+        request: McpPluginRequest,
+    ) -> std::result::Result<(), McpFaceError> {
+        let cancel = CancellationToken::new();
+        let _cancelled = cancel.clone().drop_guard();
+        self.refused.lock().unwrap().remove(&request.plugin);
+        Ok(self.set_plugin(request.plugin, None, &cancel).await?)
     }
 
-    pub fn plugin_refusal(&self, plugin: &str) -> Option<McpPluginRefusal> {
-        self.refused.lock().unwrap().get(plugin).cloned()
+    pub async fn plugins(&self) -> std::result::Result<Vec<String>, McpFaceError> {
+        let cancel = CancellationToken::new();
+        let _cancelled = cancel.clone().drop_guard();
+        Ok(self
+            .run(&cancel, move |settings, cancel| async move {
+                Ok(crate::settings::read_typed::<McpPluginServers>(
+                    &settings,
+                    SettingsScope::User,
+                    &cancel,
+                )
+                .await?
+                .document
+                .plugins
+                .into_keys()
+                .collect())
+            })
+            .await?)
     }
 
-    pub async fn plugins(&self, cancel: &CancellationToken) -> Result<Vec<String>> {
-        self.run(cancel, move |settings, cancel| async move {
-            Ok(crate::settings::read_typed::<McpPluginServers>(
-                &settings,
-                SettingsScope::User,
-                &cancel,
-            )
-            .await?
-            .document
-            .plugins
-            .into_keys()
-            .collect())
+    pub fn refusal(&self, request: McpPluginRequest) -> Option<McpPluginRefusal> {
+        self.refused.lock().unwrap().get(&request.plugin).cloned()
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterMcpPlugin {
+    pub plugin: String,
+    pub dir: String,
+    pub document: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpPluginRequest {
+    pub plugin: String,
+}
+
+impl McpService {
+    pub(in crate::mcp) fn protected(&self) -> BTreeSet<String> {
+        self.credentials.variables().variables
+    }
+
+    pub(in crate::mcp) async fn server(
+        self: &Arc<Self>,
+        instance_owner: McpOwner,
+        project: Option<usize>,
+        id: String,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<McpConnection>> {
+        let owner = self.clone();
+        self.run(cancel, move |_, cancel| async move {
+            owner
+                .publication
+                .acquire(instance_owner, project, id, &cancel)
+                .await
         })
         .await
+    }
+
+    pub(in crate::mcp) async fn disconnect(
+        self: &Arc<Self>,
+        source: impl Into<McpSource>,
+        id: String,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let source = source.into();
+        let owner = self.clone();
+        self.run(cancel, move |_, cancel| async move {
+            owner.publication.disconnect(source, id, &cancel).await
+        })
+        .await
+    }
+
+    pub(in crate::mcp) fn application(&self, source: impl Into<McpSource>) -> McpApplication {
+        self.publication.application(source.into())
     }
 
     async fn set_plugin(
@@ -576,7 +797,7 @@ impl McpService {
         Ok(())
     }
 
-    pub async fn catalog(
+    pub(in crate::mcp) async fn catalog(
         &self,
         project: Option<usize>,
         cancel: &CancellationToken,
@@ -689,7 +910,7 @@ impl McpService {
         .await
     }
 
-    pub async fn entry(
+    pub(in crate::mcp) async fn entry(
         &self,
         source: McpSource,
         id: String,
@@ -698,7 +919,7 @@ impl McpService {
         Ok(self.resolved(source, id, cancel).await?.entry)
     }
 
-    pub async fn resolved(
+    pub(in crate::mcp) async fn resolved(
         &self,
         source: McpSource,
         id: String,
@@ -757,7 +978,7 @@ impl McpService {
         .await
     }
 
-    pub async fn editable(
+    pub(in crate::mcp) async fn editable(
         &self,
         source: McpSource,
         id: String,
@@ -858,7 +1079,7 @@ impl McpService {
         .await
     }
 
-    pub async fn overlay(
+    pub(in crate::mcp) async fn overlay(
         &self,
         source: SettingsScope,
         id: String,
@@ -873,7 +1094,7 @@ impl McpService {
         .await
     }
 
-    pub async fn clear_secret_if(
+    pub(in crate::mcp) async fn clear_secret_if(
         &self,
         source: SettingsScope,
         id: String,
@@ -890,7 +1111,7 @@ impl McpService {
         .await
     }
 
-    pub(crate) async fn connected(
+    pub(in crate::mcp) async fn connected(
         &self,
         scope: SettingsScope,
         id: String,
@@ -924,7 +1145,7 @@ impl McpService {
         .await
     }
 
-    async fn test(
+    pub(in crate::mcp) async fn test(
         &self,
         ctx: Ctx,
         id: String,
@@ -979,7 +1200,7 @@ impl McpService {
         .await
     }
 
-    pub async fn update(
+    pub(in crate::mcp) async fn update(
         &self,
         source: SettingsScope,
         expected: String,
@@ -1020,7 +1241,7 @@ impl McpService {
         Ok(revision)
     }
 
-    pub(crate) async fn preview_import(
+    pub(in crate::mcp) async fn preview_import(
         &self,
         source: SettingsScope,
         document: McpSettings,
@@ -1041,7 +1262,7 @@ impl McpService {
         .await
     }
 
-    pub(crate) async fn import_entries(
+    pub(in crate::mcp) async fn import_entries(
         &self,
         source: SettingsScope,
         expected: String,
@@ -1055,7 +1276,7 @@ impl McpService {
         .await
     }
 
-    pub async fn move_entry(
+    pub(in crate::mcp) async fn move_entry(
         &self,
         from: McpSource,
         to: McpSource,
@@ -1725,13 +1946,11 @@ impl DynPlugin for McpPlugin {
                 auth.clone(),
             )?;
             ctx.provide_as::<McpAuth>(auth)?;
-            ctx.provide_at(owner_key(), service.clone())?;
-            let binding = Arc::new(McpServiceBinding(service));
-            ctx.provide_as::<McpServiceBinding>(binding.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("mcpService"),
-                binding,
+            ctx.provide_at(
+                management_key(),
+                Arc::new(McpOperations::new(service.clone())),
             )?;
+            ctx.provide_as::<McpService>(service)?;
             parts.register(
                 ctx,
                 dim_agent_runtime::PartScope::Session,
