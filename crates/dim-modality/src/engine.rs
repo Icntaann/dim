@@ -3800,6 +3800,9 @@ fn stderr_tail(stderr: &[u8]) -> String {
 }
 
 #[cfg(test)]
+mod shutdown_flow;
+
+#[cfg(test)]
 mod tests {
     use super::confinement_code;
     use dim_agent_capabilities::host_platform::{ConfinedError, ConfinedStream};
