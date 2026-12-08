@@ -325,12 +325,14 @@ struct Collect;
 impl ToolDriver for Collect {
     fn definitions(&self) -> Vec<ToolDefinition> {
         let mut tools = MockTools.definitions();
-        tools.push(dim_agent_capabilities::tool_registry::definition(
+        let mut collect = dim_agent_capabilities::tool_registry::definition(
             "collect",
             "Return a bundle with context messages.",
             json!({"type": "object", "additionalProperties": false, "properties": {
                 "tag": {"type": "string"}}}),
-        ));
+        );
+        collect.risk = Some("session".into());
+        tools.push(collect);
         tools
     }
     fn execute(
