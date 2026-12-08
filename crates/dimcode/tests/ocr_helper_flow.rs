@@ -1,6 +1,7 @@
 #![cfg(target_os = "macos")]
 use dim_agent_capabilities::host_platform::{
     ConfinedError, ConfinedOutput, ConfinedSpec, Confinement, ShellStatus, SystemServices,
+    confined_for_test,
 };
 use serde_json::Value;
 use std::ffi::OsString;
@@ -47,31 +48,31 @@ async fn run(
         "text".into(),
     ];
     args.extend(extra_args.iter().copied().map(OsString::from));
-    platform
-        .spawn_confined_process(
-            ConfinedSpec {
-                executable: PathBuf::from(env!("CARGO_BIN_EXE_dimcode")),
-                args,
-                env: vec![
-                    (OsString::from("HOME"), cache.clone().into_os_string()),
-                    (
-                        OsString::from("CFFIXED_USER_HOME"),
-                        cache.clone().into_os_string(),
-                    ),
-                    (OsString::from("TMPDIR"), tmp.clone().into_os_string()),
-                ],
-            },
-            Confinement {
-                read: vec![input.to_owned()],
-                write: vec![work, tmp, cache],
-                timeout: Duration::from_secs(300),
-                stdout_limit: 64 * 1024,
-                stderr_limit: 64 * 1024,
-                services: SystemServices::OnDeviceRecognition,
-            },
-            CancellationToken::new(),
-        )
-        .await
+    confined_for_test(
+        &platform,
+        ConfinedSpec {
+            executable: PathBuf::from(env!("CARGO_BIN_EXE_dimcode")),
+            args,
+            env: vec![
+                (OsString::from("HOME"), cache.clone().into_os_string()),
+                (
+                    OsString::from("CFFIXED_USER_HOME"),
+                    cache.clone().into_os_string(),
+                ),
+                (OsString::from("TMPDIR"), tmp.clone().into_os_string()),
+            ],
+        },
+        Confinement {
+            read: vec![input.to_owned()],
+            write: vec![work, tmp, cache],
+            timeout: Duration::from_secs(300),
+            stdout_limit: 64 * 1024,
+            stderr_limit: 64 * 1024,
+            services: SystemServices::OnDeviceRecognition,
+        },
+        CancellationToken::new(),
+    )
+    .await
 }
 
 fn line(output: &ConfinedOutput) -> Value {

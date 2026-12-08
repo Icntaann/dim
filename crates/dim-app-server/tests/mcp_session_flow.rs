@@ -10,7 +10,7 @@ use dim_agent_capabilities::host_platform::{HostFacts, HostPlatform, ShellStatus
 use dim_agent_capabilities::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, MockTools},
-    approval::{Approval, ApprovalToolMetas},
+    approval::{Approval, ApprovalToolMetas, DecideRequest},
     defaults,
     history::HistoryRenderer,
     host::*,
@@ -810,7 +810,7 @@ impl Env {
             .unwrap()
             .service::<Approval>()
             .unwrap()
-            .decide(approval_id.into(), ApprovalDecision::Allow)
+            .decide(DecideRequest::new(approval_id, ApprovalDecision::Allow))
             .await
             .unwrap();
         tokio::time::timeout(FLOW_GUARD, session.idle("main"))
@@ -5508,13 +5508,14 @@ async fn call(env: &Env, session: &Session, name: &str) -> usize {
         let answered = answered.clone();
         tokio::spawn(async move {
             loop {
-                let mut pending = Vec::new();
-                approval.replay(|request, _| pending.push(request.approval_id.clone()));
-                for id in pending {
+                for request in approval.pending() {
+                    let id = request.approval_id;
                     if answered.lock().unwrap().contains(&id) {
                         continue;
                     }
-                    let _ = approval.respond(&id, ApprovalDecision::Allow).await;
+                    let _ = approval
+                        .decide(DecideRequest::new(&id, ApprovalDecision::Allow))
+                        .await;
                     answered.lock().unwrap().push(id);
                 }
                 tokio::task::yield_now().await;
@@ -7246,13 +7247,14 @@ async fn call_on(env: &Env, session: &Session, branch: &str, name: &str) -> usiz
         let answered = answered.clone();
         tokio::spawn(async move {
             loop {
-                let mut pending = Vec::new();
-                approval.replay(|request, _| pending.push(request.approval_id.clone()));
-                for id in pending {
+                for request in approval.pending() {
+                    let id = request.approval_id;
                     if answered.lock().unwrap().contains(&id) {
                         continue;
                     }
-                    let _ = approval.respond(&id, ApprovalDecision::Allow).await;
+                    let _ = approval
+                        .decide(DecideRequest::new(&id, ApprovalDecision::Allow))
+                        .await;
                     answered.lock().unwrap().push(id);
                 }
                 tokio::task::yield_now().await;
@@ -7449,12 +7451,14 @@ async fn a_pre_rename_session_keeps_its_saved_rule_across_upgrade() {
         .and_then(|line| line.service::<Permission>())
         .unwrap();
     let unpinned = permission
-        .check(
-            ApprovalCallData {
-                name: minted.clone(),
-                input: serde_json::Map::new(),
+        .decide(
+            dim_agent_capabilities::permission::DecisionRequest {
+                call: ApprovalCallData {
+                    name: minted.clone(),
+                    input: serde_json::Map::new(),
+                },
+                risk: None,
             },
-            None,
             Arc::new(|| {
                 Box::pin(async {
                     std::future::pending::<std::result::Result<(), rutis::Error>>().await
@@ -8647,12 +8651,14 @@ async fn a_failed_origin_rebuild_is_retried_under_the_same_adoption() {
         .and_then(|line| line.service::<Permission>())
         .unwrap();
     let decision = permission
-        .check(
-            ApprovalCallData {
-                name: minted.clone(),
-                input: serde_json::Map::new(),
+        .decide(
+            dim_agent_capabilities::permission::DecisionRequest {
+                call: ApprovalCallData {
+                    name: minted.clone(),
+                    input: serde_json::Map::new(),
+                },
+                risk: None,
             },
-            None,
             Arc::new(|| {
                 Box::pin(async {
                     std::future::pending::<std::result::Result<(), rutis::Error>>().await
@@ -8823,7 +8829,7 @@ async fn a_project_entry_named_like_another_source_stays_a_project_entry() {
 }
 
 #[tokio::test]
-async fn a_pending_temporary_approval_keeps_its_tool_meta_across_replay() {
+async fn a_pending_temporary_approval_keeps_its_tool_meta_across_pending_attach() {
     let env = Env::new().await;
     let session = env.session(false, PermissionPreset::WorkspaceWrite).await;
     ready(&session).await;
@@ -8838,18 +8844,29 @@ async fn a_pending_temporary_approval_keeps_its_tool_meta_across_replay() {
     let server_id = format!("temporary:{binding}:ops");
     let name = env.tool_named(&session, &server_id, "lookup/item").await;
     let (approval_id, meta) = env.call_until_approval(&session, name).await;
-    let mut replayed = None;
-    session
+    let pending = session
         .line("main")
         .unwrap()
         .service::<Approval>()
         .unwrap()
-        .replay(|request, tool| {
-            if request.approval_id == approval_id {
-                replayed = tool.map(|identity| identity.meta().clone());
-            }
-        });
-    assert_eq!(replayed, Some(meta));
+        .pending();
+    assert!(
+        pending
+            .iter()
+            .any(|request| request.approval_id == approval_id),
+        "the pending approval is returned by pending()"
+    );
+    let identity = session
+        .line("main")
+        .unwrap()
+        .get::<ApprovalToolMetas>()
+        .and_then(|metas| metas.get(&approval_id).cloned())
+        .expect("the pending approval keeps its tool identity in ApprovalToolMetas");
+    assert_eq!(identity.meta(), &meta);
+    let projected = identity.for_reader("attached-client");
+    let mut expected_projected = meta;
+    expected_projected.mcp.as_mut().unwrap().owner = Some(dim_agent_types::McpToolOwner::Unknown);
+    assert_eq!(projected, expected_projected);
     session.close().await.unwrap();
     env.close().await;
 }

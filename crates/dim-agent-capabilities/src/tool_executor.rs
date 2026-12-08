@@ -1,7 +1,7 @@
 pub mod read;
 
 use crate::{
-    approval::{AdmitCall, Approval},
+    approval::{AdmitError, AdmitRequest, Approval},
     host::*,
     tool_binding::ToolBinding,
     tool_registry::{ToolCallPublication, ToolClaim, ToolConcurrency, ToolContribution},
@@ -559,19 +559,22 @@ impl DynPlugin for ToolExecutorPlugin {
                                                     (ToolResult::error(message), "failure")
                                                 }
                                                 Ok(Err(AdmissionFailure::Failed(error))) => {
-                                                    let outcome = if matches!(
-                                                        error,
-                                                        HostError::Cancelled(_)
-                                                    ) {
-                                                        "interrupted"
-                                                    } else {
-                                                        "failure"
-                                                    };
                                                     let reloading = match &error {
                                                         HostError::Cancelled(reason) => {
                                                             reason == CAPABILITY_RELOADING
                                                         }
+                                                        HostError::Failed {
+                                                            kind: HostErrorKind::OwnerClosed,
+                                                            ..
+                                                        } => true,
                                                         _ => false,
+                                                    };
+                                                    let outcome = if reloading
+                                                        || matches!(error, HostError::Cancelled(_))
+                                                    {
+                                                        "interrupted"
+                                                    } else {
+                                                        "failure"
                                                     };
                                                     if reloading {
                                                         how = Some(SettlementDisposition::Reload);
@@ -763,24 +766,31 @@ async fn admit(
     let pinned_legacy = binding.legacy_alias(&context.request_id, &call.name);
     approval
         .admit_pinned(
-            AdmitCall {
-                source: BranchSource::Tool {
+            AdmitRequest::new(
+                ApprovalCallData {
+                    name: call.name.clone(),
+                    input: call.input.clone(),
+                },
+                BranchSource::Tool {
                     turn_id: context.turn_id.clone(),
                     request_id: context.request_id.clone(),
                     call_id: call.id.clone(),
                 },
-                call: ApprovalCallData {
-                    name: call.name.clone(),
-                    input: call.input.clone(),
-                },
-                mcp_origin,
-                mcp_owner,
-            },
-            risk,
-            cancel.clone(),
+                risk,
+            ),
+            mcp_origin,
+            mcp_owner,
             pinned_legacy,
+            &cancel,
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            AdmitError::Denied { reason } => HostError::failed(reason),
+            AdmitError::Cancelled { reason } => HostError::Cancelled(reason),
+            AdmitError::Closed => {
+                HostError::classified(HostErrorKind::OwnerClosed, CAPABILITY_RELOADING)
+            }
+        })?;
     Ok(Admitted { tool, claim, call })
 }
 

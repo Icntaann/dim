@@ -1,10 +1,12 @@
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
-    approval::{AdmitCall, Approval},
+    approval::{AdmitRequest, Approval},
     defaults,
     host::*,
     input_queue::{InputQueue, PendingRequest},
-    permission::Permission,
+    permission::{
+        AdmitDecisionRequest, AdviceReply, Decision, DecisionReply, DecisionRequest, Permission,
+    },
     wait::{Wait, WaitCallError, WaitCallRequest, WaitResult},
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -20,6 +22,17 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+
+fn cancelled_fn(token: &CancellationToken) -> dim_agent_capabilities::host::CancelledFn {
+    let token = token.clone();
+    std::sync::Arc::new(move || {
+        let token = token.clone();
+        Box::pin(async move {
+            token.cancelled().await;
+            Ok(())
+        })
+    })
+}
 
 struct HandsItsContext {
     name: &'static str,
@@ -180,19 +193,17 @@ async fn approval_decide_answers_the_admission_the_typed_service_started() {
         tokio::spawn(async move {
             approval
                 .admit(
-                    AdmitCall {
-                        source: BranchSource::Host {
-                            operation_id: "faces".into(),
-                        },
-                        call: ApprovalCallData {
+                    AdmitRequest::new(
+                        ApprovalCallData {
                             name: "echo".into(),
                             input: Default::default(),
                         },
-                        mcp_origin: None,
-                        mcp_owner: None,
-                    },
-                    None,
-                    CancellationToken::new(),
+                        BranchSource::Host {
+                            operation_id: "faces".into(),
+                        },
+                        None,
+                    ),
+                    cancelled_fn(&CancellationToken::new()),
                 )
                 .await
         })
@@ -238,7 +249,7 @@ async fn approval_decide_answers_the_admission_the_typed_service_started() {
         branch_instance,
         "approval",
         "decide",
-        vec![json!(approval_id).into(), json!("allow").into()],
+        vec![json!({"approvalId": approval_id, "decision": "allow"}).into()],
     )
     .await;
     admitted
@@ -261,7 +272,7 @@ async fn approval_decide_answers_the_admission_the_typed_service_started() {
 }
 
 #[tokio::test]
-async fn permission_check_returns_the_typed_decision() {
+async fn permission_decide_and_update_match_the_typed_service() {
     let Fixture {
         host,
         session,
@@ -273,23 +284,288 @@ async fn permission_check_returns_the_typed_decision() {
         .line("main")
         .and_then(|owner| owner.service::<Permission>())
         .unwrap();
-    let call_data = ApprovalCallData {
-        name: "echo".into(),
-        input: Default::default(),
+    let request = DecisionRequest {
+        call: ApprovalCallData {
+            name: "echo".into(),
+            input: Default::default(),
+        },
+        risk: None,
     };
     let typed = permission
-        .decide(&call_data, None, &CancellationToken::new())
+        .decide(request.clone(), cancelled_fn(&CancellationToken::new()))
         .await
         .unwrap();
     let wire = call(
         &branch_ctx,
         branch_instance,
         "permission",
-        "check",
-        vec![json!(&call_data).into(), json!(null).into(), never()],
+        "decide",
+        vec![json!(&request).into(), never()],
     )
     .await;
     assert_eq!(serde_json::to_value(&typed).unwrap(), wire);
+    let policy = PermissionPolicy {
+        preset: PermissionPreset::FullAccess,
+        ..Default::default()
+    };
+    let wire_version = call(
+        &branch_ctx,
+        branch_instance,
+        "permission",
+        "update",
+        vec![json!(0).into(), json!(&policy).into()],
+    )
+    .await;
+    let expected = session
+        .line("main")
+        .unwrap()
+        .get::<dim_agent_capabilities::permission::PermissionState>()
+        .unwrap();
+    assert_eq!(wire_version, json!(expected.version));
+    assert_eq!(expected.policy, policy);
+    let after = call(
+        &branch_ctx,
+        branch_instance,
+        "permission",
+        "decide",
+        vec![json!(&request).into(), never()],
+    )
+    .await;
+    assert_eq!(after, json!({"decision": "allow"}));
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn permission_admit_decision_and_advise_match_the_typed_service() {
+    let Fixture {
+        host,
+        session,
+        branch_ctx,
+        branch_instance,
+        ..
+    } = fixture(Arc::new(MockTools)).await;
+    let permission = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
+    permission
+        .update(
+            0,
+            PermissionPolicy {
+                preset: PermissionPreset::FullAccess,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    permission
+        .advise(&branch_ctx, "faces-advisor".into(), |request| {
+            let name = request.call.name;
+            Box::pin(async move {
+                Ok(AdviceReply::Ask {
+                    reason: format!("advisor asked for {name}"),
+                })
+            })
+        })
+        .unwrap();
+
+    let plain_request = DecisionRequest {
+        call: ApprovalCallData {
+            name: "echo".into(),
+            input: Default::default(),
+        },
+        risk: None,
+    };
+    assert_eq!(
+        permission
+            .decide(
+                plain_request.clone(),
+                cancelled_fn(&CancellationToken::new())
+            )
+            .await
+            .unwrap(),
+        Decision::Allow
+    );
+    assert_eq!(
+        call(
+            &branch_ctx,
+            branch_instance,
+            "permission",
+            "decide",
+            vec![json!(&plain_request).into(), never()],
+        )
+        .await,
+        json!({"decision": "allow"})
+    );
+
+    let admit_request = AdmitDecisionRequest {
+        call: plain_request.call,
+        risk: None,
+        source: BranchSource::Host {
+            operation_id: "faces".into(),
+        },
+    };
+    let typed = permission
+        .admit_decision(
+            admit_request.clone(),
+            cancelled_fn(&CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        typed,
+        DecisionReply {
+            decision: Decision::Ask {
+                reason: "advisor asked for echo".into(),
+            },
+            advisor_approval: true,
+        }
+    );
+    let wire = call(
+        &branch_ctx,
+        branch_instance,
+        "permission",
+        "admitDecision",
+        vec![json!(&admit_request).into(), never()],
+    )
+    .await;
+    assert_eq!(serde_json::to_value(&typed).unwrap(), wire);
+
+    let dispatch = branch_ctx
+        .get_at::<dyn HostDispatch>(&host_key("permission").instance(branch_instance))
+        .unwrap();
+    let methods = dispatch.methods().unwrap();
+    for method in ["decide", "admitDecision", "advise", "update"] {
+        assert!(methods.get(method).is_some(), "missing {method}: {methods}");
+    }
+    let advise_error = dispatch
+        .invoke(
+            "advise",
+            BridgeValue::List(vec![
+                json!("wire-advisor").into(),
+                BridgeValue::callback(|_| Ok(json!({"advice": "none"}).into())),
+            ]),
+        )
+        .unwrap_err();
+    assert!(
+        advise_error
+            .to_string()
+            .contains("advise needs the calling row's context"),
+        "permission.advise must be wired on HostDispatch with caller-row enforcement: {advise_error}"
+    );
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn approval_admit_matches_the_typed_service() {
+    let Fixture {
+        host,
+        session,
+        branch_ctx,
+        branch_instance,
+        ..
+    } = fixture(Arc::new(MockTools)).await;
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
+    let dispatch = branch_ctx
+        .get_at::<dyn HostDispatch>(&host_key("approval").instance(branch_instance))
+        .unwrap();
+    let methods = dispatch.methods().unwrap();
+    for method in ["admit", "decide", "pending", "pendingSummary"] {
+        assert!(methods.get(method).is_some(), "missing {method}: {methods}");
+    }
+    let request = AdmitRequest::new(
+        ApprovalCallData {
+            name: "echo".into(),
+            input: Default::default(),
+        },
+        BranchSource::Host {
+            operation_id: "faces-wire-admit".into(),
+        },
+        None,
+    );
+    let wire_admit = {
+        let dispatch = dispatch.clone();
+        let request = request.clone();
+        tokio::spawn(async move {
+            let reply = dispatch
+                .invoke(
+                    "admit",
+                    BridgeValue::List(vec![json!(&request).into(), never()]),
+                )
+                .unwrap();
+            settle(reply).await
+        })
+    };
+    let mut pending = Vec::new();
+    for _ in 0..200 {
+        pending = approval.pending();
+        if !pending.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(pending.len(), 1);
+    approval
+        .decide(dim_agent_capabilities::approval::DecideRequest::new(
+            pending[0].approval_id.clone(),
+            ApprovalDecision::Allow,
+        ))
+        .await
+        .unwrap();
+    let settled = wire_admit.await.unwrap().unwrap();
+    assert_eq!(decode_value::<Value>(settled).unwrap(), Value::Null);
+
+    let wire_deny = {
+        let dispatch = dispatch.clone();
+        let request = request.clone();
+        tokio::spawn(async move {
+            let reply = dispatch
+                .invoke(
+                    "admit",
+                    BridgeValue::List(vec![json!(&request).into(), never()]),
+                )
+                .unwrap();
+            settle(reply).await
+        })
+    };
+    let mut pending = Vec::new();
+    for _ in 0..200 {
+        pending = approval.pending();
+        if !pending.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(pending.len(), 1);
+    approval
+        .decide(dim_agent_capabilities::approval::DecideRequest::new(
+            pending[0].approval_id.clone(),
+            ApprovalDecision::Deny,
+        ))
+        .await
+        .unwrap();
+    let denied = wire_deny.await.unwrap().unwrap_err();
+    assert!(
+        denied.to_string().contains("denied by user"),
+        "expected denied error: {denied}"
+    );
+
+    let cancelled =
+        BridgeValue::callback(|_| Ok(BridgeValue::future(async { Ok(json!(null).into()) })));
+    let cancel_reply = dispatch
+        .invoke(
+            "admit",
+            BridgeValue::List(vec![json!(&request).into(), cancelled]),
+        )
+        .unwrap();
+    let cancelled_error = settle(cancel_reply).await.unwrap_err();
+    assert!(
+        cancelled_error.to_string().contains("cancelled"),
+        "expected cancelled error: {cancelled_error}"
+    );
     host.close().await.unwrap();
 }
 

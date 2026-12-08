@@ -438,6 +438,27 @@ impl Collaboration {
 }
 
 impl Collaboration {
+    pub(crate) async fn decide_member(
+        &self,
+        session_id: &str,
+        branch_id: &str,
+        request: dim_agent_capabilities::approval::DecideRequest,
+    ) -> std::result::Result<(), RouteError> {
+        self.index
+            .call(
+                crate::agents::CallRequest {
+                    session_id: session_id.to_owned(),
+                    line_id: Some(branch_id.to_owned()),
+                    service: "approval".into(),
+                    method: "decide".into(),
+                    args: vec![serde_json::to_value(request).expect("DecideRequest serializes")],
+                },
+                None,
+            )
+            .await
+            .map(|_| ())
+    }
+
     async fn establish(
         self: &Arc<Self>,
         leader_id: &str,

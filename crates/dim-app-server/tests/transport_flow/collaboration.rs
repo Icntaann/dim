@@ -8948,7 +8948,7 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
                             .and_then(|owner| owner.service::<Approval>())
                             .ok()?;
                         let mut pending = false;
-                        approval.replay(|_, _| pending = true);
+                        for _ in approval.pending() { pending = true }
                         pending.then_some(())
                     }).await;
                     child = Some(branch);
