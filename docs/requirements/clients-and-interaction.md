@@ -12,6 +12,13 @@ Product interaction requirements across the native CLI/TUI, Web workspace, Clien
   - *Fullscreen TUI:* alternate screen with virtualized scrolling, mouse-wheel & scrollbar drag, click/drag selection copy, clickable links/chips/model label, per-node thought/tool collapse, and centered welcome card.
   - *Line client:* plain scrollback prompt without overlays when TUI is disabled or unavailable.
 
+- **Fullscreen list clicks:** clicking a visible selectable row's content opens task details or a Subagent conversation in `/tasks`, resumes an open Session in `/resume`, shows a line in `/lines`, or opens a message's action menu in `/timeline`. The pointed row opens even when another row was selected. Borders, headings, blank rows, row indentation and right-side padding do not activate items. Press and release must hit the same rendered row and stable item; dragging, scrolling, keyboard input, resizing, closing the overlay, or replacing the pointed item cancels the gesture. Stable redraws do not retarget it. Keyboard navigation, Enter and wheel scrolling retain their behavior. Confirmation, approval, deletion, configuration changes, queue delivery, installation and Timeline action choices remain keyboard-only; no generic overlay click acts as Enter.
+
+  ```text
+  |   Task B  running             |
+      ^ content opens Task B    ^ padding does nothing
+  ```
+
 ### 1.2 Curated Slash-Command Menu Order and Keyboard-Only Actions
 - **Fixed curated menu order** (identical in scrollback and fullscreen, independent of locale and terminal width; never alphabetical or MRU):
   ```text
