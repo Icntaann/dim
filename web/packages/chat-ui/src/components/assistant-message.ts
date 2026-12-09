@@ -14,6 +14,10 @@ export interface ChatUiAssistantMessageBlock {
   status: ChatUiTimelineBlockStatus
   content: string
   toolName?: string
+  toolParams?: Record<string, unknown>
+  toolResult?: unknown
+  toolTarget?: string | null
+  toolInputText?: string
   toolSource?: { kind?: string; displayMode?: 'inline' | 'fullscreen'; mcpServerId?: string; mcpToolName?: string }
   notificationMessage?: { metadata?: unknown }
   retryNotice?: unknown

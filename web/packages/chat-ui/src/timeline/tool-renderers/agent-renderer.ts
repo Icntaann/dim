@@ -19,6 +19,7 @@ const isAgentTool = (toolName: string): boolean => {
 interface AgentParams {
   action?: string
   prompt?: string
+  title?: string
   taskTitle?: string
   agentName?: string
   providerId?: string
@@ -32,6 +33,7 @@ const readAgentParams = (block: ChatUiToolRenderBlock): AgentParams => {
   return {
     action: typeof params.action === 'string' ? params.action.trim().toLowerCase() : '',
     prompt: typeof params.prompt === 'string' ? params.prompt : undefined,
+    title: typeof params.title === 'string' ? params.title : undefined,
     taskTitle: typeof params.taskTitle === 'string' ? params.taskTitle : undefined,
     agentName: typeof params.agentName === 'string' ? params.agentName : undefined,
     providerId: typeof params.providerId === 'string' ? params.providerId : undefined,
@@ -55,9 +57,9 @@ export const agentRenderer: ToolCallRenderer = {
   getPrimaryParameter(block): TimelineToolInlineParameter | null {
     const agentParams = readAgentParams(block)
 
-    if (agentParams.action === 'create') {
+    if (agentParams.action === 'create' || agentParams.action === 'request') {
       // chip shows agentName; primary parameter is only the task title
-      return textParam(agentParams.taskTitle)
+      return textParam(agentParams.title ?? agentParams.taskTitle)
     }
     if (agentParams.action === 'cancel') {
       return textParam(agentParams.agentName)
@@ -71,7 +73,7 @@ export const agentRenderer: ToolCallRenderer = {
     const result = readStructuredRecord(block.toolResult)
     const sections: TimelineToolDetailSection[] = []
 
-    if (agentParams.action === 'create') {
+    if (agentParams.action === 'create' || agentParams.action === 'request') {
       // Show prompt text
       const prompt = agentParams.prompt
       if (prompt) {
@@ -113,7 +115,7 @@ export const agentRenderer: ToolCallRenderer = {
   getInputPreview(params): string[] {
     return readablePairLines(
       params,
-      ['agentName', 'taskTitle', 'modelId', 'prompt', 'goal', 'description', 'task', 'reason'],
+      ['agentName', 'title', 'taskTitle', 'modelId', 'prompt', 'goal', 'description', 'task', 'reason'],
       INPUT_PREVIEW_LINE_MAX,
     )
   },

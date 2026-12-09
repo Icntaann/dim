@@ -193,6 +193,29 @@ describe("WebChatTimeline", () => {
     expect(tool.textContent).toContain("cargo test -p dim-cli --lib")
   })
 
+  it("shows the running tool summary in a collapsed work group and drops it when the tool completes", async () => {
+    const running = [
+      event(1, { kind: "input", text: "run the cli tests", content: [{ type: "text", text: "run the cli tests" }], blocks: [] }),
+      event(2, { kind: "thinking", requestId: "r1", delta: "plan the run" }),
+      event(3, { kind: "tool-use", requestId: "r1", callId: "call-1", name: "execute", input: { command: "cargo test -p dim-cli", title: "Run CLI tests" } }),
+    ]
+    const root = mount(project(running).rows, vi.fn())
+    await settle()
+    root.querySelector<HTMLButtonElement>("[data-testid='timeline-work-summary'] button")!.click()
+    await settle()
+    expect(root.querySelector("[data-testid='timeline-block-group-excerpt-text']")?.textContent).toBe("Run CLI tests")
+
+    const completed = [...running,
+      event(4, { kind: "tool-completed", requestId: "r1", callId: "call-1", result: { text: "ok", isError: false } }),
+      event(5, { kind: "turn-end", outcome: "completed" }),
+    ]
+    const after = mount(project(completed).rows, vi.fn())
+    await settle()
+    after.querySelector<HTMLButtonElement>("[data-testid='timeline-work-summary'] button")!.click()
+    await settle()
+    expect(after.querySelector("[data-testid='timeline-block-group-excerpt']")).toBeNull()
+  })
+
   it("renders a saved wakeup call, result and delivered reminder after retirement", async () => {
     const marker = '<dim-scheduler kind="wakeup">w1</dim-scheduler>'
     const page = readHistory({ through: 3, nextAfter: 3, done: true, events: [

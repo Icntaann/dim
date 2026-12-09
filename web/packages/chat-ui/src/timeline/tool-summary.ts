@@ -49,6 +49,7 @@ const TOOL_DISPLAY_NAMES: Record<string, ChatUiToolLabelKey> = {
   write: 'toolDisplay.writeFile',
   edit: 'toolDisplay.editFile',
   exec: 'toolDisplay.runCommand',
+  execute: 'toolDisplay.runCommand',
   // builtin aliases (kept for backward compatibility)
   cat: 'toolDisplay.readFile',
   read_file: 'toolDisplay.readFile',
@@ -130,7 +131,7 @@ export function getTimelineToolLabelKey(
   const name = (rawToolName ?? '').trim().toLowerCase()
   if (name === 'agent' && toolParams) {
     const action = typeof toolParams.action === 'string' ? toolParams.action.trim().toLowerCase() : ''
-    if (action === 'create') return 'toolDisplay.createAgent'
+    if (action === 'create' || action === 'request') return 'toolDisplay.createAgent'
     if (action === 'list') return 'toolDisplay.listAgents'
     if (action === 'cancel') return 'toolDisplay.cancelAgent'
     if (action === 'query_provider_model') return 'toolDisplay.queryProviderModel'
@@ -270,6 +271,7 @@ export function classifyTimelineToolCategory(
     || name === 'shell'
     || name === 'terminal'
     || name === 'exec'
+    || name === 'execute'
     || name === 'run_command'
     || name === 'exec_command'
   ) {
@@ -408,7 +410,7 @@ const parseStructuredContent = (content: string): unknown => {
 function extractByToolName(toolName: string, params: Record<string, unknown>): string | null {
   const name = toolName.toLowerCase()
 
-  if (name === 'bash' || name === 'shell' || name === 'terminal' || name === 'exec' || name === 'run_command' || name === 'exec_command') {
+  if (name === 'bash' || name === 'shell' || name === 'terminal' || name === 'exec' || name === 'execute' || name === 'run_command' || name === 'exec_command') {
     const command = params.command
     if (typeof command === 'string' && command.trim().length > 0) {
       return truncate(command.trim(), 80)
@@ -458,7 +460,11 @@ function extractByToolName(toolName: string, params: Record<string, unknown>): s
 
   if (name === 'agent') {
     const action = typeof params.action === 'string' ? params.action.trim().toLowerCase() : ''
-    if (action === 'create') {
+    if (action === 'create' || action === 'request') {
+      const title = params.title ?? params.taskTitle
+      if (typeof title === 'string' && title.trim().length > 0) {
+        return truncate(title.trim(), 80)
+      }
       const prompt = params.prompt
       if (typeof prompt === 'string' && prompt.trim().length > 0) {
         return truncate(prompt.trim(), 80)

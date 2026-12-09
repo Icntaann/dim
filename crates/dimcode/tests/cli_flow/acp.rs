@@ -2097,7 +2097,7 @@ fn acp_stdio_routes_modes_permissions_and_question_forms_through_native_owners()
                         "toolCall":{
                             "toolCallId":"[\"approval\",\"session\",\"child\",\"approval\",\"\"]",
                             "title":"Run command?",
-                            "kind":"other",
+                            "kind":"execute",
                             "status":"pending",
                             "rawInput":{"command":"echo test"},
                             "_meta":{"dim":{"tool":{"name":"exec"}}}
@@ -4495,7 +4495,12 @@ fn acp_stdio_approvals_name_mcp_sources_and_builtin_tools() {
     }
     assert_eq!(approvals.len(), 3, "{approvals:?}");
     for frame in &approvals {
-        assert_eq!(frame["params"]["toolCall"]["kind"], "other");
+        let kind = if frame["params"]["toolCall"]["_meta"]["dim"]["tool"]["name"] == "exec" {
+            "execute"
+        } else {
+            "other"
+        };
+        assert_eq!(frame["params"]["toolCall"]["kind"], kind);
         assert_eq!(frame["params"]["toolCall"]["status"], "pending");
         assert_eq!(frame["params"]["options"].as_array().unwrap().len(), 2);
     }
@@ -6069,6 +6074,237 @@ fn acp_stdio_names_each_tool_call_with_its_object_kind_and_location() {
     assert_eq!(announced("fetch")["kind"], "fetch");
     assert_eq!(announced("unknown")["title"], "image_understand");
     assert_eq!(announced("unknown")["kind"], "other");
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
+    let home = Home::new();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(METHODS);
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(&history, json!({"events":[],"through":8,"nextAfter":8,"done":true}));
+        let submit = wire.read("session.submit");
+        let input = event(9,"input","input","message",json!({"submission_id":submit["params"]["submissionId"],"user":submit["params"]["user"],"mode":"queue"}));
+        wire.reply(&submit, json!({"event":input}));
+        let fact = |wire: &mut Wire, value: Value| wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":value}));
+        fact(wire, event(10,"start","turn","start",json!({"turn_id":"turn"})));
+        fact(wire, event(11,"consumed","input","consumed",json!({"input_id":"input"})));
+        let calls = [
+            ("agent", "agent", json!({"action":"request","title":"Review parser","prompt":"Review the parser","agentId":"reviewer"})),
+            ("skill", "skill", json!({"skill_name":"test-audit"})),
+            ("codemode", "codemode", json!({"title":"Check the CLI","code":"return 1"})),
+            ("wait", "wait", json!({"taskId":"task-1"})),
+            ("exec_stop", "exec_stop", json!({"taskId":"task-2"})),
+            ("schedule", "schedule", json!({"action":"create","job":{"name":"nightly","schedule":{"every_minutes":30}}})),
+            ("goal_update", "goal_update", json!({"status":"completed","summary":"done"})),
+            ("recall", "recall", json!({"about":"parser"})),
+            ("mcp_ops_disk_usage_h0123456789ab", "mcp_ops_disk_usage_h0123456789ab", json!({})),
+            ("mcp_docs_lookup_item_hfedcba987654", "mcp_docs_lookup_item_hfedcba987654", json!({})),
+            ("exec", "exec", json!({"command":"echo blank","title":"   "})),
+            ("codemode-blank", "codemode", json!({"title":" \n ","code":"return 1"})),
+            ("agent-blank", "agent", json!({"action":"request","title":" \n ","prompt":"Review"})),
+        ];
+        for (index, (id, name, input)) in calls.iter().enumerate() {
+            let sequence = 12 + index as u64;
+            fact(wire, event(sequence, id, "step", "tool-use", json!({"turn_id":"turn","request_id":"model","call":{"id":id,"name":name,"input":input}})));
+        }
+        let end = 12 + calls.len() as u64;
+        fact(wire, event(end, "end", "turn", "end", json!({"turn_id":"turn","status":"completed","reason":"end_turn"})));
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    peer.response(2);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"title every tool"}]}),
+    );
+    let response = peer.response(3);
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let updates: Vec<_> = peer
+        .updates
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| update["toolCallId"].is_string())
+        .collect();
+    let id = |name: &str| json!(["main", "model", name]).to_string();
+    let announced = |name: &str| {
+        updates
+            .iter()
+            .find(|update| {
+                update["toolCallId"] == json!(id(name)) && update["rawInput"].is_object()
+            })
+            .unwrap_or_else(|| panic!("no announced call for {name}: {updates:?}"))
+    };
+    assert_eq!(announced("agent")["title"], "Review parser · reviewer");
+    assert_eq!(announced("skill")["title"], "Skill: test-audit");
+    assert_eq!(announced("codemode")["title"], "Check the CLI");
+    assert_eq!(announced("codemode")["kind"], "execute");
+    assert_eq!(announced("wait")["title"], "Wait for task task-1");
+    assert_eq!(announced("exec_stop")["title"], "Stop task task-2");
+    assert_eq!(announced("schedule")["title"], "Create schedule nightly");
+    assert_eq!(
+        announced("goal_update")["title"],
+        "Update goal to completed"
+    );
+    assert_eq!(announced("recall")["title"], "Recall parser");
+    assert_eq!(
+        announced("mcp_ops_disk_usage_h0123456789ab")["title"],
+        "ops / disk_usage"
+    );
+    assert_eq!(
+        announced("mcp_ops_disk_usage_h0123456789ab")["kind"],
+        "other"
+    );
+    assert_eq!(
+        announced("mcp_docs_lookup_item_hfedcba987654")["title"],
+        "docs / lookup_item"
+    );
+    assert_eq!(
+        announced("mcp_docs_lookup_item_hfedcba987654")["kind"],
+        "other"
+    );
+    assert_eq!(announced("exec")["title"], "echo blank");
+    assert_eq!(announced("exec")["kind"], "execute");
+    assert_eq!(announced("codemode-blank")["title"], "Run code");
+    assert_eq!(announced("agent-blank")["title"], "request");
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_permission_requests_name_the_tool_title_kind_and_location() {
+    let home = Home::new();
+    let cwd = fs::canonicalize(&home.0).unwrap();
+    let daemon = home.daemon(move |wire| {
+        let mut methods = METHODS.to_vec();
+        methods.push("session.collaboration.approval.get");
+        wire.hello(&methods);
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(&history, json!({"events":[],"through":8,"nextAfter":8,"done":true}));
+        let submit = wire.read("session.submit");
+        let input = event(9,"input","input","message",json!({"submission_id":submit["params"]["submissionId"],"user":submit["params"]["user"],"mode":"queue"}));
+        wire.reply(&submit, json!({"event":input}));
+        let fact = |wire: &mut Wire, value: Value| wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":value}));
+        fact(wire, event(10,"start","turn","start",json!({"turn_id":"turn"})));
+        fact(wire, event(11,"consumed","input","consumed",json!({"input_id":"input"})));
+        let approval = |wire: &mut Wire, request: &str, call: Value, reason: &str| {
+            wire.notice("approval.request", json!({"sessionId":"session","branchId":"main","requestId":request,"call":call,"reason":reason}));
+            let response = wire.read("approval.respond");
+            assert_eq!(response["params"]["decision"], "deny");
+            wire.reply(&response, json!({}));
+            wire.notice("approval.resolved", json!({"sessionId":"session","branchId":"main","requestId":request,"decision":"deny"}));
+        };
+        approval(wire, "exec-title", json!({"name":"exec","input":{"command":"echo test","title":"Run tests"}}), "Run command?");
+        approval(wire, "read", json!({"name":"read","input":{"path":"src/parser.rs","offset":42,"limit":20}}), "Read file?");
+        approval(wire, "exec-reason", json!({"name":"exec","input":{"command":"echo test"}}), "Run command?");
+        wire.notice("approval.request", json!({"sessionId":"session","branchId":"review","requestId":"member","call":{"name":"member_approval_allow","input":{"approvalId":"route"}},"reason":"Leader admission"}));
+        let detail = wire.read("session.collaboration.approval.get");
+        assert_eq!(detail["params"], json!({"sessionId":"session","branchId":"review","requestId":"member"}));
+        wire.reply(&detail, json!({"state":"pending","approvalId":"route","descriptor":{"delegationId":"delegation","member":{"agentId":"reviewer","sessionId":"member","branchId":"main"},"requestId":"original","call":{"name":"exec","input":{"command":"cargo test original action"}},"reason":"Member process request"}}));
+        let response = wire.read("approval.respond");
+        assert_eq!(response["params"]["decision"], "deny");
+        wire.reply(&response, json!({}));
+        wire.notice("approval.resolved", json!({"sessionId":"session","branchId":"review","requestId":"member","decision":"deny"}));
+        wire.notice("approval.request", json!({"sessionId":"session","branchId":"review","requestId":"member-error","call":{"name":"member_approval_allow","input":{"approvalId":"route"}},"reason":"Leader admission"}));
+        let detail = wire.read("session.collaboration.approval.get");
+        wire.send(json!({"jsonrpc":"2.0","id":detail["id"],"error":{"code":-32000,"message":"Details unavailable","data":{"appError":"service_reloading"}}}));
+        let response = wire.read("approval.respond");
+        assert_eq!(response["params"]["decision"], "deny");
+        wire.reply(&response, json!({}));
+        wire.notice("approval.resolved", json!({"sessionId":"session","branchId":"review","requestId":"member-error","decision":"deny"}));
+        fact(wire, event(12,"end","turn","end",json!({"turn_id":"turn","status":"completed","reason":"end_turn"})));
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    peer.response(2);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"ask for approval"}]}),
+    );
+    let mut approvals = Vec::new();
+    loop {
+        let frame = peer.frame();
+        match frame["method"].as_str() {
+            Some("session/request_permission") => {
+                approvals.push(frame.clone());
+                peer.answer(
+                    &frame,
+                    json!({"outcome":{"outcome":"selected","optionId":"reject_once"}}),
+                );
+            }
+            Some("session/update") => peer.updates.push(frame),
+            Some("$/cancel_request") => {}
+            _ => {
+                assert_eq!(frame["id"], 3, "{frame}");
+                assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                break;
+            }
+        }
+    }
+    assert_eq!(approvals.len(), 5, "{approvals:?}");
+    let titled = approvals
+        .iter()
+        .find(|frame| frame["params"]["toolCall"]["title"] == "Run tests")
+        .expect("the titled exec approval");
+    assert_eq!(titled["params"]["toolCall"]["kind"], "execute");
+    assert!(
+        titled["params"]["toolCall"].get("locations").is_none()
+            || titled["params"]["toolCall"]["locations"] == json!([])
+    );
+    let path = cwd.join("src/parser.rs").to_str().unwrap().to_owned();
+    let read = approvals
+        .iter()
+        .find(|frame| frame["params"]["toolCall"]["title"] == "Read src/parser.rs:42-61")
+        .expect("the read approval");
+    assert_eq!(read["params"]["toolCall"]["kind"], "read");
+    assert_eq!(
+        read["params"]["toolCall"]["locations"],
+        json!([{"path":path,"line":42}])
+    );
+    let reason = approvals
+        .iter()
+        .find(|frame| frame["params"]["toolCall"]["title"] == "Run command?")
+        .expect("the untitled exec approval");
+    assert_eq!(reason["params"]["toolCall"]["kind"], "execute");
+    let member = approvals
+        .iter()
+        .find(|frame| {
+            frame["params"]["toolCall"]["rawInput"]
+                .get("member")
+                .is_some()
+        })
+        .expect("the member approval");
+    assert!(
+        member["params"]["toolCall"]["title"]
+            .as_str()
+            .unwrap()
+            .contains("review / reviewer / main: exec")
+    );
+    assert_eq!(member["params"]["toolCall"]["kind"], "execute");
+    let failed = approvals
+        .iter()
+        .find(|frame| {
+            frame["params"]["toolCall"]["title"]
+                .as_str()
+                .is_some_and(|title| title.contains("Cannot review"))
+        })
+        .expect("the failed member approval");
+    assert_eq!(failed["params"]["toolCall"]["kind"], "other");
+    assert_eq!(failed["params"]["options"].as_array().unwrap().len(), 1);
     peer.close();
     daemon.join().unwrap();
 }

@@ -12,6 +12,7 @@ import {
   TimelineUserMessageRail,
   ToolCallInlineSummary,
   ToolCodeBlock,
+  buildTimelineToolTrace,
   classifyTimelineToolCategory,
   formatWorkDuration,
   useChatUiHost,
@@ -367,6 +368,15 @@ function toolCategories(blocks: readonly ChatUiAssistantMessageBlock[]): Record<
   return categories
 }
 
+function toolSummaryText(block: ChatUiAssistantMessageBlock): string {
+  const trace = buildTimelineToolTrace(block)
+  const label = trace.toolLabelText ?? toolTranslate(trace.toolLabelKey)
+  const parameter = trace.primaryParameter
+  const text = parameterText(parameter)
+  if (trace.rendererId === "command" && parameter?.title) return parameter.title
+  return text === "" ? label : `${label} ${text}`
+}
+
 const WebBlockGroup = defineComponent({
   name: "WebChatBlockGroup",
   inheritAttrs: false,
@@ -374,10 +384,18 @@ const WebBlockGroup = defineComponent({
   setup(props, { attrs }) {
     const context = useWebTimeline()
     const categories = computed(() => toolCategories(props.blocks))
+    const summaries = computed(() => {
+      const summaries: Record<string, string> = {}
+      for (const block of props.blocks) {
+        if (block.kind === "tool") summaries[block.id] = toolSummaryText(block)
+      }
+      return summaries
+    })
     return () => h(TimelineBlockGroup as Component, {
       ...attrs,
       blocks: props.blocks,
       toolCategoryByBlockId: categories.value,
+      toolSummaryByBlockId: summaries.value,
       transitionEnabled: true,
       labels: context.labels.value.group,
       icons: groupIcons,

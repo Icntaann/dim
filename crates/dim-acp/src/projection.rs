@@ -285,6 +285,14 @@ fn argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
+fn title_argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
+    input
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 fn number(input: &Value, field: &str) -> Option<u64> {
     input.get(field).and_then(Value::as_u64)
 }
@@ -310,13 +318,26 @@ fn one_line(text: &str) -> String {
     title
 }
 
-struct Presentation {
-    title: String,
-    kind: acp::ToolKind,
-    locations: Vec<acp::ToolCallLocation>,
+pub(crate) struct Presentation {
+    pub(crate) title: String,
+    pub(crate) kind: acp::ToolKind,
+    pub(crate) locations: Vec<acp::ToolCallLocation>,
 }
 
-fn presentation(cwd: &Path, name: &str, input: &Value) -> Presentation {
+fn mcp_title(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("mcp_")?;
+    let rest = rest
+        .rsplit_once("_h")
+        .filter(|(_, hash)| hash.len() == 12 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(|(rest, _)| rest)
+        .unwrap_or(rest);
+    Some(match rest.split_once('_') {
+        Some((server, tool)) => format!("{server} / {tool}"),
+        None => rest.to_owned(),
+    })
+}
+
+pub(crate) fn presentation(cwd: &Path, name: &str, input: &Value) -> Presentation {
     let path = argument(input, "path");
     let file = |line: Option<u32>| {
         path.and_then(|path| absolute(cwd, path))
@@ -374,11 +395,110 @@ fn presentation(cwd: &Path, name: &str, input: &Value) -> Presentation {
             Vec::new(),
         ),
         "exec" | "execute" => (
-            argument(input, "title")
+            title_argument(input, "title")
                 .or_else(|| argument(input, "command"))
                 .map(one_line)
                 .unwrap_or_else(|| name.to_owned()),
             acp::ToolKind::Execute,
+            Vec::new(),
+        ),
+        "agent" => {
+            let action = argument(input, "action").unwrap_or("");
+            let title = title_argument(input, "title")
+                .or_else(|| title_argument(input, "taskTitle"))
+                .unwrap_or(action);
+            let title = match argument(input, "agentId") {
+                Some(agent) => format!("{title} · {agent}"),
+                None => title.to_owned(),
+            };
+            (
+                if title.is_empty() {
+                    name.to_owned()
+                } else {
+                    one_line(&title)
+                },
+                acp::ToolKind::Other,
+                Vec::new(),
+            )
+        }
+        "skill" => (
+            title_argument(input, "skill_name")
+                .map(|skill| format!("Skill: {skill}"))
+                .unwrap_or_else(|| "Skill".to_owned()),
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
+        "codemode" => (
+            title_argument(input, "title")
+                .map(one_line)
+                .unwrap_or_else(|| "Run code".to_owned()),
+            acp::ToolKind::Execute,
+            Vec::new(),
+        ),
+        "wait" => (
+            match argument(input, "taskId") {
+                Some(task) => format!("Wait for task {task}"),
+                None => "Wait".to_owned(),
+            },
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
+        "exec_stop" => (
+            match argument(input, "taskId") {
+                Some(task) => format!("Stop task {task}"),
+                None => "Stop task".to_owned(),
+            },
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
+        "schedule" => {
+            let action = argument(input, "action").unwrap_or("");
+            let job = argument(input, "job_id").or_else(|| {
+                input
+                    .get("job")
+                    .and_then(|job| job.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+            });
+            let title = match (action, job) {
+                ("create", Some(name)) => format!("Create schedule {name}"),
+                ("update", Some(id)) => format!("Update schedule {id}"),
+                ("delete", Some(id)) => format!("Delete schedule {id}"),
+                ("set_enabled", Some(id)) => match input.get("enabled").and_then(Value::as_bool) {
+                    Some(true) => format!("Enable schedule {id}"),
+                    Some(false) => format!("Disable schedule {id}"),
+                    None => format!("Set schedule {id}"),
+                },
+                ("run_now", Some(id)) => format!("Run schedule {id}"),
+                ("get", Some(id)) => format!("Read schedule {id}"),
+                ("history", Some(id)) => format!("Read schedule history {id}"),
+                ("list", _) => "List schedules".to_owned(),
+                ("create", None) => "Create schedule".to_owned(),
+                (_, Some(id)) => format!("{action} schedule {id}"),
+                _ => "Schedule".to_owned(),
+            };
+            (one_line(&title), acp::ToolKind::Other, Vec::new())
+        }
+        "goal_update" => (
+            match argument(input, "status") {
+                Some(status) => format!("Update goal to {status}"),
+                None => "Update goal".to_owned(),
+            },
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
+        "recall" => (
+            argument(input, "about")
+                .map(|about| format!("Recall {about}"))
+                .or_else(|| argument(input, "open").map(|open| format!("Open {open}")))
+                .unwrap_or_else(|| "Recall conversation".to_owned()),
+            acp::ToolKind::Other,
+            Vec::new(),
+        ),
+        _ if name.starts_with("mcp_") => (
+            mcp_title(name).unwrap_or_else(|| name.to_owned()),
+            acp::ToolKind::Other,
             Vec::new(),
         ),
         _ => (name.to_owned(), acp::ToolKind::Other, Vec::new()),
@@ -388,6 +508,22 @@ fn presentation(cwd: &Path, name: &str, input: &Value) -> Presentation {
         kind,
         locations,
     }
+}
+
+pub(crate) fn approval_presentation(
+    cwd: &Path,
+    name: &str,
+    input: &Value,
+    reason: &str,
+) -> Presentation {
+    let mut presentation = presentation(cwd, name, input);
+    if matches!(name, "exec" | "execute")
+        && title_argument(input, "title").is_none()
+        && !reason.trim().is_empty()
+    {
+        presentation.title = reason.to_owned();
+    }
+    presentation
 }
 
 struct Call {

@@ -89,6 +89,7 @@ async function mountGroup(options: {
   blocks: ChatUiTimelineBlockGroupBlock[] | Ref<ChatUiTimelineBlockGroupBlock[]>
   expanded?: boolean
   subagentTargets?: Record<string, { subagentSessionId: string; title: string }>
+  toolSummaryByBlockId?: Readonly<Record<string, string>>
   readBackgroundTaskNotice?: (block: ChatUiTimelineBlockGroupBlock) => ChatUiBackgroundTaskNotice | null
   loadExecOutput?: (block: ChatUiTimelineBlockGroupBlock, outputPath: string) => Promise<string>
   transitionEnabled?: boolean
@@ -115,6 +116,7 @@ async function mountGroup(options: {
           'read-2': 'read',
           'command-1': 'command',
         },
+        toolSummaryByBlockId: options.toolSummaryByBlockId ?? {},
         sessionId: 'session-1',
         mcpAppInlineAnchorsEnabled: false,
         transitionEnabled: options.transitionEnabled ?? false,
@@ -154,6 +156,10 @@ function railChildren(host: HTMLElement): HTMLElement[] {
 
 function summaryText(host: HTMLElement): string {
   return host.querySelector('[data-testid="timeline-block-group-summary"]')!.textContent!.trim()
+}
+
+function activityText(host: HTMLElement): string | null {
+  return host.querySelector('[data-testid="timeline-block-group-excerpt-text"]')?.textContent ?? null
 }
 
 describe('TimelineBlockGroup', () => {
@@ -243,6 +249,43 @@ describe('TimelineBlockGroup', () => {
     // A single work row becomes a group while streaming. The rows already
     // exist, so mounting the rail must not fade/slide them in again.
     expect(railChildren(host)[0]!.style.transitionDelay).toBe('')
+  })
+
+  it('follows the newest running tool summary and clears it when the run completes', async () => {
+    const blocks = ref<ChatUiTimelineBlockGroupBlock[]>([
+      block('thinking-1', 'thinking', { status: 'running', content: 'reading the parser' }),
+    ])
+    const { host } = await mountGroup({
+      blocks,
+      expanded: false,
+      toolSummaryByBlockId: {
+        'command-1': 'Run the tests',
+        'read-1': 'Read a.ts',
+      },
+    })
+
+    expect(activityText(host)).toBe('reading the parser')
+
+    blocks.value = [
+      block('thinking-1', 'thinking'),
+      block('command-1', 'tool', { status: 'running' }),
+      block('notice-1', 'notification'),
+    ]
+    await nextTick()
+    expect(host.querySelector('[data-testid="timeline-block-group-excerpt"]')?.getAttribute('data-activity')).toBe('tool')
+    expect(activityText(host)).toBe('Run the tests')
+
+    blocks.value = [
+      block('thinking-1', 'thinking'),
+      block('command-1', 'tool'),
+      block('read-1', 'tool', { status: 'running' }),
+    ]
+    await nextTick()
+    expect(activityText(host)).toBe('Read a.ts')
+
+    blocks.value = blocks.value.map(block => ({ ...block, status: 'complete' as const }))
+    await nextTick()
+    expect(host.querySelector('[data-testid="timeline-block-group-excerpt"]')).toBeNull()
   })
 
   it('keeps the mounted thinking row when the run settles', async () => {

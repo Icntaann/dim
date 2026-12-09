@@ -291,6 +291,25 @@ describe('agent / wait renderers', () => {
     }))).toEqual({ kind: 'text', text: 'Planner' })
   })
 
+  it('shows a request title and its prompt while keeping the legacy create title', () => {
+    const request = block({
+      toolName: 'agent',
+      toolParams: { action: 'request', title: 'Review parser', prompt: 'Review the parser' },
+    })
+    expect(agentRenderer.getPrimaryParameter(request)).toEqual({ kind: 'text', text: 'Review parser' })
+    expect(agentRenderer.getDetailSections(request)).toEqual([{
+      id: 'agent-prompt',
+      kind: 'preview',
+      lines: ['Review the parser'],
+      truncated: false,
+    }])
+
+    expect(agentRenderer.getPrimaryParameter(block({
+      toolName: 'agent',
+      toolParams: { action: 'request', taskTitle: 'Legacy title', prompt: 'Review the parser' },
+    }))).toEqual({ kind: 'text', text: 'Legacy title' })
+  })
+
   it('renders wait outcomes from the result and the joined task name while running', () => {
     expect(waitRenderer.getPrimaryParameter(block({
       toolName: 'wait',
