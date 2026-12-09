@@ -11577,7 +11577,8 @@ async fn web_v60_and_main_v62_history_survives_offline_migration() {
                 }),
             )],
         )
-        .await;
+        .await
+        .unwrap();
         drop(store);
         db.close().await.unwrap();
         let connection = Connection::open(&database.0).unwrap();
