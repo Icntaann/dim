@@ -7282,7 +7282,8 @@ impl DynPlugin for ExtraToolSession {
                 json!({"type": "object"}),
             );
             extra.source = ToolSource::Extension;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: extra,
@@ -7411,7 +7412,8 @@ impl DynPlugin for ScenarioReplySession {
         Box::pin(async move {
             let tools = ctx.require_at(&self.tools)?;
             for name in &self.tool_names {
-                tools.register(
+                ToolRegistry::register_contribution(
+                    &tools,
                     ctx,
                     ToolContribution {
                         definition: reply_definition(name),
@@ -26509,7 +26511,8 @@ mod run_tools_tests {
             .clone()
             .expect("the probe part assembled with the profile's Session");
         let declared: BTreeSet<String> = registry
-            .definitions()
+            .declarations()
+            .tools
             .into_iter()
             .map(|tool| tool.name)
             .collect();
