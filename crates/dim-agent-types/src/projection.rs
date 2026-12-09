@@ -95,10 +95,34 @@ impl McpToolIdentity {
     }
 }
 
-pub fn temporary_mcp_server(server_id: &str) -> Option<(uuid::Uuid, &str)> {
+pub fn temporary_mcp_server(server_id: &str) -> Option<(&str, &str)> {
     let rest = server_id.strip_prefix("temporary:")?;
-    let (id, name) = rest.split_once(':')?;
-    Some((uuid::Uuid::parse_str(id).ok()?, name))
+    let (binding, name) = rest.split_once(':')?;
+    is_uuid_segment(binding).then_some((binding, name))
+}
+
+fn is_uuid_segment(segment: &str) -> bool {
+    let hex = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if segment.len() == 32 && hex(segment) {
+        return true;
+    }
+    let mut parts = segment.split('-');
+    match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some(a), Some(b), Some(c), Some(d), Some(e), None) => {
+            [a.len(), b.len(), c.len(), d.len(), e.len()] == [8, 4, 4, 4, 12]
+                && [a, b, c, d, e]
+                    .into_iter()
+                    .all(|part| part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -163,10 +187,10 @@ mod tests {
 
     #[test]
     fn a_temporary_server_name_keeps_its_colons() {
-        let (id, name) =
+        let (binding, name) =
             temporary_mcp_server("temporary:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:my:server")
                 .expect("a temporary MCP id");
-        assert_eq!(id.to_string(), "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        assert_eq!(binding, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
         assert_eq!(name, "my:server");
     }
 

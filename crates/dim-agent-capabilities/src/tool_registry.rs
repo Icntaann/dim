@@ -794,7 +794,8 @@ pub(crate) fn source_key_matches(key: &str, server: &str) -> bool {
 }
 
 fn temporary_source_key(server: &str) -> Option<String> {
-    let (id, _) = temporary_mcp_server(server)?;
+    let (binding, _) = temporary_mcp_server(server)?;
+    let id = uuid::Uuid::parse_str(binding).ok()?;
     Some(format!("temporary_mcp_{}:{}", id.simple(), server))
 }
 
