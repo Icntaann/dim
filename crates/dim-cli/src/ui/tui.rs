@@ -1357,6 +1357,7 @@ struct App {
     home: PathBuf,
     tool_detail: Detail,
     thinking_detail: Detail,
+    expand_all: Option<Detail>,
     thinking_choices: HashMap<(String, String), HashMap<String, bool>>,
     thinking_gesture: u64,
     default_send_mode: SubmitMode,
@@ -1744,6 +1745,7 @@ impl App {
             cwd_key,
             tool_detail: saved_tool_detail(&home),
             thinking_detail: saved_detail(&home, THINKING_DETAILS_KEY),
+            expand_all: None,
             thinking_choices: HashMap::new(),
             thinking_gesture: 0,
             default_send_mode: if crate::ui::config::read(&home, DEFAULT_SEND_MODE_KEY)
@@ -1927,6 +1929,39 @@ impl App {
 
     fn request_reflow(&mut self) {
         self.reflow_requested = true;
+    }
+
+    fn shown_tool_detail(&self) -> Detail {
+        self.expand_all.unwrap_or(self.tool_detail)
+    }
+
+    fn shown_thinking_detail(&self) -> Detail {
+        self.expand_all.unwrap_or(self.thinking_detail)
+    }
+
+    fn toggle_all_details(&mut self) {
+        let expanded = self.shown_tool_detail() == Detail::Expanded
+            && self.shown_thinking_detail() == Detail::Expanded;
+        let next = if expanded {
+            Detail::Collapsed
+        } else {
+            Detail::Expanded
+        };
+        self.expand_all = Some(next);
+        self.tool_gesture += 1;
+        self.thinking_gesture += 1;
+        self.tool_choices.clear();
+        self.thinking_choices.clear();
+        self.member_choices.clear();
+        self.member_expansions.clear();
+        for block in &mut self.history {
+            match block {
+                Block::ToolGroup(group) => group.detail = next,
+                Block::Thinking { expanded, .. } => *expanded = next == Detail::Expanded,
+                _ => {}
+            }
+        }
+        self.request_reflow();
     }
 
     fn take_reflow_request(&mut self) -> bool {
@@ -3942,6 +3977,9 @@ impl App {
         }
         if self.decision_allows_commands() {
             if self.command_entry_open() {
+                if ctrl && key.code == KeyCode::Char('o') {
+                    return Outcome::Continue;
+                }
                 if key.code == KeyCode::Esc
                     && !self.composer.palette_open()
                     && !self.composer.mention_open()
@@ -3957,6 +3995,16 @@ impl App {
                 self.open_palette();
                 return Outcome::Continue;
             }
+        }
+        if ctrl
+            && key.code == KeyCode::Char('o')
+            && !self.composer.palette_open()
+            && !self.composer.mention_open()
+            && !self.composer.command_entry()
+            && (self.prompt.is_none() || self.decision_allows_commands())
+        {
+            self.toggle_all_details();
+            return Outcome::Continue;
         }
         if let Some(prompt) = &mut self.prompt {
             let effect = match prompt {
@@ -4080,6 +4128,14 @@ impl App {
             {
                 self.host
                     .send(self.permission_change(crate::permission::PresetSelection::Next));
+                return Outcome::Continue;
+            }
+            KeyCode::Char('o')
+                if ctrl
+                    && (self.composer.palette_open()
+                        || self.composer.mention_open()
+                        || self.composer.command_entry()) =>
+            {
                 return Outcome::Continue;
             }
             KeyCode::Char('p') if ctrl && !self.composer.palette_open() => {
@@ -5447,11 +5503,11 @@ impl App {
             let group = self.fullscreen.then(|| {
                 project_fullscreen_group(
                     &rows,
-                    self.tool_detail,
+                    self.shown_tool_detail(),
                     self.tool_choices.get(&self.tool_scope()),
                 )
             });
-            if group.is_none() && self.tool_detail != Detail::Expanded {
+            if group.is_none() && self.shown_tool_detail() != Detail::Expanded {
                 continue;
             }
             let single_root = rows
@@ -5522,7 +5578,7 @@ impl App {
                 != group.known_origins
             {
                 *group = if self.fullscreen {
-                    project_fullscreen_group(&rows, self.tool_detail, choices)
+                    project_fullscreen_group(&rows, self.shown_tool_detail(), choices)
                 } else {
                     project_group(&rows, group.detail)
                 };
@@ -5863,6 +5919,7 @@ impl App {
                 self.open_settings(setting);
             }
             Setting::ThinkingDetails => {
+                self.expand_all = None;
                 self.thinking_detail = self.thinking_detail.flipped();
                 let expanded = self.thinking_detail == Detail::Expanded;
                 self.thinking_gesture += 1;
@@ -5918,6 +5975,7 @@ impl App {
     }
 
     fn toggle_tool_details(&mut self) {
+        self.expand_all = None;
         let detail = self.tool_detail.next();
         self.tool_detail = detail;
         self.tool_gesture += 1;
@@ -6936,7 +6994,7 @@ impl App {
                 let reply = side_reply(
                     side,
                     (cols, most),
-                    self.tool_detail,
+                    self.shown_tool_detail(),
                     self.account_issuer.as_deref(),
                     &|row| {
                         let session = &self.snapshot.as_ref().expect("side snapshot").session_id;
@@ -6945,7 +7003,7 @@ impl App {
                             .get(&(session.clone(), side.id.clone()))
                             .and_then(|choices| choices.get(&row.row_id))
                             .copied()
-                            .unwrap_or(self.thinking_detail == Detail::Expanded);
+                            .unwrap_or(self.shown_thinking_detail() == Detail::Expanded);
                         (
                             if expanded {
                                 Detail::Expanded
@@ -7555,7 +7613,7 @@ impl App {
         let expanded = choices
             .get(&row.row_id)
             .copied()
-            .unwrap_or(self.thinking_detail == Detail::Expanded);
+            .unwrap_or(self.shown_thinking_detail() == Detail::Expanded);
         choices.insert(row.row_id.clone(), !body && !expanded);
         self.thinking_gesture += 1;
         true
@@ -7583,15 +7641,15 @@ impl App {
                 match self.member_expansions.get(&row.row_id) {
                     Some(true) => Detail::Expanded,
                     Some(false) => Detail::Collapsed,
-                    None => self.thinking_detail,
+                    None => self.shown_thinking_detail(),
                 }
             } else {
-                self.tool_detail
+                self.shown_tool_detail()
             };
             let mut block = match row.kind {
                 RowKind::ToolCall => Block::ToolGroup(project_fullscreen_group(
                     &group_rows(&snapshot.rows, index),
-                    self.tool_detail,
+                    self.shown_tool_detail(),
                     Some(&self.member_choices),
                 )),
                 RowKind::StreamingAssistant => Block::Assistant(row.text.clone()),
@@ -7696,7 +7754,7 @@ impl App {
         if self.fullscreen {
             return frames;
         }
-        let expanded = self.thinking_detail == Detail::Expanded;
+        let expanded = self.shown_thinking_detail() == Detail::Expanded;
         let markdown = &self.markdown;
         let p = &self.palette;
         let render = |source: &str, width: usize| thinking_body_rows(source, width, p, markdown);
@@ -8166,13 +8224,14 @@ impl App {
         let mut commits: Vec<String> = Vec::new();
         let mut sources: Vec<(Block, Placement)> = Vec::new();
         let global = self.tool_detail;
+        let tool_detail = self.shown_tool_detail();
+        let thinking_detail = self.shown_thinking_detail();
         let choices = self.tool_choices.get(&self.tool_scope());
         let thinking_choices = self.thinking_choices.get(&self.tool_scope());
-        let detail_of = |index: usize| {
-            if rows_view[index].kind == RowKind::Thinking {
-                return self.thinking_detail;
-            }
-            global
+        let detail_of = |index: usize| match rows_view[index].kind {
+            RowKind::Thinking => thinking_detail,
+            RowKind::ToolCall => tool_detail,
+            _ => global,
         };
         let streamed = |batch: crate::ui::transcript::stream::Batch| {
             let placement = if batch.continues {
@@ -8354,7 +8413,7 @@ impl App {
                             .filter(|_| self.fullscreen)
                             .and_then(|choices| choices.get(&row.row_id))
                             .copied()
-                            .unwrap_or(self.thinking_detail == Detail::Expanded);
+                            .unwrap_or(self.shown_thinking_detail() == Detail::Expanded);
                         live_thinking(
                             if expanded {
                                 &row.text
@@ -8831,7 +8890,7 @@ impl App {
             let expanded = choices
                 .get(&source_id)
                 .copied()
-                .unwrap_or(self.thinking_detail == Detail::Expanded);
+                .unwrap_or(self.shown_thinking_detail() == Detail::Expanded);
             if !header && !expanded {
                 return false;
             }
@@ -9019,7 +9078,7 @@ impl App {
                         .get(&self.tool_scope())
                         .and_then(|choices| choices.get(source_id))
                         .copied()
-                        .unwrap_or(self.thinking_detail == Detail::Expanded)
+                        .unwrap_or(self.shown_thinking_detail() == Detail::Expanded)
                 {
                     return None;
                 }
@@ -9059,9 +9118,9 @@ impl App {
             };
             let rows = group_rows(&snapshot.rows, index);
             let fresh = if self.fullscreen {
-                project_fullscreen_group(&rows, self.tool_detail, choices)
+                project_fullscreen_group(&rows, self.shown_tool_detail(), choices)
             } else {
-                project_group(&rows, self.tool_detail)
+                project_group(&rows, self.shown_tool_detail())
             };
             if fresh != *group {
                 changed.push((at, fresh))
@@ -9240,7 +9299,7 @@ impl App {
             }
             let fresh = project_fullscreen_group(
                 &rows,
-                self.tool_detail,
+                self.shown_tool_detail(),
                 self.tool_choices.get(&self.tool_scope()),
             );
             if fresh != *group {
@@ -9911,7 +9970,7 @@ impl Document for App {
                         .get(&(snapshot.session_id.clone(), side.id.clone()))
                         .and_then(|choices| choices.get(&row.row_id))
                         .copied()
-                        .unwrap_or(self.thinking_detail == Detail::Expanded))
+                        .unwrap_or(self.shown_thinking_detail() == Detail::Expanded))
         })
     }
 
@@ -17955,6 +18014,152 @@ mod tests {
             .app
             .switch_session("s1".into(), crate::model::session::SwitchKind::Resumed);
         drawn
+    }
+
+    #[test]
+    fn ctrl_o_expands_and_collapses_tools_and_thinking_without_changing_settings() {
+        use crate::ui::render::panel::strip_escapes;
+
+        let tool = |title: Option<&str>| {
+            let mut row = (*message(false)).clone();
+            row.row_id = "tool-1".into();
+            row.kind = RowKind::ToolCall;
+            row.text.clear();
+            row.call_id = Some("call-1".into());
+            row.batch = Some("request-1".into());
+            row.tool_name = Some("exec".into());
+            row.tool_input = Some(match title {
+                Some(title) => serde_json::json!({"command": "echo run", "title": title}),
+                None => serde_json::json!({"command": "echo run"}),
+            });
+            row.result_text = Some("command output".into());
+            std::sync::Arc::new(row)
+        };
+        let thought = || {
+            let mut row = (*message(false)).clone();
+            row.row_id = "thought-1".into();
+            row.kind = RowKind::Thinking;
+            row.text = "Full private reasoning body".into();
+            row.display = Some("Short excerpt".into());
+            row.elapsed_ms = Some(2000);
+            std::sync::Arc::new(row)
+        };
+        let text = |app: &mut App, cols: usize| {
+            let frame = app.frame((cols as u16, 40));
+            let rows = (0..app.len()).flat_map(|index| app.rows(index, cols));
+            strip_escapes(&rows.chain(frame.live).collect::<Vec<_>>().join("\n"))
+        };
+        let ctrl_o = |app: &mut App| {
+            let _ = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        };
+
+        for fullscreen in [false, true] {
+            let mut drawn = attached();
+            drawn.app.fullscreen = fullscreen;
+            show(&mut drawn, vec![thought(), tool(Some("Run the tests"))]);
+            let collapsed = text(&mut drawn.app, 100);
+            assert!(collapsed.contains("Run the tests"), "{collapsed}");
+            assert!(collapsed.contains("Short excerpt"), "{collapsed}");
+            assert!(!collapsed.contains("echo run"), "{collapsed}");
+            assert!(
+                !collapsed.contains("Full private reasoning body"),
+                "{collapsed}"
+            );
+            let tool_setting = drawn.app.tool_detail;
+            let thinking_setting = drawn.app.thinking_detail;
+            let scope = drawn.app.tool_scope();
+            drawn.app.tool_choices.insert(
+                scope.clone(),
+                std::collections::HashMap::from([(String::new(), false)]),
+            );
+            drawn.app.thinking_choices.insert(
+                scope,
+                std::collections::HashMap::from([(String::new(), false)]),
+            );
+            drawn.app.member_choices.insert(String::new(), false);
+            drawn.app.member_expansions.insert(String::new(), false);
+
+            ctrl_o(&mut drawn.app);
+            drawn.draw();
+            let expanded = text(&mut drawn.app, 100);
+            assert!(expanded.contains("echo run"), "{expanded}");
+            assert!(
+                expanded.contains("Full private reasoning body"),
+                "{expanded}"
+            );
+            assert_eq!(
+                drawn.app.tool_detail, tool_setting,
+                "Ctrl+O writes no setting"
+            );
+            assert_eq!(drawn.app.thinking_detail, thinking_setting);
+            assert_eq!(drawn.app.expand_all, Some(Detail::Expanded));
+            assert!(
+                drawn.app.tool_choices.is_empty(),
+                "one-key expand forgets lone nodes"
+            );
+            assert!(drawn.app.thinking_choices.is_empty());
+            assert!(drawn.app.member_choices.is_empty());
+            assert!(drawn.app.member_expansions.is_empty());
+
+            ctrl_o(&mut drawn.app);
+            drawn.draw();
+            let collapsed_again = text(&mut drawn.app, 100);
+            assert!(!collapsed_again.contains("echo run"), "{collapsed_again}");
+            assert!(!collapsed_again.contains("Full private reasoning body"));
+            assert_eq!(drawn.app.expand_all, Some(Detail::Collapsed));
+        }
+    }
+
+    #[test]
+    fn ctrl_o_does_nothing_while_the_palette_is_open_or_a_draft_is_being_edited() {
+        let mut drawn = attached();
+        show(
+            &mut drawn,
+            vec![{
+                let mut row = (*message(false)).clone();
+                row.row_id = "tool-1".into();
+                row.kind = RowKind::ToolCall;
+                row.text.clear();
+                row.call_id = Some("call-1".into());
+                row.batch = Some("request-1".into());
+                row.tool_name = Some("exec".into());
+                row.tool_input = Some(serde_json::json!({"command": "echo run"}));
+                row.result_text = Some("command output".into());
+                std::sync::Arc::new(row)
+            }],
+        );
+        press(&mut drawn.app, KeyCode::Char('/'));
+        assert!(drawn.app.composer.palette_open());
+        let _ = drawn
+            .app
+            .handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        assert!(drawn.app.composer.palette_open(), "the palette stays open");
+        assert_eq!(
+            drawn.app.expand_all, None,
+            "Ctrl+O does nothing in the palette"
+        );
+
+        let mut drafted = attached();
+        typed(&mut drafted.app, "keep the draft");
+        let before = drafted.app.composer.text().to_owned();
+        let _ = drafted
+            .app
+            .handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        assert_eq!(
+            drafted.app.composer.text(),
+            before,
+            "the draft is untouched"
+        );
+        assert_eq!(drafted.app.expand_all, Some(Detail::Expanded));
     }
 
     #[test]
