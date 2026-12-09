@@ -193,12 +193,50 @@ async fn serve_with(builder: AgentBuilder, database: Option<std::path::PathBuf>)
     .unwrap()
 }
 
+async fn prepare_catalog(
+    home: &std::path::Path,
+    catalog: &Arc<Mutex<Option<Arc<SkillsManagement>>>>,
+) {
+    let catalog = catalog.lock().unwrap().clone().expect("catalog mounted");
+    let project = home.join("project");
+    let mut last_error = None;
+    let loaded = tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            match catalog
+                .refresh(skills::RefreshTarget {
+                    project: Some(project.clone()),
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok((_, issues)) => {
+                    assert!(
+                        issues.is_empty(),
+                        "the project Skill catalog has issues: {issues:?}"
+                    );
+                    return;
+                }
+                Err(error @ skills::SkillsError::RootUnreadable { .. }) => {
+                    last_error = Some(error);
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => panic!("failed to refresh the project Skill catalog: {error}"),
+            }
+        }
+    })
+    .await;
+    if loaded.is_err() {
+        panic!("the project Skill catalog did not load: {last_error:?}");
+    }
+}
+
 async fn launch(
     home: &std::path::Path,
     model: Arc<Recording>,
 ) -> (RunningServer, Arc<Mutex<Option<Arc<SkillsManagement>>>>) {
     let catalog: Arc<Mutex<Option<Arc<SkillsManagement>>>> = Default::default();
     let server = serve_with(build(home, model, catalog.clone()), None).await;
+    prepare_catalog(home, &catalog).await;
     (server, catalog)
 }
 
@@ -213,6 +251,7 @@ async fn launch_in_database(
         Some(database.to_owned()),
     )
     .await;
+    prepare_catalog(home, &catalog).await;
     (server, catalog)
 }
 
