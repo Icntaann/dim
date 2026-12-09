@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) const PROPERTY_DATA: i64 = 0;
 pub(super) const PROPERTY_DELTA: i64 = 1;
 pub(super) const CATCH_UP_LIMIT: u64 = 256;
+pub(super) const CANDIDATE_PROBE_DOCUMENTS: u64 = 256;
+pub(super) const CANDIDATE_RANGE_EVENTS: u64 = 4_096;
 
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
@@ -897,6 +899,239 @@ pub(super) fn tail_request_ids(
     Ok(ids.into_iter().collect())
 }
 
+fn supported(field: &str, partition: &[String], segments: usize) -> bool {
+    matches!(field, "data" | "data.delta")
+        && (field == "data" && partition.is_empty()
+            || field == "data.delta" && partition == ["kind", "data.request_id"])
+        && (partition.is_empty() || segments <= 1)
+}
+
+fn probe(connection: &Connection, grams: &[String], limit: u64) -> Result<Option<u64>> {
+    let query = grams.join(" AND ");
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT rowid FROM timeline_text_fts WHERE timeline_text_fts MATCH ?1 LIMIT ?2",
+        )
+        .map_err(error)?;
+    let bound = limit.saturating_add(1);
+    let mut rows = statement
+        .query(params![query, i64::try_from(bound).unwrap_or(i64::MAX)])
+        .map_err(error)?;
+    let mut hits = 0u64;
+    while rows.next().map_err(error)?.is_some() {
+        hits += 1;
+    }
+    Ok((hits <= limit).then_some(hits))
+}
+
+fn range_events(scope: &TimelineReadScope) -> u64 {
+    scope
+        .segments
+        .iter()
+        .map(|segment| {
+            let stored = segment.through.min(segment.stored_through);
+            let stored_events = if segment.from > stored {
+                0
+            } else {
+                stored - segment.from + 1
+            };
+            let tail_events = segment
+                .tail
+                .iter()
+                .filter(|event| {
+                    event.sequence > segment.stored_through
+                        && event.sequence >= segment.from
+                        && event.sequence <= segment.through
+                })
+                .count() as u64;
+            stored_events + tail_events
+        })
+        .sum()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CandidatePlan {
+    Whole,
+    Range,
+    Inline,
+}
+
+pub(super) fn candidate_plan(
+    connection: &Connection,
+    scope: &TimelineReadScope,
+    field: &str,
+    partition: &[String],
+    terms: &[String],
+    inline: bool,
+) -> Result<CandidatePlan> {
+    let fallback = if inline {
+        CandidatePlan::Inline
+    } else {
+        CandidatePlan::Whole
+    };
+    if !supported(field, partition, scope.segments.len()) {
+        return Ok(fallback);
+    }
+    let Some(grams) = trigrams(terms) else {
+        return Ok(fallback);
+    };
+    let range = range_events(scope);
+    let hits = probe(connection, &grams, CANDIDATE_PROBE_DOCUMENTS)?;
+    let common = match hits {
+        Some(hits) => hits > range,
+        None if range < CANDIDATE_PROBE_DOCUMENTS => true,
+        None if field != "data" || !partition.is_empty() || range > CANDIDATE_RANGE_EVENTS => false,
+        None => probe(connection, &grams, range)?.is_none(),
+    };
+    if !common {
+        return Ok(match hits {
+            Some(hits) if hits <= range => CandidatePlan::Whole,
+            _ => fallback,
+        });
+    }
+    Ok(
+        if field == "data" && partition.is_empty() && range <= CANDIDATE_RANGE_EVENTS {
+            CandidatePlan::Range
+        } else {
+            fallback
+        },
+    )
+}
+
+pub(super) fn candidates_in_range(
+    connection: &Connection,
+    scope: &TimelineReadScope,
+    field: &str,
+    partition: &[String],
+    terms: &[String],
+    table: &str,
+    #[cfg(feature = "testing")] statistics: &super::query::Statistics,
+) -> Result<bool> {
+    if field != "data" || !partition.is_empty() {
+        return Ok(false);
+    }
+    let terms = text_candidate_terms(terms);
+    if terms.is_empty() {
+        return Ok(false);
+    }
+    let data_filter = data_index_sql("e.kind");
+    let mut insert = connection
+        .prepare(&format!(
+            "INSERT OR IGNORE INTO {table}(ord, seq, last_seq) VALUES(?1,?2,?3)"
+        ))
+        .map_err(error)?;
+    for (ordinal, segment) in scope.segments.iter().enumerate() {
+        let lo = segment.from;
+        let hi = segment.through.min(segment.stored_through);
+        let w_eff = watermark(connection, &scope.key.session_id, &segment.branch_id)?;
+        let indexed_hi = hi.min(w_eff);
+        if lo <= indexed_hi {
+            let sql = "SELECT sequence, last_sequence, kind, body FROM timeline_events \
+                 WHERE session_id=?1 AND branch_id=?2 AND sequence>=?3 AND sequence<=?4 \
+                 ORDER BY sequence";
+            let parameters = vec![
+                SqlValue::Text(scope.key.session_id.clone()),
+                SqlValue::Text(segment.branch_id.clone()),
+                SqlValue::Integer(sql_sequence(lo)?),
+                SqlValue::Integer(sql_sequence(indexed_hi)?),
+            ];
+            let mut statement = connection.prepare(sql).map_err(error)?;
+            let mut rows = statement
+                .query(params_from_iter(&parameters))
+                .map_err(error)?;
+            while let Some(row) = rows.next().map_err(error)? {
+                let sequence = read_sequence(row, 0)?;
+                let last_sequence = read_sequence(row, 1)?;
+                let kind: String = row.get(2).map_err(error)?;
+                if !indexed(&kind, "data") || matches!(kind.as_str(), "step/text" | "step/thinking")
+                {
+                    continue;
+                }
+                let body: String = row.get(3).map_err(error)?;
+                let parsed: Row = serde_json::from_str(&body).map_err(error)?;
+                let Row::Event { mut record } = parsed else {
+                    continue;
+                };
+                if record.changes.is_some() || record.response_output.is_some() {
+                    let mut reader = super::codec::Reader::new(0);
+                    loop {
+                        match reader.property(connection, &scope.key.session_id, &record, "data")? {
+                            Some(dim_agent_runtime::QueryValue::Value { value }) => {
+                                record.event["data"] = value;
+                                break;
+                            }
+                            Some(_) => {
+                                return Err(error("referenced event has no data object"));
+                            }
+                            None => reader.begin_hold(),
+                        }
+                    }
+                }
+                let text = record.event["data"].to_string().to_lowercase();
+                if terms.iter().all(|term| text.contains(term)) {
+                    insert
+                        .execute(params![
+                            ordinal as i64,
+                            sql_sequence(sequence)?,
+                            sql_sequence(last_sequence)?
+                        ])
+                        .map_err(error)?;
+                }
+            }
+            drop(rows);
+            #[cfg(feature = "testing")]
+            super::query::record_statement(
+                statistics,
+                connection,
+                &statement,
+                sql,
+                &parameters,
+                "text_candidates",
+            )?;
+        }
+        let tail_lo = lo.saturating_sub(1).max(w_eff);
+        if tail_lo < hi {
+            let tail_start = tail_lo.saturating_add(1);
+            let sql = format!(
+                "INSERT OR IGNORE INTO {table}(ord, seq, last_seq) \
+                 SELECT ?3, e.sequence, e.last_sequence \
+                 FROM timeline_events e \
+                 WHERE e.session_id=?1 AND e.branch_id=?2 AND {data_filter} \
+                   AND e.sequence>=coalesce((SELECT max(p.sequence) FROM timeline_events p \
+                       WHERE p.session_id=?1 AND p.branch_id=?2 AND p.sequence<=?4), ?4) \
+                   AND e.sequence<=?5 AND e.last_sequence>=?4"
+            );
+            connection
+                .prepare(&sql)
+                .map_err(error)?
+                .execute(params![
+                    scope.key.session_id,
+                    segment.branch_id,
+                    ordinal as i64,
+                    sql_sequence(tail_start)?,
+                    sql_sequence(hi)?
+                ])
+                .map_err(error)?;
+        }
+        let mut insert_tail = connection
+            .prepare(&format!(
+                "INSERT OR IGNORE INTO {table}(ord, seq, last_seq) VALUES(?1,?2,?2)"
+            ))
+            .map_err(error)?;
+        for event in &segment.tail {
+            if event.sequence > segment.stored_through
+                && event.sequence >= segment.from
+                && event.sequence <= segment.through
+            {
+                insert_tail
+                    .execute(params![ordinal as i64, sql_sequence(event.sequence)?])
+                    .map_err(error)?;
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn populate_candidates(
     connection: &Connection,
     scope: &TimelineReadScope,
@@ -906,11 +1141,7 @@ pub(super) fn populate_candidates(
     table: &str,
     #[cfg(feature = "testing")] statistics: &super::query::Statistics,
 ) -> Result<bool> {
-    if !matches!(field, "data" | "data.delta")
-        || !(field == "data" && partition.is_empty()
-            || field == "data.delta" && partition == ["kind", "data.request_id"])
-        || !partition.is_empty() && scope.segments.len() > 1
-    {
+    if !supported(field, partition, scope.segments.len()) {
         return Ok(false);
     }
     let Some(grams) = trigrams(terms) else {

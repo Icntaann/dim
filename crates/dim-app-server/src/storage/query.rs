@@ -2209,6 +2209,45 @@ fn sources<'a>(
             && (partition_by.is_empty() || scope.segments.len() == 1)
             && let Some(grams) = super::text::trigrams(terms)
         {
+            let plan = super::text::candidate_plan(
+                &*temporary.connection,
+                scope,
+                field,
+                partition_by,
+                terms,
+                true,
+            )?;
+            if plan != super::text::CandidatePlan::Inline {
+                let table = temporary
+                    .table("ord INTEGER,seq INTEGER,last_seq INTEGER,PRIMARY KEY(ord,seq)")?;
+                let supported = if plan == super::text::CandidatePlan::Range {
+                    super::text::candidates_in_range(
+                        &*temporary.connection,
+                        scope,
+                        field,
+                        partition_by,
+                        terms,
+                        &table,
+                        #[cfg(feature = "testing")]
+                        statistics,
+                    )?
+                } else {
+                    super::text::populate_candidates(
+                        &*temporary.connection,
+                        scope,
+                        field,
+                        partition_by,
+                        terms,
+                        &table,
+                        #[cfg(feature = "testing")]
+                        statistics,
+                    )?
+                };
+                if supported {
+                    compiler.text_candidates.push((filter, Some(table)));
+                    continue;
+                }
+            }
             let session = compiler.bind(scope.key.session_id.clone());
             let expr = if partition_by.is_empty() {
                 let predicates = grams
@@ -2269,16 +2308,51 @@ fn sources<'a>(
         }
         let table =
             temporary.table("ord INTEGER,seq INTEGER,last_seq INTEGER,PRIMARY KEY(ord,seq)")?;
-        let supported = super::text::populate_candidates(
+        let plan = super::text::candidate_plan(
             &*temporary.connection,
             scope,
             field,
             partition_by,
             terms,
-            &table,
-            #[cfg(feature = "testing")]
-            statistics,
+            false,
         )?;
+        let supported = if plan == super::text::CandidatePlan::Range {
+            let supported = super::text::candidates_in_range(
+                &*temporary.connection,
+                scope,
+                field,
+                partition_by,
+                terms,
+                &table,
+                #[cfg(feature = "testing")]
+                statistics,
+            )?;
+            if supported {
+                true
+            } else {
+                super::text::populate_candidates(
+                    &*temporary.connection,
+                    scope,
+                    field,
+                    partition_by,
+                    terms,
+                    &table,
+                    #[cfg(feature = "testing")]
+                    statistics,
+                )?
+            }
+        } else {
+            super::text::populate_candidates(
+                &*temporary.connection,
+                scope,
+                field,
+                partition_by,
+                terms,
+                &table,
+                #[cfg(feature = "testing")]
+                statistics,
+            )?
+        };
         compiler
             .text_candidates
             .push((filter, supported.then_some(table)));
