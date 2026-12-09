@@ -532,6 +532,10 @@ pub struct ModelProgressNotice {
     pub text_offset: u64,
     pub thinking: String,
     pub thinking_offset: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_delta: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_base_length: Option<u64>,
     pub tools: Vec<ToolProgress>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry: Option<RetryProgress>,
@@ -561,34 +565,49 @@ impl ModelProgressNotice {
         progress: ModelProgress,
         identities: Option<&Arc<ToolIdentities>>,
     ) -> Self {
+        Self::from_ref(session_id, branch_id, &progress, identities, None)
+    }
+    pub fn from_ref(
+        session_id: String,
+        branch_id: String,
+        progress: &ModelProgress,
+        identities: Option<&Arc<ToolIdentities>>,
+        thinking_delta: Option<(u64, String)>,
+    ) -> Self {
+        let (thinking, thinking_delta, thinking_base_length) = match thinking_delta {
+            Some((base_length, delta)) => (String::new(), Some(delta), Some(base_length)),
+            None => (progress.thinking.clone(), None, None),
+        };
         Self {
             session_id,
             branch_id,
-            turn_id: progress.turn_id,
-            request_id: progress.request_id,
-            text_part_id: progress.text_part_id,
-            thinking_part_id: progress.thinking_part_id,
+            turn_id: progress.turn_id.clone(),
+            request_id: progress.request_id.clone(),
+            text_part_id: progress.text_part_id.clone(),
+            thinking_part_id: progress.thinking_part_id.clone(),
             thinking_started_at: progress.thinking_started_at,
-            text: progress.text,
+            text: progress.text.clone(),
             text_offset: progress.text_offset,
-            thinking: progress.thinking,
+            thinking,
             thinking_offset: progress.thinking_offset,
+            thinking_delta,
+            thinking_base_length,
             tools: progress
                 .tools
-                .into_iter()
+                .iter()
                 .map(|tool| ToolProgress {
-                    call_id: tool.call_id,
+                    call_id: tool.call_id.clone(),
                     mcp: mcp_identity::identity(identities, &tool.name),
-                    name: tool.name,
-                    arguments: tool.arguments,
+                    name: tool.name.clone(),
+                    arguments: tool.arguments.clone(),
                 })
                 .collect(),
-            retry: progress.retry.map(|retry| RetryProgress {
+            retry: progress.retry.as_ref().map(|retry| RetryProgress {
                 attempt: retry.attempt,
                 max_attempts: retry.max_attempts,
                 retry_at_ms: retry.retry_at_ms,
                 kind: retry.kind,
-                reason: retry.reason,
+                reason: retry.reason.clone(),
             }),
         }
     }

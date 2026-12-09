@@ -989,6 +989,11 @@ export function readNotification(method: string, value: unknown): Notification |
     case "session.model.progress": {
       const requestId = optStr(params, "requestId", method)
       const thinkingPartId = optStr(params, "thinkingPartId", method)
+      const thinkingDelta = optStr(params, "thinkingDelta", method)
+      const thinkingBaseLength = optNum(params, "thinkingBaseLength", method)
+      if ((thinkingDelta === undefined) !== (thinkingBaseLength === undefined)) {
+        fail(method, "thinkingDelta and thinkingBaseLength together")
+      }
       const retry = readRetryProgress(params.retry, `${method}.retry`)
       const thinkingStartedAt = optNum(params, "thinkingStartedAt", method)
       const tools = params.tools === undefined || params.tools === null
@@ -1014,6 +1019,7 @@ export function readNotification(method: string, value: unknown): Notification |
           textOffset: num(params, "textOffset", method),
           thinking: str(params, "thinking", method),
           thinkingOffset: num(params, "thinkingOffset", method),
+          ...(thinkingDelta === undefined ? {} : { thinkingDelta, thinkingBaseLength }),
           ...(thinkingStartedAt === undefined ? {} : { thinkingStartedAt }),
           ...(retry === undefined ? {} : { retry }),
           ...(tools === undefined ? {} : { tools }),

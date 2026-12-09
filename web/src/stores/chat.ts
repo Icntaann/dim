@@ -1,7 +1,7 @@
 import { shallowReactive } from "vue"
 import { defineStore } from "pinia"
 import { alwaysCommand, alwaysRule, fileGrant, sameRule } from "../approvals"
-import { Projection, type TimelineRow } from "../projection"
+import { Projection, ThinkingDeltaDecoder, type TimelineRow } from "../projection"
 import { HistoryWindow } from "../history-window"
 import { Lines, type LineView } from "../lines"
 import { ConnectionLost, RpcError } from "../rpc/client"
@@ -112,6 +112,7 @@ type Channel = {
   branches: Map<string, BranchStream>
   lines: Lines
   states: Map<string, { running: boolean; stopping: boolean }>
+  thinkingWires: Map<string, ThinkingDeltaDecoder>
   /** The newest move the server accepted; a completion older than it is stale. */
   moves: number
   /** Advances on every status write: a read accepts its result only while this is unchanged. */
@@ -202,6 +203,7 @@ export const useChatStore = defineStore("chat", () => {
       branches: new Map(),
       lines: new Lines(),
       states: new Map(),
+      thinkingWires: new Map(),
       moves: 0,
       statusSeq: 0,
       directoryRead: false,
@@ -237,6 +239,7 @@ export const useChatStore = defineStore("chat", () => {
     channel.syncing = true
     setStatus(channel, "loading")
     channel.states.clear()
+    channel.thinkingWires.clear()
     view.approvals = []
     channel.directoryRead = false
     channel.main.syncing = true
@@ -417,6 +420,17 @@ export const useChatStore = defineStore("chat", () => {
       : notification.method === "approval.request" ? notification.request.sessionId : notification.sessionId
     const channel = channels.get(sessionId)
     if (channel === undefined) return
+    if (notification.method === "session.model.progress") {
+      const branchId = notification.progress.branchId
+      let decoder = channel.thinkingWires.get(branchId)
+      if (decoder === undefined) {
+        decoder = new ThinkingDeltaDecoder()
+        channel.thinkingWires.set(branchId, decoder)
+      }
+      const progress = decoder.resolve(notification.progress)
+      if (decoder.empty) channel.thinkingWires.delete(branchId)
+      notification = { method: "session.model.progress", progress }
+    }
     if (channel.syncing) {
       channel.queued.push(notification)
       return
