@@ -5414,7 +5414,7 @@ async fn text_range_keeps_step_text_rows_behind_an_exists() {
             EventKind::Text(DeltaData {
                 turn_id: "turn-1".into(),
                 request_id: "request-1".into(),
-                delta: "needleword here".into(),
+                delta: "ordinary prefix".into(),
             }),
         ),
         record(
@@ -5439,7 +5439,7 @@ async fn text_range_keeps_step_text_rows_behind_an_exists() {
             EventKind::Text(DeltaData {
                 turn_id: "turn-2".into(),
                 request_id: "request-2".into(),
-                delta: "ordinary suffix".into(),
+                delta: "needleword here".into(),
             }),
         ),
         record(
