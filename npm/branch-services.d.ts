@@ -1471,6 +1471,7 @@ export type CallContext = {
 
 export type ShellCommandRequest = {
   command: string
+  title?: string | null
   context: CallContext
   timeoutMs: number | bigint
   runInBackground: boolean
