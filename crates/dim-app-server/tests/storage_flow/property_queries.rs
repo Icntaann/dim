@@ -5229,3 +5229,289 @@ async fn text_candidates_keep_the_inline_probe_when_the_hits_reach_half_the_rang
     store.close().await.unwrap();
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn text_range_keeps_step_text_and_thinking_rows() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    library_text_documents(
+        &store,
+        "crossword needleword thinkword outsideword plainword",
+        300,
+    )
+    .await;
+    let records = vec![
+        record(
+            1,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+            }),
+        ),
+        record(
+            2,
+            EventKind::Text(DeltaData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+                delta: "outsideword prefix".into(),
+            }),
+        ),
+        record(
+            3,
+            EventKind::Text(DeltaData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+                delta: "crossword inside".into(),
+            }),
+        ),
+        record(
+            4,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+        record(
+            5,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "turn-2".into(),
+                request_id: "request-2".into(),
+            }),
+        ),
+        record(
+            6,
+            EventKind::Text(DeltaData {
+                turn_id: "turn-2".into(),
+                request_id: "request-2".into(),
+                delta: "needleword here".into(),
+            }),
+        ),
+        record(
+            7,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn-2".into(),
+                request_id: "request-2".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+        record(
+            8,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "turn-3".into(),
+                request_id: "request-3".into(),
+            }),
+        ),
+        record(
+            9,
+            EventKind::Thinking(DeltaData {
+                turn_id: "turn-3".into(),
+                request_id: "request-3".into(),
+                delta: "thinkword".into(),
+            }),
+        ),
+        record(
+            10,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn-3".into(),
+                request_id: "request-3".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+    ];
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|reply| reply.unwrap()),
+        )
+        .unwrap();
+    let mut ranged = scope(10);
+    ranged.segments[0].from = 3;
+    for (term, expected) in [
+        ("crossword", vec!["event-3"]),
+        ("outsideword", vec![]),
+        ("plainword", vec![]),
+        ("thinkword", vec!["event-9"]),
+    ] {
+        let mut query = fields(&["id"]);
+        query.filter = Some(text_condition("data", &[], term));
+        store.record_query_statistics();
+        let reply = store.query(&ranged, &query, Some(&page(16))).await.unwrap();
+        let statistics = store.take_query_statistics();
+        let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+            panic!("range rows for {term}")
+        };
+        let ids = rows
+            .iter()
+            .map(|row| match row.values.as_slice() {
+                [dim_agent_runtime::QueryValue::Value { value }] => {
+                    value.as_str().unwrap().to_owned()
+                }
+                _ => panic!("expected id"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected, "{term}");
+        let plan = candidate_plan(&statistics);
+        assert!(
+            !plan.is_empty() && plan.iter().all(|line| !line.contains("timeline_text_fts")),
+            "{term} must take the range scan: {plan:?}"
+        );
+        parity(&store, &memory, &ranged, &query).await;
+    }
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn text_range_keeps_step_text_rows_behind_an_exists() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    library_text_documents(&store, "needleword", 300).await;
+    let records = vec![
+        record(
+            1,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+            }),
+        ),
+        record(
+            2,
+            EventKind::Text(DeltaData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+                delta: "ordinary prefix".into(),
+            }),
+        ),
+        record(
+            3,
+            EventKind::Text(DeltaData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+                delta: "needleword here".into(),
+            }),
+        ),
+        record(
+            4,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+        record(
+            5,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "turn-2".into(),
+                request_id: "request-2".into(),
+            }),
+        ),
+        record(
+            6,
+            EventKind::Text(DeltaData {
+                turn_id: "turn-2".into(),
+                request_id: "request-2".into(),
+                delta: "ordinary suffix".into(),
+            }),
+        ),
+        record(
+            7,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn-2".into(),
+                request_id: "request-2".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+    ];
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|reply| reply.unwrap()),
+        )
+        .unwrap();
+    let mut ranged = scope(7);
+    ranged.segments[0].from = 3;
+    let mut query = fields(&["id"]);
+    query.filter = Some(QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("step/model-start")),
+            QueryFilter::Exists {
+                condition: Box::new(QueryFilter::And {
+                    conditions: vec![
+                        eq("kind", json!("step/text")),
+                        QueryFilter::Compare {
+                            left: QueryOperand::Field {
+                                path: "data.request_id".into(),
+                            },
+                            comparison: QueryComparison::Eq,
+                            right: QueryOperand::Outer {
+                                path: "data.request_id".into(),
+                            },
+                        },
+                        text_condition("data", &[], "needleword"),
+                    ],
+                }),
+            },
+        ],
+    });
+    store.record_query_statistics();
+    let reply = store.query(&ranged, &query, Some(&page(16))).await.unwrap();
+    let statistics = store.take_query_statistics();
+    let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+        panic!("range exists rows")
+    };
+    let ids = rows
+        .iter()
+        .map(|row| match row.values.as_slice() {
+            [dim_agent_runtime::QueryValue::Value { value }] => value.as_str().unwrap().to_owned(),
+            _ => panic!("expected id"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        vec!["event-5"],
+        "the related step/text row must stay a candidate"
+    );
+    let plan = candidate_plan(&statistics);
+    assert!(
+        !plan.is_empty() && plan.iter().all(|line| !line.contains("timeline_text_fts")),
+        "the exists text filter must take the range scan: {plan:?}"
+    );
+    parity(&store, &memory, &ranged, &query).await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
