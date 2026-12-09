@@ -95,6 +95,16 @@
     { "old": "NestedToolHost", "new": "ToolExecutor" },
     { "old": "ToolExecutorHost", "new": "ToolExecutor" },
     { "old": "UiExtensions::subscribe", "new": "uiExtensions/changed" },
-    { "old": "UiExtensions::plugin_refusal", "new": "UiExtensions::refusal" }
+    { "old": "UiExtensions::plugin_refusal", "new": "UiExtensions::refusal" },
+    { "old": "ForeignEventHub", "new": "EventHub" },
+    { "old": "ForeignEventSubscriptions", "new": "EventHub" },
+    { "old": "EventSubscriptions", "new": "EventHub" },
+    { "old": "EventSubscriptionCall", "new": "EventHubSubscribeRequest" },
+    { "old": "EventUnsubscribeCall", "new": "EventHubUnsubscribeRequest" },
+    { "old": "LoopsFace", "new": "Loops" },
+    { "old": "ScheduleJobsFace", "new": "ScheduleJobs" },
+    { "old": "scheduleJobs.call", "new": "ScheduleJobs" },
+    { "old": "ScheduleJobs::call", "new": "ScheduleJobs" },
+    { "old": "Caller.cwd", "new": "TargetInput::Launch" }
   ]
 }
