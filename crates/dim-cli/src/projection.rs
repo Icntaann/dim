@@ -7406,4 +7406,63 @@ mod tests {
         let merged = project_split(&events, &[2]);
         assert_eq!(shapes(&merged), expected);
     }
+
+    fn execute_use(sequence: u64, call: &str, command: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "tool-use",
+            "data": {"turn_id": "t1", "request_id": "r1",
+                "call": {"id": call, "name": "execute",
+                    "input": {"command": command, "title": "Diff review"}}},
+        })
+    }
+
+    fn started_with_title(sequence: u64, call: &str, title: Option<&str>) -> serde_json::Value {
+        let mut data = serde_json::json!({
+            "turn_id": "t1", "request_id": "r1", "call_id": call,
+            "task_id": "task-1", "description": "echo finished",
+            "output_path": "out.log",
+        });
+        if let Some(title) = title {
+            data["title"] = serde_json::json!(title);
+        }
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "exec",
+            "name": "started",
+            "data": data,
+        })
+    }
+
+    #[test]
+    fn a_background_task_shows_its_title_after_reload_and_falls_back_to_the_command() {
+        let titled = [
+            execute_use(1, "c1", "echo finished"),
+            started_with_title(2, "c1", Some("Diff review")),
+        ];
+        let mut live = Projection::default();
+        apply(&mut live, &titled);
+        assert_eq!(live.snapshot().tasks[0].label, "Diff review");
+
+        let mut reloaded = Projection::default();
+        apply(&mut reloaded, &titled);
+        assert_eq!(
+            reloaded.snapshot().tasks[0].label,
+            live.snapshot().tasks[0].label,
+            "a reload projects the same title as the live list"
+        );
+
+        let mut legacy = Projection::default();
+        apply(
+            &mut legacy,
+            &[
+                execute_use(1, "c1", "echo finished"),
+                started_with_title(2, "c1", None),
+            ],
+        );
+        assert_eq!(legacy.snapshot().tasks[0].label, "echo finished");
+    }
 }
