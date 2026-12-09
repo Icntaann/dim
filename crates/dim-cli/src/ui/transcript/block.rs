@@ -1253,6 +1253,46 @@ mod tests {
     }
 
     #[test]
+    fn a_fullscreen_program_group_names_itself_once() {
+        let (program, child) = program("Read the manifest");
+        let lines = drawn_fullscreen(&[program, child], Detail::Expanded, 90);
+        assert_eq!(lines[0], "▾ ✓ Read the manifest · 1 tool call");
+        assert!(
+            !lines.iter().any(|line| line.contains("Ran code")),
+            "the program node is the group node, so no phrase row exists: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("Read the manifest"))
+                .count(),
+            1,
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_fullscreen_program_row_keeps_its_title_beside_another_call() {
+        let (program, _) = program("Read the manifest");
+        let rows = [
+            program,
+            call(
+                "exec",
+                json!({"command": "cargo check", "title": "Check the CLI"}),
+                Some("ok"),
+            ),
+        ];
+        let lines = drawn_fullscreen(&rows, Detail::Expanded, 90);
+        assert_eq!(lines[0], "▾ ✓ Ran code, ran 1 command");
+        for text in ["Read the manifest", "Check the CLI"] {
+            assert!(
+                lines.iter().any(|line| line.contains(text)),
+                "{text} missing: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_program_titles_each_child_command() {
         let (program, child) = program("Read the manifest");
         let mut command = call(
