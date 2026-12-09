@@ -204,7 +204,7 @@ async fn the_agent_request_title_reads_as_a_few_capitalized_words() {
     assert_eq!(
         schema["properties"]["title"]["description"],
         json!(
-            "A 2-5 word noun phrase naming what the task does, first word capitalized, such as \"Review the diff\". Shown in the background task list; separate from the prompt and the Agent profile name."
+            "A 2-5 word noun phrase naming what the task does, such as \"Diff review\", with a capitalized first word; for other languages use a short single-line label, capitalizing the first word where it applies. Shown in the background task list; separate from the prompt and the Agent profile name."
         )
     );
     server.shutdown();

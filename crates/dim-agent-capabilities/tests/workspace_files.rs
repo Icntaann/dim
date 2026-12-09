@@ -3972,7 +3972,7 @@ async fn exec_declares_the_title_as_a_few_capitalized_words() {
     assert_eq!(
         schema["properties"]["title"]["description"],
         json!(
-            "A 2-5 word noun phrase naming what the command does, first word capitalized, such as \"Check the CLI\". Shown in the background task list; separate from the command."
+            "A 2-5 word noun phrase naming what the command does, such as \"CLI check\" or \"Diff review\", with a capitalized first word; for other languages use a short single-line label, capitalizing the first word where it applies. Shown in the background task list; separate from the command."
         )
     );
 }

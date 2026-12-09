@@ -29,7 +29,7 @@ fn execute_definition(platform: &HostInfo) -> dim_agent_types::ToolDefinition {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "Shell command to execute." },
-                "title": { "type": "string", "minLength": 1, "description": "A 2-5 word noun phrase naming what the command does, first word capitalized, such as \"Check the CLI\". Shown in the background task list; separate from the command." },
+                "title": { "type": "string", "minLength": 1, "description": "A 2-5 word noun phrase naming what the command does, such as \"CLI check\" or \"Diff review\", with a capitalized first word; for other languages use a short single-line label, capitalizing the first word where it applies. Shown in the background task list; separate from the command." },
                 "runInBackground": { "type": "boolean", "description": "Run in background without waiting. Returns a taskId and an output file path; the session wakes when the command completes." },
                 "timeoutMs": { "type": "number", "description": "Optional milliseconds to wait before returning; a command still running keeps running. Default 300000." }
             },
