@@ -728,6 +728,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
             "Ctrl+P perintah · Ctrl+O bentangkan atau lipat alat dan pemikiran · Esc interupsi, pesan antrean kembali · Shift+← edit antrean terakhir"
         }
+        "Reading file" => "Membaca file",
+        "Searching" => "Mencari",
+        "Editing file" => "Mengedit file",
+        "Running command" => "Menjalankan perintah",
+        "Running tool" => "Menjalankan alat",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter hentikan dan kirim sekarang: draf dan semua pesan tertahan sebagai satu pesan"
         }

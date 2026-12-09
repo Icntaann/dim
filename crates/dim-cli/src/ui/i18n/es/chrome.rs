@@ -752,6 +752,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
             "Ctrl+P comandos · Ctrl+O expandir o contraer herramientas y pensamiento · Esc interrumpir, los mensajes en cola vuelven · Shift+← editar la última en cola"
         }
+        "Reading file" => "Leyendo archivo",
+        "Searching" => "Buscando",
+        "Editing file" => "Editando archivo",
+        "Running command" => "Ejecutando comando",
+        "Running tool" => "Ejecutando herramienta",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter interrumpe y envía ya: el borrador y todos los mensajes retenidos como uno solo"
         }

@@ -2152,6 +2152,23 @@ fn capitalize(text: &str) -> String {
     }
 }
 
+pub fn activity_label(row: &ViewRow) -> Option<String> {
+    if row.kind != RowKind::ToolCall {
+        return None;
+    }
+    let call = Call::of(row);
+    if let Some(title) = call.title() {
+        return Some(title);
+    }
+    Some(match call.name.as_str() {
+        "read" => t("Reading file").to_owned(),
+        "grep" | "glob" | "websearch" | "web_search" => t("Searching").to_owned(),
+        "edit" | "write" => t("Editing file").to_owned(),
+        "exec" | "bash" | "execute" => t("Running command").to_owned(),
+        _ => t("Running tool").to_owned(),
+    })
+}
+
 pub fn render_group(group: &ToolGroup, width: usize, p: &Palette, spinner: &str) -> Vec<String> {
     lay_out_group(group, width, p, spinner).0
 }

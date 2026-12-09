@@ -856,6 +856,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
             "Ctrl+P 命令 · Ctrl+O 展开或收起工具与思考 · Esc 中断，排队消息回到输入框 · Shift+← 编辑最后一条排队消息"
         }
+        "Reading file" => "正在读取文件",
+        "Searching" => "正在搜索",
+        "Editing file" => "正在编辑文件",
+        "Running command" => "正在运行命令",
+        "Running tool" => "正在运行工具",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter 中断并立即发送：草稿与所有暂存消息合成一条发出"
         }

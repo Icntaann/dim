@@ -688,6 +688,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
             "Ctrl+P 명령 · Ctrl+O 도구와 사고 펼치기/접기 · Esc 중단, 대기 메시지는 입력란으로 복귀 · Shift+← 마지막 대기 메시지 편집"
         }
+        "Reading file" => "파일 읽는 중",
+        "Searching" => "검색 중",
+        "Editing file" => "파일 편집 중",
+        "Running command" => "명령 실행 중",
+        "Running tool" => "도구 실행 중",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter로 중단 후 즉시 전송: 초안과 보류 중인 모든 메시지를 하나로 보냅니다"
         }

@@ -7117,20 +7117,33 @@ impl App {
                 );
                 return (full, essential);
             }
+            let running_tool = self.snapshot.as_ref().and_then(|snapshot| {
+                snapshot
+                    .rows
+                    .iter()
+                    .rev()
+                    .find(|row| row.kind == RowKind::ToolCall && row.pending)
+                    .and_then(|row| crate::ui::transcript::tool_group::activity_label(row))
+            });
             let thinking = self.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot.rows.iter().any(|row| {
                     row.kind == RowKind::Thinking && row.streaming && !row.text.trim().is_empty()
                 })
             });
-            let label = if thinking {
-                "thinking…  {elapsed}"
-            } else {
-                "working…  {elapsed}"
+            let text = match running_tool {
+                Some(tool) => format!("{pulse} {tool}  {}", format_elapsed(elapsed)),
+                None => {
+                    let label = if thinking {
+                        "thinking…  {elapsed}"
+                    } else {
+                        "working…  {elapsed}"
+                    };
+                    format!(
+                        "{pulse} {}",
+                        tf(label, &[("elapsed", &format_elapsed(elapsed))])
+                    )
+                }
             };
-            let text = format!(
-                "{pulse} {}",
-                tf(label, &[("elapsed", &format_elapsed(elapsed))])
-            );
             (text.clone(), text)
         });
         let inner = cols.saturating_sub(MARGIN + 6).max(1);
@@ -28348,6 +28361,60 @@ mod tests {
         drawn.draw();
         let shown = drawn_text(&mut drawn);
         assert!(!shown.contains("Retrying"), "{shown}");
+        assert!(shown.contains("working…"), "{shown}");
+    }
+
+    #[test]
+    fn the_working_line_names_the_running_tool_or_its_category() {
+        let pending = |name: &str, input: serde_json::Value| {
+            let mut row = (*message(false)).clone();
+            row.row_id = format!("tool-{name}");
+            row.kind = RowKind::ToolCall;
+            row.text.clear();
+            row.batch = Some("request-1".into());
+            row.call_id = Some(format!("call-{name}"));
+            row.tool_name = Some(name.into());
+            row.tool_input = Some(input);
+            row.pending = true;
+            std::sync::Arc::new(row)
+        };
+        let mut drawn = Drawn::new((160, 40), None, true);
+        drawn
+            .app
+            .switch_session("s1".into(), crate::model::session::SwitchKind::Resumed);
+        let show_rows = |drawn: &mut Drawn, rows: Vec<std::sync::Arc<ViewRow>>| {
+            drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                session_id: "s1".into(),
+                running: true,
+                rows,
+                focus: "main".into(),
+                history_complete: true,
+                ..ViewSnapshot::default()
+            })));
+            drawn.draw();
+        };
+
+        show_rows(
+            &mut drawn,
+            vec![pending(
+                "exec",
+                serde_json::json!({"command": "cargo test", "title": "Run the CLI tests"}),
+            )],
+        );
+        let shown = drawn_text(&mut drawn);
+        assert!(shown.contains("Run the CLI tests"), "{shown}");
+        assert!(!shown.contains("working…"), "{shown}");
+
+        show_rows(
+            &mut drawn,
+            vec![pending("read", serde_json::json!({"path": "src/lib.rs"}))],
+        );
+        let shown = drawn_text(&mut drawn);
+        assert!(shown.contains("Reading file"), "{shown}");
+        assert!(!shown.contains("Run the CLI tests"), "{shown}");
+
+        show_rows(&mut drawn, Vec::new());
+        let shown = drawn_text(&mut drawn);
         assert!(shown.contains("working…"), "{shown}");
     }
 
