@@ -5,8 +5,8 @@ use super::{
     sqlite::{
         DERIVED_INDEXES, FORMAT, LEGACY_V61_FORMAT, MODEL2_FORMAT, SCHEMA, UpgradeStage,
         WAL_LIMIT_BYTES, error, functions, grew, known_format, markers, schema, single_marker,
-        startup_note_path, store_bytes, try_lock_database, upgrade_legacy_to_v61, upgrade_model1,
-        violations, wal_path, write_startup_progress,
+        startup_note_path, store_bytes, try_lock_database, upgrade_additive_format_in_place,
+        upgrade_legacy_to_v61, violations, wal_path, write_startup_progress,
     },
     text,
     timeline::{Row, insert_timeline_event_row, output_row, read_sequence, sql_sequence},
@@ -631,7 +631,7 @@ fn migrate_store_inner(
             .busy_timeout(Duration::from_secs(5))
             .map_err(error)?;
         upgraded.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
-        upgrade_model1(&upgraded, from)?;
+        upgrade_additive_format_in_place(&upgraded, from)?;
         upgraded.execute_batch("COMMIT").map_err(error)?;
         if known_format(&schema(&upgraded)?, Some(i64::from(FORMAT))) != Some(FORMAT) {
             return Err(error(

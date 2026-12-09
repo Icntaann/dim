@@ -507,7 +507,7 @@ const UPGRADES: [(u32, &[&str]); 47] = [
     (60, &[]),
 ];
 
-pub(super) fn upgrade_model1(connection: &Connection, from: u32) -> Result<()> {
+pub(super) fn upgrade_additive_format_in_place(connection: &Connection, from: u32) -> Result<()> {
     debug_assert!((MODEL2_FORMAT..FORMAT).contains(&from));
     let actual = schema(connection)?;
     if actual
@@ -1696,7 +1696,7 @@ impl SqliteStorage {
                 )));
             }
             if version < FORMAT {
-                upgrade_model1(&connection, version)?;
+                upgrade_additive_format_in_place(&connection, version)?;
                 if known_format(&schema(&connection)?, Some(i64::from(FORMAT))) != Some(FORMAT) {
                     return Err(storage("upgraded native store has an unexpected schema"));
                 }

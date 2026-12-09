@@ -57,7 +57,10 @@ async fn daemon_migrate_upgrades_a_v62_store_in_place() {
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 62);
     assert_eq!(migrated.to, STORE_FORMAT);
-    assert!(migrated.backup.is_none());
+    assert!(
+        migrated.backup.is_none(),
+        "a format step that only adds columns upgrades in place without a backup; a step that rewrites stored rows takes the offline staged migration with a backup"
+    );
     let connection = Connection::open(&database.0).unwrap();
     let after: Vec<String> = connection
         .prepare(
