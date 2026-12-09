@@ -1,6 +1,5 @@
 use super::*;
-#[path = "../../../../tests/fixtures/content_encoding.rs"]
-mod content_encoding;
+use crate::content_encoding_fixture::stored_content_text;
 use crate::postgres_request_fixture as request_fixture;
 use crate::storage::{
     PostgresTimelineStore,
@@ -735,7 +734,7 @@ fn downgrade_v62_to_legacy(connection: &rusqlite::Connection) {
         )
         .unwrap();
     for (session, hash, kind, body, encoding) in content {
-        let body = content_encoding::stored_content_text(body, encoding);
+        let body = stored_content_text(body, encoding);
         connection
             .execute(
                 "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES (?1, ?2, ?3, ?4)",

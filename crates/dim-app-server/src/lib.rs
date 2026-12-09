@@ -8,6 +8,9 @@ pub mod collaboration;
 mod collaboration_model_policy;
 pub mod compaction_settings;
 mod connection;
+#[cfg(test)]
+#[path = "../tests/fixtures/content_encoding.rs"]
+mod content_encoding_fixture;
 mod control;
 mod exec_shell_settings;
 mod execution_settings;
