@@ -5128,3 +5128,104 @@ async fn text_candidates_keep_the_inline_probe_between_the_document_and_range_bo
     store.close().await.unwrap();
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn text_candidates_keep_the_inline_probe_when_the_hits_reach_half_the_range() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    library_text_documents(&store, "marginword", 3).await;
+    let records = vec![
+        record(
+            1,
+            EventKind::InputMessage(InputMessageData::text("marginword target", None)),
+        ),
+        record(
+            2,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "event-1".into(),
+            }),
+        ),
+        record(
+            3,
+            EventKind::InputMessage(InputMessageData::text("ordinary three", None)),
+        ),
+        record(
+            4,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "event-3".into(),
+            }),
+        ),
+        record(
+            5,
+            EventKind::InputMessage(InputMessageData::text("ordinary five", None)),
+        ),
+        record(
+            6,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "event-5".into(),
+            }),
+        ),
+        record(
+            7,
+            EventKind::InputMessage(InputMessageData::text("ordinary seven", None)),
+        ),
+        record(
+            8,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "event-7".into(),
+            }),
+        ),
+    ];
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|reply| reply.unwrap()),
+        )
+        .unwrap();
+    let mut query = fields(&["id"]);
+    query.filter = Some(related_input_inputs("marginword"));
+    store.record_query_statistics();
+    let reply = store
+        .query(&scope(8), &query, Some(&page(16)))
+        .await
+        .unwrap();
+    let statistics = store.take_query_statistics();
+    let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+        panic!("half-range text candidates")
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].values[0],
+        dim_agent_runtime::QueryValue::Value {
+            value: json!("event-2")
+        }
+    );
+    assert!(
+        statistics
+            .iter()
+            .all(|statement| statement.stage != "text_candidates"),
+        "two hits per range event keep the inline predicate: {statistics:?}"
+    );
+    assert!(
+        statistics
+            .iter()
+            .flat_map(|statement| &statement.plan)
+            .any(|line| line.contains("timeline_text_fts")),
+        "the inline predicate probes the index: {statistics:?}"
+    );
+    parity(&store, &memory, &scope(8), &query).await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}

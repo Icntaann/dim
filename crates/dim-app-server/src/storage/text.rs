@@ -985,7 +985,7 @@ pub(super) fn candidate_plan(
     };
     if !common {
         return Ok(match hits {
-            Some(hits) if hits <= range => CandidatePlan::Whole,
+            Some(hits) if hits.saturating_mul(2) < range => CandidatePlan::Whole,
             _ => fallback,
         });
     }
