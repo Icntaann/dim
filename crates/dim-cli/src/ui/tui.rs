@@ -1954,6 +1954,7 @@ impl App {
         self.thinking_choices.clear();
         self.member_choices.clear();
         self.member_expansions.clear();
+        self.refresh_tool_choices();
         for block in &mut self.history {
             match block {
                 Block::ToolGroup(group) => group.detail = next,
