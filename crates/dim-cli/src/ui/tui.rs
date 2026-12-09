@@ -8306,7 +8306,7 @@ impl App {
                     if self.fullscreen && rows_view[index].kind == RowKind::ToolCall {
                         block = Block::ToolGroup(project_fullscreen_group(
                             &group_rows(&rows_view, index),
-                            global,
+                            tool_detail,
                             choices,
                         ));
                     }
@@ -8446,9 +8446,9 @@ impl App {
                 LiveItem::Tool(index) => {
                     let rows = group_rows(&rows_view, *index);
                     let group = if self.fullscreen {
-                        project_fullscreen_group(&rows, global, choices)
+                        project_fullscreen_group(&rows, tool_detail, choices)
                     } else {
-                        project_group(&rows, global)
+                        project_group(&rows, tool_detail)
                     };
                     let activity = if self.fullscreen {
                         PULSE_FRAMES[self.last_pulse as usize % PULSE_FRAMES.len()]
