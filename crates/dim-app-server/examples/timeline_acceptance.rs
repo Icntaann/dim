@@ -6,6 +6,8 @@ mod allocation {
 }
 #[path = "timeline_acceptance/durable_vfs.rs"]
 mod durable_vfs;
+#[path = "timeline_acceptance/read_latency.rs"]
+mod read_latency;
 #[path = "timeline_acceptance/replay.rs"]
 mod replay;
 #[global_allocator]
@@ -1230,6 +1232,13 @@ async fn main() -> std::result::Result<(), Error> {
         }
         Some("replay") if args.next().is_none() => replay::run().await,
         Some("identity-reads") if args.next().is_none() => replay::identity_reads().await,
+        Some("read-latency") => {
+            let usage = "usage: read-latency DATABASE [GROUP]";
+            let path = args.next().ok_or(usage)?;
+            let group = args.next().unwrap_or_else(|| "A".into());
+            if args.next().is_some() { return Err(usage.into()); }
+            read_latency::run(path.into(), group).await
+        }
         Some("verify-replay") => {
             let usage = "usage: verify-replay DATABASE";
             let path = args.next().ok_or(usage)?;

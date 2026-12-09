@@ -18,7 +18,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub const FORMAT: u32 = 62;
+pub const FORMAT: u32 = 63;
+pub const FORMAT_BEFORE_CONTENT_COMPRESSION: u32 = 62;
 pub(super) const LEGACY_V61_FORMAT: u32 = 61;
 const MIN_FORMAT: u32 = UPGRADES[0].0;
 const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
@@ -98,7 +99,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 62))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 63))",
     ),
     (
         "settings_documents",
@@ -190,7 +191,7 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     ),
     (
         "timeline_content",
-        "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))",
+        "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, refs TEXT, encoding INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))",
     ),
     (
         "timeline_events",
@@ -506,6 +507,31 @@ const UPGRADES: [(u32, &[&str]); 47] = [
     (60, &[]),
 ];
 
+pub(super) fn upgrade_additive_format_in_place(connection: &Connection, from: u32) -> Result<()> {
+    debug_assert!((FORMAT_BEFORE_CONTENT_COMPRESSION..FORMAT).contains(&from));
+    let actual = schema(connection)?;
+    if actual
+        .iter()
+        .any(|(name, sql)| name == "timeline_content" && sql == TIMELINE_CONTENT_BEFORE_V63)
+    {
+        connection.execute_batch(V63_COLUMNS).map_err(storage)?;
+    }
+    connection
+        .execute_batch("DROP TABLE agent_store_format")
+        .map_err(storage)?;
+    connection
+        .execute_batch(&format_table(FORMAT))
+        .map_err(storage)?;
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (?1)", [FORMAT])
+        .map_err(storage)?;
+    Ok(())
+}
+
+pub(super) const TIMELINE_CONTENT_BEFORE_V63: &str = "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))";
+const V63_COLUMNS: &str = "ALTER TABLE timeline_content ADD COLUMN refs TEXT;
+ALTER TABLE timeline_content ADD COLUMN encoding INTEGER NOT NULL DEFAULT 0;";
+
 pub(super) fn format_table(version: u32) -> String {
     format!(
         "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {version}))"
@@ -518,14 +544,23 @@ fn legacy_v61_sql(name: &str, current: &'static str) -> &'static str {
         .map_or(current, |(_, sql)| *sql)
 }
 fn schema_of(version: u32) -> Vec<(&'static str, String)> {
-    if version == FORMAT {
+    if version == FORMAT || version == FORMAT_BEFORE_CONTENT_COMPRESSION {
         return SCHEMA
             .iter()
             .chain(super::text::SCHEMA)
             .chain(super::members::SCHEMA)
             .chain(super::arrays::SCHEMA)
             .chain(super::identities::SCHEMA)
-            .map(|(name, sql)| (*name, (*sql).to_owned()))
+            .map(|(name, sql)| {
+                let sql = match *name {
+                    "agent_store_format" => format_table(version),
+                    "timeline_content" if version == FORMAT_BEFORE_CONTENT_COMPRESSION => {
+                        TIMELINE_CONTENT_BEFORE_V63.to_owned()
+                    }
+                    _ => (*sql).to_owned(),
+                };
+                (*name, sql)
+            })
             .collect();
     }
     SCHEMA
@@ -696,7 +731,7 @@ pub(super) fn known_format(actual: &[(String, String)], marker: Option<i64>) -> 
     {
         return Some(marker);
     }
-    [FORMAT, LEGACY_V61_FORMAT]
+    [FORMAT, FORMAT_BEFORE_CONTENT_COMPRESSION, LEGACY_V61_FORMAT]
         .into_iter()
         .chain(UPGRADES.iter().map(|(from, _)| *from))
         .find(|version| matches(*version))
@@ -1653,12 +1688,18 @@ impl SqliteStorage {
                 );
                 return Err(unsupported_version());
             }
-            if version != FORMAT {
+            if version < FORMAT_BEFORE_CONTENT_COMPRESSION {
                 write_startup_failure(&path, StartupFailure::NeedsMigration { found: version });
                 return Err(storage(format!(
                     "native store at {} is format v{version}, which requires offline migration to v{FORMAT}; the database was preserved. Run `dimcode daemon migrate` to migrate it, or choose a new database path for a fresh start.",
                     path.display()
                 )));
+            }
+            if version < FORMAT {
+                upgrade_additive_format_in_place(&connection, version)?;
+                if known_format(&schema(&connection)?, Some(i64::from(FORMAT))) != Some(FORMAT) {
+                    return Err(storage("upgraded native store has an unexpected schema"));
+                }
             }
         } else {
             let marker = markers(&connection)
