@@ -121,7 +121,8 @@ pub(super) fn provide(
     methods: &ManagementMethods,
     provider: Arc<ProviderService>,
 ) -> Result<(), Error> {
-    methods.register(
+    ManagementMethods::register_handler(
+        methods,
         ctx,
         "provider",
         [

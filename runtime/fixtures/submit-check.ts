@@ -11,10 +11,12 @@ const part = definePlugin({
       if (request.entry === 'submit') return {kind: 'block', message: 'foreign check refused'}
       return {kind: 'proceed', blocks: [], warnings: ['foreign check ran']}
     })
-    await ctx.use<SessionMethods>('sessionMethods').register('session.checkfixture', [
+    const methods = ctx.use<SessionMethods>('sessionMethods')
+    await methods.register('session.checkfixture', [
       { name: 'session.checkfixture.probe', mutating: false, interruption: 'report', progress: false },
-    ], async (_call, cancelled) => {
-      const value = await checks.check({entry: 'branch', branchId: 'main', mode: 'queue'}, () => cancelled)
+    ], async (call) => {
+      const cancelled = () => methods.cancelled(call.callId).then(c => { if (!c) return new Promise<void>(() => {}) })
+      const value = await checks.check({entry: 'branch', branchId: 'main', mode: 'queue'}, cancelled)
       return {kind: 'value', value}
     })
   },

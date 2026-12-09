@@ -1776,16 +1776,15 @@ async fn a_get_caught_by_its_lines_end_reads_the_committed_goal() {
         let methods = session
             .session_service::<dim_agent_capabilities::methods::SessionMethods>()
             .expect("session methods mount");
-        let provider = methods.provider("session.goal").expect("the namespace");
-        let accepted = provider
-            .accept(
-                "session.goal.get".into(),
-                json!({ "branchId": &id }),
-                None,
-                tokio_util::sync::CancellationToken::new(),
-                |_| {},
-            )
-            .expect("the method dispatches");
+        let accepted = dim_agent_capabilities::methods::SessionMethods::call(
+            &methods,
+            "session.goal.get".into(),
+            json!({ "branchId": &id }),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            |_| {},
+        )
+        .expect("the method dispatches");
         accepted.reply.await.expect("the reply sends")
     });
     held.arrived().await;

@@ -540,7 +540,9 @@ impl DynPlugin for UiExtensionsPlugin {
                 }
             }
             let handler = service.clone();
-            ctx.require_at(&self.methods)?.register(
+            let methods = ctx.require_at(&self.methods)?;
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "ui.extensions",
                 vec![

@@ -695,7 +695,8 @@ impl DynPlugin for SkillsCatalogPlugin {
             )?;
             ctx.provide_as::<SkillsCatalog>(catalog)?;
             dim_agent_capabilities::skills::register_parts(ctx, &parts)?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "skills",
                 [

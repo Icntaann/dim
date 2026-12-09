@@ -34,7 +34,8 @@ impl DynPlugin for StorageMethodsPlugin {
         Box::pin(async move {
             let store = ctx.require_at(&self.store)?;
             let methods = ctx.require_at(&self.methods)?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "storage",
                 vec![MethodDecl::new(

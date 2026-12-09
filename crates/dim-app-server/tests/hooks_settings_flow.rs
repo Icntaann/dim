@@ -1,4 +1,4 @@
-use dim_agent_capabilities::{file_storage::FileStoragePlugin, methods::Owner};
+use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
 use dim_app_server::{
@@ -68,16 +68,18 @@ impl Fixture {
         params: Value,
     ) -> Result<Value, dim_agent_capabilities::methods::RpcError> {
         let table = self.root.get::<ManagementMethods>().unwrap();
-        let provider = match table.owner(method) {
-            Owner::Active(provider) => provider,
-            _ => panic!("{method} has no active provider"),
-        };
-        provider
-            .accept(method.to_owned(), params, None, self.cancel.clone(), |_| {})
-            .unwrap()
-            .reply
-            .await
-            .unwrap()
+        ManagementMethods::call(
+            &table,
+            method.to_owned(),
+            params,
+            None,
+            self.cancel.clone(),
+            |_| {},
+        )
+        .unwrap()
+        .reply
+        .await
+        .unwrap()
     }
 
     async fn face(

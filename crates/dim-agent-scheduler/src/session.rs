@@ -204,7 +204,8 @@ impl DynPlugin for SchedulerSession {
                     }),
                 },
             )?;
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 LOOP_NAMESPACE,
                 vec![

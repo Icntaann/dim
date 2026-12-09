@@ -169,7 +169,8 @@ impl DynPlugin for SessionLanguagePlugin {
                 gate: tokio::sync::Mutex::new(()),
                 store,
             });
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 NAMESPACE,
                 vec![

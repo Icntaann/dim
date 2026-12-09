@@ -114,19 +114,24 @@ async fn record(
     window: String,
     missed: bool,
 ) -> Result<Option<Delivery>, SchedulerError> {
-    let activity = shared
-        .activity
-        .take_hold()
+    let pending = shared
+        .deliveries
+        .begin(&shared.ctx, &shared.activity)
+        .await
         .ok_or_else(|| SchedulerError::new("service_reloading", "Process admission is paused"))?;
     let _settling = shared.settling.lock().await;
     let accepted = job.clone();
     let job = job.clone();
-    let target = job
-        .effective_target()
-        .ok_or_else(|| SchedulerError::invalid_data("job has no target"))?;
+    let target = match job.effective_target() {
+        Some(target) => target,
+        None => {
+            pending.release().await;
+            return Err(SchedulerError::invalid_data("job has no target"));
+        }
+    };
     let spawn_target = target.clone();
     let clock = shared.clock.clone();
-    let run = runs::update(&shared.files, move |history| {
+    let run = match runs::update(&shared.files, move |history| {
         if window != MANUAL
             && history
                 .iter()
@@ -190,28 +195,32 @@ async fn record(
         history.push(run.clone());
         Ok((true, Some(run)))
     })
-    .await?;
+    .await
+    {
+        Ok(run) => run,
+        Err(error) => {
+            pending.release().await;
+            return Err(error);
+        }
+    };
     if let Some(run) = &run {
         shared.watch.run(run);
     }
     if let Some(run) = &run
         && run.state == DeliveryState::Delivering
     {
-        let activity = Arc::new(activity);
-        shared
-            .deliveries
-            .lock()
-            .expect("delivery admission")
-            .insert(run.run_id.clone(), activity.clone());
+        let entry = shared.deliveries.attach(run.run_id.clone(), pending).await;
         let owner = shared.clone();
         let run = run.clone();
         shared.spawn(async move {
-            let _activity = activity;
             match spawn_target {
                 Target::Session { .. } => deliver(owner, accepted, run).await,
                 Target::Launch { .. } => execute(owner, accepted, run).await,
             }
+            crate::methods::release_delivery_entry(entry).await;
         });
+    } else {
+        pending.release().await;
     }
     if run.is_some() {
         shared.spawn(prune(shared.clone()));
@@ -234,9 +243,14 @@ pub async fn accept(shared: Arc<Shared>, job_id: &str) -> Result<Delivery, Sched
 }
 
 pub async fn tick(shared: &Arc<Shared>) -> Result<(), SchedulerError> {
-    let Some(_activity) = shared.activity.take_hold() else {
-        return Ok(());
-    };
+    dim_app_server::ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || {
+        tick_inner(shared)
+    })
+    .await
+    .unwrap_or(Ok(()))
+}
+
+async fn tick_inner(shared: &Arc<Shared>) -> Result<(), SchedulerError> {
     let cancel = CancellationToken::new();
     let document = read_document(shared, &cancel).await?.document;
     let history = runs::read(&shared.files).await?;
@@ -459,11 +473,7 @@ async fn finish(
     .await?;
     if let Some(run) = settled {
         shared.watch.run(&run);
-        shared
-            .deliveries
-            .lock()
-            .expect("delivery admission")
-            .remove(&run.run_id);
+        shared.deliveries.settle(&run.run_id).await;
         shared.spawn(prune(shared.clone()));
     }
     Ok(())
@@ -485,27 +495,30 @@ fn stop_time_passed(run: &Delivery, now: Timestamp) -> bool {
 }
 
 pub async fn prune(shared: Arc<Shared>) {
-    {
-        let Some(_activity) = shared.activity.take_hold() else {
+    let admitted =
+        dim_app_server::ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || async {
+            let _pass = shared.pruning.lock().await;
+            let pending = match prune_once(&shared).await {
+                Ok(pending) => pending,
+                Err(error) => {
+                    tracing::warn!(%error, "scheduler retention failed");
+                    true
+                }
+            };
             shared
                 .retention
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            return;
-        };
-        let _pass = shared.pruning.lock().await;
-        let pending = match prune_once(&shared).await {
-            Ok(pending) => pending,
-            Err(error) => {
-                tracing::warn!(%error, "scheduler retention failed");
-                true
-            }
-        };
+                .store(pending, std::sync::atomic::Ordering::Relaxed);
+        })
+        .await;
+    if admitted.is_err() {
         shared
             .retention
-            .store(pending, std::sync::atomic::Ordering::Relaxed);
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(feature = "testing")]
-    if let Some(signals) = &shared.signals {
+    if admitted.is_ok()
+        && let Some(signals) = &shared.signals
+    {
         signals.retention_done();
     }
 }
@@ -668,34 +681,42 @@ async fn stop_at(shared: Arc<Shared>, run_id: String, session_id: String, deadli
         return;
     }
     loop {
-        let Some(_activity) = shared.activity.take_hold() else {
-            if !shared.pause(std::time::Duration::from_secs(1)).await {
-                return;
+        let done =
+            dim_app_server::ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || async {
+                if !record_exists(&shared, &run_id).await {
+                    ended(&shared);
+                    return true;
+                }
+                match line(
+                    shared.sessions.as_ref(),
+                    &session_id,
+                    DEFAULT_BRANCH_ID,
+                    "stop",
+                    vec![json!("scheduled run reached its stop time")],
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {
+                        ended(&shared);
+                        true
+                    }
+                    Ok(Err(refusal)) if target_gone(&refusal) => {
+                        ended(&shared);
+                        true
+                    }
+                    _ => false,
+                }
+            })
+            .await
+            .ok();
+        match done {
+            None => {
+                if !shared.pause(std::time::Duration::from_secs(1)).await {
+                    return;
+                }
             }
-            continue;
-        };
-        if !record_exists(&shared, &run_id).await {
-            ended(&shared);
-            return;
-        }
-        match line(
-            shared.sessions.as_ref(),
-            &session_id,
-            DEFAULT_BRANCH_ID,
-            "stop",
-            vec![json!("scheduled run reached its stop time")],
-        )
-        .await
-        {
-            Ok(Ok(_)) => {
-                ended(&shared);
-                return;
-            }
-            Ok(Err(refusal)) if target_gone(&refusal) => {
-                ended(&shared);
-                return;
-            }
-            _ => {
+            Some(true) => return,
+            Some(false) => {
                 if !shared.pause(RETRY).await {
                     return;
                 }
@@ -832,23 +853,23 @@ async fn settle_target_gone(
 }
 
 pub async fn settle_delivering(shared: &Arc<Shared>) {
-    let Some(_activity) = shared.activity.take_hold() else {
-        return;
-    };
-    let _pass = shared.settling.lock().await;
-    let deliveries = match runs::read(&shared.files).await {
-        Ok(deliveries) => deliveries,
-        Err(error) => {
-            tracing::warn!(%error, "scheduler lookup pass failed");
-            return;
+    let _ = dim_app_server::ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || async {
+        let _pass = shared.settling.lock().await;
+        let deliveries = match runs::read(&shared.files).await {
+            Ok(deliveries) => deliveries,
+            Err(error) => {
+                tracing::warn!(%error, "scheduler lookup pass failed");
+                return;
+            }
+        };
+        for run in deliveries
+            .iter()
+            .filter(|run| run.state == DeliveryState::Delivering)
+        {
+            lookup_now(shared, &run.run_id).await;
         }
-    };
-    for run in deliveries
-        .iter()
-        .filter(|run| run.state == DeliveryState::Delivering)
-    {
-        lookup_now(shared, &run.run_id).await;
-    }
+    })
+    .await;
 }
 
 enum LookupStep {
@@ -888,20 +909,12 @@ async fn lookup_once(shared: &Arc<Shared>, run_id: &str) -> Result<(), Scheduler
     .await?;
     match step {
         LookupStep::Settled => {
-            shared
-                .deliveries
-                .lock()
-                .expect("delivery admission")
-                .remove(run_id);
+            shared.deliveries.settle(run_id).await;
             Ok(())
         }
         LookupStep::Exhausted(settled) => {
             shared.watch.run(&settled);
-            shared
-                .deliveries
-                .lock()
-                .expect("delivery admission")
-                .remove(run_id);
+            shared.deliveries.settle(run_id).await;
             shared.spawn(prune(shared.clone()));
             Ok(())
         }
@@ -991,13 +1004,10 @@ async fn settle_delivered(
         Ok((true, ()))
     })
     .await?;
-    if let Some(run) = moved.lock().unwrap().clone() {
+    let run = moved.lock().unwrap().take();
+    if let Some(run) = run {
         shared.watch.run(&run);
-        shared
-            .deliveries
-            .lock()
-            .expect("delivery admission")
-            .remove(&run.run_id);
+        shared.deliveries.settle(&run.run_id).await;
         shared.spawn(prune(shared.clone()));
     }
     Ok(())
@@ -1028,13 +1038,10 @@ async fn settle_lost(
         Ok((true, ()))
     })
     .await?;
-    if let Some(run) = moved.lock().unwrap().clone() {
+    let run = moved.lock().unwrap().take();
+    if let Some(run) = run {
         shared.watch.run(&run);
-        shared
-            .deliveries
-            .lock()
-            .expect("delivery admission")
-            .remove(&run.run_id);
+        shared.deliveries.settle(&run.run_id).await;
         shared.spawn(prune(shared.clone()));
     }
     Ok(())

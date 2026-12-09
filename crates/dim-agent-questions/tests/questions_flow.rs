@@ -345,12 +345,9 @@ fn today() -> Value {
 }
 
 async fn respond(session: &Session, params: Value) -> Result<Value, RpcError> {
-    let methods = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.question.respond")
-        .unwrap();
-    let accepted = methods.accept(
+    let methods = session.session_service::<SessionMethods>().unwrap();
+    let accepted = SessionMethods::call(
+        &methods,
         "session.question.respond".into(),
         params,
         None,
@@ -383,21 +380,17 @@ async fn pending_questions_are_selected_at_a_fixed_cut_without_unrelated_tool_ar
             .await
             .unwrap();
     }
-    let provider = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.question.pending")
-        .unwrap();
+    let methods = session.session_service::<SessionMethods>().unwrap();
     let read = |through: Option<u64>| {
-        provider
-            .accept(
-                "session.question.pending".into(),
-                json!({"sessionId":session.id(),"branchId":"main","through":through}),
-                None,
-                CancellationToken::new(),
-                |_| {},
-            )
-            .unwrap()
+        SessionMethods::call(
+            &methods,
+            "session.question.pending".into(),
+            json!({"sessionId":session.id(),"branchId":"main","through":through}),
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap()
     };
     let first = read(None).reply.await.unwrap().unwrap();
     let through = first["through"].as_u64().unwrap();

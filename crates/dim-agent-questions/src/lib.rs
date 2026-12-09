@@ -633,7 +633,8 @@ impl DynPlugin for QuestionsPlugin {
                     handler: Arc::new(AskUser(questions.clone())),
                 },
             )?;
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 NAMESPACE,
                 vec![

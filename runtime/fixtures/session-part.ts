@@ -132,9 +132,10 @@ export const part = definePlugin({
           interruption: name === 'drain' ? 'drain' : 'report', progress: true,
           notifications: name === 'channel' ? [`${namespace}.changed`] : [],
         }))
-    await ctx.use<SessionMethods>('sessionMethods').register(
+    const methods = ctx.use<SessionMethods>('sessionMethods')
+    await methods.register(
       namespace, declarations,
-      async (call: MethodCall, cancelled: Promise<void>, progress: (data: unknown) => void) => {
+      async (call: MethodCall) => {
         let done!: () => void
         const settled = new Promise<void>(resolve => { done = resolve })
         pending.add(settled)
@@ -241,10 +242,10 @@ export const part = definePlugin({
           if (call.method.endsWith('.wait_fast') && !fastFinished) await new Promise<void>(resolve => { finishFast = resolve })
           if (call.method.endsWith('.wait_tool') && !toolStarted) await new Promise<void>(resolve => { startTool = resolve })
           const hold = call.method.endsWith('.report') || call.method.endsWith('.drain')
-          await progress({ phase: 'started', generation })
-          if (hold) await cancelled
+          await methods.progress(call.callId, { phase: 'started', generation })
+          if (hold) await methods.cancelled(call.callId)
           alive()
-          await progress({ phase: 'settled', generation })
+          await methods.progress(call.callId, { phase: 'settled', generation })
           return { kind: 'value', value: { sessionId: call.params.sessionId, generation, pid: process.pid, calls, cancelled: hold, alive: !stopped, refused } }
         } finally {
           pending.delete(settled)

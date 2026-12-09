@@ -558,12 +558,19 @@ async fn management_pages_keep_hidden_models_and_single_enablement_is_scoped() {
     let methods = root
         .get::<dim_app_server::methods::ManagementMethods>()
         .unwrap();
-    let owner = methods.provider("provider.model.set_enabled").unwrap();
-    let written = owner.accept(
+    let written = dim_app_server::methods::ManagementMethods::call(
+        &methods,
         "provider.model.set_enabled".into(),
         json!({"providerId":id,"expectedVersion":version,"modelId":"model-001","enabled":false}),
-        None, cancel.clone(), |_| {},
-    ).unwrap().reply.await.unwrap().unwrap();
+        None,
+        cancel.clone(),
+        |_| {},
+    )
+    .unwrap()
+    .reply
+    .await
+    .unwrap()
+    .unwrap();
     let version = serde_json::from_value::<u32>(written["version"].clone()).unwrap();
     let mut after = None;
     let mut seen = Vec::new();
@@ -581,19 +588,19 @@ async fn management_pages_keep_hidden_models_and_single_enablement_is_scoped() {
             )
             .await
             .unwrap();
-        let wire = owner
-            .accept(
-                "provider.management".into(),
-                json!({"providerId":id,"page":{"after":after,"limit":16}}),
-                None,
-                cancel.clone(),
-                |_| {},
-            )
-            .unwrap()
-            .reply
-            .await
-            .unwrap()
-            .unwrap();
+        let wire = dim_app_server::methods::ManagementMethods::call(
+            &methods,
+            "provider.management".into(),
+            json!({"providerId":id,"page":{"after":after,"limit":16}}),
+            None,
+            cancel.clone(),
+            |_| {},
+        )
+        .unwrap()
+        .reply
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(wire, serde_json::to_value(&page).unwrap());
         assert_eq!(page.providers[0].info.version, Some(version));
         let models = page.providers[0].models.as_ref().unwrap();
@@ -645,35 +652,35 @@ async fn management_pages_keep_hidden_models_and_single_enablement_is_scoped() {
             .iter()
             .all(|m| !m.disabled && m.model.unavailable_reason.is_none())
     );
-    let written = owner
-        .accept(
-            "provider.models.edit".into(),
-            json!({"providerId":id,"expectedVersion":version,"modelId":"model-002",
+    let written = dim_app_server::methods::ManagementMethods::call(
+        &methods,
+        "provider.models.edit".into(),
+        json!({"providerId":id,"expectedVersion":version,"modelId":"model-002",
             "edit":{"displayName":"Edited"},"reply":"summary"}),
-            None,
-            cancel.clone(),
-            |_| {},
-        )
-        .unwrap()
-        .reply
-        .await
-        .unwrap()
-        .unwrap();
+        None,
+        cancel.clone(),
+        |_| {},
+    )
+    .unwrap()
+    .reply
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(written, json!({"version":version + 1}));
-    let written = owner
-        .accept(
-            "provider.preferences.update".into(),
-            json!({"providerId":id,"expectedVersion":version + 1,"modelId":"model-002",
+    let written = dim_app_server::methods::ManagementMethods::call(
+        &methods,
+        "provider.preferences.update".into(),
+        json!({"providerId":id,"expectedVersion":version + 1,"modelId":"model-002",
                 "patch":{"reasoningEffort":{"action":"clear"}},"reply":"summary"}),
-            None,
-            cancel.clone(),
-            |_| {},
-        )
-        .unwrap()
-        .reply
-        .await
-        .unwrap()
-        .unwrap();
+        None,
+        cancel.clone(),
+        |_| {},
+    )
+    .unwrap()
+    .reply
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(written, json!({"version":version + 2}));
     root.shutdown().await.unwrap();
 }
@@ -1013,14 +1020,19 @@ fn reset_probe(db: &rusqlite::Connection) {
 
 macro_rules! rpc {
     ($methods:expr, $name:literal, $params:expr, $cancel:expr) => {{
-        let owner = $methods.provider($name).unwrap();
-        owner
-            .accept($name.into(), $params, None, $cancel.clone(), |_| {})
-            .unwrap()
-            .reply
-            .await
-            .unwrap()
-            .unwrap()
+        dim_app_server::methods::ManagementMethods::call(
+            &$methods,
+            $name.into(),
+            $params,
+            None,
+            $cancel.clone(),
+            |_| {},
+        )
+        .unwrap()
+        .reply
+        .await
+        .unwrap()
+        .unwrap()
     }};
 }
 
@@ -1030,14 +1042,18 @@ async fn rpc_result(
     params: Value,
     cancel: &CancellationToken,
 ) -> Result<Value, dim_agent_capabilities::methods::RpcError> {
-    methods
-        .provider(name)
-        .unwrap()
-        .accept(name.into(), params, None, cancel.clone(), |_| {})
-        .unwrap()
-        .reply
-        .await
-        .unwrap()
+    dim_app_server::methods::ManagementMethods::call(
+        methods,
+        name.into(),
+        params,
+        None,
+        cancel.clone(),
+        |_| {},
+    )
+    .unwrap()
+    .reply
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

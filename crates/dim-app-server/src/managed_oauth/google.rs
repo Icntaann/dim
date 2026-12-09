@@ -357,7 +357,8 @@ pub(crate) fn provide(
         attempt_id: Uuid,
         callback_url: Url,
     }
-    methods.register(
+    crate::methods::ManagementMethods::register_handler(
+        methods,
         ctx,
         NAMESPACE,
         [

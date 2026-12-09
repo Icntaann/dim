@@ -15,7 +15,7 @@ use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope, PublicServ
 use dim_agent_types::PermissionPolicy;
 use dim_app_server::methods::ManagementMethods;
 use dim_app_server::protocol::Empty;
-use dim_app_server::{ProcessActivity, SessionPermissions, Sessions};
+use dim_app_server::{ProcessActivity, ProcessActivityError, SessionPermissions, Sessions};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use rutis_bridge::session::{HostDispatch, host_key};
@@ -202,6 +202,7 @@ pub struct Shared {
     pub sessions: Arc<dyn HostDispatch>,
     sessions_service: Arc<Sessions>,
     pub activity: Arc<ProcessActivity>,
+    pub ctx: Ctx,
     pub closing: CancellationToken,
     pub tasks: TaskTracker,
     pub admission: tokio::sync::Mutex<()>,
@@ -227,18 +228,33 @@ impl Shared {
             .map_err(|error| WorkflowError::new("service_reloading", error.to_string()))
     }
 
-    pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
-        if self.closing.is_cancelled() {
-            return false;
-        }
-        let Some(hold) = self.activity.take_hold() else {
+    pub async fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
+        let Some(slot) = self.reserve_spawn().await else {
             return false;
         };
+        slot.send(Box::pin(task)).is_ok()
+    }
+
+    pub async fn reserve_spawn(
+        &self,
+    ) -> Option<tokio::sync::oneshot::Sender<BoxFuture<'static, ()>>> {
+        if self.closing.is_cancelled() {
+            return None;
+        }
+        let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel();
+        let (work_tx, work_rx) = tokio::sync::oneshot::channel::<BoxFuture<'static, ()>>();
+        let activity = self.activity.clone();
+        let ctx = self.ctx.clone();
         self.tasks.spawn(async move {
-            let _hold = hold;
-            task.await;
+            let _ = ProcessActivity::keep_typed(&activity, &ctx, move || async move {
+                let _ = admitted_tx.send(true);
+                if let Ok(task) = work_rx.await {
+                    task.await;
+                }
+            })
+            .await;
         });
-        true
+        admitted_rx.await.unwrap_or(false).then_some(work_tx)
     }
 
     pub fn spawn_unheld(&self, task: impl Future<Output = ()> + Send + 'static) {
@@ -322,55 +338,58 @@ impl WorkflowRuns {
                 Ok(list_reply(&value))
             }
             RunAction::Start => {
-                let _hold = shared
-                    .activity
-                    .take_hold()
-                    .ok_or_else(WorkflowError::service_reloading)?;
                 let name = request
                     .name
                     .clone()
                     .ok_or_else(|| WorkflowError::invalid_params("start needs a script name"))?;
-                let run = script_run::start(
-                    shared,
-                    StartRun {
-                        name,
-                        source: request.source,
-                        cwd: caller.cwd.clone(),
-                        args: start_args(request.params),
-                        report_to: Some(report_to),
-                        caller: caller_ref(&caller),
-                        started_by,
-                        policy_cap: None,
-                        cancel: None,
-                    },
-                )
-                .await?;
-                Ok(started_reply(&run))
+                let source = request.source;
+                let params = request.params;
+                ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || async move {
+                    let run = script_run::start(
+                        shared,
+                        StartRun {
+                            name,
+                            source,
+                            cwd: caller.cwd.clone(),
+                            args: start_args(params),
+                            report_to: Some(report_to),
+                            caller: caller_ref(&caller),
+                            started_by,
+                            policy_cap: None,
+                            cancel: None,
+                        },
+                    )
+                    .await?;
+                    Ok(started_reply(&run))
+                })
+                .await
+                .map_err(admission_error)?
             }
             RunAction::Submit => {
-                let _hold = shared
-                    .activity
-                    .take_hold()
-                    .ok_or_else(WorkflowError::service_reloading)?;
                 let script = request
                     .script
                     .clone()
                     .ok_or_else(|| WorkflowError::invalid_params("submit needs a script"))?;
-                let run = script_run::submit(
-                    shared,
-                    SubmitRun {
-                        script,
-                        args: request.args.unwrap_or_else(|| json!({})),
-                        cwd: caller.cwd.clone(),
-                        report_to: Some(report_to),
-                        caller: caller_ref(&caller),
-                        started_by,
-                        policy_cap: None,
-                        cancel: None,
-                    },
-                )
-                .await?;
-                Ok(started_reply(&run))
+                let args = request.args.unwrap_or_else(|| json!({}));
+                ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || async move {
+                    let run = script_run::submit(
+                        shared,
+                        SubmitRun {
+                            script,
+                            args,
+                            cwd: caller.cwd.clone(),
+                            report_to: Some(report_to),
+                            caller: caller_ref(&caller),
+                            started_by,
+                            policy_cap: None,
+                            cancel: None,
+                        },
+                    )
+                    .await?;
+                    Ok(started_reply(&run))
+                })
+                .await
+                .map_err(admission_error)?
             }
             RunAction::Status => match request.run_id.clone() {
                 Some(run_id) => {
@@ -569,149 +588,168 @@ impl DynPlugin for WorkflowPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let activity = ctx.require_at(&self.activity)?;
-            let startup_hold = activity.take_hold().ok_or_else(|| {
-                Error::from(rutis::host::ErrorKind::PluginFailed(
-                    "Process admission is paused".into(),
-                ))
-            })?;
             let methods = ctx.require_at(&self.methods)?;
             let sessions = ctx.require_at(&self.sessions)?;
             let sessions_service = ctx.require_at(&self.sessions_service)?;
             let permissions = ctx.require_at(&self.permissions)?;
             let parts = ctx.require_at(&self.parts)?;
-            let Some(product) = self.product.clone() else {
-                tracing::warn!(
-                    "workflow scripts need a product home; the workflow tool and methods are unavailable"
-                );
-                drop(startup_hold);
-                return Ok(Effect::Done);
-            };
-            let archive = Arc::new(RunArchive::new(product.clone()));
-            let reports = Arc::new(Reports::default());
-            let events = Arc::new(Events::new(Arc::new(SessionNotices::new(ctx))));
-            let engine = Arc::new(
-                RunEngine::with_archive(
-                    archive.clone(),
-                    Arc::new(SessionStages::new(
+            let product = self.product.clone();
+            let skills = self.skills.clone();
+            let apply_ctx = ctx.clone();
+            let apply_activity = activity.clone();
+            ProcessActivity::keep_typed(&activity, ctx, || async move {
+                let Some(product) = product else {
+                    tracing::warn!(
+                        "workflow scripts need a product home; the workflow tool and methods are unavailable"
+                    );
+                    return Ok(Effect::Done);
+                };
+                let archive = Arc::new(RunArchive::new(product.clone()));
+                let reports = Arc::new(Reports::default());
+                let events =
+                    Arc::new(Events::new(Arc::new(SessionNotices::new(&apply_ctx))));
+                let engine = Arc::new(
+                    RunEngine::with_archive(
                         archive.clone(),
-                        sessions.clone(),
-                        Some(permissions.clone()),
-                    )),
-                )
-                .with_observer(Arc::new(ReportSink))
-                .with_observer(events.clone()),
-            );
-            let shared = Arc::new(Shared {
-                archive,
-                engine,
-                sessions,
-                sessions_service,
-                activity,
-                closing: ctx.cancellation_token(),
-                tasks: TaskTracker::new(),
-                admission: tokio::sync::Mutex::new(()),
-                runs: std::sync::Mutex::new(BTreeMap::new()),
-                reports,
-                events,
-                legacy_logged: Mutex::new(BTreeSet::new()),
-            });
-            let cleanup = shared.clone();
-            let withdrawal = Authoring::new(&product, self.skills.clone());
-            let withdrawal_ctx = ctx.clone();
-            ctx.effect(move || {
-                let cleanup = cleanup.clone();
-                let withdrawal = withdrawal.clone();
-                let withdrawal_ctx = withdrawal_ctx.clone();
-                async move {
-                    cleanup.closing.cancel();
-                    cleanup.tasks.close();
-                    cleanup.tasks.wait().await;
-                    withdrawal.withdraw(&withdrawal_ctx).await;
-                    Ok(())
-                }
-            })?;
-            let cleanup = recover_archive(&shared.engine, &shared.reports, &shared.events)
-                .await
-                .map_err(|error| {
-                    Error::from(rutis::host::ErrorKind::PluginFailed(
-                        format!("workflow runs: {error}").into(),
-                    ))
-                })?;
-            shared.log_legacy(&crate::script_definition::legacy_product_artifacts(
-                &product,
-            ));
-            let owner = Arc::new(WorkflowRuns {
-                shared: shared.clone(),
-            });
-            ctx.provide_as::<WorkflowRuns>(owner)?;
-            parts.register(ctx, PartScope::Session, "WorkflowSession", |mount| {
-                Ok(Some(Box::new(crate::script_session::WorkflowSession::new(
-                    mount.names,
-                )?)))
-            })?;
-            methods.register(
-                ctx,
-                NAMESPACE,
-                vec![
-                    MethodDecl::new("workflow.list", false, Interruption::Report),
-                    MethodDecl::new("workflow.save", true, Interruption::Drain),
-                    MethodDecl::new("workflow.enable", true, Interruption::Drain),
-                    MethodDecl::new("workflow.start", true, Interruption::Drain),
-                    MethodDecl::new("workflow.submit", true, Interruption::Drain),
-                    MethodDecl::new("workflow.status", false, Interruption::Report),
-                    MethodDecl::new("workflow.control", true, Interruption::Drain),
-                ],
-                handler(shared.clone()),
-            )?;
-            let timer = shared.clone();
-            shared.spawn_unheld(async move {
-                if !timer.activated().await {
-                    return;
-                }
-                loop {
-                    let next = tokio::select! {
-                        _ = timer.closing.cancelled() => return,
-                        next = timer.reports.next() => next,
-                    };
-                    let Some((run_id, tries)) = next else {
-                        return;
-                    };
-                    let reporting = timer.clone();
-                    let spawned = timer.spawn(async move {
-                        match script_report::deliver(&reporting, &run_id).await {
-                            Delivery::Retry => {
-                                if !reporting.closing.is_cancelled() {
-                                    reporting.reports.retry_later(&run_id, tries + 1);
+                        Arc::new(SessionStages::new(
+                            archive.clone(),
+                            sessions.clone(),
+                            Some(permissions.clone()),
+                        )),
+                    )
+                    .with_observer(Arc::new(ReportSink))
+                    .with_observer(events.clone()),
+                );
+                let shared = Arc::new(Shared {
+                                archive,
+                                engine,
+                                sessions,
+                                sessions_service,
+                                activity: apply_activity,
+                                ctx: apply_ctx.clone(),
+                                closing: apply_ctx.cancellation_token(),
+                                tasks: TaskTracker::new(),
+                                admission: tokio::sync::Mutex::new(()),
+                                runs: std::sync::Mutex::new(BTreeMap::new()),
+                                reports,
+                                events,
+                                legacy_logged: Mutex::new(BTreeSet::new()),
+                            });
+                            let cleanup = shared.clone();
+                            let withdrawal = Authoring::new(&product, skills.clone());
+                            let withdrawal_ctx = apply_ctx.clone();
+                            apply_ctx.effect(move || {
+                                let cleanup = cleanup.clone();
+                                let withdrawal = withdrawal.clone();
+                                let withdrawal_ctx = withdrawal_ctx.clone();
+                                async move {
+                                    cleanup.closing.cancel();
+                                    cleanup.tasks.close();
+                                    cleanup.tasks.wait().await;
+                                    withdrawal.withdraw(&withdrawal_ctx).await;
+                                    Ok(())
                                 }
-                            }
-                            Delivery::Delivered | Delivery::Undeliverable => {}
-                        }
-                    });
-                    if !spawned {
-                        return;
-                    }
-                }
-            });
-            let offer = shared.clone();
-            let authoring = Authoring::new(&product, self.skills.clone());
-            let authoring_ctx = ctx.clone();
-            let background = shared.clone();
-            shared.spawn_unheld(async move {
-                if cleanup.is_empty() || !background.activated().await {
-                    return;
-                }
-                cleanup
-                    .run(&background.archive, background.sessions.as_ref())
-                    .await;
-            });
-            shared.spawn_unheld(async move {
-                if !offer.activated().await {
-                    return;
-                }
-                authoring.offer(&authoring_ctx).await;
-            });
-            drop(startup_hold);
-            Ok(Effect::Done)
+                            })?;
+                            let cleanup =
+                                recover_archive(&shared.engine, &shared.reports, &shared.events)
+                                    .await
+                                    .map_err(|error| {
+                                        Error::from(rutis::host::ErrorKind::PluginFailed(
+                                            format!("workflow runs: {error}").into(),
+                                        ))
+                                    })?;
+                            shared.log_legacy(
+                                &crate::script_definition::legacy_product_artifacts(&product),
+                            );
+                            let owner = Arc::new(WorkflowRuns {
+                                shared: shared.clone(),
+                            });
+                            apply_ctx.provide_as::<WorkflowRuns>(owner)?;
+                            parts.register(
+                                &apply_ctx,
+                                PartScope::Session,
+                                "WorkflowSession",
+                                |mount| {
+                                    Ok(Some(Box::new(
+                                        crate::script_session::WorkflowSession::new(mount.names)?,
+                                    )))
+                                },
+                            )?;
+                            ManagementMethods::register_handler(
+                                &methods,
+                                &apply_ctx,
+                                NAMESPACE,
+                                vec![
+                                    MethodDecl::new("workflow.list", false, Interruption::Report),
+                                    MethodDecl::new("workflow.save", true, Interruption::Drain),
+                                    MethodDecl::new("workflow.enable", true, Interruption::Drain),
+                                    MethodDecl::new("workflow.start", true, Interruption::Drain),
+                                    MethodDecl::new("workflow.submit", true, Interruption::Drain),
+                                    MethodDecl::new("workflow.status", false, Interruption::Report),
+                                    MethodDecl::new("workflow.control", true, Interruption::Drain),
+                                ],
+                                handler(shared.clone()),
+                            )?;
+                            let timer = shared.clone();
+                            shared.spawn_unheld(async move {
+                                if !timer.activated().await {
+                                    return;
+                                }
+                                loop {
+                                    let next = tokio::select! {
+                                        _ = timer.closing.cancelled() => return,
+                                        next = timer.reports.next() => next,
+                                    };
+                                    let Some((run_id, tries)) = next else {
+                                        return;
+                                    };
+                                    let reporting = timer.clone();
+                                    let spawned = timer
+                                        .spawn(async move {
+                                            match script_report::deliver(&reporting, &run_id).await
+                                            {
+                                                Delivery::Retry => {
+                                                    if !reporting.closing.is_cancelled() {
+                                                        reporting
+                                                            .reports
+                                                            .retry_later(&run_id, tries + 1);
+                                                    }
+                                                }
+                                                Delivery::Delivered | Delivery::Undeliverable => {}
+                                            }
+                                        })
+                                        .await;
+                                    if !spawned {
+                                        return;
+                                    }
+                                }
+                            });
+                            let offer = shared.clone();
+                            let authoring = Authoring::new(&product, skills);
+                            let authoring_ctx = apply_ctx.clone();
+                            let background = shared.clone();
+                            shared.spawn_unheld(async move {
+                                if cleanup.is_empty() || !background.activated().await {
+                                    return;
+                                }
+                                cleanup
+                                    .run(&background.archive, background.sessions.as_ref())
+                                    .await;
+                            });
+                            shared.spawn_unheld(async move {
+                                if !offer.activated().await {
+                                    return;
+                                }
+                                authoring.offer(&authoring_ctx).await;
+                            });
+                            Ok(Effect::Done)
+                        })
+                        .await
+                        .map_err(|error| {
+                            Error::from(rutis::host::ErrorKind::PluginFailed(
+                                error.to_string().into(),
+                            ))
+                        })?
         })
     }
 }
@@ -874,16 +912,42 @@ fn handler(shared: Arc<Shared>) -> Handler {
     })
 }
 
+fn admission_error(error: ProcessActivityError) -> WorkflowError {
+    match error {
+        ProcessActivityError::Paused { message } => {
+            WorkflowError::new("service_reloading", message)
+        }
+        ProcessActivityError::Cancelled { message } => WorkflowError::new("cancelled", message),
+        ProcessActivityError::WorkFailed { message, .. } => WorkflowError::new("failed", message),
+    }
+}
+
+fn admission_rpc_error(error: ProcessActivityError) -> RpcError {
+    match error {
+        ProcessActivityError::Paused { message } => RpcError::service("service_reloading", message),
+        ProcessActivityError::Cancelled { message } => RpcError::service("cancelled", message),
+        ProcessActivityError::WorkFailed { message, .. } => RpcError::service("failed", message),
+    }
+}
+
 async fn dispatch(
     shared: &Arc<Shared>,
     call: MethodCall,
     cancel: &CancellationToken,
 ) -> Result<Value, RpcError> {
     shared.available().map_err(rpc)?;
-    let hold = shared
-        .activity
-        .take_hold()
-        .ok_or_else(|| RpcError::service("service_reloading", "Process admission is paused"))?;
+    ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || {
+        dispatch_inner(shared, call, cancel)
+    })
+    .await
+    .map_err(admission_rpc_error)?
+}
+
+async fn dispatch_inner(
+    shared: &Arc<Shared>,
+    call: MethodCall,
+    cancel: &CancellationToken,
+) -> Result<Value, RpcError> {
     let value = match call.method.as_str() {
         "workflow.list" => {
             let request: ListParams = params(call.params)?;
@@ -1017,7 +1081,6 @@ async fn dispatch(
             ));
         }
     };
-    drop(hold);
     Ok(value)
 }
 
