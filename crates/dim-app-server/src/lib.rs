@@ -1621,6 +1621,9 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     catalog.register_shared(dim_agent_runtime::names::name_of::<ListenAddresses>());
     register::<ui_host::UiHost>(catalog, None);
     register::<ui_extensions::UiExtensions>(catalog, None);
+    catalog.register_shared(dim_agent_runtime::names::name_of::<
+        ui_extensions::UiExtensions,
+    >());
     register::<ui_extensions::UiResources>(catalog, Some(SESSION_GROUP));
     register::<settings::Settings>(catalog, None);
     register::<dyn managed_provider::ManagedProvider>(catalog, None);
@@ -1678,7 +1681,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("timelineFactory", "control"),
         ("toolBinding", "hot-path"),
         ("toolExecutor", "hot-path"),
-        ("uiExtensions", "control"),
         ("uiHost", "control"),
     ] {
         builder.internal_name(name, reason);

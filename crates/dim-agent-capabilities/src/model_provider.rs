@@ -8,8 +8,7 @@ pub use recovery::{
 use crate::{
     context_preparation::ContextPreparation,
     host::*,
-    output::{Output, OutputGate, StartedCall, closure, consume_output},
-    steer::{REPLACED_BY_STEER, SteerMark},
+    output::{Output, StartedCall, closure, consume_output},
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison,
@@ -29,16 +28,9 @@ use std::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-struct Current {
-    request_id: String,
-    cancel: CancellationToken,
-    gate: Arc<OutputGate>,
-}
-
 #[derive(Default)]
 struct ModelState {
-    current: Option<Current>,
-    steer: SteerMark,
+    current: Option<CancellationToken>,
     interrupted: Option<String>,
     stop_reason: Option<String>,
     closed: bool,
@@ -267,12 +259,7 @@ impl ModelProvider {
         } else {
             None
         };
-        let steer = SteerMark::restore(&self.timeline, through).await?;
-        {
-            let mut state = self.state.lock().unwrap();
-            state.interrupted = interrupted;
-            state.steer = steer;
-        }
+        self.state.lock().unwrap().interrupted = interrupted;
 
         let equal = |path: &str, value: serde_json::Value| QueryFilter::Compare {
             left: QueryOperand::Field { path: path.into() },
@@ -504,7 +491,6 @@ impl ModelProvider {
         &self,
         call: ModelCallData,
         cancel: CancellationToken,
-        gate: Arc<OutputGate>,
         generation: CancellationToken,
     ) -> dim_agent_runtime::Result<()> {
         let span = tracing::info_span!(
@@ -519,12 +505,7 @@ impl ModelProvider {
             &call.request_id,
             call.request.tools.as_deref().map(Vec::as_slice),
         );
-        let mut output = Output::new(
-            self.timeline.clone(),
-            gate.clone(),
-            self.progress.clone(),
-            call.clone(),
-        );
+        let mut output = Output::new(self.timeline.clone(), self.progress.clone(), call.clone());
         let (result, fault) = if cancel.is_cancelled() {
             let reason = self
                 .state
@@ -589,7 +570,6 @@ impl ModelProvider {
                 Err(HostError::Cancelled(_)) if generation.is_cancelled() => {
                     Err(HostError::Cancelled(CAPABILITY_RELOADING.into()))
                 }
-                _ if gate.replaced() => Err(HostError::Cancelled(REPLACED_BY_STEER.into())),
                 Err(HostError::Cancelled(reason)) => Err(HostError::Cancelled(
                     state.stop_reason.clone().unwrap_or(reason),
                 )),
@@ -744,8 +724,8 @@ impl DynPlugin for ModelProviderPlugin {
                 {
                     let mut state = owner.state.lock().unwrap();
                     state.closed = true;
-                    if let Some(current) = &state.current {
-                        current.cancel.cancel();
+                    if let Some(cancel) = &state.current {
+                        cancel.cancel();
                     }
                 }
                 owner.tasks.close();
@@ -761,16 +741,9 @@ impl DynPlugin for ModelProviderPlugin {
                 .consume(
                     ctx,
                     "ModelProvider".into(),
-                    [
-                        "model/call",
-                        "stop/interrupt",
-                        "step/model-start",
-                        "input/applied",
-                        "turn/start",
-                        "turn/end",
-                    ]
-                    .map(String::from)
-                    .to_vec(),
+                    ["model/call", "stop/interrupt", "turn/start", "turn/end"]
+                        .map(String::from)
+                        .to_vec(),
                     Arc::new(move || {
                         let read = read.clone();
                         Box::pin(async move { read.rebuild().await })
@@ -783,26 +756,9 @@ impl DynPlugin for ModelProviderPlugin {
                             if let EventKind::StopInterrupt(data) = &event.kind {
                                 let mut state = owner.state.lock().unwrap();
                                 state.interrupted = Some(data.reason.clone());
-                                if let Some(cancel) =
-                                    state.current.as_ref().map(|current| current.cancel.clone())
-                                {
+                                if let Some(cancel) = state.current.clone() {
                                     state.stop_reason = Some(data.reason.clone());
                                     cancel.cancel();
-                                }
-                                return Ok(());
-                            }
-                            if matches!(
-                                event.kind,
-                                EventKind::ModelStart(_) | EventKind::InputApplied(_)
-                            ) {
-                                let mut state = owner.state.lock().unwrap();
-                                state.steer.apply(&event);
-                                if let Some(current) = state.current.as_ref().filter(|current| {
-                                    state.interrupted.is_none()
-                                        && state.steer.steered(&current.request_id)
-                                }) && current.gate.replace()
-                                {
-                                    current.cancel.cancel();
                                 }
                                 return Ok(());
                             }
@@ -824,13 +780,7 @@ impl DynPlugin for ModelProviderPlugin {
                                     "concurrent model calls",
                                 ));
                             }
-                            let reason = state.interrupted.clone().or_else(|| {
-                                state
-                                    .steer
-                                    .steered(&call.request_id)
-                                    .then(|| REPLACED_BY_STEER.to_owned())
-                            });
-                            if let Some(reason) = reason {
+                            if let Some(reason) = state.interrupted.clone() {
                                 drop(state);
                                 return owner.complete(
                                     &call.turn_id,
@@ -848,23 +798,17 @@ impl DynPlugin for ModelProviderPlugin {
                             state.stop_reason = None;
                             let cancel = lifecycle.child_token();
                             let generation = lifecycle.clone();
-                            let gate = Arc::new(OutputGate::default());
-                            state.current = Some(Current {
-                                request_id: call.request_id.clone(),
-                                cancel: cancel.clone(),
-                                gate: gate.clone(),
-                            });
+                            state.current = Some(cancel.clone());
                             let call = call.clone();
                             let worker = owner.clone();
                             owner.tasks.spawn(async move {
-                                let result =
-                                    AssertUnwindSafe(worker.run(call, cancel, gate, generation))
-                                        .catch_unwind()
-                                        .await
-                                        .map_err(|panic| {
-                                            AgentError::fault("ModelProvider", panic_message(panic))
-                                        })
-                                        .and_then(|result| result);
+                                let result = AssertUnwindSafe(worker.run(call, cancel, generation))
+                                    .catch_unwind()
+                                    .await
+                                    .map_err(|panic| {
+                                        AgentError::fault("ModelProvider", panic_message(panic))
+                                    })
+                                    .and_then(|result| result);
                                 if let Err(error) = result {
                                     worker.errors.lock().unwrap().push(error.clone());
                                     failures.fail(error.into());

@@ -56,15 +56,12 @@ impl Drop for Attachment {
     }
 }
 
-const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-
 type ProgressChange = Pending<'static, (String, Option<watch::Receiver<ModelProgress>>)>;
 fn progress_change(branch: String, mut receiver: watch::Receiver<ModelProgress>) -> ProgressChange {
     Box::pin(async move {
         if receiver.changed().await.is_err() {
             return (branch, None);
         }
-        tokio::time::sleep(PROGRESS_INTERVAL).await;
         (branch, Some(receiver))
     })
 }
@@ -75,11 +72,16 @@ struct FollowedProgress {
     _stop: tokio_util::sync::DropGuard,
 }
 
+struct SentProgress {
+    snapshot: ModelProgress,
+    thinking_chars: u64,
+}
+
 #[derive(Default)]
 struct Progress {
     changes: FuturesUnordered<ProgressChange>,
     cells: HashMap<String, Option<FollowedProgress>>,
-    sent: HashMap<String, ModelProgress>,
+    sent: HashMap<String, SentProgress>,
 }
 impl Progress {
     fn follow(
@@ -132,7 +134,7 @@ impl Progress {
             _stop: stop.drop_guard(),
         });
         self.changes.push(progress_change(branch.clone(), receiver));
-        self.report(connection, session, generation, branch, snapshot)
+        self.report(connection, session, generation, branch, &snapshot)
     }
     fn changed(
         &mut self,
@@ -152,9 +154,15 @@ impl Progress {
         if !followed {
             return true;
         }
-        let snapshot = receiver.borrow_and_update().clone();
-        self.changes.push(progress_change(branch.clone(), receiver));
-        self.report(connection, session, generation, branch, snapshot)
+        let delivered = {
+            let snapshot = receiver.borrow_and_update();
+            self.report(connection, session, generation, branch.clone(), &snapshot)
+        };
+        if !delivered {
+            return false;
+        }
+        self.changes.push(progress_change(branch, receiver));
+        true
     }
     fn reacquire(&mut self, connection: &Connection, session: &Session, generation: u64) -> bool {
         let branches: Vec<_> = self.cells.keys().cloned().collect();
@@ -168,12 +176,59 @@ impl Progress {
         session: &Session,
         generation: u64,
         branch: String,
-        progress: ModelProgress,
+        progress: &ModelProgress,
     ) -> bool {
-        if self.sent.get(&branch) == Some(&progress) {
-            return true;
+        let mut thinking_delta = None;
+        match self.sent.get_mut(&branch) {
+            Some(prev) if prev.snapshot == *progress => return true,
+            Some(prev) => {
+                let is_thinking_continuation = prev.snapshot.turn_id == progress.turn_id
+                    && prev.snapshot.request_id == progress.request_id
+                    && prev.snapshot.thinking_part_id == progress.thinking_part_id
+                    && prev.snapshot.thinking_offset == progress.thinking_offset
+                    && !prev.snapshot.thinking.is_empty()
+                    && progress.thinking.len() >= prev.snapshot.thinking.len()
+                    && progress.thinking.starts_with(&prev.snapshot.thinking);
+                if is_thinking_continuation {
+                    let ModelProgress {
+                        turn_id: _,
+                        request_id: _,
+                        text_part_id,
+                        thinking_part_id: _,
+                        thinking_started_at,
+                        text,
+                        text_offset,
+                        thinking,
+                        thinking_offset: _,
+                        tools,
+                        retry,
+                    } = progress;
+                    let suffix = &thinking[prev.snapshot.thinking.len()..];
+                    let base_len = prev.snapshot.thinking_offset + prev.thinking_chars;
+                    prev.thinking_chars += suffix.chars().count() as u64;
+                    prev.snapshot.thinking.push_str(suffix);
+                    prev.snapshot.thinking_started_at = *thinking_started_at;
+                    prev.snapshot.text_part_id.clone_from(text_part_id);
+                    prev.snapshot.text.clone_from(text);
+                    prev.snapshot.text_offset = *text_offset;
+                    prev.snapshot.tools.clone_from(tools);
+                    prev.snapshot.retry.clone_from(retry);
+                    thinking_delta = Some((base_len, suffix.to_owned()));
+                } else {
+                    prev.thinking_chars = progress.thinking.chars().count() as u64;
+                    prev.snapshot.clone_from(progress);
+                }
+            }
+            None => {
+                self.sent.insert(
+                    branch.clone(),
+                    SentProgress {
+                        thinking_chars: progress.thinking.chars().count() as u64,
+                        snapshot: progress.clone(),
+                    },
+                );
+            }
         }
-        self.sent.insert(branch.clone(), progress.clone());
         let identities = (!progress.tools.is_empty()
             && connection.protocol_version() >= 3
             && connection.mcp_identity())
@@ -182,11 +237,12 @@ impl Progress {
         connection.notify(
             session.id(),
             generation,
-            Notification::ModelProgress(wire::ModelProgressNotice::new(
+            Notification::ModelProgress(wire::ModelProgressNotice::from_ref(
                 session.id().to_owned(),
                 branch,
                 progress,
                 identities.as_ref(),
+                thinking_delta,
             )),
         )
     }

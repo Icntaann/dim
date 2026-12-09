@@ -5357,7 +5357,7 @@ async fn a_prompt_submit_hook_precedes_a_referenced_skill() {
         }))],
     })));
     let session = env.session().await;
-    let (old, _release) = held_input(&env, &session).await;
+    let (old, release) = held_input(&env, &session).await;
     let reply = withdraw(
         &session,
         serde_json::json!({"sessionId": session.id(), "branchId": "main",
@@ -5413,6 +5413,7 @@ async fn a_prompt_submit_hook_precedes_a_referenced_skill() {
         seen["prompt"], "$skill: checkin keep my words",
         "the hook sees the operator's text only"
     );
+    drop(release);
     session.idle("main").await.unwrap();
     let _release_again = env.model.hold(1);
     session

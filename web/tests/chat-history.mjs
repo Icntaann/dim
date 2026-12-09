@@ -2414,3 +2414,17 @@ test("a replayed empty snapshot keeps the counts a truncated window seeds", asyn
   assert.deepEqual(rows.filter(row => row.kind === "tool").map(row => row.callId), ["call"], JSON.stringify(rows))
   assert.deepEqual(rows.filter(row => row.kind === "assistant").map(row => [row.text, row.streaming]), [[" and run it", true]], JSON.stringify(rows))
 })
+
+test("thinking deltas coalesce cleanly while syncing and keep prefix across queued frames", async t => {
+  const held = deferred()
+  const chat = session(t, () => held.promise, {
+    "session.turn.get": params => ({ ...params, turn: { sequence: 1, ended: false }, output: { requestId: "r1", textCharacters: 0, thinkingCharacters: 0 } }),
+  })
+  chat.receive({ method: "session.model.progress", progress: { sessionId: "session", branchId: "main", requestId: "r1", thinkingPartId: "p1", text: "", textOffset: 0, thinking: "思考🚀", thinkingOffset: 0, thinkingStartedAt: 1_000 } })
+  chat.receive({ method: "session.model.progress", progress: { sessionId: "session", branchId: "main", requestId: "r1", thinkingPartId: "p1", text: "", textOffset: 0, thinking: "", thinkingOffset: 0, thinkingDelta: "第一段", thinkingBaseLength: 3 } })
+  chat.receive({ method: "session.model.progress", progress: { sessionId: "session", branchId: "main", requestId: "r1", thinkingPartId: "p1", text: "", textOffset: 0, thinking: "", thinkingOffset: 0, thinkingDelta: "第二段", thinkingBaseLength: 6 } })
+  held.resolve(page([event(1, { kind: "model-start", requestId: "r1" })], 1))
+  await flush()
+  const rows = chat.views.session.rows
+  assert.deepEqual(rows.filter(row => row.kind === "thinking").map(row => [row.text, row.streaming]), [["思考🚀第一段第二段", true]], JSON.stringify(rows))
+})

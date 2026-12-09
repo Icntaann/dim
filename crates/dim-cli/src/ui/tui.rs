@@ -1292,10 +1292,14 @@ struct ThoughtFrame {
     committed_end: Option<usize>,
 }
 
+const THINKING_REVEAL_DELAY: Duration = Duration::from_millis(250);
+
 struct DisplayedExcerpt {
     text: String,
     next: String,
     at: Instant,
+    first_seen: Instant,
+    revealed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1380,6 +1384,7 @@ struct App {
     planner: StreamPlanner,
     thoughts: HashMap<String, ThoughtStream>,
     excerpts: HashMap<(String, String, String), DisplayedExcerpt>,
+    thinking_reveal_delay: Duration,
     commits: CommitState,
     stream_seed: u64,
     markdown: MarkdownRenderer,
@@ -1704,7 +1709,9 @@ impl App {
         home: PathBuf,
         cwd_key: String,
     ) -> Self {
-        Self::at_target(None, host, markdown, palette, home, cwd_key)
+        let mut app = Self::at_target(None, host, markdown, palette, home, cwd_key);
+        app.thinking_reveal_delay = Duration::ZERO;
+        app
     }
 
     fn at_target(
@@ -1775,6 +1782,7 @@ impl App {
             planner: StreamPlanner::new(),
             thoughts: HashMap::new(),
             excerpts: HashMap::new(),
+            thinking_reveal_delay: THINKING_REVEAL_DELAY,
             commits: CommitState::default(),
             stream_seed: 0,
             markdown,
@@ -2473,7 +2481,15 @@ impl App {
             changed = panel.tick();
         }
         for excerpt in self.excerpts.values_mut() {
-            if excerpt.next != excerpt.text
+            if !excerpt.revealed
+                && now.duration_since(excerpt.first_seen) >= self.thinking_reveal_delay
+            {
+                excerpt.revealed = true;
+                excerpt.text.clone_from(&excerpt.next);
+                excerpt.at = now;
+                changed = true;
+            } else if excerpt.revealed
+                && excerpt.next != excerpt.text
                 && now.duration_since(excerpt.at) >= Duration::from_millis(500)
             {
                 excerpt.text.clone_from(&excerpt.next);
@@ -7000,13 +7016,16 @@ impl App {
                     self.account_issuer.as_deref(),
                     &|row| {
                         let session = &self.snapshot.as_ref().expect("side snapshot").session_id;
+                        if self.thinking_deferred(session, &side.id, row) {
+                            return None;
+                        }
                         let expanded = self
                             .thinking_choices
                             .get(&(session.clone(), side.id.clone()))
                             .and_then(|choices| choices.get(&row.row_id))
                             .copied()
                             .unwrap_or(self.shown_thinking_detail() == Detail::Expanded);
-                        (
+                        Some((
                             if expanded {
                                 Detail::Expanded
                             } else {
@@ -7014,7 +7033,7 @@ impl App {
                             },
                             self.excerpt(session, &side.id, row).to_owned(),
                             self.panel_thought_key(row),
-                        )
+                        ))
                     },
                     &self.palette,
                     &self.markdown,
@@ -7129,7 +7148,10 @@ impl App {
             });
             let thinking = self.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot.rows.iter().any(|row| {
-                    row.kind == RowKind::Thinking && row.streaming && !row.text.trim().is_empty()
+                    row.kind == RowKind::Thinking
+                        && row.streaming
+                        && !row.text.trim().is_empty()
+                        && !self.thinking_deferred(&snapshot.session_id, &snapshot.focus, row)
                 })
             });
             let text = match running_tool {
@@ -7530,6 +7552,7 @@ impl App {
 
     fn refresh_excerpts(&mut self, now: Instant) {
         let mut present = HashSet::new();
+        let delay = self.thinking_reveal_delay;
         let mut update = |session: &str, branch: &str, rows: &[std::sync::Arc<ViewRow>]| {
             for row in rows.iter().filter(|row| row.kind == RowKind::Thinking) {
                 let key = (session.to_owned(), branch.to_owned(), row.row_id.clone());
@@ -7562,9 +7585,16 @@ impl App {
                             text: next.to_owned(),
                             next: next.to_owned(),
                             at: now,
+                            first_seen: now,
+                            revealed: delay.is_zero(),
                         });
-                if (excerpt.text.is_empty()
-                    || now.duration_since(excerpt.at) >= Duration::from_millis(500))
+                if !excerpt.revealed && now.duration_since(excerpt.first_seen) >= delay {
+                    excerpt.revealed = true;
+                    excerpt.text = next.to_owned();
+                    excerpt.at = now;
+                } else if excerpt.revealed
+                    && (excerpt.text.is_empty()
+                        || now.duration_since(excerpt.at) >= Duration::from_millis(500))
                     && excerpt.text != next
                 {
                     excerpt.text = next.to_owned();
@@ -7588,6 +7618,20 @@ impl App {
             update(&snapshot.session_id, &snapshot.focus, &snapshot.rows);
         }
         self.excerpts.retain(|key, _| present.contains(key));
+    }
+
+    fn thinking_deferred(&self, session: &str, branch: &str, row: &ViewRow) -> bool {
+        row.kind == RowKind::Thinking
+            && row.streaming
+            && !self.thinking_reveal_delay.is_zero()
+            && self
+                .thoughts
+                .get(&row.row_id)
+                .is_none_or(|stream| stream.written == 0)
+            && self
+                .excerpts
+                .get(&(session.to_owned(), branch.to_owned(), row.row_id.clone()))
+                .is_some_and(|excerpt| !excerpt.revealed)
     }
 
     fn excerpt<'a>(&'a self, session: &str, branch: &str, row: &'a ViewRow) -> &'a str {
@@ -7651,6 +7695,9 @@ impl App {
         }
         for (index, row) in snapshot.rows.iter().enumerate() {
             if row.kind == RowKind::ToolCall && !opens_group(&snapshot.rows, index) {
+                continue;
+            }
+            if self.thinking_deferred(&snapshot.session_id, &snapshot.focus, row) {
                 continue;
             }
             let detail = if row.kind == RowKind::Thinking {
@@ -7779,6 +7826,7 @@ impl App {
                 break;
             }
             if row.kind != RowKind::Thinking
+                || self.thinking_deferred(&snapshot.session_id, &snapshot.focus, row)
                 || (row.text.trim().is_empty()
                     && self
                         .thoughts
@@ -8137,11 +8185,12 @@ impl App {
                     live_items.push(LiveItem::Text(row.row_id.clone()));
                 }
                 RowKind::Thinking
-                    if row.text.trim().is_empty()
-                        && self
-                            .thoughts
-                            .get(&row.row_id)
-                            .is_none_or(|stream| stream.written == 0) => {}
+                    if self.thinking_deferred(&session_id, &focus, row)
+                        || (row.text.trim().is_empty()
+                            && self
+                                .thoughts
+                                .get(&row.row_id)
+                                .is_none_or(|stream| stream.written == 0)) => {}
                 RowKind::Thinking if row.streaming => {
                     live_items.push(LiveItem::Thinking(index));
                 }
@@ -10215,12 +10264,14 @@ fn queue_strip(
         .collect()
 }
 
+type SideThinking = (Detail, String, String);
+
 fn side_reply(
     side: &SideLine,
     (cols, height): (usize, usize),
     detail: Detail,
     issuer: Option<&str>,
-    thinking: &dyn Fn(&ViewRow) -> (Detail, String, String),
+    thinking: &dyn Fn(&ViewRow) -> Option<SideThinking>,
     p: &Palette,
     markdown: &MarkdownRenderer,
 ) -> Frame {
@@ -10244,7 +10295,9 @@ fn side_reply(
         let block = match row.kind {
             RowKind::StreamingAssistant => Block::Assistant(row.text.clone()),
             RowKind::Thinking => {
-                let (detail, excerpt, identity) = thinking(row);
+                let Some((detail, excerpt, identity)) = thinking(row) else {
+                    continue;
+                };
                 key = Some(identity);
                 Block::Thinking {
                     source_id: row.row_id.clone(),
@@ -16543,7 +16596,7 @@ mod tests {
             (80, 10),
             Detail::Collapsed,
             None,
-            &|_| (Detail::Expanded, String::new(), String::new()),
+            &|_| Some((Detail::Expanded, String::new(), String::new())),
             &app.palette,
             &app.markdown,
         );
@@ -19946,6 +19999,88 @@ mod tests {
         thought.streaming = streaming;
         thought.text = text.into();
         std::sync::Arc::new(thought)
+    }
+
+    #[test]
+    fn streaming_thinking_is_deferred_in_ui_and_cancelled_on_early_interrupt() {
+        let mut drawn = Drawn::new((80, 24), Some(0), true);
+        drawn.app.thinking_reveal_delay = THINKING_REVEAL_DELAY;
+        drawn.app.thinking_detail = Detail::Expanded;
+        let streaming = thinking_row("fast transient thought", true);
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            focus: "main".into(),
+            running: true,
+            rows: vec![streaming.clone()],
+            ..ViewSnapshot::default()
+        })));
+        drawn.draw();
+        let initial = drawn.transcript();
+        assert!(
+            !initial.contains("fast transient thought") && !initial.contains("Thinking…"),
+            "streaming thinking stays hidden during the UI reveal delay: {initial}"
+        );
+
+        let cancelled = thinking_row("", false);
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            focus: "main".into(),
+            running: false,
+            rows: vec![cancelled],
+            ..ViewSnapshot::default()
+        })));
+        drawn.draw();
+        let after_cancel = drawn.transcript();
+        assert!(
+            !after_cancel.contains("fast transient thought") && !after_cancel.contains("Thought"),
+            "an interrupt before the UI reveal delay elapses cancels display cleanly: {after_cancel}"
+        );
+
+        let resumed = thinking_row("sustained thought", true);
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            focus: "main".into(),
+            running: true,
+            rows: vec![resumed],
+            ..ViewSnapshot::default()
+        })));
+        drawn.draw();
+        assert!(
+            !drawn.transcript().contains("sustained thought"),
+            "still deferred before the UI delay elapses"
+        );
+        let revealed_at = Instant::now() + THINKING_REVEAL_DELAY + Duration::from_millis(1);
+        assert!(
+            drawn.app.tick_at(revealed_at),
+            "ticking past the UI reveal delay schedules a redraw"
+        );
+        drawn.draw();
+        assert!(
+            drawn.transcript().contains("sustained thought"),
+            "streaming thinking reveals once the UI delay elapses: {}",
+            drawn.transcript()
+        );
+    }
+
+    #[test]
+    fn committed_thinking_displays_immediately_without_waiting_for_reveal_delay() {
+        let mut drawn = Drawn::new((80, 24), Some(0), true);
+        drawn.app.thinking_reveal_delay = THINKING_REVEAL_DELAY;
+        drawn.app.thinking_detail = Detail::Expanded;
+        let committed = thinking_row("committed thought", false);
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            focus: "main".into(),
+            running: false,
+            rows: vec![committed],
+            ..ViewSnapshot::default()
+        })));
+        drawn.draw();
+        assert!(
+            drawn.transcript().contains("committed thought"),
+            "committed thinking renders immediately: {}",
+            drawn.transcript()
+        );
     }
 
     #[test]

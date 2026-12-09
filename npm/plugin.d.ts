@@ -337,7 +337,11 @@ export type {
   ShellRequest, ShellWrite, ShellCommandStart, ShellJobStart, ShellResize, OutputLimits,
   SpawnWithStdinRequest, SpawnWithStdinReply, ConfinedRequest, ConfinedReply, ChildPathRequest,
   RemoveOutputDirectoryRequest,
-  UiResources, PublishFile, ResourceRef, ResourceErrorThrown,
+  UiExtensions, PluginRequest, RegisterRequest, ExtensionResourceRequest, ExtensionPageRequest,
+  Package, Panel, PanelTitle, Method, MethodScope, Extension, Unavailable, Directory,
+  UiExtensionsError, UiExtensionsErrorThrown,
+  UiResources, PublishFile, ResourceRef, ResourceRequest, ResourceStat, ResourcePageRequest,
+  ResourcePage, ResourceError, ResourceErrorThrown,
   Settings, SourceDeclaration, SourceId, SettingsScope, SettingsSnapshot, ReadSettings, Change,
   ReadUser, ReplaceUser, AgentDocument, AgentSet, DeclaredSources, DeclaredSource,
   AuthorizeProject, ProjectAuthorized, SettingsFaceError, SettingsFaceErrorThrown,
@@ -353,6 +357,8 @@ export type {
   HookSourcesSnapshot, HooksFaceError, HooksFaceErrorThrown,
   McpService, RegisterMcpPlugin, McpPluginRequest, McpFaceError, McpFaceErrorThrown,
   McpErrorThrown,
+  CodeModeLine, RunProgram, CodeModeError, CodeModeErrorThrown,
+  CodeModeSlots, CodeModeSlotsError, CodeModeSlotsErrorThrown,
 } from './branch-services.js';
 export type {
   Prompt, PromptConfigure, PromptSourceAdoption, ConfigureOutcome, ConfigureUpdate,

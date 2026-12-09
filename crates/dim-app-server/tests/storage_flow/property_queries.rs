@@ -4310,3 +4310,1208 @@ async fn text_candidate_terms_match_across_stores_for_alphanumeric_punctuation_a
     sqlite.close().await.unwrap();
     db.close().await.unwrap();
 }
+
+async fn unicode_candidate_counts(
+    store: &SqliteTimelineStore,
+    memory: &MemoryTimelineStore,
+    through: u64,
+    terms: &[String],
+) -> (u64, u64, Vec<dim_app_server::storage::QueryStatementStats>) {
+    let mut query = fields(&["id"]);
+    query.select = QuerySelect::Count;
+    query.filter = Some(QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("input/message")),
+            QueryFilter::TextCandidate {
+                field: "data".into(),
+                partition_by: vec![],
+                terms: terms.to_vec(),
+            },
+        ],
+    });
+    store.record_query_statistics();
+    let dim_agent_runtime::QueryOutput::Count { count } = store
+        .query(&scope(through), &query, None)
+        .await
+        .unwrap()
+        .result
+    else {
+        panic!("candidate count")
+    };
+    let statistics = store.take_query_statistics();
+    let dim_agent_runtime::QueryOutput::Count {
+        count: memory_count,
+    } = memory
+        .query(&scope(through), &query, None)
+        .await
+        .unwrap()
+        .result
+    else {
+        panic!("candidate count")
+    };
+    (count, memory_count, statistics)
+}
+
+#[tokio::test]
+async fn three_character_unicode_terms_reach_the_trigram_index_across_stores() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    let mut records = Vec::new();
+    for sequence in 1..=1_298 {
+        records.push(record(
+            sequence,
+            EventKind::InputMessage(InputMessageData::text(
+                format!("ordinary message {sequence}"),
+                None,
+            )),
+        ));
+    }
+    for (sequence, text) in [(1_299, "中文词 needle here"), (1_300, "another 中文词")] {
+        records.push(record(
+            sequence,
+            EventKind::InputMessage(InputMessageData::text(text, None)),
+        ));
+    }
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|result| result.unwrap()),
+        )
+        .unwrap();
+    for (terms, expected) in [
+        (vec!["中文词".to_owned()], 2),
+        (vec!["absentword".to_owned()], 0),
+    ] {
+        let (count, memory_count, statistics) =
+            unicode_candidate_counts(&store, &memory, 1_300, &terms).await;
+        assert_eq!(count, expected, "terms={terms:?}");
+        assert_eq!(memory_count, expected, "memory terms={terms:?}");
+        if expected == 2 {
+            assert!(
+                statistics
+                    .iter()
+                    .filter(|statement| statement.stage == "text_candidates")
+                    .flat_map(|statement| &statement.plan)
+                    .any(|line| line.contains("VIRTUAL TABLE INDEX")),
+                "three-character non-ASCII terms must search the trigram index: {statistics:?}"
+            );
+        }
+    }
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn short_or_case_bearing_unicode_terms_keep_the_unrestricted_candidates() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    let mut records = Vec::new();
+    for sequence in 1..=1_298 {
+        records.push(record(
+            sequence,
+            EventKind::InputMessage(InputMessageData::text(
+                format!("ordinary message {sequence}"),
+                None,
+            )),
+        ));
+    }
+    for (sequence, text) in [
+        (1_299, "中文词 needle here"),
+        (1_300, "another 中a文 ΟΔΟΣ かな 中文"),
+    ] {
+        records.push(record(
+            sequence,
+            EventKind::InputMessage(InputMessageData::text(text, None)),
+        ));
+    }
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|result| result.unwrap()),
+        )
+        .unwrap();
+    for terms in [
+        vec!["中文".to_owned()],
+        vec!["中a文".to_owned()],
+        vec!["かな".to_owned()],
+        vec!["ΟΔΟΣ".to_owned()],
+    ] {
+        let (count, memory_count, statistics) =
+            unicode_candidate_counts(&store, &memory, 1_300, &terms).await;
+        assert_eq!(count, 1_300, "terms={terms:?} stay out of candidates");
+        assert_eq!(memory_count, 1_300, "memory terms={terms:?}");
+        assert!(
+            statistics
+                .iter()
+                .all(|statement| statement.stage != "text_candidates"),
+            "term {terms:?} must not build a candidate set: {statistics:?}"
+        );
+    }
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn unicode_candidate_slicing_counts_characters_not_bytes() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    let records = vec![
+        record(
+            1,
+            EventKind::InputMessage(InputMessageData::text("ordinary content", None)),
+        ),
+        record(
+            2,
+            EventKind::InputMessage(InputMessageData::text("first 𠀀𠀀𠀀 here", None)),
+        ),
+        record(
+            3,
+            EventKind::InputMessage(InputMessageData::text("second 𠀀𠀀 here", None)),
+        ),
+    ];
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|result| result.unwrap()),
+        )
+        .unwrap();
+    for (terms, expected) in [(vec!["𠀀𠀀𠀀".to_owned()], 1), (vec!["𠀀𠀀".to_owned()], 3)]
+    {
+        let (count, memory_count, statistics) =
+            unicode_candidate_counts(&store, &memory, 3, &terms).await;
+        assert_eq!(count, expected, "terms={terms:?}");
+        assert_eq!(memory_count, expected, "memory terms={terms:?}");
+        if expected == 1 {
+            assert!(
+                statistics
+                    .iter()
+                    .filter(|statement| statement.stage == "text_candidates")
+                    .flat_map(|statement| &statement.plan)
+                    .any(|line| line.contains("VIRTUAL TABLE INDEX")),
+                "four-byte characters slice by codepoint: {statistics:?}"
+            );
+        } else {
+            assert!(
+                statistics
+                    .iter()
+                    .all(|statement| statement.stage != "text_candidates"),
+                "a two-character term produces no gram and no error: {statistics:?}"
+            );
+        }
+    }
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+async fn library_text_documents(store: &SqliteTimelineStore, word: &str, count: u64) {
+    store
+        .create_session("library", &SessionConfig::default())
+        .await
+        .unwrap();
+    let records = (1..=count)
+        .map(|sequence| {
+            record(
+                sequence,
+                EventKind::InputMessage(InputMessageData::text(
+                    format!("library {word} {sequence}"),
+                    None,
+                )),
+            )
+        })
+        .collect();
+    append(store, key("library", "main"), records)
+        .await
+        .unwrap();
+}
+
+fn text_condition(field: &str, partition: &[&str], word: &str) -> QueryFilter {
+    QueryFilter::TextCandidate {
+        field: field.into(),
+        partition_by: partition.iter().map(|field| (*field).into()).collect(),
+        terms: vec![word.into()],
+    }
+}
+
+fn related_input_inputs(word: &str) -> QueryFilter {
+    QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("input/consumed")),
+            QueryFilter::Exists {
+                condition: Box::new(QueryFilter::And {
+                    conditions: vec![
+                        eq("kind", json!("input/message")),
+                        QueryFilter::Compare {
+                            left: QueryOperand::Field { path: "id".into() },
+                            comparison: QueryComparison::Eq,
+                            right: QueryOperand::Outer {
+                                path: "data.input_id".into(),
+                            },
+                        },
+                        text_condition("data", &[], word),
+                    ],
+                }),
+            },
+        ],
+    }
+}
+
+fn candidate_plan(statistics: &[dim_app_server::storage::QueryStatementStats]) -> Vec<String> {
+    statistics
+        .iter()
+        .filter(|statement| statement.stage == "text_candidates")
+        .flat_map(|statement| statement.plan.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn text_candidates_probe_below_the_document_limit_and_scan_the_range_above_it() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    library_text_documents(&store, "commonword", 300).await;
+    let records = vec![
+        record(
+            1,
+            EventKind::InputMessage(InputMessageData::text("commonword target", None)),
+        ),
+        record(
+            2,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "event-1".into(),
+            }),
+        ),
+        record(
+            3,
+            EventKind::InputMessage(InputMessageData::text("rareword target", None)),
+        ),
+        record(
+            4,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "event-3".into(),
+            }),
+        ),
+        record(
+            5,
+            EventKind::InputMessage(InputMessageData::text("ordinary five", None)),
+        ),
+        record(
+            6,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "event-5".into(),
+            }),
+        ),
+        record(
+            7,
+            EventKind::InputMessage(InputMessageData::text("ordinary seven", None)),
+        ),
+        record(
+            8,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "event-7".into(),
+            }),
+        ),
+    ];
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|reply| reply.unwrap()),
+        )
+        .unwrap();
+    for (word, top_level, related_expected) in [
+        ("rareword", "event-3", "event-4"),
+        ("commonword", "event-1", "event-2"),
+    ] {
+        for related in [false, true] {
+            let mut query = fields(&["id"]);
+            query.filter = Some(if related {
+                related_input_inputs(word)
+            } else {
+                QueryFilter::And {
+                    conditions: vec![
+                        eq("kind", json!("input/message")),
+                        text_condition("data", &[], word),
+                    ],
+                }
+            });
+            store.record_query_statistics();
+            let reply = store
+                .query(&scope(8), &query, Some(&page(16)))
+                .await
+                .unwrap();
+            let statistics = store.take_query_statistics();
+            let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+                panic!("text candidate rows")
+            };
+            let ids = rows
+                .iter()
+                .map(|row| match row.values.as_slice() {
+                    [dim_agent_runtime::QueryValue::Value { value }] => {
+                        value.as_str().unwrap().to_owned()
+                    }
+                    _ => panic!("expected id"),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                ids,
+                vec![if related {
+                    related_expected.to_owned()
+                } else {
+                    top_level.to_owned()
+                }],
+                "{word} related={related}"
+            );
+            parity(&store, &memory, &scope(8), &query).await;
+            let plan = candidate_plan(&statistics);
+            if word == "rareword" {
+                assert!(
+                    plan.iter().any(|line| line.contains("timeline_text_fts")),
+                    "a word below the probe limit must use the fetched documents: {plan:?}"
+                );
+            } else {
+                assert!(
+                    !plan.is_empty() && plan.iter().all(|line| !line.contains("timeline_text_fts")),
+                    "a common word in a short range must scan the range: {plan:?}"
+                );
+            }
+        }
+    }
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn text_range_keeps_unindexed_kinds() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    library_text_documents(&store, "unindexedword", 300).await;
+    let records = vec![
+        record(
+            1,
+            EventKind::Extension(
+                ExtensionEvent::new("probe", "saved", json!({"text":"unindexedword"})).unwrap(),
+            ),
+        ),
+        record(
+            2,
+            EventKind::InputMessage(InputMessageData::text("ordinary content", None)),
+        ),
+    ];
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|reply| reply.unwrap()),
+        )
+        .unwrap();
+    let mut query = fields(&["id"]);
+    query.filter = Some(text_condition("data", &[], "unindexedword"));
+    store.record_query_statistics();
+    let reply = store
+        .query(&scope(2), &query, Some(&page(16)))
+        .await
+        .unwrap();
+    let statistics = store.take_query_statistics();
+    let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+        panic!("unindexed text candidates")
+    };
+    assert_eq!(rows.len(), 1, "an unindexed kind stays a candidate");
+    assert_eq!(
+        rows[0].values[0],
+        dim_agent_runtime::QueryValue::Value {
+            value: json!("event-1")
+        }
+    );
+    let plan = candidate_plan(&statistics);
+    assert!(
+        !plan.is_empty() && plan.iter().all(|line| !line.contains("timeline_text_fts")),
+        "a common word in a short range must scan the range: {plan:?}"
+    );
+    parity(&store, &memory, &scope(2), &query).await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn text_range_keeps_published_tail() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    library_text_documents(&store, "tailword", 300).await;
+    let records: Vec<_> = (1..=4)
+        .map(|sequence| {
+            record(
+                sequence,
+                EventKind::InputMessage(InputMessageData::text(
+                    format!("ordinary {sequence}"),
+                    None,
+                )),
+            )
+        })
+        .collect();
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|reply| reply.unwrap()),
+        )
+        .unwrap();
+    let tail = record(
+        5,
+        EventKind::InputMessage(InputMessageData::text("tailword in memory", None)),
+    );
+    let mut with_tail = scope(4);
+    with_tail.through = 5;
+    with_tail.segments[0].through = 5;
+    with_tail.segments[0].tail = vec![tail.event.clone()];
+    let mut query = fields(&["id"]);
+    query.filter = Some(text_condition("data", &[], "tailword"));
+    store.record_query_statistics();
+    let reply = store
+        .query(&with_tail, &query, Some(&page(16)))
+        .await
+        .unwrap();
+    let statistics = store.take_query_statistics();
+    let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+        panic!("tail text candidates")
+    };
+    assert_eq!(rows.len(), 1, "a published tail event stays a candidate");
+    assert_eq!(
+        rows[0].values[0],
+        dim_agent_runtime::QueryValue::Value {
+            value: json!("event-5")
+        }
+    );
+    let plan = candidate_plan(&statistics);
+    assert!(
+        !plan.is_empty() && plan.iter().all(|line| !line.contains("timeline_text_fts")),
+        "a common word in a short range must scan the range: {plan:?}"
+    );
+    parity(&store, &memory, &with_tail, &query).await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn text_probe_keeps_cross_delta_partitions() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    let records = vec![
+        record(
+            1,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "turn".into(),
+                request_id: "request-1".into(),
+            }),
+        ),
+        record(
+            2,
+            EventKind::Text(DeltaData {
+                turn_id: "turn".into(),
+                request_id: "request-1".into(),
+                delta: "alpha".into(),
+            }),
+        ),
+        record(
+            3,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn".into(),
+                request_id: "request-1".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+        record(
+            4,
+            EventKind::Text(DeltaData {
+                turn_id: "turn".into(),
+                request_id: "request-1".into(),
+                delta: "omega".into(),
+            }),
+        ),
+        record(
+            5,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn".into(),
+                request_id: "request-1".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+    ];
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|reply| reply.unwrap()),
+        )
+        .unwrap();
+    let mut query = fields(&["id"]);
+    query.filter = Some(QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("step/text")),
+            QueryFilter::TextCandidate {
+                field: "data.delta".into(),
+                partition_by: vec!["kind".into(), "data.request_id".into()],
+                terms: vec!["alpha".into(), "omega".into()],
+            },
+        ],
+    });
+    store.record_query_statistics();
+    let reply = store
+        .query(&scope(5), &query, Some(&page(16)))
+        .await
+        .unwrap();
+    let statistics = store.take_query_statistics();
+    let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+        panic!("cross-delta candidates")
+    };
+    let ids = rows
+        .iter()
+        .map(|row| match row.values.as_slice() {
+            [dim_agent_runtime::QueryValue::Value { value }] => value.as_str().unwrap().to_owned(),
+            _ => panic!("expected id"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        vec!["event-2".to_owned(), "event-4".to_owned()],
+        "every partition member stays a candidate when the terms split across deltas"
+    );
+    let plan = candidate_plan(&statistics);
+    assert!(
+        plan.iter().any(|line| line.contains("timeline_text_fts")),
+        "a word below the probe limit must use the fetched documents: {plan:?}"
+    );
+    parity(&store, &memory, &scope(5), &query).await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn text_range_decodes_external_bodies() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    library_text_documents(&store, "externalword", 300).await;
+    let mut item = serde_json::Map::new();
+    item.insert("type".into(), json!("message"));
+    item.insert(
+        "payload".into(),
+        json!(format!("externalword {}", "x".repeat(2_000))),
+    );
+    let records = vec![record(
+        1,
+        EventKind::ModelContent(ModelContentData {
+            turn_id: "turn".into(),
+            request_id: "request".into(),
+            content: vec![MessagePart::Text {
+                text: "ordinary content".into(),
+                start_time: None,
+                end_time: None,
+                provider_metadata: None,
+            }],
+            response_output: Some(ProviderResponseOutput {
+                model_id: "model".into(),
+                endpoint: "endpoint".into(),
+                items: vec![item],
+            }),
+        }),
+    )];
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|reply| reply.unwrap()),
+        )
+        .unwrap();
+    let mut query = fields(&["id"]);
+    query.filter = Some(QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("step/model-content")),
+            text_condition("data", &[], "externalword"),
+        ],
+    });
+    store.record_query_statistics();
+    let reply = store
+        .query(&scope(1), &query, Some(&page(16)))
+        .await
+        .unwrap();
+    let statistics = store.take_query_statistics();
+    let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+        panic!("external body candidates")
+    };
+    assert_eq!(
+        rows.len(),
+        1,
+        "a range scan decodes an externalized body before comparing"
+    );
+    assert_eq!(
+        rows[0].values[0],
+        dim_agent_runtime::QueryValue::Value {
+            value: json!("event-1")
+        }
+    );
+    let plan = candidate_plan(&statistics);
+    assert!(
+        !plan.is_empty() && plan.iter().all(|line| !line.contains("timeline_text_fts")),
+        "a common word in a short range must scan the range: {plan:?}"
+    );
+    parity(&store, &memory, &scope(1), &query).await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn text_candidates_keep_the_inline_probe_between_the_document_and_range_bounds() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    library_text_documents(&store, "middleword", 300).await;
+    let mut records = vec![
+        record(
+            1,
+            EventKind::InputMessage(InputMessageData::text("middleword target", None)),
+        ),
+        record(
+            2,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "event-1".into(),
+            }),
+        ),
+    ];
+    for sequence in 3..=400 {
+        records.push(record(
+            sequence,
+            EventKind::InputMessage(InputMessageData::text(format!("ordinary {sequence}"), None)),
+        ));
+    }
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|reply| reply.unwrap()),
+        )
+        .unwrap();
+    let mut query = fields(&["id"]);
+    query.filter = Some(related_input_inputs("middleword"));
+    store.record_query_statistics();
+    let reply = store
+        .query(&scope(400), &query, Some(&page(16)))
+        .await
+        .unwrap();
+    let statistics = store.take_query_statistics();
+    let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+        panic!("bounded inline candidates")
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].values[0],
+        dim_agent_runtime::QueryValue::Value {
+            value: json!("event-2")
+        }
+    );
+    assert!(
+        statistics
+            .iter()
+            .all(|statement| statement.stage != "text_candidates"),
+        "a probe between the document and range bounds keeps the inline predicate: {statistics:?}"
+    );
+    assert!(
+        statistics
+            .iter()
+            .flat_map(|statement| &statement.plan)
+            .any(|line| line.contains("timeline_text_fts")),
+        "the inline predicate probes the index: {statistics:?}"
+    );
+    parity(&store, &memory, &scope(400), &query).await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn text_candidates_keep_the_inline_probe_when_the_hits_reach_half_the_range() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    library_text_documents(&store, "marginword", 3).await;
+    let records = vec![
+        record(
+            1,
+            EventKind::InputMessage(InputMessageData::text("marginword target", None)),
+        ),
+        record(
+            2,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "event-1".into(),
+            }),
+        ),
+        record(
+            3,
+            EventKind::InputMessage(InputMessageData::text("ordinary three", None)),
+        ),
+        record(
+            4,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "event-3".into(),
+            }),
+        ),
+        record(
+            5,
+            EventKind::InputMessage(InputMessageData::text("ordinary five", None)),
+        ),
+        record(
+            6,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "event-5".into(),
+            }),
+        ),
+        record(
+            7,
+            EventKind::InputMessage(InputMessageData::text("ordinary seven", None)),
+        ),
+        record(
+            8,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "event-7".into(),
+            }),
+        ),
+    ];
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|reply| reply.unwrap()),
+        )
+        .unwrap();
+    let mut query = fields(&["id"]);
+    query.filter = Some(related_input_inputs("marginword"));
+    store.record_query_statistics();
+    let reply = store
+        .query(&scope(8), &query, Some(&page(16)))
+        .await
+        .unwrap();
+    let statistics = store.take_query_statistics();
+    let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+        panic!("half-range text candidates")
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].values[0],
+        dim_agent_runtime::QueryValue::Value {
+            value: json!("event-2")
+        }
+    );
+    assert!(
+        statistics
+            .iter()
+            .all(|statement| statement.stage != "text_candidates"),
+        "two hits per range event keep the inline predicate: {statistics:?}"
+    );
+    assert!(
+        statistics
+            .iter()
+            .flat_map(|statement| &statement.plan)
+            .any(|line| line.contains("timeline_text_fts")),
+        "the inline predicate probes the index: {statistics:?}"
+    );
+    parity(&store, &memory, &scope(8), &query).await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn text_range_keeps_step_text_and_thinking_rows() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    library_text_documents(
+        &store,
+        "crossword needleword thinkword outsideword plainword",
+        300,
+    )
+    .await;
+    let records = vec![
+        record(
+            1,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+            }),
+        ),
+        record(
+            2,
+            EventKind::Text(DeltaData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+                delta: "outsideword prefix".into(),
+            }),
+        ),
+        record(
+            3,
+            EventKind::Text(DeltaData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+                delta: "crossword inside".into(),
+            }),
+        ),
+        record(
+            4,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+        record(
+            5,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "turn-2".into(),
+                request_id: "request-2".into(),
+            }),
+        ),
+        record(
+            6,
+            EventKind::Text(DeltaData {
+                turn_id: "turn-2".into(),
+                request_id: "request-2".into(),
+                delta: "needleword here".into(),
+            }),
+        ),
+        record(
+            7,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn-2".into(),
+                request_id: "request-2".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+        record(
+            8,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "turn-3".into(),
+                request_id: "request-3".into(),
+            }),
+        ),
+        record(
+            9,
+            EventKind::Thinking(DeltaData {
+                turn_id: "turn-3".into(),
+                request_id: "request-3".into(),
+                delta: "thinkword".into(),
+            }),
+        ),
+        record(
+            10,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn-3".into(),
+                request_id: "request-3".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+    ];
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|reply| reply.unwrap()),
+        )
+        .unwrap();
+    let mut ranged = scope(10);
+    ranged.segments[0].from = 3;
+    for (term, expected) in [
+        ("crossword", vec!["event-3"]),
+        ("outsideword", vec![]),
+        ("plainword", vec![]),
+        ("thinkword", vec!["event-9"]),
+    ] {
+        let mut query = fields(&["id"]);
+        query.filter = Some(text_condition("data", &[], term));
+        store.record_query_statistics();
+        let reply = store.query(&ranged, &query, Some(&page(16))).await.unwrap();
+        let statistics = store.take_query_statistics();
+        let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+            panic!("range rows for {term}")
+        };
+        let ids = rows
+            .iter()
+            .map(|row| match row.values.as_slice() {
+                [dim_agent_runtime::QueryValue::Value { value }] => {
+                    value.as_str().unwrap().to_owned()
+                }
+                _ => panic!("expected id"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected, "{term}");
+        let plan = candidate_plan(&statistics);
+        assert!(
+            !plan.is_empty() && plan.iter().all(|line| !line.contains("timeline_text_fts")),
+            "{term} must take the range scan: {plan:?}"
+        );
+        parity(&store, &memory, &ranged, &query).await;
+    }
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn text_range_keeps_step_text_rows_behind_an_exists() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    for storage in [&*store as &dyn TimelineStore, &memory] {
+        storage
+            .create_session("properties", &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    library_text_documents(&store, "needleword", 300).await;
+    let records = vec![
+        record(
+            1,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+            }),
+        ),
+        record(
+            2,
+            EventKind::Text(DeltaData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+                delta: "ordinary prefix".into(),
+            }),
+        ),
+        record(
+            3,
+            EventKind::Text(DeltaData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+                delta: "ordinary prefix".into(),
+            }),
+        ),
+        record(
+            4,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn-1".into(),
+                request_id: "request-1".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+        record(
+            5,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "turn-2".into(),
+                request_id: "request-2".into(),
+            }),
+        ),
+        record(
+            6,
+            EventKind::Text(DeltaData {
+                turn_id: "turn-2".into(),
+                request_id: "request-2".into(),
+                delta: "needleword here".into(),
+            }),
+        ),
+        record(
+            7,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "turn-2".into(),
+                request_id: "request-2".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+    ];
+    append(&store, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .append(
+            key("properties", "main"),
+            records,
+            Box::new(|reply| reply.unwrap()),
+        )
+        .unwrap();
+    let mut ranged = scope(7);
+    ranged.segments[0].from = 3;
+    let mut query = fields(&["id"]);
+    query.filter = Some(QueryFilter::And {
+        conditions: vec![
+            eq("kind", json!("step/model-start")),
+            QueryFilter::Exists {
+                condition: Box::new(QueryFilter::And {
+                    conditions: vec![
+                        eq("kind", json!("step/text")),
+                        QueryFilter::Compare {
+                            left: QueryOperand::Field {
+                                path: "data.request_id".into(),
+                            },
+                            comparison: QueryComparison::Eq,
+                            right: QueryOperand::Outer {
+                                path: "data.request_id".into(),
+                            },
+                        },
+                        text_condition("data", &[], "needleword"),
+                    ],
+                }),
+            },
+        ],
+    });
+    store.record_query_statistics();
+    let reply = store.query(&ranged, &query, Some(&page(16))).await.unwrap();
+    let statistics = store.take_query_statistics();
+    let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
+        panic!("range exists rows")
+    };
+    let ids = rows
+        .iter()
+        .map(|row| match row.values.as_slice() {
+            [dim_agent_runtime::QueryValue::Value { value }] => value.as_str().unwrap().to_owned(),
+            _ => panic!("expected id"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        vec!["event-5"],
+        "the related step/text row must stay a candidate"
+    );
+    let plan = candidate_plan(&statistics);
+    assert!(
+        !plan.is_empty() && plan.iter().all(|line| !line.contains("timeline_text_fts")),
+        "the exists text filter must take the range scan: {plan:?}"
+    );
+    parity(&store, &memory, &ranged, &query).await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}

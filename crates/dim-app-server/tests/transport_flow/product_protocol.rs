@@ -2998,28 +2998,46 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
         set_progress_for_test(&cell, progress(&"x".repeat(count)));
     }
     let mut notices = 0;
+    let mut reconstructed_thinking = String::new();
     let last = loop {
         let notice = client.notice("session.model.progress").await;
         notices += 1;
+        if let Some(delta) = notice["params"]["thinkingDelta"].as_str() {
+            assert_eq!(notice["params"]["thinking"], "");
+            reconstructed_thinking.push_str(delta);
+        } else {
+            reconstructed_thinking = notice["params"]["thinking"].as_str().unwrap().to_owned();
+        }
         if notice["params"]["text"] == "x".repeat(updates) {
             break notice;
         }
     };
     assert!(notices < updates, "{notices} notices for {updates} changes");
-    assert_eq!(
-        last["params"],
-        json!({"sessionId":sid,"branchId":"main","turnId":"turn-1","requestId":"request-1",
-            "textPartId":"text-part-1","thinkingPartId":"thinking-part-1",
-            "thinkingStartedAt":1_700_000_000_500u64,
-            "text":"x".repeat(updates),"textOffset":3,"thinking":"weighing","thinkingOffset":5,
-            "tools":[{"callId":"call-1","name":"echo","arguments":"{\"text\":\"he"}]})
-    );
+    assert_eq!(reconstructed_thinking, "weighing");
+    let expected_snapshot = json!({"sessionId":sid,"branchId":"main","turnId":"turn-1","requestId":"request-1",
+        "textPartId":"text-part-1","thinkingPartId":"thinking-part-1",
+        "thinkingStartedAt":1_700_000_000_500u64,
+        "text":"x".repeat(updates),"textOffset":3,"thinking":"weighing","thinkingOffset":5,
+        "tools":[{"callId":"call-1","name":"echo","arguments":"{\"text\":\"he"}]});
+    if notices == 1 {
+        assert_eq!(last["params"], expected_snapshot);
+    } else {
+        assert_eq!(
+            last["params"],
+            json!({"sessionId":sid,"branchId":"main","turnId":"turn-1","requestId":"request-1",
+                "textPartId":"text-part-1","thinkingPartId":"thinking-part-1",
+                "thinkingStartedAt":1_700_000_000_500u64,
+                "text":"x".repeat(updates),"textOffset":3,"thinking":"","thinkingOffset":5,
+                "thinkingDelta":"","thinkingBaseLength":13,
+                "tools":[{"callId":"call-1","name":"echo","arguments":"{\"text\":\"he"}]})
+        );
+    }
 
     let mut other = Client::new_version(&server, true, 3).await;
     assert_ok(&other.rpc("session.attach", json!({"sessionId":sid})).await);
     assert_eq!(
         other.notice("session.model.progress").await["params"],
-        last["params"]
+        expected_snapshot
     );
 
     set_progress_for_test(
@@ -3092,6 +3110,192 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
         "{:?}",
         legacy.notices
     );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_progress_streams_thinking_deltas_by_default_and_snapshots_on_resets() {
+    use dim_agent_capabilities::model_provider::{
+        ModelProgress, ToolProgress, set_progress_for_test,
+    };
+    let cells = ProgressCells::default();
+    let captured = cells.clone();
+    let (server, _agent) = launch_with(Arc::new(MockTools), ServerConfig::default(), |builder| {
+        builder.require_feature(
+            Feature::new("product-test.progress-capture-delta")
+                .branch("product-test.progress-capture-delta", move |names| {
+                    Ok(Box::new(ProgressCapture::new(names, captured.clone())?))
+                }),
+        );
+    })
+    .await;
+
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut second_client = Client::new_version(&server, true, 3).await;
+
+    let created = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    assert_ok(
+        &second_client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    let _ = client.notice("session.model.progress").await;
+    let _ = second_client.notice("session.model.progress").await;
+
+    let cell = cells.lock().unwrap().get(&sid).unwrap().clone();
+    let make = |thinking: &str, part: &str, offset: u64| ModelProgress {
+        turn_id: Some("turn-1".into()),
+        request_id: Some("request-1".into()),
+        thinking_part_id: Some(part.into()),
+        thinking_started_at: Some(1_700_000_000_500),
+        thinking: thinking.into(),
+        thinking_offset: offset,
+        ..Default::default()
+    };
+
+    let seed = "思考开始🚀：";
+    set_progress_for_test(&cell, make(seed, "p1", 0));
+    let expected_seed = json!({
+        "sessionId": sid,
+        "branchId": "main",
+        "turnId": "turn-1",
+        "requestId": "request-1",
+        "thinkingPartId": "p1",
+        "thinkingStartedAt": 1_700_000_000_500u64,
+        "text": "",
+        "textOffset": 0,
+        "thinking": seed,
+        "thinkingOffset": 0,
+        "tools": [],
+    });
+    assert_eq!(
+        client.notice("session.model.progress").await["params"],
+        expected_seed
+    );
+    assert_eq!(
+        second_client.notice("session.model.progress").await["params"],
+        expected_seed
+    );
+
+    let mut accumulated = seed.to_owned();
+    let mut reconstructed = seed.to_owned();
+    let mut second_reconstructed = seed.to_owned();
+    let mut wire_bytes = 0usize;
+    let mut frames = 0usize;
+    let chunk = "验证步骤一二三四五六七八九十✨".repeat(20);
+    for _ in 0..8 {
+        accumulated.push_str(&chunk);
+        set_progress_for_test(&cell, make(&accumulated, "p1", 0));
+
+        let notice = client.notice("session.model.progress").await;
+        let params = &notice["params"];
+        wire_bytes += serde_json::to_vec(params).unwrap().len();
+        frames += 1;
+        assert_eq!(
+            params["thinking"], "",
+            "delta frame must not resend full thinking snapshot"
+        );
+        let base = params["thinkingBaseLength"].as_u64().unwrap();
+        assert_eq!(
+            base,
+            reconstructed.chars().count() as u64,
+            "base length must match prior Unicode scalar length"
+        );
+        reconstructed.push_str(params["thinkingDelta"].as_str().unwrap());
+
+        let second_notice = second_client.notice("session.model.progress").await;
+        let second_params = &second_notice["params"];
+        assert_eq!(second_params["thinking"], "");
+        assert_eq!(
+            second_params["thinkingBaseLength"].as_u64().unwrap(),
+            second_reconstructed.chars().count() as u64
+        );
+        second_reconstructed.push_str(second_params["thinkingDelta"].as_str().unwrap());
+    }
+    assert_eq!(reconstructed, accumulated);
+    assert_eq!(second_reconstructed, accumulated);
+    assert_eq!(frames, 8);
+    assert!(
+        wire_bytes < accumulated.len() * 2,
+        "delta payload must stay linear in block size (wire={wire_bytes}, block={})",
+        accumulated.len()
+    );
+
+    let mut late_client = Client::new_version(&server, false, 3).await;
+    assert_ok(
+        &late_client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    let late_initial = late_client.notice("session.model.progress").await;
+    assert_eq!(late_initial["params"]["thinking"], accumulated);
+    assert!(late_initial["params"].get("thinkingDelta").is_none());
+    assert!(late_initial["params"].get("thinkingBaseLength").is_none());
+
+    let mut with_tool = make(&accumulated, "p1", 0);
+    with_tool.tools.push(ToolProgress {
+        call_id: "call-1".into(),
+        name: "read".into(),
+        arguments: "{\"path\":\"a\"}".into(),
+    });
+    set_progress_for_test(&cell, with_tool);
+    let tool_frame = client.notice("session.model.progress").await;
+    assert_eq!(tool_frame["params"]["thinking"], "");
+    assert_eq!(tool_frame["params"]["thinkingDelta"], "");
+    assert_eq!(
+        tool_frame["params"]["thinkingBaseLength"].as_u64(),
+        Some(accumulated.chars().count() as u64)
+    );
+    let _ = late_client.notice("session.model.progress").await;
+
+    let replaced = format!("改写后的完整前缀{}", "补充内容".repeat(700));
+    assert!(replaced.len() > accumulated.len());
+    set_progress_for_test(&cell, make(&replaced, "p1", 0));
+    let fallback_snapshot = client.notice("session.model.progress").await;
+    assert_eq!(fallback_snapshot["params"]["thinking"], replaced);
+    assert!(fallback_snapshot["params"].get("thinkingDelta").is_none());
+    assert!(
+        fallback_snapshot["params"]
+            .get("thinkingBaseLength")
+            .is_none()
+    );
+
+    set_progress_for_test(&cell, make("偏移后首段", "p1", 100));
+    let handoff_snapshot = client.notice("session.model.progress").await;
+    assert_eq!(handoff_snapshot["params"]["thinking"], "偏移后首段");
+    assert_eq!(handoff_snapshot["params"]["thinkingOffset"], 100);
+    assert!(handoff_snapshot["params"].get("thinkingDelta").is_none());
+
+    set_progress_for_test(&cell, make("偏移后首段追加", "p1", 100));
+    let handoff_delta = client.notice("session.model.progress").await;
+    assert_eq!(handoff_delta["params"]["thinking"], "");
+    assert_eq!(handoff_delta["params"]["thinkingOffset"], 100);
+    assert_eq!(handoff_delta["params"]["thinkingDelta"], "追加");
+    assert_eq!(
+        handoff_delta["params"]["thinkingBaseLength"].as_u64(),
+        Some(100 + "偏移后首段".chars().count() as u64)
+    );
+
+    set_progress_for_test(&cell, make("第二段思考", "p2", 0));
+    let part_switch = client.notice("session.model.progress").await;
+    assert_eq!(part_switch["params"]["thinking"], "第二段思考");
+    assert!(part_switch["params"].get("thinkingDelta").is_none());
+    assert!(part_switch["params"].get("thinkingBaseLength").is_none());
+
+    set_progress_for_test(&cell, ModelProgress::default());
+    let cleared = client.notice("session.model.progress").await;
+    assert_eq!(cleared["params"]["thinking"], "");
+    assert!(cleared["params"].get("thinkingDelta").is_none());
+    assert!(cleared["params"].get("thinkingBaseLength").is_none());
+
     server.shutdown();
     server.join().await.unwrap();
 }

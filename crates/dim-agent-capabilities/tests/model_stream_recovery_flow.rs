@@ -20,8 +20,6 @@ use std::{
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-const THINKING_SHOW_INTERVAL: Duration = Duration::from_millis(250);
-
 fn builder(model: Arc<dyn ModelDriver>, tools: Arc<dyn ToolDriver>) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
@@ -611,7 +609,7 @@ async fn an_idle_timeout_after_a_committed_event_ends_the_turn_without_retrying(
 }
 
 #[tokio::test(start_paused = true)]
-async fn thinking_progress_is_shown_once_per_interval() {
+async fn thinking_progress_streams_deltas_directly_and_commits_once_at_block_end() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (chunks, receiver) = mpsc::unbounded_channel();
         let model = Arc::new(ScriptedModel::new(vec![receiver]));
@@ -636,7 +634,7 @@ async fn thinking_progress_is_shown_once_per_interval() {
             &chunks,
             vec![
                 Ok(ModelChunk::MessageStart {
-                    message_id: "throttle".into(),
+                    message_id: "direct".into(),
                 }),
                 Ok(ModelChunk::Thinking("a".into())),
                 Ok(ModelChunk::Thinking("b".into())),
@@ -645,11 +643,6 @@ async fn thinking_progress_is_shown_once_per_interval() {
             ],
         );
         wait_for_usage(&session, 1).await;
-        let taken = snapshots(&mut progress);
-        assert!(
-            taken.is_empty(),
-            "no snapshot for three deltas inside the interval: {taken:?}"
-        );
         let shown = progress
             .wait_for(|progress| progress.thinking == "abc")
             .await
@@ -666,11 +659,6 @@ async fn thinking_progress_is_shown_once_per_interval() {
             ],
         );
         wait_for_usage(&session, 2).await;
-        let taken = snapshots(&mut progress);
-        assert!(
-            taken.is_empty(),
-            "no snapshot for the next interval's deltas: {taken:?}"
-        );
         let shown = progress
             .wait_for(|progress| progress.thinking == "abcde")
             .await
@@ -687,7 +675,7 @@ async fn thinking_progress_is_shown_once_per_interval() {
                 Ok(ModelChunk::Text("answer".into())),
                 Ok(ModelChunk::TextEnd),
                 Ok(ModelChunk::MessageStop {
-                    message_id: "throttle".into(),
+                    message_id: "direct".into(),
                     reason: ModelStopReason::EndTurn,
                 }),
             ],
@@ -712,7 +700,7 @@ async fn thinking_progress_is_shown_once_per_interval() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_text_delta_shows_buffered_thinking_at_once() {
+async fn a_text_delta_preserves_prior_thinking_progress() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (chunks, receiver) = mpsc::unbounded_channel();
         let model = Arc::new(ScriptedModel::new(vec![receiver]));
@@ -744,18 +732,19 @@ async fn a_text_delta_shows_buffered_thinking_at_once() {
             ],
         );
         wait_for_usage(&session, 1).await;
-        let taken = snapshots(&mut progress);
-        assert!(
-            taken.is_empty(),
-            "the buffer waits for the interval: {taken:?}"
-        );
+        let thought = progress
+            .wait_for(|progress| progress.thinking == "plan")
+            .await
+            .unwrap()
+            .clone();
+        assert_eq!(thought.thinking, "plan");
         send(&chunks, vec![Ok(ModelChunk::Text("answer".into()))]);
         let shown = progress
             .wait_for(|progress| progress.text == "answer")
             .await
             .unwrap()
             .clone();
-        assert_eq!(shown.thinking, "plan", "the switch shows the buffer");
+        assert_eq!(shown.thinking, "plan");
         assert_eq!(shown.thinking_offset, 0);
         send(
             &chunks,
@@ -776,7 +765,7 @@ async fn a_text_delta_shows_buffered_thinking_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_tool_start_shows_buffered_thinking_at_once() {
+async fn a_tool_start_preserves_prior_thinking_progress() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (chunks, receiver) = mpsc::unbounded_channel();
         let model = Arc::new(ScriptedModel::new(vec![receiver]));
@@ -808,11 +797,12 @@ async fn a_tool_start_shows_buffered_thinking_at_once() {
             ],
         );
         wait_for_usage(&session, 1).await;
-        let taken = snapshots(&mut progress);
-        assert!(
-            taken.is_empty(),
-            "the buffer waits for the interval: {taken:?}"
-        );
+        let thought = progress
+            .wait_for(|progress| progress.thinking == "plan")
+            .await
+            .unwrap()
+            .clone();
+        assert_eq!(thought.thinking, "plan");
         send(
             &chunks,
             vec![Ok(ModelChunk::ToolStart {
@@ -825,7 +815,7 @@ async fn a_tool_start_shows_buffered_thinking_at_once() {
             .await
             .unwrap()
             .clone();
-        assert_eq!(shown.thinking, "plan", "the tool start shows the buffer");
+        assert_eq!(shown.thinking, "plan");
         assert_eq!(shown.thinking_offset, 0);
         drop(chunks);
         session.stop("main", "done".into()).await.unwrap();
@@ -837,7 +827,7 @@ async fn a_tool_start_shows_buffered_thinking_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn buffered_thinking_is_shown_within_one_interval_without_another_delta() {
+async fn a_single_thinking_delta_is_shown_immediately() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (chunks, receiver) = mpsc::unbounded_channel();
         let model = Arc::new(ScriptedModel::new(vec![receiver]));
@@ -869,11 +859,6 @@ async fn buffered_thinking_is_shown_within_one_interval_without_another_delta() 
             ],
         );
         wait_for_usage(&session, 1).await;
-        let taken = snapshots(&mut progress);
-        assert!(
-            taken.is_empty(),
-            "nothing is shown before the interval elapses: {taken:?}"
-        );
         let shown = progress
             .wait_for(|progress| progress.thinking == "alone")
             .await
@@ -903,7 +888,7 @@ async fn buffered_thinking_is_shown_within_one_interval_without_another_delta() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_thinking_block_end_shows_the_buffer_at_once() {
+async fn a_thinking_block_end_commits_without_duplicating_progress() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (chunks, receiver) = mpsc::unbounded_channel();
         let model = Arc::new(ScriptedModel::new(vec![receiver]));
@@ -944,15 +929,14 @@ async fn a_thinking_block_end_shows_the_buffer_at_once() {
         assert_eq!(
             shown.thinking_offset + shown.thinking.len() as u64,
             3,
-            "the block end shows the whole block: {shown:?}"
+            "the block end commits the whole block: {shown:?}"
         );
-        tokio::time::advance(THINKING_SHOW_INTERVAL).await;
         tokio::task::yield_now().await;
         let settled = support::model_progress(&session, "main");
         assert_eq!(
             settled.thinking_offset + settled.thinking.len() as u64,
             3,
-            "the interval does not show the block's thinking again: {settled:?}"
+            "settling does not duplicate the block's thinking: {settled:?}"
         );
         send(
             &chunks,
@@ -974,7 +958,7 @@ async fn a_thinking_block_end_shows_the_buffer_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_pending_thinking_buffer_is_not_shown_after_a_retry() {
+async fn uncommitted_thinking_is_cleared_before_a_retry() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (cut, cut_stream) = mpsc::unbounded_channel();
         let (retry, retry_stream) = mpsc::unbounded_channel();
@@ -1019,16 +1003,15 @@ async fn a_pending_thinking_buffer_is_not_shown_after_a_retry() {
         let cleared = support::model_progress(&session, "main");
         assert!(
             cleared.thinking.is_empty(),
-            "the failed attempt's buffered thinking is gone before the retry: {cleared:?}"
+            "the failed attempt's uncommitted thinking is gone before the retry: {cleared:?}"
         );
 
         model.release.notify_one();
-        tokio::time::advance(THINKING_SHOW_INTERVAL).await;
         tokio::task::yield_now().await;
         let retrying = support::model_progress(&session, "main");
         assert!(
             retrying.thinking.is_empty(),
-            "the retry does not show the failed attempt's buffer: {retrying:?}"
+            "the retry does not resurrect the failed attempt's thinking: {retrying:?}"
         );
 
         send(
@@ -1140,7 +1123,7 @@ async fn wait_input_applied(session: &Session, input_id: &str) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_steer_during_the_retry_backoff_replaces_the_attempt() {
+async fn a_steer_during_the_retry_backoff_waits_for_the_retried_attempt_then_runs_next() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (cut, cut_stream) = mpsc::unbounded_channel();
         let (retry, retry_stream) = mpsc::unbounded_channel();
@@ -1203,20 +1186,20 @@ async fn a_steer_during_the_retry_backoff_replaces_the_attempt() {
         assert_eq!(
             calls.len(),
             2,
-            "the steer starts one request of its own: {calls:?}"
+            "the retried call finishes and the steer drives the next call: {calls:?}"
         );
         assert!(
             events.iter().any(|event| matches!(
                 &event.kind,
                 EventKind::ModelOutputEnd(ModelOutputEndData {
                     request_id,
-                    outcome: ModelOutputOutcome::Cancelled { reason },
+                    outcome: ModelOutputOutcome::Completed { .. },
                     ..
                 }) if request_id == calls[0]
-                    && reason == dim_agent_capabilities::steer::REPLACED_BY_STEER
             )),
-            "the waiting attempt was replaced instead of retried: {calls:?}"
+            "the retried attempt completes without steer cancelling model output: {calls:?}"
         );
+        assert_eq!(text_events(&events), ["answer", "answer"]);
         assert!(events.iter().any(|event| matches!(
             &event.kind,
             EventKind::TurnEnd(TurnEndData {
@@ -1531,6 +1514,7 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
             .await
             .unwrap();
         wait_input_applied(&session, &after.id).await;
+        send(&retry, reply("retried"));
         drop(retry);
         model.release.notify_one();
         send(&steer, reply("steer"));
@@ -1557,13 +1541,10 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
             })
             .expect("the first request's terminal");
         assert!(
-            matches!(
-                outcome,
-                ModelOutputOutcome::Cancelled { reason }
-                    if reason == dim_agent_capabilities::steer::REPLACED_BY_STEER
-            ),
-            "the retried attempt is replaced by the steer: {outcome:?}"
+            matches!(outcome, ModelOutputOutcome::Completed { .. }),
+            "a steer does not cancel the retried attempt: {outcome:?}"
         );
+        assert_eq!(text_events(&events), ["answer", "answer"]);
         assert!(
             events.iter().any(|event| matches!(
                 &event.kind,
@@ -1581,7 +1562,7 @@ async fn a_credential_refresh_clears_the_attempt_only_once_it_succeeds() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn thinking_progress_volume_is_throttled() {
+async fn thinking_progress_delivers_all_deltas_and_commits_once_at_block_end() {
     let (chunks, receiver) = mpsc::unbounded_channel();
     let model = Arc::new(ScriptedModel::new(vec![receiver]));
     let agent = MinimalHost::start(&builder(model.clone(), Arc::new(MockTools)))
@@ -1631,15 +1612,12 @@ async fn thinking_progress_volume_is_throttled() {
     drop(chunks);
     session.idle("main").await.unwrap();
     drain(&mut progress, &mut updates, &mut bytes);
-    println!("thinking progress: {updates} updates, {bytes} bytes");
     assert!(
-        updates < 300,
-        "the interval throttles 2,000 deltas to {updates} updates"
+        updates >= 2000,
+        "direct streaming delivers thinking deltas without a producer timer (updates={updates})"
     );
-    assert!(
-        bytes < 2_000_000,
-        "the throttle keeps the snapshots under 2 MB, got {bytes}"
-    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert_eq!(thinking_events(&events), ["abcdefgh".repeat(2000)]);
     agent.close().await.unwrap();
 }
 

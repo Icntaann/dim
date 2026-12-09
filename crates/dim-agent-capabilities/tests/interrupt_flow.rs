@@ -1053,7 +1053,7 @@ fn replaced_terminal(events: &[Arc<AgentEvent>], request_id: &str) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replaced_request_commits_no_output_its_host_still_streams() {
+async fn a_steer_during_a_model_call_lets_output_finish_and_drives_the_next_request() {
     let (model, chunks) = channel_model();
     let mut builder = channel_builder(model.clone());
     defaults::install(&mut builder);
@@ -1098,29 +1098,24 @@ async fn a_replaced_request_commits_no_output_its_host_still_streams() {
         .await
         .unwrap();
     assert!(
-        model
+        !model
             .cancel
             .lock()
             .unwrap()
             .as_ref()
             .unwrap()
             .is_cancelled(),
-        "the invocation is cancelled"
+        "a steer during an active model call must not cancel the in-flight invocation"
     );
     for chunk in [
         ModelChunk::MessageStart {
-            message_id: "late".into(),
+            message_id: "first-reply".into(),
         },
-        ModelChunk::Text("late text".into()),
+        ModelChunk::Text("first answer".into()),
         ModelChunk::TextEnd,
-        ModelChunk::ToolStart {
-            id: "late-call".into(),
-            name: "echo".into(),
-        },
-        ModelChunk::ToolUse(echo_call("late-call", "late")),
         ModelChunk::MessageStop {
-            message_id: "late".into(),
-            reason: ModelStopReason::ToolUse,
+            message_id: "first-reply".into(),
+            reason: ModelStopReason::EndTurn,
         },
     ] {
         chunks.send(chunk).unwrap();
@@ -1131,32 +1126,30 @@ async fn a_replaced_request_commits_no_output_its_host_still_streams() {
     let events = chain_events(&session, "main", ..).await.unwrap();
     let starts = model_starts(&events);
     assert_eq!(starts.len(), 2);
-    let replaced = starts[0].1.clone();
-    let request_of = |event: &AgentEvent| match &event.kind {
-        EventKind::Text(d) | EventKind::Thinking(d) => Some(d.request_id.clone()),
-        EventKind::ToolUseStart(d) => Some(d.request_id.clone()),
-        EventKind::ToolUse(d) => Some(d.request_id.clone()),
-        EventKind::ModelContent(d) => Some(d.request_id.clone()),
-        EventKind::ModelOutputEnd(d) => Some(d.request_id.clone()),
-        EventKind::ToolResult(d) => Some(d.request_id.clone()),
-        _ => None,
-    };
-    let written: Vec<_> = events
-        .iter()
-        .filter(|event| request_of(event).as_ref() == Some(&replaced))
-        .collect();
-    assert_eq!(
-        written.len(),
-        1,
-        "only the terminal of the replaced request"
+    let first = starts[0].1.clone();
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                request_id,
+                outcome: ModelOutputOutcome::Completed { .. },
+                ..
+            }) if request_id == &first
+        )),
+        "the active model call finishes normally before the steer runs"
     );
-    assert!(replaced_terminal(&events, &replaced));
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::Text(data) if data.request_id == first && data.delta == "first answer"
+        )),
+        "the active model call keeps its output"
+    );
     assert!(
         events.iter().any(|event| matches!(&event.kind,
-            EventKind::ModelUsage(data) if data.request_id == replaced && data.usage.total_tokens == 6.)),
-        "usage for the replaced request must remain a committed billing fact"
+            EventKind::ModelUsage(data) if data.request_id == first && data.usage.total_tokens == 6.)),
+        "usage remains a committed billing fact"
     );
-    assert!(written[0].sequence < starts[1].0);
     assert!(echoed(&events, "STEER-MARKER"));
     assert_eq!(
         events
@@ -1499,10 +1492,9 @@ fn assert_steer_after_terminal(events: &[Arc<AgentEvent>], hold: &TerminalHold, 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_steer_is_not_consumed_between_a_failed_call_and_its_terminal() {
+async fn a_steer_during_a_failed_call_keeps_its_failure_and_drives_the_next_turn() {
     let (model, chunks) = channel_model();
     let mut builder = channel_builder(model.clone());
-    let (gate, hold) = hold_terminal(&mut builder);
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
@@ -1513,11 +1505,21 @@ async fn a_steer_is_not_consumed_between_a_failed_call_and_its_terminal() {
         .await
         .unwrap();
     model.invoked().await;
-    hold_steer(&session, &gate, &hold).await;
+    session
+        .submit("STEER-MARKER".into(), InputMode::Steer, "main")
+        .await
+        .unwrap();
     drop(chunks);
     soon(session.idle("main")).await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
-    assert_steer_after_terminal(&events, &hold, "Provider stream ended without message_stop");
+    let first = &model_starts(&events)[0].1;
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::ModelOutputEnd(ModelOutputEndData {
+            request_id,
+            outcome: ModelOutputOutcome::Failed { error: failed, .. },
+            ..
+        }) if request_id == first && failed == "Provider stream ended without message_stop")));
+    assert!(echoed(&events, "STEER-MARKER"));
     soon(agent.close()).await.unwrap();
 }
 

@@ -1,17 +1,13 @@
 use crate::{
     host::*,
     model_provider::{ModelProgress, RetryProgress, ToolProgress},
-    steer::REPLACED_BY_STEER,
 };
 use dim_agent_runtime::{StateCell, Timeline, core::unix_millis};
 use dim_agent_types::*;
 use futures_util::StreamExt;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 use tokio::time::Instant;
@@ -19,42 +15,11 @@ use tokio_util::sync::CancellationToken;
 
 const TEXT_FLUSH_BYTES: usize = 4 * 1024;
 const TEXT_FLUSH_AGE: Duration = Duration::from_secs(1);
-const THINKING_SHOW_AGE: Duration = Duration::from_millis(250);
 
 enum Handoff {
     Text(usize),
     Thinking(usize),
     Tool(String),
-}
-
-#[derive(Default)]
-pub(crate) struct OutputGate(AtomicU8);
-const WAITING: u8 = 0;
-const RECEIVED: u8 = 1;
-const REPLACED: u8 = 2;
-impl OutputGate {
-    pub fn replace(&self) -> bool {
-        matches!(
-            self.0
-                .compare_exchange(WAITING, REPLACED, Ordering::AcqRel, Ordering::Acquire),
-            Ok(_) | Err(REPLACED)
-        )
-    }
-    fn receive(&self) -> bool {
-        !matches!(
-            self.0
-                .compare_exchange(WAITING, RECEIVED, Ordering::AcqRel, Ordering::Acquire),
-            Err(REPLACED)
-        )
-    }
-    pub fn replaced(&self) -> bool {
-        self.0.load(Ordering::Acquire) == REPLACED
-    }
-    fn restart(&self) {
-        let _ = self
-            .0
-            .compare_exchange(RECEIVED, WAITING, Ordering::AcqRel, Ordering::Acquire);
-    }
 }
 
 pub(crate) struct StartedCall {
@@ -99,14 +64,11 @@ enum ActivePart {
 
 pub(crate) struct Output {
     timeline: Arc<Timeline>,
-    gate: Arc<OutputGate>,
     progress: Arc<StateCell<ModelProgress>>,
     scope: ModelCallData,
     text: String,
     active_part: Option<ActivePart>,
     text_since: Option<Instant>,
-    thinking_pending: String,
-    thinking_show_at: Option<Instant>,
     committed: bool,
     retried: bool,
     pub started: Vec<StartedCall>,
@@ -118,7 +80,6 @@ pub(crate) struct Output {
 impl Output {
     pub fn new(
         timeline: Arc<Timeline>,
-        gate: Arc<OutputGate>,
         progress: Arc<StateCell<ModelProgress>>,
         scope: ModelCallData,
     ) -> Self {
@@ -129,14 +90,11 @@ impl Output {
         });
         Self {
             timeline,
-            gate,
             progress,
             scope,
             text: String::new(),
             active_part: None,
             text_since: None,
-            thinking_pending: String::new(),
-            thinking_show_at: None,
             committed: false,
             retried: false,
             started: Vec::new(),
@@ -226,8 +184,6 @@ impl Output {
         self.clear_progress();
     }
     pub fn clear_progress(&mut self) {
-        self.thinking_pending.clear();
-        self.thinking_show_at = None;
         self.progress.update(|progress| {
             if progress.request_id.as_deref() == Some(self.scope.request_id.as_str()) {
                 *progress = ModelProgress::default();
@@ -235,14 +191,11 @@ impl Output {
         });
     }
     fn forget_attempt(&mut self) {
-        self.gate.restart();
         self.committed = false;
         self.retried = true;
         self.text.clear();
         self.active_part = None;
         self.text_since = None;
-        self.thinking_pending.clear();
-        self.thinking_show_at = None;
         let (turn_id, request_id) = (&self.scope.turn_id, &self.scope.request_id);
         self.progress.update(|progress| {
             if progress.request_id.as_deref() == Some(request_id.as_str()) {
@@ -265,34 +218,6 @@ impl Output {
                 ..
             }) => Some(id.clone()),
             _ => None,
-        }
-    }
-    fn show_thinking(&mut self) -> Result<bool, HostError> {
-        self.thinking_show_at = None;
-        if self.thinking_pending.is_empty() {
-            return Ok(false);
-        }
-        self.receive()?;
-        let thinking = std::mem::take(&mut self.thinking_pending);
-        let (part_id, started_at) = match &self.active_part {
-            Some(ActivePart::Thinking {
-                id, started_at_ms, ..
-            }) => (Some(id.clone()), Some(*started_at_ms)),
-            _ => (None, None),
-        };
-        self.show(|progress| {
-            progress.text_part_id = None;
-            progress.thinking_part_id = part_id;
-            progress.thinking_started_at = started_at;
-            progress.thinking.push_str(&thinking);
-        });
-        Ok(true)
-    }
-    fn receive(&self) -> Result<(), HostError> {
-        if self.gate.receive() {
-            Ok(())
-        } else {
-            Err(HostError::Cancelled(REPLACED_BY_STEER.into()))
         }
     }
     fn commit(
@@ -338,12 +263,7 @@ impl Output {
                 Some(id)
             }
         };
-        let pending = std::mem::take(&mut self.thinking_pending);
-        self.thinking_show_at = None;
         self.show(|progress| {
-            if !pending.is_empty() {
-                progress.thinking.push_str(&pending);
-            }
             progress.text_part_id = part_id;
             progress.thinking_part_id = None;
             progress.thinking_started_at = None;
@@ -405,23 +325,31 @@ impl Output {
     }
     fn thinking_delta(&mut self, thinking: String) -> Result<(), HostError> {
         self.flush_text()?;
-        self.open_thinking();
-        self.thinking_pending.push_str(&thinking);
-        if !self.thinking_pending.is_empty() {
-            self.thinking_show_at
-                .get_or_insert_with(|| Instant::now() + THINKING_SHOW_AGE);
+        if thinking.is_empty() {
+            return Ok(());
         }
+        self.open_thinking();
+        let (part_id, started_at) = match &self.active_part {
+            Some(ActivePart::Thinking {
+                id, started_at_ms, ..
+            }) => (Some(id.clone()), Some(*started_at_ms)),
+            _ => (None, None),
+        };
+        self.show(|progress| {
+            progress.text_part_id = None;
+            progress.thinking_part_id = part_id;
+            progress.thinking_started_at = started_at;
+            progress.thinking.push_str(&thinking);
+        });
         Ok(())
     }
     fn thinking(&mut self, thinking: String) -> Result<(), HostError> {
         self.flush_text()?;
-        self.show_thinking()?;
         if thinking.is_empty() {
             self.active_part = None;
             self.replace_tail(true, "");
             return Ok(());
         }
-        self.receive()?;
         let started_at_ms = self.open_thinking();
         let (first, event_id) = match &mut self.active_part {
             Some(ActivePart::Thinking { id, committed, .. }) if !*committed => {
@@ -449,7 +377,6 @@ impl Output {
     }
     fn tool_start(&mut self, call_id: String, name: String) -> Result<(), HostError> {
         self.flush_text()?;
-        self.show_thinking()?;
         self.active_part = None;
         self.commit(
             EventKind::ToolUseStart(ToolUseStartData {
@@ -479,7 +406,6 @@ impl Output {
     }
     fn tool_use(&mut self, call: ToolCall) -> Result<(), HostError> {
         self.flush_text()?;
-        self.show_thinking()?;
         self.active_part = None;
         let event = self.commit(
             EventKind::ToolUse(ToolUseData {
@@ -506,7 +432,6 @@ impl Output {
     }
     fn provider_tool(&mut self, tool: ProviderToolOutput) -> Result<(), HostError> {
         self.flush_text()?;
-        self.show_thinking()?;
         self.active_part = None;
         self.commit(
             EventKind::ProviderTool(ProviderToolData {
@@ -537,7 +462,6 @@ impl Output {
         response_output: Option<ProviderResponseOutput>,
     ) -> Result<(), HostError> {
         self.flush_text()?;
-        self.show_thinking()?;
         let text = content
             .iter()
             .filter_map(|part| match part {
@@ -633,14 +557,32 @@ pub(crate) async fn consume_output(
     cancel.cancel();
     let flushed = output.flush_text();
     *replay_safe = flushed.is_ok() && !output.committed;
-    output.thinking_pending.clear();
-    output.thinking_show_at = None;
     while stream.next().await.is_some() {}
     if !matches!(error, HostError::Cancelled(_))
         && let Err(storage) = flushed
     {
         return Err(storage);
     }
+    let error = if *replay_safe {
+        error
+    } else {
+        match error {
+            HostError::Failed {
+                message,
+                kind,
+                model,
+                presentation,
+                ..
+            } => HostError::Failed {
+                message,
+                budget: None,
+                kind,
+                model,
+                presentation,
+            },
+            other => other,
+        }
+    };
     Err(error)
 }
 
@@ -652,39 +594,18 @@ async fn parse_output(
     let mut message_id = None;
     let mut finish = None;
     let mut partial = HashMap::<String, String>::new();
-    let mut visible = false;
     let mut content_seen = false;
     let mut response_output = None;
     let mut stop_seen = false;
     loop {
         if !stop_seen && cancel.is_cancelled() {
-            if output.gate.replaced() {
-                return Err(HostError::Cancelled("Model invocation cancelled".into()));
-            }
             stop_seen = true;
         }
-        let show_at = output.thinking_show_at;
-        if show_at.is_some_and(|at| Instant::now() >= at) {
-            if output.show_thinking()? {
-                visible = true;
-            }
-            continue;
-        }
-        let until = show_at.unwrap_or_else(Instant::now);
         let next_handoff = output.handoffs.front().map(|(sequence, _)| *sequence);
         let next = tokio::select! {
             biased;
             _ = cancel.cancelled(), if !stop_seen => {
-                if output.gate.replaced() {
-                    return Err(HostError::Cancelled("Model invocation cancelled".into()));
-                }
                 stop_seen = true;
-                continue;
-            }
-            _ = tokio::time::sleep_until(until), if show_at.is_some() => {
-                if output.show_thinking()? {
-                    visible = true;
-                }
                 continue;
             }
             result = output.timeline.published(next_handoff.unwrap_or(0)),
@@ -700,24 +621,7 @@ async fn parse_output(
             chunk = stream.next() => chunk,
         };
         let Some(chunk) = next else { break };
-        let chunk = match chunk {
-            Err(HostError::Failed {
-                message,
-                budget,
-                kind,
-                model,
-                presentation,
-            }) => {
-                return Err(HostError::Failed {
-                    message,
-                    budget: if visible { None } else { budget },
-                    kind,
-                    model,
-                    presentation,
-                });
-            }
-            other => other?,
-        };
+        let chunk = chunk?;
         if let ModelChunk::Usage(usage) = chunk {
             output.commit(
                 EventKind::ModelUsage(ModelUsageData {
@@ -758,19 +662,10 @@ async fn parse_output(
         }
         match chunk {
             ModelChunk::Thinking(delta) => output.thinking_delta(delta)?,
-            ModelChunk::ThinkingEnd { thinking } => {
-                output.thinking(thinking)?;
-                visible = true;
-            }
-            ModelChunk::Text(delta) => {
-                output.receive()?;
-                visible = true;
-                output.text(delta)?;
-            }
+            ModelChunk::ThinkingEnd { thinking } => output.thinking(thinking)?,
+            ModelChunk::Text(delta) => output.text(delta)?,
             ModelChunk::TextEnd => output.end_text()?,
             ModelChunk::ToolStart { id, name } => {
-                output.receive()?;
-                visible = true;
                 if partial.contains_key(&id) || output.started.iter().any(|call| call.id == id) {
                     return Err(HostError::failed(
                         "Provider changed or reused a tool call identity",
@@ -780,8 +675,6 @@ async fn parse_output(
                 output.tool_start(id, name)?;
             }
             ModelChunk::ToolArguments { id, name, delta } => {
-                output.receive()?;
-                visible = true;
                 if partial.get(&id) != Some(&name) {
                     return Err(HostError::failed(
                         "Provider sent arguments for a tool call that is not in progress",
@@ -794,8 +687,6 @@ async fn parse_output(
                 });
             }
             ModelChunk::ToolUse(call) => {
-                output.receive()?;
-                visible = true;
                 if partial.remove(&call.id).as_ref() != Some(&call.name) {
                     return Err(HostError::failed(
                         "Provider completed a tool call that is not in progress",
@@ -803,16 +694,8 @@ async fn parse_output(
                 }
                 output.tool_use(call)?;
             }
-            ModelChunk::ProviderTool(tool) => {
-                output.receive()?;
-                visible = true;
-                output.provider_tool(tool)?;
-            }
-            ModelChunk::Source(source) => {
-                output.receive()?;
-                visible = true;
-                output.source(source)?;
-            }
+            ModelChunk::ProviderTool(tool) => output.provider_tool(tool)?,
+            ModelChunk::Source(source) => output.source(source)?,
             ModelChunk::ProviderResponse(record) => {
                 if response_output.replace(record).is_some() {
                     return Err(HostError::failed(
@@ -821,7 +704,6 @@ async fn parse_output(
                 }
             }
             ModelChunk::Content(content) => {
-                output.receive()?;
                 output.content(content, response_output.take())?;
                 content_seen = true;
             }
@@ -982,9 +864,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_final_flush_is_not_replayable() {
-        let gate = Arc::new(OutputGate::default());
         let progress = Arc::new(StateCell::new(ModelProgress::default()));
-        let mut output = Output::new(timeline("missing").await, gate, progress, scope());
+        let mut output = Output::new(timeline("missing").await, progress, scope());
         let chunks: Vec<std::result::Result<ModelChunk, HostError>> = vec![
             Ok(ModelChunk::MessageStart {
                 message_id: "m".into(),
@@ -1014,20 +895,12 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_private_thinking_delta_leaves_the_request_replaceable() {
-        let gate = Arc::new(OutputGate::default());
+    #[tokio::test]
+    async fn thinking_deltas_stream_directly_and_commit_once_at_block_end() {
         let progress = Arc::new(StateCell::new(ModelProgress::default()));
-        let mut output = Output::new(
-            timeline("main").await,
-            gate.clone(),
-            progress.clone(),
-            scope(),
-        );
-        let replaceable = gate.clone();
+        let mut output = Output::new(timeline("main").await, progress.clone(), scope());
         let read = progress.clone();
         let stream: ModelStream = Box::pin(stream::unfold(0u8, move |step| {
-            let replaceable = replaceable.clone();
             let read = read.clone();
             async move {
                 match step {
@@ -1037,109 +910,31 @@ mod tests {
                         }),
                         1,
                     )),
-                    1 => Some((Ok(ModelChunk::Thinking("private".into())), 2)),
+                    1 => Some((Ok(ModelChunk::Thinking("first".into())), 2)),
                     2 => {
-                        assert!(
-                            read.get().thinking.is_empty(),
-                            "nothing was shown before the interval elapsed"
-                        );
-                        assert!(
-                            replaceable.replace(),
-                            "a request whose thinking was never shown is still replaceable"
-                        );
-                        Some((
-                            Ok(ModelChunk::ThinkingEnd {
-                                thinking: "private".into(),
-                            }),
-                            3,
-                        ))
-                    }
-                    3 => Some((
-                        Ok(ModelChunk::MessageStop {
-                            message_id: "m".into(),
-                            reason: ModelStopReason::EndTurn,
-                        }),
-                        4,
-                    )),
-                    _ => None,
-                }
-            }
-        }));
-        let mut replay_safe = true;
-        let result = consume_output(
-            stream,
-            &mut output,
-            CancellationToken::new(),
-            &mut replay_safe,
-        )
-        .await;
-        assert!(
-            matches!(&result, Err(HostError::Cancelled(reason)) if reason == REPLACED_BY_STEER),
-            "the replacement ends the attempt before its thinking is shown: {result:?}"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_cancelled_request_ends_before_a_ready_item() {
-        for attempt in 0..32 {
-            let gate = Arc::new(OutputGate::default());
-            let progress = Arc::new(StateCell::new(ModelProgress::default()));
-            let mut output = Output::new(timeline("main").await, gate.clone(), progress, scope());
-            gate.replace();
-            let cancel = CancellationToken::new();
-            cancel.cancel();
-            let chunks: Vec<std::result::Result<ModelChunk, HostError>> = vec![Err(cut())];
-            let stream: ModelStream = Box::pin(stream::iter(chunks));
-            let mut replay_safe = true;
-            let result = consume_output(stream, &mut output, cancel, &mut replay_safe).await;
-            assert!(
-                matches!(result, Err(HostError::Cancelled(_))),
-                "attempt {attempt}: cancellation wins over a ready item: {result:?}"
-            );
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_continuous_thinking_stream_shows_within_the_interval() {
-        let gate = Arc::new(OutputGate::default());
-        let progress = Arc::new(StateCell::new(ModelProgress::default()));
-        let mut output = Output::new(timeline("main").await, gate, progress.clone(), scope());
-        let read = progress.clone();
-        let stream: ModelStream = Box::pin(stream::unfold(0u8, move |step| {
-            let read = read.clone();
-            async move {
-                match step {
-                    0 => Some((
-                        Ok(ModelChunk::MessageStart {
-                            message_id: "m".into(),
-                        }),
-                        1,
-                    )),
-                    1..=3 => {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        Some((Ok(ModelChunk::Thinking("abc".into())), step + 1))
-                    }
-                    4 => {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
                         assert_eq!(
                             read.get().thinking,
-                            "abcabcabc",
-                            "the interval shows the buffered thinking while deltas keep arriving"
+                            "first",
+                            "the first thinking delta updates progress directly without buffering"
                         );
-                        Some((Ok(ModelChunk::Thinking("d".into())), 5))
+                        assert!(read.get().thinking_part_id.is_some());
+                        Some((Ok(ModelChunk::Thinking(" second".into())), 3))
                     }
-                    5 => Some((
-                        Ok(ModelChunk::ThinkingEnd {
-                            thinking: "abcabcd".into(),
-                        }),
-                        6,
-                    )),
-                    6 => Some((
+                    3 => {
+                        assert_eq!(read.get().thinking, "first second");
+                        Some((
+                            Ok(ModelChunk::ThinkingEnd {
+                                thinking: "first second".into(),
+                            }),
+                            4,
+                        ))
+                    }
+                    4 => Some((
                         Ok(ModelChunk::MessageStop {
                             message_id: "m".into(),
                             reason: ModelStopReason::EndTurn,
                         }),
-                        7,
+                        5,
                     )),
                     _ => None,
                 }
@@ -1154,53 +949,77 @@ mod tests {
         )
         .await;
         assert!(result.is_ok(), "the attempt completes: {result:?}");
-        assert_eq!(output.committed_thinking, "abcabcd");
+        assert_eq!(output.committed_thinking, "first second");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn an_expired_thinking_deadline_shows_before_a_ready_item() {
-        for attempt in 0..32 {
-            let gate = Arc::new(OutputGate::default());
-            let progress = Arc::new(StateCell::new(ModelProgress::default()));
-            let mut output = Output::new(timeline("main").await, gate, progress.clone(), scope());
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            let stream: ModelStream = Box::pin(stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|chunk| (chunk, rx))
-            }));
-            tx.send(Ok(ModelChunk::MessageStart {
-                message_id: "m".into(),
-            }))
-            .unwrap();
-            tx.send(Ok(ModelChunk::Thinking("first".into()))).unwrap();
-            let mut replay_safe = true;
-            let run = consume_output(
-                stream,
-                &mut output,
-                CancellationToken::new(),
-                &mut replay_safe,
-            );
-            tokio::pin!(run);
-            let first =
-                std::future::poll_fn(|cx| std::task::Poll::Ready(run.as_mut().poll(cx))).await;
-            assert!(
-                first.is_pending(),
-                "attempt {attempt}: the read loop waits for the interval"
-            );
-            tokio::time::advance(THINKING_SHOW_AGE + Duration::from_millis(1)).await;
-            tx.send(Ok(ModelChunk::Thinking("second".into()))).unwrap();
-            let second =
-                std::future::poll_fn(|cx| std::task::Poll::Ready(run.as_mut().poll(cx))).await;
-            assert!(
-                second.is_pending(),
-                "attempt {attempt}: the read loop waits for the next item"
-            );
-            assert_eq!(
-                progress.get().thinking,
-                "first",
-                "attempt {attempt}: the expired interval shows its thought before a ready item joins it"
-            );
-            drop(tx);
-            let _ = run.await;
-        }
+    #[tokio::test]
+    async fn budget_facts_follow_durable_commit_not_ephemeral_thinking_progress() {
+        let budget = ProviderOutputBudgetFacts {
+            input_tokens: 32_768.0,
+            context_window: 32_768.0,
+            requested_max_tokens: 4_096.0,
+            allowed_max_tokens: -1.0,
+            ratio: 0.9,
+        };
+        let budget_error = |facts: ProviderOutputBudgetFacts| HostError::Failed {
+            message: "budget".into(),
+            budget: Some(facts),
+            kind: HostErrorKind::Other,
+            model: None,
+            presentation: None,
+        };
+
+        let progress = Arc::new(StateCell::new(ModelProgress::default()));
+        let mut output = Output::new(timeline("main").await, progress.clone(), scope());
+        let stream: ModelStream = Box::pin(stream::iter(vec![
+            Ok(ModelChunk::MessageStart {
+                message_id: "m1".into(),
+            }),
+            Ok(ModelChunk::Thinking("uncommitted thought".into())),
+            Err(budget_error(budget.clone())),
+        ]));
+        let mut replay_safe = false;
+        let result = consume_output(
+            stream,
+            &mut output,
+            CancellationToken::new(),
+            &mut replay_safe,
+        )
+        .await;
+        assert!(replay_safe);
+        assert_eq!(progress.get().thinking, "uncommitted thought");
+        assert!(
+            matches!(
+                result,
+                Err(HostError::Failed {
+                    budget: Some(_),
+                    ..
+                })
+            ),
+            "uncommitted thinking progress must not drop budget facts: {result:?}"
+        );
+
+        let progress = Arc::new(StateCell::new(ModelProgress::default()));
+        let mut output = Output::new(timeline("main").await, progress, scope());
+        let stream: ModelStream = Box::pin(stream::iter(vec![
+            Ok(ModelChunk::MessageStart {
+                message_id: "m2".into(),
+            }),
+            Ok(ModelChunk::Text("committed on flush".into())),
+            Err(budget_error(budget)),
+        ]));
+        let mut replay_safe = true;
+        let result = consume_output(
+            stream,
+            &mut output,
+            CancellationToken::new(),
+            &mut replay_safe,
+        )
+        .await;
+        assert!(!replay_safe);
+        assert!(
+            matches!(result, Err(HostError::Failed { budget: None, .. })),
+            "committed text must clear budget facts: {result:?}"
+        );
     }
 }

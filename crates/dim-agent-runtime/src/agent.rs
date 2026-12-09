@@ -307,9 +307,9 @@ impl Agent {
                 vec![(&session.0.view, &loaded.required[..], &loaded.awaited, None)];
             for branch in &branches {
                 scopes.push((
-                    branch.0.scope_view(),
-                    branch.0.required_rows(),
-                    branch.0.awaited(),
+                    branch.scope_view(),
+                    branch.required_rows(),
+                    branch.awaited(),
                     Some(branch.id()),
                 ));
             }
@@ -411,7 +411,7 @@ pub struct Session(Arc<SessionInner>);
 
 pub struct SessionPause {
     session: Session,
-    branches: Vec<Branch>,
+    branches: Vec<Arc<BranchRuntime>>,
 }
 
 impl Drop for SessionPause {
@@ -420,7 +420,7 @@ impl Drop for SessionPause {
             return;
         }
         for branch in &self.branches {
-            branch.0.timeline().thaw();
+            branch.timeline().thaw();
         }
         self.session.0.owner.lifecycle.resume_holds();
     }
@@ -478,7 +478,7 @@ impl Session {
     pub fn created_at(&self) -> u64 {
         self.0.created_at
     }
-    fn published(&self, id: &str) -> Result<Branch> {
+    fn published(&self, id: &str) -> Result<Arc<BranchRuntime>> {
         #[cfg(feature = "testing")]
         crate::testing::lifecycle(self.id(), id);
         self.0.tree.published(id)
@@ -538,7 +538,7 @@ impl Session {
                 self.0
                     .tree
                     .published(&id)
-                    .map_or(true, |branch| branch.0.is_running())
+                    .map_or(true, |branch| branch.is_running())
             })
             .then_some(InUse::Running)
     }
@@ -566,11 +566,11 @@ impl Session {
             .map(|id| self.0.tree.published(id).ok())
             .collect::<Option<Vec<_>>>()?
             .into_iter()
-            .filter(|branch| !branch.0.is_closed())
+            .filter(|branch| !branch.is_closed())
             .collect::<Vec<_>>();
         let tails = handles
             .iter()
-            .map(|branch| branch.0.lock_idle())
+            .map(|branch| branch.lock_idle())
             .collect::<Option<Vec<_>>>()?;
         if !lifecycle.refuse_holds() {
             return None;
@@ -599,14 +599,14 @@ impl Session {
             if let Some(error) = this.0.owner.activity.faults().failure() {
                 for id in this.0.tree.published_ids() {
                     if let Ok(branch) = this.0.tree.published(&id) {
-                        branch.0.mark_failure(&error);
+                        branch.mark_failure(&error);
                     }
                 }
             }
             if unloading {
                 for id in this.0.tree.published_ids() {
                     if let Ok(branch) = this.0.tree.published(&id)
-                        && let Err(error) = branch.0.unload().await
+                        && let Err(error) = branch.unload().await
                     {
                         errors.push(error);
                     }

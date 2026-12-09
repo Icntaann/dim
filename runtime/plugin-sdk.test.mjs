@@ -63,12 +63,20 @@ test('packed plugin service types compile the fixtures and enforce the public ca
   writeFileSync(routed, readFileSync(path.join(root, 'runtime/fixtures/branch-calls.ts'), 'utf8')
     .replaceAll("'../../npm/branch-services.js'", "'dimcode/branch-services.js'")
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
+  const uiResourcesFixture = path.join(directory, 'ui-resources.mts');
+  writeFileSync(uiResourcesFixture, readFileSync(path.join(root, 'runtime/fixtures/ui-resources.ts'), 'utf8')
+    .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'")
+    .replaceAll("'../../npm/branch-services.js'", "'dimcode/branch-services.js'")
+    .replace("'./part-row.ts'", "'./part-row.mjs'"));
+  const uiExtensionsFixture = path.join(directory, 'ui-extensions.mts');
+  writeFileSync(uiExtensionsFixture, readFileSync(path.join(root, 'runtime/fixtures/ui-extensions.ts'), 'utf8')
+    .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
 import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, CallChannelErrorThrown, Connection, SessionPresencesReply, ListenAddresses, BoundAddresses, ListenAddressesErrorThrown, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
 import type { ModalityTasks, ModalityTargets, DimAccount } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
-import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange, Prompt, PromptConfigure, PromptConfigureErrorThrown, ConfigureOutcome, ConfigureUpdate, ContextPreparation, ContextUsage, ContextUsageErrorThrown } from 'dimcode/plugin';
+import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange, Prompt, PromptConfigure, PromptConfigureErrorThrown, ConfigureOutcome, ConfigureUpdate, ContextPreparation, ContextUsage, ContextUsageErrorThrown, CodeModeLine, RunProgram, CodeModeErrorThrown, CodeModeSlots, CodeModeSlotsErrorThrown } from 'dimcode/plugin';
 import type { AccountErrorThrown, SessionScope } from 'dimcode/branch-services.js';
 declare const sources: PromptSources;
 declare const language: SessionLanguage;
@@ -94,6 +102,28 @@ const usageRead: Promise<ContextUsage> = contextPrep.usage();
 const routedUsage: Promise<ContextUsage> = sessionScope.lineCall({ lineId: 'main', service: 'contextPreparation', method: 'usage', args: [] });
 declare const configureErr: PromptConfigureErrorThrown;
 declare const usageErr: ContextUsageErrorThrown;
+declare const codeModeLine: CodeModeLine;
+declare const codeModeErr: CodeModeErrorThrown;
+const codeModeReq: RunProgram = { outerCallId: 'c1', code: 'return 1;', context: { turnId: 't1', requestId: 'r1', branchId: 'main' } };
+const codeModeDirect: Promise<import('dimcode/plugin').ToolResult> = codeModeLine.run(codeModeReq);
+const codeModeRouted: Promise<import('dimcode/plugin').ToolResult> = sessionScope.lineCall({ lineId: 'main', service: 'codeModeLine', method: 'run', args: [codeModeReq] });
+const codeModeErrCode: 'invalid_input' | 'closed' | 'cancelled' | 'runtime' = codeModeErr.code;
+declare const codeModeSlots: CodeModeSlots;
+declare const codeModeSlotsErr: CodeModeSlotsErrorThrown;
+const slotCancel = () => new Promise<void>(() => {});
+const slotValue: { ok: number } = await codeModeSlots.run(async () => ({ ok: 1 }), slotCancel);
+const slotVoid: null = await codeModeSlots.run(async () => {}, slotCancel);
+const slotSync: number = await codeModeSlots.run(() => 42, slotCancel);
+const slotSyncVoid: null = await codeModeSlots.run(() => {}, slotCancel);
+const slotErrCode: 'closed' | 'cancelled' | 'work_failed' = codeModeSlotsErr.code;
+const slotServiceFromMap: CodeModeSlots = (undefined as unknown as Services).codeModeSlots;
+// @ts-expect-error codeModeSlots.run requires a cancellation callback.
+void codeModeSlots.run(async () => 1);
+// @ts-expect-error codeModeSlots.run work returns BridgeJsonValue or void, not a Date.
+void codeModeSlots.run(async () => new Date(), slotCancel);
+// @ts-expect-error codeModeSlots.run sync work returns BridgeJsonValue or void, not a Date.
+void codeModeSlots.run(() => new Date(), slotCancel);
+void [codeModeDirect, codeModeRouted, codeModeErrCode, slotValue, slotVoid, slotSync, slotSyncVoid, slotErrCode, slotServiceFromMap];
 const configureErrCode: 'invalid_input' | 'source_failed' | 'closed' | 'reloading' | 'cancelled' | 'commit' = configureErr.code;
 const usageErrCode: 'not_configured' | 'not_ready' | 'model' | 'read' | 'closed' | 'reloading' = usageErr.code;
 // @ts-expect-error prompt.adoptSources was replaced by prompt.configure.
@@ -637,11 +667,53 @@ const lossyCut: number = cutoff;
 import type { PanelError, PanelModule, PanelServices, TimelinePage } from 'dimcode/ui';
 const isClosedBinding = (error: PanelError): boolean => error.name === 'PanelError' && error.code === 'binding_closed';
 void isClosedBinding;
-import type { UiResources, PublishFile, ResourceRef } from 'dimcode/plugin';
+import type {
+  UiResources, PublishFile, ResourceRef, ResourceStat, ResourcePage, ResourceErrorThrown,
+  UiExtensions, RegisterRequest, Directory, UiExtensionsErrorThrown,
+} from 'dimcode/plugin';
+import type { SessionScope } from 'dimcode/branch-services.js';
 declare const resources: UiResources;
+declare const extensions: UiExtensions;
+declare const scope: SessionScope;
 const input: PublishFile = { path: '/workspace/report.txt', mediaType: 'text/plain' };
 const reference: ResourceRef = await resources.publishFile(input);
+const stat: ResourceStat = await resources.stat({ id: reference.id });
+const page: ResourcePage = await resources.read({ id: reference.id, offset: 0, limit: 64 });
+const routedStat: ResourceStat = await scope.call({ service: 'uiResources', method: 'stat', args: [{ id: reference.id }] });
+const routedPage: ResourcePage = await scope.call({ service: 'uiResources', method: 'read', args: [{ id: reference.id, offset: 0, limit: 64 }] });
 await resources.withdraw(reference);
+// @ts-expect-error publishFile is bound to the caller lifecycle and not routable.
+void scope.call({ service: 'uiResources', method: 'publishFile', args: [input] });
+// @ts-expect-error withdraw is bound to the caller lifecycle and not routable.
+void scope.call({ service: 'uiResources', method: 'withdraw', args: [reference] });
+declare const resourceErr: ResourceErrorThrown;
+const resourceCode: 'invalid_params' | 'resource_gone' | 'resource_unavailable' | 'resource_closed' = resourceErr.code;
+const registerReq: RegisterRequest = {
+  plugin: 'preview',
+  name: 'Preview',
+  package: {
+    kind: 'supported',
+    root: '/workspace/preview/ui',
+    panels: [{
+      id: 'viewer',
+      title: { default: 'Preview' },
+      entry: 'panel.js',
+      placement: 'session-panel',
+      requires: ['resources'],
+      methods: [],
+    }],
+  },
+};
+await extensions.register(registerReq);
+const pluginsReply: string[] = await extensions.plugins();
+const directory: Directory = await extensions.directory();
+const refusal: string | null = await extensions.refusal({ plugin: 'preview' });
+const extStat: ResourceStat = await extensions.stat({ generation: 'gen', path: 'panel.js' });
+const extPage: ResourcePage = await extensions.read({ generation: 'gen', path: 'panel.js', offset: 0, limit: 64 });
+await extensions.withdraw({ plugin: 'preview' });
+declare const extErr: UiExtensionsErrorThrown;
+const extCode: 'invalid_params' | 'closed' | 'unsupported_version' | 'rejected' | 'resource_gone' | 'resource_unavailable' = extErr.code;
+void [stat, page, routedStat, routedPage, resourceCode, pluginsReply, directory, refusal, extStat, extPage, extCode];
 const panel: PanelModule<Required<PanelServices>> = {
   mount(root, context) {
     const link = document.createElement('a');
@@ -664,7 +736,7 @@ void panel;
   assert.equal(declarations.status, 0, declarations.stdout + declarations.stderr);
   const checked = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
-    sdkContract, extensionEvents, ...promptFixtures, waitToolHostFixture, collaborationDestinationFixture, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, dimAccountFixture, uiFixture], { encoding: 'utf8' });
+    sdkContract, extensionEvents, ...promptFixtures, waitToolHostFixture, collaborationDestinationFixture, routed, uiResourcesFixture, uiExtensionsFixture, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, dimAccountFixture, uiFixture], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr);
 });
 

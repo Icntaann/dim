@@ -87,6 +87,14 @@
     { "old": "ForeignCallChannel", "new": "CallChannel" },
     { "old": "ListenAddresses::unix_path", "new": "ListenAddresses::read" },
     { "old": "ListenAddresses::pipe_name", "new": "ListenAddresses::read" },
-    { "old": "ListenAddresses::websocket_address", "new": "ListenAddresses::read" }
+    { "old": "ListenAddresses::websocket_address", "new": "ListenAddresses::read" },
+    { "old": "CodeModeRuns", "new": "codeModeLine.run" },
+    { "old": "codeModeRuns", "new": "codeModeLine" },
+    { "old": "CodeModeRunner", "new": "CodeModeLine" },
+    { "old": "CodeModeRunKey", "new": "SessionScope::line_call" },
+    { "old": "NestedToolHost", "new": "ToolExecutor" },
+    { "old": "ToolExecutorHost", "new": "ToolExecutor" },
+    { "old": "UiExtensions::subscribe", "new": "uiExtensions/changed" },
+    { "old": "UiExtensions::plugin_refusal", "new": "UiExtensions::refusal" }
   ]
 }

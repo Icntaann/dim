@@ -176,6 +176,8 @@ impl ModelDriver for GateModel {
             } else {
                 vec![
                     start("message"),
+                    Ok(ModelChunk::Text("done".into())),
+                    Ok(ModelChunk::TextEnd),
                     text(vec![text_part("done")]),
                     stop("message"),
                 ]
@@ -610,7 +612,7 @@ async fn a_steer_sets_the_switch_for_the_next_request_of_its_turn() {
         .unwrap();
     let permit = entered.acquire().await.unwrap();
     permit.forget();
-    session
+    let steer = session
         .input(
             InputMessageData {
                 web_search: Some(false),
@@ -620,12 +622,13 @@ async fn a_steer_sets_the_switch_for_the_next_request_of_its_turn() {
         )
         .await
         .unwrap();
+    wait_input_applied(&session, &steer.id).await;
     release.add_permits(1);
     session.idle("main").await.unwrap();
 
     {
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2, "the steer replaces the held request");
+        assert_eq!(requests.len(), 2, "the steer drives the next request");
         assert_eq!(
             requests[0].metadata.as_ref().unwrap().web_search,
             Some(true)
@@ -705,6 +708,22 @@ async fn held_turn(web_search: Option<bool>) -> HeldTurn {
     }
 }
 
+async fn wait_input_applied(session: &dim_agent_runtime::Session, input_id: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let events = chain_events(session, "main", ..).await.unwrap();
+            if events.iter().any(|event| {
+                matches!(&event.kind, dim_agent_types::EventKind::InputApplied(data) if data.input_id == input_id)
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the steer input is applied before releasing the held model call");
+}
+
 async fn assert_steered(
     held: &mut HeldTurn,
     queue_web_search: bool,
@@ -759,10 +778,11 @@ async fn assert_steered(
     };
     assert_eq!(serde_json::to_value(data).unwrap(), expected);
     assert_eq!(data.web_search, expected_web_search);
+    wait_input_applied(&held.session, &adopted).await;
     held.release.add_permits(1);
     held.session.idle("main").await.unwrap();
     let requests = held.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2, "the steer replaces the held request");
+    assert_eq!(requests.len(), 2, "the steer drives the next request");
     assert_eq!(
         requests[1].metadata.as_ref().unwrap().web_search,
         expected_request

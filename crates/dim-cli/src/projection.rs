@@ -40,6 +40,8 @@ struct RowScan {
 struct OpenThought {
     index: usize,
     written: String,
+    live: String,
+    live_chars: u64,
     excerpt: thinking::Excerpt,
     started_at: Option<u64>,
     part_id: Option<String>,
@@ -528,6 +530,8 @@ impl Projection {
                     thought.part_id = Some(event.id.clone());
                 }
                 thought.written.push_str(&data.delta);
+                thought.live.clear();
+                thought.live_chars = 0;
                 thought.excerpt.push(&data.delta);
                 let excerpt = thought.excerpt.text();
                 let text = thought.written.clone();
@@ -2395,9 +2399,16 @@ impl Projection {
         let Some(request_id) = &progress.request_id else {
             return;
         };
+        let has_delta =
+            progress.thinking_delta.is_some() && progress.thinking_base_length.is_some();
+        let thinking_non_empty = !progress.thinking.is_empty()
+            || progress
+                .thinking_delta
+                .as_deref()
+                .is_some_and(|delta| !delta.is_empty());
         if self.thinking_rows.get(request_id).is_some_and(|thought| {
             thought.written.is_empty()
-                && (progress.thinking.is_empty() && progress.thinking_offset == 0
+                && (progress.thinking.is_empty() && !has_delta && progress.thinking_offset == 0
                     || progress.thinking_part_id.is_some()
                         && progress.thinking_part_id != thought.part_id)
         }) {
@@ -2406,43 +2417,76 @@ impl Projection {
                 self.showed.remove(request_id);
             }
         }
-        if !progress.thinking.is_empty() && self.showed.insert(request_id.clone()) {
+        if thinking_non_empty && self.showed.insert(request_id.clone()) {
             self.showed_thinking.insert(request_id.clone());
         }
         if !progress.text.is_empty() {
             self.showed.insert(request_id.clone());
             self.showed_thinking.remove(request_id);
         }
-        if progress.thinking.is_empty() {
+        if !thinking_non_empty {
             return;
         }
-        let index = self.open_thinking(request_id);
-        if progress.thinking_part_id.is_some() {
-            self.thinking_rows
-                .get_mut(request_id)
-                .expect("opened above")
-                .part_id = progress.thinking_part_id.clone();
-        }
-        if let Some(started_at) = progress.thinking_started_at {
-            self.thinking_rows
-                .get_mut(request_id)
-                .expect("opened above")
-                .started_at
-                .get_or_insert(started_at);
-        }
-        let thought = &self.thinking_rows[request_id];
-        if self
+        let committed_chars = self
             .thinking_characters
             .get(request_id)
             .copied()
-            .unwrap_or(0)
-            != progress.thinking_offset
-        {
+            .unwrap_or(0);
+        if committed_chars != progress.thinking_offset {
             return;
         }
-        let text = format!("{}{}", thought.written, progress.thinking);
+        if let Some(base_len) = progress.thinking_base_length
+            && progress.thinking_delta.is_some()
+        {
+            let existing_chars = self
+                .thinking_rows
+                .get(request_id)
+                .map_or(0, |thought| thought.live_chars);
+            let current_end = progress.thinking_offset.saturating_add(existing_chars);
+            if base_len < progress.thinking_offset || base_len > current_end {
+                return;
+            }
+        }
+        let index = self.open_thinking(request_id);
+        let thought = self
+            .thinking_rows
+            .get_mut(request_id)
+            .expect("opened above");
+        if progress.thinking_part_id.is_some() {
+            thought.part_id = progress.thinking_part_id.clone();
+        }
+        if let Some(started_at) = progress.thinking_started_at {
+            thought.started_at.get_or_insert(started_at);
+        }
+        match (
+            progress.thinking_delta.as_deref(),
+            progress.thinking_base_length,
+        ) {
+            (Some(delta), Some(base_len)) => {
+                let current_end = progress.thinking_offset.saturating_add(thought.live_chars);
+                if base_len == current_end {
+                    thought.live.push_str(delta);
+                    thought.live_chars += delta.chars().count() as u64;
+                } else {
+                    let keep_chars = (base_len - progress.thinking_offset) as usize;
+                    let cut = thought
+                        .live
+                        .char_indices()
+                        .nth(keep_chars)
+                        .map_or(thought.live.len(), |(idx, _)| idx);
+                    thought.live.truncate(cut);
+                    thought.live.push_str(delta);
+                    thought.live_chars = (keep_chars as u64) + delta.chars().count() as u64;
+                }
+            }
+            _ => {
+                thought.live.clone_from(&progress.thinking);
+                thought.live_chars = progress.thinking.chars().count() as u64;
+            }
+        }
+        let text = format!("{}{}", thought.written, thought.live);
         let mut excerpt = thought.excerpt.clone();
-        excerpt.push(&progress.thinking);
+        excerpt.push(&thought.live);
         let row = self.row(index);
         write_text(row, text);
         row.display = Some(excerpt.text());
@@ -2464,6 +2508,8 @@ impl Projection {
             OpenThought {
                 index,
                 written: String::new(),
+                live: String::new(),
+                live_chars: 0,
                 excerpt: thinking::Excerpt::default(),
                 started_at: None,
                 part_id: None,
@@ -3163,6 +3209,55 @@ mod tests {
             "text": "", "textOffset": 0, "thinking": "", "thinkingOffset": 0,
         }))
         .unwrap()
+    }
+
+    fn delta_progress(
+        delta: &str,
+        base_length: u64,
+        offset: u64,
+        part_id: &str,
+        started_at: u64,
+    ) -> Progress {
+        serde_json::from_value(serde_json::json!({
+            "sessionId": "s", "branchId": "main", "requestId": "r1",
+            "text": "", "textOffset": 0,
+            "thinking": "", "thinkingOffset": offset,
+            "thinkingDelta": delta, "thinkingBaseLength": base_length,
+            "thinkingPartId": part_id,
+            "thinkingStartedAt": started_at,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn reasoning_reconstructs_incremental_thinking_deltas_and_recovers_on_snapshot() {
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[
+                serde_json::json!({
+                    "id": "in-1", "sequence": 1, "create_at": 1000,
+                    "type": "input", "name": "message", "data": {}
+                }),
+                model_start(2),
+            ],
+        );
+        projection.progress(&part_progress("思考🚀：", "p1", 1000));
+        projection.progress(&delta_progress("第一步", 4, 0, "p1", 1000));
+        projection.progress(&delta_progress("", 7, 0, "p1", 1000));
+        projection.progress(&delta_progress("、第二步", 7, 0, "p1", 1000));
+        let rows = projection.snapshot().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "思考🚀：第一步、第二步");
+        assert!(rows[0].streaming);
+
+        projection.progress(&part_progress("第二段", "p2", 2000));
+        let rows = projection.snapshot().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "第二段");
+
+        projection.progress(&empty_progress());
+        assert!(projection.snapshot().rows.is_empty());
     }
 
     #[test]

@@ -2378,11 +2378,11 @@ async fn transient_retries_are_bounded_and_stop_after_irreversible_output() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn waiting_to_retry_obeys_stop_steer_and_provider_reload() {
+async fn waiting_to_retry_obeys_stop_and_provider_reload() {
     tokio::time::timeout(FLOW_GUARD, async {
         for (mode, action) in [14, 22]
             .into_iter()
-            .flat_map(|mode| ["stop", "steer", "reload"].map(|action| (mode, action)))
+            .flat_map(|mode| ["stop", "reload"].map(|action| (mode, action)))
         {
             let probe = RecoveryProbe {
                 mode,
@@ -2423,20 +2423,9 @@ async fn waiting_to_retry_obeys_stop_steer_and_provider_reload() {
             }
             tokio::task::yield_now().await;
 
-            let mut steered = None;
             match action {
                 "stop" => {
                     session.stop("main", "user stopped".into()).await.unwrap();
-                }
-                "steer" => {
-                    steered = Some(
-                        session
-                            .submit("replacement".into(), InputMode::Steer, "main")
-                            .await
-                            .unwrap()
-                            .id
-                            .clone(),
-                    );
                 }
                 "reload" => agent.loader().restart("test.recovery.hosts").await.unwrap(),
                 _ => unreachable!(),
@@ -2473,25 +2462,6 @@ async fn waiting_to_retry_obeys_stop_steer_and_provider_reload() {
                             outcome: TurnOutcome::Cancelled { reason },
                             ..
                         }) if reason == "user stopped"
-                    ));
-                }
-                "steer" => {
-                    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
-                    assert!(events.iter().any(|event| matches!(
-                        &event.kind,
-                        EventKind::InputConsumed(data) if Some(&data.input_id) == steered.as_ref()
-                    )));
-                    assert!(matches!(
-                        &events
-                            .iter()
-                            .rev()
-                            .find(|event| matches!(event.kind, EventKind::TurnEnd(_)))
-                            .unwrap()
-                            .kind,
-                        EventKind::TurnEnd(TurnEndData {
-                            outcome: TurnOutcome::Completed { .. },
-                            ..
-                        })
                     ));
                 }
                 "reload" => {
