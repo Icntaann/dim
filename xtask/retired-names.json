@@ -93,6 +93,8 @@
     { "old": "CodeModeRunner", "new": "CodeModeLine" },
     { "old": "CodeModeRunKey", "new": "SessionScope::line_call" },
     { "old": "NestedToolHost", "new": "ToolExecutor" },
-    { "old": "ToolExecutorHost", "new": "ToolExecutor" }
+    { "old": "ToolExecutorHost", "new": "ToolExecutor" },
+    { "old": "UiExtensions::subscribe", "new": "uiExtensions/changed" },
+    { "old": "UiExtensions::plugin_refusal", "new": "UiExtensions::refusal" }
   ]
 }

@@ -19,21 +19,35 @@ use tokio_util::{
     task::{TaskTracker, task_tracker::TaskTrackerToken},
 };
 
-#[derive(Debug, Serialize, thiserror::Error)]
-#[error("{message}")]
-pub struct ResourceError {
-    pub code: String,
-    pub message: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ResourceError {
+    #[error("{message}")]
+    InvalidParams { message: String },
+    #[error("{message}")]
+    ResourceGone { message: String },
+    #[error("{message}")]
+    ResourceUnavailable { message: String },
+    #[error("{message}")]
+    ResourceClosed { message: String },
 }
 impl ResourceError {
-    fn service(code: &str, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidParams { .. } => "invalid_params",
+            Self::ResourceGone { .. } => "resource_gone",
+            Self::ResourceUnavailable { .. } => "resource_unavailable",
+            Self::ResourceClosed { .. } => "resource_closed",
+        }
+    }
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+        Self::InvalidParams {
             message: message.into(),
         }
     }
-    pub(crate) fn invalid(message: &str) -> Self {
-        Self::service("invalid_params", message)
+    pub(crate) fn wire(self) -> RpcError {
+        let code = self.code();
+        RpcError::service(code, self.to_string())
     }
 }
 
@@ -67,23 +81,22 @@ impl Reads {
     }
 }
 
-pub(crate) struct Read {
+pub(super) struct Read {
     pub files: Arc<FileStorage>,
     pub path: String,
     pub total: u64,
     pub stop: CancellationToken,
-    pub token: TaskTrackerToken,
+    pub _token: TaskTrackerToken,
     pub media_type: String,
     pub attachment: bool,
-    pub etag: Option<String>,
 }
 
-pub(crate) const DEFAULT_PAGE_BYTES: usize = 1024 * 1024;
-pub(crate) const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_PAGE_BYTES: usize = 1024 * 1024;
+const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Page {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResourcePage {
     pub offset: u64,
     pub bytes: usize,
     pub total: u64,
@@ -91,12 +104,12 @@ pub(crate) struct Page {
     pub data: String,
 }
 
-pub(crate) async fn read_page(
+pub(super) async fn read_page(
     read: Read,
     offset: Option<u64>,
     limit: Option<usize>,
     cancel: CancellationToken,
-) -> Result<Page, ResourceError> {
+) -> Result<ResourcePage, ResourceError> {
     let limit = limit.unwrap_or(DEFAULT_PAGE_BYTES).min(MAX_PAGE_BYTES);
     if limit == 0 {
         return Err(ResourceError::invalid("limit must be positive"));
@@ -132,7 +145,7 @@ pub(crate) async fn read_page(
         }
         data.extend_from_slice(&chunk);
     }
-    Ok(Page {
+    Ok(ResourcePage {
         offset,
         bytes: data.len(),
         total,
@@ -141,22 +154,40 @@ pub(crate) async fn read_page(
     })
 }
 
-fn page_error(error: FileError) -> ResourceError {
+pub(super) fn page_error(error: FileError) -> ResourceError {
     match error {
         FileError::Cancelled { .. } | FileError::Closed { .. } => gone(),
         other => file_error(other),
     }
 }
 
-impl ResourceError {
-    pub(crate) fn wire(self) -> RpcError {
-        RpcError::service(&self.code, self.message)
-    }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResourceRequest {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceStat {
+    pub total: u64,
+    pub media_type: String,
+    pub attachment: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResourcePageRequest {
+    pub id: String,
+    #[serde(default)]
+    pub offset: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ResourcePageRequest {
+struct ResourceWireRequest {
     #[serde(rename = "sessionId")]
     _session_id: String,
     id: String,
@@ -283,7 +314,9 @@ impl UiResources {
                 resources.lock().unwrap().remove(&key);
                 Ok(())
             })
-            .map_err(|error| ResourceError::service("resource_closed", error.to_string()))?;
+            .map_err(|error| ResourceError::ResourceClosed {
+                message: error.to_string(),
+            })?;
         entries.insert(
             id.clone(),
             Registration {
@@ -324,9 +357,36 @@ impl UiResources {
         }
         Ok(())
     }
+
+    pub fn stat(&self, request: ResourceRequest) -> Result<ResourceStat, ResourceError> {
+        if self.scope.phase() != SessionPhase::Active || self.reads.stop.is_cancelled() {
+            return Err(gone());
+        }
+        let entries = self.resources.lock().unwrap();
+        let entry = &entries.get(&request.id).ok_or_else(gone)?.resource;
+        if entry.reads.stop.is_cancelled() {
+            return Err(gone());
+        }
+        Ok(ResourceStat {
+            total: entry.total,
+            media_type: entry.media_type.clone(),
+            attachment: entry.attachment,
+        })
+    }
+
+    pub async fn read(&self, request: ResourcePageRequest) -> Result<ResourcePage, ResourceError> {
+        let read = self.open(&request.id)?;
+        read_page(
+            read,
+            request.offset,
+            request.limit,
+            self.reads.stop.child_token(),
+        )
+        .await
+    }
 }
 impl UiResources {
-    pub(crate) fn read(&self, id: &str) -> Result<Read, ResourceError> {
+    fn open(&self, id: &str) -> Result<Read, ResourceError> {
         if self.scope.phase() != SessionPhase::Active {
             return Err(gone());
         }
@@ -338,10 +398,9 @@ impl UiResources {
             path: entry.path.clone(),
             total: entry.total,
             stop: entry.reads.stop.clone(),
-            token,
+            _token: token,
             media_type: entry.media_type.clone(),
             attachment: entry.attachment,
-            etag: None,
         })
     }
     async fn close(&self) {
@@ -356,10 +415,14 @@ impl UiResources {
 }
 
 pub(super) fn gone() -> ResourceError {
-    ResourceError::service("resource_gone", "UI resource is unavailable")
+    ResourceError::ResourceGone {
+        message: "UI resource is unavailable".into(),
+    }
 }
 pub(super) fn file_error(error: impl std::fmt::Display) -> ResourceError {
-    ResourceError::service("resource_unavailable", error.to_string())
+    ResourceError::ResourceUnavailable {
+        message: error.to_string(),
+    }
 }
 
 pub(super) struct UiResourcesPlugin {
@@ -444,13 +507,17 @@ impl DynPlugin for UiResourcesPlugin {
                     Box::pin(async move {
                         match method.as_str() {
                             "session.ui.resources.read" => {
-                                let request: ResourcePageRequest = params(value)?;
-                                let read = reader.read(&request.id).map_err(ResourceError::wire)?;
-                                reply(
-                                    read_page(read, request.offset, request.limit, stop)
-                                        .await
-                                        .map_err(ResourceError::wire)?,
-                                )
+                                let request: ResourceWireRequest = params(value)?;
+                                let page = tokio::select! {
+                                    biased;
+                                    _ = stop.cancelled() => return Err(gone().wire()),
+                                    page = reader.read(ResourcePageRequest {
+                                        id: request.id,
+                                        offset: request.offset,
+                                        limit: request.limit,
+                                    }) => page.map_err(ResourceError::wire)?,
+                                };
+                                reply(page)
                             }
                             _ => unreachable!("registered session UI resource method"),
                         }

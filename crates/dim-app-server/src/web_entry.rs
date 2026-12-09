@@ -182,6 +182,7 @@ impl WebEntry {
         let stop = hub.closing().child_token();
         let staging = hub.upload_staging().await?.clone();
         let site = Arc::new(Site {
+            ctx: hub.ctx.clone(),
             staging,
             hub: hub.clone(),
             stopping: stop.clone(),
@@ -382,6 +383,7 @@ impl Assets {
 }
 
 struct Site {
+    ctx: rutis::Ctx,
     staging: Arc<crate::connection::UploadStaging>,
     stopping: CancellationToken,
     hub: Arc<ConnectionHub>,
