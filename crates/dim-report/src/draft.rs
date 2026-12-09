@@ -10,7 +10,7 @@ use dim_agent_runtime::{SessionLifecycle, SessionScope};
 use dim_agent_types::ModelId;
 use rutis::{Ctx, host::CtxHost};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::HashMap,
     future::{pending, ready},
@@ -64,10 +64,12 @@ pub(super) fn prepare(
     let handler: Handler = Arc::new(move |mut call, cancel, _| {
         let owner = owner.clone();
         Box::pin(async move {
-            let caller =
-                call.origin.caller.take().ok_or_else(|| {
-                    RpcError::invalid("Report methods require a client connection")
-                })?;
+            let caller = call.origin.caller.take().ok_or_else(|| {
+                RpcError::service(
+                    "caller_required",
+                    "Report methods require a client connection",
+                )
+            })?;
             let interrupted = async {
                 tokio::select! {
                     _ = caller.closed() => {},
@@ -175,6 +177,21 @@ impl Plan {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrepareReply<'a> {
+    report_id: Uuid,
+    plan: &'a Plan,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_model: Option<ModelId>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelReply {
+    cancelled: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Generate {
@@ -255,10 +272,11 @@ impl Reports {
         let (evidence, status) = render::review(&snapshot, true, false, "");
         let plan = Plan::local(evidence, status)?;
         let id = Uuid::new_v4();
-        let mut answer = json!({"reportId": id, "plan": plan});
-        if let Some(default_model) = default_model {
-            answer["defaultModel"] = reply(default_model)?;
-        }
+        let answer = reply(PrepareReply {
+            report_id: id,
+            plan: &plan,
+            default_model,
+        })?;
 
         let expires = Instant::now() + LIFETIME;
         let token = CancellationToken::new();
@@ -475,7 +493,7 @@ impl Reports {
         if let Some(draft) = ended {
             draft.release_hold().await;
         }
-        Ok(json!({"cancelled": cancelled}))
+        reply(CancelReply { cancelled })
     }
 }
 

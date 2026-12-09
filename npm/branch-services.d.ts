@@ -3035,6 +3035,107 @@ export interface ListenAddresses {
   read(): Promise<BoundAddresses>
 }
 
+export type PluginRequest = {
+  plugin: string
+}
+
+export type PanelTitle = {
+  default: string
+  translations?: Record<string, string>
+}
+
+export type MethodScope = "session" | "branch"
+
+export type Method = {
+  name: string
+  scope: MethodScope
+}
+
+export type Panel = {
+  id: string
+  title: PanelTitle
+  icon?: string | null
+  entry: string
+  placement: string
+  requires: string[]
+  methods: Method[]
+}
+
+export type Extension = {
+  pluginName: string
+  generation: string
+  panels: Panel[]
+}
+
+export type Unavailable = {
+  pluginName: string
+  message: string
+}
+
+export type Directory = {
+  revision: number | bigint
+  extensions: Extension[]
+  errors: Unavailable[]
+}
+
+export type Package =
+  | { kind: "supported"; root: string; panels: Panel[] }
+  | { kind: "unsupported"; version: number | bigint }
+  | { kind: "rejected"; message: string }
+
+export type RegisterRequest = {
+  plugin: string
+  name: string
+  package?: Package | null
+}
+
+export type UiExtensionsError =
+  | { code: "invalid_params"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "unsupported_version"; version: number | bigint; message: string }
+  | { code: "rejected"; message: string }
+  | { code: "resource_gone"; message: string }
+  | { code: "resource_unavailable"; message: string }
+
+export type ExtensionResourceRequest = {
+  generation: string
+  path: string
+}
+
+export type ResourceStat = {
+  total: number | bigint
+  mediaType: string
+  attachment: boolean
+}
+
+export type ExtensionPageRequest = {
+  generation: string
+  path: string
+  offset?: number | bigint | null
+  limit?: number | bigint | null
+}
+
+export type ResourcePage = {
+  offset: number | bigint
+  bytes: number | bigint
+  total: number | bigint
+  mediaType: string
+  data: string
+}
+
+export interface UiExtensions {
+  plugins(): Promise<string[]>
+  refusal(request: PluginRequest): Promise<string | null>
+  directory(): Promise<Directory>
+  /** @throws {UiExtensionsErrorThrown} */
+  register(request: RegisterRequest): Promise<void>
+  withdraw(request: PluginRequest): Promise<void>
+  /** @throws {UiExtensionsErrorThrown} */
+  stat(request: ExtensionResourceRequest): Promise<ResourceStat>
+  /** @throws {UiExtensionsErrorThrown} */
+  read(request: ExtensionPageRequest): Promise<ResourcePage>
+}
+
 export type PublishFile = {
   path: string
   mediaType: string
@@ -3045,9 +3146,20 @@ export type ResourceRef = {
   id: string
 }
 
-export type ResourceError = {
-  code: string
-  message: string
+export type ResourceError =
+  | { code: "invalid_params"; message: string }
+  | { code: "resource_gone"; message: string }
+  | { code: "resource_unavailable"; message: string }
+  | { code: "resource_closed"; message: string }
+
+export type ResourceRequest = {
+  id: string
+}
+
+export type ResourcePageRequest = {
+  id: string
+  offset?: number | bigint | null
+  limit?: number | bigint | null
 }
 
 export interface UiResources {
@@ -3055,6 +3167,10 @@ export interface UiResources {
   publishFile(request: PublishFile): Promise<ResourceRef>
   /** @throws {ResourceErrorThrown} */
   withdraw(reference: ResourceRef): Promise<void>
+  /** @throws {ResourceErrorThrown} */
+  stat(request: ResourceRequest): Promise<ResourceStat>
+  /** @throws {ResourceErrorThrown} */
+  read(request: ResourcePageRequest): Promise<ResourcePage>
 }
 
 export type RunProgram = {
@@ -3193,7 +3309,7 @@ export type PromptSuggestionSettingsErrorThrown = RustError<"PromptSuggestionSet
 export type ReservedMethodsErrorThrown = RustError<"ReservedMethodsError", "reserved", ReservedMethodsError>
 
 /** What a method returning `Err(ResourceError)` throws. */
-export type ResourceErrorThrown = RustError<"ResourceError", string, ResourceError>
+export type ResourceErrorThrown = RustError<"ResourceError", "invalid_params" | "resource_gone" | "resource_unavailable" | "resource_closed", ResourceError>
 
 /** What a method returning `Err(RouteError)` throws. */
 export type RouteErrorThrown = RustError<"RouteError", "noSession" | "sessionClosing" | "sessionReloading" | "sessionUnavailable" | "noLine" | "lineEnded" | "noService" | "notDataFace" | "methodNotRoutable" | "wrongScope" | "owner", RouteError>
@@ -3230,6 +3346,9 @@ export type TaskErrorThrown = RustError<"TaskError", "read" | "unknown" | "close
 
 /** What a method returning `Err(ToolchainSourceError)` throws. */
 export type ToolchainSourceErrorThrown = RustError<"ToolchainSourceError", "failed", ToolchainSourceError>
+
+/** What a method returning `Err(UiExtensionsError)` throws. */
+export type UiExtensionsErrorThrown = RustError<"UiExtensionsError", "invalid_params" | "closed" | "unsupported_version" | "rejected" | "resource_gone" | "resource_unavailable", UiExtensionsError>
 
 /** What a method returning `Err(WaitCallError)` throws. */
 export type WaitCallErrorThrown = RustError<"WaitCallError", "AlreadyWaiting" | "Reloading", undefined>
@@ -3299,6 +3418,7 @@ export interface Services {
   settings: Settings
   store: SessionStore
   listenAddresses: ListenAddresses
+  uiExtensions: UiExtensions
   uiResources: UiResources
   codeModeLine: CodeModeLine
   codeModeSlots: CodeModeSlots

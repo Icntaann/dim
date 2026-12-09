@@ -488,7 +488,7 @@ impl Connection {
                                 if params.protocol_version == PROTOCOL_VERSION
                                     && self.entry != Entry::Bare
                                 {
-                                    self.follow_ui_extensions(&rpc.ctx).map_err(|error| {
+                                    self.follow_ui_extensions().map_err(|error| {
                                         RpcError::service("service_unavailable", error.to_string())
                                     })?;
                                 }
