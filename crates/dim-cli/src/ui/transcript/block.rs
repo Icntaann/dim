@@ -700,7 +700,7 @@ mod tests {
         ];
         assert_eq!(
             drawn(&untitled, Detail::Collapsed, 120),
-            ["✓ Ran 1 search, read 1 file · rg"]
+            ["✓ Explored 1 file, 1 search (lib.rs) · rg"]
         );
     }
 
