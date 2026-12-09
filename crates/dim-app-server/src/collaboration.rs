@@ -555,15 +555,36 @@ impl Collaboration {
                 }
             };
         }
-        if let Some(tools) = &mut config.tools
-            && !tools.iter().any(|tool| tool == AGENT_TOOL)
-        {
-            tools.push(AGENT_TOOL.into());
+        let Some(version) = self.index.version_of(leader_id) else {
+            if owned {
+                self.index.release_owned(&host.agent_id).await;
+            }
+            return Err(member_create_failed(
+                "leader protocol version is absent".into(),
+            ));
+        };
+        for tool in &leader.config().excluded_tools {
+            if !config
+                .excluded_tools
+                .iter()
+                .any(|existing| existing == tool)
+            {
+                config.excluded_tools.push(tool.clone());
+            }
         }
-        let version = self
-            .index
-            .version_of(leader_id)
-            .ok_or_else(|| member_create_failed("leader protocol version is absent".into()))?;
+        config.exclude_codemode_below(version);
+        if let Some(tools) = &mut config.tools {
+            if !tools.iter().any(|tool| tool == AGENT_TOOL) {
+                tools.push(AGENT_TOOL.into());
+            }
+            if config.tool_mode == ToolMode::Codemode
+                && let Some(entry) = config.tool_mode.entry_tool()
+                && !config.excluded_tools.iter().any(|tool| tool == entry)
+                && !tools.iter().any(|tool| tool == entry)
+            {
+                tools.push(entry.into());
+            }
+        }
         let session = match self
             .index
             .create_session(

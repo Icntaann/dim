@@ -1151,6 +1151,498 @@ async fn plugin_tools_off_removes_the_plugin_tool_from_every_session() {
     }
 }
 
+#[derive(Clone, Default)]
+struct CapturedMemberSurface {
+    registries: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                Arc<dim_agent_capabilities::tool_registry::ToolRegistry>,
+            >,
+        >,
+    >,
+    timelines:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<dim_agent_runtime::Timeline>>>>,
+}
+
+impl CapturedMemberSurface {
+    fn install(&self, builder: &mut AgentBuilder) {
+        struct CaptureRegistry {
+            registries: Arc<
+                std::sync::Mutex<
+                    std::collections::HashMap<
+                        String,
+                        Arc<dim_agent_capabilities::tool_registry::ToolRegistry>,
+                    >,
+                >,
+            >,
+            tools: Key<dim_agent_capabilities::tool_registry::ToolRegistry>,
+            identity: Key<SessionScope>,
+        }
+        impl DynPlugin for CaptureRegistry {
+            fn name(&self) -> &str {
+                "collaboration-test.capture-member-registry"
+            }
+            fn injects(&self) -> Vec<TypeKey> {
+                vec![self.tools.erase(), self.identity.erase()]
+            }
+            fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+                Box::pin(async move {
+                    let registry = ctx.require_at(&self.tools)?;
+                    let identity = ctx.require_at(&self.identity)?;
+                    self.registries
+                        .lock()
+                        .unwrap()
+                        .insert(identity.session_id().clone(), registry);
+                    Ok(Effect::Done)
+                })
+            }
+        }
+        struct CaptureTimeline {
+            timelines: Arc<
+                std::sync::Mutex<
+                    std::collections::HashMap<String, Arc<dim_agent_runtime::Timeline>>,
+                >,
+            >,
+            timeline: Key<dim_agent_runtime::Timeline>,
+            identity: Key<SessionScope>,
+        }
+        impl DynPlugin for CaptureTimeline {
+            fn name(&self) -> &str {
+                "collaboration-test.capture-member-timeline"
+            }
+            fn injects(&self) -> Vec<TypeKey> {
+                vec![self.timeline.erase(), self.identity.erase()]
+            }
+            fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+                Box::pin(async move {
+                    let timeline = ctx.require_at(&self.timeline)?;
+                    let identity = ctx.require_at(&self.identity)?;
+                    self.timelines
+                        .lock()
+                        .unwrap()
+                        .entry(identity.session_id().clone())
+                        .or_insert(timeline);
+                    Ok(Effect::Done)
+                })
+            }
+        }
+        let registries = self.registries.clone();
+        let timelines = self.timelines.clone();
+        builder.require_feature(
+            Feature::new("capture-member-surface")
+                .session("capture-member-registry", move |names| {
+                    Ok(Box::new(CaptureRegistry {
+                        registries: registries.clone(),
+                        tools: names.key()?,
+                        identity: names.key()?,
+                    }))
+                })
+                .branch("capture-member-timeline", move |names| {
+                    Ok(Box::new(CaptureTimeline {
+                        timelines: timelines.clone(),
+                        timeline: names.key()?,
+                        identity: names.key()?,
+                    }))
+                }),
+        );
+    }
+
+    fn delegated(&self, session_id: &str) -> Vec<String> {
+        let mut names: Vec<_> = self
+            .registries
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .expect("captured member registry")
+            .delegated_definitions()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    async fn events(&self, session_id: &str) -> Vec<Arc<AgentEvent>> {
+        let timeline = self
+            .timelines
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .expect("captured member timeline")
+            .clone();
+        timeline_events(&timeline, TimelineQueryScope::Chain, ..)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codemode_member_keeps_entry_tool_without_expanding_profile_delegated_tools() {
+    fn sorted_names(tools: &[dim_agent_types::ToolDefinition]) -> Vec<String> {
+        let mut names: Vec<_> = tools.iter().map(|tool| tool.name.clone()).collect();
+        names.sort();
+        names
+    }
+    fn codemode_call(code: &str) -> String {
+        format!("tool:codemode {}", json!({"code": code}))
+    }
+    fn first_model_tools(events: &[Arc<AgentEvent>]) -> Vec<String> {
+        events
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::ModelCall(data) => data
+                    .request
+                    .tools
+                    .as_deref()
+                    .map(|tools| sorted_names(tools)),
+                _ => None,
+            })
+            .expect("member model call")
+    }
+    fn last_model_tools(events: &[Arc<AgentEvent>]) -> Vec<String> {
+        events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::ModelCall(data) => data
+                    .request
+                    .tools
+                    .as_deref()
+                    .map(|tools| sorted_names(tools)),
+                _ => None,
+            })
+            .expect("member last model call")
+    }
+    fn member_codemode_result(events: &[Arc<AgentEvent>]) -> Value {
+        let text = events
+            .iter()
+            .filter(|event| event.parent_call_id.is_none())
+            .filter_map(|event| match &event.kind {
+                EventKind::ToolResult(data) => Some(data.results.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .find_map(|entry| match &entry.result.content {
+                ToolContent::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("member outer codemode tool result");
+        serde_json::from_str(text).unwrap_or_else(|error| panic!("{error}: {text}"))
+    }
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let home = tempfile::tempdir().unwrap();
+        let config = ServerConfig {
+            target_home: Some(home.path().to_path_buf()),
+            ..Default::default()
+        };
+        let captured = CapturedMemberSurface::default();
+        let surface = captured.clone();
+        let (server, agent) = launch_with(Arc::new(MockTools), config, move |builder| {
+            dim_codemode::install(builder);
+            surface.install(builder);
+        })
+        .await;
+        let mut client = Client::new_version(&server, false, 4).await;
+        let created_agent = client
+            .rpc(
+                "agent.create",
+                json!({"profile": {
+                    "name": "reviewer",
+                    "description": "restricted profile",
+                    "systemPrompt": "review",
+                    "tools": ["agent"]
+                }}),
+            )
+            .await;
+        assert_ok(&created_agent);
+        let reviewer_id = created_agent["result"]["agentId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": std::env::temp_dir(),
+                    "tools": ["codemode", "echo", "wait", "agent"],
+                    "toolMode": "codemode",
+                    "permissionPolicy": allowed()
+                }),
+            )
+            .await;
+        assert_ok(&created);
+        let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        let lead_session = agent.get_session(&lead).unwrap();
+
+        let agent_only_probe = codemode_call(
+            r#"const names = tools.list().map(t => t.name).sort();
+               let echoErr = null;
+               try { await tools.call("echo", {text: "x"}); } catch (e) { echoErr = e.code; }
+               let selfErr = null;
+               try { await tools.call("codemode", {code: "return 1;"}); } catch (e) { selfErr = e.code; }
+               return {names, echoErr, selfErr};"#,
+        );
+        let req_registered = json!({
+            "action": "request",
+            "agentId": reviewer_id,
+            "prompt": agent_only_probe
+        });
+        say(
+            &mut client,
+            &lead,
+            codemode_call(&format!(
+                "return JSON.parse((await tools.call(\"agent\", {req_registered})).content).sessionId;"
+            )),
+            "queue",
+        )
+        .await;
+        returned(&mut client, &lead, &lead_session, 1).await;
+        let first_member = next_member(&lead_session, 0).await;
+        let first_mode = client
+            .rpc("session.tool_mode.get", json!({"sessionId": first_member}))
+            .await;
+        assert_eq!(first_mode["result"]["mode"], "codemode", "{first_mode}");
+        assert_eq!(
+            first_mode["result"]["effective"], "codemode",
+            "restricted agent-only profile keeps codemode active: {first_mode}"
+        );
+        let first_events = captured.events(&first_member).await;
+        assert_eq!(first_model_tools(&first_events), ["codemode"]);
+        assert_eq!(captured.delegated(&first_member), ["agent"]);
+        assert_eq!(
+            member_codemode_result(&first_events),
+            json!({
+                "names": ["agent"],
+                "echoErr": "not_allowed",
+                "selfErr": "not_allowed"
+            })
+        );
+
+        let echo_probe = codemode_call(
+            r#"const names = tools.list().map(t => t.name).sort();
+               const echoed = (await tools.call("echo", {text: "ok"})).content;
+               let waitErr = null;
+               try { await tools.call("wait", {}); } catch (e) { waitErr = e.code; }
+               return {names, echoed, waitErr};"#,
+        );
+        let req_temp = json!({
+            "action": "request",
+            "profile": {
+                "name": "Alex",
+                "description": "echo-only worker",
+                "systemPrompt": "work",
+                "tools": ["echo"]
+            },
+            "prompt": echo_probe
+        });
+        say(
+            &mut client,
+            &lead,
+            codemode_call(&format!(
+                "return JSON.parse((await tools.call(\"agent\", {req_temp})).content).sessionId;"
+            )),
+            "queue",
+        )
+        .await;
+        returned(&mut client, &lead, &lead_session, 2).await;
+        let second_member = next_member(&lead_session, 1).await;
+        let second_mode = client
+            .rpc(
+                "session.tool_mode.get",
+                json!({"sessionId": second_member}),
+            )
+            .await;
+        assert_eq!(second_mode["result"]["mode"], "codemode", "{second_mode}");
+        assert_eq!(
+            second_mode["result"]["effective"], "codemode",
+            "temporary restricted profile keeps codemode active: {second_mode}"
+        );
+        let second_events = captured.events(&second_member).await;
+        assert_eq!(first_model_tools(&second_events), ["codemode"]);
+        assert_eq!(captured.delegated(&second_member), ["agent", "echo"]);
+        let second_output = member_codemode_result(&second_events);
+        assert_eq!(second_output["names"], json!(["agent", "echo"]));
+        assert_eq!(second_output["echoed"], "ok");
+        assert_eq!(second_output["waitErr"], "not_allowed");
+
+        let switched = client
+            .rpc(
+                "session.tool_mode.update",
+                json!({"sessionId": second_member, "mode": "normal"}),
+            )
+            .await;
+        assert_ok(&switched);
+        assert_eq!(switched["result"]["effective"], "normal", "{switched}");
+        say(&mut client, &second_member, "plain".into(), "queue").await;
+        idle(&mut client, &second_member).await;
+        let normal_events = captured.events(&second_member).await;
+        assert_eq!(last_model_tools(&normal_events), ["agent", "echo"]);
+
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+    })
+    .await
+    .expect("codemode member profile toolset flow timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codemode_member_respects_excluded_tools_and_protocol_version_fallbacks() {
+    fn first_model_tools(events: &[Arc<AgentEvent>]) -> Vec<String> {
+        let mut names = events
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::ModelCall(data) => data.request.tools.as_deref().map(|tools| {
+                    tools
+                        .iter()
+                        .map(|tool| tool.name.clone())
+                        .collect::<Vec<_>>()
+                }),
+                _ => None,
+            })
+            .expect("member model call");
+        names.sort();
+        names
+    }
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for (protocol_version, excluded_tools) in [(3, vec![]), (4, vec!["codemode".into()])] {
+            let home = tempfile::tempdir().unwrap();
+            let mut config = ServerConfig {
+                target_home: Some(home.path().to_path_buf()),
+                ..Default::default()
+            };
+            config.session_defaults.excluded_tools = excluded_tools.clone();
+            let captured = CapturedMemberSurface::default();
+            let surface = captured.clone();
+            let (server, agent) = launch_with(Arc::new(MockTools), config, move |builder| {
+                dim_codemode::install(builder);
+                surface.install(builder);
+            })
+            .await;
+            let mut client = Client::new_version(&server, false, protocol_version).await;
+            let created = client
+                .rpc(
+                    "session.create",
+                    json!({
+                        "cwd": std::env::temp_dir(),
+                        "tools": ["echo", "wait", "agent"],
+                        "toolMode": "codemode",
+                        "permissionPolicy": allowed()
+                    }),
+                )
+                .await;
+            assert_ok(&created);
+            let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+            let lead_session = agent.get_session(&lead).unwrap();
+
+            for (idx, profile_tools) in [vec!["agent"], vec!["agent", "codemode"]]
+                .into_iter()
+                .enumerate()
+            {
+                say(
+                    &mut client,
+                    &lead,
+                    tool(json!({
+                        "action": "request",
+                        "profile": {
+                            "name": format!("member-{idx}"),
+                            "description": "fallback fixture",
+                            "systemPrompt": "work",
+                            "tools": profile_tools
+                        },
+                        "prompt": "hello"
+                    })),
+                    "queue",
+                )
+                .await;
+                returned(&mut client, &lead, &lead_session, idx + 1).await;
+                let member = next_member(&lead_session, idx).await;
+                let mode = client
+                    .rpc("session.tool_mode.get", json!({"sessionId": member}))
+                    .await;
+                assert_eq!(mode["result"]["mode"], "codemode", "{mode}");
+                assert_eq!(
+                    mode["result"]["effective"], "normal",
+                    "v{protocol_version} excluded={excluded_tools:?} tools={profile_tools:?}: {mode}"
+                );
+                let member_events = captured.events(&member).await;
+                assert_eq!(first_model_tools(&member_events), ["agent"]);
+                assert!(captured.delegated(&member).is_empty());
+            }
+            drop(client);
+            server.shutdown();
+            server.join().await.unwrap();
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let mut config = ServerConfig {
+            target_home: Some(home.path().to_path_buf()),
+            ..Default::default()
+        };
+        config.session_defaults.excluded_tools = vec!["wait".into()];
+        let captured = CapturedMemberSurface::default();
+        let surface = captured.clone();
+        let (server, agent) = launch_with(Arc::new(MockTools), config, move |builder| {
+            dim_codemode::install(builder);
+            surface.install(builder);
+        })
+        .await;
+        let mut client = Client::new_version(&server, false, 4).await;
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": std::env::temp_dir(),
+                    "tools": ["codemode", "echo", "wait", "agent"],
+                    "toolMode": "codemode",
+                    "permissionPolicy": allowed()
+                }),
+            )
+            .await;
+        assert_ok(&created);
+        let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        let lead_session = agent.get_session(&lead).unwrap();
+        let request = json!({
+            "action": "request",
+            "profile": {
+                "name": "Pat",
+                "description": "excluded-tool fixture",
+                "systemPrompt": "work",
+                "tools": ["echo", "wait", "agent"]
+            },
+            "prompt": "hello"
+        });
+        say(
+            &mut client,
+            &lead,
+            format!(
+                "tool:codemode {}",
+                json!({"code": format!(
+                    "return JSON.parse((await tools.call(\"agent\", {request})).content).sessionId;"
+                )})
+            ),
+            "queue",
+        )
+        .await;
+        returned(&mut client, &lead, &lead_session, 1).await;
+        let member = next_member(&lead_session, 0).await;
+        let mode = client
+            .rpc("session.tool_mode.get", json!({"sessionId": member}))
+            .await;
+        assert_eq!(mode["result"]["mode"], "codemode", "{mode}");
+        assert_eq!(mode["result"]["effective"], "codemode", "{mode}");
+        let member_events = captured.events(&member).await;
+        assert_eq!(first_model_tools(&member_events), ["codemode"]);
+        assert_eq!(captured.delegated(&member), ["agent", "echo"]);
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+    })
+    .await
+    .expect("codemode member fallback flow timed out");
+}
+
 async fn leader(client: &mut Client, policy: Value) -> String {
     let created = client
         .rpc(
