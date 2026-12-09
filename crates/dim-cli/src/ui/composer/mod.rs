@@ -1618,7 +1618,6 @@ mod tests {
             panic!("expected a draft");
         };
         let message = || dim_agent_types::UserInput {
-            citations: vec![],
             content: parts
                 .iter()
                 .map(|part| match part {
@@ -1671,7 +1670,6 @@ mod tests {
         };
         let message = dim_agent_types::UserInput {
             content: vec![attachment.clone()],
-            ..dim_agent_types::UserInput::default()
         };
         let mut appended = Composer::new(Vec::new());
         appended.restore(message.clone());

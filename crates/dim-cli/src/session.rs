@@ -412,7 +412,7 @@ pub async fn chat(
                 client,
                 &session_id,
                 &conversation,
-                Some(Submission::Message(UserInput { content, citations: vec![] })),
+                Some(Submission::Message(UserInput { content })),
                 &mut display,
                 &mut input,
                 &mut interrupts,

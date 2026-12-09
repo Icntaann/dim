@@ -503,7 +503,6 @@ impl SessionStages {
                 content: vec![ContentBlock::Text {
                     text: request.input.prompt.clone(),
                 }],
-                ..UserInput::default()
             }),
             web_search: None,
             handover: None,

@@ -1,4 +1,4 @@
-import type { CitationRange, OperatorBlock, RestoredBlock } from "../../rpc/protocol"
+import type { OperatorBlock, RestoredBlock } from "../../rpc/protocol"
 
 export type RecalledImage = RestoredBlock & { batch: number }
 
@@ -9,14 +9,13 @@ export function restoreQueuedContent(
   blocks: readonly OperatorBlock[],
   at: number,
   batch: number,
-): { draft: string; images: RecalledImage[]; next: number; citations?: CitationRange[] } {
+): { draft: string; images: RecalledImage[]; next: number } {
   if (blocks.length === 0) return { draft, images: [...images], next: at }
   const position = Math.min(at, draft.length)
   const before = draft.slice(0, position)
   let inserted = position > 0 && !before.endsWith("\n") ? "\n" : ""
   let previousText = false
   const placements: RecalledImage[] = []
-  const citations: CitationRange[] = []
   for (const block of blocks) {
     if (block.type === "image") {
       placements.push({ at: position + inserted.length, image: block, batch })
@@ -26,10 +25,6 @@ export function restoreQueuedContent(
       previousText = false
     } else {
       if (previousText) inserted += "\n"
-      const offset = position + inserted.length
-      for (const cite of block.citations ?? []) {
-        citations.push({ ...cite, start: offset + cite.start, quoteEnd: offset + cite.quoteEnd, end: offset + cite.end })
-      }
       inserted += block.text
       previousText = true
     }
@@ -38,8 +33,7 @@ export function restoreQueuedContent(
   const kept = images.map((image) => image.at > position || (image.at === position && image.batch !== batch)
     ? { ...image, at: image.at + inserted.length }
     : image)
-  return { draft: before + inserted + draft.slice(position), images: [...kept, ...placements], next: position + inserted.length,
-    ...(citations.length ? { citations } : {}) }
+  return { draft: before + inserted + draft.slice(position), images: [...kept, ...placements], next: position + inserted.length }
 }
 
 /** Returns stored image placements after an edit to the plain-text draft. */

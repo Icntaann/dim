@@ -94,7 +94,6 @@ async fn v62_lossless_round_trip_binary_ids_tagged_columns_and_batch_end() {
                 content: vec![ContentBlock::Text {
                     text: "canonical uuid input".into(),
                 }],
-                citations: vec![],
             }),
             web_search: Some(true),
             ..Default::default()
@@ -110,7 +109,6 @@ async fn v62_lossless_round_trip_binary_ids_tagged_columns_and_batch_end() {
                 content: vec![ContentBlock::Text {
                     text: "non-canonical uppercase uuid".into(),
                 }],
-                citations: vec![],
             }),
             ..Default::default()
         }),
@@ -448,7 +446,6 @@ async fn v62_schema_drops_all_legacy_json_expression_indexes_and_hits_all_eight_
                     content: vec![ContentBlock::Text {
                         text: format!("msg {i}"),
                     }],
-                    citations: vec![],
                 }),
                 ..Default::default()
             }),
@@ -1340,7 +1337,6 @@ async fn v62_offline_migration_fault_recovery_checkpoint_hit_and_backup_restore(
                         text: "second externalized block ".repeat(12),
                     },
                 ],
-                citations: vec![],
             }),
             ..Default::default()
         }),

@@ -728,7 +728,6 @@ async fn attach_image(
         .input(
             InputMessageData {
                 user: Some(UserInput {
-                    citations: vec![],
                     content: vec![ContentBlock::Image { source }],
                 }),
                 ..Default::default()
@@ -1158,7 +1157,6 @@ async fn an_unsendable_image_is_a_placeholder_for_a_vision_model() {
         .input(
             InputMessageData {
                 user: Some(UserInput {
-                    citations: vec![],
                     content: vec![
                         ContentBlock::Image { source: image() },
                         ContentBlock::Image {
@@ -1243,7 +1241,6 @@ async fn an_empty_file_image_is_a_placeholder_for_a_vision_model() {
         .input(
             InputMessageData {
                 user: Some(UserInput {
-                    citations: vec![],
                     content: vec![ContentBlock::Image {
                         source: ImageSource {
                             source_type: ImageSourceType::File,

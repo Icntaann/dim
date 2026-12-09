@@ -22,10 +22,8 @@ mod writer;
 pub use timeline::PostgresTimelineStore;
 pub(crate) use timeline::{append_batch, fork_timeline, insert_root, save_snapshot};
 
-/// The PostgreSQL Session store format this daemon creates and opens.
-const FORMAT: i32 = 5;
+const FORMAT: i32 = 4;
 
-/// Adds the branch title column and its root-only constraint to stores that lack it.
 const ADD_BRANCH_TITLE: &str = "ALTER TABLE timeline_branches ADD COLUMN title BYTEA;
      ALTER TABLE timeline_branches ADD CONSTRAINT timeline_branches_title
          CHECK (branch_id <> 'main' OR title IS NULL)";
@@ -65,9 +63,9 @@ async fn target_format(tx: &Transaction<'_>) -> Result<Option<(i32, String)>> {
             .await
             .map_err(db_error)?;
         let version = row.try_get(0).map_err(db_error)?;
-        if !(1..=FORMAT).contains(&version) {
+        if !matches!(version, 1..=4) {
             return Err(AgentError::Storage(format!(
-                "unsupported PostgreSQL Session store format v{version}; supported formats are 1 through {FORMAT}"
+                "unsupported PostgreSQL Session store format v{version}; supported formats are 1, 2 and 3 (upgraded on open) and {FORMAT}"
             )));
         }
         return Ok(Some((version, row.try_get(1).map_err(db_error)?)));
@@ -282,25 +280,20 @@ impl PostgresStorage {
             )
             .await
             .map_err(db_error)?;
-        } else if let Some(version @ 1..=4) = version {
-            if version < 3 {
+        } else {
+            if matches!(version, Some(1 | 2)) {
                 request::upgrade(tx).await?;
             }
-            if version < 4
-                || !tx.query_one(
-                    "SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid = 'timeline_branches'::regclass AND attname = 'title' AND NOT attisdropped)",
-                    &[],
-                ).await.map_err(db_error)?.get::<_, bool>(0)
-            {
+            if matches!(version, Some(1..=3)) {
                 tx.batch_execute(ADD_BRANCH_TITLE).await.map_err(db_error)?;
                 backfill_branch_titles(tx).await?;
+                tx.execute(
+                    "UPDATE dim_store_format SET version=$1 WHERE singleton",
+                    &[&FORMAT],
+                )
+                .await
+                .map_err(db_error)?;
             }
-            tx.execute(
-                "UPDATE dim_store_format SET version=$1 WHERE singleton",
-                &[&FORMAT],
-            )
-            .await
-            .map_err(db_error)?;
         }
         Ok(())
     }

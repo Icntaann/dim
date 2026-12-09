@@ -671,22 +671,8 @@ export type ContentBlock =
   | { type: "attachment"; text: string; fileId: string; name: string; mediaType?: string | null; bytes: number | bigint }
   | { type: "image"; source: ImageSource }
 
-/**
- * Presentation metadata for a Markdown quote in an operator text block.
- * Offsets are UTF-16 code units; the model only receives the block itself.
- */
-export type InputCitation = {
-  sourceId: string
-  sourceOffset?: number | null
-  block: number | bigint
-  start: number | bigint
-  quoteEnd: number | bigint
-  end: number | bigint
-}
-
 export type UserInput = {
   content: ContentBlock[]
-  citations?: InputCitation[]
 }
 
 export type InputBlock = { type: "raw"; text: string; key?: string | null; retire?: boolean }

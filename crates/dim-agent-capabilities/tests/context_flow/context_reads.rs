@@ -6132,7 +6132,6 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
                     content: vec![ContentBlock::Text {
                         text: "parent prompt".into(),
                     }],
-                    citations: vec![],
                 }),
                 mode: Some(InputMode::Queue),
                 web_search: Some(true),
@@ -6257,7 +6256,6 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
                     content: vec![ContentBlock::Text {
                         text: "child prompt".into(),
                     }],
-                    citations: vec![],
                 }),
                 mode: Some(InputMode::Queue),
                 web_search: None,

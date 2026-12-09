@@ -31,10 +31,7 @@ fn input(sequence: u64, content: Vec<ContentBlock>) -> StoredEvent {
     record(
         sequence,
         EventKind::InputMessage(InputMessageData {
-            user: Some(UserInput {
-                content,
-                citations: vec![],
-            }),
+            user: Some(UserInput { content }),
             ..Default::default()
         }),
     )

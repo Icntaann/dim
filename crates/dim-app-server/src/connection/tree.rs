@@ -79,7 +79,6 @@ impl Connection {
         }
         let user = params.user.or_else(|| {
             params.text.map(|text| UserInput {
-                citations: vec![],
                 content: vec![ContentBlock::Text { text }],
             })
         });
@@ -960,7 +959,6 @@ impl Connection {
                     entry: SubmitEntry::Branch,
                     branch_id: params.parent_branch_id.clone(),
                     user: Some(UserInput {
-                        citations: vec![],
                         content: vec![ContentBlock::Text {
                             text: params.prompt.clone(),
                         }],

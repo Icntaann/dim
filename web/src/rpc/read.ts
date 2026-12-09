@@ -7,7 +7,6 @@ import type {
   ApprovalRequest,
   AskCall,
   AskQuestion,
-  CitationRange,
   CompactResult,
   ContextUsage,
   FileCandidate,
@@ -549,15 +548,7 @@ export function readModelPreview(value: unknown): ModelId | undefined {
 /** A user message's content blocks, kept as the server wrote them so a steer can resend them unchanged. */
 function readUserInput(user: Json, at: string): UserInput {
   const content = arr(user.content, `${at}.content`).map((item, index) => obj(item, `${at}.content[${index}]`))
-  const citations = user.citations === undefined ? [] : arr(user.citations, `${at}.citations`).map((item, index) => {
-    const here = `${at}.citations[${index}]`
-    const cite = obj(item, here)
-    const sourceOffset = optNum(cite, "sourceOffset", here)
-    return { sourceId: str(cite, "sourceId", here), ...(sourceOffset === undefined ? {} : { sourceOffset }),
-      block: num(cite, "block", here), start: num(cite, "start", here),
-      quoteEnd: num(cite, "quoteEnd", here), end: num(cite, "end", here) }
-  })
-  return citations.length ? { content, citations } : { content }
+  return { content }
 }
 
 /** `session.input.withdraw`'s status; a steer adds a replacement input that arrives as its own event. */
@@ -611,10 +602,8 @@ function runtimeElement(index: number, text: string): (typeof RUNTIME_MARKERS)[n
 function operatorContent(user: UserInput, at: string) {
   const content: OperatorBlock[] = []
   const runs: string[] = []
-  const citations: CitationRange[] = []
   const skills: string[] = []
   let hooks = 0
-  let offset = 0
   user.content.forEach((block, index) => {
     if (block.type === "image") {
       const image = fileImage(block, `${at}[${index}]`)
@@ -642,13 +631,10 @@ function operatorContent(user: UserInput, at: string) {
       hooks += 1
       return
     }
-    const local = user.citations?.flatMap(({ block, ...cite }) => block === index ? [cite] : [])
-    content.push({ type: "text", text: block.text, ...(local?.length ? { citations: local } : {}) })
-    for (const cite of local ?? []) citations.push({ ...cite, start: offset + cite.start, quoteEnd: offset + cite.quoteEnd, end: offset + cite.end })
+    content.push({ type: "text", text: block.text })
     runs.push(block.text)
-    offset += block.text.length + 1
   })
-  return { content, text: runs.join("\n"), skills, hooks, citations }
+  return { content, text: runs.join("\n"), skills, hooks }
 }
 
 function textOf(blocks: unknown, at: string): string {
@@ -740,9 +726,9 @@ function content(type: string, name: string, data: Json, at: string, envelopeTit
         return { kind: "source-input", text, blocks, ...(mode === undefined ? {} : { mode }) }
       }
       const user = readUserInput(obj(data.user, `${at}.user`), `${at}.user`)
-      const { content: operator, text, skills, hooks, citations } = operatorContent(user, `${at}.user.content`)
+      const { content: operator, text, skills, hooks } = operatorContent(user, `${at}.user.content`)
       const mode = data.mode == null ? "queue" : inputMode(data.mode, `${at}.mode`)
-      return { kind: "input", text, user, mode, content: operator, ...(citations.length ? { citations } : {}), skills: skills.length === 0 ? undefined : skills, ...(hooks === 0 ? {} : { hooks }), blocks }
+      return { kind: "input", text, user, mode, content: operator, skills: skills.length === 0 ? undefined : skills, ...(hooks === 0 ? {} : { hooks }), blocks }
     }
     case "input/applied":
       return { kind: "input-applied", inputId: str(data, "input_id", at) }

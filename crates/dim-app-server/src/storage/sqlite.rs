@@ -18,8 +18,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub const FORMAT: u32 = 63;
-pub(super) const LEGACY_V62_FORMAT: u32 = 62;
+pub const FORMAT: u32 = 62;
 pub(super) const LEGACY_V61_FORMAT: u32 = 61;
 const MIN_FORMAT: u32 = UPGRADES[0].0;
 const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
@@ -99,7 +98,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 63))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 62))",
     ),
     (
         "settings_documents",
@@ -519,23 +518,14 @@ fn legacy_v61_sql(name: &str, current: &'static str) -> &'static str {
         .map_or(current, |(_, sql)| *sql)
 }
 fn schema_of(version: u32) -> Vec<(&'static str, String)> {
-    if matches!(version, FORMAT | LEGACY_V62_FORMAT) {
+    if version == FORMAT {
         return SCHEMA
             .iter()
             .chain(super::text::SCHEMA)
             .chain(super::members::SCHEMA)
             .chain(super::arrays::SCHEMA)
             .chain(super::identities::SCHEMA)
-            .map(|(name, sql)| {
-                (
-                    *name,
-                    if *name == "agent_store_format" {
-                        format_table(version)
-                    } else {
-                        (*sql).to_owned()
-                    },
-                )
-            })
+            .map(|(name, sql)| (*name, (*sql).to_owned()))
             .collect();
     }
     SCHEMA
@@ -706,7 +696,7 @@ pub(super) fn known_format(actual: &[(String, String)], marker: Option<i64>) -> 
     {
         return Some(marker);
     }
-    [FORMAT, LEGACY_V62_FORMAT, LEGACY_V61_FORMAT]
+    [FORMAT, LEGACY_V61_FORMAT]
         .into_iter()
         .chain(UPGRADES.iter().map(|(from, _)| *from))
         .find(|version| matches(*version))

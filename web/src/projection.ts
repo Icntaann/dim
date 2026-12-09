@@ -26,7 +26,7 @@ export type TimelineRow =
    * withdrawn input leaves no row: `input/deleted` removes it, as a steer
    * withdrawal sends the message again as a new input.
    */
-  | { kind: "user"; key: string; text: string; citations?: import("./rpc/protocol").CitationRange[]; images?: import("./rpc/protocol").ImageBlock[]; skills?: string[]; hooks?: number; at: number; sequence: number; cut: number; inputId: string; settled: boolean; pending?: "submitted" | "applied" }
+  | { kind: "user"; key: string; text: string; images?: import("./rpc/protocol").ImageBlock[]; skills?: string[]; hooks?: number; at: number; sequence: number; cut: number; inputId: string; settled: boolean; pending?: "submitted" | "applied" }
   | { kind: "assistant"; key: string; text: string; streaming: boolean; at?: number; turnEnd?: number; sourceId?: string }
   | { kind: "thinking"; key: string; text: string; streaming: boolean; elapsedMs?: number }
   | { kind: "tool"; key: string; callId: string; name: string; input: Record<string, unknown>; pending: boolean; result?: ToolResult; mcp?: McpToolIdentity }
@@ -189,7 +189,6 @@ export class Projection {
             kind: "user",
             key: `user-${event.sequence}`,
             text: content.text,
-            ...(content.citations === undefined ? {} : { citations: content.citations }),
             ...(images.length === 0 ? {} : { images }),
             skills: content.skills,
             ...(content.hooks === undefined ? {} : { hooks: content.hooks }),

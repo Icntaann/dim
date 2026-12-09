@@ -3,10 +3,10 @@ use super::{
     compact::{EventColumns, decode_hex32, encode_event_id},
     identities, members, reclaim,
     sqlite::{
-        DERIVED_INDEXES, FORMAT, LEGACY_V61_FORMAT, LEGACY_V62_FORMAT, SCHEMA, UpgradeStage,
-        WAL_LIMIT_BYTES, error, format_table, functions, grew, known_format, markers, schema,
-        single_marker, startup_note_path, store_bytes, try_lock_database, upgrade_legacy_to_v61,
-        violations, wal_path, write_startup_progress,
+        DERIVED_INDEXES, FORMAT, LEGACY_V61_FORMAT, SCHEMA, UpgradeStage, WAL_LIMIT_BYTES, error,
+        functions, grew, known_format, markers, schema, single_marker, startup_note_path,
+        store_bytes, try_lock_database, upgrade_legacy_to_v61, violations, wal_path,
+        write_startup_progress,
     },
     text,
     timeline::{Row, insert_timeline_event_row, output_row, read_sequence, sql_sequence},
@@ -662,13 +662,6 @@ fn migrate_store_inner(
         path.as_path()
     };
 
-    if from == LEGACY_V62_FORMAT {
-        copy_and_sync(&path, &staging_v62)?;
-        let source_wal = wal_path(&path);
-        if source_wal.is_file() {
-            copy_and_sync(&source_wal, &wal_path(&staging_v62))?;
-        }
-    }
     let dest = Connection::open(&staging_v62).map_err(error)?;
     functions(&dest)?;
     dest.busy_timeout(Duration::from_secs(5)).map_err(error)?;
@@ -683,106 +676,93 @@ fn migrate_store_inner(
     dest.pragma_update(None, "temp_store", "MEMORY")
         .map_err(error)?;
 
-    if from == LEGACY_V62_FORMAT {
-        dest.execute_batch("BEGIN IMMEDIATE; DROP TABLE agent_store_format;")
-            .map_err(error)?;
-        dest.execute_batch(&format_table(FORMAT)).map_err(error)?;
-        dest.execute("INSERT INTO agent_store_format VALUES (?1)", [FORMAT])
-            .map_err(error)?;
-        dest.execute_batch("COMMIT").map_err(error)?;
-        if let Some(fault) = fault {
-            fault("after_copy")?;
-        }
-    } else {
-        let all_schema: Vec<(&str, &str)> = SCHEMA
-            .iter()
-            .chain(text::SCHEMA)
-            .chain(members::SCHEMA)
-            .chain(arrays::SCHEMA)
-            .chain(identities::SCHEMA)
-            .copied()
-            .collect();
+    let all_schema: Vec<(&str, &str)> = SCHEMA
+        .iter()
+        .chain(text::SCHEMA)
+        .chain(members::SCHEMA)
+        .chain(arrays::SCHEMA)
+        .chain(identities::SCHEMA)
+        .copied()
+        .collect();
 
-        for (_, sql) in all_schema
-            .iter()
-            .filter(|(_, sql)| sql.starts_with("CREATE TABLE "))
-        {
-            dest.execute_batch(sql).map_err(error)?;
-        }
-        dest.execute("INSERT INTO agent_store_format VALUES (?1)", [FORMAT])
-            .map_err(error)?;
-
-        let (events_copied, content_copied, arrays_copied, snapshots_copied) = {
-            let src = Connection::open_with_flags(
-                v61_source_path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(error)?;
-            src.busy_timeout(Duration::from_secs(5)).map_err(error)?;
-            functions(&src)?;
-            src.execute_batch("BEGIN").map_err(error)?;
-
-            dest.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
-            for (name, sql) in &all_schema {
-                if sql.starts_with("CREATE TABLE ") && !TRANSFORMED_TABLES.contains(name) {
-                    copy_table_verbatim(&src, &dest, name)?;
-                }
-            }
-            let content_copied = copy_content(&src, &dest)?;
-            let arrays_copied = copy_arrays(&src, &dest)?;
-            let events_copied = copy_events(&src, &dest)?;
-            let snapshots_copied = copy_snapshots(&src, &dest)?;
-            copy_or_rebuild_output_ids(&src, &dest, from)?;
-            dest.execute_batch("COMMIT").map_err(error)?;
-
-            let _ = src.execute_batch("COMMIT");
-            src.close().map_err(|(_, failure)| error(failure))?;
-            (
-                events_copied,
-                content_copied,
-                arrays_copied,
-                snapshots_copied,
-            )
-        };
-
-        if let Some(fault) = fault {
-            fault("after_copy")?;
-        }
-
-        dest.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
-        for (_, sql) in all_schema
-            .iter()
-            .filter(|(_, sql)| !sql.starts_with("CREATE TABLE "))
-        {
-            dest.execute_batch(sql).map_err(error)?;
-        }
-        for (_, sql) in DERIVED_INDEXES {
-            dest.execute_batch(sql).map_err(error)?;
-        }
-        dest.execute_batch("COMMIT").map_err(error)?;
-
-        write_startup_progress(&path, from, FORMAT, 2, UpgradeStage::Index);
-        dest.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
-        text::backfill(&dest)?;
-        dest.execute_batch("COMMIT").map_err(error)?;
-
-        if table_count(&dest, "timeline_events")? != events_copied
-            || table_count(&dest, "timeline_content")? != content_copied
-            || table_count(&dest, "timeline_array_elements")? != arrays_copied
-            || table_count(&dest, "timeline_snapshots")? != snapshots_copied
-        {
-            return Err(error(
-                "migrated native store row counts disagree with source",
-            ));
-        }
+    for (_, sql) in all_schema
+        .iter()
+        .filter(|(_, sql)| sql.starts_with("CREATE TABLE "))
+    {
+        dest.execute_batch(sql).map_err(error)?;
     }
+    dest.execute("INSERT INTO agent_store_format VALUES (?1)", [FORMAT])
+        .map_err(error)?;
+
+    let (events_copied, content_copied, arrays_copied, snapshots_copied) = {
+        let src = Connection::open_with_flags(
+            v61_source_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(error)?;
+        src.busy_timeout(Duration::from_secs(5)).map_err(error)?;
+        functions(&src)?;
+        src.execute_batch("BEGIN").map_err(error)?;
+
+        dest.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
+        for (name, sql) in &all_schema {
+            if sql.starts_with("CREATE TABLE ") && !TRANSFORMED_TABLES.contains(name) {
+                copy_table_verbatim(&src, &dest, name)?;
+            }
+        }
+        let content_copied = copy_content(&src, &dest)?;
+        let arrays_copied = copy_arrays(&src, &dest)?;
+        let events_copied = copy_events(&src, &dest)?;
+        let snapshots_copied = copy_snapshots(&src, &dest)?;
+        copy_or_rebuild_output_ids(&src, &dest, from)?;
+        dest.execute_batch("COMMIT").map_err(error)?;
+
+        let _ = src.execute_batch("COMMIT");
+        src.close().map_err(|(_, failure)| error(failure))?;
+        (
+            events_copied,
+            content_copied,
+            arrays_copied,
+            snapshots_copied,
+        )
+    };
+
+    if let Some(fault) = fault {
+        fault("after_copy")?;
+    }
+
+    dest.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
+    for (_, sql) in all_schema
+        .iter()
+        .filter(|(_, sql)| !sql.starts_with("CREATE TABLE "))
+    {
+        dest.execute_batch(sql).map_err(error)?;
+    }
+    for (_, sql) in DERIVED_INDEXES {
+        dest.execute_batch(sql).map_err(error)?;
+    }
+    dest.execute_batch("COMMIT").map_err(error)?;
+
+    write_startup_progress(&path, from, FORMAT, 2, UpgradeStage::Index);
+    dest.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
+    text::backfill(&dest)?;
+    dest.execute_batch("COMMIT").map_err(error)?;
 
     write_startup_progress(&path, from, FORMAT, 3, UpgradeStage::Verify);
 
     if known_format(&schema(&dest)?, Some(i64::from(FORMAT))) != Some(FORMAT)
         || markers(&dest)? != [i64::from(FORMAT)]
     {
-        return Err(error("migrated native store has an unexpected schema"));
+        return Err(error("migrated native store has an unexpected v62 schema"));
+    }
+    if table_count(&dest, "timeline_events")? != events_copied
+        || table_count(&dest, "timeline_content")? != content_copied
+        || table_count(&dest, "timeline_array_elements")? != arrays_copied
+        || table_count(&dest, "timeline_snapshots")? != snapshots_copied
+    {
+        return Err(error(
+            "migrated native store row counts disagree with source",
+        ));
     }
     let integrity: Vec<String> = dest
         .prepare("PRAGMA integrity_check")

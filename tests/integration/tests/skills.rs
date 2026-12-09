@@ -108,7 +108,6 @@ async fn wait_skill_body(session: &Session, body: &str) {
         entry: SubmitEntry::Submit,
         branch_id: "main".into(),
         user: Some(UserInput {
-            citations: vec![],
             content: vec![ContentBlock::Text {
                 text: "/skill:b".into(),
             }],
@@ -140,7 +139,6 @@ async fn wait_skill(session: &Session, name: &str, body: &str) {
             content: vec![ContentBlock::Text {
                 text: format!("/skill:{name}"),
             }],
-            citations: vec![],
         }),
         mode: InputMode::Queue,
     };

@@ -4215,10 +4215,8 @@ impl App {
             }
             _ => return,
         };
-        self.composer.restore(dim_agent_types::UserInput {
-            content,
-            citations: vec![],
-        });
+        self.composer
+            .restore(dim_agent_types::UserInput { content });
     }
 
     fn dispatch_composer(
@@ -24026,7 +24024,6 @@ mod tests {
         );
         for text in ["first", "second"] {
             app.apply(Update::Withdrawn(dim_agent_types::UserInput {
-                citations: vec![],
                 content: vec![dim_agent_types::ContentBlock::Text { text: text.into() }],
             }));
         }
@@ -24046,7 +24043,6 @@ mod tests {
         app.composer.set_accepts_images(true);
         app.handle(ctrl_enter());
         app.apply(Update::Withdrawn(dim_agent_types::UserInput {
-            citations: vec![],
             content: vec![dim_agent_types::ContentBlock::Text {
                 text: "first".into(),
             }],
@@ -24058,7 +24054,6 @@ mod tests {
             .remove(0)
             .unwrap();
         app.apply(Update::Withdrawn(dim_agent_types::UserInput {
-            citations: vec![],
             content: vec![image.block()],
         }));
         assert_eq!(
@@ -24123,7 +24118,6 @@ mod tests {
             );
 
             app.apply(Update::Withdrawn(dim_agent_types::UserInput {
-                citations: vec![],
                 content: vec![dim_agent_types::ContentBlock::Text {
                     text: "first".into(),
                 }],
@@ -24187,7 +24181,6 @@ mod tests {
         );
 
         app.apply(Update::Withdrawn(dim_agent_types::UserInput {
-            citations: vec![],
             content: vec![dim_agent_types::ContentBlock::Text {
                 text: "first".into(),
             }],
@@ -24437,7 +24430,6 @@ mod tests {
             typed(&mut app, draft);
             app.handle(ctrl_enter());
             app.apply(Update::Withdrawn(dim_agent_types::UserInput {
-                citations: vec![],
                 content: vec![
                     dim_agent_types::ContentBlock::Text {
                         text: "see ".into(),
@@ -24756,13 +24748,11 @@ mod tests {
         );
         assert!(app.composer.is_empty());
         app.apply(Update::Withdrawn(dim_agent_types::UserInput {
-            citations: vec![],
             content: vec![dim_agent_types::ContentBlock::Text {
                 text: "first".into(),
             }],
         }));
         app.apply(Update::Withdrawn(dim_agent_types::UserInput {
-            citations: vec![],
             content: vec![dim_agent_types::ContentBlock::Text {
                 text: "second".into(),
             }],
@@ -24802,7 +24792,6 @@ mod tests {
             for (id, text) in [("first", "a"), ("second", "b")] {
                 let _ = text;
                 app.apply(Update::Withdrawn(dim_agent_types::UserInput {
-                    citations: vec![],
                     content: vec![dim_agent_types::ContentBlock::Text { text: id.into() }],
                 }));
             }
@@ -24872,7 +24861,6 @@ mod tests {
             Modifiers::CTRL,
         )));
         app.apply(Update::Withdrawn(dim_agent_types::UserInput {
-            citations: vec![],
             content: vec![dim_agent_types::ContentBlock::Text {
                 text: "first".into(),
             }],
@@ -24937,7 +24925,6 @@ mod tests {
         assert_eq!(describe(&sent.borrow()), ["withdraw:b"]);
         assert!(app.composer.is_empty());
         app.apply(Update::Withdrawn(dim_agent_types::UserInput {
-            citations: vec![],
             content: vec![dim_agent_types::ContentBlock::Text {
                 text: "second".into(),
             }],
@@ -25157,7 +25144,6 @@ mod tests {
     fn a_withdrawal_restores_the_operators_blocks_not_the_appended_context() {
         let (mut app, _sent, _home) = session_with_queue(true, &[]);
         app.apply(Update::Withdrawn(dim_agent_types::UserInput {
-            citations: vec![],
             content: vec![
                 dim_agent_types::ContentBlock::Text {
                     text: "Why does the parser stall?".into(),

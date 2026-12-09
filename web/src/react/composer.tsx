@@ -5,13 +5,13 @@ import { alwaysCommand, fileGrant } from "../approvals"
 import { RpcError } from "../rpc/client"
 import { moveImageOffsets, restoreQueuedContent, type RecalledImage } from "../features/chat/recall"
 import { translate } from "./i18n"
-import { citationText, restoreCitations, type CitationOrigin, type CitationTarget, type DraftCitation } from "./citation"
+import { citationText, type CitationOrigin, type CitationTarget, type DraftCitation } from "./citation"
 import { linkMentions, type FileMention } from "../mentions"
 import type { TimelineRow } from "../projection"
 import { emptyDraft, useComposerDraft, type Draft } from "./composer-draft"
 import { editStash, mergeStashedDraft, stashDraft, type StashedDraft } from "./composer-stash"
 import { StashPanel } from "./composer-stash-panel"
-import { type ApprovalRequest, type AskQuestion, type CitationRange, type MemberApprovalDescriptor, type PendingQuestion, type QueuedInput, type QuestionAnswer, type SubmitMode } from "../rpc/protocol"
+import { type ApprovalRequest, type AskQuestion, type MemberApprovalDescriptor, type PendingQuestion, type QueuedInput, type QuestionAnswer, type SubmitMode } from "../rpc/protocol"
 import { SKILL_TOKEN_PREFIX } from "../skill-token"
 import type { SessionView } from "../stores/chat"
 import { useComposerStore } from "../stores/composer"
@@ -193,7 +193,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
       const entry = entries[direction === "up" ? (index < 0 ? entries.length : index) - 1 : index + 1]
       if (!entry && direction === "up") return false
       const text = entry?.text ?? ""
-      store.write({ draft: text, mentions: [], quotes: entry?.citations && restoreCitations(text, entry.citations), literalSlash: text.startsWith("/") })
+      store.write({ draft: text, mentions: [], quotes: undefined, literalSlash: text.startsWith("/") })
       recalled.current = entry ? { id: entry.inputId, draft: store.read() } : null
       mentions.blur()
       return true
@@ -378,23 +378,17 @@ export function Composer({ session, connected, branchId, active = true, readOnly
     if (!text.trim() && files.length === 0 && pastes.length === 0 && images.length === 0) return
     let cursor = 0
     let body = ""
-    const citations: CitationRange[] = []
     const validQuotes = (draftQuotes ?? []).flatMap((quote) => {
       if (typeof quote === "string" || quote.at === undefined) return []
       const payload = citationText(quote)
-      return text.startsWith(payload, quote.at) ? [{ quote, start: quote.at, end: quote.at + payload.length, payload }] : []
+      return text.startsWith(payload, quote.at) ? [{ start: quote.at, end: quote.at + payload.length, payload }] : []
     }).sort((a, b) => a.start - b.start)
     function append(until: number) {
-      for (const { quote, start: quoteStart, end: quoteEnd, payload } of validQuotes) {
+      for (const { start: quoteStart, end: quoteEnd, payload } of validQuotes) {
         if (quoteStart < cursor) continue
         if (quoteEnd > until) break
         body += linkMentions(text.slice(cursor, quoteStart), fileMentions)
-        const start = body.length
         body += payload
-        if (quote.origin && citations.length < 100) {
-          const { id, sourceOffset } = quote.origin
-          citations.push({ sourceId: id, ...(sourceOffset === undefined ? {} : { sourceOffset }), start, quoteEnd: start + quote.block.length, end: body.length })
-        }
         cursor = quoteEnd
       }
       body += linkMentions(text.slice(cursor, until), fileMentions)
@@ -411,7 +405,6 @@ export function Composer({ session, connected, branchId, active = true, readOnly
     const submissionId = store.read().submissionId ?? randomId()
     store.write({ submissionId })
     await chat.submit(session.sessionId, branchId, body, { images: files, pastes, restored: placements,
-      ...(citations.length ? { citations } : {}),
       onProgress: (uploadProgress) => store.write({ uploadProgress }) }, mode, submissionId)
     store.write({ ...emptyDraft, busy: true })
     mentions.blur()
@@ -444,12 +437,8 @@ export function Composer({ session, connected, branchId, active = true, readOnly
         const insertion = next.next
         const recalled = restoreQueuedContent(next.draft, next.images, input.content, insertion, batch)
         const delta = recalled.next - insertion
-        nextQuotes = [
-          ...nextQuotes.map((quote) => typeof quote !== "string" && quote.at !== undefined && quote.at >= insertion
-            ? { ...quote, at: quote.at + delta } : quote),
-          ...restoreCitations(recalled.draft, recalled.citations ?? []),
-        ].sort((left, right) => (typeof left === "string" ? Infinity : left.at ?? Infinity) -
-          (typeof right === "string" ? Infinity : right.at ?? Infinity))
+        nextQuotes = nextQuotes.map((quote) => typeof quote !== "string" && quote.at !== undefined && quote.at >= insertion
+          ? { ...quote, at: quote.at + delta } : quote)
         next = recalled
         store.write({ draft: next.draft, restored: next.images, quotes: nextQuotes })
       }

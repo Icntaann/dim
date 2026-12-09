@@ -19,7 +19,6 @@ const Mermaid = lazy(() => import("./mermaid-diagram"))
 const streamingBlock = createContext(false)
 const markdownSession = createContext<string | undefined>(undefined)
 const closedFences = new WeakSet<Element>()
-const citationCards = new WeakMap<Element, ReactNode>()
 const taskLinks = new WeakMap<Element, NonNullable<ReturnType<TaskReference>>>()
 const decoder = new TextDecoder()
 const encoder = new TextEncoder()
@@ -27,7 +26,6 @@ const cache = new Map<string, string>()
 const cacheLimit = 500_000
 let cachedSize = 0
 
-type MarkdownEmbed = { start: number; end: number; content: ReactNode }
 type ReplyImages = { sessionId: string; images?: readonly PreviewImage[] }
 
 const schema = {
@@ -97,9 +95,6 @@ function CodeSource({ code, language, streaming, wrap }: { code: string; languag
 }
 
 const components = {
-  "dim-citation": function MarkdownCitation({ node }: ExtraProps) {
-    return node && citationCards.get(node)
-  },
   "dim-task": function MarkdownTask({ node }: ExtraProps) {
     const task = node && taskLinks.get(node)
     if (!node || !task) return null
@@ -160,29 +155,10 @@ const components = {
       <Mermaid code={text} source={source} title={title} wrap={wrapButton} copy={copy} />
     </Suspense> : fence
   },
-} satisfies Partial<Components> & Record<"dim-citation" | "dim-task", (props: ExtraProps) => ReactNode>
+} satisfies Partial<Components> & Record<"dim-task", (props: ExtraProps) => ReactNode>
 
-function renderMarkdown(original: string, streaming: boolean, id: string, user: boolean, engine: Words,
-  session: ReturnType<Words["createHtmlSession"]> | undefined, embeds?: readonly MarkdownEmbed[], taskReference?: TaskReference, replyImages?: ReplyImages) {
-  let text = original
-  let slots: Map<string, ReactNode> | undefined
-  if (embeds?.length) {
-    slots = new Map()
-    const fence = "```\n```"
-    const block = fence + "\n\n"
-    let cursor = 0
-    let bytes = 0
-    text = ""
-    for (const { start, end, content } of embeds) {
-      const before = original.slice(cursor, start) + "\n\n"
-      bytes += encoder.encode(before).length
-      slots.set(`${bytes}-${bytes + fence.length}`, content)
-      text += before + block
-      bytes += block.length
-      cursor = end
-    }
-    text += original.slice(cursor)
-  }
+function renderMarkdown(text: string, streaming: boolean, id: string, user: boolean, engine: Words,
+  session: ReturnType<Words["createHtmlSession"]> | undefined, taskReference?: TaskReference, replyImages?: ReplyImages) {
   const key = `${user ? "u" : "a"}${text}`
   let html = streaming ? undefined : cache.get(key)
   if (html === undefined) {
@@ -200,18 +176,6 @@ function renderMarkdown(original: string, streaming: boolean, id: string, user: 
     }
   }
   const tree = sanitize(fromHtml(html, { fragment: true }), { ...schema, clobberPrefix: id })
-  if (slots && tree.type === "root") {
-    for (const child of tree.children) {
-      if (child.type !== "element" || child.tagName !== "pre") continue
-      const position = child.properties.dataSourcepos
-      if (typeof position !== "string" || !slots.has(position)) continue
-      citationCards.set(child, slots.get(position))
-      slots.delete(position)
-      child.tagName = "dim-citation"
-      child.children = []
-    }
-  }
-  if (slots?.size) return renderMarkdown(original, streaming, id, user, engine, session, undefined, taskReference, replyImages)
   const fragments = new Set<string>()
   const links: Element[] = []
   const headings: Element[] = []
@@ -330,9 +294,9 @@ function ReplyGallery({ images }: { images?: readonly PreviewImage[] }) {
   </div>
 }
 
-type Props = { text: string; sessionId?: string; streaming?: boolean; user?: boolean; embeds?: readonly MarkdownEmbed[]; taskReference?: TaskReference; replyImages?: ReplyImages }
+type Props = { text: string; sessionId?: string; streaming?: boolean; user?: boolean; taskReference?: TaskReference; replyImages?: ReplyImages }
 
-function MarkdownContent({ text, sessionId, streaming = false, user = false, embeds, taskReference, replyImages }: Props) {
+function MarkdownContent({ text, sessionId, streaming = false, user = false, taskReference, replyImages }: Props) {
   const engine = use(words)
   const locale = useStoreValue(readLocale)
   const htmlSession = useRef<ReturnType<Words["createHtmlSession"]>>(undefined)
@@ -341,19 +305,19 @@ function MarkdownContent({ text, sessionId, streaming = false, user = false, emb
   const content = useMemo(() => {
     void locale
     if (engine) {
-      try { return renderMarkdown(text, streaming, `message-${id}-`, user, engine, htmlSession.current, embeds, taskReference, replyImages) } catch {}
+      try { return renderMarkdown(text, streaming, `message-${id}-`, user, engine, htmlSession.current, taskReference, replyImages) } catch {}
     }
     return <><div className="rw-markdown-source">{text}</div><ReplyGallery images={replyImages?.images} /></>
-  }, [text, streaming, user, id, engine, embeds, taskReference, replyImages, locale])
+  }, [text, streaming, user, id, engine, taskReference, replyImages, locale])
   return <markdownSession.Provider value={sessionId ?? replyImages?.sessionId}>
     <streamingBlock.Provider value={streaming}>{content}</streamingBlock.Provider>
   </markdownSession.Provider>
 }
 
-export const Markdown = memo(function Markdown({ text, sessionId, streaming, user, embeds, taskReference, replyImages }: Props) {
+export const Markdown = memo(function Markdown({ text, sessionId, streaming, user, taskReference, replyImages }: Props) {
   return <div className="rw-markdown" data-streaming={streaming || undefined} dir="auto">
     <Suspense fallback={<div className="rw-markdown-source">{text}</div>}>
-      <MarkdownContent text={text} sessionId={sessionId} streaming={streaming} user={user} embeds={embeds} taskReference={taskReference} replyImages={replyImages} />
+      <MarkdownContent text={text} sessionId={sessionId} streaming={streaming} user={user} taskReference={taskReference} replyImages={replyImages} />
     </Suspense>
   </div>
 })

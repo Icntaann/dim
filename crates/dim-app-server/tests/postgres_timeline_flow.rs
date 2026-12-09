@@ -444,34 +444,8 @@ async fn previous_formats_convert_payloads_and_traces_atomically() {
             .query_one("SELECT version FROM dim_store_format", &[])
             .await
             .unwrap();
-        assert_eq!(state.get::<_, i32>(0), 5);
+        assert_eq!(state.get::<_, i32>(0), 4);
         pg.shutdown().await.unwrap();
-        if version == 2 {
-            // Older Web CLI v4 had deduplicated requests but no title column.
-            client
-                .batch_execute("ALTER TABLE timeline_branches DROP COLUMN title; UPDATE dim_store_format SET version=4 WHERE singleton")
-                .await
-                .unwrap();
-            let reopened = PostgresStorage::open(scoped.as_str()).await.unwrap();
-            assert_eq!(reopened.store_id(), id);
-            let pg = PostgresTimelineStore::new(reopened);
-            assert_eq!(
-                serde_json::to_vec(
-                    &dim_agent_runtime::testing::store_records(pg.as_ref(), &key, 1..=2)
-                        .await
-                        .unwrap()
-                )
-                .unwrap(),
-                serde_json::to_vec(&batch).unwrap()
-            );
-            let marker = client
-                .query_one("SELECT version, EXISTS(SELECT FROM pg_attribute WHERE attrelid = 'timeline_branches'::regclass AND attname = 'title' AND NOT attisdropped) FROM dim_store_format", &[])
-                .await
-                .unwrap();
-            assert_eq!(marker.get::<_, i32>(0), 5);
-            assert!(marker.get::<_, bool>(1));
-            pg.shutdown().await.unwrap();
-        }
         client
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await

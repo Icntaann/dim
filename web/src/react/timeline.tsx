@@ -10,8 +10,7 @@ import { failureDetails, retryAnnouncement, retrySeconds, retryStatus } from "..
 import type { AccountUsage } from "../rpc/management"
 import type { ImageBlock, ModelRetryProgress, QueuedInput } from "../rpc/protocol"
 import type { HistoryReadFailure } from "../stores/chat"
-import { useToastStore } from "../stores/toast"
-import { citationCommentPrefix, citationExcerpt, type CitationOrigin, type CitationTarget } from "./citation"
+import type { CitationOrigin, CitationTarget } from "./citation"
 import { captureCitation, CitationSelection, citationRange } from "./citation-selection"
 import { Markdown, MarkdownPreview } from "./chat-markdown"
 import type { TaskReference } from "./delegations"
@@ -126,7 +125,6 @@ type TimelineProps = {
   connected: boolean
   readOnly?: boolean
   loadEarlier: () => Promise<unknown>
-  loadCitationSource: (id: string, signal: AbortSignal) => Promise<boolean>
   actions?: MessageActions
   /** The model retry this line is waiting for, when one is due. */
   retry?: ModelRetryProgress
@@ -135,7 +133,7 @@ type TimelineProps = {
 
 export type TimelineHandle = { revealCitation: (target: CitationTarget) => boolean }
 
-export function Timeline({ ref, sessionId, rows, queued, active, working, earlier, loadingEarlier, historyError, connected, readOnly = false, loadEarlier, loadCitationSource, actions, retry, children }: TimelineProps) {
+export function Timeline({ ref, sessionId, rows, queued, active, working, earlier, loadingEarlier, historyError, connected, readOnly = false, loadEarlier, actions, retry, children }: TimelineProps) {
   const planUsage = usePlanRecoveryUsage(rows, active && connected && !readOnly)
   const viewport = useRef<HTMLDivElement>(null)
   const transcript = useRef<HTMLOListElement>(null)
@@ -151,10 +149,6 @@ export function Timeline({ ref, sessionId, rows, queued, active, working, earlie
   const findInput = useRef<HTMLInputElement>(null)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set())
   const [citation, setCitation] = useState<CitationTarget>()
-  const [loadedCitation, setLoadedCitation] = useState<CitationTarget>()
-  const [loadingCitation, setLoadingCitation] = useState(false)
-  const citationRead = useRef<AbortController>(undefined)
-  const [toasts] = useState(useToastStore)
   const citationJump = useRef<CitationTarget>(undefined)
   const previousWorkKeys = useRef(new Map<string, string>())
   const { allItems, folds, replyImages } = useMemo(() => groupExecution(rows, queued, previousWorkKeys.current), [rows, queued])
@@ -269,38 +263,6 @@ export function Timeline({ ref, sessionId, rows, queued, active, working, earlie
     return true
   }, [active, folds, sources])
   useImperativeHandle(ref, () => ({ revealCitation }), [revealCitation])
-  useLayoutEffect(() => {
-    if (loadedCitation && revealCitation(loadedCitation)) setLoadedCitation(undefined)
-  }, [loadedCitation, revealCitation])
-  useLayoutEffect(() => {
-    if (!active) {
-      setLoadedCitation(undefined)
-      setLoadingCitation(false)
-    }
-    return () => {
-      citationRead.current?.abort()
-      citationRead.current = undefined
-    }
-  }, [active])
-
-  const openCitation = useCallback(async (target: CitationTarget) => {
-    if (!active || citationRead.current || revealCitation(target)) return
-    if (loadingEarlier) return
-    const request = new AbortController()
-    citationRead.current = request
-    setLoadingCitation(true)
-    try {
-      const found = await loadCitationSource(target.id, request.signal)
-      if (request.signal.aborted) return
-      if (found) setLoadedCitation(target)
-      else toasts.push({ tone: "info", title: translate("composer.citationUnavailable") })
-    } finally {
-      if (citationRead.current === request) {
-        citationRead.current = undefined
-        setLoadingCitation(false)
-      }
-    }
-  }, [active, revealCitation, loadingEarlier, loadCitationSource, toasts])
 
   const citationKey = citation && sources.get(citation.id)
   const citationIndex = citationKey === undefined ? undefined : itemIndices.get(citationKey)
@@ -415,8 +377,8 @@ export function Timeline({ ref, sessionId, rows, queued, active, working, earlie
   }, [lastContent, following])
 
   useEffect(() => {
-    if (active && connected && historyVisible && !following && earlier && !loadingEarlier && !historyError && !loadingCitation && !pagedAutomatically.current) void readHistory()
-  }, [active, connected, historyVisible, following, earlier, loadingEarlier, historyError, loadingCitation])
+    if (active && connected && historyVisible && !following && earlier && !loadingEarlier && !historyError && !pagedAutomatically.current) void readHistory()
+  }, [active, connected, historyVisible, following, earlier, loadingEarlier, historyError])
 
   async function readHistory() {
     if (!connected || loadingEarlier || readInFlight.current) return
@@ -536,8 +498,7 @@ export function Timeline({ ref, sessionId, rows, queued, active, working, earlie
                   }} />
                   : item.kind === "execution"
                   ? <Execution item={item} sessionId={sessionId} expanded={expanded} toggle={toggle} />
-                  : <TranscriptRow row={item} sessionId={sessionId} actions={actions} openCitation={openCitation}
-                    citationBusy={loadingCitation || loadingEarlier}
+                  : <TranscriptRow row={item} sessionId={sessionId} actions={actions}
                     replyImages={replyImages.get(item.key)} planUsage={planUsage} readOnly={readOnly}
                     expanded={expanded.has(item.key)} toggle={(open) => toggle(item.key, open)} />}
               </li>
@@ -875,27 +836,10 @@ function MessageTime({ at }: { at: number }) {
   </time>
 }
 
-function UserMessageBody({ row, sessionId, expanded, toggle, openCitation, citationBusy }: {
+function UserMessageBody({ row, sessionId, expanded, toggle }: {
   row: UserMessage; sessionId: string; expanded: boolean; toggle: (open: boolean) => void
-  openCitation: (target: CitationTarget) => Promise<void>; citationBusy: boolean
 }) {
-  const { text, citations } = row
-  const locale = useStoreValue(readLocale)
-  const cards = useMemo(() => {
-    void locale
-    return citations?.map(({ sourceId, sourceOffset, start, quoteEnd, end }) => {
-      const selected = citationExcerpt(text.slice(start, quoteEnd))
-      const excerpt = selected.trim().replace(/\s+/g, " ")
-      const comment = text.slice(quoteEnd + citationCommentPrefix.length, end)
-      const card = <div className="rw-sent-citation">
-        <button type="button" className="rw-sent-citation-card" title={excerpt} dir="auto" aria-disabled={citationBusy}
-          aria-label={translate("composer.citationSource", { quote: excerpt })}
-          onClick={() => { if (!citationBusy) void openCitation({ id: sourceId, sourceOffset, excerpt: selected }) }}><span>{excerpt}</span></button>
-        {comment && <div className="rw-sent-citation-comment" dir="auto">{comment}</div>}
-      </div>
-      return { start, end, content: card }
-    })
-  }, [text, citations, openCitation, citationBusy, locale])
+  const { text } = row
   const content = useRef<HTMLDivElement>(null)
   const id = useId()
   const [foldable, setFoldable] = useState(false)
@@ -913,7 +857,7 @@ function UserMessageBody({ row, sessionId, expanded, toggle, openCitation, citat
     <div id={id} className="rw-user-body" data-folded={foldable && !expanded || undefined}
       style={expanded ? undefined : { maxHeight: `${collapsedHeight}rem` }}
       onFocusCapture={() => { if (foldable && !expanded) toggle(true) }}>
-      <div ref={content}><Markdown text={text} sessionId={sessionId} user embeds={cards} /></div>
+      <div ref={content}><Markdown text={text} sessionId={sessionId} user /></div>
     </div>
     {foldable && <button className="rw-user-fold" type="button" aria-controls={id} aria-expanded={expanded}
       onClick={() => toggle(!expanded)}>{translate(expanded ? "chat.showLess" : "chat.showFullMessage")}</button>}
@@ -979,9 +923,8 @@ function RetryBar({ retry }: { retry: ModelRetryProgress }) {
   </p>
 }
 
-function TranscriptRow({ row, sessionId, actions, expanded, toggle, openCitation, citationBusy, planUsage, readOnly, replyImages }: {
+function TranscriptRow({ row, sessionId, actions, expanded, toggle, planUsage, readOnly, replyImages }: {
   row: TranscriptItem; sessionId: string; actions?: MessageActions; expanded: boolean; toggle: (open: boolean) => void
-  openCitation: (target: CitationTarget) => Promise<void>; citationBusy: boolean
   planUsage?: AccountUsage; readOnly: boolean; replyImages?: readonly ImageBlock[]
 }) {
   const assistantImages = useMemo(() => row.kind === "assistant" && row.turnEnd !== undefined
@@ -991,7 +934,7 @@ function TranscriptRow({ row, sessionId, actions, expanded, toggle, openCitation
     case "user":
       return <article className="rw-user" aria-label="Your message">
         {row.images && <Attachments sessionId={sessionId} images={row.images} />}
-        {row.text && <UserMessageBody row={row} sessionId={sessionId} expanded={expanded} toggle={toggle} openCitation={openCitation} citationBusy={citationBusy} />}
+        {row.text && <UserMessageBody row={row} sessionId={sessionId} expanded={expanded} toggle={toggle} />}
         {row.pending === "applied" && <small className="rw-muted">{translate("chat.inputPending")}</small>}
         <MessageControls text={row.text} actions={actions} user={row} origin={{ id: row.inputId }} />
       </article>

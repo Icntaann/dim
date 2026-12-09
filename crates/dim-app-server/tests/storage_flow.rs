@@ -11471,39 +11471,6 @@ async fn a_format_54_store_reaches_the_same_schema_as_v55() {
 }
 
 #[tokio::test]
-async fn a_main_v57_store_keeps_its_session_launch_keys_after_the_citation_upgrade() {
-    let database = Database::new();
-    let connection = Connection::open(&database.0).unwrap();
-    let mut statements = schema_of(57);
-    statements.sort_by_key(|sql| {
-        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
-    });
-    for sql in statements {
-        connection.execute_batch(&sql).unwrap();
-    }
-    connection
-        .execute_batch(
-            "INSERT INTO agent_store_format VALUES (57);
-             INSERT INTO session_launch_keys (launch_id, fingerprint, published, created_at_ms)
-             VALUES ('done', 'original-fingerprint', 1, 17);",
-        )
-        .unwrap();
-    let keys = rows(&connection, "session_launch_keys");
-    drop(connection);
-
-    let migration = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
-    assert_eq!((migration.from, migration.to), (57, STORE_FORMAT));
-    let connection = Connection::open(&database.0).unwrap();
-    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
-    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
-    assert_eq!(rows(&connection, "session_launch_keys"), keys);
-}
-
-/// A v53 daemon must not read the store a v54 one wrote (#2235 PR 1b): the
-/// v54 rows' `auto_compact_window_explicit` fields fail its strict decode,
-/// so the marker boundary — a store whose format is beyond the daemon's —
-/// is what keeps the admission refusal ahead of the first business read.
-#[tokio::test]
 async fn a_format_54_store_is_refused_at_admission_by_an_older_daemon() {
     let newer = Database::new();
     let future = STORE_FORMAT + 1;
@@ -11539,79 +11506,6 @@ async fn a_v57_store_upgrades_in_place_once() {
     upgrades_in_place_once(&database, connection, 57).await;
 }
 
-#[tokio::test]
-async fn web_v60_and_main_v62_history_survives_offline_migration() {
-    for from in [60, 62] {
-        let database = Database::new();
-        let db = SqliteStorage::open(database.0.clone()).unwrap();
-        let store = SqliteTimelineStore::new(db.clone());
-        store
-            .create_session("migration", &SessionConfig::default())
-            .await
-            .unwrap();
-        let input = dim_agent_types::UserInput {
-            content: vec![dim_agent_types::ContentBlock::Text {
-                text: "quoted".into(),
-            }],
-            citations: if from == 60 {
-                vec![dim_agent_types::InputCitation {
-                    source_id: "original-event".into(),
-                    source_offset: Some(4),
-                    block: 0,
-                    start: 0,
-                    quote_end: 6,
-                    end: 6,
-                }]
-            } else {
-                vec![]
-            },
-        };
-        append(
-            &store,
-            key("migration", "main"),
-            vec![record(
-                1,
-                EventKind::InputMessage(InputMessageData {
-                    user: Some(input),
-                    ..Default::default()
-                }),
-            )],
-        )
-        .await
-        .unwrap();
-        drop(store);
-        db.close().await.unwrap();
-        let connection = Connection::open(&database.0).unwrap();
-        if from == 60 {
-            downgrade_v62_to_v60(&connection);
-        } else {
-            connection.execute_batch(
-                "DROP TABLE agent_store_format;
-                 CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 62));
-                 INSERT INTO agent_store_format VALUES (62)",
-            ).unwrap();
-        }
-        drop(connection);
-        assert!(SqliteStorage::open(database.0.clone()).is_err());
-        let export = async || {
-            let mut buffer = Vec::new();
-            dim_app_server::storage::export_timeline(database.0.clone(), "migration", &mut buffer)
-                .await
-                .unwrap();
-            String::from_utf8(buffer).unwrap()
-        };
-        let before = export().await;
-        assert_eq!(before.contains("original-event"), from == 60);
-        let migration = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
-        assert_eq!((migration.from, migration.to), (from, STORE_FORMAT));
-        let backup = Connection::open(migration.backup.unwrap()).unwrap();
-        assert_eq!(marker(&backup), [i64::from(from)]);
-        assert!(export().await.lines().skip(1).eq(before.lines().skip(1)));
-    }
-}
-
-/// The replay record is an event-body field: a fork copies it verbatim and the
-/// v1 export envelope carries it unchanged.
 #[tokio::test]
 async fn a_response_record_survives_fork_and_export() {
     use dim_agent_types::ProviderResponseOutput;

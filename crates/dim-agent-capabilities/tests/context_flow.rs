@@ -1944,7 +1944,6 @@ async fn a_restored_queue_writes_one_owed_deletion_for_a_handover_input() {
         .append(
             EventKind::InputMessage(InputMessageData {
                 user: Some(UserInput {
-                    citations: vec![],
                     content: vec![ContentBlock::Text {
                         text: "handover text".into(),
                     }],

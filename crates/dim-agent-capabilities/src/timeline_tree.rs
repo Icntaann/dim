@@ -6152,7 +6152,6 @@ fn first_input(parent: &str, data: &BranchCreateData, idle_notice: IdleNotice) -
         BranchSource::Host { .. } => (
             vec![host_line_identity(&data.branch, parent)],
             Some(UserInput {
-                citations: vec![],
                 content: vec![ContentBlock::Text {
                     text: data.prompt.clone(),
                 }],
@@ -6161,7 +6160,6 @@ fn first_input(parent: &str, data: &BranchCreateData, idle_notice: IdleNotice) -
         BranchSource::User { .. } => (
             vec![user_line_identity(&data.branch, parent)],
             Some(UserInput {
-                citations: vec![],
                 content: vec![ContentBlock::Text {
                     text: data.prompt.clone(),
                 }],

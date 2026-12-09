@@ -1182,16 +1182,9 @@ function uploadReason(body: string): string {
     // Each recalled file keeps the draft offset it stood at; the text around
     // them is sent as the runs those offsets split it into.
     const content: OperatorBlock[] = []
-    const citations: NonNullable<UserInput["citations"]> = []
-    const ranges = useConnectionStore().supports("session.submit.citations") ? attachments.citations ?? [] : []
     let cursor = 0
     function appendText(end: number) {
       if (end <= cursor) return
-      const block = content.length
-      for (const cite of ranges) {
-        if (cite.start < cursor || cite.end > end) continue
-        citations.push({ ...cite, block, start: cite.start - cursor, quoteEnd: cite.quoteEnd - cursor, end: cite.end - cursor })
-      }
       content.push({ type: "text", text: body.slice(cursor, end) })
       cursor = end
     }
@@ -1230,9 +1223,8 @@ function uploadReason(body: string): string {
       content.push({ type: "image", source })
     }
     const params: Record<string, unknown> = { sessionId, branchId, submissionId, mode }
-    if (citations.length) params.user = { content, citations } satisfies UserInput
-    else if (content.every((block) => block.type === "text")) params.text = content.map((block) => block.text).join("\n")
-    else params.user = { content }
+    if (content.every((block) => block.type === "text")) params.text = content.map((block) => block.text).join("\n")
+    else params.user = { content } satisfies UserInput
     const { event } = await client().call("session.submit", params, readSubmit)
     if (uploadedPastes.get(pasteScope)?.submissionId === submissionId) uploadedPastes.delete(pasteScope)
     return event.id

@@ -818,17 +818,6 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   const canReport = active && connected && session.status === "ready" &&
     ["session.report.prepare", "session.report.plan", "session.report.generate", "session.report.cancel"].every((method) => session.methods.includes(method))
 
-  const loadCitationSource = useCallback(async (id: string, signal: AbortSignal) => {
-    while (!signal.aborted) {
-      const view = chat.views[session.sessionId]
-      const line = view?.defaultBranchId === branchId ? view : view?.branches[branchId]
-      if (!line) return false
-      if (line.rows.some((row) => row.kind === "user" ? row.inputId === id : row.kind === "assistant" && row.sourceId === id)) return true
-      if (!line.earlier || !await chat.loadEarlier(session.sessionId, branchId)) return false
-    }
-    return false
-  }, [session.sessionId, branchId])
-
   async function perform(selected: ConversationAction, prompt: string, form: HTMLFormElement) {
     if (selected.kind === "branch") {
       const child = await chat.createLine(session.sessionId, branchId, selected.cut, prompt)
@@ -852,7 +841,6 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
       fork: canForkMessage ? (cut) => setAction({ kind: "fork", cut, scope: "before-message" }) : undefined,
       forkTurn: canForkMessage ? (cut) => setAction({ kind: "fork", cut, scope: "after-turn" }) : undefined,
     }}
-    loadCitationSource={loadCitationSource}
     loadEarlier={() => chat.loadEarlier(session.sessionId, branchId)}>
     {(failed || retrying) && <div className="rw-line-load-error">
       {failed && <p className="rw-error" role="alert">{centreFailed ? session.error : branch?.error}</p>}
