@@ -26895,7 +26895,6 @@ mod tests {
                         ..
                     }))
                 ));
-                let cancelled_note;
                 if cancelled {
                     press(&mut app, KeyCode::Esc);
                     assert!(matches!(
@@ -26914,9 +26913,6 @@ mod tests {
                         press(&mut app, KeyCode::Down);
                     }
                     press(&mut app, KeyCode::Tab);
-                    cancelled_note = "cancelled";
-                } else {
-                    cancelled_note = "control";
                 }
                 // A late matching reply: only the uncancelled control path
                 // writes the ZIP (and the email path opens the draft).

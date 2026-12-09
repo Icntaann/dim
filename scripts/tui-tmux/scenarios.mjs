@@ -455,35 +455,37 @@ const scenarios = [
     title: 'The /report panel saves locally, opens an email draft after saving, and survives post-generation navigation',
     async run(tui) {
       await tui.setup({respond: async () => ({text: ANSWER})});
-      const terminal = await tui.launch([], {waitForComposer: true});
-      const submit = (text) => { terminal.send(text); terminal.key('Enter'); };
-      const dirs = [tui.home, process.cwd()];
-      const list = () =>
-        dirs.flatMap((d) =>
-          fs
-            .readdirSync(d, {withFileTypes: true})
-            .filter((e) => e.isFile() && e.name.startsWith('dim-report-'))
-            .map((e) => path.join(d, e.name)),
-        );
-      const before = new Set(list());
-      // Only the ZIPs this run created count: leftovers from earlier runs
-      // must not satisfy the assertions.
-      const zips = () => list().filter((f) => !before.has(f));
+      // Everything the report flow touches stays inside this case's temp
+      // workspace: the ZIP lands there, and the email path runs in manual
+      // mode so no real mail client is involved.
+      const workspace = path.join(tui.root, 'workspace');
+      fs.mkdirSync(workspace, {recursive: true});
+      const zips = () =>
+        fs
+          .readdirSync(workspace, {withFileTypes: true})
+          .filter((e) => e.isFile() && e.name.startsWith('dim-report-'))
+          .map((e) => path.join(workspace, e.name));
       // Closing the result panel via its own Close row (Down clamps at the
-      // last row) is deterministic; the panel's Esc is not (see the PR).
-      // The composer may recall the /report text; clear it before the next
-      // pass.
+      // last row) is deterministic; the composer may recall the /report
+      // text, so it is cleared afterwards.
       const closeReport = async () => {
         for (let i = 0; i < 6; i++) terminal.key('Down');
         terminal.key('Enter');
         await waitUntil(() => terminal.capture().includes('Ctrl+J newline'), {
           describe: 'the composer after closing the report panel',
         });
-        for (let i = 0; i < 10; i++) terminal.key('BSpace');
+        for (let i = 0; i < 12; i++) terminal.key('BSpace');
       };
+      const terminal = await tui.launch([], {
+        cwd: workspace,
+        env: {DIMCODE_OAUTH_MANUAL: '1'},
+        waitForComposer: true,
+      });
+      const submit = (text) => { terminal.send(text); terminal.key('Enter'); };
       submit('Check the report flow');
       await terminal.waitFor(ANSWER);
-      // Pass 1: the email intent saves the ZIP and opens the draft view.
+      // Pass 1: the email action saves the ZIP and opens the manual
+      // details view (no real mail client is launched).
       submit('/report');
       await terminal.waitFor('Create a session report');
       await terminal.waitFor('Save the report ZIP locally');
@@ -493,13 +495,12 @@ const scenarios = [
       terminal.key('Enter');
       await waitUntil(() => zips().length === 1, {describe: 'the email action saving the ZIP'});
       await terminal.waitFor('Email details');
-      // The mail-details view opens on top: one Esc returns to the result
-      // panel, which stays operable after generation.
+      // The result panel stays operable after generation.
       terminal.key('Escape');
       await terminal.waitFor('Report ready');
       terminal.key('Down', 'Tab', 'Up');
       await terminal.waitFor('Save ZIP');
-      await closeReport();
+      await closeReport(terminal);
       // Pass 2: the local save.
       submit('/report');
       await terminal.waitFor('Save the report ZIP locally');
@@ -511,9 +512,9 @@ const scenarios = [
       await terminal.waitFor('Report ready');
       terminal.key('Down', 'Tab');
       await terminal.waitFor('Preview ZIP files');
-      await closeReport();
+      await closeReport(terminal);
       assert.equal(zips().length, 2);
-      for (const file of zips()) fs.rmSync(file);
+      // The case teardown recycles the workspace with the report ZIPs.
       await exitWith(terminal);
     },
   },
