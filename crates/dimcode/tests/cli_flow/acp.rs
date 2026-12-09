@@ -6110,8 +6110,10 @@ fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
             ("codemode-blank", "codemode", json!({"title":" \n ","code":"return 1"}), Value::Null),
             ("agent-blank", "agent", json!({"action":"request","title":" \n ","prompt":"Review"}), Value::Null),
             ("read-spaces", "read", json!({"path":" src/parser.rs "}), Value::Null),
+            ("read-blank-path", "read", json!({"path":"   "}), Value::Null),
             ("web-fetch-spaces", "web_fetch", json!({"url":" https://example.com/page "}), Value::Null),
             ("exec-spaces", "exec", json!({"command":"  echo spaced  ","title":"   "}), Value::Null),
+            ("exec-blank-command", "exec", json!({"command":"   "}), Value::Null),
         ];
         for (index, (id, name, input, mcp)) in calls.iter().enumerate() {
             let sequence = 12 + index as u64;
@@ -6194,6 +6196,11 @@ fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
         "a read path keeps its surrounding spaces"
     );
     assert_eq!(
+        announced("read-blank-path")["title"],
+        "read",
+        "a blank read path is absent"
+    );
+    assert_eq!(
         announced("web-fetch-spaces")["title"],
         " https://example.com/page ",
         "a fetch URL keeps its surrounding spaces"
@@ -6202,6 +6209,11 @@ fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
         announced("exec-spaces")["title"],
         "echo spaced",
         "a blank exec title falls back to the command"
+    );
+    assert_eq!(
+        announced("exec-blank-command")["title"],
+        "exec",
+        "a blank command is absent, so the exec title falls back to the name"
     );
     peer.close();
     daemon.join().unwrap();

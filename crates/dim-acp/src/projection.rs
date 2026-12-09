@@ -1080,6 +1080,7 @@ mod tests {
         let input = json!({"path":" src/parser.rs ","command":"  echo  hi  ","title":"   "});
         assert_eq!(argument(&input, "path"), Some(" src/parser.rs "));
         assert_eq!(argument(&input, "command"), Some("  echo  hi  "));
+        assert_eq!(argument(&json!({"path":"   "}), "path"), None);
         assert_eq!(title_argument(&input, "title"), None);
         assert_eq!(
             title_argument(&json!({"title":"  Run  tests  "}), "title"),
