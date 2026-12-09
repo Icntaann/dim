@@ -26442,6 +26442,7 @@ mod tests {
             let narrow_de = report.render(32, 34, &app.palette).join("\n");
             crate::ui::i18n::set(crate::locale::Locale::En);
             assert!(narrow_de.contains("ZIP lokal speichern"), "{narrow_de}");
+            assert!(narrow_de.contains("ZIP speichern + Entwurf"), "{narrow_de}");
         }
         press(&mut app, KeyCode::Char(' '));
         assert!(matches!(

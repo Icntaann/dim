@@ -488,7 +488,10 @@ const scenarios = [
       // details view (no real mail client is launched).
       submit('/report');
       await terminal.waitFor('Create a session report');
-      await terminal.waitFor('Save the report ZIP locally');
+      // The plan preparation is asynchronous: wait for the prepared summary
+      // before the generate row carries its final label.
+      await terminal.waitFor('Includes app version');
+      await terminal.waitFor('Save report ZIP locally');
       terminal.key('Down', 'Enter');
       await terminal.waitFor('Sensitive values are redacted');
       for (let i = 0; i < 6; i++) terminal.key('Down');
@@ -503,7 +506,10 @@ const scenarios = [
       await closeReport(terminal);
       // Pass 2: the local save.
       submit('/report');
-      await terminal.waitFor('Save the report ZIP locally');
+      // The plan preparation is asynchronous: wait for the prepared summary
+      // before the generate row carries its final label.
+      await terminal.waitFor('Includes app version');
+      await terminal.waitFor('Save report ZIP locally');
       terminal.key('Down', 'Enter');
       await terminal.waitFor('Sensitive values are redacted');
       for (let i = 0; i < 5; i++) terminal.key('Down');
