@@ -45,6 +45,7 @@ const readSidebarCollapsed = () => ui.sidebarCollapsed
 const readExtensionSelection = () => ui.detailOpen ? ui.extension : undefined
 const readDetailWidth = () => ui.detailWidth
 const readHiddenBranches = () => archive.hiddenBranches
+const SIDEBAR_READ_CONCURRENCY = 4
 
 const settingsPages = [
   { id: "account", en: "Account", zh: "账户" },
@@ -151,6 +152,7 @@ export function WorkspaceApp() {
   const checkedForkMarkers = useRef(new Set<string>())
   const loadingBranches = useRef(new Set<string>())
   const loadingBranchPurposes = useRef(new Set<string>())
+  const sidebarReads = useRef({ active: 0, waiting: [] as (() => void)[] })
   const attachedBranches = useStoreValue(readAttachedBranches)
   const branchDirectories = new Map([...discoveredBranches, ...attachedBranches])
   const [openedMembers, setOpenedMembers] = useState<ReadonlyMap<string, { title: string; parentId: string }>>(() => new Map())
@@ -267,6 +269,19 @@ export function WorkspaceApp() {
     select(sessionId, false, undefined, branchId)
   }
 
+  async function readSidebar<T>(read: () => Promise<T>): Promise<T> {
+    const reads = sidebarReads.current
+    if (reads.active === SIDEBAR_READ_CONCURRENCY) await new Promise<void>(resolve => reads.waiting.push(resolve))
+    else reads.active++
+    try {
+      return await read()
+    } finally {
+      const next = reads.waiting.shift()
+      if (next === undefined) reads.active--
+      else next()
+    }
+  }
+
   async function discoverBranches(id: string) {
     if (loadingBranches.current.has(id) || attachedBranches.has(id)) return
     loadingBranches.current.add(id)
@@ -277,7 +292,7 @@ export function WorkspaceApp() {
       return next
     })
     try {
-      const { branches, defaultBranchId } = await connection.client.call("session.branches", { sessionId: id }, readBranches)
+      const { branches, defaultBranchId } = await readSidebar(() => connection.client.call("session.branches", { sessionId: id }, readBranches))
       const lines = new Lines()
       lines.directory(branches)
       setDiscoveredBranches((previous) => new Map(previous).set(id, { lines: lines.views(), defaultBranchId }))
@@ -294,7 +309,7 @@ export function WorkspaceApp() {
     if (loadingBranchPurposes.current.has(key)) return
     loadingBranchPurposes.current.add(key)
     try {
-      const purpose = await connection.client.call("session.branch.get", { sessionId, branchId }, readBranchDetail)
+      const purpose = await readSidebar(() => connection.client.call("session.branch.get", { sessionId, branchId }, readBranchDetail))
         .then((detail) => detail.purpose ?? "", () => "")
       setBranchPurposes((previous) => new Map(previous).set(sessionId, new Map(previous.get(sessionId)).set(branchId, purpose)))
     } finally {
@@ -306,9 +321,9 @@ export function WorkspaceApp() {
     if (!connection.supports("session.history.display.tail") || checkedForkMarkers.current.has(sessionId)) return
     checkedForkMarkers.current.add(sessionId)
     try {
-      const { events } = await connection.client.call("session.history.display", {
+      const { events } = await readSidebar(() => connection.client.call("session.history.display", {
         sessionId, branchId: ROOT_BRANCH_ID, tail: true, limit: 64,
-      }, readDisplayHistory)
+      }, readDisplayHistory))
       if (events.some(({ content }) => content.kind === "session-forked")) {
         setForkedSessions((previous) => new Set(previous).add(sessionId))
       }

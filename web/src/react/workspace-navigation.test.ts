@@ -537,6 +537,56 @@ test("the sidebar marks only Sessions with a fork fact and archives child rows i
   }
 })
 
+test("opening a conversation still works while a large sidebar loads branch and fork details", async () => {
+  const selected = "large-directory-selected"
+  const rows = Array.from({ length: 66 }, (_, index) => ({
+    ...summary(`large-directory-${index}`), cwd: `/directory-${index}`, title: `Directory session ${index}`,
+  }))
+  sessions.summaries = [{ ...summary(selected), title: "Selected conversation" }, ...rows]
+  const sidebar = deferred()
+  let inflight = 0
+  vi.spyOn(connection, "supports").mockImplementation(method => ["session.branches", "session.methods", "session.history.latestTurn", "session.history.display.tail"].includes(method))
+  vi.spyOn(connection.client, "call").mockImplementation(async (method, { sessionId, branchId, through }, read) => {
+    if (inflight >= 64) throw new RpcError(-32000, "Connection request limit reached", "connection_busy")
+    inflight++
+    try {
+      switch (method) {
+        case "session.branches": {
+          if (sessionId !== selected) await sidebar.promise
+          return read({ defaultBranchId: "main", branches: [] })
+        }
+        case "session.history.display": return read({ through: 1, nextAfter: 1, done: true, items: sessionId === rows.at(-1)?.sessionId
+          ? [{ id: "fork-fact", sequence: 1, create_at: 1, type: "session", name: "forked", data: {} }] : [] })
+        case "session.attach": return read({ model: summary(selected).model })
+        case "session.methods": return read({ methods: ["session.input.pending", "session.question.pending", "session.turn.get"].map(name => ({ name })) })
+        case "session.history": return read({ events: [], through: 0, nextAfter: 0, done: true })
+        case "session.input.pending": return read({ branchId, through, inputs: [], next: null })
+        case "session.question.pending": return read({ branchId, through, batches: [], next: null })
+        case "session.turn.get": return read({ branchId, through, turn: null, output: null })
+        default: throw new Error(`Unexpected request: ${method}`)
+      }
+    } finally {
+      inflight--
+    }
+  })
+  try {
+    await withSettings("/chat/new", async host => {
+      try {
+        await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Selected conversation"]')!.click())
+        const conversation = host.querySelector(".rw-conversation-slot")!
+        expect(conversation.querySelector('[role="alert"]')?.textContent).toBeUndefined()
+        expect(conversation.querySelector(".rw-prompt-editor")?.getAttribute("contenteditable")).toBe("true")
+      } finally {
+        await act(async () => sidebar.resolve(undefined))
+      }
+      expect(host.querySelector('button[aria-label="Directory session 65"]')?.getAttribute("aria-description")).toBe("Forked session")
+    })
+  } finally {
+    delete chat.views[selected]
+    sessions.summaries = []
+  }
+})
+
 test("a new session is created on send and a lost first message reply can be retried", async () => {
   const create = vi.spyOn(sessions, "create").mockResolvedValue("created")
   vi.spyOn(chat, "open").mockImplementation(() => {})
