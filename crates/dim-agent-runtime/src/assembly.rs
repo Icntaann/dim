@@ -984,7 +984,7 @@ impl SessionAssembly {
             .ctx
             .get_at::<dyn TimelineLifecycle>(&loaded.scope.key::<dyn TimelineLifecycle>())
             .ok_or_else(|| crate::AgentError::Closed(self.id.clone()))?;
-        tree.published(id).map(|branch| branch.0)
+        tree.published(id)
     }
 
     pub(crate) fn reach(&self) -> (&rutis_loader::ServiceCatalog, &Faces) {

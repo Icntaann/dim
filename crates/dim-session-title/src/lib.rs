@@ -117,9 +117,7 @@ struct SessionTitle {
     settings: Key<Settings>,
     tree: Key<TimelineTree>,
     store: Key<SessionStore>,
-    provider: Key<ProviderService>,
-    identity: Key<SessionScope>,
-    config: Key<SessionScope>,
+    scope: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
     methods: Key<SessionMethods>,
 }
@@ -129,9 +127,7 @@ impl SessionTitle {
             settings: names.key()?,
             tree: names.key()?,
             store: names.key()?,
-            provider: names.key()?,
-            identity: names.key()?,
-            config: names.key()?,
+            scope: names.key()?,
             lifecycle: names.key()?,
             methods: names.key()?,
         })
@@ -146,18 +142,16 @@ impl DynPlugin for SessionTitle {
             self.settings.erase(),
             self.tree.erase(),
             self.store.erase(),
-            self.provider.erase(),
-            self.identity.erase(),
-            self.config.erase(),
+            self.scope.erase(),
             self.lifecycle.erase(),
             self.methods.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let identity = ctx.require_at(&self.identity)?;
+            let scope = ctx.require_at(&self.scope)?;
             let config = Arc::new(
-                ctx.require_at(&self.config)?
+                scope
                     .describe()
                     .map_err(|error| {
                         rutis::Error::msg(format!("Session description unavailable: {error}"))
@@ -167,11 +161,10 @@ impl DynPlugin for SessionTitle {
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let owner = Arc::new(Owner {
                 ctx: ctx.clone(),
-                id: identity.session_id().clone(),
+                id: scope.session_id().clone(),
                 settings: ctx.require_at(&self.settings)?,
                 tree: ctx.require_at(&self.tree)?,
                 store: ctx.require_at(&self.store)?,
-                provider: ctx.require_at(&self.provider)?,
                 state: Mutex::new(State::default()),
                 stop: CancellationToken::new(),
                 tasks: TaskTracker::new(),
@@ -274,7 +267,6 @@ struct Owner {
     settings: Arc<Settings>,
     tree: Arc<TimelineTree>,
     store: Arc<SessionStore>,
-    provider: Arc<ProviderService>,
     state: Mutex<State>,
     stop: CancellationToken,
     tasks: TaskTracker,
@@ -633,15 +625,16 @@ impl Owner {
         if cancel.is_cancelled() {
             return Err(());
         }
-        if let Some(model) = explicit.or(adopted) {
+        if let Some(model) = explicit.or(adopted)
+            && let Some(provider) = self.ctx.get::<ProviderService>()
+        {
             let mut request = ModelRequest::new(
                 model.provider_id.clone(),
                 model.model_id.clone(),
                 vec![Message::text(Role::User, text)],
             );
             request.system = Some(Arc::new(SystemPrompt::Text(SYSTEM.into())));
-            let reply = self
-                .provider
+            let reply = provider
                 .invoke(
                     InvokeRequest {
                         request,

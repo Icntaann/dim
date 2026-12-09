@@ -68,7 +68,7 @@ test('packed plugin service types compile the fixtures and enforce the public ca
 import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, CallChannelErrorThrown, Connection, SessionPresencesReply, ListenAddresses, BoundAddresses, ListenAddressesErrorThrown, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
 import type { ModalityTasks, ModalityTargets, DimAccount } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
-import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange, Prompt, PromptConfigure, PromptConfigureErrorThrown, ConfigureOutcome, ConfigureUpdate, ContextPreparation, ContextUsage, ContextUsageErrorThrown } from 'dimcode/plugin';
+import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange, Prompt, PromptConfigure, PromptConfigureErrorThrown, ConfigureOutcome, ConfigureUpdate, ContextPreparation, ContextUsage, ContextUsageErrorThrown, CodeModeLine, RunProgram, CodeModeErrorThrown, CodeModeSlots, CodeModeSlotsErrorThrown } from 'dimcode/plugin';
 import type { AccountErrorThrown, SessionScope } from 'dimcode/branch-services.js';
 declare const sources: PromptSources;
 declare const language: SessionLanguage;
@@ -94,6 +94,28 @@ const usageRead: Promise<ContextUsage> = contextPrep.usage();
 const routedUsage: Promise<ContextUsage> = sessionScope.lineCall({ lineId: 'main', service: 'contextPreparation', method: 'usage', args: [] });
 declare const configureErr: PromptConfigureErrorThrown;
 declare const usageErr: ContextUsageErrorThrown;
+declare const codeModeLine: CodeModeLine;
+declare const codeModeErr: CodeModeErrorThrown;
+const codeModeReq: RunProgram = { outerCallId: 'c1', code: 'return 1;', context: { turnId: 't1', requestId: 'r1', branchId: 'main' } };
+const codeModeDirect: Promise<import('dimcode/plugin').ToolResult> = codeModeLine.run(codeModeReq);
+const codeModeRouted: Promise<import('dimcode/plugin').ToolResult> = sessionScope.lineCall({ lineId: 'main', service: 'codeModeLine', method: 'run', args: [codeModeReq] });
+const codeModeErrCode: 'invalid_input' | 'closed' | 'cancelled' | 'runtime' = codeModeErr.code;
+declare const codeModeSlots: CodeModeSlots;
+declare const codeModeSlotsErr: CodeModeSlotsErrorThrown;
+const slotCancel = () => new Promise<void>(() => {});
+const slotValue: { ok: number } = await codeModeSlots.run(async () => ({ ok: 1 }), slotCancel);
+const slotVoid: null = await codeModeSlots.run(async () => {}, slotCancel);
+const slotSync: number = await codeModeSlots.run(() => 42, slotCancel);
+const slotSyncVoid: null = await codeModeSlots.run(() => {}, slotCancel);
+const slotErrCode: 'closed' | 'cancelled' | 'work_failed' = codeModeSlotsErr.code;
+const slotServiceFromMap: CodeModeSlots = (undefined as unknown as Services).codeModeSlots;
+// @ts-expect-error codeModeSlots.run requires a cancellation callback.
+void codeModeSlots.run(async () => 1);
+// @ts-expect-error codeModeSlots.run work returns BridgeJsonValue or void, not a Date.
+void codeModeSlots.run(async () => new Date(), slotCancel);
+// @ts-expect-error codeModeSlots.run sync work returns BridgeJsonValue or void, not a Date.
+void codeModeSlots.run(() => new Date(), slotCancel);
+void [codeModeDirect, codeModeRouted, codeModeErrCode, slotValue, slotVoid, slotSync, slotSyncVoid, slotErrCode, slotServiceFromMap];
 const configureErrCode: 'invalid_input' | 'source_failed' | 'closed' | 'reloading' | 'cancelled' | 'commit' = configureErr.code;
 const usageErrCode: 'not_configured' | 'not_ready' | 'model' | 'read' | 'closed' | 'reloading' = usageErr.code;
 // @ts-expect-error prompt.adoptSources was replaced by prompt.configure.
