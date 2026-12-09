@@ -4,11 +4,12 @@ use crate::session_tree::lines;
 use crate::tree_protocol as wire;
 use crate::{mcp_identity, mcp_identity::ToolIdentities};
 use dim_agent_capabilities::approval::ApprovalToolMetas;
+use dim_agent_capabilities::model_provider::{ModelProgress, ModelProvider};
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
 use dim_agent_capabilities::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, session_channel,
 };
-use dim_agent_runtime::{BranchStatus, ModelProgress};
+use dim_agent_runtime::BranchStatus;
 use dim_agent_types::{
     APPROVAL_TOOL_FEATURE, AgentEvent, ApprovalToolMeta, EventKind, ROOT_BRANCH_ID,
 };
@@ -68,10 +69,16 @@ fn progress_change(branch: String, mut receiver: watch::Receiver<ModelProgress>)
     })
 }
 
+struct FollowedProgress {
+    provider: Arc<ModelProvider>,
+    receiver: watch::Receiver<ModelProgress>,
+    _stop: tokio_util::sync::DropGuard,
+}
+
 #[derive(Default)]
 struct Progress {
     changes: FuturesUnordered<ProgressChange>,
-    cells: HashMap<String, Option<watch::Receiver<ModelProgress>>>,
+    cells: HashMap<String, Option<FollowedProgress>>,
     sent: HashMap<String, ModelProgress>,
 }
 impl Progress {
@@ -84,22 +91,46 @@ impl Progress {
     ) -> bool {
         let current = session
             .line(&branch)
-            .map(|owner| owner.on::<ModelProgress>())
-            .ok()
-            .flatten();
+            .and_then(|owner| owner.service::<ModelProvider>())
+            .ok();
         let followed = self.cells.entry(branch.clone()).or_default();
-        let Some(mut receiver) = current else {
+        let Some(provider) = current else {
             *followed = None;
             return true;
         };
         if followed
             .as_ref()
-            .is_some_and(|old| old.same_channel(&receiver))
+            .is_some_and(|old| Arc::ptr_eq(&old.provider, &provider))
         {
             return true;
         }
-        *followed = Some(receiver.clone());
-        let snapshot = receiver.borrow_and_update().clone();
+        let snapshot = provider.progress();
+        let (tx, receiver) = watch::channel(snapshot.clone());
+        let stop = CancellationToken::new();
+        let observed = provider.clone();
+        let observe_stop = stop.clone();
+        tokio::spawn(async move {
+            let listener = Arc::new(move |next: ModelProgress| {
+                tx.send_if_modified(|current| {
+                    if *current != next {
+                        *current = next;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                Box::pin(async { Ok(()) })
+                    as rutis::host::BoxFuture<'static, Result<(), rutis::Error>>
+            });
+            observed
+                .observe(listener, dim_agent_runtime::cancelled_on(&observe_stop))
+                .await;
+        });
+        *followed = Some(FollowedProgress {
+            provider,
+            receiver: receiver.clone(),
+            _stop: stop.drop_guard(),
+        });
         self.changes.push(progress_change(branch.clone(), receiver));
         self.report(connection, session, generation, branch, snapshot)
     }
@@ -116,7 +147,7 @@ impl Progress {
         };
         let followed = matches!(
             self.cells.get(&branch),
-            Some(Some(followed)) if followed.same_channel(&receiver)
+            Some(Some(followed)) if followed.receiver.same_channel(&receiver)
         );
         if !followed {
             return true;

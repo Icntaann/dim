@@ -12,10 +12,9 @@ use dim_agent_capabilities::{defaults, timeline_tree::TimelineTree};
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{MinimalHost, branch_events};
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, AgentError, BoxFuture, Feature, LoopSnapshot, LoopState,
-    MemoryTimelineStore, PublishCallback, QueryPage, QueryResult, QuerySpec, Result, Session,
-    SessionConfig, StoredBranch, StoredEvent, TimelineKey, TimelineReadScope, TimelineStore,
-    TimelineTrace,
+    AgentBuilder, AgentConfig, AgentError, BoxFuture, Feature, MemoryTimelineStore,
+    PublishCallback, QueryPage, QueryResult, QuerySpec, Result, Session, SessionConfig,
+    StoredBranch, StoredEvent, TimelineKey, TimelineReadScope, TimelineStore, TimelineTrace,
 };
 use dim_agent_types::{AgentEvent, ContentBlock, EventKind, InputMessageData, InputMode};
 use support::Events;
@@ -91,17 +90,8 @@ async fn quiet() -> Fixture {
         prompt_guide::PromptGuidePlugin,
         timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
     };
-    use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
-    struct QuietLoopState(tokio::sync::watch::Sender<LoopSnapshot>);
-    impl LoopState for QuietLoopState {
-        fn state(&self) -> LoopSnapshot {
-            LoopSnapshot::default()
-        }
-        fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-            self.0.subscribe()
-        }
-    }
-    struct QuietLoop(Key<dyn LoopState>);
+    use rutis::host::{DynPlugin, Effect, TypeKey};
+    struct QuietLoop(rutis::host::InstanceId);
     impl DynPlugin for QuietLoop {
         fn name(&self) -> &str {
             "QuietLoop"
@@ -114,12 +104,7 @@ async fn quiet() -> Fixture {
             ctx: &'a rutis::Ctx,
         ) -> rutis::host::BoxFuture<'a, rutis::Result<Effect>> {
             Box::pin(async move {
-                ctx.provide_at(
-                    self.0.clone(),
-                    Arc::new(QuietLoopState(
-                        tokio::sync::watch::channel(LoopSnapshot::default()).0,
-                    )) as Arc<dyn LoopState>,
-                )?;
+                crate::support::provide_idle_loop_face(ctx, self.0)?;
                 Ok(Effect::Done)
             })
         }
@@ -138,10 +123,11 @@ async fn quiet() -> Fixture {
     builder.require_feature(Feature::new("Prompt").session("PromptGuide", |names| {
         Ok(Box::new(PromptGuidePlugin::new(names)?))
     }));
-    builder.require_feature(
-        Feature::new("QuietLoop")
-            .branch("QuietLoop", |names| Ok(Box::new(QuietLoop(names.key()?)))),
-    );
+    builder.require_feature(Feature::new("QuietLoop").branch("QuietLoop", |names| {
+        Ok(Box::new(QuietLoop(
+            names.instance(dim_agent_runtime::BRANCH_GROUP)?,
+        )))
+    }));
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(memory()));
     let host = MinimalHost::start(&builder).await.unwrap();
     let session = host
@@ -865,18 +851,9 @@ async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
         timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
     };
     use dim_agent_types::InputWithdrawData;
-    use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
+    use rutis::host::{DynPlugin, Effect, TypeKey};
 
-    struct QuietLoopState(tokio::sync::watch::Sender<LoopSnapshot>);
-    impl LoopState for QuietLoopState {
-        fn state(&self) -> LoopSnapshot {
-            LoopSnapshot::default()
-        }
-        fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-            self.0.subscribe()
-        }
-    }
-    struct QuietLoop(Key<dyn LoopState>);
+    struct QuietLoop(rutis::host::InstanceId);
     impl DynPlugin for QuietLoop {
         fn name(&self) -> &str {
             "QuietLoop"
@@ -889,12 +866,7 @@ async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
             ctx: &'a rutis::Ctx,
         ) -> rutis::host::BoxFuture<'a, rutis::Result<Effect>> {
             Box::pin(async move {
-                ctx.provide_at(
-                    self.0.clone(),
-                    Arc::new(QuietLoopState(
-                        tokio::sync::watch::channel(LoopSnapshot::default()).0,
-                    )) as Arc<dyn LoopState>,
-                )?;
+                crate::support::provide_idle_loop_face(ctx, self.0)?;
                 Ok(Effect::Done)
             })
         }
@@ -918,10 +890,11 @@ async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
     builder.require_feature(Feature::new("InputQueue").branch("InputQueue", |names| {
         Ok(Box::new(InputQueuePlugin::new(names)?))
     }));
-    builder.require_feature(
-        Feature::new("QuietLoop")
-            .branch("QuietLoop", |names| Ok(Box::new(QuietLoop(names.key()?)))),
-    );
+    builder.require_feature(Feature::new("QuietLoop").branch("QuietLoop", |names| {
+        Ok(Box::new(QuietLoop(
+            names.instance(dim_agent_runtime::BRANCH_GROUP)?,
+        )))
+    }));
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let host = MinimalHost::start(&builder).await.unwrap();
     let session = host
@@ -1076,16 +1049,7 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
     use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
     use tokio_util::sync::CancellationToken;
 
-    struct QuietLoopState(tokio::sync::watch::Sender<LoopSnapshot>);
-    impl LoopState for QuietLoopState {
-        fn state(&self) -> LoopSnapshot {
-            LoopSnapshot::default()
-        }
-        fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-            self.0.subscribe()
-        }
-    }
-    struct QuietLoop(Key<dyn LoopState>);
+    struct QuietLoop(rutis::host::InstanceId);
     impl DynPlugin for QuietLoop {
         fn name(&self) -> &str {
             "QuietLoop"
@@ -1098,12 +1062,7 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
             ctx: &'a rutis::Ctx,
         ) -> rutis::host::BoxFuture<'a, rutis::Result<Effect>> {
             Box::pin(async move {
-                ctx.provide_at(
-                    self.0.clone(),
-                    Arc::new(QuietLoopState(
-                        tokio::sync::watch::channel(LoopSnapshot::default()).0,
-                    )) as Arc<dyn LoopState>,
-                )?;
+                crate::support::provide_idle_loop_face(ctx, self.0)?;
                 Ok(Effect::Done)
             })
         }
@@ -1201,10 +1160,11 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
                 }))
             },
         ));
-        builder.require_feature(
-            Feature::new("QuietLoop")
-                .branch("QuietLoop", |names| Ok(Box::new(QuietLoop(names.key()?)))),
-        );
+        builder.require_feature(Feature::new("QuietLoop").branch("QuietLoop", |names| {
+            Ok(Box::new(QuietLoop(
+                names.instance(dim_agent_runtime::BRANCH_GROUP)?,
+            )))
+        }));
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
         builder
     };

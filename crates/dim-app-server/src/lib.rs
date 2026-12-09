@@ -1665,7 +1665,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("grokOAuthService", "secret"),
         ("historyRenderer", "hot-path"),
         ("loader", "owner-api"),
-        ("loopState", "hot-path"),
         ("mentionIndex", "host-resource"),
         ("modelHost", "owner-api"),
         ("openAICodexOAuthService", "secret"),

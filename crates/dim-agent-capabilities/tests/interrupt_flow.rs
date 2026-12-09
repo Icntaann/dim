@@ -1,10 +1,13 @@
+use crate::support;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
+    agent_loop::AgentLoop,
     context_preparation::ContextPreparation,
     defaults,
     history::HistoryRenderer,
     host::*,
     input_queue::InputQueue,
+    model_provider::{ModelProgress, ModelProvider, ToolProgress},
     tool_executor::ToolExecutor,
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -165,7 +168,7 @@ struct Extension {
     barrier: Arc<ExtensionBarrier>,
     dispatcher: Key<Dispatcher>,
     context_preparation: Key<ContextPreparation>,
-    model_progress: Key<StateCell<ModelProgress>>,
+    model_provider: Key<ModelProvider>,
     tool_executor: Key<ToolExecutor>,
 }
 impl Extension {
@@ -175,7 +178,7 @@ impl Extension {
             dispatcher: names.key()?,
             context_preparation: rutis::host::Key::of()
                 .instance(names.instance(dim_agent_runtime::BRANCH_GROUP).unwrap()),
-            model_progress: names.state_cell()?,
+            model_provider: names.key()?,
             tool_executor: names.key()?,
         })
     }
@@ -188,7 +191,7 @@ impl DynPlugin for Extension {
         vec![
             self.dispatcher.erase(),
             self.context_preparation.erase(),
-            self.model_progress.erase(),
+            self.model_provider.erase(),
             self.tool_executor.erase(),
         ]
     }
@@ -373,7 +376,7 @@ struct InputGate {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     input_queue: Option<Key<InputQueue>>,
-    loop_state: Option<Key<dyn LoopState>>,
+    agent_loop: Option<Key<AgentLoop>>,
 }
 impl InputGate {
     fn part(
@@ -390,7 +393,7 @@ impl InputGate {
             input_queue: (after != After::Dispatcher)
                 .then(|| names.key())
                 .transpose()?,
-            loop_state: (after == After::Loop).then(|| names.key()).transpose()?,
+            agent_loop: (after == After::Loop).then(|| names.key()).transpose()?,
         }))
     }
 }
@@ -401,7 +404,7 @@ impl DynPlugin for InputGate {
     fn injects(&self) -> Vec<TypeKey> {
         let mut keys = vec![self.timeline.erase(), self.dispatcher.erase()];
         keys.extend(self.input_queue.as_ref().map(Key::erase));
-        keys.extend(self.loop_state.as_ref().map(Key::erase));
+        keys.extend(self.agent_loop.as_ref().map(Key::erase));
         keys
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -731,9 +734,9 @@ async fn stop_waits_for_an_interrupted_turn_whose_start_is_not_yet_dispatched() 
     assert_eq!(
         session
             .line("main")
-            .map(|owner| owner.get::<LoopSnapshot>())
+            .and_then(|owner| owner.service::<AgentLoop>())
             .unwrap()
-            .unwrap()
+            .state()
             .phase,
         LoopPhase::Idle
     );
@@ -772,9 +775,9 @@ async fn stop_waits_for_an_interrupted_turn_whose_start_is_not_yet_dispatched() 
     assert_eq!(
         session
             .line("main")
-            .map(|owner| owner.get::<LoopSnapshot>())
+            .and_then(|owner| owner.service::<AgentLoop>())
             .unwrap()
-            .unwrap()
+            .state()
             .phase,
         LoopPhase::Running
     );
@@ -935,19 +938,11 @@ async fn a_stop_during_output_keeps_its_text_and_closes_every_started_call() {
     ] {
         chunks.send(chunk).unwrap();
     }
-    let mut progress = session
-        .line("main")
-        .map(|owner| owner.on::<ModelProgress>())
-        .unwrap()
-        .unwrap();
+    let mut progress = support::observe_progress(&session, "main").await;
     soon(progress.wait_for(|progress| progress.text == "tail"))
         .await
         .unwrap();
-    let shown = session
-        .line("main")
-        .map(|owner| owner.get::<ModelProgress>())
-        .unwrap()
-        .unwrap();
+    let shown = support::model_progress(&session, "main");
     assert_eq!(shown.thinking, "half a thought");
     assert_eq!(
         shown.tools,
@@ -963,11 +958,7 @@ async fn a_stop_during_output_keeps_its_text_and_closes_every_started_call() {
     drop(chunks);
     soon(stop).await.unwrap().unwrap();
     assert_eq!(
-        session
-            .line("main")
-            .map(|owner| owner.get::<ModelProgress>())
-            .unwrap()
-            .unwrap(),
+        support::model_progress(&session, "main"),
         ModelProgress::default()
     );
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1175,11 +1166,7 @@ async fn a_replaced_request_commits_no_output_its_host_still_streams() {
         1
     );
     assert_eq!(
-        session
-            .line("main")
-            .map(|owner| owner.get::<ModelProgress>())
-            .unwrap()
-            .unwrap(),
+        support::model_progress(&session, "main"),
         ModelProgress::default()
     );
     soon(agent.close()).await.unwrap();
@@ -1626,12 +1613,9 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
         .unwrap();
 
     assert_eq!(
-        dim_agent_capabilities::agent_loop::stop_turn(
-            &control,
-            "not-the-open-turn",
-            "operator stop".into(),
-        )
-        .unwrap(),
+        control
+            .stop_turn("not-the-open-turn".to_owned(), "operator stop".into())
+            .unwrap(),
         None
     );
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1641,10 +1625,10 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
             .any(|event| matches!(&event.kind, EventKind::StopInterrupt(_)))
     );
 
-    let sequence =
-        dim_agent_capabilities::agent_loop::stop_turn(&control, &turn, "operator stop".into())
-            .unwrap()
-            .expect("the open turn is stopped");
+    let sequence = control
+        .stop_turn(turn.clone(), "operator stop".into())
+        .unwrap()
+        .expect("the open turn is stopped");
     soon(cancel.cancelled()).await;
     drop(chunks);
     let events = until_events(&session, |events| {
@@ -1676,12 +1660,9 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
         .filter(|event| matches!(&event.kind, EventKind::StopInterrupt(_)))
         .count();
     assert_eq!(
-        dim_agent_capabilities::agent_loop::stop_turn(
-            &control,
-            &turn,
-            "operator stop again".into(),
-        )
-        .unwrap(),
+        control
+            .stop_turn(turn, "operator stop again".into())
+            .unwrap(),
         None
     );
     let events = chain_events(&session, "main", ..).await.unwrap();

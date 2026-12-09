@@ -337,6 +337,7 @@
     "basePromptSettingsHost",
     "commandRules",
     "executionSettingsHost",
+    "loopState",
     "managedSearch",
     "modelSelectionHost",
     "promptSuggestionSettingsHost",

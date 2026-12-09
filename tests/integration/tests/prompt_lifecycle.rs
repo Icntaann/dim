@@ -2269,7 +2269,7 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
     assert_eq!(
         session
             .line("main")
-            .and_then(|owner| owner.service::<dyn LoopState>())
+            .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
             .unwrap()
             .state()
             .phase,
