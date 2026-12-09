@@ -1,7 +1,7 @@
 use super::error;
 use crate::config::ProviderKind;
-use aimux_core::options::CallOptions;
-use aimux_core::shared::provider_namespace;
+use aimux_provider::options::CallOptions;
+use aimux_provider::shared::provider_namespace;
 use dim_agent_capabilities::context_model::thinking_tokens;
 use dim_agent_capabilities::host::HostError;
 use dim_agent_types::{AnthropicThinkingType, ModelConfig, ModelRequest};

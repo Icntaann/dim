@@ -3340,7 +3340,7 @@ async fn four_native_apis_preserve_signed_blocks_and_tool_continuation() {
                 ));
             }
             if kind == "gemini" {
-                use aimux_core::{
+                use aimux_provider::{
                     language_model::LanguageModel,
                     language_model_message::{LanguageModelMessage, TextPart, UserPart},
                     options::CallOptions,
@@ -5239,11 +5239,11 @@ async fn responses_refusal_deltas_are_visible_text() {
 
 #[tokio::test]
 async fn gemini_signed_text_parts_keep_their_blocks() {
-    use aimux_core::language_model::LanguageModel;
-    use aimux_core::language_model_message::convert_to_language_model_prompt;
-    use aimux_core::message::ModelMessage;
-    use aimux_core::options::CallOptions;
-    use aimux_core::stream_part::StreamPart;
+    use aimux_core::prompt::convert_to_language_model_prompt;
+    use aimux_provider::language_model::LanguageModel;
+    use aimux_provider::options::CallOptions;
+    use aimux_provider::stream_part::StreamPart;
+    use aimux_provider_utils::message::ModelMessage;
     use aimux_providers::google::{GoogleProviderSettings, create_google};
     use futures::StreamExt;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -5435,11 +5435,11 @@ async fn gemini_signature_after_unsigned_text_signs_that_text_and_replays() {
 
 #[tokio::test]
 async fn responses_output_text_parts_and_function_call_ids_are_kept() {
-    use aimux_core::language_model::LanguageModel;
-    use aimux_core::language_model_message::convert_to_language_model_prompt;
-    use aimux_core::message::ModelMessage;
-    use aimux_core::options::CallOptions;
-    use aimux_core::stream_part::StreamPart;
+    use aimux_core::prompt::convert_to_language_model_prompt;
+    use aimux_provider::language_model::LanguageModel;
+    use aimux_provider::options::CallOptions;
+    use aimux_provider::stream_part::StreamPart;
+    use aimux_provider_utils::message::ModelMessage;
     use aimux_providers::openai::{OpenAIProviderSettings, create_openai};
     use futures::StreamExt;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -5504,11 +5504,11 @@ async fn responses_output_text_parts_and_function_call_ids_are_kept() {
 
 #[tokio::test]
 async fn gemini_terminal_chunk_finishes_while_the_body_stays_open() {
-    use aimux_core::language_model::LanguageModel;
-    use aimux_core::language_model_message::convert_to_language_model_prompt;
-    use aimux_core::message::ModelMessage;
-    use aimux_core::options::CallOptions;
-    use aimux_core::stream_part::StreamPart;
+    use aimux_core::prompt::convert_to_language_model_prompt;
+    use aimux_provider::language_model::LanguageModel;
+    use aimux_provider::options::CallOptions;
+    use aimux_provider::stream_part::StreamPart;
+    use aimux_provider_utils::message::ModelMessage;
     use aimux_providers::google::{GoogleProviderSettings, create_google};
     use futures::StreamExt;
     use std::time::Duration;
