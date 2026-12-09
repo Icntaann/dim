@@ -1,7 +1,7 @@
 use crate::{
     host::{HostError, HostFuture, ToolExecutionContext},
     host_platform::{HostInfo, HostPlatform, ISOLATION_SUMMARY},
-    shell_session::{CallContext, ShellCommandRequest},
+    shell_session::{CallContext, INVALID_TITLE_REASON, ShellCommandRequest},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{AgentBuilder, LineCall, Names, SessionScope};
@@ -56,6 +56,11 @@ impl ToolHandler for ShellTool {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            let title = match input.get("title") {
+                None => None,
+                Some(serde_json::Value::String(title)) => Some(title.clone()),
+                Some(_) => return Err(HostError::failed(INVALID_TITLE_REASON)),
+            };
             let run_in_background = input
                 .get("runInBackground")
                 .and_then(serde_json::Value::as_bool)
@@ -71,6 +76,7 @@ impl ToolHandler for ShellTool {
             };
             let request = ShellCommandRequest {
                 command,
+                title,
                 context: call_context,
                 timeout_ms,
                 run_in_background,
