@@ -83,6 +83,9 @@ mod v60_content_addressing;
 #[path = "storage_flow/v62_format_evolution.rs"]
 mod v62_format_evolution;
 
+#[path = "storage_flow/member_nodes_index.rs"]
+mod member_nodes_index;
+
 const INTERPRETER: &str = "dim/context-projection/v4";
 fn snapshot(sequence: u64, checkpoint: &ProjectionCheckpoint) -> RecoverySnapshot {
     let mut snapshot = RecoverySnapshot {
