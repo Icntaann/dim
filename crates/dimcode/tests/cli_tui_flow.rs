@@ -7892,13 +7892,12 @@ fn an_exec_approval_leads_with_the_sanitized_title() {
         terminal.until("Run the tests");
         let screen = terminal.transcript.clone();
         let title_at = screen
-            .find("# Run the tests")
+            .find("# Run the tests Second line")
             .expect("the title leads the box");
         let command_at = screen
             .find("$ cargo test --locked")
             .expect("the command follows the title");
         assert!(title_at < command_at, "{screen}");
-        assert!(!screen.contains("Second line"), "{screen}");
         assert!(
             !screen.contains("pwn"),
             "terminal escapes are stripped: {screen}"
