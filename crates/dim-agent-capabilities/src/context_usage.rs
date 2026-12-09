@@ -4,9 +4,10 @@ use crate::{
     tool_registry::ToolRegistry,
 };
 use dim_agent_runtime::{
-    AgentError, BranchLifecycle, Dispatcher, Names, QueryFilter, QueryOperand, QueryOrder,
-    QueryOrderKey, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Result,
-    Timeline, TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
+    AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, Names, QueryFilter,
+    QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage, QueryPick, QuerySelect,
+    QuerySpec, QueryValue, Result, Timeline, TimelineQuery, TimelineQueryDirection,
+    TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::FutureExt;
@@ -1360,7 +1361,13 @@ impl ContextUsage {
             tokio::select! {
                 changed = progress.changed() => changed.map_err(|_| ContextOpError::Read(AgentError::Closed("ContextUsage".into())))?,
                 _ = cancel.cancelled() => return Err(ContextOpError::Model(HostError::Cancelled("Usage read cancelled".into()))),
-                _ = self.cancel.cancelled() => return Err(ContextOpError::Read(AgentError::Closed("ContextUsage".into()))),
+                _ = self.cancel.cancelled() => {
+                    return Err(ContextOpError::Read(if self.branch.phase() >= BranchPhase::Closing {
+                        AgentError::Closed("ContextUsage".into())
+                    } else {
+                        AgentError::Reloading(CAPABILITY_RELOADING.into())
+                    }));
+                }
                 _ = self.branch.closing() => return Err(ContextOpError::Read(AgentError::Closed("ContextUsage".into()))),
             }
         }

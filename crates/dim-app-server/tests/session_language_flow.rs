@@ -647,6 +647,34 @@ async fn a_loaded_side_branch_adopts_an_update_without_a_wake() {
         "only the submission's turn runs"
     );
 
+    let main_turns = turn_starts(&events_on(&session, "main").await);
+    let side_turns = turn_starts(&events_on(&session, &side).await);
+    let cleared = client.update(&sid, json!({"action": "clear"})).await;
+    assert_eq!(cleared["result"]["outcome"], "adopted", "{cleared}");
+    assert_eq!(
+        turn_starts(&events_on(&session, "main").await),
+        main_turns,
+        "clearing language starts no turn on main"
+    );
+    assert_eq!(
+        turn_starts(&events_on(&session, &side).await),
+        side_turns,
+        "clearing language starts no turn on the loaded side branch"
+    );
+    for branch in ["main", side.as_str()] {
+        let blocks = language_blocks_on(&session, branch).await;
+        assert_eq!(
+            blocks
+                .last()
+                .map(|(text, retired)| (text.as_str(), *retired)),
+            Some((
+                "<dim-state source=\"dim/language\" cleared=\"true\"></dim-state>",
+                true
+            )),
+            "clearing language withdraws the old entry on {branch}: {blocks:?}"
+        );
+    }
+
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
@@ -913,7 +941,7 @@ async fn branch_open_concurrent_with_language_update_converges_to_new_language()
         .unwrap()
         .service::<dim_agent_capabilities::prompt::Prompt>()
         .unwrap();
-    let target = prompt_sources::language_update().sources.pop().unwrap();
+    let target = prompt_sources::language_update().reload.pop().unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if side_prompt.adopted_version(target.clone()) == Some(1) {
@@ -964,8 +992,8 @@ async fn stale_version_adoption_never_overwrites_newer_language_update() {
         .unwrap()
         .service::<dim_agent_capabilities::prompt::Prompt>()
         .unwrap();
-    let target = prompt_sources::language_update().sources.pop().unwrap();
-    let stale_adoption = dim_agent_capabilities::prompt::PromptAdoption {
+    let target = prompt_sources::language_update().reload.pop().unwrap();
+    let stale_request = dim_agent_capabilities::prompt::PromptConfigure {
         model: None,
         sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
             target: target.clone(),
@@ -975,8 +1003,9 @@ async fn stale_version_adoption_never_overwrites_newer_language_update() {
             ),
             version: Some(1),
         }],
+        reload: Vec::new(),
     };
-    let outcome = main_prompt.adopt_sources(stale_adoption).await.unwrap();
+    let outcome = main_prompt.configure(stale_request).await.unwrap();
     assert_eq!(outcome, dim_agent_runtime::ConfigureOutcome::Superseded);
     assert_eq!(main_prompt.adopted_version(target), Some(2));
     assert_eq!(language_blocks(&session).await, blocks_before);
@@ -1020,7 +1049,7 @@ async fn failed_language_adoption_is_retried_by_branch_fallback() {
         .unwrap()
         .service::<dim_agent_capabilities::prompt::Prompt>()
         .unwrap();
-    let target = prompt_sources::language_update().sources.pop().unwrap();
+    let target = prompt_sources::language_update().reload.pop().unwrap();
 
     let bad_entry = dim_agent_types::PromptEntry {
         source: "mismatched/source".into(),
@@ -1030,15 +1059,16 @@ async fn failed_language_adoption_is_retried_by_branch_fallback() {
         delivery: dim_agent_types::PromptDelivery::State,
         order: 220,
     };
-    let bad_adoption = dim_agent_capabilities::prompt::PromptAdoption {
+    let bad_request = dim_agent_capabilities::prompt::PromptConfigure {
         model: None,
         sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
             target: target.clone(),
             entry: Some(bad_entry),
             version: Some(1),
         }],
+        reload: Vec::new(),
     };
-    let failed = main_prompt.adopt_sources(bad_adoption).await;
+    let failed = main_prompt.configure(bad_request).await;
     assert!(failed.is_err(), "mismatched source adoption must fail");
     assert_eq!(
         main_prompt.adopted_version(target.clone()),

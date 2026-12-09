@@ -217,7 +217,7 @@ async fn usage(session: &Session) -> dim_agent_capabilities::context_preparation
         .unwrap()
         .service::<ContextPreparation>()
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .unwrap()
 }
@@ -316,13 +316,14 @@ async fn a_route_change_keeps_the_epoch_and_reads_no_history() {
     store.event_queries.lock().unwrap().clear();
     store.context_pages.lock().unwrap().clear();
     session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(selection("large", false, SWITCHED_WINDOW)),
-            },
-            "main",
-        )
+        .line("main")
+        .unwrap()
+        .service::<dim_agent_capabilities::prompt::Prompt>()
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selection("large", false, SWITCHED_WINDOW)),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let switched = usage(&session).await;
@@ -381,13 +382,14 @@ async fn a_route_change_keeps_the_epoch_and_reads_no_history() {
     let switched_after = usage(&session).await;
 
     session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(selection(OFFICIAL_MODEL, true, OFFICIAL_WINDOW)),
-            },
-            "main",
-        )
+        .line("main")
+        .unwrap()
+        .service::<dim_agent_capabilities::prompt::Prompt>()
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selection(OFFICIAL_MODEL, true, OFFICIAL_WINDOW)),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let back = usage(&session).await;
@@ -424,13 +426,14 @@ async fn a_non_replaying_model_switch_reads_no_history() {
     store.event_queries.lock().unwrap().clear();
     store.context_pages.lock().unwrap().clear();
     session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(selection("plain-b", false, OFFICIAL_WINDOW)),
-            },
-            "main",
-        )
+        .line("main")
+        .unwrap()
+        .service::<dim_agent_capabilities::prompt::Prompt>()
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selection("plain-b", false, OFFICIAL_WINDOW)),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let after = usage(&session).await;
@@ -508,13 +511,14 @@ async fn a_manual_cut_before_a_switch_keeps_usage_available() {
         session.idle("main").await.unwrap();
     }
     session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(selection("large", false, SWITCHED_WINDOW)),
-            },
-            "main",
-        )
+        .line("main")
+        .unwrap()
+        .service::<dim_agent_capabilities::prompt::Prompt>()
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selection("large", false, SWITCHED_WINDOW)),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let result = compact_and_wait(&session).await;
@@ -527,7 +531,7 @@ async fn a_manual_cut_before_a_switch_keeps_usage_available() {
         .unwrap()
         .service::<ContextPreparation>()
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await;
     let usage = usage.expect("a cut before the route change leaves usage available");
     assert!(
@@ -629,7 +633,7 @@ async fn restore_folds_replay_bytes_by_the_current_route() {
         .unwrap()
         .service::<ContextPreparation>()
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .expect("the restored Session reports usage");
     assert_eq!(
@@ -666,7 +670,7 @@ async fn restore_folds_replay_bytes_by_the_current_route() {
         .unwrap()
         .service::<ContextPreparation>()
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .expect("the restored Session reports usage on the replaying route");
     assert_eq!(
@@ -759,7 +763,7 @@ async fn a_v5_usage_result_restores_and_compacts_under_v6() {
         .unwrap()
         .service::<ContextPreparation>()
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .expect("v5 statistics restore under v6");
     assert_eq!(
@@ -781,7 +785,7 @@ async fn a_v5_usage_result_restores_and_compacts_under_v6() {
         .unwrap()
         .service::<ContextPreparation>()
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await;
     assert!(
         after.is_ok(),

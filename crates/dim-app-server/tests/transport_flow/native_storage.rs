@@ -399,24 +399,25 @@ async fn summaries_read_atomic_configuration_tails_and_survive_restart() {
     let session = server.agent().unwrap().get_session(id).unwrap();
     session.idle("main").await.unwrap();
     session
-        .configure(
-            dim_agent_runtime::ConfigureUpdate {
-                sources: vec![dim_agent_runtime::PromptSourceTarget {
-                    source: "summary".into(),
-                    scope: dim_agent_types::PromptScope::Branch {
-                        timeline: "main".into(),
-                    },
-                }],
-                model: Some(dim_agent_types::ModelSelection {
-                    provider_id: "test".into(),
-                    model_id: "summary".into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            reload: vec![dim_agent_runtime::PromptSourceTarget {
+                source: "summary".into(),
+                scope: dim_agent_types::PromptScope::Branch {
+                    timeline: "main".into(),
+                },
+            }],
+            model: Some(dim_agent_types::ModelSelection {
+                provider_id: "test".into(),
+                model_id: "summary".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            sources: Vec::new(),
+        })
         .await
         .unwrap();
     let through = session.sequence("main").unwrap();

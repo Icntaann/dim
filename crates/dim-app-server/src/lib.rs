@@ -1663,7 +1663,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("agentIndex", "owner-api"),
         ("compactionStrategyHost", "hot-path"),
         ("configurationPublisher", "hot-path"),
-        ("configureControl", "hot-path"),
         ("connectionHub", "control"),
         ("contextModelHost", "hot-path"),
         ("contextPreparationOwner", "owner-api"),

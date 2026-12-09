@@ -594,6 +594,37 @@ pub(crate) async fn route_call(
     }
 }
 
+pub(crate) async fn configure_prompt(
+    index: &AgentIndex,
+    session_id: &str,
+    line: &str,
+    request: dim_agent_capabilities::prompt::PromptConfigure,
+) -> std::result::Result<dim_agent_runtime::ConfigureOutcome, RouteError> {
+    let routed =
+        index
+            .routed_session(session_id)
+            .ok_or_else(|| RouteError::SessionUnavailable {
+                session: session_id.to_owned(),
+                reason: "the Session's scope is not provided".into(),
+            })?;
+    let reply = routed
+        .scope()
+        .line_call(dim_agent_runtime::LineCall::new(
+            line,
+            "prompt",
+            "configure",
+            vec![serde_json::to_value(request).expect("a prompt configure is data")],
+        ))
+        .await?;
+    serde_json::from_value(reply.unwrap_or_default()).map_err(|error| RouteError::Owner {
+        name: "prompt".into(),
+        code: None,
+        message: error.to_string(),
+        data: None,
+        reloading: false,
+    })
+}
+
 fn held_line(
     routed: &dim_agent_runtime::RoutedSession,
     line: &str,

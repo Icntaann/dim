@@ -2,7 +2,6 @@ use crate::{Branch, Result};
 use dim_agent_types::{ModelSelection, PromptScope};
 use rutis::host::BoxFuture;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InputSnapshot {
@@ -44,13 +43,6 @@ pub enum ConfigureOutcome {
     Unchanged,
     Adopted,
     Superseded,
-}
-
-pub trait ConfigureControl: Send + Sync + 'static {
-    fn configure(
-        self: Arc<Self>,
-        update: ConfigureUpdate,
-    ) -> BoxFuture<'static, Result<ConfigureOutcome>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

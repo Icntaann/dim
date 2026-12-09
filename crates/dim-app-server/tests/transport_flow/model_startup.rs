@@ -327,13 +327,13 @@ async fn temporary_startup_connections_execute_all_formats_without_sharing_or_pe
                 .capabilities
                 .vision = true;
             session
-                .configure(
-                    dim_agent_runtime::ConfigureUpdate {
-                        model: Some(selection),
-                        ..Default::default()
-                    },
-                    "main",
-                )
+                .line("main")
+                .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+                .unwrap()
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    model: Some(selection),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
             let imported = client
@@ -1123,19 +1123,19 @@ async fn forks_and_new_sessions_retain_the_adopted_connection_after_the_source_c
         .extensions
         .insert("requestId".into(), json!("source-call"));
     source
-        .configure(
-            dim_agent_runtime::ConfigureUpdate {
-                model: Some(dim_agent_types::ModelSelection {
-                    provider_id: adopted.provider_id,
-                    model_id: adopted.model_id,
-                    capability_snapshot: adopted.capability_snapshot,
-                    config: adopted.config,
-                    metadata: Some(metadata),
-                }),
-                ..Default::default()
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(dim_agent_types::ModelSelection {
+                provider_id: adopted.provider_id,
+                model_id: adopted.model_id,
+                capability_snapshot: adopted.capability_snapshot,
+                config: adopted.config,
+                metadata: Some(metadata),
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
     for extra in [

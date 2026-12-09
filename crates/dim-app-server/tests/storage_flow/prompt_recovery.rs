@@ -53,19 +53,30 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
             .collect::<Vec<_>>();
         store.take_node_loads();
         assert_eq!(
-            dim_agent_capabilities::prompt::configure_loaded(
-                prompt.clone(),
-                Some(ModelSelection {
-                    provider_id: "test".into(),
-                    model_id: "echo".into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-                entries.clone()
-            )
-            .await
-            .unwrap(),
+            prompt
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    model: Some(ModelSelection {
+                        provider_id: "test".into(),
+                        model_id: "echo".into(),
+                        capability_snapshot: None,
+                        config: None,
+                        metadata: None,
+                    }),
+                    sources: entries
+                        .iter()
+                        .cloned()
+                        .map(|(target, entry)| {
+                            dim_agent_capabilities::prompt::PromptSourceAdoption {
+                                target,
+                                entry,
+                                version: None,
+                            }
+                        })
+                        .collect(),
+                    reload: Vec::new(),
+                })
+                .await
+                .unwrap(),
             ConfigureOutcome::Adopted
         );
         assert_eq!(
@@ -77,10 +88,20 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
             .iter()
             .enumerate()
             .filter(|(index, _)| ![2, 7].contains(index))
-            .map(|(_, (target, _))| (target.clone(), None))
+            .map(
+                |(_, (target, _))| dim_agent_capabilities::prompt::PromptSourceAdoption {
+                    target: target.clone(),
+                    entry: None,
+                    version: None,
+                },
+            )
             .collect();
         assert_eq!(
-            dim_agent_capabilities::prompt::configure_loaded(prompt.clone(), None, revoked)
+            prompt
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    sources: revoked,
+                    ..Default::default()
+                })
                 .await
                 .unwrap(),
             ConfigureOutcome::Adopted
@@ -151,16 +172,20 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         let connection = Connection::open(&database.0).unwrap();
         connection.execute_batch(&format!("CREATE TRIGGER fail_prompt_result BEFORE INSERT ON timeline_events WHEN NEW.session_id='{id}' AND NEW.kind='prompt-state/recovered' BEGIN SELECT RAISE(ABORT,'injected prompt result failure'); END;")).unwrap();
         drop(connection);
+        let prompt = session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap();
         let result = settled(
             "a failed result does not acknowledge the adoption",
-            dim_agent_capabilities::prompt::configure_loaded(
-                session
-                    .line("main")
-                    .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-                    .unwrap(),
-                None,
-                vec![(target, Some(updated.clone()))],
-            ),
+            prompt.configure(dim_agent_capabilities::prompt::PromptConfigure {
+                sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                    target,
+                    entry: Some(updated.clone()),
+                    version: None,
+                }],
+                ..Default::default()
+            }),
         )
         .await;
         assert!(
@@ -168,7 +193,11 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
             "a failed recovery result must fail adoption: {result:?}"
         );
         assert!(
-            matches!(&result, Err(AgentError::Storage(message)) if message.contains("injected prompt result failure")),
+            matches!(
+                &result,
+                Err(dim_agent_capabilities::prompt::PromptConfigureError::Commit { message })
+                    if message.contains("injected prompt result failure")
+            ),
             "adoption must return the original storage error: {result:?}"
         );
         let connection = Connection::open(&database.0).unwrap();
