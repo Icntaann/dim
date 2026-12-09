@@ -925,6 +925,11 @@ async fn background_and_occupied_shell_tasks_keep_the_execute_title() {
         ended(events).len() == 1
     })
     .await;
+    until(&session, "background wake", |events| {
+        !notifications(events).is_empty()
+    })
+    .await;
+    session.idle("main").await.unwrap();
 
     harness
         .run(
