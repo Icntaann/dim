@@ -18304,6 +18304,58 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_o_reaches_side_panel_thoughts() {
+        use crate::ui::render::panel::strip_escapes;
+
+        let mut thought = (*message(false)).clone();
+        thought.row_id = "side-thought".into();
+        thought.kind = RowKind::Thinking;
+        thought.text = "side private reasoning".into();
+        thought.display = Some("side excerpt".into());
+        thought.elapsed_ms = Some(1200);
+        let mut drawn = attached();
+        drawn.app.tool_detail = Detail::Collapsed;
+        drawn.app.thinking_detail = Detail::Collapsed;
+        drawn.app.expand_all = None;
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            focus: "main".into(),
+            side: Some(SideLine {
+                id: "side".into(),
+                purpose: "inspect".into(),
+                state: LineState::Working,
+                rows: vec![std::sync::Arc::new(thought)],
+            }),
+            ..ViewSnapshot::default()
+        })));
+        drawn.draw();
+        let screen = |drawn: &mut Drawn| {
+            let frame = drawn.app.frame(drawn.size);
+            strip_escapes(&frame.live.join("\n"))
+        };
+        let ctrl_o = |app: &mut App| {
+            let _ = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        };
+
+        let collapsed = screen(&mut drawn);
+        assert!(collapsed.contains("side excerpt"), "{collapsed}");
+        assert!(!collapsed.contains("side private reasoning"), "{collapsed}");
+
+        ctrl_o(&mut drawn.app);
+        drawn.draw();
+        let expanded = screen(&mut drawn);
+        assert!(expanded.contains("side private reasoning"), "{expanded}");
+
+        ctrl_o(&mut drawn.app);
+        drawn.draw();
+        let collapsed = screen(&mut drawn);
+        assert!(!collapsed.contains("side private reasoning"), "{collapsed}");
+    }
+
+    #[test]
     fn thinking_excerpts_coalesce_in_both_modes_and_settle_without_a_sliding_tail() {
         use crate::ui::render::panel::strip_escapes;
 
