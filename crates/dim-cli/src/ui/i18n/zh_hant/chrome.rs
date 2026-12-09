@@ -850,7 +850,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "[x] 資訊已遮蔽（關閉可保留原文，用於評測）"
         }
         "[ ] Not redacted — originals kept for evaluation" => "[ ] 未遮蔽 — 保留原文，用於評測",
-        "Open an email draft (investigation only)" => "儲存 ZIP 並開啟郵件草稿（僅用於排查問題）",
+        "Save the ZIP and open an email draft (investigation only)" => {
+            "儲存 ZIP 並開啟郵件草稿（僅用於排查問題）"
+        }
         "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
             "敏感資訊會自動遮蔽；報告在你電腦上產生，分享之前不會傳送給任何人。"
         }

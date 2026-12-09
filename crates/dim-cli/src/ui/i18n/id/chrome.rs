@@ -944,8 +944,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Not redacted — originals kept for evaluation" => {
             "[ ] Tidak disamarkan — original disimpan untuk evaluasi"
         }
-        "Open an email draft (investigation only)" => {
-            "Buka draf email (hanya untuk menganalisis masalah)"
+        "Save the ZIP and open an email draft (investigation only)" => {
+            "Simpan ZIP dan buka draf email (hanya untuk menganalisis masalah)"
         }
         "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
             "Nilai sensitif otomatis disamarkan; laporan dibuat di komputer Anda dan tidak ada yang dikirim sampai Anda membagikannya."

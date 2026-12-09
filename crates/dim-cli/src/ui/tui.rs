@@ -26428,11 +26428,11 @@ mod tests {
                 panic!("expected report panel")
             };
             let narrow = report.render(32, 34, &app.palette).join("\n");
-            assert!(narrow.contains(t("Open an email draft")), "{narrow}");
+            assert!(narrow.contains(t("Save the ZIP and open")), "{narrow}");
             crate::ui::i18n::set(crate::locale::Locale::ZhCn);
             let narrow_zh = report.render(32, 34, &app.palette).join("\n");
             crate::ui::i18n::set(crate::locale::Locale::En);
-            assert!(narrow_zh.contains("保存 ZIP 并打开邮件草稿"), "{narrow_zh}");
+            assert!(narrow_zh.contains("保存 ZIP"), "{narrow_zh}");
         }
         press(&mut app, KeyCode::Char(' '));
         assert!(matches!(
@@ -26449,7 +26449,7 @@ mod tests {
 
     #[test]
     fn report_result_preview_scrubs_escapes_and_pages_both_files() {
-        use crate::report::{Archive, GeneratedReport, Reply, ReportFiles, Sharing};
+        use crate::report::{GeneratedReport, Reply, ReportFiles};
         use base64::{Engine, engine::general_purpose::STANDARD};
 
         for fullscreen in [false, true] {
@@ -26681,7 +26681,9 @@ mod tests {
                     panic!("expected panel")
                 };
                 let screen = report.render(100, 26, &app.palette).join("\n");
-                assert!(screen.contains(t("Open an email draft (investigation only)")));
+                assert!(screen.contains(t(
+                    "Save the ZIP and open an email draft (investigation only)"
+                )));
                 if outcome == "match" {
                     assert!(
                         screen.contains("report.md: secret-session-marker")
@@ -26993,7 +26995,7 @@ mod tests {
 
     #[test]
     fn report_close_before_save_never_activates_a_share_destination() {
-        use crate::report::{Archive, GeneratedReport, Reply, ReportFiles, Sharing};
+        use crate::report::{Archive, GeneratedReport, Reply, Sharing};
         use base64::{Engine, engine::general_purpose::STANDARD};
 
         for fullscreen in [false, true] {
@@ -27034,7 +27036,7 @@ mod tests {
 
     #[test]
     fn report_saves_only_bounded_zip_bytes_after_disconnect() {
-        use crate::report::{Archive, GeneratedReport, Reply, ReportFiles, Sharing};
+        use crate::report::{Archive, GeneratedReport, Reply, Sharing};
         use base64::{Engine, engine::general_purpose::STANDARD};
 
         let valid = b"PK\x03\x04fixture".to_vec();

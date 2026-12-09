@@ -317,7 +317,9 @@ impl Panel {
             return Input::None;
         }
         if key.code == KeyCode::Esc {
-            if self.expanded {
+            // Only the draft panel showing the advanced area folds first;
+            // the result panel closes on the first Esc.
+            if self.expanded && self.generated.is_none() {
                 self.expanded = false;
                 self.focus = self.focus.min(self.draft_controls().len() - 1);
                 return Input::None;
@@ -650,7 +652,7 @@ impl Panel {
                     GenerateSave if self.has_plan_preview() => t("Save the report ZIP locally"),
                     GenerateSave if self.draft.is_some() => t("Refresh report plan"),
                     GenerateSave => t("Prepare report again"),
-                    GenerateEmail => t("Open an email draft (investigation only)"),
+                    GenerateEmail => t("Save the ZIP and open an email draft (investigation only)"),
                     Cancel if self.target.is_none() => t("Close"),
                     Cancel => t("Cancel"),
                 })
@@ -908,25 +910,22 @@ fn step(controls: &[DraftControl], focus: usize, forward: bool, wrap: bool) -> u
         return focus;
     }
     let mut at = focus.min(len - 1);
-    for _ in 0..len {
-        if forward {
-            if at + 1 < len {
-                at += 1;
-            } else if wrap {
-                at = 0;
-            } else {
-                return focus;
-            }
-        } else if at > 0 {
-            at -= 1;
+    if forward {
+        if at + 1 < len {
+            at += 1;
         } else if wrap {
-            at = len - 1;
+            at = 0;
         } else {
             return focus;
         }
-        return at;
+    } else if at > 0 {
+        at -= 1;
+    } else if wrap {
+        at = len - 1;
+    } else {
+        return focus;
     }
-    focus
+    at
 }
 
 fn save_zip(workspace: &Path, bytes: &[u8]) -> crate::Result<PathBuf> {

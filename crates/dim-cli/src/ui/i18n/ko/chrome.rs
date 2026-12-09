@@ -896,7 +896,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Not redacted — originals kept for evaluation" => {
             "[ ] 가리지 않음 — 원본을 유지하여 평가에 사용"
         }
-        "Open an email draft (investigation only)" => "메일 초안 열기 (문제 원인 파악 전용)",
+        "Save the ZIP and open an email draft (investigation only)" => {
+            "ZIP을 저장하고 메일 초안 열기 (문제 원인 파악 전용)"
+        }
         "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
             "민감한 값은 자동으로 가려집니다. 보고서는 이 컴퓨터에서 생성되며 공유를 선택하기 전까지는 아무것도 전송되지 않습니다."
         }

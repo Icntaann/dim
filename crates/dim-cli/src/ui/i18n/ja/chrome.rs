@@ -926,7 +926,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Not redacted — originals kept for evaluation" => {
             "[ ] 未秘匿 — 原文を残して評価用にします"
         }
-        "Open an email draft (investigation only)" => "メール下書きを開く（原因調査のみ）",
+        "Save the ZIP and open an email draft (investigation only)" => {
+            "ZIP を保存してメール下書きを開く（原因調査のみ）"
+        }
         "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
             "機密情報は自動的に秘匿されます。レポートはこのコンピューター上で生成され、共有を選ぶまで何も送信されません。"
         }

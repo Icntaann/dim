@@ -483,11 +483,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "[x] 信息已脱敏（关闭可保留原文，用于评测）"
         }
         "[ ] Not redacted — originals kept for evaluation" => "[ ] 未脱敏 — 保留原文，用于评测",
-        "Open an email draft (investigation only)" => {
+        "Save the ZIP and open an email draft (investigation only)" => {
             "保存 ZIP 并打开邮件草稿（仅用于排查这个问题）"
         }
         "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
-            "敏感信息会自动脱敏；报告在你电脑上生成，保存之前不会发送给任何人。"
+            "敏感信息会自动脱敏；报告在你电脑上生成，在你选择分享之前不会发送给任何人。"
         }
         "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
             "未开启脱敏 — 保留原文用于评测；在你选择分享之前，不会发送给任何人。"

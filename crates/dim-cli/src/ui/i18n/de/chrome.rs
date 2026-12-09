@@ -970,8 +970,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Not redacted — originals kept for evaluation" => {
             "[ ] Nicht geschwärzt — Originale für die Auswertung behalten"
         }
-        "Open an email draft (investigation only)" => {
-            "E-Mail-Entwurf öffnen (nur zur Fehleranalyse)"
+        "Save the ZIP and open an email draft (investigation only)" => {
+            "ZIP speichern und einen E-Mail-Entwurf öffnen (nur zur Fehleranalyse)"
         }
         "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
             "Sensible Werte werden automatisch geschwärzt; der Bericht entsteht auf deinem Rechner und nichts wird gesendet, bis du ihn teilst."

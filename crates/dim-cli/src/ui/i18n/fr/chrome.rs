@@ -966,8 +966,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Not redacted — originals kept for evaluation" => {
             "[ ] Non masqué — originaux conservés pour l'évaluation"
         }
-        "Open an email draft (investigation only)" => {
-            "Ouvrir un brouillon d'e-mail (pour investiguer ce bug uniquement)"
+        "Save the ZIP and open an email draft (investigation only)" => {
+            "Enregistrer le ZIP et ouvrir un brouillon d'e-mail (pour investiguer ce bug uniquement)"
         }
         "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
             "Les valeurs sensibles sont masquées automatiquement ; le rapport est généré sur votre ordinateur et rien n'est envoyé avant que vous choisissiez de le partager."
