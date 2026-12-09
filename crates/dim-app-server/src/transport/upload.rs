@@ -1,11 +1,14 @@
-use super::{Connection, ConnectionHub, Outbound, Reply};
+use crate::{
+    connection::{Connection, ConnectionHub},
+    protocol::{Outbound, Reply},
+};
 use dim_agent_capabilities::methods::{RpcError, params};
 use dim_agent_types::native_files::{Header, READY};
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-pub(super) async fn receive(
+pub(crate) async fn receive(
     hub: &ConnectionHub,
     connection: &Connection,
     value: serde_json::Value,

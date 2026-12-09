@@ -81,6 +81,12 @@
     { "old": "ProcessActivity::pause", "new": "ProcessActivity::shutdown" },
     { "old": "ForeignMethods", "new": "ManagementMethods / SessionMethods" },
     { "old": "ReservedMethods::check_type", "new": "ReservedMethods::check" },
-    { "old": "LocalIdDispatch", "new": "rutis_bridge::LocalId" }
+    { "old": "LocalIdDispatch", "new": "rutis_bridge::LocalId" },
+    { "old": "SessionClientsHost", "new": "Connection" },
+    { "old": "sessionClientsHost", "new": "connection" },
+    { "old": "ForeignCallChannel", "new": "CallChannel" },
+    { "old": "ListenAddresses::unix_path", "new": "ListenAddresses::read" },
+    { "old": "ListenAddresses::pipe_name", "new": "ListenAddresses::read" },
+    { "old": "ListenAddresses::websocket_address", "new": "ListenAddresses::read" }
   ]
 }

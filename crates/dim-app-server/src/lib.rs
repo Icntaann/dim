@@ -62,6 +62,7 @@ pub use agents::{
     SessionRequest, Sessions, SessionsError, SessionsFailure, SessionsReply,
 };
 use collaboration::CollaborationPlugin;
+pub use connection::{CallChannel, CallChannelError, ClosedRequest, NotifyRequest};
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 #[cfg(feature = "testing")]
 pub use control::AssemblyProbe;
@@ -1570,7 +1571,15 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     let addresses = root
         .get::<ListenAddresses>()
-        .ok_or_else(|| ServerError::Configuration("listener addresses missing".into()))?;
+        .ok_or_else(|| ServerError::Configuration("listener addresses missing".into()))?
+        .read()
+        .map_err(|error| ServerError::Configuration(error.to_string()))?;
+    let websocket_address = match &addresses.websocket_address {
+        Some(address) => Some(address.parse().map_err(|error| {
+            ServerError::Configuration(format!("bound websocket address: {error}"))
+        })?),
+        None => None,
+    };
     #[cfg(feature = "testing")]
     if let Some(hold) = &config.publication_hold {
         hold.wait().await;
@@ -1582,9 +1591,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     let task = tokio::spawn(coordinate(root.clone(), handle.clone()));
     startup.armed = false;
     Ok(RunningServer {
-        unix_path: addresses.unix_path.clone(),
-        pipe_name: addresses.pipe_name.clone(),
-        websocket_address: addresses.websocket_address,
+        unix_path: addresses.unix_path.map(PathBuf::from),
+        pipe_name: addresses.pipe_name,
+        websocket_address,
         root,
         config,
         processes,
@@ -1630,8 +1639,8 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));
     register::<plugin_files::PluginFiles>(catalog, None);
+    catalog.register_shared(dim_agent_runtime::names::name_of::<CallChannel>());
     for name in [
-        "callChannel",
         "pluginFiles",
         "processActivity",
         "sessions",

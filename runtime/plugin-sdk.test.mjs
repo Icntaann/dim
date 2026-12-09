@@ -65,7 +65,7 @@ test('packed plugin service types compile the fixtures and enforce the public ca
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
+import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, CallChannelErrorThrown, Connection, SessionPresencesReply, ListenAddresses, BoundAddresses, ListenAddressesErrorThrown, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
 import type { ModalityTasks, ModalityTargets, DimAccount } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange, Prompt, PromptConfigure, PromptConfigureErrorThrown, ConfigureOutcome, ConfigureUpdate, ContextPreparation, ContextUsage, ContextUsageErrorThrown } from 'dimcode/plugin';
@@ -438,14 +438,25 @@ const notificationOrigin: MethodDeclaration = { name: 'example.status', mutating
   interruption: 'report', progress: false, notifications: ['example.changed'] };
 void notificationOrigin;
 declare const channel: CallChannel;
-const notification = await channel.notify({
+const serviceChannel: Services['callChannel'] = channel;
+const notification: void = await serviceChannel.notify({
   connectionId: 'connection', callId: 'call', method: 'example.changed', params: { step: 'done' } });
-const closedConnection: void = await channel.closed({ connectionId: 'connection' });
+const closedConnection: void = await serviceChannel.closed({ connectionId: 'connection' });
 void notification; void closedConnection;
-// @ts-expect-error a notification names its call, the declared method and JSON params.
+// @ts-expect-error a notification names its call and the declared method.
 void channel.notify({ connectionId: 'connection', method: 'example.changed' });
 const channelCode: 'undeclared' | 'gone' | 'too_large' = (undefined as unknown as CallChannelError).code;
-void channelCode;
+const channelThrownCode: 'undeclared' | 'gone' | 'too_large' = (undefined as unknown as CallChannelErrorThrown).code;
+void channelCode; void channelThrownCode;
+declare const connectionFace: Connection;
+const serviceConnection: Services['connection'] = connectionFace;
+const presences: SessionPresencesReply = await serviceConnection.presences({ sessionId: 'session' });
+void presences;
+declare const listenAddresses: ListenAddresses;
+const serviceAddresses: Services['listenAddresses'] = listenAddresses;
+const boundAddresses: BoundAddresses = await serviceAddresses.read();
+const addressErrorCode: 'invalid_path' = (undefined as unknown as ListenAddressesErrorThrown).code;
+void boundAddresses; void addressErrorCode;
 const result: ToolResult = { content: [{ type: 'text', text: 'handle: owned-id' }],
   structuredContent: { handle: 'owned-id' }, backgroundTask: { taskId: 'task', wakePolicy: 'manual' },
   blobRefs: [{ blobId: 'blob', sessionId: 'session', kind: 'text', path: '/files/result' }],
