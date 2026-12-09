@@ -2655,9 +2655,13 @@ impl CollaborationSession {
     }
 
     async fn line_closed(&self, branch_id: &str) -> bool {
-        if self.tree.line(branch_id.to_owned()).is_err() {
+        let Some((_, session)) = self.collaboration.index.session(&self.session_id) else {
             return true;
-        }
+        };
+        let line = match session.line(branch_id) {
+            Ok(line) => line,
+            Err(_) => return true,
+        };
         match self
             .scope
             .line_call(LineCall::new(
@@ -2670,7 +2674,7 @@ impl CollaborationSession {
         {
             Ok(reply) => {
                 serde_json::from_value::<dim_agent_runtime::BranchStatus>(reply.unwrap_or_default())
-                    .map(|status| status.closed)
+                    .map(|status| status.closed || line.ended())
                     .unwrap_or(true)
             }
             Err(_) => true,
@@ -2750,7 +2754,7 @@ impl CollaborationSession {
             Err(RouteError::Owner { .. }) if closing => Ok(()),
             Err(RouteError::Owner {
                 code: Some(code), ..
-            }) if matches!(code.as_str(), "Closed" | "closed")
+            }) if matches!(code.as_str(), "Closed" | "closed" | "BranchEnded")
                 && self.line_closed(branch_id).await =>
             {
                 Ok(())
