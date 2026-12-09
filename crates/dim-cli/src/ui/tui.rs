@@ -1958,8 +1958,10 @@ impl App {
         self.expand_all = Some(next);
         self.tool_gesture += 1;
         self.thinking_gesture += 1;
-        self.tool_choices.clear();
-        self.thinking_choices.clear();
+        self.tool_choices
+            .retain(|(session, _), _| session != &self.session_id);
+        self.thinking_choices
+            .retain(|(session, _), _| session != &self.session_id);
         self.member_choices.clear();
         self.member_expansions.clear();
         self.refresh_tool_choices();
@@ -8649,6 +8651,9 @@ impl App {
             self.awaiting_window = true;
             return;
         }
+        self.expand_all = None;
+        self.member_choices.clear();
+        self.member_expansions.clear();
         if session_id.is_empty()
             && let Some(label) = &mut self.label
         {
@@ -18497,6 +18502,59 @@ mod tests {
         assert!(
             !after_tool.contains("Full private reasoning body"),
             "thinking blocks follow the saved thinking setting: {after_tool}"
+        );
+    }
+
+    #[test]
+    fn switching_sessions_resets_expand_all_and_member_choices_but_keeps_other_sessions() {
+        let ctrl_o = |app: &mut App| {
+            let _ = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        };
+
+        let mut drawn = attached();
+        drawn.app.tool_detail = Detail::Collapsed;
+        drawn.app.thinking_detail = Detail::Collapsed;
+        let own = drawn.app.tool_scope();
+        let other = ("s2".to_owned(), "main".to_owned());
+        drawn.app.tool_choices.insert(
+            own.clone(),
+            std::collections::HashMap::from([("group:own".to_owned(), true)]),
+        );
+        drawn.app.tool_choices.insert(
+            other.clone(),
+            std::collections::HashMap::from([("group:other".to_owned(), true)]),
+        );
+        show(&mut drawn, vec![std::sync::Arc::new((*message(false)).clone())]);
+        ctrl_o(&mut drawn.app);
+        drawn.draw();
+        assert_eq!(drawn.app.expand_all, Some(Detail::Expanded));
+        assert!(
+            !drawn.app.tool_choices.contains_key(&own),
+            "Ctrl+O clears the choices of the current session"
+        );
+        assert!(
+            drawn.app.tool_choices.contains_key(&other),
+            "Ctrl+O keeps another session's choices"
+        );
+        drawn.app.member_choices.insert("member-1".into(), true);
+        drawn.app.member_expansions.insert("member-2".into(), false);
+
+        drawn.app.switch_session("s2".into(), SwitchKind::Resumed);
+        assert_eq!(
+            drawn.app.expand_all,
+            None,
+            "expand-all does not survive a session switch"
+        );
+        assert!(
+            drawn.app.member_choices.is_empty(),
+            "member choices do not survive a session switch"
+        );
+        assert!(
+            drawn.app.member_expansions.is_empty(),
+            "member expansions do not survive a session switch"
         );
     }
 
