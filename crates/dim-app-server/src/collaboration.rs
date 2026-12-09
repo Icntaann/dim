@@ -507,7 +507,7 @@ impl Collaboration {
         config.cwd = leader.config().cwd.clone();
         config.tool_mode = leader
             .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
-            .map(|registry| registry.tool_mode())
+            .map(|registry| registry.mode())
             .map_err(|error| member_create_failed(error.to_string()))?;
         config.permission_policy = permission;
         config.collaboration_role = CollaborationRole::Member;
@@ -3460,7 +3460,7 @@ fn agent_definition(
             properties["prompt"] = json!({"type": "string",
                 "description": "The message that gives the member this task. A new member starts from this message alone."});
             properties["title"] = json!({"type": "string", "minLength": 1,
-                "description": "Short, nonblank single-line title for this task in the background task list; separate from prompt and the Agent profile name."});
+                "description": "A 2-5 word noun phrase naming what the task does, such as \"Diff review\", with a capitalized first word; for other languages use a short single-line label, capitalizing the first word where it applies. Shown in the background task list; separate from the prompt and the Agent profile name."});
             properties["profile"] = json!({
                 "type": "object",
                 "required": ["name", "description"],
@@ -3656,7 +3656,8 @@ impl DynPlugin for CollaborationSessionPlugin {
                         && tools.iter().any(|name| name == MEMBER_APPROVAL_REJECT)
                 }),
             });
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: agent_definition(

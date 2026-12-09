@@ -164,7 +164,9 @@ impl DynPlugin for EventHubSession {
                     text: self.texts.entry.clone(),
                 },
             )?;
-            ctx.require_at(&self.tools)?.register(
+            let tools = ctx.require_at(&self.tools)?;
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: declaration(&self.texts.tool),

@@ -182,7 +182,8 @@ impl DynPlugin for SchedulerSession {
                     text: ENTRY.into(),
                 },
             )?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: declaration(&self.description),
@@ -194,7 +195,8 @@ impl DynPlugin for SchedulerSession {
                     }),
                 },
             )?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: loop_declaration(),

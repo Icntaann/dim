@@ -322,7 +322,8 @@ fn unknown_tools(
         .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
         .ok()?;
     let declared: std::collections::BTreeSet<String> = registry
-        .definitions()
+        .declarations()
+        .tools
         .into_iter()
         .map(|definition| definition.name)
         .collect();

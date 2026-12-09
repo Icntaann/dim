@@ -359,6 +359,13 @@ export type {
   McpErrorThrown,
   CodeModeLine, RunProgram, CodeModeError, CodeModeErrorThrown,
   CodeModeSlots, CodeModeSlotsError, CodeModeSlotsErrorThrown,
+  SubmitCheckAnswer, SubmitCheckReply, SubmitCheckError, SubmitCheckErrorThrown,
+  SubmitCheckRegistrationError, SubmitCheckRegistrationErrorThrown,
+  GuideComposeRequest, GuideEntryErrorThrown, GuideObserveError, GuideObserveErrorThrown,
+  SystemPrompt,
+  ToolSourcesObserveError, ToolSourcesObserveErrorThrown,
+  Declarations, Adoption, Released, Claimed, RunCall, ResolveWrite, ClaimCalls, ReleaseClaims,
+  ToolConcurrency, ToolMode, ToolError, ToolErrorThrown,
 } from './branch-services.js';
 export type {
   Prompt, PromptConfigure, PromptSourceAdoption, ConfigureOutcome, ConfigureUpdate,
@@ -764,20 +771,34 @@ export interface ToolResult {
   effects?: ToolEffect[];
 }
 /** How a registered tool runs a call; `cancelled` settles when the call is cancelled. */
-export type ToolExecute = (call: ToolCall, cancelled: Promise<void>) => Promise<ToolResult>;
+export type ToolExecute = (call: ToolCall, cancelled: Promise<void>) => ToolResult | Promise<ToolResult>;
 /** What a registration says besides its declaration and its function. It is an
  * execution property of the bound handler, not part of the persisted
  * `ToolDefinition`. */
 export interface ToolRegistrationOptions {
   /** `'concurrent'` lets this tool's calls share a step with the calls around
-   * them. Absent means the tool's calls run alone, in the order the model wrote
-   * them, which is what a tool whose effects are not declared needs. */
-  concurrency?: 'concurrent';
+   * them. Absent or `'exclusive'` runs the tool's calls alone, in the order the
+   * model wrote them. */
+  concurrency?: import('./branch-services.js').ToolConcurrency | null;
 }
 /** Session service `toolRegistry`: a Session row registers each of its tools,
  * which stays registered until the row unloads. The declaration must name its risk. */
 export interface ToolRegistry {
-  register(declaration: ToolDefinition, execute: ToolExecute, options?: ToolRegistrationOptions): Promise<void>;
+  register(declaration: ToolDefinition, execute: ToolExecute, options?: ToolRegistrationOptions | null): Promise<void>;
+  declarations(): Promise<import('./branch-services.js').Declarations>;
+  sources(): Promise<ToolSourcesState>;
+  visibleDeclarations(): Promise<import('./branch-services.js').ToolDefinition[]>;
+  delegatedDeclarations(): Promise<import('./branch-services.js').ToolDefinition[]>;
+  mode(): Promise<import('./branch-services.js').ToolMode>;
+  effectiveMode(): Promise<import('./branch-services.js').ToolMode>;
+  setMode(mode: import('./branch-services.js').ToolMode): Promise<void>;
+  adopt(tools: import('./branch-services.js').ToolDefinition[], sources: import('./branch-services.js').ToolSourceVersion[]): Promise<import('./branch-services.js').Adoption>;
+  release(adoption: string): Promise<import('./branch-services.js').Released>;
+  run(request: import('./branch-services.js').RunCall, cancelled: () => void | Promise<void>): Promise<ToolResult>;
+  resolveWrite(request: import('./branch-services.js').ResolveWrite, cancelled: () => void | Promise<void>): Promise<{ id: string; name: string; input: { [key: string]: unknown } }>;
+  ordering(adoption: string, call: { id: string; name: string; input: { [key: string]: unknown } }): Promise<import('./branch-services.js').ToolConcurrency>;
+  claim(request: import('./branch-services.js').ClaimCalls): Promise<import('./branch-services.js').Claimed>;
+  releaseClaims(request: import('./branch-services.js').ReleaseClaims): Promise<void>;
 }
 
 /** One entry of the input guide: the markers it explains, its position among
@@ -789,17 +810,16 @@ export interface GuideEntry {
 }
 /** Where an entry applies: every branch of the Session, or one branch by id. */
 export type GuideScope = 'session' | { branch: string };
-/** What a refused registration throws; the codes are the ones the registry
- * carries, `closed` when the effect cannot outlive its caller, and
- * `no_caller_row` for a call made outside a row. */
+/** What a refused registration throws. */
 export interface GuideEntryError extends Error {
-  code: 'invalid_entry' | 'duplicate_marker' | 'too_large' | 'closed' | 'no_caller_row';
+  code: 'invalid_entry' | 'duplicate_marker' | 'too_large' | 'closed';
 }
 /** Session service `guideEntries`: a Session row registers the entry for a
- * marker it writes, which stays registered until the row unloads. The call
- * resolves with no value; a refusal throws a `GuideEntryError`. */
+ * marker it writes, composes the System prompt, or observes changes. */
 export interface GuideEntries {
   register(scope: GuideScope, entry: GuideEntry): Promise<void>;
+  compose(request: import('./branch-services.js').GuideComposeRequest): Promise<import('./branch-services.js').SystemPrompt>;
+  observe(request: import('./branch-services.js').GuideComposeRequest, callback: (system: import('./branch-services.js').SystemPrompt) => void | Promise<void>): Promise<void>;
 }
 
 export type MethodCall = import('./branch-services.js').ForeignMethodCall;
@@ -828,8 +848,8 @@ export type SubmitCheckRequest = {
 export type SubmitCheckResult<W> = { kind: 'proceed'; blocks: string[]; warnings: W[] }
   | { kind: 'block'; message: string };
 export interface SubmitChecks {
-  register(name: string, check: (request: SubmitCheckRequest, cancelled: () => Promise<void>) => Promise<SubmitCheckResult<string>>): Promise<void>;
-  check(request: SubmitCheckRequest, cancelled: () => Promise<void>): Promise<SubmitCheckResult<{check: string; message: string}>>;
+  register(name: string, check: (request: SubmitCheckRequest, cancelled: () => Promise<void>) => SubmitCheckResult<string> | Promise<SubmitCheckResult<string>>): Promise<void>;
+  check(request: SubmitCheckRequest, cancelled: () => void | Promise<void>): Promise<import('./branch-services.js').SubmitCheckAnswer>;
 }
 
 export type CallChannelErrorCode = import('./branch-services.js').CallChannelError['code'];
@@ -984,9 +1004,9 @@ export type HookSourceSnapshot = {
 
 /** The ToolRegistry owner's read-only source status view. */
 export interface ToolSourceRejection { version: string; reason: string }
-export interface ToolSourceStatus { adopted: string | null; rejected: ToolSourceRejection | null }
+export interface ToolSourceStatus { adopted?: string | null; rejected?: ToolSourceRejection | null }
 export type ToolSourcesState = Record<string, ToolSourceStatus>
 export interface ToolSourcesView {
-  get(request: Record<string, never>): ToolSourcesState
-  observe(request: Record<string, never>, onState: (state: ToolSourcesState) => void | Promise<void>): Promise<void>
+  get(): Promise<ToolSourcesState>
+  observe(onState: (state: ToolSourcesState) => void | Promise<void>): Promise<void>
 }

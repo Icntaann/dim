@@ -14,6 +14,7 @@ use dim_agent_capabilities::{
     },
     model_provider::ModelProviderPlugin,
     permission::PermissionRules,
+    shell_session::{CallContext, ShellCommandRequest, ShellSession},
     skill_settings::SkillSettingsHost,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
 };
@@ -422,6 +423,16 @@ fn count(events: &[Arc<AgentEvent>], key: &str) -> usize {
         .count()
 }
 
+fn started_titles(events: &[Arc<AgentEvent>]) -> Vec<Option<String>> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ExecStarted(data) => Some(data.title.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn ended(events: &[Arc<AgentEvent>]) -> Vec<(Arc<AgentEvent>, ExecEndedData)> {
     events
         .iter()
@@ -737,6 +748,212 @@ async fn foreground_echo_returns_output() {
             && !declared.contains("host-isolation.json"),
         "{declared}"
     );
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_execute_schema_requires_a_title_that_runtime_does_not_enforce() {
+    let harness = Harness::new(platform(&[]).await).await;
+    let session = harness.session().await;
+    harness
+        .run(
+            &session,
+            &[
+                ("execute", json!({"command": "printf 'untitled'"})),
+                (
+                    "execute",
+                    json!({"command": "printf 'titled'", "title": "Check the shell"}),
+                ),
+            ],
+        )
+        .await;
+    let events = until(&session, "tool results", |events| {
+        results(events).len() == 2
+    })
+    .await;
+    let outcomes = results(&events);
+    assert_eq!(outcomes[0].is_error, None, "{}", text(&outcomes[0]));
+    assert!(
+        text(&outcomes[0]).contains("untitled"),
+        "{}",
+        text(&outcomes[0])
+    );
+    assert_eq!(outcomes[1].is_error, None, "{}", text(&outcomes[1]));
+    assert!(
+        text(&outcomes[1]).contains("titled"),
+        "{}",
+        text(&outcomes[1])
+    );
+
+    let schema = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ModelCall(data) => data
+                .request
+                .tools
+                .as_ref()?
+                .iter()
+                .find(|tool| tool.name == "execute")
+                .map(|tool| serde_json::to_value(&tool.input_schema).unwrap()),
+            _ => None,
+        })
+        .expect("the shell session declares execute");
+    assert_eq!(schema["required"], json!(["command", "title"]));
+    assert_eq!(schema["properties"]["title"]["minLength"], 1);
+    assert!(schema["properties"]["title"].get("pattern").is_none());
+    assert_eq!(
+        schema["properties"]["title"]["description"],
+        json!(
+            "A 2-5 word noun phrase naming what the command does, such as \"CLI check\" or \"Diff review\", with a capitalized first word; for other languages use a short single-line label, capitalizing the first word where it applies. Shown in the background task list; separate from the command."
+        )
+    );
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_shell_call_needs_no_title_and_rejects_an_invalid_one_before_starting() {
+    let harness = Harness::new(platform(&[]).await).await;
+    let session = harness.session().await;
+    let shell = session
+        .line("main")
+        .and_then(|owner| owner.service::<ShellSession>())
+        .unwrap();
+    let request = |command: &str, title: Option<&str>| ShellCommandRequest {
+        command: command.into(),
+        title: title.map(str::to_owned),
+        context: CallContext {
+            turn_id: "title-turn".into(),
+            request_id: "title-request".into(),
+            call_id: "title-call".into(),
+        },
+        timeout_ms: 10_000,
+        run_in_background: false,
+    };
+    let result = shell
+        .run_command(request("printf 'without a title'", None))
+        .await
+        .unwrap();
+    assert!(
+        text(&result).contains("without a title"),
+        "{}",
+        text(&result)
+    );
+    for title in ["", "  ", "two\nlines", "trailing\n"] {
+        let error = shell
+            .run_command(request("printf invalid > rejected-title", Some(title)))
+            .await
+            .unwrap_err();
+        assert!(
+            error.reason.contains("nonblank single-line"),
+            "{title:?}: {error}"
+        );
+    }
+    assert!(
+        !harness.cwd.join("rejected-title").exists(),
+        "a rejected title must not start the command"
+    );
+    assert_eq!(count(&local_events(&session).await, "exec/started"), 0);
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn execute_rejects_an_invalid_title_before_starting_the_command() {
+    let harness = Harness::new(platform(&[]).await).await;
+    let session = harness.session().await;
+    harness
+        .run(
+            &session,
+            &[
+                (
+                    "execute",
+                    json!({"command": "printf bad > rejected-blank", "title": "  "}),
+                ),
+                (
+                    "execute",
+                    json!({"command": "printf bad > rejected-type", "title": 7}),
+                ),
+            ],
+        )
+        .await;
+    let events = until(&session, "invalid titles", |events| {
+        results(events).len() == 2
+    })
+    .await;
+    let outcomes = results(&events);
+    for (outcome, expected) in outcomes.iter().zip(["  ", "7"]) {
+        assert_eq!(
+            outcome.is_error,
+            Some(true),
+            "{expected}: {}",
+            text(outcome)
+        );
+        assert!(
+            text(outcome).contains("nonblank single-line"),
+            "{expected}: {}",
+            text(outcome)
+        );
+    }
+    assert!(!harness.cwd.join("rejected-blank").exists());
+    assert!(!harness.cwd.join("rejected-type").exists());
+    assert_eq!(count(&events, "exec/started"), 0);
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_and_occupied_shell_tasks_keep_the_execute_title() {
+    let harness = Harness::new(platform(&[]).await).await;
+    let session = harness.session().await;
+    harness
+        .run(
+            &session,
+            &[(
+                "execute",
+                json!({"command": "true", "title": "Backdrop check", "runInBackground": true}),
+            )],
+        )
+        .await;
+    let events = until(&session, "background title", |events| {
+        count(events, "exec/started") == 1 && tool_results(events) == 1
+    })
+    .await;
+    assert_eq!(started_titles(&events), vec![Some("Backdrop check".into())]);
+    until(&session, "background end", |events| {
+        ended(events).len() == 1
+    })
+    .await;
+    until(&session, "background wake", |events| {
+        !notifications(events).is_empty()
+    })
+    .await;
+    session.idle("main").await.unwrap();
+
+    harness
+        .run(
+            &session,
+            &[(
+                "execute",
+                json!({"command": "sleep 0.5 && echo done", "title": "Timeout check", "timeoutMs": 100}),
+            )],
+        )
+        .await;
+    let events = until(&session, "occupied title", |events| {
+        count(events, "exec/started") == 2 && tool_results(events) == 2
+    })
+    .await;
+    assert!(
+        text(&results(&events)[1]).contains("occupies the shell"),
+        "{}",
+        text(&results(&events)[1])
+    );
+    assert_eq!(
+        started_titles(&events),
+        vec![Some("Backdrop check".into()), Some("Timeout check".into())]
+    );
+    until(&session, "occupied end", |events| ended(events).len() == 2).await;
     session.close().await.unwrap();
     harness.shutdown().await;
 }
