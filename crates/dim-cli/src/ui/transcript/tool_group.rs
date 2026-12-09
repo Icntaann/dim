@@ -221,6 +221,12 @@ impl<'a> Call<'a> {
         (!title.is_empty()).then(|| title.to_owned())
     }
 
+    fn agent_name(&self) -> Option<String> {
+        let name = first_line(self.input?.get("profile")?.get("name")?.as_str());
+        let name = name.trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    }
+
     fn path(&self) -> &'a str {
         self.string("path")
             .or_else(|| self.string("file_path"))
@@ -379,7 +385,7 @@ fn project(
             Tone::Danger,
         ));
     }
-    let title = single_card_title(&roots, &children);
+    let label = single_label(&roots, &children);
 
     let id = group_id(rows[0]);
     let cards = items
@@ -416,6 +422,7 @@ fn project(
                 rows,
                 detail,
                 choices,
+                headline: label.as_deref(),
             },
             parent,
             &id,
@@ -432,8 +439,8 @@ fn project(
                 line.body_of = Some(id.clone());
             }
         }
-        let header = match &title {
-            Some(title) => titled_header(title, &header),
+        let header = match &label {
+            Some(label) => labelled_header(label, &header),
             None => header,
         };
         let mut first = header_line(0, mark, header);
@@ -457,27 +464,32 @@ fn project(
         };
     }
 
+    let headline = label.as_deref();
     let mut expanded_header = header.clone();
-    if let Some(title) = &title {
-        expanded_header = titled_header(title, &header);
+    if let Some(label) = &label {
+        expanded_header = labelled_header(label, &header);
     }
     let mut expanded = vec![header_line(0, mark, expanded_header.clone())];
     for run in section_runs(&roots) {
-        if run[0].section() == Section::Program {
-            continue;
-        }
-        append_section(&mut expanded, run[0].section(), &run, roots.len() > 1);
+        append_section(
+            &mut expanded,
+            run[0].section(),
+            &run,
+            roots.len() > 1,
+            headline,
+        );
     }
     for run in section_runs(&children) {
-        append_section(&mut expanded, run[0].section(), &run, true);
+        append_section(&mut expanded, run[0].section(), &run, true, headline);
     }
 
-    let mut summary = vec![header_line(0, mark, header.clone())];
+    let mut summary_header = header.clone();
+    if let Some(label) = &label {
+        summary_header = labelled_header(label, &header);
+    }
+    let mut summary = vec![header_line(0, mark, summary_header)];
     for item in roots.iter().chain(children.iter()) {
-        if item.section() == Section::Program {
-            continue;
-        }
-        append_summary(&mut summary, item);
+        append_summary(&mut summary, item, headline);
     }
 
     let mut programs: Vec<(String, usize)> = Vec::new();
@@ -494,7 +506,7 @@ fn project(
         }
     }
     let mut collapsed_header = expanded_header;
-    if title.is_some() {
+    if label.is_some() {
         if let Some((program, _)) = programs.first() {
             collapsed_header.push(span(format!(" · {program}"), Tone::Muted));
         }
@@ -541,6 +553,7 @@ struct Interactive<'a> {
     rows: &'a [&'a ViewRow],
     detail: Detail,
     choices: Option<&'a HashMap<String, bool>>,
+    headline: Option<&'a str>,
 }
 
 fn append_interactive(
@@ -555,6 +568,7 @@ fn append_interactive(
         rows,
         detail,
         choices,
+        headline,
     } = *ctx;
     for (item, row) in items.iter().zip(rows) {
         let belongs = match parent {
@@ -628,12 +642,20 @@ fn append_interactive(
                 }
             }
             Item::Command { command, .. } => {
-                append_command(&mut content, call, &first_line(Some(command)));
-                if let Some(header) = content.first_mut() {
+                if let Some(label) = row_label(item, headline) {
+                    content.push(header_line(
+                        2,
+                        state_mark(call.state),
+                        vec![span(label, Tone::Text)],
+                    ));
+                }
+                let at = content.len();
+                append_command(&mut content, call, &first_line(Some(command)), 2);
+                if let Some(header) = content.get_mut(at) {
                     header.overflow = Overflow::Truncate;
                 }
                 if command.lines().count() > 1 {
-                    content.insert(1, body_line(4, command, Tone::Text, Overflow::Rows(8)));
+                    content.insert(at + 1, body_line(4, command, Tone::Text, Overflow::Rows(8)));
                 }
                 if call.state == State::Running {
                     let output = output_lines(call.result);
@@ -659,7 +681,21 @@ fn append_interactive(
                 }
             }
             _ => {
-                append_summary(&mut content, item);
+                if matches!(item, Item::Program { .. }) {
+                    let mut spans = match row_label(item, headline) {
+                        Some(label) => vec![span(label, Tone::Text)],
+                        None => phrase(PhraseKey::Program, &[item]),
+                    };
+                    if children > 0 {
+                        spans.push(span(
+                            format!(" · {}", counted(children, TOOL_CALL)),
+                            Tone::Muted,
+                        ));
+                    }
+                    content.push(header_line(2, state_mark(call.state), spans));
+                } else {
+                    append_summary(&mut content, item, headline);
+                }
                 if let Some(header) = content.first_mut() {
                     header.action = None;
                     if let Item::Explore { label, detail, .. } = item {
@@ -699,14 +735,6 @@ fn append_interactive(
                                     span(detail, Tone::Text),
                                 ];
                             }
-                        }
-                    } else if matches!(item, Item::Program { .. }) {
-                        header.spans = phrase(PhraseKey::Program, &[item]);
-                        if children > 0 {
-                            header.spans.push(span(
-                                format!(" · {}", counted(children, TOOL_CALL)),
-                                Tone::Muted,
-                            ));
                         }
                     }
                 }
@@ -808,39 +836,27 @@ fn append_interactive(
     }
 }
 
-fn append_summary(lines: &mut Vec<Line>, item: &Item<'_>) {
+fn append_summary(lines: &mut Vec<Line>, item: &Item<'_>, headline: Option<&str>) {
     let call = item.call();
+    let label = row_label(item, headline);
+    if matches!(item, Item::Program { .. }) && label.is_none() {
+        return;
+    }
     let mut spans = match item {
         Item::Edit { .. } => edit_header(&[item]),
+        Item::Agent { detail, .. } => {
+            let (lead, detail) = agent_row(call, detail);
+            let mut spans = vec![span(lead, Tone::Text)];
+            if !detail.is_empty() {
+                spans.push(span(
+                    format!(" · {}", first_line(Some(&detail))),
+                    Tone::Muted,
+                ));
+            }
+            spans
+        }
         _ => {
-            let detail = if let Item::Agent { detail, .. } = item {
-                detail.clone()
-            } else {
-                match call.name.as_str() {
-                    "exec" | "execute" | "bash" => call.title().unwrap_or_else(|| {
-                        let command = normalize(call.string("command").unwrap_or(""));
-                        let mut preview = first_line(Some(&command));
-                        if command.trim().lines().count() > 1 {
-                            preview.push_str(" …");
-                        }
-                        preview
-                    }),
-                    "read" => call.path().to_owned(),
-                    "grep" => [
-                        call.path().to_owned(),
-                        quote(
-                            call.string("pattern")
-                                .or_else(|| call.string("query"))
-                                .unwrap_or(""),
-                        ),
-                    ]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                    _ => summarize_input(call.input),
-                }
-            };
+            let detail = label.unwrap_or_else(|| summary_detail(item));
             let mut spans = vec![span(normalize(&call.name), Tone::Text)];
             if !detail.is_empty() {
                 spans.push(span(
@@ -860,6 +876,34 @@ fn append_summary(lines: &mut Vec<Line>, item: &Item<'_>) {
             .then(|| card.task.id.clone())
     });
     lines.push(line);
+}
+
+fn summary_detail(item: &Item<'_>) -> String {
+    let call = item.call();
+    match call.name.as_str() {
+        "exec" | "execute" | "bash" => {
+            let command = normalize(call.string("command").unwrap_or(""));
+            let mut preview = first_line(Some(&command));
+            if command.trim().lines().count() > 1 {
+                preview.push_str(" …");
+            }
+            preview
+        }
+        "read" => call.path().to_owned(),
+        "grep" => [
+            call.path().to_owned(),
+            quote(
+                call.string("pattern")
+                    .or_else(|| call.string("query"))
+                    .unwrap_or(""),
+            ),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" "),
+        _ => summarize_input(call.input),
+    }
 }
 
 fn classify(call: Call<'_>) -> Item<'_> {
@@ -1208,14 +1252,30 @@ fn edit_header(members: &[&Item<'_>]) -> Vec<Span> {
     spans
 }
 
-fn append_section(lines: &mut Vec<Line>, section: Section, items: &[&Item<'_>], nested: bool) {
+fn append_section(
+    lines: &mut Vec<Line>,
+    section: Section,
+    items: &[&Item<'_>],
+    nested: bool,
+    headline: Option<&str>,
+) {
     let members: Vec<&Item<'_>> = items
         .iter()
         .copied()
         .filter(|item| item.section() == section)
         .collect();
     match section {
-        Section::Program => {}
+        Section::Program => {
+            for item in &members {
+                if let Some(label) = row_label(item, headline) {
+                    lines.push(header_line(
+                        2,
+                        state_mark(item.call().state),
+                        vec![span(label, Tone::Text)],
+                    ));
+                }
+            }
+        }
         Section::Explore => {
             if nested {
                 let states: Vec<State> = members.iter().map(|i| i.call().state).collect();
@@ -1260,7 +1320,17 @@ fn append_section(lines: &mut Vec<Line>, section: Section, items: &[&Item<'_>], 
         Section::Command => {
             for item in &members {
                 if let Item::Command { call, command } = item {
-                    append_command(lines, call, command);
+                    match row_label(item, headline) {
+                        Some(label) => {
+                            lines.push(header_line(
+                                2,
+                                state_mark(call.state),
+                                vec![span(label, Tone::Text)],
+                            ));
+                            append_command(lines, call, command, 4);
+                        }
+                        None => append_command(lines, call, command, 2),
+                    }
                 }
             }
         }
@@ -1297,7 +1367,8 @@ fn append_agent(lines: &mut Vec<Line>, call: &Call<'_>, detail: &str) {
         append_card(lines, call, now_ms(), Detail::Expanded);
         return;
     }
-    let mut spans = vec![span(t("Agent"), Tone::Text)];
+    let (lead, detail) = agent_row(call, detail);
+    let mut spans = vec![span(lead, Tone::Text)];
     if !detail.is_empty() {
         spans.push(span(format!(" · {detail}"), Tone::Muted));
     }
@@ -1462,13 +1533,13 @@ fn append_card(lines: &mut Vec<Line>, call: &Call<'_>, now: u64, detail: Detail)
     });
 }
 
-fn append_command(lines: &mut Vec<Line>, call: &Call<'_>, command: &str) {
+fn append_command(lines: &mut Vec<Line>, call: &Call<'_>, command: &str, indent: usize) {
     let mut spans = highlight_command(command);
     if call.background() {
         spans.push(span(t(" (detached)"), Tone::Muted));
     }
     lines.push(Line {
-        indent: 2,
+        indent,
         mark: Some(match call.state {
             State::Running => Mark::Running,
             State::Failed => Mark::CommandFailed,
@@ -1491,7 +1562,12 @@ fn append_command(lines: &mut Vec<Line>, call: &Call<'_>, command: &str) {
         } else {
             Tone::Muted
         };
-        lines.push(body_line(4, output.join("\n"), tone, Overflow::Tail));
+        lines.push(body_line(
+            indent + 2,
+            output.join("\n"),
+            tone,
+            Overflow::Tail,
+        ));
     }
 }
 
@@ -1878,7 +1954,7 @@ fn command_program(command: &str) -> Option<String> {
     }
 }
 
-fn single_card_title(roots: &[&Item<'_>], children: &[&Item<'_>]) -> Option<String> {
+fn single_label(roots: &[&Item<'_>], children: &[&Item<'_>]) -> Option<String> {
     let [item] = roots else {
         return None;
     };
@@ -1889,8 +1965,27 @@ fn single_card_title(roots: &[&Item<'_>], children: &[&Item<'_>]) -> Option<Stri
     }
 }
 
-fn titled_header(title: &str, header: &[Span]) -> Vec<Span> {
-    let mut spans = vec![span(title.to_owned(), Tone::Text)];
+fn row_label(item: &Item<'_>, headline: Option<&str>) -> Option<String> {
+    if !matches!(item, Item::Command { .. } | Item::Program { .. }) {
+        return None;
+    }
+    item.call()
+        .title()
+        .filter(|label| Some(label.as_str()) != headline)
+}
+
+fn agent_row(call: &Call<'_>, detail: &str) -> (String, String) {
+    match call.agent_name() {
+        Some(name) => (name, call.title().unwrap_or_default()),
+        None => (
+            t("Agent").to_owned(),
+            call.title().unwrap_or_else(|| detail.to_owned()),
+        ),
+    }
+}
+
+fn labelled_header(label: &str, header: &[Span]) -> Vec<Span> {
+    let mut spans = vec![span(label.to_owned(), Tone::Text)];
     spans.extend(header.iter().skip(1).cloned());
     spans
 }
