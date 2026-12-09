@@ -18180,6 +18180,77 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_o_reaches_running_and_settled_tool_groups() {
+        use crate::ui::render::panel::strip_escapes;
+
+        let tool = |pending: bool| {
+            let mut row = (*message(false)).clone();
+            row.row_id = "tool-1".into();
+            row.kind = RowKind::ToolCall;
+            row.text.clear();
+            row.batch = Some("request-1".into());
+            row.call_id = Some("call-1".into());
+            row.tool_name = Some("exec".into());
+            row.tool_input = Some(serde_json::json!({
+                "command": "echo run",
+                "title": "Run the tests",
+            }));
+            row.pending = pending;
+            row.result_text = (!pending).then(|| "command output".into());
+            std::sync::Arc::new(row)
+        };
+        let screen = |app: &mut App, cols: usize| {
+            let frame = app.frame((cols as u16, 40));
+            let rows = (0..app.len()).flat_map(|index| app.rows(index, cols));
+            strip_escapes(&rows.chain(frame.live).collect::<Vec<_>>().join("\n"))
+        };
+        let ctrl_o = |app: &mut App| {
+            let _ = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        };
+        let live = |drawn: &mut Drawn, rows: Vec<std::sync::Arc<ViewRow>>| {
+            drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                session_id: "s1".into(),
+                running: true,
+                rows,
+                focus: "main".into(),
+                history_complete: true,
+                ..ViewSnapshot::default()
+            })));
+            drawn.draw();
+        };
+
+        for fullscreen in [false, true] {
+            let mut drawn = attached();
+            drawn.app.fullscreen = fullscreen;
+            drawn.app.tool_detail = Detail::Collapsed;
+            drawn.app.thinking_detail = Detail::Collapsed;
+            drawn.app.expand_all = None;
+
+            live(&mut drawn, vec![tool(true)]);
+            let running = screen(&mut drawn.app, 100);
+            assert!(running.contains("Run the tests"), "{running}");
+            assert!(!running.contains("echo run"), "{running}");
+
+            ctrl_o(&mut drawn.app);
+            drawn.draw();
+            let expanded = screen(&mut drawn.app, 100);
+            assert!(expanded.contains("echo run"), "{expanded}");
+
+            show(&mut drawn, vec![tool(false)]);
+            let settled = screen(&mut drawn.app, 100);
+            assert!(settled.contains("echo run"), "{settled}");
+
+            ctrl_o(&mut drawn.app);
+            drawn.draw();
+            let collapsed = screen(&mut drawn.app, 100);
+            assert!(!collapsed.contains("echo run"), "{collapsed}");
+        }
+    }
+
+    #[test]
     fn thinking_excerpts_coalesce_in_both_modes_and_settle_without_a_sliding_tail() {
         use crate::ui::render::panel::strip_escapes;
 
