@@ -499,7 +499,7 @@ pub(crate) fn presentation(
             Vec::new(),
         ),
         _ => (
-            mcp.map(|identity| format!("{}/{}", identity.server_id, identity.tool_name))
+            mcp.map(|identity| format!("{}/{}", identity.display_server(), identity.tool_name))
                 .unwrap_or_else(|| name.to_owned()),
             acp::ToolKind::Other,
             Vec::new(),

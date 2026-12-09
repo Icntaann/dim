@@ -93,6 +93,14 @@ impl McpToolIdentity {
             metadata.mcp_original_tool_name.as_deref()?,
         )
     }
+
+    pub fn display_server(&self) -> &str {
+        self.server_id
+            .strip_prefix("temporary:")
+            .and_then(|rest| rest.split_once(':'))
+            .map(|(_, name)| name)
+            .unwrap_or(&self.server_id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
