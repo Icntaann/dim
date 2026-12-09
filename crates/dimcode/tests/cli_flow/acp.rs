@@ -6247,6 +6247,7 @@ fn acp_stdio_permission_requests_name_the_tool_title_kind_and_location() {
         };
         approval(wire, "exec-title", json!({"name":"exec","input":{"command":"echo test","title":"Run tests"}}), "Run command?");
         approval(wire, "read", json!({"name":"read","input":{"path":"src/parser.rs","offset":42,"limit":20}}), "Read file?");
+        approval(wire, "edit", json!({"name":"edit","input":{"path":"src/parser.rs"}}), "Edit file?");
         approval(wire, "exec-reason", json!({"name":"exec","input":{"command":"echo test"}}), "Run command?");
         wire.notice("approval.request", json!({"sessionId":"session","branchId":"review","requestId":"member","call":{"name":"member_approval_allow","input":{"approvalId":"route"}},"reason":"Leader admission"}));
         let detail = wire.read("session.collaboration.approval.get");
@@ -6295,7 +6296,7 @@ fn acp_stdio_permission_requests_name_the_tool_title_kind_and_location() {
             }
         }
     }
-    assert_eq!(approvals.len(), 5, "{approvals:?}");
+    assert_eq!(approvals.len(), 6, "{approvals:?}");
     let titled = approvals
         .iter()
         .find(|frame| frame["params"]["toolCall"]["title"] == "Run tests")
@@ -6314,6 +6315,15 @@ fn acp_stdio_permission_requests_name_the_tool_title_kind_and_location() {
     assert_eq!(
         read["params"]["toolCall"]["locations"],
         json!([{"path":path,"line":42}])
+    );
+    let edit = approvals
+        .iter()
+        .find(|frame| frame["params"]["toolCall"]["title"] == "Edit src/parser.rs")
+        .expect("the edit approval");
+    assert_eq!(edit["params"]["toolCall"]["kind"], "edit");
+    assert_eq!(
+        edit["params"]["toolCall"]["locations"],
+        json!([{"path":path}])
     );
     let reason = approvals
         .iter()
