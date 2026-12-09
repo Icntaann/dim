@@ -43,9 +43,11 @@ export default definePlugin({
         name: `example.${name}`, mutating: false,
         interruption: name === 'drain' ? 'drain' : 'report', progress: true,
       }))
-    await ctx.use<ManagementMethods>('managementMethods').register(
+    const methods = ctx.use<ManagementMethods>('managementMethods')
+    await methods.register(
       'example', declarations,
-      async (call, cancelled, progress) => {
+      async (call) => {
+        const cancelled = () => methods.cancelled(call.callId).then(c => { if (!c) return new Promise<void>(() => {}) })
         let done!: () => void
         const settled = new Promise<void>(resolve => { done = resolve })
         pending.add(settled)
@@ -59,18 +61,18 @@ export default definePlugin({
             const source = ids.get('example')
             if (!source) return { code: 'unknown_source', message: 'example source not registered' }
             try {
-              const value = await settings.read({ source, scope: 'user' }, () => cancelled)
+              const value = await settings.read({ source, scope: 'user' }, cancelled)
               return { kind: 'value', value }
             } catch (error) {
               if (!(error instanceof Error) || !('code' in error) || typeof error.code !== 'string') throw error
               return { code: error.code, message: error.message }
             }
           }
-          progress({ phase: 'started', generation })
+          await methods.progress(call.callId, { phase: 'started', generation })
           const held = call.method === 'example.report' || call.method === 'example.drain'
-          if (held) await cancelled
+          if (held) await methods.cancelled(call.callId)
           alive()
-          progress({ phase: 'settled', generation })
+          await methods.progress(call.callId, { phase: 'settled', generation })
           return { kind: 'value', value: { ...status(), params: call.params, callId: call.callId, cancelled: held } }
         } finally {
           pending.delete(settled)

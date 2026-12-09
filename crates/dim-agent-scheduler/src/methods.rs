@@ -14,7 +14,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::{Names, PartRegistry, PartScope};
 use dim_agent_types::{InputMode, ModelId, PermissionPreset};
 use dim_app_server::{
-    LaunchModelRequest, ProcessActivity,
+    LaunchModelRequest, ProcessActivity, ProcessActivityError,
     methods::ManagementMethods,
     plugin_files::PluginFiles,
     settings::{BusinessDocument, Settings, SettingsError},
@@ -34,8 +34,214 @@ const NAMESPACE: &str = "schedule";
 const DEFAULT_HISTORY_LIMIT: u32 = 20;
 const MAX_HISTORY_LIMIT: u32 = 50;
 
-pub(crate) type DeliveryHolds =
-    Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<dim_app_server::ProcessHold>>>>;
+#[derive(Clone, Default)]
+pub(crate) struct DeliveryHolds {
+    inner: Arc<DeliveryHoldsInner>,
+}
+
+#[derive(Default)]
+struct DeliveryHoldsInner {
+    host: std::sync::Mutex<Option<(Ctx, Arc<ProcessActivity>)>>,
+    entries: std::sync::Mutex<std::collections::HashMap<String, Arc<DeliveryEntry>>>,
+    tasks: TaskTracker,
+}
+
+pub(crate) struct DeliveryEntry {
+    release: tokio_util::sync::DropGuard,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DeliveryEntry {
+    async fn release(self) {
+        let Self { release, task } = self;
+        drop(release);
+        let _ = task.await;
+    }
+}
+
+pub(crate) struct PendingDelivery {
+    entry: Option<DeliveryEntry>,
+}
+
+impl PendingDelivery {
+    pub(crate) async fn release(mut self) {
+        if let Some(entry) = self.entry.take() {
+            entry.release().await;
+        }
+    }
+}
+
+impl DeliveryHolds {
+    fn bind(&self, ctx: Ctx, activity: Arc<ProcessActivity>) {
+        *self.inner.host.lock().expect("delivery host") = Some((ctx, activity));
+    }
+
+    async fn clear(&self) {
+        *self.inner.host.lock().expect("delivery host") = None;
+        let entries: Vec<Arc<DeliveryEntry>> = self
+            .inner
+            .entries
+            .lock()
+            .expect("delivery admission")
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        drop(entries);
+        self.inner.tasks.close();
+        self.inner.tasks.wait().await;
+    }
+
+    pub(crate) async fn begin(
+        &self,
+        fallback_ctx: &Ctx,
+        fallback_activity: &Arc<ProcessActivity>,
+    ) -> Option<PendingDelivery> {
+        let (ctx, activity) = self
+            .inner
+            .host
+            .lock()
+            .expect("delivery host")
+            .clone()
+            .unwrap_or_else(|| (fallback_ctx.clone(), fallback_activity.clone()));
+        let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel::<bool>();
+        let token = CancellationToken::new();
+        let wait = token.clone();
+        let release = token.drop_guard();
+        let task = self.inner.tasks.spawn(async move {
+            let _ = ProcessActivity::keep_typed(&activity, &ctx, move || async move {
+                let _ = admitted_tx.send(true);
+                wait.cancelled().await;
+            })
+            .await;
+        });
+        if !admitted_rx.await.unwrap_or(false) {
+            drop(release);
+            let _ = task.await;
+            return None;
+        }
+        Some(PendingDelivery {
+            entry: Some(DeliveryEntry { release, task }),
+        })
+    }
+
+    pub(crate) async fn attach(
+        &self,
+        run_id: String,
+        mut pending: PendingDelivery,
+    ) -> Arc<DeliveryEntry> {
+        let entry = pending.entry.take().expect("pending delivery");
+        let (kept, extra) = {
+            let mut holds = self.inner.entries.lock().expect("delivery admission");
+            if let Some(existing) = holds.get(&run_id) {
+                (existing.clone(), Some(entry))
+            } else {
+                let entry = Arc::new(entry);
+                holds.insert(run_id, entry.clone());
+                (entry, None)
+            }
+        };
+        if let Some(extra) = extra {
+            extra.release().await;
+        }
+        kept
+    }
+
+    pub(crate) async fn reconcile(
+        &self,
+        active: &[Delivery],
+        fallback_ctx: &Ctx,
+        fallback_activity: &Arc<ProcessActivity>,
+    ) {
+        let stale: Vec<Arc<DeliveryEntry>> = {
+            let mut holds = self.inner.entries.lock().expect("delivery admission");
+            let remove: Vec<String> = holds
+                .keys()
+                .filter(|id| {
+                    !active
+                        .iter()
+                        .any(|run| run.run_id == **id && run.state == DeliveryState::Delivering)
+                })
+                .cloned()
+                .collect();
+            remove
+                .into_iter()
+                .filter_map(|id| holds.remove(&id))
+                .collect()
+        };
+        for entry in stale {
+            release_delivery_entry(entry).await;
+        }
+        for run in active
+            .iter()
+            .filter(|run| run.state == DeliveryState::Delivering)
+        {
+            let present = self
+                .inner
+                .entries
+                .lock()
+                .expect("delivery admission")
+                .contains_key(&run.run_id);
+            if !present && let Some(pending) = self.begin(fallback_ctx, fallback_activity).await {
+                self.attach(run.run_id.clone(), pending).await;
+            }
+        }
+    }
+
+    pub(crate) async fn settle(&self, run_id: &str) {
+        let removed = self
+            .inner
+            .entries
+            .lock()
+            .expect("delivery admission")
+            .remove(run_id);
+        if let Some(entry) = removed {
+            release_delivery_entry(entry).await;
+        }
+    }
+}
+
+pub(crate) async fn release_delivery_entry(entry: Arc<DeliveryEntry>) {
+    if let Ok(entry) = Arc::try_unwrap(entry) {
+        entry.release().await;
+    }
+}
+
+pub(crate) struct SchedulerDeliveryHost {
+    activity: Key<ProcessActivity>,
+    deliveries: DeliveryHolds,
+}
+
+impl SchedulerDeliveryHost {
+    pub(crate) fn new(names: &Names<'_>, deliveries: DeliveryHolds) -> rutis::Result<Self> {
+        Ok(Self {
+            activity: names.key()?,
+            deliveries,
+        })
+    }
+}
+
+impl DynPlugin for SchedulerDeliveryHost {
+    fn name(&self) -> &str {
+        "SchedulerDeliveryHost"
+    }
+
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.activity.erase()]
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let activity = ctx.require_at(&self.activity)?;
+            self.deliveries.bind(ctx.clone(), activity);
+            let deliveries = self.deliveries.clone();
+            ctx.effect(move || async move {
+                deliveries.clear().await;
+                Ok(())
+            })?;
+            Ok(Effect::Done)
+        })
+    }
+}
 
 pub struct SchedulerPlugin {
     activity: Key<ProcessActivity>,
@@ -99,201 +305,201 @@ impl DynPlugin for SchedulerPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let activity = ctx.require_at(&self.activity)?;
-            let startup = Arc::new(activity.take_hold().ok_or_else(|| {
-                rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
-                    "Process admission is paused".into(),
-                ))
-            })?);
             let settings = ctx.require_at(&self.settings)?;
             let files = ctx.require_at(&self.files)?;
             let methods = ctx.require_at(&self.methods)?;
             let sessions = ctx.require_at(&self.sessions)?;
-            dim_app_server::settings::register_typed::<crate::document::ScheduleDocument>(
-                &settings, ctx,
-            )?;
-            let shared = Arc::new(Shared {
-                ctx: ctx.clone(),
-                activity,
-                clock: self.clock.clone(),
-                deliveries: self.deliveries.clone(),
-                sessions,
-                settings,
-                files,
-                pruning: tokio::sync::Mutex::new(()),
-                settling: tokio::sync::Mutex::new(()),
-                loops: tokio::sync::Mutex::new(()),
-                live_loops: std::sync::atomic::AtomicBool::new(false),
-                loop_lookup: std::sync::atomic::AtomicBool::new(false),
-                stop: ctx.cancellation_token(),
-                tasks: TaskTracker::new(),
-                retention: Default::default(),
-                watch: crate::watch::Watchers::default(),
-                #[cfg(feature = "testing")]
-                holds: self.testing.as_ref().map(|testing| testing.holds.clone()),
-                #[cfg(feature = "testing")]
-                signals: self.testing.as_ref().map(|testing| testing.signals.clone()),
-            });
-            let cleanup = shared.clone();
-            ctx.effect(move || async move {
-                cleanup.stop.cancel();
-                cleanup.tasks.close();
-                cleanup.tasks.wait().await;
-                Ok(())
-            })?;
-            {
-                let shared = shared.clone();
-                ctx.listen::<SettingsChanged>()
-                    .name(settings_changes(
-                        crate::document::ScheduleDocument::NAMESPACE,
+            let parts = ctx.require_at(&self.parts)?;
+            let apply_ctx = ctx.clone();
+            let apply_activity = activity.clone();
+            let clock = self.clock.clone();
+            let deliveries = self.deliveries.clone();
+            let texts = self.texts.clone();
+            #[cfg(feature = "testing")]
+            let testing = self.testing.clone();
+            ProcessActivity::keep_typed(&activity, ctx, || async move {
+                dim_app_server::settings::register_typed::<crate::document::ScheduleDocument>(
+                    &settings, &apply_ctx,
+                )?;
+                let shared = Arc::new(Shared {
+                    ctx: apply_ctx.clone(),
+                    activity: apply_activity.clone(),
+                    clock,
+                    deliveries,
+                    sessions,
+                    settings,
+                    files,
+                    pruning: tokio::sync::Mutex::new(()),
+                    settling: tokio::sync::Mutex::new(()),
+                    loops: tokio::sync::Mutex::new(()),
+                    live_loops: std::sync::atomic::AtomicBool::new(false),
+                    loop_lookup: std::sync::atomic::AtomicBool::new(false),
+                    stop: apply_ctx.cancellation_token(),
+                    tasks: TaskTracker::new(),
+                    retention: Default::default(),
+                    watch: crate::watch::Watchers::default(),
+                    #[cfg(feature = "testing")]
+                    holds: testing.as_ref().map(|testing| testing.holds.clone()),
+                    #[cfg(feature = "testing")]
+                    signals: testing.as_ref().map(|testing| testing.signals.clone()),
+                });
+                let cleanup = shared.clone();
+                apply_ctx.effect(move || async move {
+                    cleanup.stop.cancel();
+                    cleanup.tasks.close();
+                    cleanup.tasks.wait().await;
+                    Ok(())
+                })?;
+                {
+                    let shared = shared.clone();
+                    apply_ctx
+                        .listen::<SettingsChanged>()
+                        .name(settings_changes(
+                            crate::document::ScheduleDocument::NAMESPACE,
+                        ))
+                        .on(move |_, _| {
+                            let shared = shared.clone();
+                            async move {
+                                shared.watch.jobs();
+                                Ok(None)
+                            }
+                        })?;
+                }
+                let jobs = Arc::new(ScheduleJobs {
+                    shared: shared.clone(),
+                });
+                apply_ctx.provide_as::<ScheduleJobs>(jobs.clone())?;
+                apply_ctx.provide_at(host_key("scheduleJobs"), Arc::new(ScheduleJobsFace(jobs)))?;
+                let loops = Arc::new(crate::loops::Loops {
+                    shared: shared.clone(),
+                });
+                apply_ctx.provide_as::<crate::loops::Loops>(loops.clone())?;
+                apply_ctx.provide_at(
+                    host_key("loops"),
+                    Arc::new(crate::loops::LoopsFace(loops.clone())),
+                )?;
+                ManagementMethods::register_handler(
+                    &methods,
+                    &apply_ctx,
+                    NAMESPACE,
+                    vec![
+                        MethodDecl::new("schedule.list", false, Interruption::Report),
+                        MethodDecl::new("schedule.save", true, Interruption::Drain),
+                        MethodDecl::new("schedule.delete", true, Interruption::Drain),
+                        MethodDecl::new("schedule.set_enabled", true, Interruption::Drain),
+                        MethodDecl::new("schedule.history", false, Interruption::Report),
+                        MethodDecl::new("schedule.run_now", true, Interruption::Drain),
+                        MethodDecl {
+                            progress: true,
+                            ..MethodDecl::new("schedule.watch", false, Interruption::Report)
+                        },
+                    ],
+                    handler(shared.clone()),
+                )?;
+                let active = runs::read(&shared.files).await.map_err(|error| {
+                    rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
+                        format!("scheduler delivery history: {error}").into(),
                     ))
-                    .on(move |_, _| {
-                        let shared = shared.clone();
-                        async move {
-                            shared.watch.jobs();
-                            Ok(None)
-                        }
-                    })?;
-            }
-            let jobs = Arc::new(ScheduleJobs {
-                shared: shared.clone(),
-            });
-            ctx.provide_as::<ScheduleJobs>(jobs.clone())?;
-            ctx.provide_at(host_key("scheduleJobs"), Arc::new(ScheduleJobsFace(jobs)))?;
-            let loops = Arc::new(crate::loops::Loops {
-                shared: shared.clone(),
-            });
-            ctx.provide_as::<crate::loops::Loops>(loops.clone())?;
-            ctx.provide_at(
-                host_key("loops"),
-                Arc::new(crate::loops::LoopsFace(loops.clone())),
-            )?;
-            methods.register(
-                ctx,
-                NAMESPACE,
-                vec![
-                    MethodDecl::new("schedule.list", false, Interruption::Report),
-                    MethodDecl::new("schedule.save", true, Interruption::Drain),
-                    MethodDecl::new("schedule.delete", true, Interruption::Drain),
-                    MethodDecl::new("schedule.set_enabled", true, Interruption::Drain),
-                    MethodDecl::new("schedule.history", false, Interruption::Report),
-                    MethodDecl::new("schedule.run_now", true, Interruption::Drain),
-                    MethodDecl {
-                        progress: true,
-                        ..MethodDecl::new("schedule.watch", false, Interruption::Report)
-                    },
-                ],
-                handler(shared.clone()),
-            )?;
-            let active = runs::read(&shared.files).await.map_err(|error| {
-                rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
-                    format!("scheduler delivery history: {error}").into(),
-                ))
-            })?;
-            {
-                let mut holds = shared.deliveries.lock().expect("delivery admission");
-                holds.retain(|id, _| {
+                })?;
+                shared
+                    .deliveries
+                    .reconcile(&active, &apply_ctx, &apply_activity)
+                    .await;
+                let looped = crate::loops::read(&shared.files).await.map_err(|error| {
+                    rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
+                        format!("scheduler loops: {error}").into(),
+                    ))
+                })?;
+                loops.note_live(&looped);
+                crate::engine::recover(
+                    &shared,
                     active
                         .iter()
-                        .any(|run| run.run_id == *id && run.state == DeliveryState::Delivering)
-                });
-                for run in active
-                    .iter()
-                    .filter(|run| run.state == DeliveryState::Delivering)
+                        .filter(|run| run.has_stop_timer())
+                        .cloned()
+                        .collect(),
+                );
                 {
-                    holds
-                        .entry(run.run_id.clone())
-                        .or_insert_with(|| startup.clone());
+                    let startup = shared.clone();
+                    let loops_startup = loops.clone();
+                    shared.spawn(async move {
+                        #[cfg(feature = "testing")]
+                        if let Some(signals) = &startup.signals {
+                            signals.startup_waiting();
+                        }
+                        if !startup.activated().await {
+                            return;
+                        }
+                        crate::engine::settle_delivering(&startup).await;
+                        note_loop_lookup(&startup, loops_startup.settle_delivering().await);
+                    });
                 }
-            }
-            let looped = crate::loops::read(&shared.files).await.map_err(|error| {
+                {
+                    let owner = shared.clone();
+                    shared.spawn(async move {
+                        if !owner.activated().await {
+                            return;
+                        }
+                        crate::engine::prune(owner).await;
+                    });
+                }
+                parts.register(
+                    &apply_ctx,
+                    PartScope::Session,
+                    "SchedulerSession",
+                    move |mount| {
+                        Ok(Some(Box::new(crate::SchedulerSession::new(
+                            mount.names,
+                            texts.description.clone(),
+                        )?)))
+                    },
+                )?;
+                let timer = shared.clone();
+                shared.spawn(async move {
+                    if !timer.activated().await {
+                        return;
+                    }
+                    let mut ticks = 0u32;
+                    loop {
+                        let until = timer.now() + std::time::Duration::from_secs(1);
+                        #[cfg(feature = "testing")]
+                        if let Some(signals) = &timer.signals {
+                            signals.timer_wait(u64::from(ticks), until);
+                        }
+                        if !timer.pause_until(until).await {
+                            break;
+                        }
+                        if let Err(error) = crate::engine::tick(&timer).await {
+                            tracing::warn!(%error, "scheduler tick failed");
+                        }
+                        if let Err(error) = loops.evaluate().await {
+                            tracing::warn!(%error, "scheduler loop pass failed");
+                        }
+                        ticks += 1;
+                        let minute = ticks.is_multiple_of(60);
+                        if minute {
+                            crate::engine::settle_delivering(&timer).await;
+                        }
+                        if minute || timer.loop_lookup_pending() {
+                            note_loop_lookup(&timer, loops.settle_delivering().await);
+                        }
+                        if minute && timer.retention_pending() {
+                            crate::engine::prune(timer.clone()).await;
+                        }
+                        #[cfg(feature = "testing")]
+                        if let Some(signals) = &timer.signals {
+                            signals.tick();
+                        }
+                    }
+                });
+                Ok(Effect::Done)
+            })
+            .await
+            .map_err(|error| {
                 rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
-                    format!("scheduler loops: {error}").into(),
+                    error.to_string().into(),
                 ))
-            })?;
-            loops.note_live(&looped);
-            crate::engine::recover(
-                &shared,
-                active
-                    .iter()
-                    .filter(|run| run.has_stop_timer())
-                    .cloned()
-                    .collect(),
-            );
-            {
-                let startup = shared.clone();
-                let loops_startup = loops.clone();
-                shared.spawn(async move {
-                    #[cfg(feature = "testing")]
-                    if let Some(signals) = &startup.signals {
-                        signals.startup_waiting();
-                    }
-                    if !startup.activated().await {
-                        return;
-                    }
-                    crate::engine::settle_delivering(&startup).await;
-                    note_loop_lookup(&startup, loops_startup.settle_delivering().await);
-                });
-            }
-            {
-                let owner = shared.clone();
-                shared.spawn(async move {
-                    if !owner.activated().await {
-                        return;
-                    }
-                    crate::engine::prune(owner).await;
-                });
-            }
-            let texts = self.texts.clone();
-            ctx.require_at(&self.parts)?.register(
-                ctx,
-                PartScope::Session,
-                "SchedulerSession",
-                move |mount| {
-                    Ok(Some(Box::new(crate::SchedulerSession::new(
-                        mount.names,
-                        texts.description.clone(),
-                    )?)))
-                },
-            )?;
-            let timer = shared.clone();
-            shared.spawn(async move {
-                if !timer.activated().await {
-                    return;
-                }
-                let mut ticks = 0u32;
-                loop {
-                    let until = timer.now() + std::time::Duration::from_secs(1);
-                    #[cfg(feature = "testing")]
-                    if let Some(signals) = &timer.signals {
-                        signals.timer_wait(u64::from(ticks), until);
-                    }
-                    if !timer.pause_until(until).await {
-                        break;
-                    }
-                    if let Err(error) = crate::engine::tick(&timer).await {
-                        tracing::warn!(%error, "scheduler tick failed");
-                    }
-                    if let Err(error) = loops.evaluate().await {
-                        tracing::warn!(%error, "scheduler loop pass failed");
-                    }
-                    ticks += 1;
-                    let minute = ticks.is_multiple_of(60);
-                    if minute {
-                        crate::engine::settle_delivering(&timer).await;
-                    }
-                    if minute || timer.loop_lookup_pending() {
-                        note_loop_lookup(&timer, loops.settle_delivering().await);
-                    }
-                    if minute && timer.retention_pending() {
-                        crate::engine::prune(timer.clone()).await;
-                    }
-                    #[cfg(feature = "testing")]
-                    if let Some(signals) = &timer.signals {
-                        signals.tick();
-                    }
-                }
-            });
-            Ok(Effect::Done)
+            })?
         })
     }
 }
@@ -319,6 +525,16 @@ pub(crate) struct Shared {
     pub(crate) holds: Option<Arc<crate::testing::Holds>>,
     #[cfg(feature = "testing")]
     pub(crate) signals: Option<Arc<crate::testing::Signals>>,
+}
+
+pub(crate) fn admission_error(error: ProcessActivityError) -> SchedulerError {
+    match error {
+        ProcessActivityError::Paused { message } => {
+            SchedulerError::new("service_reloading", message)
+        }
+        ProcessActivityError::Cancelled { message } => SchedulerError::new("cancelled", message),
+        ProcessActivityError::WorkFailed { message, .. } => SchedulerError::new("failed", message),
+    }
 }
 
 impl Shared {
@@ -1172,10 +1388,19 @@ impl ScheduleJobs {
         request: ToolRequest,
         caller: Caller,
     ) -> Result<JobReply, SchedulerError> {
-        let shared = &*self.shared;
-        let _activity = shared.activity.take_hold().ok_or_else(|| {
-            SchedulerError::new("service_reloading", "Process admission is paused")
-        })?;
+        ProcessActivity::keep_typed(&self.shared.activity, &self.shared.ctx, || {
+            Self::call_inner(self.shared.clone(), request, caller)
+        })
+        .await
+        .map_err(admission_error)?
+    }
+
+    async fn call_inner(
+        shared: Arc<Shared>,
+        request: ToolRequest,
+        caller: Caller,
+    ) -> Result<JobReply, SchedulerError> {
+        let shared_ref = &*shared;
         let cancel = CancellationToken::new();
         match request.action {
             ToolAction::Create | ToolAction::Update => {
@@ -1196,7 +1421,7 @@ impl ScheduleJobs {
                 };
                 let session_id = caller.session_id.clone();
                 let (job, _previous) = save_job(
-                    shared,
+                    shared_ref,
                     &cancel,
                     id.as_deref(),
                     None,
@@ -1231,7 +1456,7 @@ impl ScheduleJobs {
                 let job_id = request
                     .job_id
                     .ok_or_else(|| invalid("job_id is required"))?;
-                let document = read_document(shared, &cancel).await?.document;
+                let document = read_document(shared_ref, &cancel).await?.document;
                 let job = document
                     .jobs
                     .iter()
@@ -1243,7 +1468,7 @@ impl ScheduleJobs {
                 })
             }
             ToolAction::List => {
-                let value = list(shared, &cancel).await?;
+                let value = list(shared_ref, &cancel).await?;
                 let jobs = value["jobs"].as_array().into_iter().flatten().map(|job| {
                     let mut job = job.clone();
                     if let Some(object) = job.as_object_mut() {
@@ -1269,7 +1494,7 @@ impl ScheduleJobs {
                 let job_id = request
                     .job_id
                     .ok_or_else(|| invalid("job_id is required"))?;
-                let value = delete(&self.shared, DeleteParams { job_id }, &cancel).await?;
+                let value = delete(&shared, DeleteParams { job_id }, &cancel).await?;
                 Ok(JobReply {
                     content: value.to_string(),
                     records: value,
@@ -1283,7 +1508,7 @@ impl ScheduleJobs {
                     .enabled
                     .ok_or_else(|| invalid("enabled is required"))?;
                 let job =
-                    set_enabled(shared, SetEnabledParams { job_id, enabled }, &cancel).await?;
+                    set_enabled(shared_ref, SetEnabledParams { job_id, enabled }, &cancel).await?;
                 Ok(JobReply {
                     content: json!({ "job": job_preview(&job) }).to_string(),
                     records: json!({ "job": job.reported() }),
@@ -1294,7 +1519,7 @@ impl ScheduleJobs {
                     .job_id
                     .ok_or_else(|| invalid("job_id is required"))?;
                 let value = history(
-                    shared,
+                    shared_ref,
                     HistoryParams {
                         job_id,
                         limit: request.limit,
@@ -1315,7 +1540,7 @@ impl ScheduleJobs {
                 let job_id = request
                     .job_id
                     .ok_or_else(|| invalid("job_id is required"))?;
-                let run = crate::engine::accept(self.shared.clone(), &job_id).await?;
+                let run = crate::engine::accept(shared, &job_id).await?;
                 let value = serde_json::to_value(&run).expect("deliveries serialize");
                 Ok(JobReply {
                     content: run_preview(&value).to_string(),

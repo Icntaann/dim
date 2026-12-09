@@ -7,17 +7,21 @@ export default definePlugin({
   inject: ['managementMethods', 'promptSettings'],
   async apply(ctx) {
     const prompt = ctx.use<PromptSettings>('promptSettings')
-    await ctx.use<ManagementMethods>('managementMethods').register(
+    const methods = ctx.use<ManagementMethods>('managementMethods')
+    await methods.register(
       'promptsettingsprobe',
       [{ name: 'promptsettingsprobe.read', mutating: false, interruption: 'report', progress: false }],
-      async (_call, cancelled) => ({
-        kind: 'value',
-        value: {
-          base: await prompt.base(() => cancelled),
-          skills: await prompt.skills(() => cancelled),
-          summary: await prompt.summary(() => cancelled),
-        },
-      }),
+      async (call) => {
+        const cancelled = () => methods.cancelled(call.callId).then(c => { if (!c) return new Promise<void>(() => {}) })
+        return {
+          kind: 'value',
+          value: {
+            base: await prompt.base(cancelled),
+            skills: await prompt.skills(cancelled),
+            summary: await prompt.summary(cancelled),
+          },
+        }
+      },
     )
   },
 })

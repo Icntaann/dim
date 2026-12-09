@@ -65,6 +65,13 @@ fn install_inner(
         .register_shared(dim_agent_runtime::names::name_of::<ScheduleJobs>())
         .register_shared(dim_agent_runtime::names::name_of::<Loops>());
     let deliveries = methods::DeliveryHolds::default();
+    let host_deliveries = deliveries.clone();
+    builder.plugin(move |names| {
+        Ok(Box::new(methods::SchedulerDeliveryHost::new(
+            names,
+            host_deliveries.clone(),
+        )?) as Box<dyn DynPlugin>)
+    });
     builder.optional_plugin(move |names| {
         let mut plugin = make(names, texts.clone())?;
         plugin.deliveries = deliveries.clone();

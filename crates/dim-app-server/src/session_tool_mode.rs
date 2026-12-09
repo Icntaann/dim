@@ -46,7 +46,8 @@ impl DynPlugin for SessionToolModePlugin {
                 Some(key) => Some(ctx.require_at(key)?),
                 None => None,
             };
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 NAMESPACE,
                 vec![

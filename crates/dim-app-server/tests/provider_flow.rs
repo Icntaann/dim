@@ -12942,3 +12942,74 @@ async fn targeted_provider_read_adopts_only_requested_provider() {
     root.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bounded_model_query_adopts_only_providers_needed_for_page() {
+    let home = temp_home("provider-bounded-model-query");
+    let (root, provider) = provider_root(&home).await;
+    let cancel = CancellationToken::new();
+    for id in ["openai", "anthropic", "deepseek"] {
+        let detail = provider.management(id.into(), None, &cancel).await.unwrap();
+        let version = detail.providers[0].info.version.unwrap();
+        provider
+            .update(
+                id.into(),
+                version,
+                serde_json::from_value(json!({
+                    "credential": {"action": "set", "value": "fixture-key"},
+                    "enabled": true
+                }))
+                .unwrap(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+    let db_path = home.join("native.sqlite");
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "DELETE FROM provider_bundle; \
+                 CREATE TABLE adoption_audit (provider_id TEXT NOT NULL); \
+                 CREATE TRIGGER adoption_audit_trigger AFTER INSERT ON provider_bundle \
+                 BEGIN INSERT INTO adoption_audit VALUES (NEW.provider_id); END;",
+            )
+            .unwrap();
+    }
+
+    let first_page = provider
+        .query_models(
+            ModelQuery {
+                limit: Some(1),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_page.models.len(), 1);
+    assert_eq!(first_page.models[0].provider_id, "anthropic");
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        let adopted: Vec<String> = connection
+            .prepare("SELECT provider_id FROM provider_bundle ORDER BY provider_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            adopted,
+            vec!["anthropic".to_owned()],
+            "a single-model page must not adopt pending providers past the page boundary"
+        );
+        let writes: i64 = connection
+            .query_row("SELECT COUNT(*) FROM adoption_audit", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(writes, 1);
+    }
+
+    root.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+}

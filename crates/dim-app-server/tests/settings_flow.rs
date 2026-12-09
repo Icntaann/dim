@@ -1,7 +1,5 @@
 use dim_agent_capabilities::{
-    file_storage::FileStoragePlugin,
-    host::cancelled_on,
-    methods::{Owner as MethodOwner, RpcError},
+    file_storage::FileStoragePlugin, host::cancelled_on, methods::RpcError,
 };
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
@@ -1123,22 +1121,18 @@ async fn client_call(
     params: Json,
 ) -> std::result::Result<Json, RpcError> {
     let table = root.get::<ManagementMethods>().unwrap();
-    let provider = match table.owner(method) {
-        MethodOwner::Active(provider) => provider,
-        _ => panic!("{method} has no active provider"),
-    };
-    provider
-        .accept(
-            method.to_owned(),
-            params,
-            None,
-            CancellationToken::new(),
-            |_| {},
-        )
-        .unwrap()
-        .reply
-        .await
-        .unwrap()
+    ManagementMethods::call(
+        &table,
+        method.to_owned(),
+        params,
+        None,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap()
+    .reply
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

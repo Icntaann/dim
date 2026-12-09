@@ -2,7 +2,7 @@ use crate::session_tree::{default_line, ended_head, lines};
 use crate::{
     ServerConfig,
     agents::{AgentIndex, DeleteOutcome, SessionUse},
-    control::ServerControl,
+    control::ProcessActivity,
     outbound::{Admission, Frame, Sender},
     protocol::*,
     skills_management::skills_face_error,
@@ -401,16 +401,6 @@ impl Connection {
             }
             let guard = self.admit(&request)?;
             self.admit_entry(rpc, &request.call)?;
-            let activity = if matches!(request.call, Call::Shutdown(_)) {
-                None
-            } else {
-                Some(
-                    rpc.control
-                        .activity
-                        .take_hold()
-                        .ok_or_else(RpcError::reloading)?,
-                )
-            };
             let this = self.clone();
             let Request { id, call } = request;
             if let Call::Contributed { method, params } = call {
@@ -419,6 +409,7 @@ impl Connection {
                         return Err(RpcError::reloading());
                     }
                     let rpc = rpc.clone();
+                    let hub_ctx = this.hub.ctx.clone();
                     let progress = this.progress(&id, &method);
                     let sink = CallSink::new(&this, &rpc.unloading);
                     let site = CallSite {
@@ -427,19 +418,30 @@ impl Connection {
                         callers: rpc.callers.clone(),
                         closed: this.closed.clone(),
                     };
+                    let err_this = this.clone();
+                    let err_id = id.clone();
+                    let control = rpc.control.clone();
                     rpc.commands.clone().spawn(async move {
-                        let _activity = activity;
-                        match this
-                            .session_method(&rpc, method, params, site, progress)
-                            .await
-                        {
-                            Ok((accepted, usage)) => {
-                                this.answer(id, guard, accepted, sink).await;
-                                drop(usage);
+                        let kept = ProcessActivity::keep_typed(&control, &hub_ctx, || async move {
+                            match this
+                                .session_method(&rpc, method, params, site, progress)
+                                .await
+                            {
+                                Ok((accepted, usage)) => {
+                                    this.answer(id, guard, accepted, sink).await;
+                                    drop(usage);
+                                }
+                                Err(error) => {
+                                    let _ =
+                                        this.sender.send(Outbound::result(id, Err(error)), false);
+                                }
                             }
-                            Err(error) => {
-                                let _ = this.sender.send(Outbound::result(id, Err(error)), false);
-                            }
+                        })
+                        .await;
+                        if kept.is_err() {
+                            let _ = err_this
+                                .sender
+                                .send(Outbound::result(err_id, Err(RpcError::reloading())), false);
                         }
                     });
                     return Ok(());
@@ -454,6 +456,8 @@ impl Connection {
                 if rpc.stopping.is_cancelled() {
                     return Err(RpcError::reloading());
                 }
+                let rpc = rpc.clone();
+                let hub_ctx = this.hub.ctx.clone();
                 let progress = this.progress(&id, &method);
                 let sink = CallSink::new(&this, &rpc.unloading);
                 let site = CallSite {
@@ -462,31 +466,66 @@ impl Connection {
                     callers: rpc.callers.clone(),
                     closed: this.closed.clone(),
                 };
-                let accepted = crate::methods::dispatch(
-                    &rpc.management,
-                    &rpc.loader,
-                    method,
-                    params,
-                    Some(site),
-                    rpc.unloading.clone(),
-                    progress,
-                )?;
-                rpc.commands.spawn(async move {
-                    let _activity = activity;
-                    this.answer(id, guard, accepted, sink).await;
+                let err_this = this.clone();
+                let err_id = id.clone();
+                let control = rpc.control.clone();
+                rpc.commands.clone().spawn(async move {
+                    let kept = ProcessActivity::keep_typed(&control, &hub_ctx, || async move {
+                        match crate::methods::ManagementMethods::call(
+                            &rpc.management,
+                            method,
+                            params,
+                            Some(site),
+                            rpc.unloading.clone(),
+                            progress,
+                        ) {
+                            Ok(accepted) => {
+                                this.answer(id, guard, accepted, sink).await;
+                            }
+                            Err(error) => {
+                                let _ = this.sender.send(Outbound::result(id, Err(error)), false);
+                            }
+                        }
+                    })
+                    .await;
+                    if kept.is_err() {
+                        let _ = err_this
+                            .sender
+                            .send(Outbound::result(err_id, Err(RpcError::reloading())), false);
+                    }
                 });
                 return Ok(());
             }
             let rpc = rpc.clone();
-            let shutdown =
-                matches!(call, Call::Shutdown(_)).then(|| self.hub.shutdown_requests.token());
+            if matches!(call, Call::Shutdown(_)) {
+                let shutdown = self.hub.shutdown_requests.token();
+                rpc.commands.clone().spawn(async move {
+                    let _guard = guard;
+                    let _shutdown = shutdown;
+                    let result = this.handle(&rpc, id.clone(), call).await;
+                    if let Some(result) = result {
+                        let _ = this.sender.send(Outbound::result(id, result), false);
+                    }
+                });
+                return Ok(());
+            }
+            let hub_ctx = this.hub.ctx.clone();
+            let err_this = this.clone();
+            let err_id = id.clone();
+            let control = rpc.control.clone();
             rpc.commands.clone().spawn(async move {
-                let _activity = activity;
-                let _guard = guard;
-                let _shutdown = shutdown;
-                let result = this.handle(&rpc, id.clone(), call).await;
-                if let Some(result) = result {
-                    let _ = this.sender.send(Outbound::result(id, result), false);
+                let kept = ProcessActivity::keep_typed(&control, &hub_ctx, || async move {
+                    let _guard = guard;
+                    let result = this.handle(&rpc, id.clone(), call).await;
+                    if let Some(result) = result {
+                        let _ = this.sender.send(Outbound::result(id, result), false);
+                    }
+                })
+                .await;
+                if kept.is_err() {
+                    let _ = err_this
+                        .sender
+                        .send(Outbound::result(err_id, Err(RpcError::reloading())), false);
                 }
             });
             Ok(())
@@ -553,12 +592,18 @@ impl Connection {
         }
         self.authorize(rpc, &session_id)?;
         let usage = rpc.index.acquire(&session_id).await?;
-        let provider = crate::methods::session_provider(&rpc.loader, &usage.session, &method)?;
         if rpc.stopping.is_cancelled() {
             return Err(RpcError::reloading());
         }
-        let accepted =
-            provider.accept(method, params, Some(site), rpc.unloading.clone(), progress)?;
+        let accepted = crate::methods::session_call(
+            &rpc.loader,
+            &usage.session,
+            method,
+            params,
+            Some(site),
+            rpc.unloading.clone(),
+            progress,
+        )?;
         Ok((accepted, usage))
     }
     fn admit_entry(&self, rpc: &RpcService, call: &Call) -> Result<(), RpcError> {
@@ -1095,41 +1140,27 @@ impl Connection {
             })),
             Call::Shutdown(params) => {
                 if params.if_idle && !params.force {
-                    let busy = {
-                        let mut admission = self.hub.idle_decision();
-                        if admission.closing_for_idle {
+                    let running = rpc.index.running_sessions();
+                    match self.hub.close_for_idle(&self.id, running) {
+                        Ok(()) => {}
+                        Err(IdleRefusal::AlreadyRequested) => {
                             return Some(Err(RpcError::invalid("Shutdown already requested")));
                         }
-                        let connections = self.hub.count_except(&self.id);
-                        let attached_sessions = self.hub.attached_sessions();
-                        let running = rpc.index.running_sessions();
-                        if connections > 0 || attached_sessions > 0 || running > 0 {
-                            Some((connections, attached_sessions, running))
-                        } else {
-                            let Some(pause) = rpc.control.activity.pause() else {
-                                return Some(Err(RpcError::service(
-                                    "daemon_busy",
-                                    "The daemon has accepted process work; retry after it settles",
-                                )));
-                            };
-                            let Some(sessions) = rpc.index.pause_sessions() else {
-                                return Some(Err(RpcError::service(
-                                    "daemon_busy",
-                                    "A Session is not quiescent; retry after its work settles",
-                                )));
-                            };
-                            admission.closing_for_idle = true;
-                            rpc.control.keep_paused(pause, sessions);
-                            None
+                        Err(IdleRefusal::Busy(busy)) => {
+                            return Some(Err(RpcError::daemon_busy(
+                                busy.connections,
+                                busy.attached_sessions,
+                                busy.running,
+                            )));
                         }
-                    };
-                    if let Some((connections, attached_sessions, running)) = busy {
-                        return Some(Err(RpcError::daemon_busy(
-                            connections,
-                            attached_sessions,
-                            running,
-                        )));
+                        Err(IdleRefusal::ProcessWork) => {
+                            return Some(Err(RpcError::service(
+                                "daemon_busy",
+                                "The daemon has accepted process work; retry after it settles",
+                            )));
+                        }
                     }
+                    rpc.index.quiesce();
                 }
                 if !params.force {
                     let mut reply = self.shutdown_reply.lock().expect("shutdown reply");
@@ -1137,18 +1168,16 @@ impl Connection {
                         return Some(Err(RpcError::invalid("Shutdown already requested")));
                     }
                     *reply = Some(id);
-                    self.closed.cancel();
-                    rpc.control.shutdown().cancel();
+                    crate::control::request_shutdown(&rpc.control, false);
                     return None;
                 }
-                rpc.control.force();
                 let ack = self
                     .sender
                     .send(Outbound::result(id, Ok(Reply::empty())), true);
                 if let Ok(Some(ack)) = ack {
                     let _ = tokio::time::timeout(rpc.config.write_timeout, ack).await;
                 }
-                rpc.control.shutdown().cancel();
+                crate::control::request_shutdown(&rpc.control, true);
                 return None;
             }
             Call::Create(params) => self.create(rpc, *params).await,
@@ -2672,12 +2701,14 @@ pub(crate) fn port_error(error: ModelPortError) -> RpcError {
 
 pub(crate) struct ConnectionHub {
     config: Arc<ServerConfig>,
-    pub control: Arc<ServerControl>,
+    pub control: Arc<ProcessActivity>,
+    pub ctx: Ctx,
     connections: Mutex<HashMap<String, Weak<Connection>>>,
     admission: Mutex<IdleAdmission>,
     client_emitter: Mutex<Option<rutis::Ctx>>,
     pub tasks: TaskTracker,
     pub shutdown_requests: TaskTracker,
+    pub replies: TaskTracker,
     closing: CancellationToken,
     rpc: RwLock<Option<Arc<RpcService>>>,
     pub web: crate::web_entry::WebEntry,
@@ -2697,10 +2728,23 @@ pub(crate) struct ConnectionHub {
 pub(crate) struct IdleAdmission {
     closing_for_idle: bool,
 }
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IdleBusy {
+    pub connections: usize,
+    pub attached_sessions: usize,
+    pub running: usize,
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum IdleRefusal {
+    AlreadyRequested,
+    Busy(IdleBusy),
+    ProcessWork,
+}
 impl ConnectionHub {
     fn new(
         config: Arc<ServerConfig>,
-        control: Arc<ServerControl>,
+        control: Arc<ProcessActivity>,
+        ctx: Ctx,
         ui: Arc<crate::ui_host::UiHost>,
     ) -> Self {
         Self {
@@ -2713,9 +2757,11 @@ impl ConnectionHub {
             client_emitter: Mutex::new(None),
             tasks: TaskTracker::new(),
             shutdown_requests: TaskTracker::new(),
+            replies: TaskTracker::new(),
             closing: CancellationToken::new(),
             rpc: RwLock::new(None),
             control,
+            ctx,
             config,
             #[cfg(feature = "testing")]
             follow_hold: Mutex::new(None),
@@ -2792,31 +2838,52 @@ impl ConnectionHub {
     fn count(&self) -> usize {
         self.connections.lock().expect("connection index").len()
     }
-    pub(crate) fn count_except(&self, requester: &str) -> usize {
-        self.connections
+    pub(crate) fn close_for_idle(
+        &self,
+        requester: &str,
+        running: usize,
+    ) -> std::result::Result<(), IdleRefusal> {
+        let mut admission = self.admission.lock().expect("admission");
+        if admission.closing_for_idle {
+            return Err(IdleRefusal::AlreadyRequested);
+        }
+        let connections = self
+            .connections
             .lock()
             .expect("connection index")
             .keys()
             .filter(|id| id.as_str() != requester)
-            .count()
-    }
-    pub(crate) fn attached_sessions(&self) -> usize {
-        let connections = self.connections.lock().expect("connection index");
-        let mut sessions = std::collections::HashSet::new();
-        for connection in connections.values() {
-            let Some(connection) = connection.upgrade() else {
-                continue;
-            };
-            sessions.extend(
-                connection
-                    .attachments
-                    .lock()
-                    .expect("attachments")
-                    .keys()
-                    .cloned(),
-            );
+            .count();
+        let attached_sessions = {
+            let connections = self.connections.lock().expect("connection index");
+            let mut sessions = std::collections::HashSet::new();
+            for connection in connections.values() {
+                let Some(connection) = connection.upgrade() else {
+                    continue;
+                };
+                sessions.extend(
+                    connection
+                        .attachments
+                        .lock()
+                        .expect("attachments")
+                        .keys()
+                        .cloned(),
+                );
+            }
+            sessions.len()
+        };
+        if connections > 0 || attached_sessions > 0 || running > 0 {
+            return Err(IdleRefusal::Busy(IdleBusy {
+                connections,
+                attached_sessions,
+                running,
+            }));
         }
-        sessions.len()
+        if !crate::control::try_pause(&self.control) {
+            return Err(IdleRefusal::ProcessWork);
+        }
+        admission.closing_for_idle = true;
+        Ok(())
     }
     pub(crate) fn admit(&self) -> Result<std::sync::MutexGuard<'_, IdleAdmission>, RpcError> {
         let admission = self.admission.lock().expect("admission");
@@ -2824,9 +2891,6 @@ impl ConnectionHub {
             return Err(RpcError::wire(-32603, "Server is shutting down"));
         }
         Ok(admission)
-    }
-    pub(crate) fn idle_decision(&self) -> std::sync::MutexGuard<'_, IdleAdmission> {
-        self.admission.lock().expect("admission")
     }
     fn attached_clients(&self, session: &str) -> usize {
         self.connections
@@ -2933,7 +2997,7 @@ impl ConnectionHub {
 
 pub(crate) struct ConnectionPlugin {
     config: Arc<ServerConfig>,
-    control: Key<ServerControl>,
+    control: Key<ProcessActivity>,
     ui: Key<crate::ui_host::UiHost>,
     clients: Key<dim_agent_capabilities::environment_clients::SessionClientsHost>,
     parts: Key<dim_agent_runtime::PartRegistry>,
@@ -2967,7 +3031,12 @@ impl DynPlugin for ConnectionPlugin {
             let control = ctx.require_at(&self.control)?;
             let ui = ctx.require_at(&self.ui)?;
             let parts = ctx.require_at(&self.parts)?;
-            let hub = Arc::new(ConnectionHub::new(self.config.clone(), control, ui));
+            let hub = Arc::new(ConnectionHub::new(
+                self.config.clone(),
+                control,
+                ctx.clone(),
+                ui,
+            ));
             hub.set_client_emitter(ctx.clone());
             let owner = hub.clone();
             ctx.effect(move || async move {
@@ -2999,7 +3068,7 @@ pub(crate) struct RpcService {
     pub management: Arc<crate::methods::ManagementMethods>,
     pub loader: rutis_loader::Loader,
     pub stopping: CancellationToken,
-    pub control: Arc<ServerControl>,
+    pub control: Arc<ProcessActivity>,
     pub config: Arc<ServerConfig>,
     pub callers: Arc<Callers>,
     pub mcp: Option<()>,
@@ -3194,7 +3263,7 @@ pub(crate) struct RpcPlugin {
     index: Key<AgentIndex>,
     collaboration: Key<crate::collaboration::Collaboration>,
     hub: Key<ConnectionHub>,
-    control: Key<ServerControl>,
+    control: Key<ProcessActivity>,
     loader: Key<rutis_loader::Loader>,
     management: Key<crate::methods::ManagementMethods>,
     callers: Key<Callers>,

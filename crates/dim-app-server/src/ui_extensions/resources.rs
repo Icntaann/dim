@@ -424,7 +424,9 @@ impl DynPlugin for UiResourcesPlugin {
                 Ok(())
             })?;
             let reader = service.clone();
-            ctx.require_at(&self.methods)?.register(
+            let methods = ctx.require_at(&self.methods)?;
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 "session.ui.resources",
                 vec![MethodDecl::new(

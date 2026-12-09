@@ -40,23 +40,23 @@ impl rutis::host::DynPlugin for Claim {
         Box::pin(async move {
             let methods = ctx.require_at(&self.methods)?;
             let called = self.called.clone();
-            let answer = methods
-                .register(
-                    ctx,
-                    self.namespace,
-                    vec![MethodDecl::new(
-                        &format!("{}.echo", self.namespace),
-                        false,
-                        Interruption::Drain,
-                    )],
-                    Arc::new(move |_, _, _| {
-                        called.store(true, std::sync::atomic::Ordering::SeqCst);
-                        Box::pin(async { Ok(json!({})) })
-                    }),
-                )
-                .err()
-                .map(|error| error.to_string())
-                .unwrap_or_default();
+            let answer = SessionMethods::register_handler(
+                &methods,
+                ctx,
+                self.namespace,
+                vec![MethodDecl::new(
+                    &format!("{}.echo", self.namespace),
+                    false,
+                    Interruption::Drain,
+                )],
+                Arc::new(move |_, _, _| {
+                    called.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async { Ok(json!({})) })
+                }),
+            )
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
             *self.answer.lock().unwrap() = Some(answer);
             Ok(rutis::host::Effect::Done)
         })
@@ -288,7 +288,8 @@ impl Plugin for NotesProvider {
             gate.notified().await;
         }
         let state = self.notes.0.clone();
-        self.methods.register(
+        SessionMethods::register_handler(
+            &self.methods,
             ctx,
             "notes",
             vec![

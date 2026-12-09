@@ -2227,7 +2227,8 @@ impl DynPlugin for ManagedWorktreesPlugin {
                 host_key("managedWorktrees"),
                 Arc::new(WorktreeFace(managed.clone())) as Arc<dyn HostDispatch>,
             )?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "worktree",
                 vec![

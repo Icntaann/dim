@@ -1127,10 +1127,15 @@ impl Env {
             .session
             .session_service::<SessionMethods>()
             .expect("SessionMethods");
-        let provider = methods.provider(&name).expect("the Goal method");
-        let accepted = provider
-            .accept(name, params, None, CancellationToken::new(), |_| {})
-            .expect("the method accepts");
+        let accepted = SessionMethods::call(
+            &methods,
+            name,
+            params,
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .expect("the method accepts");
         accepted.reply.await.expect("the method replies")
     }
 
@@ -1311,10 +1316,12 @@ impl Env {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let methods = self.session.session_service::<SessionMethods>();
-                if methods
-                    .as_ref()
-                    .is_ok_and(|methods| methods.provider("session.goal.set").is_some())
-                {
+                if methods.as_ref().is_ok_and(|methods| {
+                    methods
+                        .listed()
+                        .iter()
+                        .any(|m| m.name == "session.goal.set")
+                }) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

@@ -44,7 +44,8 @@ impl DynPlugin for WorkspaceFilesPlugin {
         Box::pin(async move {
             let methods = ctx.require_at(&self.methods)?;
             let index = ctx.require_at(&self.index)?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 NAMESPACE,
                 vec![

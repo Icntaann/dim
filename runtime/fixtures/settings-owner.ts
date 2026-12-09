@@ -11,7 +11,7 @@ import type {
   SourceId,
 } from '../../npm/plugin.js'
 
-type MethodCall = { method: string; params: { sessionId: string; [key: string]: unknown } }
+type MethodCall = { callId: string; method: string; params: { sessionId: string; [key: string]: unknown } }
 
 function formatError(error: unknown) {
   if (!(error instanceof Error) || !('code' in error) || typeof error.code !== 'string') throw error
@@ -49,12 +49,14 @@ function ownerPart(ids: ReadonlyMap<string, SourceId>) {
       for (const name of ['settings/example', 'settings/projects']) {
         ctx.on(name, (payload: unknown) => { events.push({ name, payload: payload as BridgeJsonValue }) })
       }
-      await ctx.use<SessionMethods>('sessionMethods').register(
+      const methods = ctx.use<SessionMethods>('sessionMethods')
+      await methods.register(
         'session.example',
         ['read', 'change', 'read_user', 'replace_user', 'events', 'declared'].map(name => ({
           name: `session.example.${name}`, mutating: false, interruption: 'report', progress: false,
         })),
-        async (call: MethodCall, cancelled) => {
+        async (call: MethodCall) => {
+          const cancelled = () => methods.cancelled(call.callId).then(c => { if (!c) return new Promise<void>(() => {}) })
           const { sessionId: _, ...request } = call.params
           if (call.method.endsWith('.declared')) {
             const instance = typeof request.instance === 'string' ? request.instance : undefined
@@ -67,7 +69,7 @@ function ownerPart(ids: ReadonlyMap<string, SourceId>) {
               const source = resolveSource(ids, request.source)
               const value = await settings.read(
                 { source, scope: request.scope as SettingsScope },
-                () => cancelled,
+                cancelled,
               )
               return { kind: 'value', value: { ok: true, value } }
             }
@@ -83,14 +85,14 @@ function ownerPart(ids: ReadonlyMap<string, SourceId>) {
                   }
                   return document
                 },
-                () => cancelled,
+                cancelled,
               )
               return { kind: 'value', value: { ok: true, value } }
             }
             if (call.method.endsWith('.read_user')) {
               const value = await settings.readUser(
                 { source: request.source as string, scope: request.scope as SettingsScope },
-                () => cancelled,
+                cancelled,
               )
               return { kind: 'value', value: { ok: true, value } }
             }
@@ -101,7 +103,7 @@ function ownerPart(ids: ReadonlyMap<string, SourceId>) {
                 expectedRevision: request.expectedRevision as string,
                 document: request.document as BridgeJsonValue,
               },
-              () => cancelled,
+              cancelled,
             )
             return { kind: 'value', value: { ok: true, value } }
           } catch (error) {

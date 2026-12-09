@@ -274,7 +274,8 @@ pub(super) fn provide(
     methods: &ManagementMethods,
     oauth: Arc<ManagedProviders>,
 ) -> Result<(), Error> {
-    methods.register(
+    ManagementMethods::register_handler(
+        methods,
         ctx,
         "account",
         [

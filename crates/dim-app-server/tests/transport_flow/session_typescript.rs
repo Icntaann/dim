@@ -1026,12 +1026,16 @@ async fn node_session_typescript_creation_config_and_misplaced_rows() {
             .unwrap();
         let methods = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                match session
-                    .session_service::<SessionMethods>()
-                    .map(|table| table.provider("session.observer.status"))
-                {
-                    Ok(Some(methods)) => break methods,
-                    Ok(None) | Err(dim_agent_runtime::AgentError::Reloading(_)) => {
+                match session.session_service::<SessionMethods>() {
+                    Ok(table)
+                        if table
+                            .listed()
+                            .iter()
+                            .any(|m| m.name == "session.observer.status") =>
+                    {
+                        break table;
+                    }
+                    Ok(_) | Err(dim_agent_runtime::AgentError::Reloading(_)) => {
                         tokio::task::yield_now().await;
                     }
                     Err(error) => panic!("observer methods: {error}"),
@@ -1040,19 +1044,19 @@ async fn node_session_typescript_creation_config_and_misplaced_rows() {
         })
         .await
         .expect("observer methods publication");
-        let status = methods
-            .accept(
-                "session.observer.status".into(),
-                json!({"sessionId":session.id()}),
-                None,
-                CancellationToken::new(),
-                |_| {},
-            )
-            .unwrap()
-            .reply
-            .await
-            .unwrap()
-            .unwrap();
+        let status = SessionMethods::call(
+            &methods,
+            "session.observer.status".into(),
+            json!({"sessionId":session.id()}),
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap()
+        .reply
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(status["binding"]["config"], json!(session.config()));
         assert_eq!(
             status["eligible"],
@@ -1691,11 +1695,13 @@ async fn node_session_typescript_tools_methods_and_generation_lifetimes() {
             .await,
     );
 
-    let retained = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.typescript.report")
-        .unwrap();
+    let retained = session.session_service::<SessionMethods>().unwrap();
+    assert!(
+        retained
+            .listed()
+            .iter()
+            .any(|m| m.name == "session.typescript.report")
+    );
     let report = client
         .send("session.typescript.report", json!({"sessionId":first}))
         .await;
@@ -1718,19 +1724,19 @@ async fn node_session_typescript_tools_methods_and_generation_lifetimes() {
     assert_eq!(drained["result"]["cancelled"], true, "{drained}");
     assert_eq!(drained["result"]["alive"], true);
     assert_eq!(
-        retained
-            .accept(
-                "session.typescript.status".into(),
-                json!({}),
-                None,
-                CancellationToken::new(),
-                |_| {}
-            )
-            .err()
-            .unwrap()
-            .data
-            .unwrap()
-            .app_error,
+        SessionMethods::call(
+            &retained,
+            "session.typescript.status".into(),
+            json!({}),
+            None,
+            CancellationToken::new(),
+            |_| {}
+        )
+        .err()
+        .unwrap()
+        .data
+        .unwrap()
+        .app_error,
         "service_reloading"
     );
     submit(&mut client, &second, r#"tool:ts_echo {"text":"second"}"#).await;
