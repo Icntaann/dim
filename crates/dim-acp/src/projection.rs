@@ -323,6 +323,17 @@ pub(crate) struct Presentation {
     pub(crate) locations: Vec<acp::ToolCallLocation>,
 }
 
+struct ToolIdentity<'a> {
+    name: &'a str,
+    mcp: Option<&'a McpToolIdentity>,
+}
+
+impl<'a> ToolIdentity<'a> {
+    fn new(name: &'a str, mcp: Option<&'a McpToolIdentity>) -> Self {
+        Self { name, mcp }
+    }
+}
+
 pub(crate) fn presentation(
     cwd: &Path,
     name: &str,
@@ -604,9 +615,8 @@ impl Projection {
         let mut messages = Messages::default();
         self.tool(
             id,
-            &task.description,
+            ToolIdentity::new(&task.description, None),
             Value::Null,
-            None,
             acp::ToolCallStatus::InProgress,
             ToolFields::default().lody(json!({"task":{"version":1,"taskId":task.task_id,"kind":"background","status":"in_progress","description":task.description,"parentToolCallId":tool_id(&self.branch, &task.request_id, &task.call_id),"startedAtEpochSeconds":task.started_at as f64 / 1000.}})),
             &mut messages,
@@ -617,21 +627,20 @@ impl Projection {
     fn tool(
         &mut self,
         id: String,
-        name: &str,
+        tool: ToolIdentity<'_>,
         input: Value,
-        mcp: Option<&McpToolIdentity>,
         status: acp::ToolCallStatus,
         fields: ToolFields,
         messages: &mut Messages,
     ) {
-        let presentation = presentation(&self.cwd, name, &input, mcp);
+        let presentation = presentation(&self.cwd, tool.name, &input, tool.mcp);
         let meta = messages.meta(fields.lody);
         let announced = self
             .calls
             .insert(
                 id.clone(),
                 Call {
-                    name: name.to_owned(),
+                    name: tool.name.to_owned(),
                     input: input.clone(),
                 },
             )
@@ -639,7 +648,7 @@ impl Projection {
         if !announced {
             messages.push(acp::SessionUpdate::ToolCall(
                 acp::ToolCall::new(id, presentation.title)
-                    .name(name)
+                    .name(tool.name)
                     .kind(presentation.kind)
                     .status(status)
                     .content(fields.content.unwrap_or_default())
@@ -790,18 +799,16 @@ impl Projection {
             ),
             EventContent::ToolUseStart(data) => self.tool(
                 tool_id(&self.branch, &data.request_id, &data.call_id),
-                &data.name,
+                ToolIdentity::new(&data.name, data.mcp.as_ref()),
                 Value::Null,
-                data.mcp.as_ref(),
                 acp::ToolCallStatus::Pending,
                 ToolFields::default(),
                 &mut messages,
             ),
             EventContent::ToolUse(data) => self.tool(
                 tool_id(&self.branch, &data.request_id, &data.call.id),
-                &data.call.name,
+                ToolIdentity::new(&data.call.name, data.call.mcp.as_ref()),
                 json!(data.call.input),
-                data.call.mcp.as_ref(),
                 acp::ToolCallStatus::Pending,
                 ToolFields::default(),
                 &mut messages,
@@ -810,9 +817,8 @@ impl Projection {
                 for call in &data.calls {
                     self.tool(
                         tool_id(&self.branch, &data.request_id, &call.id),
-                        &call.name,
+                        ToolIdentity::new(&call.name, call.mcp.as_ref()),
                         json!(call.input),
-                        call.mcp.as_ref(),
                         acp::ToolCallStatus::Pending,
                         ToolFields::default(),
                         &mut messages,
@@ -831,9 +837,8 @@ impl Projection {
                     if !self.calls.contains_key(&id) {
                         self.tool(
                             id.clone(),
-                            &call.call_id,
+                            ToolIdentity::new(&call.call_id, None),
                             Value::Null,
-                            None,
                             acp::ToolCallStatus::Pending,
                             ToolFields::default(),
                             &mut messages,
@@ -867,9 +872,8 @@ impl Projection {
                 let id = json!(["background", data.task_id]).to_string();
                 self.tool(
                     id.clone(),
-                    &data.description,
+                    ToolIdentity::new(&data.description, None),
                     Value::Null,
-                    None,
                     acp::ToolCallStatus::InProgress,
                     ToolFields::default().lody(json!({"task":{"version":1,"taskId":data.task_id,"kind":"background","status":"in_progress","description":data.description,"parentToolCallId":tool_id(&self.branch,&data.request_id,&data.call_id),"startedAtEpochSeconds":event.create_at as f64/1000.}})),
                     &mut messages,
@@ -885,9 +889,8 @@ impl Projection {
                 let summary = preview(&data.result.content);
                 self.tool(
                     id,
-                    "Background task",
+                    ToolIdentity::new("Background task", None),
                     Value::Null,
-                    None,
                     status,
                     ToolFields::default()
                         .content(vec![text_content(&summary)])
@@ -909,9 +912,8 @@ impl Projection {
                 } else {
                     self.tool(
                         compaction_id(event.sequence),
-                        "Context compaction",
+                        ToolIdentity::new("Context compaction", None),
                         Value::Null,
-                        None,
                         acp::ToolCallStatus::InProgress,
                         ToolFields::default().lody(json!({"activity":{"version":1,"kind":"context_compaction","automatic":automatic}})),
                         &mut messages,
@@ -933,9 +935,8 @@ impl Projection {
                 } else {
                     self.tool(
                         compaction_id(start),
-                        "Context compaction",
+                        ToolIdentity::new("Context compaction", None),
                         Value::Null,
-                        None,
                         acp::ToolCallStatus::Completed,
                         ToolFields::default().lody(json!({"activity":activity})),
                         &mut messages,
@@ -1007,9 +1008,8 @@ impl Projection {
                 } else {
                     self.tool(
                         compaction_id(start),
-                        "Context compaction",
+                        ToolIdentity::new("Context compaction", None),
                         Value::Null,
-                        None,
                         status,
                         fields.lody(json!({"activity":activity})),
                         &mut messages,
