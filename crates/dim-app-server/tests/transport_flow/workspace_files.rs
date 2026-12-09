@@ -298,7 +298,7 @@ async fn workspace_search_requires_an_absolute_existing_directory() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn workspace_search_is_local_only() {
+async fn web_can_search_only_an_authorized_project_without_starting_a_session() {
     let home = home();
     let assets = super::web_entry::frontend_fixture();
     let server = launch_server(&home, Some(assets.clone())).await;
@@ -378,8 +378,60 @@ async fn workspace_search_is_local_only() {
         "{refused}"
     );
 
+    let root = tree().canonicalize().unwrap();
+    let other = tree().canonicalize().unwrap();
+    std::fs::write(root.join(".env"), "private").unwrap();
+    std::fs::write(other.join("outside-only.txt"), "outside").unwrap();
+    std::os::unix::fs::symlink(&other, root.join("outside")).unwrap();
+    std::os::unix::fs::symlink(other.join("outside-only.txt"), root.join("linked.txt")).unwrap();
+    let search = "workspace.files.search_project";
+    assert!(web.features.as_array().unwrap().contains(&json!(search)));
+    let denied = web
+        .rpc(search, json!({"cwd": root, "query": "notes"}))
+        .await;
+    assert_eq!(
+        denied["error"]["data"]["appError"],
+        "project_not_authorized"
+    );
+    let before = local.rpc("settings.projects", json!({})).await;
+    assert_eq!(before["result"], json!({"projects": []}));
+    assert_ok(&local.rpc("session.create", json!({"cwd": root})).await);
+    let projects = local.rpc("settings.projects", json!({})).await["result"].clone();
+    let summaries = web.rpc("session.summaries", json!({})).await;
+    assert_ok(&summaries);
+    let nested = web
+        .rpc(search, json!({"cwd": root, "query": "main.rs"}))
+        .await;
+    assert_eq!(
+        candidates(&nested),
+        &vec![json!({
+            "relativePath": "src/notes/main.rs", "absolutePath": root.join("src/notes/main.rs"), "dir": false
+        })]
+    );
+    for query in ["outside", "linked.txt", ".env", "../", "outside/"] {
+        let excluded = web.rpc(search, json!({"cwd": root, "query": query})).await;
+        assert!(candidates(&excluded).is_empty(), "{excluded}");
+    }
+    for cwd in [other.clone(), root.join("docs"), root.join("outside")] {
+        let denied = web.rpc(search, json!({"cwd": cwd, "query": "notes"})).await;
+        assert_eq!(
+            denied["error"]["data"]["appError"], "project_not_authorized",
+            "{denied}"
+        );
+    }
+    assert_eq!(
+        web.rpc("session.summaries", json!({})).await["result"],
+        summaries["result"]
+    );
+    assert_eq!(
+        local.rpc("settings.projects", json!({})).await["result"],
+        projects
+    );
+
     server.shutdown();
     server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&other);
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&assets);
 }

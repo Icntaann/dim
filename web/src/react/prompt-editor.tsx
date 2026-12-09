@@ -106,7 +106,7 @@ function quoteAttrs(citation: DraftCitation) {
 }
 const extensions = [StarterKit.configure({ underline: false, codeBlock: false, trailingNode: false, link: { openOnClick: false, enableClickSelection: false, autolink: false } }), PromptCodeBlock, PromptChip, CompleteSkillChip]
 
-export type PromptSelection = { before: string; at: number }
+export type PromptSelection = { before: string; at: number; spaceAfter: boolean }
 export type PromptEditorHandle = {
   focus: (position?: "end") => void
   atHistoryEdge: (direction: "up" | "down") => boolean
@@ -137,7 +137,7 @@ type Props = {
 function readSelection(editor: Editor) {
   const { empty, $from, from } = editor.state.selection
   if (!empty || !$from.parent.isTextblock || $from.parent.type.spec.code) return
-  return { before: $from.parent.textBetween(0, $from.parentOffset, "", " "), at: from }
+  return { before: $from.parent.textBetween(0, $from.parentOffset, "", " "), at: from, spaceAfter: $from.nodeAfter?.text?.startsWith(" ") === true }
 }
 
 export function PromptEditor(props: Props) {

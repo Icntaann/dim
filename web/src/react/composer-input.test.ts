@@ -169,6 +169,11 @@ test("skills load from the connection's methods, not the session's", async () =>
     await page.type("/")
     await act(async () => { await vi.waitFor(() => expect(chat.sessionSkills).toHaveBeenCalled()) })
     expect(page.host.querySelector('[role="listbox"]')?.textContent).toContain("/skill:dim-release")
+    await page.key("Backspace")
+    await page.type("Run $release")
+    expect(page.host.querySelector('[aria-label="Skills"] [role="option"] code')?.textContent).toBe("dim-release")
+    await page.key("Enter")
+    expect(page.field.querySelector('[data-kind="skill"]')?.textContent).toBe("dim-release")
   } finally {
     await act(async () => page.root.unmount())
     page.host.remove()

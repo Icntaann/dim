@@ -195,6 +195,7 @@ pub const UI_HOST_METHODS: [&str; 6] = [
 
 pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "report.prepare",
+    crate::workspace_files::SEARCH_PROJECT,
     "report.plan",
     "report.generate",
     "report.cancel",

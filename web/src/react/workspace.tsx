@@ -3,8 +3,12 @@ import { ArrowLeft, ArrowUp, ArrowUpLeft, Check, ChevronDown, ChevronRight, File
 import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react"
 import { appLocale, translate } from "./i18n"
 import { dimMarkPath } from "../components/brand-mark"
+import homeIcon from "../components/home-icon.png"
 import { useNewSessionModel } from "../features/chat/new-session-model"
+import { linkMentions, type FileMention } from "../mentions"
+import { readSkills } from "../rpc/general-settings"
 import { ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
+import { SKILL_TOKEN_PREFIX } from "../skill-token"
 import { useArchiveStore } from "../stores/archive"
 import type { SessionView } from "../stores/chat"
 import { useModels } from "../stores/models"
@@ -15,10 +19,12 @@ import { AgentSettings } from "./agent-settings"
 import { AppearanceSettings } from "./appearance-settings"
 import { ArchiveSettings } from "./archive-settings"
 import { Composer, DraftImage, type ComposerHandle } from "./composer"
-import { ModelPicker } from "./composer-controls"
+import { CommandPalette, useCommandPalette, type CommandName, type SkillChoice } from "./composer-commands"
+import { ModelPicker, type PickerHandle } from "./composer-controls"
 import { DiagnosticsSettings } from "./diagnostics-settings"
 import { readDelegationInventory, useDelegations, type TaskReference } from "./delegations"
 import { ExtensionMenu, ExtensionPanel, useExtensionDirectory } from "./extensions"
+import { FileMentions, projectFileSearch, useFileMentions } from "./file-mentions"
 import { McpSettings } from "./mcp-settings"
 import { ModalitySettings } from "./modality-settings"
 import { PermissionsSettings } from "./permissions-settings"
@@ -496,7 +502,9 @@ export function WorkspaceApp() {
           {newSessionButton}
         </header>
         <div className="rw-panes">
-          {route.kind === "new" && <NewSession key={route.cwd ?? ""} preferredWorkspace={route.cwd} workspaces={workspaces.map(({ cwd }) => cwd)} enabled={phase === "connected"} onCreated={select} />}
+          {route.kind === "new" && <NewSession key={route.cwd ?? ""} preferredWorkspace={route.cwd} workspaces={workspaces.map(({ cwd }) => cwd)}
+            enabled={phase === "connected"} onCreated={select}
+            openScheduled={(cwd) => openSettingsPath(`/settings/scheduled?${new URLSearchParams({ cwd })}`)} />}
           {route.kind === "settings" && <div className="rw-settings-layout" data-index={settingsIndex}>
             <header className="rw-settings-header">
               <button type="button" className="rw-sidebar-action rw-settings-back-workspace" onClick={returnToWorkspace}>
@@ -902,11 +910,12 @@ function OpeningPrompt({ value, onChange, readOnly, autoFocus }: {
 
 const absoluteWorkspacePath = /^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/
 
-function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
+function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openScheduled }: {
   workspaces: string[]
   preferredWorkspace?: string
   enabled: boolean
   onCreated: (id: string) => void
+  openScheduled: (cwd: string) => void
 }) {
   const [cwd, setCwd] = useState(preferredWorkspace ?? workspaces[0])
   const [draft, setDraft] = useState("")
@@ -917,8 +926,14 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
   const [uploadProgress, setUploadProgress] = useState<number>()
   const [workspaceOpen, setWorkspaceOpen] = useState(false)
   const [workspaceQuery, setWorkspaceQuery] = useState("")
+  const [focused, setFocused] = useState(false)
+  const [composing, setComposing] = useState(false)
+  const [fileMentions, setFileMentions] = useState<FileMention[]>([])
+  const [catalog, setCatalog] = useState<{ cwd: string; skills: SkillChoice[] }>()
   const workspaceOptions = useRef<HTMLDivElement>(null)
   const picker = useRef<HTMLInputElement>(null)
+  const messageField = useRef<HTMLTextAreaElement>(null)
+  const modelPicker = useRef<PickerHandle>(null)
   const [modelChoice] = useState(() => useNewSessionModel(useModels().preview))
   const model = useStoreValue(useCallback(() => modelChoice.model, [modelChoice]))
   const resolution = useStoreValue(useCallback(() => modelChoice.resolution, [modelChoice]))
@@ -929,13 +944,36 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
   const paths = (absolute && !workspaces.includes(directory) ? [directory, ...workspaces] : workspaces)
     .filter(path => path.toLowerCase().includes(query))
   const customPath = absoluteWorkspacePath.test(queryPath) && !paths.includes(queryPath) ? queryPath : undefined
-  const text = draft.trim()
+  const text = linkMentions(draft.trim(), fileMentions)
   const canSend = enabled && absolute && (text !== "" || files.length > 0)
   const setupLocked = busy || created !== undefined
+  const canChooseModel = connection.supports("provider.models.query")
+  const canReadSkills = enabled && absolute && connection.supports("skills.catalog")
+  const autocomplete = enabled && !busy && !composing
+  const available = new Set<CommandName>()
+  if (canChooseModel && !setupLocked) available.add("models")
+  if (absolute && connection.supports("schedule.list")) available.add("scheduled")
+  const mentions = useFileMentions({ cwd: directory }, autocomplete && absolute && connection.supports(projectFileSearch), replace)
+  const fileOptionsOpen = mentions.open && !mentions.searching && mentions.options.length > 0
+  const palette = useCommandPalette(draft, autocomplete, true, available, catalog?.cwd === directory ? catalog.skills : [], canReadSkills, replace,
+    (choice, complete) => {
+      if (choice.skill || complete) replace(0, draft.length, choice.skill ? `${SKILL_TOKEN_PREFIX}${choice.name} ` : `/${choice.name}`)
+      else if (choice.name === "models") modelPicker.current?.open(() => setDraft(""), () => messageField.current?.focus())
+      else if (choice.name === "scheduled") openScheduled(directory)
+    })
   const firstWorkspace = workspaces[0]
   useEffect(() => {
     if (firstWorkspace !== undefined) setCwd((current) => current ?? firstWorkspace)
   }, [firstWorkspace])
+
+  useEffect(() => {
+    if (!canReadSkills || !focused || catalog?.cwd === directory) return
+    let current = true
+    void connection.client.call("skills.catalog", { cwd: directory }, readSkills).then(({ entries }) => {
+      if (current) setCatalog({ cwd: directory, skills: entries.filter((skill) => skill.enabled && skill.userInvocable && skill.shadowedBy === undefined) })
+    }, () => {})
+    return () => { current = false }
+  }, [catalog, canReadSkills, directory, focused])
 
   useEffect(() => {
     if (!enabled || !connection.supports("session.model.preview")) return
@@ -944,12 +982,34 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
     return () => clearTimeout(timer)
   }, [directory, absolute, enabled, modelChoice])
 
+  function updateSelection(field: HTMLTextAreaElement) {
+    const { selectionStart, selectionEnd, value } = field
+    const selection = selectionStart === selectionEnd
+      ? { before: value.slice(0, selectionStart), at: selectionStart, spaceAfter: value[selectionStart] === " " } : undefined
+    palette.update(selection)
+    mentions.update(selection)
+  }
+
+  function replace(from: number, to: number, value: string, mention?: FileMention) {
+    const field = messageField.current
+    if (!field) return
+    if (mention) {
+      setFileMentions((files) => [...files.filter(({ label }) => label !== mention.label), mention])
+      if (field.value[to] === " ") to++
+    }
+    field.setRangeText(value, from, to, "end")
+    setDraft(field.value)
+    updateSelection(field)
+    field.focus()
+  }
+
   function changeWorkspaceOpen(open: boolean) {
     setWorkspaceOpen(open)
     if (!open) setWorkspaceQuery("")
   }
 
   function chooseWorkspace(path: string) {
+    if (path !== directory) setFileMentions([])
     setCwd(path)
     changeWorkspaceOpen(false)
   }
@@ -983,10 +1043,10 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
 
   return <section className="rw-new">
     <h1 className="rw-new-greeting">
-      <svg viewBox="0 0 45 32" aria-hidden="true"><path fill="currentColor" d={dimMarkPath} /></svg>
+      <img src={homeIcon} alt="" width={432} height={432} />
       <span>{translate("composer.newSessionGreeting")}</span>
     </h1>
-    <form className="rw-composer rw-new-composer" onDragOver={(event) => {
+    <form className="rw-composer rw-new-composer rw-home-composer" onDragOver={(event) => {
       if (!event.dataTransfer.types.includes("Files")) return
       event.preventDefault()
       event.dataTransfer.dropEffect = enabled && !busy ? "copy" : "none"
@@ -995,7 +1055,25 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
       event.preventDefault()
       addFiles(event.dataTransfer.files)
     }} onSubmit={(event) => { void send(event) }}>
-      <OpeningPrompt value={draft} onChange={setDraft} readOnly={busy} />
+      {palette.open ? <CommandPalette {...palette} /> : <FileMentions state={mentions} />}
+      <textarea ref={messageField} aria-label={translate("chat.composer")} placeholder={translate("composer.sendMessage")}
+        aria-controls={palette.open ? palette.id : fileOptionsOpen ? mentions.listId : undefined}
+        aria-activedescendant={palette.open ? palette.activeOption : fileOptionsOpen ? mentions.activeId : undefined}
+        value={draft} rows={4} readOnly={busy}
+        onFocus={(event) => { setFocused(true); updateSelection(event.currentTarget) }}
+        onBlur={() => { setFocused(false); palette.update(); mentions.blur() }}
+        onSelect={(event) => updateSelection(event.currentTarget)}
+        onChange={(event) => { setDraft(event.currentTarget.value); updateSelection(event.currentTarget) }}
+        onCompositionStart={() => setComposing(true)}
+        onCompositionEnd={() => setComposing(false)}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing || event.keyCode === 229 || composing || busy) return
+          if (mentions.keyDown(event.nativeEvent) || palette.keyDown(event.nativeEvent, true)) { event.preventDefault(); return }
+          if (event.key !== "Enter" || event.shiftKey || event.altKey) return
+          event.preventDefault()
+          if (palette.open) palette.choose(palette.selected)
+          else event.currentTarget.form?.requestSubmit()
+        }} />
       {files.length > 0 && <ul className="rw-files" aria-label={translate("composer.attachFiles")}>
         {files.map((file, index) => <li key={`${file.name}:${index}`}>
           {file.type.startsWith("image/") ? <DraftImage source={file} label={file.name} />
@@ -1056,7 +1134,7 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated }: {
             </Popover.Dialog>
           </Popover.Content>
         </Popover>
-        {connection.supports("provider.models.query") && <ModelPicker model={model} disabled={!enabled || setupLocked}
+        {canChooseModel && <ModelPicker ref={modelPicker} model={model} disabled={!enabled || setupLocked}
           choose={modelChoice.choose} follow={modelChoice.follow} />}
         <div className="rw-send-actions">
           <Button type="submit" size="sm" variant="primary" isIconOnly aria-label={translate("composer.send")}

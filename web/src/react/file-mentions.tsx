@@ -1,12 +1,18 @@
 import { File, Folder } from "lucide-react"
 import { useEffect, useId, useState } from "react"
 import { mentionTrigger, type FileMention, type MentionTrigger } from "../mentions"
+import { RpcError } from "../rpc/client"
 import type { FileCandidate } from "../rpc/protocol"
+import { readFileCandidates } from "../rpc/read"
 import { translate } from "./i18n"
 import type { PromptEditorHandle, PromptSelection } from "./prompt-editor"
-import { chat } from "./stores"
+import { chat, connection } from "./stores"
 
-export function useFileMentions(sessionId: string, enabled: boolean, replace: PromptEditorHandle["insertMention"]) {
+export const projectFileSearch = "workspace.files.search_project"
+
+export function useFileMentions(scope: { sessionId: string } | { cwd: string }, enabled: boolean, replace: PromptEditorHandle["insertMention"]) {
+  const sessionId = "sessionId" in scope ? scope.sessionId : undefined
+  const cwd = "cwd" in scope ? scope.cwd : undefined
   const [trigger, setTrigger] = useState<(MentionTrigger & { at: number })>()
   const [dismissed, setDismissed] = useState<string>()
   const [options, setOptions] = useState<FileCandidate[]>([])
@@ -14,7 +20,7 @@ export function useFileMentions(sessionId: string, enabled: boolean, replace: Pr
   const [error, setError] = useState("")
   const [settled, setSettled] = useState<string>()
   const listId = useId()
-  const key = trigger && `${trigger.at - trigger.query.length}:${trigger.query}`
+  const key = trigger && JSON.stringify([sessionId, cwd, trigger.at - trigger.query.length, trigger.query])
   const open = enabled && trigger !== undefined && key !== dismissed
   const searching = open && settled !== key
   const activeId = `${listId}-${active}`
@@ -29,19 +35,22 @@ export function useFileMentions(sessionId: string, enabled: boolean, replace: Pr
     }
     let current = true
     const timeout = window.setTimeout(() => {
-      void chat.searchFiles(sessionId, trigger.query).then((found) => {
+      const search = sessionId !== undefined ? chat.searchFiles(sessionId, trigger.query)
+        : connection.client.call(projectFileSearch, { cwd, query: trigger.query, limit: 20 }, readFileCandidates)
+      void search.then((found) => {
         if (!current) return
         setOptions(found)
         setSettled(key)
       }, (cause) => {
         if (!current) return
         setOptions([])
-        setError(cause instanceof Error ? cause.message : String(cause))
+        setError(cause instanceof RpcError && cause.appError === "project_not_authorized"
+          ? translate("composer.filesProjectNotAuthorized") : cause instanceof Error ? cause.message : String(cause))
         setSettled(key)
       })
     }, 80)
     return () => { current = false; clearTimeout(timeout) }
-  }, [open, key, sessionId])
+  }, [open, key, sessionId, cwd])
 
   useEffect(() => {
     if (open && options.length > 0) document.getElementById(activeId)?.scrollIntoView({ block: "nearest" })
@@ -67,9 +76,7 @@ export function useFileMentions(sessionId: string, enabled: boolean, replace: Pr
   function keyDown(event: KeyboardEvent) {
     if (!open || event.isComposing || event.altKey || event.shiftKey
       || ((event.metaKey || event.ctrlKey) && event.key !== "Enter")) return false
-    if (searching && (event.key === "Enter" || event.key === "Tab")) {
-      // A search still on its way cannot answer Enter: the draft keeps its
-      // half-typed mention instead of sending it as a message.
+    if ((searching && (event.key === "Enter" || event.key === "Tab")) || (cwd !== undefined && options.length === 0 && event.key === "Enter")) {
       event.preventDefault()
       event.stopPropagation()
       return true
@@ -89,13 +96,17 @@ export function useFileMentions(sessionId: string, enabled: boolean, replace: Pr
   }
 
   return {
-    listId, activeId, options, active, open, searching, error, update, choose, keyDown,
+    listId, activeId, options, active, open, searching, error, update, choose, keyDown, project: cwd !== undefined,
     blur: () => { setTrigger(undefined); setDismissed(undefined) },
   }
 }
 
 export function FileMentions({ state }: { state: ReturnType<typeof useFileMentions> }) {
   if (!state.open) return null
+  if (state.project && (state.searching || state.error || !state.options.length)) return <div className="rw-command-palette">
+    <p className="rw-command-empty" role="status">{state.searching ? translate("composer.searchingFiles")
+      : state.error || translate("composer.noMatchingFiles")}</p>
+  </div>
   return <>
     {state.error && <p className="rw-error" role="status">{state.error}</p>}
     {state.searching && <p className="rw-muted" role="status">{translate("composer.searchingFiles")}</p>}

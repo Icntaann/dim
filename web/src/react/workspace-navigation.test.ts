@@ -615,6 +615,85 @@ test("a new session is created on send and a lost first message reply can be ret
   })
 })
 
+test("the home composer completes commands and skills before creating a session", async () => {
+  const create = vi.spyOn(sessions, "create").mockResolvedValue("created")
+  vi.spyOn(chat, "open").mockImplementation(() => {})
+  const submit = vi.spyOn(chat, "submit").mockResolvedValue("input")
+  vi.spyOn(connection, "supports").mockImplementation((method) => ["skills.catalog", "schedule.list"].includes(method))
+  const calls = vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
+    if (method !== "skills.catalog") throw new Error(`Unexpected request: ${method}`)
+    expect(params).toEqual({ cwd: "/work/project" })
+    return read({ version: 1, issues: [], entries: [
+      { id: "workspace-review", name: "workspace-review", description: "Review a workspace", filePath: "/work/project/SKILL.md", allowedTools: [], enabled: true },
+      { id: "review", name: "review", description: "Review a change", filePath: "/other/SKILL.md", allowedTools: [], enabled: true },
+      { id: "review-disabled", name: "review-disabled", description: "Disabled", filePath: "/other/SKILL.md", allowedTools: [], enabled: false },
+    ] })
+  })
+  await withSettings("/chat/new?cwd=%2Fwork%2Fproject", async (host) => {
+    const draft = host.querySelector("textarea")!
+    const key = (key: string) => act(async () => draft.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })))
+    const type = (value: string, caret = value.length) => act(async () => {
+      draft.focus()
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(draft, value)
+      draft.setSelectionRange(caret, caret)
+      draft.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    const options = () => [...host.querySelectorAll('[role="option"]')].map(node => node.firstElementChild?.textContent)
+    await type("/")
+    expect(options()).toEqual(["/scheduled", "/skill:workspace-review", "/skill:review"])
+    await key("Escape")
+    expect(host.querySelector('[role="listbox"]')).toBeNull()
+    expect(draft.value).toBe("/")
+    await type("Use $missing")
+    await key("Enter")
+    expect(create).not.toHaveBeenCalled()
+    await type("Use $re on this change", "Use $re".length)
+    expect(options()).toEqual(["review", "workspace-review"])
+    await key("Tab")
+    expect(draft.value).toBe("Use /skill:review on this change")
+    expect(create).not.toHaveBeenCalled()
+    expect(calls).toHaveBeenCalledTimes(1)
+    await key("Enter")
+    expect(create).toHaveBeenCalledExactlyOnceWith("/work/project", undefined)
+    expect(submit).toHaveBeenCalledExactlyOnceWith("created", "main", "Use /skill:review on this change", undefined, "queue", expect.any(String))
+  })
+})
+
+test("home file selection inserts a reference without creating or attaching a session", async () => {
+  const create = vi.spyOn(sessions, "create").mockResolvedValue("created")
+  vi.spyOn(chat, "open").mockImplementation(() => {})
+  const submit = vi.spyOn(chat, "submit").mockResolvedValue("input")
+  const method = "workspace.files.search_project"
+  vi.spyOn(connection, "supports").mockImplementation((name) => name === method)
+  const lookup = vi.spyOn(connection.client, "call").mockImplementation(async (name, params, read) => {
+    expect(name).toBe(method)
+    expect(params).toEqual({ cwd: "/work/project", query: "src/ma", limit: 20 })
+    return read({ candidates: [{ relativePath: "src/main.rs", absolutePath: "/work/project/src/main.rs", dir: false }] })
+  })
+  await withSettings("/chat/new?cwd=%2Fwork%2Fproject", async (host) => {
+    const draft = host.querySelector("textarea")!
+    const key = (key: string) => act(async () => draft.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })))
+    await act(async () => {
+      draft.focus()
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(draft, "Inspect @src/ma before sending")
+      const caret = "Inspect @src/ma".length
+      draft.setSelectionRange(caret, caret)
+      draft.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    await key("Enter")
+    expect(create).not.toHaveBeenCalled()
+    await act(async () => { await vi.waitFor(() => expect(lookup).toHaveBeenCalledTimes(1)) })
+    expect(host.querySelector('[aria-label="Workspace files"]')?.textContent).toBe("src/main.rs")
+    await key("Enter")
+    expect(draft.value).toBe("Inspect @src/main.rs before sending")
+    expect(create).not.toHaveBeenCalled()
+    expect(chat.open).not.toHaveBeenCalled()
+    await key("Enter")
+    expect(create).toHaveBeenCalledExactlyOnceWith("/work/project", undefined)
+    expect(submit).toHaveBeenCalledExactlyOnceWith("created", "main", "Inspect [@src/main.rs](/work/project/src/main.rs) before sending", undefined, "queue", expect.any(String))
+  })
+})
+
 test("choosing a custom workspace updates the first send without submitting the draft", async () => {
   const create = vi.spyOn(sessions, "create").mockResolvedValue("created")
   vi.spyOn(chat, "open").mockImplementation(() => {})

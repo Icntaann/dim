@@ -18,7 +18,7 @@ import { useComposerStore } from "../stores/composer"
 import { useModels } from "../stores/models"
 import { useToastStore } from "../stores/toast"
 import { FileMentions, useFileMentions } from "./file-mentions"
-import { CommandPalette, commandChoices, commandOrder, contextCommand, goalCommand, loopCommand, takesWords, type CommandChoice, type CommandName, type SkillChoice } from "./composer-commands"
+import { CommandPalette, commandOrder, contextCommand, goalCommand, loopCommand, takesWords, useCommandPalette, type CommandChoice, type CommandName, type SkillChoice } from "./composer-commands"
 import { ModelPicker, PermissionPicker, type PickerHandle } from "./composer-controls"
 import { PromptEditor, type PromptEditorHandle } from "./prompt-editor"
 import { chat, connection, useStoreValue } from "./stores"
@@ -72,11 +72,9 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   const [stopping, setStopping] = useState(false)
   const [focused, setFocused] = useState(false)
   const [composing, setComposing] = useState(false)
-  const [selectedCommand, setSelectedCommand] = useState(0)
   const [skills, setSkills] = useState<readonly SkillChoice[]>([])
   const [stash, setStash] = useState<StashedDraft[]>([])
   const [stashOpen, setStashOpen] = useState(false)
-  const commandId = useId()
   const picker = useRef<HTMLInputElement>(null)
   const messageField = useRef<PromptEditorHandle>(null)
   const form = useRef<HTMLFormElement>(null)
@@ -136,10 +134,10 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   if (session.methods.includes("session.context.usage")) available.add("usage")
   if (session.methods.includes("session.goal.set")) available.add("goal")
   if (session.methods.includes("session.loop.start")) available.add("loop")
-  const choices = enabled && !composing && !literalSlash && !prompt && !readOnly && !busy
-    ? commandChoices(draft, available, canReadSkills ? skills : []) : []
-  const menuOpen = focused && choices.length > 0
-  const activeCommand = Math.min(selectedCommand, choices.length - 1)
+  const palette = useCommandPalette(draft, enabled && active && !composing && !prompt && !readOnly && !busy, !literalSlash,
+    available, canReadSkills ? skills : [], canReadSkills,
+    (from, to, text) => messageField.current?.insertMention(from, to, text), selectCommand)
+  const menuOpen = palette.open
 
   function updateDraft(text: string, mention?: FileMention, quotes?: DraftCitation[]) {
     const positions = restored.length ? moveImageOffsets(draft, text, restored) : []
@@ -147,7 +145,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
       literalSlash: literalSlash && text.startsWith("/"),
       mentions: mention ? [...fileMentions.filter(({ label }) => label !== mention.label), mention] : fileMentions })
   }
-  const mentions = useFileMentions(session.sessionId, enabled && !readOnly && !busy && !prompt && session.methods.includes("session.files.search"),
+  const mentions = useFileMentions({ sessionId: session.sessionId }, enabled && !readOnly && !busy && !prompt && session.methods.includes("session.files.search"),
     (from, to, text, mention) => messageField.current?.insertMention(from, to, text, mention))
 
   const showStash = stashOpen && active && !readOnly && !prompt && !menuOpen && !mentions.open
@@ -338,7 +336,6 @@ export function Composer({ session, connected, branchId, active = true, readOnly
       const prefix = choice.skill ? SKILL_TOKEN_PREFIX : "/"
       const space = choice.skill || takesWords(choice.name) ? " " : ""
       updateDraft(`${prefix}${choice.name}${space}`)
-      setSelectedCommand(0)
       messageField.current?.focus()
     } else void operate(() => runCommand(choice.name, ""))
   }
@@ -495,8 +492,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
       event.preventDefault()
       submit(branch?.running ? sendMode : "queue")
     }}>
-      {menuOpen && <CommandPalette id={commandId} choices={choices} selected={activeCommand}
-        choose={(index) => selectCommand(choices[index]!, false)} />}
+      {menuOpen && <CommandPalette {...palette} />}
       {showStash && <StashPanel form={form} entries={stash} canEdit={canStash} canSave={hasDraft} composing={composing}
         close={() => setStashOpen(false)} save={() => { void updateStash("save") }}
         restore={(id) => { void updateStash("restore", id) }} remove={(id) => { void updateStash("remove", id) }} />}
@@ -515,19 +511,18 @@ export function Composer({ session, connected, branchId, active = true, readOnly
           requestAnimationFrame(() => { if (target?.isConnected && !target.closest("[hidden], [inert]")) target.requestSubmit() })
         }}
         enabled={enabled && active && !busy && !prompt && !readOnly}
-        controls={menuOpen ? commandId : mentions.open && mentions.options.length > 0 ? mentions.listId : undefined}
-        activeOption={menuOpen ? `${commandId}-${activeCommand}` : mentions.open && mentions.options.length > 0 ? mentions.activeId : undefined}
+        controls={menuOpen ? palette.id : mentions.open && mentions.options.length > 0 ? mentions.listId : undefined}
+        activeOption={menuOpen ? palette.activeOption : mentions.open && !mentions.searching && mentions.options.length > 0 ? mentions.activeId : undefined}
         onFocus={(focus) => {
           if (!focus) historyLoad.current?.abort()
           setFocused(focus)
         }}
         onComposition={setComposing}
-        onSelection={mentions.update}
+        onSelection={(selection) => { mentions.update(selection); palette.update(selection) }}
         onChange={(text, mention, quotes) => {
           historyLoad.current?.abort()
           recalled.current = null
           updateDraft(text, mention, quotes)
-          setSelectedCommand(0)
         }}
         onPaste={(event) => {
           if (!hasAttachment || store.read().busy || !event.clipboardData) return false
@@ -546,26 +541,18 @@ export function Composer({ session, connected, branchId, active = true, readOnly
         onKeyDown={(event) => {
           if (busy || composing) return false
           if (mentions.keyDown(event)) return true
+          if (palette.keyDown(event)) return true
           if (event.key === "Escape" && draft.startsWith("/") && !literalSlash) {
             event.stopPropagation()
             if (menuOpen && draft !== "/") {
               updateDraft("/")
-              setSelectedCommand(0)
             } else store.write({ literalSlash: true })
-            return true
-          }
-          if (menuOpen && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
-            setSelectedCommand((activeCommand + (event.key === "ArrowDown" ? 1 : -1) + choices.length) % choices.length)
-            return true
-          }
-          if (menuOpen && event.key === "Tab" && !event.shiftKey) {
-            selectCommand(choices[activeCommand]!, true)
             return true
           }
           if (!showStash && recallPrompt(event)) return true
           if (event.key !== "Enter" || event.shiftKey || event.altKey) return false
           if (branch?.running && (event.metaKey || event.ctrlKey)) sendNow()
-          else if (menuOpen) selectCommand(choices[activeCommand]!, false)
+          else if (menuOpen) palette.choose(palette.selected)
           else form.current?.requestSubmit()
           return true
         }}
