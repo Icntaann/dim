@@ -6,7 +6,7 @@
 pub use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TimelineTree, TreeTestExt};
 use dim_agent_capabilities::{
     defaults,
-    environment_clients::{SessionClientsHost, SessionPresences},
+    environment_clients::{Connection, SessionPresences},
     execution_settings::ExecutionSettings,
     history::HistoryRenderer,
     host::*,
@@ -837,7 +837,7 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
             root.provide_as::<PromptSettings>(prompt_settings)?;
         }
         if let Some(clients) = clients {
-            root.provide_as::<SessionClientsHost>(Arc::new(SessionClientsHost::new(clients)))?;
+            root.provide_as::<Connection>(Arc::new(Connection::new(clients)))?;
         }
         if let Some(execution) = execution {
             root.provide_as::<ExecutionSettings>(execution)?;

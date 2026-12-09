@@ -115,7 +115,7 @@ export type SessionPresencesReply = {
   presences: ClientPresence[]
 }
 
-export interface SessionClientsHost {
+export interface Connection {
   presences(request: SessionPresenceRequest): Promise<SessionPresencesReply>
 }
 
@@ -2543,6 +2543,36 @@ export interface CollaborationSession {
   approvalDestination(request: DestinationRequest): Promise<ApprovalDestination | null>
 }
 
+export type NotifyRequest = {
+  connectionId: string
+  callId: string
+  method: string
+  params?: import('./plugin.js').BridgeJsonObject
+}
+
+export type CallChannelError =
+  | { code: "undeclared"; message: string }
+  | { code: "gone"; message: string }
+  | { code: "too_large"; message: string }
+
+export type ClosedRequest = {
+  connectionId: string
+}
+
+/** Process service `callChannel` for connection-bound notifications and close waiting. */
+export interface CallChannel {
+  /**
+   * Sends one notification to the calling row's connection after `request.callId`'s reply.
+   * @throws {CallChannelErrorThrown}
+   */
+  notify(request: NotifyRequest): Promise<void>
+  /**
+   * Resolves when the connection closes or its admitting RPC load unloads,
+   * or immediately if it is already closed.
+   */
+  closed(request: ClosedRequest): Promise<void>
+}
+
 export type ProcessActivityError =
   | { code: "paused"; message: string }
   | { code: "cancelled"; message: string }
@@ -3039,6 +3069,9 @@ export type AdoptErrorThrown = RustError<"AdoptError", "closing" | "timeline", A
 /** What a method returning `Err(AgentError)` throws. */
 export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "InUse" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
 
+/** What a method returning `Err(CallChannelError)` throws. */
+export type CallChannelErrorThrown = RustError<"CallChannelError", "undeclared" | "gone" | "too_large", CallChannelError>
+
 /** What a method returning `Err(ContextUsageError)` throws. */
 export type ContextUsageErrorThrown = RustError<"ContextUsageError", "not_configured" | "not_ready" | "model" | "read" | "closed" | "reloading", ContextUsageError>
 
@@ -3179,7 +3212,7 @@ export interface Services {
   agentLoop: AgentLoop
   approval: Approval
   contextPreparation: ContextPreparation
-  sessionClientsHost: SessionClientsHost
+  connection: Connection
   executionSettings: ExecutionSettings
   worktreeAssociations: WorktreeAssociations
   fsHost: FileStorage
@@ -3223,6 +3256,7 @@ export interface Services {
   sessionPermissions: SessionPermissions
   sessions: Sessions
   collaborationSession: CollaborationSession
+  callChannel: CallChannel
   processActivity: ProcessActivity
   hooksService: HooksService
   mcpService: McpService

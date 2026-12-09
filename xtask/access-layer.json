@@ -56,26 +56,6 @@
       "item": "ScheduleJobsFace"
     },
     {
-      "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/connection.rs",
-      "item": "ForeignCallChannel"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/transport.rs",
-      "item": "ListenAddresses::pipe_name"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/transport.rs",
-      "item": "ListenAddresses::unix_path"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/transport.rs",
-      "item": "ListenAddresses::websocket_address"
-    },
-    {
       "kind": "rust-only-method",
       "file": "crates/dim-app-server/src/ui_extensions/resources.rs",
       "item": "UiResources::read"
@@ -261,6 +241,7 @@
     "promptSuggestionSettingsHost",
     "selectableModelsHost",
     "serverControl",
+    "sessionClientsHost",
     "sessionConfig",
     "sessionIdentity",
     "settingsService",
