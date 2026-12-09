@@ -1,8 +1,10 @@
 use aimux_core::recording::{
     HttpExchange, JsonlRecorder, OutcomeRecord, OutcomeStatus, ProviderRecord, Recorder,
-    RecordingContext, RecordingError, ResponseRecord, ScopedStream, init_recording, recorder,
+    RecorderFetchObserver, RecordingError, ResponseRecord, init_recording, recorder,
 };
-use aimux_core::shared::SharedProviderOptions;
+use aimux_provider::options::CallOptions;
+use aimux_provider::shared::SharedProviderOptions;
+use aimux_provider_utils::{DiagnosticScope, FetchObserver, ScopedDiagnosticStream};
 use futures_util::Stream;
 use std::{future::Future, path::Path, sync::Arc};
 
@@ -55,13 +57,7 @@ fn redact_provider_options(options: &mut SharedProviderOptions) {
 }
 
 impl Recorder for StartupRecorder {
-    fn record_input(
-        &self,
-        call_id: &str,
-        options: &aimux_core::options::CallOptions,
-        provider: &str,
-        model_id: &str,
-    ) {
+    fn record_input(&self, call_id: &str, options: &CallOptions, provider: &str, model_id: &str) {
         let mut options = options.clone();
         if let Some(headers) = &mut options.headers {
             for value in headers.values_mut() {
@@ -117,26 +113,21 @@ impl Recorder for StartupRecorder {
 pub(crate) struct Capture {
     pub(crate) recorder: Arc<dyn Recorder>,
     pub(crate) call_id: String,
-    context: RecordingContext,
+    scope: DiagnosticScope,
 }
 
 impl Capture {
-    pub(crate) fn input(
-        &self,
-        options: &aimux_core::options::CallOptions,
-        provider: &str,
-        model_id: &str,
-    ) {
+    pub(crate) fn input(&self, options: &CallOptions, provider: &str, model_id: &str) {
         self.recorder
             .record_input(&self.call_id, options, provider, model_id);
     }
 
     pub(crate) fn scope<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
-        RecordingContext::scope(Some(self.context.clone()), future)
+        DiagnosticScope::scope(Some(self.scope.clone()), future)
     }
 
-    pub(crate) fn scope_stream<S: Stream + Unpin>(&self, stream: S) -> ScopedStream<S> {
-        RecordingContext::scope_stream(Some(self.context.clone()), stream)
+    pub(crate) fn scope_stream<S: Stream + Unpin>(&self, stream: S) -> ScopedDiagnosticStream<S> {
+        DiagnosticScope::scope_stream(Some(self.scope.clone()), stream)
     }
 
     pub(crate) fn pending(&self) -> Pending {
@@ -196,11 +187,15 @@ pub(crate) fn capture(call_id: String, startup: bool) -> Option<Capture> {
     if startup {
         recorder = Arc::new(StartupRecorder(recorder));
     }
-    let context = RecordingContext::new(call_id.clone(), recorder.clone());
+    let observer: Arc<dyn FetchObserver> = Arc::new(RecorderFetchObserver::for_call(
+        call_id.clone(),
+        recorder.clone(),
+    ));
+    let scope = DiagnosticScope::new(call_id.clone(), vec![observer]);
     Some(Capture {
         recorder,
         call_id,
-        context,
+        scope,
     })
 }
 

@@ -3,8 +3,8 @@ mod media;
 mod realtime;
 pub mod vendor;
 
-use aimux_core::AiMuxError;
-use aimux_core::video_model::VideoOperationStatus;
+use aimux_provider::AiMuxError;
+use aimux_provider::video_model::VideoOperationStatus;
 use aimux_provider_utils::FetchFunction;
 use dim_agent_aimux::MediaTransport;
 use dim_agent_capabilities::host::{ModalityConnection, ModelConnection, ModelNetwork};
@@ -281,7 +281,7 @@ impl ModalityAdapter for MediaAdapter {
                     )?;
                     let model = media::image_model(&provider, &connection.model)?;
                     let options = job::image_options(&job, &binding)?;
-                    let result = aimux_core::image_model::generate_image(&*model, options)
+                    let result = aimux_core::generate_image::generate_image(&*model, options)
                         .await
                         .map_err(|error| failure(error, &cancel, &secrets))?;
                     let files =
@@ -308,7 +308,7 @@ impl ModalityAdapter for MediaAdapter {
                     )?;
                     let model = media::speech_model(&provider, &connection.model)?;
                     let options = job::speech_options(&job, &binding)?;
-                    let result = aimux_core::speech_model::generate_speech(&*model, options)
+                    let result = aimux_core::generate_speech::generate_speech(&*model, options)
                         .await
                         .map_err(|error| failure(error, &cancel, &secrets))?;
                     let files =
@@ -335,7 +335,7 @@ impl ModalityAdapter for MediaAdapter {
                     )?;
                     let model = media::transcription_model(&provider, &connection.model)?;
                     let options = job::transcription_options(&job, &binding)?;
-                    let result = aimux_core::transcription_model::transcribe(&*model, options)
+                    let result = aimux_core::transcribe::transcribe(&*model, options)
                         .await
                         .map_err(|error| failure(error, &cancel, &secrets))?;
                     let data = job::transcription_data(&result);

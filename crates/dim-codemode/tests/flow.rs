@@ -1,6 +1,6 @@
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, MockTools},
-    approval::Approval,
+    approval::{Approval, DecideRequest},
     defaults,
     history::HistoryRenderer,
     host::*,
@@ -573,7 +573,10 @@ async fn a_child_approval_names_the_child_call() {
         .line("main")
         .and_then(|owner| owner.service::<Approval>())
         .unwrap()
-        .respond(&approval_id, ApprovalDecision::Allow)
+        .decide(DecideRequest::new(
+            approval_id.to_owned(),
+            ApprovalDecision::Allow,
+        ))
         .await
         .unwrap();
     let result = result(&session, "c1").await;

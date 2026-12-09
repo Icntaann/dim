@@ -27,11 +27,13 @@ use windows_sys::{
             RtlNtStatusToDosError, UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::{
-            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+            Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT},
             CreatePrivateObjectSecurityEx, DACL_SECURITY_INFORMATION, DestroyPrivateObjectSecurity,
-            GENERIC_MAPPING, GetSecurityDescriptorControl, PROTECTED_DACL_SECURITY_INFORMATION,
-            PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SEF_DACL_AUTO_INHERIT,
-            SetSecurityDescriptorControl, TOKEN_QUERY, UNPROTECTED_DACL_SECURITY_INFORMATION,
+            GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorControl,
+            GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT,
+            SE_DACL_PROTECTED, SEF_DACL_AUTO_INHERIT, SetSecurityDescriptorControl, TOKEN_QUERY,
+            UNPROTECTED_DACL_SECURITY_INFORMATION,
         },
         Storage::FileSystem::*,
         System::{
@@ -646,16 +648,91 @@ pub(crate) fn workspace_security_revision(file: &File) -> io::Result<Vec<u8>> {
     }
     let security = SecurityDescriptor::read(
         file,
-        DACL_SECURITY_INFORMATION
-            | windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION
-            | windows_sys::Win32::Security::GROUP_SECURITY_INFORMATION,
+        DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
     )?;
+    Ok(descriptor_bytes(&security))
+}
+fn descriptor_bytes(security: &SecurityDescriptor) -> Vec<u8> {
     let length =
         unsafe { windows_sys::Win32::Security::GetSecurityDescriptorLength(security.pointer) };
+    unsafe { std::slice::from_raw_parts(security.pointer.cast::<u8>(), length as usize) }.to_vec()
+}
+pub(crate) enum ReplacementSecurity {
+    Preserved,
+    OwnerGroupChanged {
+        target_owner: String,
+        target_group: String,
+        staged_owner: String,
+        staged_group: String,
+    },
+    AccessControlChanged,
+}
+pub(crate) fn replacement_security(
+    target: &File,
+    staged: &File,
+) -> io::Result<ReplacementSecurity> {
+    let dacl = |file: &File| -> io::Result<Vec<u8>> {
+        let security = SecurityDescriptor::read(file, DACL_SECURITY_INFORMATION)?;
+        let bytes = descriptor_bytes(&security);
+        let control = u16::from_le_bytes([bytes[2], bytes[3]]);
+        let mut face = vec![
+            u8::from(control & SE_DACL_PRESENT != 0),
+            u8::from(control & SE_DACL_PROTECTED != 0),
+        ];
+        let offset = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+        if offset != 0 {
+            let size = u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]) as usize;
+            face.extend_from_slice(&bytes[offset..offset + size]);
+        }
+        Ok(face)
+    };
+    if dacl(staged)? != dacl(target)? {
+        return Ok(ReplacementSecurity::AccessControlChanged);
+    }
+    let (staged_owner, staged_group) = owner_group(staged)?;
+    let (target_owner, target_group) = owner_group(target)?;
     Ok(
-        unsafe { std::slice::from_raw_parts(security.pointer.cast::<u8>(), length as usize) }
-            .to_vec(),
+        if (staged_owner.clone(), staged_group.clone())
+            == (target_owner.clone(), target_group.clone())
+        {
+            ReplacementSecurity::Preserved
+        } else {
+            ReplacementSecurity::OwnerGroupChanged {
+                target_owner,
+                target_group,
+                staged_owner,
+                staged_group,
+            }
+        },
     )
+}
+fn owner_group(file: &File) -> io::Result<(String, String)> {
+    let security = SecurityDescriptor::read(
+        file,
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+    )?;
+    let mut defaulted = 0;
+    let mut owner = null_mut();
+    let mut group = null_mut();
+    if unsafe { GetSecurityDescriptorOwner(security.pointer, &mut owner, &mut defaulted) } == 0
+        || unsafe { GetSecurityDescriptorGroup(security.pointer, &mut group, &mut defaulted) } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((sid_string(owner)?, sid_string(group)?))
+}
+fn sid_string(sid: PSID) -> io::Result<String> {
+    let mut text = null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut length = 0;
+    while unsafe { *text.add(length) } != 0 {
+        length += 1;
+    }
+    let value = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
+    unsafe { LocalFree(text as _) };
+    Ok(value)
 }
 impl Drop for SecurityDescriptor {
     fn drop(&mut self) {
@@ -754,7 +831,7 @@ pub(crate) fn create_temp(
     target: &OsString,
     _: Option<&FsPermissions>,
 ) -> io::Result<File> {
-    let security = match open(
+    let source = match open(
         Some(business_parent),
         target,
         READ_CONTROL | FILE_READ_ATTRIBUTES,
@@ -762,18 +839,29 @@ pub(crate) fn create_temp(
         FILE_NON_DIRECTORY_FILE,
         null_mut(),
     ) {
-        Ok(file) => SecurityDescriptor::read(&file, DACL_SECURITY_INFORMATION)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            SecurityDescriptor::inherit(business_parent)?
-        }
+        Ok(file) => Some(file),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
+    let security = match &source {
+        Some(file) => SecurityDescriptor::read(file, DACL_SECURITY_INFORMATION)?,
+        None => SecurityDescriptor::inherit(business_parent)?,
+    };
+    let owner_group = source
+        .as_ref()
+        .map(|file| {
+            SecurityDescriptor::read(
+                file,
+                OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+            )
+        })
+        .transpose()?;
     let protected = security.protected()?;
     security.set_protected(true)?;
     let file = open(
         Some(parent),
         name,
-        FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | DELETE,
+        FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | WRITE_OWNER | DELETE,
         FILE_CREATE,
         FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH,
         security.pointer,
@@ -795,6 +883,15 @@ pub(crate) fn create_temp(
     })();
     if let Err(error) = result {
         return Err(cleanup_created(&file, error));
+    }
+    if let Some(owner_group) = &owner_group {
+        let _ = nt_result(unsafe {
+            NtSetSecurityObject(
+                file.as_raw_handle(),
+                OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+                owner_group.pointer,
+            )
+        });
     }
     Ok(file)
 }

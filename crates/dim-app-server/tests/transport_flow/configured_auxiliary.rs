@@ -3,13 +3,14 @@ use super::*;
 use axum::{Json, Router, extract::State, routing::post};
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
-    host::{AuxiliaryErrorCode, AuxiliaryModel, AuxiliaryRequest},
+    host::{AuxiliaryErrorCode, AuxiliaryReply, AuxiliaryRequest, ModelPortError},
     model_provider::ModelProviderPlugin,
+    provider_service::{InvokeMode, InvokeRequest, ProviderService, cancelled_on},
     timeline_tree::BranchToolConfig,
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::SessionConfig;
-use dim_agent_types::{Message, ModelId, ModelSelection, Role};
+use dim_agent_types::{Message, ModelId, ModelRequest, ModelSelection, Role};
 use dim_app_server::session_typescript::SessionTypeScriptConfig;
 use std::path::{Path, PathBuf};
 
@@ -169,7 +170,7 @@ fn max_tokens(body: &Value) -> Option<u64> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_configured_profile_provides_and_runs_the_auxiliary_model() {
+async fn the_configured_profile_provides_and_runs_the_provider_service() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let capture = Arc::new(Capture::default());
         let address = provider(capture.clone()).await;
@@ -178,12 +179,12 @@ async fn the_configured_profile_provides_and_runs_the_auxiliary_model() {
         let server = launch_configured(&directory, models, None, None).await;
 
         let diagnostics = server.diagnostics();
-        let key = rutis_bridge::session::host_key("auxiliaryModel").erase();
+        let key = rutis_bridge::session::host_key("providerService").erase();
         let binding = diagnostics
             .bindings
             .iter()
             .find(|binding| binding.key == key)
-            .expect("the configured profile provides auxiliaryModel");
+            .expect("the configured profile provides providerService");
         let owner = diagnostics
             .plugins
             .iter()
@@ -192,14 +193,17 @@ async fn the_configured_profile_provides_and_runs_the_auxiliary_model() {
         assert_eq!(owner.name, "ConfiguredModels");
 
         let auxiliary = server
-            .service::<AuxiliaryModel>()
+            .service::<ProviderService>()
             .expect("the auxiliary model host")
             .clone();
-        let reply = auxiliary
-            .0
-            .complete(model("small"), request(Some(32)), CancellationToken::new())
-            .await
-            .unwrap();
+        let reply = invoke_auxiliary(
+            &auxiliary,
+            model("small"),
+            request(Some(32)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(reply.text, "ok");
         let sent = capture.requests.lock().unwrap().pop().unwrap();
         assert_eq!(sent["model"], "small");
@@ -207,23 +211,25 @@ async fn the_configured_profile_provides_and_runs_the_auxiliary_model() {
         assert!(sent.get("tools").is_none(), "{sent}");
         assert_eq!(max_tokens(&sent), Some(32));
 
-        auxiliary
-            .0
-            .complete(
-                model("small"),
-                request(Some(1_000_000)),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        invoke_auxiliary(
+            &auxiliary,
+            model("small"),
+            request(Some(1_000_000)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         let sent = capture.requests.lock().unwrap().pop().unwrap();
         assert_eq!(max_tokens(&sent), Some(200));
 
-        let missing = auxiliary
-            .0
-            .complete(model("absent"), request(None), CancellationToken::new())
-            .await
-            .unwrap_err();
+        let missing = invoke_auxiliary(
+            &auxiliary,
+            model("absent"),
+            request(None),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(missing.code, AuxiliaryErrorCode::ModelUnavailable);
         assert!(capture.requests.lock().unwrap().is_empty());
 
@@ -245,8 +251,8 @@ async fn node_configured_profile_reaches_the_auxiliary_model_from_a_session_part
         let models = models(&models_file(&directory, &format!("http://{address}/v1")));
         let mut parts = fixture();
         parts.rows = vec![json!({
-            "id":"auxiliary",
-            "name":parts.anchor.parent().unwrap().join("fixtures/auxiliary-model.ts"),
+            "id":"provider-service",
+            "name":parts.anchor.parent().unwrap().join("fixtures/provider-service.ts"),
             "provides":{},
             "config":{},
         })];
@@ -255,11 +261,17 @@ async fn node_configured_profile_reaches_the_auxiliary_model_from_a_session_part
         let id = create(&mut client, &directory).await;
         let reply = when_served(
             &mut client,
-            "session.auxiliary.complete",
+            "session.provider.invoke",
             json!({"sessionId":id,"request":{
-                "model":{"providerId":"local","modelId":"small"},
-                "request":{"system":"Write a title",
-                    "messages":[{"role":"user","content":"hello"}],"maxOutputTokens":32}}}),
+                "mode":"once",
+                "request":{
+                    "providerId":"local",
+                    "modelId":"small",
+                    "system":"Write a title",
+                    "messages":[{"role":"user","content":"hello"}],
+                    "config":{"maxTokens":32}
+                }
+            }}),
         )
         .await;
         assert_ok(&reply);
@@ -429,4 +441,47 @@ async fn create(client: &mut Client, home: &Path) -> String {
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
     assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
     id
+}
+
+async fn invoke_auxiliary(
+    provider: &ProviderService,
+    model: ModelId,
+    request: AuxiliaryRequest,
+    cancel: CancellationToken,
+) -> Result<AuxiliaryReply, dim_agent_capabilities::host::AuxiliaryError> {
+    let mut model_request = ModelRequest::new(model.provider_id, model.model_id, request.messages);
+    model_request.system = request
+        .system
+        .map(|text| Arc::new(dim_agent_types::SystemPrompt::Text(text)));
+    if let Some(max) = request.max_output_tokens {
+        model_request.config = Some(dim_agent_types::ModelConfig {
+            max_tokens: Some(f64::from(max)),
+            ..Default::default()
+        });
+    }
+    let reply = provider
+        .invoke(
+            InvokeRequest {
+                request: model_request,
+                mode: InvokeMode::Once,
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .map_err(|error| dim_agent_capabilities::host::AuxiliaryError {
+            code: match error {
+                ModelPortError::Cancelled { .. } | ModelPortError::OwnerClosed { .. } => {
+                    AuxiliaryErrorCode::Cancelled
+                }
+                ModelPortError::ModelUnavailable { .. } => AuxiliaryErrorCode::ModelUnavailable,
+                ModelPortError::InvalidRequest { .. } => AuxiliaryErrorCode::InvalidRequest,
+                ModelPortError::Failed { .. } => AuxiliaryErrorCode::Failed,
+            },
+            message: error.to_string(),
+        })?;
+    Ok(AuxiliaryReply {
+        text: reply.text,
+        stop_reason: reply.stop_reason,
+        usage: reply.usage,
+    })
 }

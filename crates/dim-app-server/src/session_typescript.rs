@@ -23,7 +23,7 @@ use std::{
 };
 use tokio::sync::watch;
 
-fn crossing_instance_names() -> [(String, &'static str); 16] {
+fn crossing_instance_names() -> [(String, &'static str); 18] {
     [
         (
             name_of::<crate::ui_extensions::UiResources>(),
@@ -47,6 +47,14 @@ fn crossing_instance_names() -> [(String, &'static str); 16] {
         (name_of::<dim_agent_runtime::Timeline>(), BRANCH_GROUP),
         (
             name_of::<dim_agent_runtime::TimelineContext>(),
+            BRANCH_GROUP,
+        ),
+        (
+            name_of::<dim_agent_capabilities::agent_loop::AgentLoop>(),
+            BRANCH_GROUP,
+        ),
+        (
+            name_of::<dim_agent_capabilities::model_provider::ModelProvider>(),
             BRANCH_GROUP,
         ),
         (
@@ -582,9 +590,13 @@ mod tests {
             assert_eq!(grouped(builder.catalog()).as_deref(), Some(group), "{name}");
             assert!(builder.catalog().is_shared(&name), "{name}");
         }
-        let name = name_of::<crate::agents::SessionPermissions>();
-        assert!(builder.catalog().is_shared(&name), "{name}");
-        assert!(builder.catalog().key(&name).is_some(), "{name}");
+        for name in [
+            name_of::<crate::agents::Sessions>(),
+            name_of::<crate::agents::SessionPermissions>(),
+        ] {
+            assert!(builder.catalog().is_shared(&name), "{name}");
+            assert!(builder.catalog().key(&name).is_some(), "{name}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

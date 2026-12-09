@@ -18,9 +18,9 @@ use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::SessionLines;
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, AgentError, BoxFuture, BranchLifecycle, BranchOptions, Dispatcher,
-    Feature, LoopSnapshot, LoopState, MemoryTimelineStore, Names, PublishCallback, Session,
-    SessionConfig, StoredBranch, StoredEvent, Timeline, TimelineKey, TimelineQueryDirection,
-    TimelineStore, TimelineTrace,
+    Feature, LoopSnapshot, MemoryTimelineStore, Names, PublishCallback, Session, SessionConfig,
+    StoredBranch, StoredEvent, Timeline, TimelineKey, TimelineQueryDirection, TimelineStore,
+    TimelineTrace,
 };
 use dim_agent_types::{
     AgentEvent, BranchSource, DeltaData, EventKind, InputBlock, InputMessageData, InputMode,
@@ -235,24 +235,84 @@ impl DynPlugin for ProbeBranch {
     }
 }
 
-struct IdleLoop(tokio::sync::watch::Sender<LoopSnapshot>);
-impl LoopState for IdleLoop {
-    fn state(&self) -> LoopSnapshot {
-        LoopSnapshot::default()
+pub(crate) struct LoopFaceStub {
+    watch: tokio::sync::watch::Sender<LoopSnapshot>,
+    unloading: CancellationToken,
+}
+
+#[rutis::service(name = "agentLoop")]
+impl LoopFaceStub {
+    pub fn state(&self) -> LoopSnapshot {
+        self.watch.borrow().clone()
     }
-    fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-        self.0.subscribe()
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "rutis::service parses the raw callback type syntax"
+    )]
+    pub async fn observe(
+        &self,
+        listener: Arc<
+            dyn Fn(LoopSnapshot) -> BoxFuture<'static, std::result::Result<(), rutis::Error>>
+                + Send
+                + Sync,
+        >,
+        cancelled: Arc<
+            dyn Fn() -> BoxFuture<'static, std::result::Result<(), rutis::Error>> + Send + Sync,
+        >,
+    ) {
+        let mut rx = self.watch.subscribe();
+        let cancel_fut = cancelled();
+        tokio::pin!(cancel_fut);
+        loop {
+            let snapshot = rx.borrow_and_update().clone();
+            tokio::select! {
+                biased;
+                _ = self.unloading.cancelled() => return,
+                _ = &mut cancel_fut => return,
+                result = listener(snapshot) => {
+                    if result.is_err() {
+                        return;
+                    }
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = self.unloading.cancelled() => return,
+                _ = &mut cancel_fut => return,
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
     }
 }
 
+fn provide_loop_face(
+    ctx: &Ctx,
+    branch: rutis::host::InstanceId,
+    watch: tokio::sync::watch::Sender<LoopSnapshot>,
+) -> rutis::Result<()> {
+    ctx.provide_at(
+        Key::<LoopFaceStub>::of().instance(branch),
+        Arc::new(LoopFaceStub {
+            watch,
+            unloading: ctx.cancellation_token(),
+        }),
+    )?;
+    Ok(())
+}
+
 struct LoopStub {
-    key: Key<dyn LoopState>,
+    branch: rutis::host::InstanceId,
     watch: tokio::sync::watch::Sender<LoopSnapshot>,
 }
 impl LoopStub {
     fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
-            key: names.key()?,
+            branch: names.instance(dim_agent_runtime::BRANCH_GROUP)?,
             watch: tokio::sync::watch::channel(LoopSnapshot::default()).0,
         })
     }
@@ -266,36 +326,23 @@ impl DynPlugin for LoopStub {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.provide_at(
-                self.key.clone(),
-                Arc::new(IdleLoop(self.watch.clone())) as Arc<dyn LoopState>,
-            )?;
+            provide_loop_face(ctx, self.branch, self.watch.clone())?;
             Ok(Effect::Done)
         })
     }
 }
 
-struct ControllableLoop(tokio::sync::watch::Sender<LoopSnapshot>);
-impl LoopState for ControllableLoop {
-    fn state(&self) -> LoopSnapshot {
-        self.0.borrow().clone()
-    }
-    fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-        self.0.subscribe()
-    }
-}
-
 struct ControllableLoopStub {
-    key: Key<dyn LoopState>,
     identity: Key<BranchLifecycle>,
+    branch: rutis::host::InstanceId,
     watch: tokio::sync::watch::Sender<LoopSnapshot>,
     probe: Arc<Probe>,
 }
 impl ControllableLoopStub {
     fn new(names: &Names<'_>, probe: Arc<Probe>) -> rutis::Result<Self> {
         Ok(Self {
-            key: names.key()?,
             identity: names.key()?,
+            branch: names.instance(dim_agent_runtime::BRANCH_GROUP)?,
             watch: tokio::sync::watch::channel(LoopSnapshot::default()).0,
             probe,
         })
@@ -316,10 +363,7 @@ impl DynPlugin for ControllableLoopStub {
                 .lock()
                 .unwrap()
                 .insert(identity.identity().branch_id.clone(), self.watch.clone());
-            ctx.provide_at(
-                self.key.clone(),
-                Arc::new(ControllableLoop(self.watch.clone())) as Arc<dyn LoopState>,
-            )?;
+            provide_loop_face(ctx, self.branch, self.watch.clone())?;
             Ok(Effect::Done)
         })
     }

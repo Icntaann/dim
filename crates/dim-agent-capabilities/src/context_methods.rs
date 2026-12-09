@@ -84,12 +84,7 @@ async fn compact(
 ) -> Result<Value, RpcError> {
     let command: u64 = serde_json::from_value(
         scope
-            .line_call(LineCall::new(
-                branch_id,
-                "agentLoop",
-                "compactCommand",
-                vec![],
-            ))
+            .line_call(LineCall::new(branch_id, "agentLoop", "compact", vec![]))
             .await?
             .unwrap_or_default(),
     )
@@ -229,7 +224,7 @@ async fn usage(
     let call = scope.line_call(LineCall::new(
         branch_id,
         "contextPreparation",
-        "usageNow",
+        "usage",
         vec![],
     ));
     let reply_or_cancel = tokio::select! {
@@ -250,21 +245,18 @@ async fn usage(
     }) {
         Ok(usage) => reply(usage),
         Err(RouteError::Owner {
-            data: Some(data), ..
-        }) => {
-            use crate::context_preparation::ContextUsageErrorKind as Kind;
-            let error: crate::context_preparation::ContextUsageError =
-                serde_json::from_value((*data).clone())
-                    .map_err(|error| RpcError::app(-32603, "context_usage", error.to_string()))?;
-            Err(match error.kind {
-                Kind::NotReady => RpcError::app(-32000, "context_usage_unavailable", error.message),
-                Kind::NotConfigured => {
-                    RpcError::app(-32000, "context_not_configured", error.message)
-                }
-                Kind::Model => RpcError::app(-32000, "context_model_failed", error.message),
-                Kind::Read => RpcError::app(-32603, "context_read_failed", error.message),
-            })
-        }
+            code: Some(code),
+            message,
+            ..
+        }) => Err(match code.as_str() {
+            "not_ready" => RpcError::app(-32000, "context_usage_unavailable", message),
+            "not_configured" => RpcError::app(-32000, "context_not_configured", message),
+            "model" => RpcError::app(-32000, "context_model_failed", message),
+            "read" => RpcError::app(-32603, "context_read_failed", message),
+            "closed" => RpcError::closed(),
+            "reloading" => RpcError::reloading(),
+            _ => RpcError::app(-32603, "context_usage", message),
+        }),
         Err(error) => Err(error.into()),
     }
 }

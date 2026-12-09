@@ -101,7 +101,7 @@ async fn replanned_session_with(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(driver)))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(facts)))))
@@ -144,13 +144,12 @@ async fn turns(session: &dim_agent_runtime::Session, turns: usize, chars: usize)
 }
 
 async fn compact_now(session: &dim_agent_runtime::Session) -> (u64, Vec<Arc<AgentEvent>>) {
-    let command = dim_agent_capabilities::agent_loop::compact(
-        &session
-            .line("main")
-            .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
-            .unwrap(),
-    )
-    .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     let events = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(session, "main", ..).await.unwrap();

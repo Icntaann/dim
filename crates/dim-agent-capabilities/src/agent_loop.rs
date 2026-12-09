@@ -4,14 +4,15 @@ use crate::{
     context_policy::{CompactionStep, ContextPolicy, configured_request},
     history::{HistoryRenderer, StreamedFold},
     host::{
-        CompactionStrategyHost, ContextModelHost, HostError, PrepareModelHost, ToolExecutionContext,
+        CancelledFn, CompactionStrategyHost, ContextModelHost, HostError, PrepareModelHost,
+        ToolExecutionContext, observe_cell,
     },
     steer::REPLACED_BY_STEER,
     tool_binding::ToolBinding,
 };
 use dim_agent_runtime::{
-    AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, LoopPhase, LoopSnapshot,
-    LoopState, Names, QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage,
+    AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, LoopPhase,
+    LoopSnapshot, Names, QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage,
     QueryPick, QuerySelect, QuerySpec, QueryValue, Result, StateCell, Timeline, TimelineQuery,
     TimelineQueryScope,
 };
@@ -132,16 +133,84 @@ pub struct AgentLoop {
     policy: Option<ContextPolicy>,
     tasks: TaskTracker,
     lifecycle: CancellationToken,
+    branch_lifecycle: Arc<BranchLifecycle>,
     dispatcher: Arc<Dispatcher>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum LoopOperationError {
+    #[error("{message}")]
+    Closed { message: String },
+    #[error("{message}")]
+    Reloading { message: String },
+    #[error("{message}")]
+    Commit { message: String },
+}
+
+impl From<AgentError> for LoopOperationError {
+    fn from(error: AgentError) -> Self {
+        let message = error.to_string();
+        match error {
+            AgentError::Closed(_) | AgentError::BranchEnded(_) => Self::Closed { message },
+            AgentError::Reloading(_) => Self::Reloading { message },
+            _ => Self::Commit { message },
+        }
+    }
+}
+
 #[rutis::service]
 impl AgentLoop {
-    pub fn compact_command(&self) -> Result<u64> {
-        self.compact_inner()
+    pub fn compact(&self) -> std::result::Result<u64, LoopOperationError> {
+        self.ensure_open()?;
+        self.compact_inner().map_err(LoopOperationError::from)
+    }
+
+    pub fn stop_turn(
+        &self,
+        turn_id: String,
+        reason: String,
+    ) -> std::result::Result<Option<u64>, LoopOperationError> {
+        self.ensure_open()?;
+        self.stop_turn_inner(&turn_id, reason)
+            .map_err(LoopOperationError::from)
+    }
+
+    pub fn state(&self) -> LoopSnapshot {
+        self.observable.get()
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "rutis::service parses the raw callback type syntax"
+    )]
+    pub async fn observe(
+        &self,
+        listener: Arc<
+            dyn Fn(LoopSnapshot) -> BoxFuture<'static, std::result::Result<(), rutis::Error>>
+                + Send
+                + Sync,
+        >,
+        cancelled: CancelledFn,
+    ) {
+        observe_cell(&self.observable, &self.lifecycle, listener, cancelled).await;
     }
 }
 
 impl AgentLoop {
+    fn ensure_open(&self) -> std::result::Result<(), LoopOperationError> {
+        if self.branch_lifecycle.phase() >= BranchPhase::Closing {
+            return Err(LoopOperationError::Closed {
+                message: format!("branch {} is closed", self.branch),
+            });
+        }
+        if self.lifecycle.is_cancelled() {
+            return Err(LoopOperationError::Reloading {
+                message: CAPABILITY_RELOADING.into(),
+            });
+        }
+        Ok(())
+    }
     fn clear_projection(&self) {
         *self.projection.lock().unwrap() = None;
     }
@@ -152,10 +221,13 @@ impl AgentLoop {
             Some(turn) if turn.opened_at.is_some() => LoopPhase::Running,
             _ => LoopPhase::Idle,
         };
-        self.observable.set(LoopSnapshot {
+        let snapshot = LoopSnapshot {
             phase,
             turn_id: open.map(|turn| turn.id.clone()),
-        });
+        };
+        if self.observable.get() != snapshot {
+            self.observable.set(snapshot);
+        }
     }
     fn driven(&self) -> bool {
         let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
@@ -1824,19 +1896,8 @@ impl AgentLoop {
         Ok(())
     }
 }
-impl LoopState for AgentLoop {
-    fn state(&self) -> LoopSnapshot {
-        self.observable.get()
-    }
-    fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-        self.observable.subscribe()
-    }
-}
-
 pub struct LoopPlugin {
-    state: Key<StateCell<LoopSnapshot>>,
     service: Key<AgentLoop>,
-    loop_state: Key<dyn LoopState>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     prepare: Key<PrepareModelHost>,
@@ -1851,9 +1912,7 @@ pub struct LoopPlugin {
 impl LoopPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
-            state: names.state_cell()?,
             service: names.key()?,
-            loop_state: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
             prepare: names.key()?,
@@ -1918,6 +1977,7 @@ impl DynPlugin for LoopPlugin {
                 policy,
                 tasks: TaskTracker::new(),
                 lifecycle: ctx.cancellation_token(),
+                branch_lifecycle: lifecycle,
                 dispatcher: dispatcher.clone(),
             });
             let owner = service.clone();
@@ -1963,13 +2023,7 @@ impl DynPlugin for LoopPlugin {
                     }),
                 )
                 .await?;
-            ctx.provide_at(self.state.clone(), service.observable.clone())?;
-            ctx.provide_at(
-                rutis::host::Key::<AgentLoop>::of().instance(rutis::host::CtxHost::instance(ctx)),
-                service.clone(),
-            )?;
-            ctx.provide_at(self.service.clone(), service.clone())?;
-            ctx.provide_at(self.loop_state.clone(), service as Arc<dyn LoopState>)?;
+            ctx.provide_at(self.service.clone(), service)?;
             Ok(Effect::Done)
         })
     }
@@ -1990,12 +2044,4 @@ fn a_new_request_can_help(kind: ModelFailureKind) -> bool {
         | ModelFailureKind::ContentFiltered
         | ModelFailureKind::ContextTooLong => false,
     }
-}
-
-pub fn compact(agent: &AgentLoop) -> Result<u64> {
-    agent.compact_inner()
-}
-
-pub fn stop_turn(agent: &AgentLoop, turn_id: &str, reason: String) -> Result<Option<u64>> {
-    agent.stop_turn_inner(turn_id, reason)
 }

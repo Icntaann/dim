@@ -31,6 +31,9 @@ const EIGHTHS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇"
 const PICK_HINTS: [&str; 2] = ["e edit · b branch · f fork", "e edit"];
 
 pub trait Document {
+    fn overlay_item(&self, _row: usize) -> Option<(std::ops::Range<usize>, String)> {
+        None
+    }
     fn dropped(&self) -> usize;
     fn len(&self) -> usize;
     fn rows(&self, index: usize, cols: usize) -> Vec<String>;
@@ -70,6 +73,7 @@ pub enum MouseOutcome {
     Earlier,
     Copy(String),
     Overlay(isize),
+    OverlayPick { row: usize, id: String },
     Open(String),
     Activity(ActivityChip),
     Models,
@@ -245,7 +249,8 @@ pub struct FullScreen {
     floor: usize,
     view_rows: usize,
     wheel: Wheel,
-    overlay_open: bool,
+    overlay_area: Option<Rect>,
+    overlay_press: Option<(usize, String)>,
     selection: Option<Selection>,
     thumb_drag: Option<(usize, usize)>,
     focus: Option<usize>,
@@ -285,7 +290,8 @@ impl FullScreen {
             floor: 0,
             view_rows: 0,
             wheel: Wheel::default(),
-            overlay_open: false,
+            overlay_area: None,
+            overlay_press: None,
             selection: None,
             thumb_drag: None,
             focus: None,
@@ -494,6 +500,7 @@ impl FullScreen {
 
     pub fn cancel_click(&mut self) {
         self.pending = None;
+        self.overlay_press = None;
         if self.press.as_ref().is_some_and(|press| {
             press.body.is_some()
                 || matches!(
@@ -514,7 +521,7 @@ impl FullScreen {
     pub fn pending_click(&mut self, doc: &dyn Document, now: Instant) -> Option<MouseOutcome> {
         self.sync(doc);
         let deadline = self.pending.as_ref()?.deadline;
-        if self.overlay_open || self.selecting() || self.press.is_some() {
+        if self.overlay_area.is_some() || self.selecting() || self.press.is_some() {
             self.cancel_click();
             return None;
         }
@@ -763,7 +770,7 @@ impl FullScreen {
     }
 
     fn hover(&mut self, doc: &dyn Document) -> bool {
-        let next = if self.overlay_open || self.selecting() {
+        let next = if self.overlay_area.is_some() || self.selecting() {
             None
         } else {
             self.pointer_index().and_then(|index| {
@@ -808,8 +815,23 @@ impl FullScreen {
             }
         }
         let hovered = self.hover(doc);
-        if self.overlay_open {
+        if self.overlay_area.is_some() {
             match event.kind {
+                MouseKind::Press => {
+                    self.overlay_press = self.overlay_item(column, row, doc);
+                    return MouseOutcome::Ignored;
+                }
+                MouseKind::Release => {
+                    let pressed = self.overlay_press.take();
+                    return match pressed {
+                        Some((at, id))
+                            if self.overlay_item(column, row, doc) == Some((at, id.clone())) =>
+                        {
+                            MouseOutcome::OverlayPick { row: at, id }
+                        }
+                        _ => MouseOutcome::Ignored,
+                    };
+                }
                 MouseKind::WheelUp => {
                     self.press = None;
                     return MouseOutcome::Overlay(-1);
@@ -1074,6 +1096,26 @@ impl FullScreen {
         }
     }
 
+    fn overlay_item(
+        &self,
+        column: usize,
+        row: usize,
+        doc: &dyn Document,
+    ) -> Option<(usize, String)> {
+        let area = self.overlay_area?;
+        if column <= usize::from(area.x) || column + 1 >= usize::from(area.right()) {
+            return None;
+        }
+        let row = row.checked_sub(usize::from(area.y))?;
+        (row < usize::from(area.height))
+            .then(|| {
+                doc.overlay_item(row)
+                    .filter(|(cells, _)| cells.contains(&(column - usize::from(area.x))))
+                    .map(|(_, id)| (row, id))
+            })
+            .flatten()
+    }
+
     pub fn render(
         &mut self,
         frame: &Frame,
@@ -1116,6 +1158,22 @@ impl FullScreen {
             let (x, y) = overlay_origin(panel, cols, rows, self.view_rows);
             (panel, x, y)
         });
+        let overlay_area = overlay.map(|(panel, x, y)| {
+            Rect::new(
+                x as u16,
+                y as u16,
+                panel.rows.first().map_or(0, |row| clip(row, usize::MAX).1) as u16,
+                panel.rows.len() as u16,
+            )
+        });
+        if self.overlay_area != overlay_area
+            || self.overlay_press.as_ref().is_some_and(|(row, id)| {
+                doc.overlay_item(*row).as_ref().map(|(_, id)| id) != Some(id)
+            })
+        {
+            self.overlay_press = None;
+        }
+        self.overlay_area = overlay_area;
         self.activity_chips = frame
             .activity_chips
             .iter()
@@ -1179,9 +1237,8 @@ impl FullScreen {
         }
 
         let dim = frame.overlay.is_some();
-        self.overlay_open = dim;
         if dim {
-            self.cancel_click();
+            self.pending = None;
             self.press = None;
             self.thumb_drag = None;
             self.clicks = None;

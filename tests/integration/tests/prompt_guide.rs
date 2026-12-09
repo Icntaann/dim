@@ -160,16 +160,22 @@ async fn wait_for_configurations(
     .unwrap_or_else(|_| panic!("{branch} adopted no configuration beyond {count}"))
 }
 
+async fn configure_prompt(
+    session: &Session,
+    branch: &str,
+    request: dim_agent_capabilities::prompt::PromptConfigure,
+) -> std::result::Result<ConfigureOutcome, dim_agent_capabilities::prompt::PromptConfigureError> {
+    session
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(request)
+        .await
+}
+
 async fn drain_adoptions(session: &Session, branch: &str) {
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: None,
-                },
-                branch,
-            )
+        configure_prompt(session, branch, Default::default())
             .await
             .unwrap(),
         ConfigureOutcome::Unchanged,
@@ -234,16 +240,16 @@ async fn both_paths_carry_one_composition() {
         )
         .await
         .unwrap();
-    session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(configuration("configured")),
-            },
-            "main",
-        )
-        .await
-        .unwrap();
+    configure_prompt(
+        &session,
+        "main",
+        dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(configuration("configured")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     run(&session, "hello").await;
     let events = chain_events(&session, "main", ..).await.unwrap();
     let adopted_call = events
@@ -378,16 +384,16 @@ async fn an_adopted_request_and_the_summarizers_request_carry_one_system() {
         )
         .await
         .unwrap();
-    session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(configuration("configured")),
-            },
-            "main",
-        )
-        .await
-        .unwrap();
+    configure_prompt(
+        &session,
+        "main",
+        dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(configuration("configured")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let text = "work: ".to_owned() + &"the quick brown fox jumps over the lazy dog. ".repeat(30);
     run(&session, &text).await;
 
@@ -481,16 +487,17 @@ async fn an_entry_takes_effect_when_its_writer_loads_and_ends_when_it_unloads() 
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: vec![target.clone()],
-                    model: Some(configuration("one")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                reload: vec![target.clone()],
+                model: Some(configuration("one")),
+                sources: Vec::new(),
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "first").await;
@@ -626,16 +633,16 @@ async fn a_branch_scoped_entry_publishes_only_on_its_branch() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "on main").await;
@@ -657,16 +664,16 @@ async fn a_branch_scoped_entry_publishes_only_on_its_branch() {
         .expect("the second line starts");
     session.idle(&child).await.unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("line")),
-                },
-                &child,
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            &child,
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("line")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     session
@@ -834,16 +841,16 @@ async fn a_fork_composes_its_own_entries_at_its_open() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "on main").await;
@@ -933,16 +940,16 @@ async fn a_fork_carries_its_own_entry_in_its_first_request() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "on main").await;
@@ -996,16 +1003,16 @@ async fn a_restored_branch_converges_on_the_entries_its_writers_register() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "first").await;
@@ -1050,16 +1057,16 @@ async fn a_restored_branch_carries_its_entries_in_its_first_request() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "first").await;
@@ -1106,16 +1113,16 @@ async fn a_closing_branch_does_not_adopt_its_withdrawn_guide() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "on main").await;
@@ -1136,16 +1143,16 @@ async fn a_closing_branch_does_not_adopt_its_withdrawn_guide() {
         .expect("the second line starts");
     session.idle(&child).await.unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("line")),
-                },
-                &child,
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            &child,
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("line")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     let child_entry = branch_probe_entry(&child);
@@ -1226,16 +1233,16 @@ async fn an_entry_withdrawing_as_the_session_unloads_is_not_recorded() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "on main").await;
@@ -1315,16 +1322,16 @@ async fn a_reloaded_writer_readopts_its_returned_entry() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "on main").await;
@@ -2018,16 +2025,16 @@ async fn a_tools_only_adoption_carries_the_entry_its_writer_registers() {
         .await
         .unwrap();
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: Vec::new(),
-                    model: Some(configuration("configured")),
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_prompt(
+            &session,
+            "main",
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("configured")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     run(&session, "first").await;

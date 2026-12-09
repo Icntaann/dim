@@ -6853,7 +6853,7 @@ async fn a_nested_line_is_told_its_own_parent_at_open() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -7010,7 +7010,7 @@ async fn a_nested_line_whose_opening_read_fails_is_a_failed_create() {
         .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -7374,7 +7374,7 @@ async fn the_parent_block_replays_after_a_compaction() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -8864,11 +8864,12 @@ async fn an_idle_line_wakes_the_wait_of_the_main_that_opened_it() {
         .await
         .unwrap();
     patient(gates.line_entered.notified()).await;
-    let mut subscribed = session
-        .line("main")
-        .and_then(|owner| owner.service::<Wait>())
-        .unwrap()
-        .subscription();
+    let mut subscribed = dim_agent_capabilities::wait::subscribe(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<Wait>())
+            .unwrap(),
+    );
     let (call, at) = start_wait(&session).await;
     patient(subscribed.subscribed()).await;
     gates.line_release.notify_one();
@@ -8894,11 +8895,12 @@ async fn an_ended_line_wakes_the_wait_of_the_main_that_opened_it() {
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
     soon(session.idle("main")).await.unwrap();
-    let mut subscribed = session
-        .line("main")
-        .and_then(|owner| owner.service::<Wait>())
-        .unwrap()
-        .subscription();
+    let mut subscribed = dim_agent_capabilities::wait::subscribe(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<Wait>())
+            .unwrap(),
+    );
     let (call, at) = start_wait(&session).await;
     soon(subscribed.subscribed()).await;
     soon(session.end_branch(
@@ -8929,11 +8931,12 @@ async fn a_steer_message_from_a_line_wakes_the_wait_of_the_main_that_opened_it()
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
     soon(session.idle("main")).await.unwrap();
-    let mut subscribed = session
-        .line("main")
-        .and_then(|owner| owner.service::<Wait>())
-        .unwrap()
-        .subscription();
+    let mut subscribed = dim_agent_capabilities::wait::subscribe(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<Wait>())
+            .unwrap(),
+    );
     let (call, at) = start_wait(&session).await;
     soon(subscribed.subscribed()).await;
     let sent = tool_call(
@@ -9129,7 +9132,7 @@ async fn a_roster_and_an_identity_replay_separately_after_a_compaction() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -9233,7 +9236,7 @@ async fn a_manual_compaction_replays_a_lines_identity() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Roomy)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Roomy)))))
@@ -9265,28 +9268,27 @@ async fn a_manual_compaction_replays_a_lines_identity() {
         patient(session.idle(&line)).await.unwrap();
     }
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(ModelSelection {
-                    provider_id: "test".into(),
-                    model_id: "flow".into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-                ..Default::default()
-            },
-            &line,
-        )
+        .line(&line)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(ModelSelection {
+                provider_id: "test".into(),
+                model_id: "flow".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
-    let command = dim_agent_capabilities::agent_loop::compact(
-        &session
-            .line(&line)
-            .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
-            .unwrap(),
-    )
-    .unwrap();
+    let command = session
+        .line(&line)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     patient(async {
         loop {
             let events = chain_events(&session, &line, ..).await.unwrap();
@@ -11288,7 +11290,7 @@ async fn a_switched_line_keeps_its_identity_after_a_compaction() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -11455,7 +11457,7 @@ async fn a_pinned_branch_command_is_not_replayed_after_a_compaction() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -11612,7 +11614,7 @@ async fn a_multi_paragraph_purpose_survives_a_move_and_a_compaction() {
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -13070,7 +13072,7 @@ fn compacting_builder(store: Arc<dyn TimelineStore>) -> AgentBuilder {
         .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
@@ -15275,4 +15277,166 @@ async fn a_restart_settles_an_interrupted_create_when_the_source_lookup_fails() 
         "the restart tried the source lookup"
     );
     soon(agent.close()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branch_read_excludes_deleted_pre_edit_inputs_across_pages_and_fresh_reads() {
+    use dim_agent_capabilities::input_queue::{
+        InputQueue, InputUpdate, InputUpdateRequest, PendingRequest,
+    };
+
+    let probe = Arc::new(Probe::default());
+    let gates = Arc::new(GateModel::default());
+    let agent = MinimalHost::start(&builder_with_gates(&probe, &gates))
+        .await
+        .unwrap();
+    let session = patient(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let child = open_line(&session, "inspect parent edits").await;
+    patient(session.idle("main")).await.unwrap();
+    patient(session.idle(&child)).await.unwrap();
+
+    patient(session.submit("GATE-MAIN".into(), InputMode::Queue, "main"))
+        .await
+        .unwrap();
+    patient(gates.main_entered.notified()).await;
+
+    let original = patient(session.submit("pre-edit draft".into(), InputMode::Queue, "main"))
+        .await
+        .unwrap();
+    let trailing = patient(session.submit("keep trailing".into(), InputMode::Queue, "main"))
+        .await
+        .unwrap();
+    let queue = session
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
+    assert!(
+        queue
+            .pending(PendingRequest {
+                input_id: trailing.id.clone(),
+                published_cutoff: Some(trailing.sequence),
+            })
+            .await
+            .unwrap()
+            .pending
+    );
+
+    let outcome = queue
+        .update(InputUpdateRequest {
+            input_id: original.id.clone(),
+            user: UserInput {
+                content: vec![ContentBlock::Text {
+                    text: "post-edit final".into(),
+                }],
+            },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome.update, InputUpdate::Updated { .. }));
+
+    gates.main_release.notify_one();
+    patient(session.idle("main")).await.unwrap();
+
+    let extract_inputs = |items: &[serde_json::Value]| -> Vec<String> {
+        items
+            .iter()
+            .filter(|item| item["type"] == "input")
+            .filter_map(|item| {
+                item["user"]["content"]
+                    .as_array()?
+                    .first()?
+                    .get("text")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect()
+    };
+
+    let fresh = tool_call(
+        &session,
+        &child,
+        r#"{"action":"read","branch":"main","after":0,"limit":200}"#,
+    )
+    .await;
+    assert_eq!(fresh.is_error, None, "{:?}", fresh.content);
+    let fresh_page = fresh.structured_content.unwrap();
+    assert_eq!(fresh_page["done"], serde_json::json!(true));
+    let fresh_head = fresh_page["nextCursor"].as_u64().unwrap();
+    let fresh_texts = extract_inputs(fresh_page["items"].as_array().unwrap());
+    assert!(
+        !fresh_texts.iter().any(|text| text == "pre-edit draft"),
+        "fresh read from 0 must exclude deleted pre-edit input: {fresh_texts:?}"
+    );
+    assert_eq!(
+        fresh_texts
+            .iter()
+            .filter(|text| text.as_str() == "post-edit final")
+            .count(),
+        1,
+        "{fresh_texts:?}"
+    );
+    assert_eq!(
+        fresh_texts
+            .iter()
+            .filter(|text| text.as_str() == "keep trailing")
+            .count(),
+        1,
+        "{fresh_texts:?}"
+    );
+
+    let boundary = tool_call(
+        &session,
+        &child,
+        &format!(
+            r#"{{"action":"read","branch":"main","after":{},"limit":1}}"#,
+            original.sequence - 1
+        ),
+    )
+    .await;
+    assert_eq!(boundary.is_error, None, "{:?}", boundary.content);
+    let boundary_page = boundary.structured_content.unwrap();
+    assert_eq!(
+        boundary_page["nextCursor"],
+        serde_json::json!(original.sequence)
+    );
+    let boundary_texts = extract_inputs(boundary_page["items"].as_array().unwrap());
+    assert!(
+        boundary_texts.is_empty(),
+        "a page ending between original input and its deletion must not expose pre-edit text: {boundary_texts:?}"
+    );
+
+    let mut cursor = 0u64;
+    let mut paged_texts = Vec::new();
+    while cursor < fresh_head {
+        let reply = tool_call(
+            &session,
+            &child,
+            &format!(r#"{{"action":"read","branch":"main","after":{cursor},"limit":2}}"#),
+        )
+        .await;
+        assert_eq!(reply.is_error, None, "{:?}", reply.content);
+        let page = reply.structured_content.unwrap();
+        let items: Vec<_> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["sequence"].as_u64().unwrap() <= fresh_head)
+            .cloned()
+            .collect();
+        paged_texts.extend(extract_inputs(&items));
+        let next = page["nextCursor"].as_u64().unwrap();
+        assert!(
+            next > cursor,
+            "paged read must advance cursor past {cursor}"
+        );
+        cursor = next;
+    }
+    assert_eq!(
+        paged_texts, fresh_texts,
+        "paged reads across the edit boundary must match fresh reads from 0"
+    );
+
+    patient(agent.close()).await.unwrap();
 }

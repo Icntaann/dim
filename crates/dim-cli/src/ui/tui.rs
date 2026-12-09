@@ -146,6 +146,8 @@ fn apply_jump(full: &mut FullScreen, app: &App, jump: Jump) {
 const NOTICE_TTL: Duration = Duration::from_millis(2500);
 const PULSE: Duration = Duration::from_millis(250);
 const PULSE_FRAMES: [&str; 4] = ["·", "•", "●", "•"];
+const TASK_PULSE: Duration = Duration::from_millis(120);
+const TASK_PULSE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub fn is_interactive() -> bool {
     use std::io::IsTerminal;
@@ -677,6 +679,10 @@ fn run_terminal(
                     }
                     MouseOutcome::Overlay(rows) => {
                         app.scroll_overlay(rows * 3);
+                        dirty = true;
+                    }
+                    MouseOutcome::OverlayPick { row, id } => {
+                        app.pick_overlay(row, &id);
                         dirty = true;
                     }
                     MouseOutcome::Copy(text) => {
@@ -1384,6 +1390,7 @@ struct App {
     exit_armed_until: Option<Instant>,
     run_started: Option<Instant>,
     last_pulse: u64,
+    task_pulse: (Instant, usize),
     queue_rows: usize,
     side_rows: usize,
     history: std::collections::VecDeque<Block>,
@@ -1779,6 +1786,7 @@ impl App {
             queue_rows: 0,
             side_rows: 0,
             last_pulse: 0,
+            task_pulse: (Instant::now(), 0),
             history: Default::default(),
             member_history: Default::default(),
             member_choices: HashMap::new(),
@@ -1882,6 +1890,25 @@ impl App {
         }
     }
 
+    fn pick_overlay(&mut self, row: usize, id: &str) {
+        if self.overlay_item(row).as_ref().map(|(_, id)| id.as_str()) != Some(id) {
+            return;
+        }
+        let selected = match &mut self.prompt {
+            Some(Prompt::Tasks(panel)) => panel.select_mouse_item(row),
+            Some(Prompt::Sessions(panel)) => panel.select_mouse_item(row),
+            Some(Prompt::Lines(panel)) => panel.select_mouse_item(row),
+            Some(Prompt::Timeline(panel)) => panel.select_mouse_item(row),
+            _ => false,
+        };
+        if selected {
+            self.handle(InputEvent::Key(KeyEvent::new(
+                KeyCode::Enter,
+                Modifiers::NONE,
+            )));
+        }
+    }
+
     fn paint_theme(&mut self, id: &str) {
         let Some(context) = &mut self.theme_context else {
             return;
@@ -1925,9 +1952,7 @@ impl App {
     }
 
     fn command_entry_open(&self) -> bool {
-        (self.composer.skill_draft
-            || self.composer.palette_open()
-            || (self.composer.shell().is_none() && self.composer.text().starts_with('/')))
+        (self.composer.skill_draft || self.composer.palette_open() || self.composer.command_entry())
             && self.decision_allows_commands()
     }
 
@@ -1948,7 +1973,8 @@ impl App {
         if let Some(draft) = self.composer.take_draft() {
             self.palette_stash = Some(draft);
         }
-        self.set_draft("/");
+        self.dismiss_suggestion();
+        self.composer.set_command_draft("/");
     }
 
     fn command_panel(prompt: &Prompt) -> bool {
@@ -2495,6 +2521,15 @@ impl App {
                 Err(()) => self.set_notice(t("The image could not be read")),
             }
             self.settle_pending_attachment();
+            changed = true;
+        }
+        if now.duration_since(self.task_pulse.0) >= TASK_PULSE
+            && self.failure.is_none()
+            && self
+                .activity_snapshot()
+                .is_some_and(|snapshot| snapshot.tasks.iter().any(|task| task.finished.is_none()))
+        {
+            self.task_pulse = (now, (self.task_pulse.1 + 1) % TASK_PULSE_FRAMES.len());
             changed = true;
         }
         if self.running() && self.prompt.is_none() {
@@ -3879,14 +3914,14 @@ impl App {
             return Outcome::Continue;
         }
         if self.failure.is_some() {
-            if key.code == KeyCode::Enter && self.composer.text().trim() == "/devices" {
+            let command = (key.code == KeyCode::Enter && self.composer.command_entry())
+                .then(|| self.composer.text().trim());
+            if command == Some("/devices") {
                 self.composer.clear();
                 self.open_devices(false);
                 return Outcome::Continue;
             }
-            if (ctrl && matches!(key.code, KeyCode::Char('c' | 'd')))
-                || (key.code == KeyCode::Enter && self.composer.text().trim() == "/exit")
-            {
+            if (ctrl && matches!(key.code, KeyCode::Char('c' | 'd'))) || command == Some("/exit") {
                 return Outcome::Exit(0);
             }
             if key.code == KeyCode::Enter {
@@ -3917,7 +3952,7 @@ impl App {
                 return self.composer_key(key);
             }
             if (key.code == KeyCode::Char('/') && key.mods.0 & !Modifiers::SHIFT.0 == 0)
-                || (ctrl && matches!(key.code, KeyCode::Char('o' | 'p')))
+                || (ctrl && key.code == KeyCode::Char('o'))
             {
                 self.open_palette();
                 return Outcome::Continue;
@@ -4047,7 +4082,7 @@ impl App {
                     .send(self.permission_change(crate::permission::PresetSelection::Next));
                 return Outcome::Continue;
             }
-            KeyCode::Char('o' | 'p') if ctrl && !self.composer.palette_open() => {
+            KeyCode::Char('o') if ctrl && !self.composer.palette_open() => {
                 self.open_palette();
                 return Outcome::Continue;
             }
@@ -4306,7 +4341,7 @@ impl App {
         let Some(initial) = self.initial.take() else {
             return Outcome::Continue;
         };
-        self.composer.set_draft(&initial.text);
+        self.composer.set_command_draft(&initial.text);
         for image in &initial.images {
             let _ = self.composer.attach_image(image.clone());
         }
@@ -6435,7 +6470,8 @@ impl App {
                 Outcome::Continue
             }
             "branch" if args.is_empty() => {
-                self.set_draft("/branch ");
+                self.dismiss_suggestion();
+                self.composer.set_command_draft("/branch ");
                 Outcome::Continue
             }
             "branch" => {
@@ -6444,7 +6480,7 @@ impl App {
                         self.line_draft = Some(draft);
                         self.open_line(args);
                     }
-                    None => self.composer.set_draft(&format!("/branch {args}")),
+                    None => self.composer.set_command_draft(&format!("/branch {args}")),
                 }
                 Outcome::Continue
             }
@@ -6966,7 +7002,9 @@ impl App {
         let input_budget = live_budget
             .saturating_sub(
                 3 + status_rows
-                    + if !self.fullscreen && self.composer.palette_open() {
+                    + if self.composer.palette_open()
+                        && (!self.fullscreen || !self.composer.slash_palette_open())
+                    {
                         3
                     } else {
                         0
@@ -7063,7 +7101,7 @@ impl App {
         };
         let command_entry = self.command_entry_open();
         let palette_overlay = self.fullscreen
-            && self.composer.palette_open()
+            && self.composer.slash_palette_open()
             && (self.prompt.is_none() || command_entry);
         let (cursor_row, cursor_col) = if self.composer.is_empty() || palette_overlay {
             let offer = self
@@ -9604,14 +9642,18 @@ impl App {
         }
     }
 
-    fn activity_row(&self, cols: usize, frame: &mut Frame) -> String {
+    fn activity_snapshot(&self) -> Option<&ViewSnapshot> {
         let task_list_open = self.fullscreen
             && matches!(&self.prompt, Some(Prompt::Tasks(panel)) if panel.shows_list());
-        let Some(snapshot) = self.snapshot.as_ref().filter(|_| {
+        self.snapshot.as_ref().filter(|_| {
             (self.prompt.is_none() || task_list_open)
                 && !self.composer.palette_open()
                 && !self.composer.mention_open()
-        }) else {
+        })
+    }
+
+    fn activity_row(&self, cols: usize, frame: &mut Frame) -> String {
+        let Some(snapshot) = self.activity_snapshot() else {
             return String::new();
         };
         let (mut tasks, mut members) = (0, 0);
@@ -9623,18 +9665,19 @@ impl App {
         }
         let mut row = String::new();
         let mut column = MARGIN + 1;
+        let pulse = TASK_PULSE_FRAMES[self.task_pulse.1];
         for (kind, count, mark, single, plural) in [
             (
                 ActivityChip::Tasks,
                 LoopCount::Known(tasks),
-                "◐",
+                pulse,
                 "1 task",
                 "{count} tasks",
             ),
             (
                 ActivityChip::Subagents,
                 LoopCount::Known(members),
-                "◉",
+                pulse,
                 "1 subagent",
                 "{count} subagents",
             ),
@@ -9828,6 +9871,27 @@ impl App {
 }
 
 impl Document for App {
+    fn overlay_item(&self, row: usize) -> Option<(std::ops::Range<usize>, String)> {
+        if !self.fullscreen {
+            return None;
+        }
+        match &self.prompt {
+            Some(Prompt::Tasks(panel)) => panel
+                .mouse_item(row)
+                .map(|(cells, id)| (cells, format!("tasks/{id}"))),
+            Some(Prompt::Sessions(panel)) => panel
+                .mouse_item(row)
+                .map(|(cells, id)| (cells, format!("sessions/{id}"))),
+            Some(Prompt::Lines(panel)) => panel
+                .mouse_item(row)
+                .map(|(cells, id)| (cells, format!("lines/{id}"))),
+            Some(Prompt::Timeline(panel)) => panel
+                .mouse_item(row)
+                .map(|(cells, id)| (cells, format!("timeline/{id}"))),
+            _ => None,
+        }
+    }
+
     fn panel_thought(&self, key: &str, body: bool) -> bool {
         if !self.fullscreen || self.prompt.is_some() {
             return false;
@@ -10784,7 +10848,7 @@ mod tests {
                         drawn
                             .app
                             .composer
-                            .set_draft(&format!("/{}", "abcdefghij".repeat(4)));
+                            .set_command_draft(&format!("/{}", "abcdefghij".repeat(4)));
                         let frame = drawn.app.frame(size);
                         let bytes = FullScreen::new(size, true).render(
                             &frame,
@@ -13485,7 +13549,7 @@ mod tests {
         app.composer.set_draft("keep this draft");
         let size = (90, 32);
         let key = |code| InputEvent::Key(KeyEvent::new(code, Modifiers::NONE));
-        let chips = "◐ 2 tasks · ◉ 1 subagent · ↻ 1 loop";
+        let chips = "⠋ 2 tasks · ⠋ 1 subagent · ↻ 1 loop";
         for fullscreen in [false, true] {
             app.fullscreen = fullscreen;
             let frame = app.frame(size);
@@ -13561,13 +13625,127 @@ mod tests {
             assert_eq!(app.composer.text(), "keep this draft");
 
             let tight = app.frame((20, 20));
-            assert_eq!(strip_escapes(&tight.live[tight.anchor]).trim(), "◐ 2 tasks");
+            assert_eq!(strip_escapes(&tight.live[tight.anchor]).trim(), "⠋ 2 tasks");
             assert_eq!(tight.activity_chips.len(), 1);
             app.open_tasks(Some(ActivityChip::Tasks));
             app.handle_input(key(KeyCode::Char('x')));
             assert!(sent.borrow().iter().any(|command| {
                 matches!(command, Command::StopTask { target, .. } if target.task_id == "build")
             }));
+        }
+    }
+
+    #[test]
+    fn fullscreen_list_clicks_keep_the_pointed_identity_across_redraws() {
+        use crate::ui::terminal::{MouseEvent, MouseKind};
+
+        for size in [(42, 20), (100, 32)] {
+            for replacement in [false, true] {
+                for target in ["first", "last", "wide tail"] {
+                    let (mut app, _home) = status_app("local", "fixture-model", None);
+                    app.fullscreen = true;
+                    let snapshot = |id: &str| {
+                        let mut pointed =
+                            finished(background_task(id, "定位 Pointed"), TaskOutcome::Completed);
+                        pointed.finished.as_mut().unwrap().text = "POINTED-OUTPUT".into();
+                        Update::Snapshot(Box::new(ViewSnapshot {
+                            session_id: "s1".into(),
+                            tasks: vec![background_task("first", "First command"), pointed],
+                            ..ViewSnapshot::default()
+                        }))
+                    };
+                    app.apply(snapshot("pointed"));
+                    app.run_command("tasks", "");
+                    let mut screen = FullScreen::new(size, true);
+                    let mut emu =
+                        crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+                    emu.feed(&screen.render(&app.frame(size), size, &app.palette, &app));
+                    let rows: Vec<_> = emu
+                        .rows_text()
+                        .iter()
+                        .map(|row| row.replace('\0', ""))
+                        .collect();
+                    let (row, text) = rows
+                        .iter()
+                        .enumerate()
+                        .find(|(_, row)| row.contains("Pointed"))
+                        .unwrap();
+                    let border = text.rfind('│').unwrap();
+                    let left = text.find('│').unwrap() + '│'.len_utf8();
+                    let body = &text[left..border];
+                    let first = display_width(&text[..border]) - display_width(body.trim_start());
+                    let padding = display_width(text[..border].trim_end());
+                    let column = match target {
+                        "first" => first,
+                        "last" => padding - 1,
+                        _ => display_width(&text[..text.find("定位").unwrap()]) + 1,
+                    };
+                    let event = |kind| MouseEvent {
+                        column: column as u16,
+                        row: row as u16,
+                        kind,
+                    };
+                    let right = display_width(&text[..border]);
+                    assert!(padding < right, "the pointed row has right-side padding");
+                    for blank in [first - 1, padding, right - 1] {
+                        let blank_event = |kind| MouseEvent {
+                            column: blank as u16,
+                            ..event(kind)
+                        };
+                        screen.mouse(blank_event(MouseKind::Press), &app);
+                        assert_eq!(
+                            screen.mouse(blank_event(MouseKind::Release), &app),
+                            MouseOutcome::Ignored,
+                            "padding on the same selectable row must not open it"
+                        );
+                        screen.mouse(event(MouseKind::Press), &app);
+                        assert_eq!(
+                            screen.mouse(blank_event(MouseKind::Release), &app),
+                            MouseOutcome::Ignored,
+                            "releasing over padding must cancel a content press"
+                        );
+                        screen.mouse(blank_event(MouseKind::Press), &app);
+                        assert_eq!(
+                            screen.mouse(event(MouseKind::Release), &app),
+                            MouseOutcome::Ignored,
+                            "pressing padding must not arm a content release"
+                        );
+                    }
+                    screen.mouse(event(MouseKind::Press), &app);
+                    app.apply(snapshot(if replacement {
+                        "replacement"
+                    } else {
+                        "pointed"
+                    }));
+                    emu.feed(&screen.render(&app.frame(size), size, &app.palette, &app));
+                    let released = screen.mouse(event(MouseKind::Release), &app);
+                    if replacement {
+                        assert_eq!(
+                            released,
+                            MouseOutcome::Ignored,
+                            "same label, different task"
+                        );
+                        assert!(emu.rows_text().join("\n").contains("Background tasks"));
+                        screen.mouse(event(MouseKind::Press), &app);
+                    }
+                    let picked = if replacement {
+                        screen.mouse(event(MouseKind::Release), &app)
+                    } else {
+                        released
+                    };
+                    let MouseOutcome::OverlayPick { row, id } = picked else {
+                        panic!(
+                            "{target} at {column} in {size:?}, replacement={replacement}: \
+                             a valid press/release must open the pointed row: {picked:?}; {text:?}"
+                        );
+                    };
+                    app.pick_overlay(row, &id);
+                    let frame = app.frame(size);
+                    let text = frame.overlay.unwrap().rows.join("\n");
+                    assert!(text.contains("POINTED-OUTPUT"), "{text}");
+                    assert!(!text.contains("Background tasks"), "{text}");
+                }
+            }
         }
     }
 
@@ -19986,19 +20164,19 @@ mod tests {
         ),
         (
             9,
-            "cbf29ce484222325,c6702771e5a60729,211ab586916432e5,58392f9e9e7ebf69,278d2453ce5a2df7,09d80ab96e310fae,a96995fcb3f92bf8,163e9e0bb2ad520d,0016be587cf0b95d,42d253eb4a40e16d,ea02dbe078c897bd,138fce58fabc1748,db28d32ba0dc2bf8,236d15536a850810,1df29227f628a7c2,cbf29ce484222325",
+            "cbf29ce484222325,c6702771e5a60729,211ab586916432e5,58392f9e9e7ebf69,278d2453ce5a2df7,09d80ab96e310fae,1f7aa1b700358ab9,163e9e0bb2ad520d,0016be587cf0b95d,42d253eb4a40e16d,ea02dbe078c897bd,138fce58fabc1748,db28d32ba0dc2bf8,236d15536a850810,1df29227f628a7c2,cbf29ce484222325",
         ),
         (
             10,
-            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,54f6f9f0774a265e,cbf29ce484222325,15141791fae3e15f,cbf29ce484222325,031c27f6bd4ca755,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,ad75666d5a4cfbb5,cbf29ce484222325,cbf29ce484222325",
+            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,54f6f9f0774a265e,cbf29ce484222325,fa0ef4ce0a4d568c,cbf29ce484222325,031c27f6bd4ca755,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,ad75666d5a4cfbb5,cbf29ce484222325,cbf29ce484222325",
         ),
         (
             11,
-            "cbf29ce484222325,0a47c9461d512d50,55b7977a62fcd6d3,cbc0528cea40dc42,6033172cbe7f02aa,25a0b5163572d70e,cbf29ce484222325",
+            "cbf29ce484222325,0a47c9461d512d50,55b7977a62fcd6d3,181cba3417da0515,6033172cbe7f02aa,25a0b5163572d70e,cbf29ce484222325",
         ),
         (
             12,
-            "cbf29ce484222325,a16d476d3e9ebe23,12402b24d29aa21a,a4372f212b343d1b,299e94a2fc22f9c1,6ff56ce2c049247d,0d6dc56a2e517969,cbf29ce484222325,5cda2280fb60ee2a,cbf29ce484222325",
+            "cbf29ce484222325,a16d476d3e9ebe23,12402b24d29aa21a,a4372f212b343d1b,299e94a2fc22f9c1,6ff56ce2c049247d,0d6dc56a2e517969,cbf29ce484222325,b044bed25200f1fd,cbf29ce484222325",
         ),
         (
             13,
@@ -24048,9 +24226,9 @@ mod tests {
             let (mut app, sent, home) = session_with_queue(true, &[]);
             match state {
                 State::Draft => typed(&mut app, "draft"),
-                State::Hidden => app.composer.set_draft("/fast"),
-                State::Row => app.composer.set_draft("/"),
-                State::NoRow => app.composer.set_draft("/zzz"),
+                State::Hidden => app.composer.set_command_draft("/fast"),
+                State::Row => app.composer.set_command_draft("/"),
+                State::NoRow => app.composer.set_command_draft("/zzz"),
                 State::Picker => app.composer.set_draft("look @/"),
             }
             (app, sent, home)
@@ -24154,9 +24332,9 @@ mod tests {
                 assert!(app.send_now.is_some(), "{which:?}: the gesture is pending");
                 match which {
                     State::Draft => {}
-                    State::Hidden => app.composer.set_draft("/fast"),
-                    State::Row => app.composer.set_draft("/"),
-                    State::NoRow => app.composer.set_draft("/zzz"),
+                    State::Hidden => app.composer.set_command_draft("/fast"),
+                    State::Row => app.composer.set_command_draft("/"),
+                    State::NoRow => app.composer.set_command_draft("/zzz"),
                     State::Picker => app.composer.set_draft("look @/"),
                 }
                 let during = describe(&sent.borrow());

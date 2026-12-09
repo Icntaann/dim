@@ -2917,9 +2917,9 @@ async fn plugin_content_follows_the_record_over_restarts() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-fn hooks_builder(home: &Path) -> AgentBuilder {
+fn hooks_builder(_home: &Path) -> AgentBuilder {
     let mut builder = product_builder();
-    dim_app_server::hooks_settings::install(&mut builder, Some(home.to_owned()));
+    dim_app_server::hooks_settings::install(&mut builder);
     dim_agent_capabilities::hooks::install(&mut builder);
     builder
 }

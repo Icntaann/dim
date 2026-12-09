@@ -2,9 +2,9 @@ use super::{AgentIndex, SESSION_NAMESPACE};
 use crate::connection::{configuration_outcome, port_error};
 use crate::protocol::BranchCursor;
 use dim_agent_capabilities::{
-    host::ModelSelectionRequest,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     prompt_sources,
+    provider_service::ResolveRequest,
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
@@ -252,12 +252,13 @@ async fn adopt_profile(
     let model = match profile.model {
         Some(target) if index.selects_models() => Some(
             index
-                .model_selection()
+                .provider_service()
                 .ok_or_else(RpcError::reloading)?
-                .resolve(
-                    ModelSelectionRequest::at(Some(target), None).map_err(port_error)?,
-                    cancel.clone(),
-                )
+                .resolve(ResolveRequest {
+                    explicit: Some(target),
+                    cwd: None,
+                    reasoning_effort: None,
+                })
                 .await
                 .map_err(port_error)?,
         ),
@@ -304,16 +305,18 @@ async fn adopt_profile(
             .line_call(LineCall::new(
                 branch_id.clone(),
                 "prompt",
-                "adoptSources",
+                "configure",
                 vec![
-                    serde_json::to_value(dim_agent_capabilities::prompt::PromptAdoption {
+                    serde_json::to_value(dim_agent_capabilities::prompt::PromptConfigure {
                         model,
                         sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
                             target,
                             entry,
+                            version: None,
                         }],
+                        reload: Vec::new(),
                     })
-                    .expect("a prompt adoption is data"),
+                    .expect("a prompt configure is data"),
                 ],
             ))
             .await

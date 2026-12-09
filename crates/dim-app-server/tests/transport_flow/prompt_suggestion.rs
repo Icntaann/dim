@@ -433,22 +433,22 @@ impl Held {
             .unwrap();
         let mut metadata = settings.metadata.unwrap_or_default();
         metadata.trace_id = Some(uuid::Uuid::new_v4().to_string());
-        dim_agent_capabilities::prompt::configure_loaded(
-            session
-                .line("main")
-                .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-                .unwrap(),
-            Some(dim_agent_types::ModelSelection {
-                provider_id: settings.provider_id,
-                model_id: settings.model_id,
-                capability_snapshot: settings.capability_snapshot,
-                config: settings.config,
-                metadata: Some(metadata),
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(dim_agent_types::ModelSelection {
+                    provider_id: settings.provider_id,
+                    model_id: settings.model_id,
+                    capability_snapshot: settings.capability_snapshot,
+                    config: settings.config,
+                    metadata: Some(metadata),
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
     }
     async fn entered(&self) {
         self.entered.notified().await;

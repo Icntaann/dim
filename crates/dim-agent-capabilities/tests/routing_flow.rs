@@ -44,12 +44,14 @@ impl Rig {
         )));
         defaults::mock_hosts(&mut builder);
         defaults::install(&mut builder);
-        builder.internal_name("loopState", "hot-path");
+        builder.internal_name("contextUsage", "hot-path");
         for (name, group) in [
+            ("agentLoop", "branch"),
             ("approval", "branch"),
             ("branchLine", "branch"),
             ("dispatcher", "branch"),
             ("inputQueue", "branch"),
+            ("modelProvider", "branch"),
             ("permission", "branch"),
             ("timeline", "branch"),
             ("timelineContext", "branch"),
@@ -559,16 +561,67 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
             "{service} is a lifecycle service"
         );
     }
+    for (service, method) in [
+        ("approval", "admit"),
+        ("permission", "admitDecision"),
+        ("permission", "advise"),
+        ("permission", "decide"),
+    ] {
+        assert_eq!(
+            scope
+                .line_call(LineCall::new("main", service, method, vec![]))
+                .await
+                .unwrap_err(),
+            RouteError::MethodNotRoutable {
+                service: service.into(),
+                method: method.into(),
+            },
+            "{service}.{method} is a lifecycle-bound branch operation and not routed"
+        );
+    }
+    for method in ["execute", "resolveWrite"] {
+        assert_eq!(
+            scope
+                .call(SessionCall::new("toolHost", method, vec![]))
+                .await
+                .unwrap_err(),
+            RouteError::MethodNotRoutable {
+                service: "toolHost".into(),
+                method: method.into()
+            },
+            "toolHost.{method} carries a cancellation callback and is not routed"
+        );
+    }
+    for method in ["load", "register"] {
+        assert_eq!(
+            scope
+                .call(SessionCall::new("promptSources", method, vec![]))
+                .await
+                .unwrap_err(),
+            RouteError::MethodNotRoutable {
+                service: "promptSources".into(),
+                method: method.into()
+            },
+            "promptSources.{method} is lifecycle-bound and not routed"
+        );
+    }
     assert_eq!(
         scope
-            .line_call(LineCall::new("main", "wait", "wait", vec![]))
+            .call(SessionCall::new(
+                "promptSources",
+                "cancelled",
+                vec![serde_json::json!("unknown-load")]
+            ))
             .await
-            .unwrap_err(),
-        RouteError::MethodNotRoutable {
-            service: "wait".into(),
-            method: "wait".into()
-        },
-        "an operation that needs a caller-side cancellation is not routed"
+            .expect("promptSources.cancelled is routable"),
+        Some(serde_json::Value::Bool(false))
+    );
+    assert_eq!(
+        scope
+            .call(SessionCall::new("promptSources", "initial", vec![]))
+            .await
+            .expect("promptSources.initial is routable"),
+        Some(serde_json::Value::Null)
     );
     assert_eq!(
         scope
@@ -653,11 +706,47 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
     );
     assert_eq!(
         scope
-            .line_call(LineCall::new("main", "loopState", "state", vec![]))
+            .line_call(LineCall::new("main", "agentLoop", "observe", vec![]))
+            .await
+            .unwrap_err(),
+        RouteError::MethodNotRoutable {
+            service: "agentLoop".into(),
+            method: "observe".into()
+        },
+        "agentLoop.observe carries callbacks and is direct-only"
+    );
+    assert_eq!(
+        scope
+            .line_call(LineCall::new("main", "modelProvider", "observe", vec![]))
+            .await
+            .unwrap_err(),
+        RouteError::MethodNotRoutable {
+            service: "modelProvider".into(),
+            method: "observe".into()
+        },
+        "modelProvider.observe carries callbacks and is direct-only"
+    );
+    assert_eq!(
+        scope
+            .line_call(LineCall::new("main", "agentLoop", "state", vec![]))
+            .await
+            .unwrap(),
+        Some(serde_json::json!({"phase": "idle"})),
+        "agentLoop.state answers the branch loop snapshot as data"
+    );
+    let progress = scope
+        .line_call(LineCall::new("main", "modelProvider", "progress", vec![]))
+        .await
+        .unwrap()
+        .expect("modelProvider.progress returns data");
+    assert_eq!(progress["text"], serde_json::json!(""));
+    assert_eq!(
+        scope
+            .line_call(LineCall::new("main", "contextUsage", "read", vec![]))
             .await
             .unwrap_err(),
         RouteError::NotDataFace {
-            service: "loopState".into()
+            service: "contextUsage".into()
         },
         "an internal face is not a data face"
     );

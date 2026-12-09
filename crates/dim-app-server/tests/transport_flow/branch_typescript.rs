@@ -669,3 +669,601 @@ async fn node_session_loader_creates_and_removes_only_its_own_instance() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_branch_typescript_permission_advise_admit_decision_and_approval_admit() {
+    use dim_agent_capabilities::{
+        approval::{AdmitRequest, Approval, DecideRequest},
+        permission::{AdmitDecisionRequest, Decision, DecisionError, DecisionRequest, Permission},
+    };
+    let home = std::env::temp_dir().join(format!(
+        "dm-perm-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let plugin_dir = std::env::temp_dir().join(format!(
+        "dm-perm-plugin-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let sdk = std::env::var("DIM_TEST_RUTIS_SDK").expect("DIM_TEST_RUTIS_SDK");
+    let plugin_path = plugin_dir.join("permission-advisor.ts");
+    std::fs::write(
+        &plugin_path,
+        format!(
+            r#"import {{ definePlugin }} from {sdk:?}
+const part = definePlugin({{
+  name: 'PermissionAdvisorFixture',
+  provides: {{}},
+  inject: ['permission', 'approval'],
+  async apply(ctx: any) {{
+    const permission = ctx.use('permission')
+    await permission.advise('ts-advisor', async (req: any) => ({{
+      advice: 'ask',
+      reason: `ts-advisor:${{req.call.name}}`,
+    }}))
+  }},
+}})
+export default definePlugin({{
+  name: 'PermissionAdvisorFixture',
+  inject: ['partRegistry'],
+  async apply(ctx: any) {{
+    await ctx.use('partRegistry').registerDefinition('branch', 'PermissionAdvisorFixture', part)
+  }},
+}})
+"#
+        ),
+    )
+    .unwrap();
+    let mut part = branch_part();
+    part.rows = vec![json!({
+        "id": "permission-advisor",
+        "name": plugin_path,
+        "provides": {},
+        "config": {},
+    })];
+    let config = ServerConfig {
+        unix_path: Some(home.join("server.sock")),
+        database_path: Some(home.join("sessions.sqlite")),
+        session_typescript: Some(part),
+        ..Default::default()
+    };
+    let (server, agent) = launch_stored(config).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    loaded(&server, "PermissionAdvisorFixture", 1).await;
+
+    let session = agent.get_session(&id).unwrap();
+    let permission = session
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
+    permission
+        .update(
+            0,
+            dim_agent_types::PermissionPolicy {
+                preset: dim_agent_types::PermissionPreset::FullAccess,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let never = || -> dim_agent_capabilities::host::CancelledFn {
+        std::sync::Arc::new(|| Box::pin(std::future::pending()))
+    };
+    let call = dim_agent_types::ApprovalCallData {
+        name: "echo".into(),
+        input: Default::default(),
+    };
+    let source = dim_agent_types::BranchSource::Host {
+        operation_id: "ts-bridge".into(),
+    };
+    assert_eq!(
+        permission
+            .decide(
+                DecisionRequest {
+                    call: call.clone(),
+                    risk: None,
+                },
+                never(),
+            )
+            .await
+            .unwrap(),
+        Decision::Allow
+    );
+    let reply = permission
+        .admit_decision(
+            AdmitDecisionRequest {
+                call: call.clone(),
+                risk: None,
+                source: source.clone(),
+            },
+            never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.decision,
+        Decision::Ask {
+            reason: "ts-advisor:echo".into(),
+        }
+    );
+    assert!(reply.advisor_approval);
+
+    let admitted = tokio::spawn({
+        let approval = approval.clone();
+        let call = call.clone();
+        let source = source.clone();
+        async move {
+            approval
+                .admit(AdmitRequest::new(call, source, None), never())
+                .await
+        }
+    });
+    let pending = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pending = approval.pending();
+            if let Some(item) = pending.into_iter().next() {
+                return item;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("TS advisor asked for approval");
+    assert_eq!(pending.reason, "ts-advisor:echo");
+    approval
+        .decide(DecideRequest::new(
+            pending.approval_id,
+            dim_agent_types::ApprovalDecision::Allow,
+        ))
+        .await
+        .unwrap();
+    admitted.await.unwrap().unwrap();
+
+    session.close().await.unwrap();
+    assert_eq!(
+        permission
+            .decide(
+                DecisionRequest {
+                    call: call.clone(),
+                    risk: None,
+                },
+                never(),
+            )
+            .await,
+        Err(DecisionError::Closed)
+    );
+    assert_eq!(
+        permission
+            .admit_decision(
+                AdmitDecisionRequest {
+                    call,
+                    risk: None,
+                    source,
+                },
+                never(),
+            )
+            .await,
+        Err(DecisionError::Closed)
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&plugin_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_branch_typescript_agent_loop_and_model_provider_faces_cross_the_bridge() {
+    let home = std::env::temp_dir().join(format!(
+        "dm-loop-prov-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let plugin_dir = std::env::temp_dir().join(format!(
+        "dm-loop-prov-plugin-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let sdk = std::env::var("DIM_TEST_RUTIS_SDK").expect("DIM_TEST_RUTIS_SDK");
+    let plugin_path = plugin_dir.join("loop-provider-probe.ts");
+    std::fs::write(
+        &plugin_path,
+        format!(
+            r#"import {{ definePlugin }} from {sdk:?}
+const part = definePlugin({{
+  name: 'LoopProviderProbe',
+  provides: {{}},
+  inject: ['agentLoop', 'modelProvider', 'sessionScope', 'branchLifecycle', 'timeline'],
+  async apply(ctx: any) {{
+    const agentLoop = ctx.use('agentLoop')
+    const modelProvider = ctx.use('modelProvider')
+    const scope = ctx.use('sessionScope')
+    const lifecycle = ctx.use('branchLifecycle')
+    const timeline = ctx.use('timeline')
+    void (async () => {{
+      const active = await lifecycle.activated()
+      if (!active) return
+      const state = await agentLoop.state()
+      const idleStop = await agentLoop.stopTurn('turn-none', 'idle')
+      const compactSeq = await agentLoop.compact()
+      const progress = await modelProvider.progress()
+
+      let releaseLoop!: () => void
+      const loopCancel = new Promise<void>((r) => {{ releaseLoop = r }})
+      const loopSeen: any[] = []
+      await agentLoop.observe(async (snap: any) => {{
+        loopSeen.push(snap)
+        releaseLoop()
+      }}, () => loopCancel)
+
+      let releaseProv!: () => void
+      const provCancel = new Promise<void>((r) => {{ releaseProv = r }})
+      const provSeen: any[] = []
+      await modelProvider.observe(async (prog: any) => {{
+        provSeen.push(prog)
+        releaseProv()
+      }}, () => provCancel)
+
+      const routedState = await scope.lineCall({{
+        lineId: 'main', service: 'agentLoop', method: 'state', args: [],
+      }})
+      const routedProgress = await scope.lineCall({{
+        lineId: 'main', service: 'modelProvider', method: 'progress', args: [],
+      }})
+      let loopObserveCode = 'unexpected-ok'
+      try {{
+        await scope.lineCall({{
+          lineId: 'main', service: 'agentLoop', method: 'observe', args: [],
+        }})
+      }} catch (error: any) {{
+        loopObserveCode = error?.code ?? String(error)
+      }}
+      let provObserveCode = 'unexpected-ok'
+      try {{
+        await scope.lineCall({{
+          lineId: 'main', service: 'modelProvider', method: 'observe', args: [],
+        }})
+      }} catch (error: any) {{
+        provObserveCode = error?.code ?? String(error)
+      }}
+
+      await timeline.append({{
+        type: 'loop-provider-probe',
+        name: 'report',
+        data: {{
+          phase: state.phase,
+          idleStop,
+          compactPositive: Number(compactSeq) > 0,
+          progressText: progress.text,
+          loopObserved: loopSeen.map((s) => s.phase),
+          provObserved: provSeen.map((p) => p.text),
+          routedPhase: routedState.phase,
+          routedText: routedProgress.text,
+          loopObserveCode,
+          provObserveCode,
+        }},
+      }})
+    }})()
+  }},
+}})
+export default definePlugin({{
+  name: 'LoopProviderProbe',
+  inject: ['partRegistry'],
+  async apply(ctx: any) {{
+    await ctx.use('partRegistry').registerDefinition('branch', 'LoopProviderProbe', part)
+  }},
+}})
+"#
+        ),
+    )
+    .unwrap();
+    let mut part = branch_part();
+    part.rows = vec![json!({
+        "id": "loop-provider-probe",
+        "name": plugin_path,
+        "provides": {},
+        "config": {},
+    })];
+    let config = ServerConfig {
+        unix_path: Some(home.join("server.sock")),
+        database_path: Some(home.join("sessions.sqlite")),
+        session_typescript: Some(part),
+        ..Default::default()
+    };
+    let (server, agent) = launch_stored(config).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    loaded(&server, "LoopProviderProbe", 1).await;
+
+    let session = agent.get_session(&id).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            for event in branch_events(&session, "main", ..).await.unwrap() {
+                if let EventKind::Extension(ext) = &event.kind
+                    && ext.key() == "loop-provider-probe/report"
+                {
+                    return ext.data().clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("LoopProviderProbe wrote its report");
+
+    assert_eq!(
+        report,
+        json!({
+            "phase": "idle",
+            "idleStop": null,
+            "compactPositive": true,
+            "progressText": "",
+            "loopObserved": ["idle"],
+            "provObserved": [""],
+            "routedPhase": "idle",
+            "routedText": "",
+            "loopObserveCode": "methodNotRoutable",
+            "provObserveCode": "methodNotRoutable",
+        })
+    );
+
+    session.close().await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&plugin_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_branch_typescript_prompt_and_context_preparation_faces_cross_the_bridge() {
+    let home = std::env::temp_dir().join(format!(
+        "dm-prompt-ctx-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let plugin_dir = std::env::temp_dir().join(format!(
+        "dm-prompt-ctx-plugin-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let sdk = std::env::var("DIM_TEST_RUTIS_SDK").expect("DIM_TEST_RUTIS_SDK");
+    let plugin_path = plugin_dir.join("prompt-context-probe.ts");
+    std::fs::write(
+        &plugin_path,
+        format!(
+            r#"import {{ definePlugin }} from {sdk:?}
+let sourceRevision = 1
+const sessionPart = definePlugin({{
+  name: 'PromptContextSessionSource',
+  provides: {{}},
+  inject: ['promptSources'],
+  async apply(ctx: any) {{
+    await ctx.use('promptSources').register('ts/reloadable', async (target: any) => ({{
+      source: target.source,
+      version: String(sourceRevision),
+      body: `reloaded v${{sourceRevision}}`,
+      scope: target.scope,
+      delivery: 'context',
+      order: 51,
+    }}))
+  }},
+}})
+const part = definePlugin({{
+  name: 'PromptContextBranchProbe',
+  provides: {{}},
+  inject: ['prompt', 'contextPreparation', 'sessionScope', 'branchLifecycle', 'timeline'],
+  async apply(ctx: any) {{
+    const prompt = ctx.use('prompt')
+    const contextPreparation = ctx.use('contextPreparation')
+    const scope = ctx.use('sessionScope')
+    const lifecycle = ctx.use('branchLifecycle')
+    const timeline = ctx.use('timeline')
+    void (async () => {{
+      const active = await lifecycle.activated()
+      if (!active) return
+      const target = {{ source: 'ts/probe', scope: {{ kind: 'branch', timeline: 'main' }} }}
+      const reloadTarget = {{ source: 'ts/reloadable', scope: target.scope }}
+      const adopt = await prompt.configure({{
+        sources: [{{
+          target,
+          entry: {{
+            source: 'ts/probe',
+            version: '1',
+            body: 'adopted from ts',
+            scope: target.scope,
+            delivery: 'context',
+            order: 50,
+          }},
+          version: 2,
+        }}],
+        reload: [reloadTarget],
+      }})
+      const versionAfterAdopt = Number(await prompt.adoptedVersion(target))
+      sourceRevision = 2
+      const reloadAgain = await prompt.configure({{
+        reload: [reloadTarget],
+      }})
+      const stale = await prompt.configure({{
+        sources: [{{
+          target,
+          entry: {{
+            source: 'ts/probe',
+            version: '0',
+            body: 'stale',
+            scope: target.scope,
+            delivery: 'context',
+            order: 50,
+          }},
+          version: 1,
+        }}],
+      }})
+      const routedWithdraw = await scope.lineCall({{
+        lineId: 'main',
+        service: 'prompt',
+        method: 'configure',
+        args: [{{ sources: [{{ target, entry: null, version: 3 }}] }}],
+      }})
+      const versionAfterWithdraw = Number(await prompt.adoptedVersion(target))
+      let duplicateCode = 'unexpected-ok'
+      try {{
+        await prompt.configure({{
+          sources: [{{ target, entry: null }}],
+          reload: [target],
+        }})
+      }} catch (error: any) {{
+        duplicateCode = error?.code ?? String(error)
+      }}
+      let unknownReloadCode = 'unexpected-ok'
+      try {{
+        await prompt.configure({{
+          reload: [{{ source: 'ts/missing', scope: target.scope }}],
+        }})
+      }} catch (error: any) {{
+        unknownReloadCode = error?.code ?? String(error)
+      }}
+      let usageCode = 'unexpected-ok'
+      try {{
+        await contextPreparation.usage()
+      }} catch (error: any) {{
+        usageCode = error?.code ?? String(error)
+      }}
+      let routedUsageCode = 'unexpected-ok'
+      let routedUsageOwnerCode = 'missing'
+      try {{
+        await scope.lineCall({{
+          lineId: 'main',
+          service: 'contextPreparation',
+          method: 'usage',
+          args: [],
+        }})
+      }} catch (error: any) {{
+        routedUsageCode = error?.code ?? String(error)
+        routedUsageOwnerCode = error?.data?.owner?.code ?? error?.data?.code ?? 'missing'
+      }}
+      await timeline.append({{
+        type: 'prompt-context-probe',
+        name: 'report',
+        data: {{
+          adopt,
+          versionAfterAdopt,
+          reloadAgain,
+          stale,
+          routedWithdraw,
+          versionAfterWithdraw,
+          duplicateCode,
+          unknownReloadCode,
+          usageCode,
+          routedUsageCode,
+          routedUsageOwnerCode,
+        }},
+      }})
+    }})()
+  }},
+}})
+export default definePlugin({{
+  name: 'PromptContextProbe',
+  inject: ['partRegistry'],
+  async apply(ctx: any) {{
+    const registry = ctx.use('partRegistry')
+    await registry.registerDefinition('session', 'PromptContextSessionSource', sessionPart)
+    await registry.registerDefinition('branch', 'PromptContextBranchProbe', part)
+  }},
+}})
+"#
+        ),
+    )
+    .unwrap();
+    let mut part = branch_part();
+    part.rows = vec![json!({
+        "id": "prompt-context-probe",
+        "name": plugin_path,
+        "provides": {},
+        "config": {},
+    })];
+    let config = ServerConfig {
+        unix_path: Some(home.join("server.sock")),
+        database_path: Some(home.join("sessions.sqlite")),
+        session_typescript: Some(part),
+        ..Default::default()
+    };
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::mock_hosts(&mut builder);
+    defaults::install_with_prompt_capability(
+        &mut builder,
+        dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+    );
+    builder.session_value(Arc::new(
+        dim_agent_capabilities::permission::PermissionRules::empty(),
+    ));
+    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
+    let server = serve(builder, config).await.unwrap();
+    let agent = server.agent().unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    loaded(&server, "PromptContextBranchProbe", 1).await;
+
+    let session = agent.get_session(&id).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            for event in branch_events(&session, "main", ..).await.unwrap() {
+                if let EventKind::Extension(ext) = &event.kind
+                    && ext.key() == "prompt-context-probe/report"
+                {
+                    return ext.data().clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("PromptContextProbe wrote its report");
+
+    assert_eq!(
+        report,
+        json!({
+            "adopt": "adopted",
+            "versionAfterAdopt": 2,
+            "reloadAgain": "adopted",
+            "stale": "superseded",
+            "routedWithdraw": "adopted",
+            "versionAfterWithdraw": 3,
+            "duplicateCode": "invalid_input",
+            "unknownReloadCode": "source_failed",
+            "usageCode": "model",
+            "routedUsageCode": "owner",
+            "routedUsageOwnerCode": "model",
+        })
+    );
+    let snap = session
+        .line("main")
+        .unwrap()
+        .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+        .unwrap();
+    let main_scope = dim_agent_types::PromptScope::Branch {
+        timeline: "main".into(),
+    };
+    assert_eq!(
+        snap.entries
+            .get(&("ts/reloadable".into(), main_scope.clone()))
+            .map(|entry| entry.body.as_str()),
+        Some("reloaded v2")
+    );
+    assert!(!snap.entries.contains_key(&("ts/probe".into(), main_scope)));
+
+    session.close().await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&plugin_dir);
+}

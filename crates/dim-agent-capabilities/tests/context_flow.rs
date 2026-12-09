@@ -1,5 +1,6 @@
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
+    agent_loop::AgentLoop,
     defaults,
     history::{
         HistoryEntry, HistoryRenderer, project_context_history, project_history, summary_message,
@@ -249,7 +250,7 @@ fn builder_with_prepare(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(history))
         .session_value(Arc::new(PrepareContextHost(prepare)))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(context)))))
@@ -1034,22 +1035,22 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    dim_agent_capabilities::prompt::configure_loaded(
-        session
-            .line("main")
-            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-            .unwrap(),
-        Some(ModelSelection {
-            provider_id: "test".into(),
-            model_id: "test".into(),
-            capability_snapshot: None,
-            config: None,
-            metadata: None,
-        }),
-        vec![],
-    )
-    .await
-    .unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(ModelSelection {
+                provider_id: "test".into(),
+                model_id: "test".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     session
         .submit("first".into(), InputMode::Queue, "main")
         .await
@@ -1061,7 +1062,7 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
             line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
         })
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .unwrap();
     assert_eq!(usage.baseline_source, BaselineSource::FullEstimate);
@@ -1098,7 +1099,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
         session.idle("main").await.unwrap();
         session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         store.property_queries.lock().unwrap().clear();
@@ -1110,7 +1111,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
         session.idle("main").await.unwrap();
         session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         assert_eq!(
@@ -1182,7 +1183,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
         );
         let usage = session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         let history = HistoryRenderer::default()
@@ -1222,7 +1223,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
         let session = agent.restore_session(id, Default::default()).await.unwrap();
         let usage = session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         assert_eq!(usage.context_window, 8192.);
@@ -1710,9 +1711,9 @@ async fn restoring_each_preparation_handoff_settles_without_replaying_work() {
         assert_eq!(
             session
                 .line("main")
-                .map(|owner| owner.get::<LoopSnapshot>())
+                .and_then(|owner| owner.service::<AgentLoop>())
                 .unwrap()
-                .unwrap()
+                .state()
                 .turn_id,
             None
         );
@@ -2076,7 +2077,7 @@ async fn a_compaction_completed_after_a_stop_is_committed_not_discarded() {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(context.clone())))))

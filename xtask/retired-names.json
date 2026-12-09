@@ -41,6 +41,39 @@
       "old": "session_line_face",
       "new": "SessionScope::lineCall",
       "note": "a line's face is reached by name"
-    }
+    },
+    {
+      "old": "Wait::wait_for",
+      "new": "Wait::wait",
+      "note": "a line's wait is cancelled by dropping the call"
+    },
+    { "old": "waitFor", "new": "wait" },
+    { "old": "WaitRequest2", "new": "WaitCallRequest" },
+    { "old": "Wait::subscription", "new": "wait::subscribe" },
+    { "old": "HostPlatform::start_shell", "new": "hostPlatform.shell" },
+    { "old": "ToolHost::0", "new": "ToolHost::new" },
+    { "old": "promptHost", "new": "promptSources" },
+    { "old": "PromptRegistry", "new": "PromptSources" },
+    { "old": "promptRegistry", "new": "promptSources" },
+    { "old": "InitialPromptConfiguration", "new": "PromptSources::initial" },
+    { "old": "initialPromptConfiguration", "new": "promptSources.initial" },
+    { "old": "PromptRegistry::names", "new": "PromptSources::initial" },
+    { "old": "PromptSourcesBranch::language", "new": "SessionLanguage" },
+    { "old": "SessionLanguage::gate", "new": "SessionLanguage::get" },
+    { "old": "SessionLanguage::replace", "new": "SessionLanguage::set" },
+    { "old": "Session::configure", "new": "prompt.configure" },
+    { "old": "Branch::configure", "new": "prompt.configure" },
+    {
+      "old": "ConfigureControl",
+      "new": "prompt.configure",
+      "note": "the owner's configure operation is the face, not a trait"
+    },
+    { "old": "configureControl", "new": "prompt" },
+    { "old": "PromptAdoption", "new": "PromptConfigure" },
+    { "old": "adoptSources", "new": "configure" },
+    { "old": "adopt_sources", "new": "configure" },
+    { "old": "configure_loaded", "new": "prompt.configure" },
+    { "old": "usageNow", "new": "usage" },
+    { "old": "usage_now", "new": "usage" }
   ]
 }

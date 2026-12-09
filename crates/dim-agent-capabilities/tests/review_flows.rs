@@ -1,13 +1,13 @@
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
-    adapters::DefaultPrepareModelPlugin, defaults, host::*, tool_registry::definition,
+    adapters::DefaultPrepareModelPlugin, approval::DecideRequest, defaults, host::*,
+    tool_registry::definition,
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::*;
 use dim_agent_types::*;
-use rutis::host::CtxHost;
-use rutis::{Ctx, Plugin};
+use rutis::Ctx;
 use std::{
     sync::{
         Arc,
@@ -30,7 +30,7 @@ fn builder(model: Arc<dyn ModelDriver>, tools: Arc<dyn ToolDriver>) -> AgentBuil
     )));
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(tools)))
+        .session_value(Arc::new(ToolHost::new(tools)))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -177,35 +177,31 @@ async fn one_tool_panic_does_not_abandon_other_native_cleanup_or_reorder_actual_
     let _ = agent.close().await;
 }
 
-struct EmptyLoop(tokio::sync::watch::Sender<LoopSnapshot>);
-impl LoopState for EmptyLoop {
-    fn state(&self) -> LoopSnapshot {
-        LoopSnapshot::default()
-    }
-    fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
-        self.0.subscribe()
-    }
+struct ExtensionControls {
+    live: Arc<AtomicUsize>,
+    branch: rutis::host::InstanceId,
 }
-struct ExtensionControls(Arc<AtomicUsize>, rutis::host::Key<dyn LoopState>);
-impl Plugin for ExtensionControls {
-    type Deps = ();
+impl rutis::host::DynPlugin for ExtensionControls {
     fn name(&self) -> &str {
         "review.extension-controls"
     }
-    async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        let live = self.0.clone();
-        ctx.effect(|| async move {
-            live.fetch_sub(1, Ordering::SeqCst);
-            Ok(())
-        })?;
-        ctx.provide_at(
-            self.1.clone(),
-            Arc::new(EmptyLoop(
-                tokio::sync::watch::channel(LoopSnapshot::default()).0,
-            )) as Arc<dyn LoopState>,
-        )?;
-        Ok(())
+    fn injects(&self) -> Vec<rutis::host::TypeKey> {
+        Vec::new()
+    }
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+    ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+        Box::pin(async move {
+            self.live.fetch_add(1, Ordering::SeqCst);
+            let live = self.live.clone();
+            ctx.effect(|| async move {
+                live.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            })?;
+            crate::support::provide_idle_loop_face(ctx, self.branch)?;
+            Ok(rutis::host::Effect::Done)
+        })
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -234,12 +230,15 @@ async fn a_branch_failing_after_its_root_is_built_rolls_it_back_before_releasing
                 dim_agent_capabilities::prompt_guide::PromptGuidePlugin::new(names)?,
             ))
         }))
-        .require_feature(
-            Feature::new("review.extension-controls")
-                .branch("review.extension-controls", move |names| {
-                    Ok(Box::new(ExtensionControls(resources.clone(), names.key()?)))
-                }),
-        );
+        .require_feature(Feature::new("review.extension-controls").branch(
+            "review.extension-controls",
+            move |names| {
+                Ok(Box::new(ExtensionControls {
+                    live: resources.clone(),
+                    branch: names.instance(BRANCH_GROUP)?,
+                }))
+            },
+        ));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
@@ -484,7 +483,9 @@ async fn both_calls_of_one_batch_ask_before_either_is_answered() {
     soon(async {
         loop {
             let mut pending = Vec::new();
-            approval.replay(|request, _| pending.push(request.call.name.clone()));
+            for request in approval.pending() {
+                pending.push(request.call.name.clone())
+            }
             if pending.len() == 2 {
                 return pending;
             }
@@ -495,9 +496,14 @@ async fn both_calls_of_one_batch_ask_before_either_is_answered() {
     assert!(tools.started().is_empty(), "nothing runs before an answer");
     for _ in 0..2 {
         let mut pending = Vec::new();
-        approval.replay(|request, _| pending.push(request.approval_id.clone()));
+        for request in approval.pending() {
+            pending.push(request.approval_id.clone())
+        }
         for id in pending {
-            approval.respond(&id, ApprovalDecision::Deny).await.unwrap();
+            approval
+                .decide(DecideRequest::new(id.to_owned(), ApprovalDecision::Deny))
+                .await
+                .unwrap();
         }
     }
     soon(session.idle("main")).await.unwrap();
@@ -537,7 +543,9 @@ async fn an_approved_concurrent_call_runs_while_its_sibling_still_waits() {
     let second = soon(async {
         loop {
             let mut pending = Vec::new();
-            approval.replay(|request, _| pending.push(request.clone()));
+            for request in approval.pending() {
+                pending.push(request.clone())
+            }
             pending.sort_by(|left, right| left.call.name.cmp(&right.call.name));
             if pending.len() == 2 {
                 return pending[1].approval_id.clone();
@@ -547,7 +555,10 @@ async fn an_approved_concurrent_call_runs_while_its_sibling_still_waits() {
     })
     .await;
     approval
-        .respond(&second, ApprovalDecision::Allow)
+        .decide(DecideRequest::new(
+            second.to_owned(),
+            ApprovalDecision::Allow,
+        ))
         .await
         .unwrap();
     soon(async {
@@ -560,7 +571,9 @@ async fn an_approved_concurrent_call_runs_while_its_sibling_still_waits() {
     })
     .await;
     let mut pending = Vec::new();
-    approval.replay(|request, _| pending.push(request.call.name.clone()));
+    for request in approval.pending() {
+        pending.push(request.call.name.clone())
+    }
     assert_eq!(
         pending,
         ["ask0"],
@@ -568,12 +581,14 @@ async fn an_approved_concurrent_call_runs_while_its_sibling_still_waits() {
     );
     let first = soon(async {
         let mut pending = Vec::new();
-        approval.replay(|request, _| pending.push(request.approval_id.clone()));
+        for request in approval.pending() {
+            pending.push(request.approval_id.clone())
+        }
         pending.remove(0)
     })
     .await;
     approval
-        .respond(&first, ApprovalDecision::Deny)
+        .decide(DecideRequest::new(first.to_owned(), ApprovalDecision::Deny))
         .await
         .unwrap();
     soon(session.idle("main")).await.unwrap();
@@ -683,11 +698,11 @@ async fn a_denied_step_settles_first_without_starting_the_steps_after_it() {
     let denied = soon(async {
         loop {
             let mut asked = None;
-            approval.replay(|request, _| {
+            for request in approval.pending() {
                 if request.call.name == "x2" {
                     asked = Some(request.approval_id.clone());
                 }
-            });
+            }
             if let Some(id) = asked {
                 return id;
             }
@@ -696,7 +711,10 @@ async fn a_denied_step_settles_first_without_starting_the_steps_after_it() {
     })
     .await;
     approval
-        .respond(&denied, ApprovalDecision::Deny)
+        .decide(DecideRequest::new(
+            denied.to_owned(),
+            ApprovalDecision::Deny,
+        ))
         .await
         .unwrap();
     soon(session.idle("main")).await.unwrap();

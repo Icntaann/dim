@@ -1,9 +1,12 @@
-use dim_agent_capabilities::host::ModelProtocol;
+use dim_agent_capabilities::host::{ModelProtocol, cancelled_on};
+use dim_app_server::account::{
+    AccountError, AccountFuture, AccountOperations, AvailabilityReply, CatalogReply,
+    CredentialReply, CredentialRequest, DimAccount, RejectedRequest, TitleReply, TitleRequest,
+};
 use dim_app_server::managed_provider::{
     AccountSnapshot, AccountView, CredentialLease, LeaseOwner, ManagedCatalog, ManagedError,
     ManagedFuture, ManagedProvider, ManagedProviderBinding, ManagedProviders,
-    ManagedProvidersPlugin, ManagedSearch, ManagedSearchError, ProviderDescriptor, WebSearchHit,
-    WebSearchRequest, WebSearchResponse,
+    ManagedProvidersPlugin, ProviderDescriptor, WebSearchHit, WebSearchRequest, WebSearchResponse,
     management::{
         BrowserLogin, BrowserLoginBegin, DeviceLogin, LoginBegin, LoginState,
         ManagedBrowserLoginComplete, ManagedLoginAttempt, Usage,
@@ -287,6 +290,85 @@ impl ManagedProvider for Provider {
         Box::pin(async {})
     }
 }
+impl AccountOperations for Provider {
+    fn availability(&self, _cancel: CancellationToken) -> AccountFuture<'_, AvailabilityReply> {
+        let available = self.subscribe_account().borrow().unwrap_or(true);
+        Box::pin(async move { Ok(AvailabilityReply { available }) })
+    }
+
+    fn subscribe(&self, cancel: CancellationToken) -> AccountFuture<'_, AvailabilityReply> {
+        let mut account = self.subscribe_account();
+        account.borrow_and_update();
+        Box::pin(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => Err(AccountError::cancelled("cancelled")),
+                changed = account.changed() => {
+                    if changed.is_err() {
+                        Err(AccountError::reloading("closed"))
+                    } else {
+                        Ok(AvailabilityReply {
+                            available: account.borrow_and_update().unwrap_or(false),
+                        })
+                    }
+                }
+            }
+        })
+    }
+
+    fn catalog(&self, _cancel: CancellationToken) -> AccountFuture<'_, CatalogReply> {
+        Box::pin(async { Err(AccountError::unavailable("no catalog")) })
+    }
+
+    fn credential(
+        &self,
+        _request: CredentialRequest,
+        _cancel: CancellationToken,
+    ) -> AccountFuture<'_, CredentialReply> {
+        Box::pin(async { Err(AccountError::unavailable("no credential")) })
+    }
+
+    fn rejected(
+        &self,
+        _request: RejectedRequest,
+        _cancel: CancellationToken,
+    ) -> AccountFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn search(
+        &self,
+        request: WebSearchRequest,
+        cancel: CancellationToken,
+    ) -> AccountFuture<'_, WebSearchResponse> {
+        let fixture = self.0.clone();
+        Box::pin(async move {
+            if fixture.quiesced.load(Ordering::SeqCst) {
+                return Err(AccountError::reloading("closed"));
+            }
+            if cancel.is_cancelled() {
+                return Err(AccountError::cancelled("cancelled"));
+            }
+            let provider = Provider(fixture.clone());
+            if *provider.subscribe_account().borrow() == Some(false) {
+                return Err(AccountError::unavailable("signed out"));
+            }
+            let result = provider.web_search(request, cancel.clone()).await;
+            if cancel.is_cancelled() {
+                return Err(AccountError::cancelled("cancelled"));
+            }
+            result.map_err(AccountError::from_search)
+        })
+    }
+
+    fn title(
+        &self,
+        _request: TitleRequest,
+        _cancel: CancellationToken,
+    ) -> AccountFuture<'_, TitleReply> {
+        Box::pin(async { Err(AccountError::unavailable("no title")) })
+    }
+}
+
 struct FixturePlugin(Arc<Fixture>);
 impl Plugin for FixturePlugin {
     type Deps = ();
@@ -294,7 +376,9 @@ impl Plugin for FixturePlugin {
         "managed-fixture"
     }
     async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
-        ctx.provide_as::<dyn ManagedProvider>(Arc::new(Provider(self.0.clone())))?;
+        let provider = Arc::new(Provider(self.0.clone()));
+        ctx.provide_as::<dyn ManagedProvider>(provider.clone())?;
+        ctx.provide(DimAccount::new(provider))?;
         Ok(())
     }
 }
@@ -767,25 +851,42 @@ async fn malformed_leases_are_refused_at_the_host_and_released() {
     root.shutdown().await.unwrap();
 }
 
-async fn face_call(
+fn never_callback() -> RpcValue {
+    RpcValue::callback(|_| {
+        Ok(RpcValue::cancellable_future(async {
+            std::future::pending::<()>().await;
+            Ok(RpcValue::Undefined)
+        }))
+    })
+}
+
+fn cancelled_callback() -> RpcValue {
+    RpcValue::callback(|_| Ok(RpcValue::Undefined))
+}
+
+async fn dim_account_search(
     dispatch: &Arc<dyn HostDispatch>,
-    method: &str,
     request: Json,
+    cancelled: RpcValue,
 ) -> Result<Json, BridgeError> {
-    let reply = dispatch.invoke(method, RpcValue::List(vec![request.into()]))?;
+    let reply = dispatch.invoke("search", RpcValue::List(vec![request.into(), cancelled]))?;
     settle(reply).await?.json()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_managed_search_face_answers_with_the_owner_hits() {
+async fn the_dim_account_face_answers_with_the_owner_hits() {
     let (root, fixture, _owner, _binding) = setup().await;
     let face = root
-        .get_at::<dyn HostDispatch>(&host_key("managedSearch"))
-        .expect("the managedSearch data face is provided");
+        .get_at::<dyn HostDispatch>(&host_key("dimAccount"))
+        .expect("the dimAccount data face is provided");
 
-    let reply = face_call(&face, "search", json!({"query": "dim agent", "count": 3}))
-        .await
-        .unwrap();
+    let reply = dim_account_search(
+        &face,
+        json!({"query": "dim agent", "count": 3}),
+        never_callback(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         reply,
         json!({"results": [{
@@ -803,7 +904,7 @@ async fn the_managed_search_face_answers_with_the_owner_hits() {
         }]
     );
     use futures_util::FutureExt;
-    let native = root.get::<ManagedSearch>().unwrap();
+    let native = root.get::<DimAccount>().unwrap();
     let parent = CancellationToken::new();
     let typed = native
         .search(
@@ -811,94 +912,152 @@ async fn the_managed_search_face_answers_with_the_owner_hits() {
                 query: "dim agent".into(),
                 count: 3,
             },
-            &parent,
+            cancelled_on(&parent),
         )
         .now_or_never()
         .expect("a ready native operation needs no bridge task")
         .unwrap();
     assert_eq!(serde_json::to_value(typed).unwrap(), reply);
     assert!(!parent.is_cancelled());
-    assert_eq!(
+    assert!(matches!(
         native
             .search(
                 WebSearchRequest {
                     query: "fail".into(),
-                    count: 1
+                    count: 1,
                 },
-                &parent
+                cancelled_on(&parent),
             )
             .await
             .unwrap_err(),
-        ManagedSearchError::SearchFailed
-    );
-    let failure = face_call(&face, "search", json!({"query":"fail","count":1}))
-        .await
-        .unwrap_err();
+        AccountError::SearchFailed { .. }
+    ));
+    let failure = dim_account_search(
+        &face,
+        json!({"query": "fail", "count": 1}),
+        never_callback(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(failure.code(), Some("search_failed"));
-    assert_eq!(
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    assert!(matches!(
         native
             .search(
                 WebSearchRequest {
                     query: "x".into(),
-                    count: 1
+                    count: 1,
                 },
-                &{
-                    let c = CancellationToken::new();
-                    c.cancel();
-                    c
-                }
+                cancelled_on(&pre_cancelled),
             )
             .await
             .unwrap_err(),
-        ManagedSearchError::Unavailable
-    );
+        AccountError::Cancelled { .. }
+    ));
+    let wire_cancelled = dim_account_search(
+        &face,
+        json!({"query": "x", "count": 1}),
+        cancelled_callback(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(wire_cancelled.code(), Some("cancelled"));
     for request in [
-        json!({"query":"x"}),
-        json!({"query":"x","count":1,"extra":true}),
+        json!({"query": "x"}),
+        json!({"query": "x", "count": 1, "extra": true}),
     ] {
-        assert!(face_call(&face, "search", request).await.is_err());
+        let error = dim_account_search(&face, request, never_callback())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Some("bad-argument"));
     }
-    let unknown = face_call(&face, "providers", json!({})).await.unwrap_err();
-    assert!(
-        unknown.to_string().contains("unknown managedSearch method"),
-        "{unknown}"
-    );
+    let missing_callback = face
+        .invoke(
+            "search",
+            RpcValue::List(vec![json!({"query": "x", "count": 1}).into()]),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        missing_callback.code(),
+        Some("bad-argument" | "bad-value")
+    ));
+    let unknown = face
+        .invoke("providers", RpcValue::List(vec![json!({}).into()]))
+        .unwrap_err();
+    assert!(unknown.to_string().contains("providers"), "{unknown}");
     root.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_managed_search_face_reports_an_unbound_provider() {
-    let root = Ctx::root().unwrap();
-    let view = root.plugin(ManagedProvidersPlugin::new(None));
-    active(&view).await;
+async fn the_dim_account_face_reports_an_unavailable_owner() {
+    let (root, fixture, _owner, _binding) = setup().await;
+    fixture
+        .watch
+        .lock()
+        .unwrap()
+        .get_or_insert_with(|| watch::channel(Some(false)).0)
+        .send_replace(Some(false));
     let face = root
-        .get_at::<dyn HostDispatch>(&host_key("managedSearch"))
-        .expect("the managedSearch data face is provided");
-    let error = face_call(&face, "search", json!({"query": "x", "count": 1}))
+        .get_at::<dyn HostDispatch>(&host_key("dimAccount"))
+        .expect("the dimAccount data face is provided");
+    let error = dim_account_search(&face, json!({"query": "x", "count": 1}), never_callback())
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some("unavailable"), "{error}");
+    let native = root.get::<DimAccount>().unwrap();
+    let native_error = native
+        .search(
+            WebSearchRequest {
+                query: "x".into(),
+                count: 1,
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(native_error, AccountError::Unavailable { .. }));
     root.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_or_abandoned_search_settles_provider_work() {
+async fn cancelled_or_abandoned_dim_account_search_settles_provider_work() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let (root, fixture, _, _) = setup().await;
-        let native = root.get::<ManagedSearch>().unwrap();
+        let native = root.get::<DimAccount>().unwrap();
         let face = root
-            .get_at::<dyn HostDispatch>(&host_key("managedSearch"))
+            .get_at::<dyn HostDispatch>(&host_key("dimAccount"))
             .unwrap();
-        for mode in ["native_drop", "wire_drop", "native_cancel"] {
+        for mode in ["native_drop", "wire_drop", "native_cancel", "wire_cancel"] {
             let parent = CancellationToken::new();
+            let wire_cancel = Arc::new(tokio::sync::Notify::new());
             let task = {
                 let native = native.clone();
                 let face = face.clone();
                 let parent = parent.clone();
+                let wire_cancel = wire_cancel.clone();
                 tokio::spawn(async move {
                     if mode == "wire_drop" {
-                        let _ =
-                            face_call(&face, "search", json!({"query":"pending","count":1})).await;
+                        let _ = dim_account_search(
+                            &face,
+                            json!({"query": "pending", "count": 1}),
+                            never_callback(),
+                        )
+                        .await;
+                    } else if mode == "wire_cancel" {
+                        let notify = wire_cancel.clone();
+                        let cb = RpcValue::callback(move |_| {
+                            let notify = notify.clone();
+                            Ok(RpcValue::cancellable_future(async move {
+                                notify.notified().await;
+                                Ok(RpcValue::Undefined)
+                            }))
+                        });
+                        let err =
+                            dim_account_search(&face, json!({"query": "pending", "count": 1}), cb)
+                                .await
+                                .unwrap_err();
+                        assert_eq!(err.code(), Some("cancelled"));
                     } else {
                         let result = native
                             .search(
@@ -906,16 +1065,22 @@ async fn cancelled_or_abandoned_search_settles_provider_work() {
                                     query: "pending".into(),
                                     count: 1,
                                 },
-                                &parent,
+                                cancelled_on(&parent),
                             )
                             .await;
-                        assert_eq!(result.unwrap_err(), ManagedSearchError::SearchFailed);
+                        assert!(matches!(
+                            result.unwrap_err(),
+                            AccountError::Cancelled { .. }
+                        ));
                     }
                 })
             };
             fixture.search_entered.notified().await;
             if mode == "native_cancel" {
                 parent.cancel();
+                task.await.unwrap();
+            } else if mode == "wire_cancel" {
+                wire_cancel.notify_one();
                 task.await.unwrap();
             } else {
                 task.abort();
@@ -926,19 +1091,19 @@ async fn cancelled_or_abandoned_search_settles_provider_work() {
         }
         let parent = CancellationToken::new();
         root.shutdown().await.unwrap();
-        assert_eq!(
+        assert!(matches!(
             native
                 .search(
                     WebSearchRequest {
                         query: "closed".into(),
-                        count: 1
+                        count: 1,
                     },
-                    &parent
+                    cancelled_on(&parent),
                 )
                 .await
                 .unwrap_err(),
-            ManagedSearchError::Unavailable
-        );
+            AccountError::Reloading { .. }
+        ));
     })
     .await
     .unwrap();

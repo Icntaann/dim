@@ -43,6 +43,13 @@ export type AttentionPage = {
   nextCursor?: AttentionCursor
 }
 
+export type BranchSummary = {
+  defaultBranchId: string
+  branchCount: number
+  openBranchCount: number
+  hasBranches: boolean
+}
+
 /** `session.summaries`: SessionInfo flattened with the summary fields. */
 export type SessionSummary = SessionTitle & Partial<SessionAttention> & {
   sessionId: string
@@ -61,6 +68,7 @@ export type SessionSummary = SessionTitle & Partial<SessionAttention> & {
   closed?: boolean
   /** The canonical source workspace of the managed worktree this Session was created in; absent outside one. */
   sourceCwd?: string
+  branches?: BranchSummary
 }
 
 export type CreateResult = { sessionId: string; model: ModelId; sequence: number }

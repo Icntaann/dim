@@ -1426,6 +1426,32 @@ pub struct AttentionNotice {
     pub attention: SessionAttention,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchSummary {
+    pub default_branch_id: String,
+    pub branch_count: u64,
+    pub open_branch_count: u64,
+    pub has_branches: bool,
+}
+
+impl BranchSummary {
+    pub(crate) fn from_directory(directory: &dim_agent_runtime::BranchDirectory) -> Self {
+        let branch_count = directory.lines.len() as u64;
+        let open_branch_count = directory
+            .lines
+            .iter()
+            .filter(|entry| entry.state == dim_agent_runtime::BranchDirectoryState::Open)
+            .count() as u64;
+        Self {
+            default_branch_id: directory.default.clone(),
+            branch_count,
+            open_branch_count,
+            has_branches: branch_count > 1,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
@@ -1439,6 +1465,8 @@ pub struct SessionSummary {
     pub closed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branches: Option<BranchSummary>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

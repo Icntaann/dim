@@ -39,7 +39,15 @@ async fn echo_tools_and_observable_state_follow_the_public_flow() {
                 ..
             })
         ));
-        assert_eq!(session.line("main").map(|owner| owner.get::<LoopSnapshot>()).unwrap().unwrap().phase, LoopPhase::Idle);
+        assert_eq!(
+            session
+                .line("main")
+                .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
+                .unwrap()
+                .state()
+                .phase,
+            LoopPhase::Idle
+        );
         session.submit("tool:echo {\"text\":\"tool-result\"}".into(), InputMode::Queue, "main").await.unwrap();
         session.idle("main").await.unwrap();
         let events = chain_events(&session, "main", ..).await.unwrap();
@@ -164,9 +172,9 @@ async fn branch_tool_reuses_capabilities_without_replaying_ancestor_inputs() {
         assert_eq!(
             session
                 .line(&child.id)
-                .map(|owner| owner.get::<LoopSnapshot>())
+                .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
                 .unwrap()
-                .unwrap()
+                .state()
                 .phase,
             LoopPhase::Idle
         );
@@ -225,7 +233,7 @@ async fn the_prompt_projection_covers_the_facts_a_restored_branch_published() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    let model = |model_id: &str| ConfigureUpdate {
+    let model = |model_id: &str| dim_agent_capabilities::prompt::PromptConfigure {
         model: Some(ModelSelection {
             provider_id: "test".into(),
             model_id: model_id.into(),
@@ -235,7 +243,13 @@ async fn the_prompt_projection_covers_the_facts_a_restored_branch_published() {
         }),
         ..Default::default()
     };
-    session.configure(model("first"), "main").await.unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(model("first"))
+        .await
+        .unwrap();
     let projection = |session: &Session| {
         session
             .line("main")
@@ -259,7 +273,13 @@ async fn the_prompt_projection_covers_the_facts_a_restored_branch_published() {
         loaded,
         "the projection at load reads every fact the branch published"
     );
-    restored.configure(model("second"), "main").await.unwrap();
+    restored
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(model("second"))
+        .await
+        .unwrap();
     assert_eq!(
         projection(&restored)
             .configuration

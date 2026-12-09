@@ -171,10 +171,30 @@ pub struct Creation<T: CreationOutcome> {
 }
 
 impl<T: CreationOutcome> Creation<T> {
+    pub fn value(&self) -> &T {
+        &self
+            .pending
+            .as_ref()
+            .expect("a creation has one result")
+            .value
+    }
+
     pub fn adopt(mut self) -> (CreatedWorktree, T) {
         let mut pending = self.pending.take().expect("a creation is adopted once");
         pending.guard.disarm();
         (pending.worktree, pending.value)
+    }
+
+    pub async fn discard(mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        pending.value.discard().await;
+        if let Some(rollback) = pending.guard.rollback()
+            && let Err(join) = rollback.await
+        {
+            tracing::warn!(%join, "the unadopted worktree rollback task failed");
+        }
     }
 }
 
@@ -2164,6 +2184,8 @@ pub struct ManagedWorktreesPlugin {
     sessions: Key<SessionStore>,
     methods: Key<ManagementMethods>,
     root: PathBuf,
+    #[cfg(feature = "testing")]
+    probe: Option<Arc<crate::AssemblyProbe>>,
 }
 
 impl ManagedWorktreesPlugin {
@@ -2172,7 +2194,15 @@ impl ManagedWorktreesPlugin {
             sessions: names.key()?,
             methods: names.key()?,
             root: home.join("worktrees"),
+            #[cfg(feature = "testing")]
+            probe: None,
         })
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn with_probe(mut self, probe: Option<Arc<crate::AssemblyProbe>>) -> Self {
+        self.probe = probe;
+        self
     }
 }
 
@@ -2188,6 +2218,10 @@ impl DynPlugin for ManagedWorktreesPlugin {
             let sessions = ctx.require_at(&self.sessions)?;
             let methods = ctx.require_at(&self.methods)?;
             let managed = Arc::new(ManagedWorktrees::new(self.root.clone(), sessions));
+            #[cfg(feature = "testing")]
+            if let Some(probe) = &self.probe {
+                probe.hold_provider().await;
+            }
             ctx.provide_as::<ManagedWorktrees>(managed.clone())?;
             ctx.provide_at(
                 host_key("managedWorktrees"),

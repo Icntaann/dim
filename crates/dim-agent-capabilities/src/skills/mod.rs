@@ -1,16 +1,16 @@
 mod catalog;
 pub(crate) mod content;
 mod discovery;
-mod face;
-pub use face::SkillsCatalog as SkillsCatalogBinding;
 mod install;
+mod management;
 mod session;
 
 pub use catalog::{
-    CatalogChanged, MemorySkillSettings, SkillsCatalog, SkillsCatalogPlugin, catalog_changes,
-    owner_key,
+    CatalogChanged, MemorySkillSettings, PluginRoot, SkillRoot, SkillsCatalog, SkillsCatalogPlugin,
+    catalog_changes,
 };
 pub use install::selection_path;
+pub use management::{SkillsManagement, management_key};
 pub use session::{SkillsBranch, SkillsBranchPlugin, SkillsPlugin};
 
 use crate::skill_settings::SkillInstallation;
@@ -23,24 +23,19 @@ use std::{
 };
 
 const PARTS: [&str; 2] = ["Skills", "SkillsBranch"];
+const CONFIG_KEY: &str = "dim/skills/config";
+
+pub(crate) fn config_key(session: rutis::host::InstanceId) -> rutis::host::Key<SkillsConfig> {
+    rutis::host::Key::named(CONFIG_KEY).instance(session)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct SkillsConfig {
-    pub instructions: Option<Arc<str>>,
+    instructions: Option<Arc<str>>,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SkillsConfigReply {
-    pub instructions: Option<String>,
-}
-
-#[rutis::service]
 impl SkillsConfig {
-    pub fn get(&self) -> SkillsConfigReply {
-        SkillsConfigReply {
-            instructions: self.instructions.as_deref().map(str::to_owned),
-        }
+    pub fn new(instructions: Option<Arc<str>>) -> Self {
+        Self { instructions }
     }
 }
 
@@ -50,11 +45,7 @@ pub fn install(builder: &mut AgentBuilder) {
 
 pub fn install_with_config(builder: &mut AgentBuilder, config: SkillsConfig) {
     crate::register_names(builder);
-    builder.catalog_mut().register_shared_instance(
-        dim_agent_runtime::names::name_of::<SkillsConfig>(),
-        dim_agent_runtime::SESSION_GROUP,
-    );
-    builder.session_value(Arc::new(config));
+    builder.session_private_value(CONFIG_KEY, Arc::new(config));
     builder.session_extension_part::<dim_agent_runtime::SessionInstanceDefinition>(
         content::GROUP,
         "SkillContent",
@@ -272,6 +263,49 @@ impl SkillsError {
             Self::InstallConflict(_) => "skills_install_conflict",
             Self::InstallIo(_) => "skills_install_failed",
             Self::RemoveFailed(_) => "skills_remove_failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SkillsFaceError {
+    #[error("Skills catalog is closed")]
+    Closed,
+    #[error("{message}")]
+    SkillsUnavailable { message: String },
+    #[error("{message}")]
+    SkillsWriteFailed { message: String },
+    #[error("{message}")]
+    SkillsConflict { message: String },
+    #[error("{message}")]
+    SkillsSyncFailed { message: String },
+}
+
+impl SkillsFaceError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::SkillsUnavailable { .. } => "skills_unavailable",
+            Self::SkillsWriteFailed { .. } => "skills_write_failed",
+            Self::SkillsConflict { .. } => "skills_conflict",
+            Self::SkillsSyncFailed { .. } => "skills_sync_failed",
+        }
+    }
+}
+
+impl From<SkillsError> for SkillsFaceError {
+    fn from(error: SkillsError) -> Self {
+        let message = error.to_string();
+        match error {
+            SkillsError::Closed => Self::Closed,
+            SkillsError::SettingsConflict => Self::SkillsConflict { message },
+            SkillsError::SettingsWrite(_) => Self::SkillsWriteFailed { message },
+            SkillsError::SettingsSync(_) => Self::SkillsSyncFailed { message },
+            SkillsError::SettingsRead(_) | SkillsError::RootUnreadable { .. } => {
+                Self::SkillsUnavailable { message }
+            }
+            _ => Self::SkillsUnavailable { message },
         }
     }
 }

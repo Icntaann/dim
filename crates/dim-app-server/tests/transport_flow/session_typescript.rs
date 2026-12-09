@@ -79,7 +79,7 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
     let home = PathBuf::from("/tmp").join(format!("dim-aux-{}", uuid::Uuid::new_v4()));
     let mut parts = fixture();
     parts.rows = vec![json!({
-        "id":"auxiliary", "name":parts.anchor.parent().unwrap().join("fixtures/auxiliary-model.ts"),
+        "id":"provider-service", "name":parts.anchor.parent().unwrap().join("fixtures/provider-service.ts"),
         "provides":{},
         "config":{},
     })];
@@ -113,12 +113,19 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
     let sid = created["result"]["sessionId"].as_str().unwrap();
     let session = agent.get_session(sid).unwrap();
     let before = chain_events(&session, "main", ..).await.unwrap();
-    let request = json!({"model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title"}, "request":{
-        "system":"Write a title", "messages":[{"role":"user","content":"hello"}], "maxOutputTokens":32
-    }});
+    let request = json!({
+        "mode":"once",
+        "request":{
+            "providerId":"018ec73f-0000-7000-8000-000000000009",
+            "modelId":"title",
+            "system":"Write a title",
+            "messages":[{"role":"user","content":"hello"}],
+            "config":{"maxTokens":32}
+        }
+    });
     let reply = client
         .rpc(
-            "session.auxiliary.complete",
+            "session.provider.invoke",
             json!({"sessionId":sid,"request":request}),
         )
         .await;
@@ -135,29 +142,29 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
 
     for (request, code) in [
         (
-            json!({"model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title"},"request":{"messages":[]}}),
+            json!({"mode":"once","request":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title","messages":[]}}),
             "invalid_request",
         ),
         (
-            json!({"model":{"providerId":"missing","modelId":"title"},"request":{"messages":[{"role":"user","content":"hello"}]}}),
+            json!({"mode":"once","request":{"providerId":"missing","modelId":"title","messages":[{"role":"user","content":"hello"}]}}),
             "model_unavailable",
         ),
         (
-            json!({"model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title"},"request":{"messages":[{"role":"user","content":"hello"}],"maxOutputTokens":0}}),
+            json!({"mode":"once","request":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title","messages":[{"role":"user","content":"hello"}],"config":{"maxTokens":0}}}),
             "invalid_request",
         ),
         (
-            json!({"model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title"},"request":{"messages":[{"role":"user","content":"hello"}]},"unexpected":true}),
-            "invalid_request",
+            json!({"mode":"once","request":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title","messages":[{"role":"user","content":"hello"}]},"unexpected":true}),
+            "bad-argument",
         ),
         (
-            json!({"model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title","extra":1},"request":{"messages":[{"role":"user","content":"hello"}]}}),
-            "invalid_request",
+            json!({"mode":"once","request":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"title","extra":1,"messages":[{"role":"user","content":"hello"}]}}),
+            "bad-argument",
         ),
     ] {
         let reply = client
             .rpc(
-                "session.auxiliary.complete",
+                "session.provider.invoke",
                 json!({"sessionId":sid,"request":request}),
             )
             .await;
@@ -178,10 +185,14 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
     }), "auxiliary calls append no business facts: {after:?}");
     let pending = client
         .send(
-            "session.auxiliary.complete",
+            "session.provider.invoke",
             json!({"sessionId":sid,"cancellable":true,"request":{
-                "model":{"providerId":"018ec73f-0000-7000-8000-000000000009","modelId":"hang"},
-                "request":{"messages":[{"role":"user","content":"wait"}]}
+                "mode":"once",
+                "request":{
+                    "providerId":"018ec73f-0000-7000-8000-000000000009",
+                    "modelId":"hang",
+                    "messages":[{"role":"user","content":"wait"}]
+                }
             }}),
         )
         .await;
@@ -224,7 +235,7 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
     assert_ok(&created);
     let missing = client
         .rpc(
-            "session.auxiliary.complete",
+            "session.provider.invoke",
             json!({"sessionId":created["result"]["sessionId"],"request":request}),
         )
         .await;
@@ -3153,14 +3164,13 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
+    dim_agent_capabilities::prompt_sources::install_fixed(
+        &mut builder,
+        Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+        None,
+    );
     builder
         .session_value(binding.clone())
-        .session_data_value(Arc::new(dim_agent_capabilities::host::PromptHost(
-            Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
-        )))
-        .session_value(Arc::new(
-            dim_agent_capabilities::prompt::InitialPromptConfiguration::fixed(None),
-        ))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
@@ -3265,22 +3275,13 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         extract::{Path, State},
         routing::get,
     };
-    use dim_agent_capabilities::{
-        host::PromptHost, permission::PermissionRules, prompt::InitialPromptConfiguration,
-        prompt_registry::PromptRegistryPlugin,
-    };
+    use dim_agent_capabilities::{permission::PermissionRules, prompt_sources::PromptSources};
     use dim_agent_runtime::PromptSourceTarget;
     use dim_agent_types::PromptScope;
-    type Probe = (
-        InstanceId,
-        rutis::Ctx,
-        Arc<PromptHost>,
-        Arc<InitialPromptConfiguration>,
-    );
+    type Probe = (InstanceId, rutis::Ctx, Arc<PromptSources>);
     struct NativePromptProbe {
         instance: InstanceId,
-        host: rutis::host::Key<PromptHost>,
-        initial: rutis::host::Key<InitialPromptConfiguration>,
+        sources: rutis::host::Key<PromptSources>,
         sent: tokio::sync::mpsc::UnboundedSender<Probe>,
     }
     impl rutis::host::DynPlugin for NativePromptProbe {
@@ -3288,7 +3289,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
             "NativePromptProbe"
         }
         fn injects(&self) -> Vec<rutis::host::TypeKey> {
-            vec![self.host.erase(), self.initial.erase()]
+            vec![self.sources.erase()]
         }
         fn apply<'a>(
             &'a self,
@@ -3296,12 +3297,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
             Box::pin(async move {
                 self.sent
-                    .send((
-                        self.instance,
-                        ctx.clone(),
-                        ctx.require_at(&self.host)?,
-                        ctx.require_at(&self.initial)?,
-                    ))
+                    .send((self.instance, ctx.clone(), ctx.require_at(&self.sources)?))
                     .unwrap();
                 Ok(rutis::host::Effect::Done)
             })
@@ -3349,22 +3345,17 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
     );
     builder
         .session_value(Arc::new(PermissionRules::empty()))
-        .require_feature(
-            Feature::new("PromptRegistry").session("PromptRegistry", |names| {
-                Ok(Box::new(PromptRegistryPlugin::new(names)?))
-            }),
-        )
         .require_feature(Feature::new("NativePromptProbe").session(
             "NativePromptProbe",
             move |names| {
                 Ok(Box::new(NativePromptProbe {
                     instance: names.instance(SESSION_GROUP)?,
-                    host: names.key()?,
-                    initial: names.key()?,
+                    sources: names.key()?,
                     sent: sent.clone(),
                 }))
             },
         ));
+    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
     let server = serve(
         builder,
         ServerConfig {
@@ -3402,9 +3393,9 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
             .await,
     );
     let first = new_session(&mut client, json!([])).await;
-    let (instance, ctx, native, initial) = probes.recv().await.unwrap();
+    let (instance, ctx, native) = probes.recv().await.unwrap();
     let second = new_session(&mut client, json!([])).await;
-    let (second_instance, second_ctx, second_native, second_initial) = probes.recv().await.unwrap();
+    let (second_instance, second_ctx, second_native) = probes.recv().await.unwrap();
     for (ctx, instance) in [(&ctx, instance), (&second_ctx, second_instance)] {
         let source = session_copy(ctx, instance, "PromptSourceFixture").await;
         let mut state = source.watch();
@@ -3415,16 +3406,21 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         })
         .await;
     }
+    let named = |snapshot: &serde_json::Value| -> Vec<String> {
+        snapshot["result"]["initial"]["sources"]
+            .as_array()
+            .expect("the initial sources")
+            .iter()
+            .map(|target| target["source"].as_str().expect("a source name").to_owned())
+            .collect()
+    };
     let target = PromptSourceTarget {
         source: "fixture".into(),
         scope: PromptScope::Branch {
             timeline: "main".into(),
         },
     };
-    for (id, host, initial) in [
-        (&first, &native, &initial),
-        (&second, &second_native, &second_initial),
-    ] {
+    for (id, sources) in [(&first, &native), (&second, &second_native)] {
         let snapshot = when_served(
             &mut client,
             "session.promptfixture.snapshot",
@@ -3432,15 +3428,15 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         )
         .await;
         assert_eq!(
-            snapshot["result"]["names"],
-            json!(["dim/skills/instructions", "dim/skills/list", "fixture"])
+            named(&snapshot),
+            ["dim/skills/instructions", "dim/skills/list", "fixture"]
         );
         assert_eq!(
             serde_json::from_value::<Option<dim_agent_runtime::ConfigureUpdate>>(
                 snapshot["result"]["initial"].clone()
             )
             .unwrap(),
-            initial.get()
+            sources.initial()
         );
         let returned_capabilities =
             &snapshot["result"]["initial"]["model"]["capabilitySnapshot"]["capabilities"];
@@ -3455,8 +3451,11 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
                 .unwrap()
                 .contains(&json!(target))
         );
-        let direct = host
-            .load(target.clone(), CancellationToken::new())
+        let direct = sources
+            .load(
+                target.clone(),
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -3469,14 +3468,14 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         assert_eq!(wire["result"], json!(direct));
         assert_eq!(direct.body, *id);
     }
-    for action in ["duplicate", "missing"] {
+    for (action, expected_code) in [("duplicate", "duplicate"), ("missing", "unknown")] {
         let reply = client
             .rpc(
                 &format!("session.promptfixture.{action}"),
                 json!({"sessionId":first}),
             )
             .await;
-        assert_eq!(reply["result"]["code"], "failed", "{reply}");
+        assert_eq!(reply["result"]["code"], expected_code, "{reply}");
     }
     let held = |id: &str| PromptSourceTarget {
         source: "fixture".into(),
@@ -3495,11 +3494,12 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
     );
     let (action, id, release) = guard("the source loads", events.recv()).await.unwrap();
     assert_eq!((action.as_str(), id.as_str()), ("load", "abandoned"));
+    let snapshot = client
+        .rpc("session.promptfixture.snapshot", json!({"sessionId":first}))
+        .await;
     assert_eq!(
-        client
-            .rpc("session.promptfixture.snapshot", json!({"sessionId":first}))
-            .await["result"]["names"],
-        json!(["dim/skills/instructions", "dim/skills/list", "fixture"])
+        named(&snapshot),
+        ["dim/skills/instructions", "dim/skills/list", "fixture"]
     );
     assert!(
         events.try_recv().is_err(),
@@ -3508,6 +3508,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
     release.unwrap().send(()).unwrap();
     let (action, id, _) = guard("the source settles", events.recv()).await.unwrap();
     assert_eq!((action.as_str(), id.as_str()), ("settled", "abandoned"));
+
     for case in ["cancelled", "cancel-error"] {
         assert_ok(
             &client
@@ -3541,17 +3542,49 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
             .rpc("session.promptfixture.result", json!({"sessionId":first}))
             .await;
         if case == "cancelled" {
-            assert_eq!(settled["result"]["body"], first);
+            assert_eq!(settled["result"]["body"], first, "{settled}");
         } else {
             assert_eq!(
                 settled["result"]["error"],
-                json!({"code":"cancelled","message":"source cancelled"})
+                json!({"code":"cancelled","message":"source cancelled"}),
+                "{settled}"
             );
         }
     }
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.promptfixture.start",
+                json!({"sessionId":first,"target":held("fail-error")}),
+            )
+            .await,
+    );
+    let (action, id, release) = guard("a failing source loads", events.recv())
+        .await
+        .unwrap();
+    assert_eq!((action.as_str(), id.as_str()), ("load", "fail-error"));
+    release.unwrap().send(()).unwrap();
+    let settled = client
+        .rpc("session.promptfixture.result", json!({"sessionId":first}))
+        .await;
+    assert_eq!(
+        settled["result"]["error"],
+        json!({
+            "code": "failed",
+            "message": "source failed",
+            "causeCode": "rate_limit",
+            "causeData": { "retryAfter": 5 }
+        }),
+        "{settled}"
+    );
+    let native_for_load = native.clone();
     let pending = tokio::spawn(async move {
-        native
-            .load(held("withdrawn"), CancellationToken::new())
+        native_for_load
+            .load(
+                held("withdrawn"),
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+            )
             .await
     });
     let (action, id, release) = guard("the source loads", events.recv()).await.unwrap();
@@ -3564,15 +3597,15 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         .rpc("session.promptfixture.snapshot", json!({"sessionId":first}))
         .await;
     assert_eq!(
-        withdrawn["result"]["names"],
-        json!(["dim/skills/instructions", "dim/skills/list"])
+        named(&withdrawn),
+        ["dim/skills/instructions", "dim/skills/list"]
     );
     assert_eq!(
         serde_json::from_value::<Option<dim_agent_runtime::ConfigureUpdate>>(
             withdrawn["result"]["initial"].clone()
         )
         .unwrap(),
-        initial.get()
+        native.initial()
     );
     assert!(
         !withdrawn["result"]["initial"]["sources"]
@@ -3767,6 +3800,173 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
     );
     assert_eq!(remaining["result"]["settled"], false);
     drop((ctx, registry, other_registry, native, client));
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_wait_and_tool_host_faces_cross_the_bridge() {
+    use dim_agent_capabilities::wait::{self, Wait};
+
+    let home = std::env::temp_dir().join(format!(
+        "dm-wait-host-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let mut parts = fixture();
+    parts.rows = vec![json!({
+        "id": "wait-tool-host",
+        "name": parts.anchor.parent().unwrap().join("fixtures/wait-tool-host.ts"),
+        "provides": {},
+        "config": {},
+    })];
+    let (mut builder, _requests, release) = setup();
+    let (send, mut controls) = tokio::sync::mpsc::unbounded_channel();
+    builder.require_feature(ControlledGate::feature(send));
+    builder.require_feature(Feature::new("Wait").branch("WaitBranch", |names| {
+        Ok(Box::new(wait::WaitBranchPlugin::new(names)?))
+    }));
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(home.join("run/server.sock")),
+            database_path: Some(home.join("sessions.sqlite")),
+            session_typescript: Some(parts.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    plugin_active(&server, &parts.rows[0]).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let sid = new_session(&mut client, json!(["echo"])).await;
+    let (_session_instance, ctx, _, _) = controls.recv().await.unwrap();
+
+    let declarations = when_served(
+        &mut client,
+        "session.waitface.call",
+        json!({"sessionId": sid, "operation": "declarations"}),
+    )
+    .await;
+    assert_ok(&declarations);
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    let expected_decls = serde_json::to_value(SlowTools(release).definitions()).unwrap();
+    assert_eq!(declarations["result"]["direct"], expected_decls);
+    assert_eq!(declarations["result"]["routed"], expected_decls);
+
+    let ordering = client
+        .rpc(
+            "session.waitface.call",
+            json!({"sessionId": sid, "operation": "ordering", "toolName": "echo"}),
+        )
+        .await;
+    assert_ok(&ordering);
+    assert_eq!(ordering["result"]["direct"], json!("exclusive"));
+    assert_eq!(ordering["result"]["routed"], json!("exclusive"));
+
+    let resolved = client
+        .rpc(
+            "session.waitface.call",
+            json!({
+                "sessionId": sid,
+                "operation": "resolveWrite",
+                "toolName": "echo",
+                "input": {"text": "ok"},
+            }),
+        )
+        .await;
+    assert_ok(&resolved);
+    assert_eq!(resolved["result"]["name"], "echo");
+    assert_eq!(resolved["result"]["input"], json!({"text": "ok"}));
+
+    let executed = client
+        .rpc(
+            "session.waitface.call",
+            json!({
+                "sessionId": sid,
+                "operation": "execute",
+                "toolName": "echo",
+                "input": {"text": "bridge"},
+            }),
+        )
+        .await;
+    assert_ok(&executed);
+    assert_eq!(executed["result"]["content"], "bridge", "{executed}");
+
+    let short = client
+        .rpc(
+            "session.waitface.call",
+            json!({"sessionId": sid, "operation": "wait", "timeoutMs": 1}),
+        )
+        .await;
+    assert_ok(&short);
+    assert_eq!(short["result"]["reason"], "timeout", "{short}");
+
+    let wait_service = session
+        .line("main")
+        .and_then(|owner| owner.service::<Wait>())
+        .unwrap();
+    let mut subscribed = wait::subscribe(&wait_service);
+    let mut waiter_client = Client::new_version(&server, false, 3).await;
+    let first = waiter_client
+        .send(
+            "session.waitface.call",
+            json!({"sessionId": sid, "operation": "wait", "timeoutMs": 60000}),
+        )
+        .await;
+    guard("Node routed wait claims the slot", subscribed.subscribed()).await;
+
+    let duplicate = client
+        .rpc(
+            "session.waitface.call",
+            json!({"sessionId": sid, "operation": "wait", "timeoutMs": 1}),
+        )
+        .await;
+    assert_ok(&duplicate);
+    assert_eq!(duplicate["result"]["error"]["code"], "owner", "{duplicate}");
+    assert_eq!(
+        duplicate["result"]["error"]["data"]["owner"]["code"], "AlreadyWaiting",
+        "{duplicate}"
+    );
+
+    let id = session
+        .branch_diagnostics("main")
+        .unwrap()
+        .plugins
+        .iter()
+        .find(|part| part.name == "WaitBranch")
+        .unwrap()
+        .id;
+    guard("WaitBranch restarts", ctx.view(id).unwrap().restart())
+        .await
+        .unwrap();
+    let first_reply = waiter_client.response(first).await;
+    assert_ok(&first_reply);
+    assert_eq!(
+        first_reply["result"]["error"]["code"], "owner",
+        "{first_reply}"
+    );
+    assert_eq!(
+        first_reply["result"]["error"]["data"]["owner"]["code"], "Reloading",
+        "{first_reply}"
+    );
+    assert_eq!(
+        first_reply["result"]["error"]["data"]["owner"]["reloading"], true,
+        "{first_reply}"
+    );
+
+    let after = client
+        .rpc(
+            "session.waitface.call",
+            json!({"sessionId": sid, "operation": "wait", "timeoutMs": 1}),
+        )
+        .await;
+    assert_ok(&after);
+    assert_eq!(after["result"]["reason"], "timeout", "{after}");
+
+    drop((waiter_client, client));
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

@@ -1,6 +1,6 @@
 use super::*;
 use dim_agent_capabilities::{
-    approval::{Approval, ApprovalRespondError},
+    approval::DecideRequest,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     session_broadcast::{SessionNotice, notify},
 };
@@ -126,42 +126,10 @@ pub struct ApprovalDestination {
     pub approval_tools: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DestinationRequest {
-    member_session_id: String,
-}
-
-impl rutis_bridge::session::HostDispatch for CollaborationSession {
-    fn methods(&self) -> Option<Value> {
-        Some(json!({"approvalDestination": "sync"}))
-    }
-
-    fn invoke(
-        &self,
-        method: &str,
-        args: rutis_bridge::session::Value,
-    ) -> rutis_bridge::session::Reply {
-        if method != "approvalDestination" {
-            return Err(rutis_bridge::session::Error::value(format!(
-                "collaborationSession has no method {method}"
-            )));
-        }
-        let invalid = |message: String| {
-            rutis_bridge::exports::failure("collaborationSession", "invalid_request", message, None)
-        };
-        let Value::Array(args) = args.json().map_err(|error| invalid(error.to_string()))? else {
-            return Err(invalid("expected one request object".into()));
-        };
-        let [request] = <[Value; 1]>::try_from(args)
-            .map_err(|_| invalid("expected one request object".into()))?;
-        if !request.is_object() {
-            return Err(invalid("expected one request object".into()));
-        }
-        let request: DestinationRequest =
-            serde_json::from_value(request).map_err(|error| invalid(error.to_string()))?;
-        rutis_bridge::session::arg(&self.approval_destination(&request.member_session_id))
-    }
+pub struct DestinationRequest {
+    pub member_session_id: String,
 }
 
 #[derive(Deserialize)]
@@ -179,41 +147,15 @@ struct DetailParams {
 }
 
 impl CollaborationSession {
-    fn member_approval(&self, session_id: &str, branch_id: &str) -> Option<Arc<Approval>> {
-        let (_, member) = self.collaboration.index.session(session_id)?;
-        member
-            .line(branch_id)
-            .and_then(|owner| owner.service::<Approval>())
-            .ok()
-    }
-
     async fn deny_member(&self, descriptor: &MemberApprovalDescriptor) {
-        if let Some(approval) =
-            self.member_approval(&descriptor.member.session_id, &descriptor.member.branch_id)
-        {
-            let _ = approval
-                .respond(&descriptor.request_id, ApprovalDecision::Deny)
-                .await;
-        }
-    }
-
-    pub fn approval_destination(&self, member: &str) -> Option<ApprovalDestination> {
-        let state = self.state.lock().unwrap();
-        let request = state
-            .requests
-            .get(member)
-            .filter(|request| request.approvals_open)?;
-        state
-            .branches
-            .get(&request.branch)
-            .filter(|branch| !branch.closing)?;
-        Some(ApprovalDestination {
-            branch_id: request.branch.clone(),
-            delegation_id: request.op.clone(),
-            agent_id: request.agent_id.clone(),
-            interactive: self.interactive,
-            approval_tools: self.approval_tools,
-        })
+        let _ = self
+            .collaboration
+            .decide_member(
+                &descriptor.member.session_id,
+                &descriptor.member.branch_id,
+                DecideRequest::new(&descriptor.request_id, ApprovalDecision::Deny),
+            )
+            .await;
     }
 
     pub(super) fn member_approval_event(self: &Arc<Self>, branch_id: &str, event: &AgentEvent) {
@@ -259,7 +201,9 @@ impl CollaborationSession {
             self.deny(branch_id, &request.approval_id);
             return;
         };
-        let Some(destination) = leader_service.approval_destination(&self.session_id) else {
+        let Some(destination) = leader_service.approval_destination(DestinationRequest {
+            member_session_id: self.session_id.clone(),
+        }) else {
             self.deny(branch_id, &request.approval_id);
             return;
         };
@@ -398,7 +342,13 @@ impl CollaborationSession {
                     branch_id,
                     "approval",
                     "decide",
-                    vec![serde_json::json!(approval_id), serde_json::json!("deny")],
+                    vec![
+                        serde_json::to_value(DecideRequest::new(
+                            approval_id,
+                            ApprovalDecision::Deny,
+                        ))
+                        .expect("DecideRequest serializes"),
+                    ],
                 ))
                 .await;
         });
@@ -410,7 +360,9 @@ impl CollaborationSession {
         };
         let source = Source::parse(input, false)?;
         let descriptor = &source.descriptor;
-        let destination = self.approval_destination(&descriptor.member.session_id)?;
+        let destination = self.approval_destination(DestinationRequest {
+            member_session_id: descriptor.member.session_id.clone(),
+        })?;
         if destination.branch_id != branch_id
             || destination.delegation_id != descriptor.delegation_id
             || destination.agent_id != descriptor.member.agent_id
@@ -809,23 +761,29 @@ impl ToolHandler for DecisionTool {
             } else {
                 ApprovalDecision::Deny
             };
-            let result = match self.session.member_approval(
-                &route.descriptor.member.session_id,
-                &route.descriptor.member.branch_id,
-            ) {
-                Some(approval) => {
-                    approval
-                        .respond(&route.descriptor.request_id, decision)
-                        .await
-                }
-                None => Err(ApprovalRespondError::Unknown),
-            };
-            let code = match result {
+            let result = self
+                .session
+                .collaboration
+                .decide_member(
+                    &route.descriptor.member.session_id,
+                    &route.descriptor.member.branch_id,
+                    DecideRequest::new(&route.descriptor.request_id, decision),
+                )
+                .await;
+            let code = match &result {
                 Ok(()) => "answered",
-                Err(ApprovalRespondError::Unknown | ApprovalRespondError::Cancelled) => {
+                Err(
+                    RouteError::NoLine { .. }
+                    | RouteError::LineEnded { .. }
+                    | RouteError::NoSession(_)
+                    | RouteError::NoService { .. },
+                ) => "not_pending",
+                Err(RouteError::Owner { code, .. })
+                    if matches!(code.as_deref(), Some("unknown" | "cancelled")) =>
+                {
                     "not_pending"
                 }
-                Err(ApprovalRespondError::Closed) => "unavailable",
+                Err(_) => "unavailable",
             };
             let routes = self
                 .session

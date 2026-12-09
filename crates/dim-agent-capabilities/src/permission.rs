@@ -7,15 +7,17 @@ use crate::{
     workspace_tools::files::{Access, canonical_prefix, resolve_path},
 };
 use dim_agent_runtime::{
-    AgentError, Dispatcher, Names, QueryComparison, QueryFilter, QueryOperand, QueryOutput,
-    QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Registration, Registrations,
-    SessionScope, StateCell, Timeline, TimelineQuery, TimelineQueryScope,
+    AgentError, BranchLifecycle, BranchPhase, Dispatcher, Names, QueryComparison, QueryFilter,
+    QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue,
+    Registration, Registrations, SessionLifecycle, SessionScope, StateCell, Timeline,
+    TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, BranchSource, COMMAND_SEPARATORS, CommandMatch, CommandRule,
     CommandRuleDecision, EventKind, FileAccess, PermissionChangedData, PermissionPolicy,
     PermissionPreset, PermissionRisk, grant::GrantMode,
 };
+use futures_util::FutureExt;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use std::{
@@ -27,7 +29,7 @@ use std::{
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "decision", rename_all = "lowercase")]
 pub enum Decision {
     Allow,
@@ -35,42 +37,62 @@ pub enum Decision {
     Deny { reason: String },
 }
 
-pub struct ToolAdmission {
+const CANCELLED: &str = "Tool execution cancelled.";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecisionRequest {
+    pub call: ApprovalCallData,
+    pub risk: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdmitDecisionRequest {
+    pub call: ApprovalCallData,
+    pub risk: Option<String>,
+    pub source: BranchSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionReply {
     pub decision: Decision,
     pub advisor_approval: bool,
 }
 
-const CANCELLED: &str = "Tool execution cancelled.";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AdmissionDecision {
-    Allow,
-    Ask,
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DecisionError {
+    #[error("{reason}")]
+    Cancelled { reason: String },
+    #[error("branch is closed")]
+    Closed,
 }
 
-#[derive(Clone, Debug)]
-pub struct ToolAdviceRequest {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdviceRequest {
     pub source: BranchSource,
     pub call: ApprovalCallData,
     pub risk: Option<String>,
-    pub decision: AdmissionDecision,
+    pub decision: Decision,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ToolAdviceReply {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "advice", rename_all = "lowercase")]
+pub enum AdviceReply {
     None,
     Allow,
     Ask { reason: String },
     Deny { reason: String },
 }
 
-pub trait AdviseTool: Send + Sync + 'static {
-    fn advise(
-        &self,
-        request: ToolAdviceRequest,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, ToolAdviceReply>;
-}
+pub type AdviceFn = Arc<
+    dyn Fn(AdviceRequest) -> BoxFuture<'static, std::result::Result<AdviceReply, Error>>
+        + Send
+        + Sync,
+>;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PermissionState {
@@ -78,7 +100,8 @@ pub struct PermissionState {
     pub policy: PermissionPolicy,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum PermissionUpdateError {
     #[error("permission version conflict; current version is {current}")]
     Conflict { current: u64 },
@@ -164,6 +187,9 @@ pub struct Permission {
     timeline: Arc<Timeline>,
     state: Arc<StateCell<PermissionState>>,
     rules: Arc<PermissionRules>,
+    branch_lifecycle: Arc<BranchLifecycle>,
+    session_lifecycle: Arc<SessionLifecycle>,
+    closed: CancellationToken,
     ctx: Ctx,
     facts: Key<FileAccessFacts>,
     platform: Key<HostPlatform>,
@@ -171,7 +197,7 @@ pub struct Permission {
     session_id: String,
     cwd: PathBuf,
     inner: Mutex<Inner>,
-    advisors: Arc<Registrations<Arc<dyn AdviseTool>>>,
+    advisors: Arc<Registrations<AdviceFn>>,
 }
 
 fn legacy_alias(binding: Option<&Arc<ToolBinding>>, name: &str) -> LegacyAlias {
@@ -182,135 +208,191 @@ fn legacy_alias(binding: Option<&Arc<ToolBinding>>, name: &str) -> LegacyAlias {
 }
 #[rutis::service]
 impl Permission {
-    pub async fn check(
+    pub async fn decide(
         &self,
-        call: ApprovalCallData,
-        risk: Option<String>,
+        request: DecisionRequest,
         cancelled: CancelledFn,
-    ) -> Result<Decision, HostError> {
+    ) -> Result<Decision, DecisionError> {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
         call_until_cancelled(
             cancelled,
             cancel.clone(),
-            self.decide(&call, risk.as_deref(), &cancel),
+            self.judge_call(&request.call, request.risk.as_deref(), &cancel, None),
         )
         .await
     }
 
-    #[service(skip)]
-    pub fn register_advice(
-        &self,
-        ctx: &Ctx,
-        name: &str,
-        advise: Arc<dyn AdviseTool>,
-    ) -> Result<(), Error> {
-        self.advisors.register(ctx, name, advise).map(|_| ())
-    }
-
-    #[service(skip)]
     pub async fn admit_decision(
         &self,
-        call: &ApprovalCallData,
-        source: &BranchSource,
-        risk: Option<&str>,
-        cancel: &CancellationToken,
-    ) -> Result<ToolAdmission, HostError> {
-        self.admit_decision_pinned(call, source, risk, cancel, &None)
-            .await
+        request: AdmitDecisionRequest,
+        cancelled: CancelledFn,
+    ) -> Result<DecisionReply, DecisionError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(
+            cancelled,
+            cancel.clone(),
+            self.judge_admission(&request, &cancel, None),
+        )
+        .await
     }
 
-    pub(crate) async fn admit_decision_pinned(
+    pub fn advise(
         &self,
-        call: &ApprovalCallData,
-        source: &BranchSource,
-        risk: Option<&str>,
+        ctx: &Ctx,
+        name: String,
+        advise: impl Fn(AdviceRequest) -> BoxFuture<'static, Result<AdviceReply, Error>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), Error> {
+        self.advisors
+            .register(ctx, name, Arc::new(advise))
+            .map(|_| ())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.is_cancelled()
+            || self.branch_lifecycle.phase() >= BranchPhase::Closing
+            || self.session_lifecycle.closing().now_or_never().is_some()
+    }
+
+    async fn closing(&self) {
+        tokio::select! {
+            _ = self.closed.cancelled() => {}
+            _ = self.branch_lifecycle.closing() => {}
+            _ = self.session_lifecycle.closing() => {}
+        }
+    }
+
+    async fn while_open<'a, T, F>(
+        &'a self,
+        cancel: &'a CancellationToken,
+        work: impl FnOnce(CancellationToken) -> F,
+    ) -> Result<T, DecisionError>
+    where
+        F: std::future::Future<Output = Result<T, DecisionError>> + 'a,
+    {
+        if self.is_closed() {
+            return Err(DecisionError::Closed);
+        }
+        let effective = cancel.child_token();
+        let _drop = effective.clone().drop_guard();
+        let result = tokio::select! {
+            biased;
+            _ = self.closing() => {
+                effective.cancel();
+                return Err(DecisionError::Closed);
+            }
+            result = work(effective.clone()) => result,
+        };
+        if self.is_closed() {
+            return Err(DecisionError::Closed);
+        }
+        result
+    }
+
+    pub(crate) async fn judge_admission(
+        &self,
+        request: &AdmitDecisionRequest,
         cancel: &CancellationToken,
-        pinned: &Option<LegacyAlias>,
-    ) -> Result<ToolAdmission, HostError> {
-        let decision = self.decide_pinned(call, risk, cancel, pinned).await?;
-        let own = match decision {
-            Decision::Deny { .. } => {
-                return Ok(ToolAdmission {
+        pinned: Option<&LegacyAlias>,
+    ) -> Result<DecisionReply, DecisionError> {
+        self.while_open(cancel, |effective| async move {
+            let decision = self
+                .judge_call_inner(&request.call, request.risk.as_deref(), &effective, pinned)
+                .await?;
+            if let Decision::Deny { .. } = decision {
+                return Ok(DecisionReply {
                     decision,
                     advisor_approval: false,
                 });
             }
-            Decision::Allow => AdmissionDecision::Allow,
-            Decision::Ask { .. } => AdmissionDecision::Ask,
-        };
-        let (mut allow, mut ask, mut deny) = (false, None, None);
-        for registration in self.advisors.all() {
-            if cancel.is_cancelled() {
-                return Err(HostError::Cancelled(CANCELLED.into()));
-            }
-            let request = ToolAdviceRequest {
-                source: source.clone(),
-                call: call.clone(),
-                risk: risk.map(str::to_owned),
-                decision: own,
-            };
-            let advised = tokio::select! {
-                biased;
-                advised = registration.value.advise(request, cancel.clone()) => Some(advised),
-                _ = withdrawn(&self.advisors, &registration) => None,
-                _ = cancel.cancelled() => {
-                    return Err(HostError::Cancelled(CANCELLED.into()));
+            let (mut allow, mut ask, mut deny) = (false, None, None);
+            for registration in self.advisors.all() {
+                if effective.is_cancelled() {
+                    return Err(DecisionError::Cancelled {
+                        reason: CANCELLED.into(),
+                    });
                 }
-            };
-            if cancel.is_cancelled() {
-                return Err(HostError::Cancelled(CANCELLED.into()));
-            }
-            match advised {
-                None | Some(Err(_)) | Some(Ok(ToolAdviceReply::None)) => {}
-                Some(Ok(ToolAdviceReply::Deny { reason })) => {
-                    deny.get_or_insert(reason);
+                let request = AdviceRequest {
+                    source: request.source.clone(),
+                    call: request.call.clone(),
+                    risk: request.risk.clone(),
+                    decision: decision.clone(),
+                };
+                let advised = tokio::select! {
+                    biased;
+                    advised = (registration.value)(request) => Some(advised),
+                    _ = withdrawn(&self.advisors, &registration) => None,
+                    _ = effective.cancelled() => {
+                        return Err(DecisionError::Cancelled {
+                            reason: CANCELLED.into(),
+                        });
+                    }
+                };
+                if effective.is_cancelled() {
+                    return Err(DecisionError::Cancelled {
+                        reason: CANCELLED.into(),
+                    });
                 }
-                Some(Ok(ToolAdviceReply::Ask { reason })) => {
-                    ask.get_or_insert(reason);
+                match advised {
+                    None | Some(Err(_)) | Some(Ok(AdviceReply::None)) => {}
+                    Some(Ok(AdviceReply::Deny { reason })) => {
+                        deny.get_or_insert(reason);
+                    }
+                    Some(Ok(AdviceReply::Ask { reason })) => {
+                        ask.get_or_insert(reason);
+                    }
+                    Some(Ok(AdviceReply::Allow)) => allow = true,
                 }
-                Some(Ok(ToolAdviceReply::Allow)) => allow = true,
             }
-        }
-        Ok(ToolAdmission {
-            advisor_approval: ask.is_some(),
-            decision: match (deny, ask) {
-                (Some(reason), _) => Decision::Deny { reason },
-                (None, Some(reason)) => Decision::Ask { reason },
-                (None, None) if allow => Decision::Allow,
-                (None, None) => decision,
-            },
+            Ok(DecisionReply {
+                advisor_approval: ask.is_some(),
+                decision: match (deny, ask) {
+                    (Some(reason), _) => Decision::Deny { reason },
+                    (None, Some(reason)) => Decision::Ask { reason },
+                    (None, None) if allow => Decision::Allow,
+                    (None, None) => decision,
+                },
+            })
         })
+        .await
     }
 
-    #[service(skip)]
-    pub async fn decide(
+    pub(crate) async fn judge_call(
         &self,
         call: &ApprovalCallData,
         risk: Option<&str>,
         cancel: &CancellationToken,
-    ) -> Result<Decision, HostError> {
-        self.decide_pinned(call, risk, cancel, &None).await
+        pinned: Option<&LegacyAlias>,
+    ) -> Result<Decision, DecisionError> {
+        self.while_open(cancel, |effective| async move {
+            self.judge_call_inner(call, risk, &effective, pinned).await
+        })
+        .await
     }
 
-    pub(crate) async fn decide_pinned(
+    async fn judge_call_inner(
         &self,
         call: &ApprovalCallData,
         risk: Option<&str>,
         cancel: &CancellationToken,
-        pinned: &Option<LegacyAlias>,
-    ) -> Result<Decision, HostError> {
+        pinned: Option<&LegacyAlias>,
+    ) -> Result<Decision, DecisionError> {
         let category = PermissionRisk::of(risk);
         let write = category == PermissionRisk::WriteFilesystem;
         let needs_home = write || category == PermissionRisk::ReadFilesystem;
         let home = match (needs_home, self.ctx.get_at(&self.platform)) {
-            (true, Some(platform)) => Some(PathBuf::from(
-                platform
-                    .info()
-                    .await
-                    .map_err(|error| HostError::failed(error.to_string()))?
-                    .home,
-            )),
+            (true, Some(platform)) => match platform.info().await {
+                Ok(info) => Some(PathBuf::from(info.home)),
+                Err(error) => {
+                    return Ok(Decision::Deny {
+                        reason: format!("Host home could not be read: {error}"),
+                    });
+                }
+            },
             _ => None,
         };
         let read_facts = (category == PermissionRisk::ReadFilesystem)
@@ -334,11 +416,9 @@ impl Permission {
             Some(_) => match self.rules.rules(crate::host::cancelled_on(cancel)).await {
                 Ok(reply) => Some(Ok(reply.rules)),
                 Err(PermissionRulesError::Cancelled { message }) => {
-                    return Err(HostError::Cancelled(message));
+                    return Err(DecisionError::Cancelled { reason: message });
                 }
-                Err(PermissionRulesError::Failed { message }) => {
-                    Some(Err(HostError::failed(message)))
-                }
+                Err(PermissionRulesError::Failed { message }) => Some(Err(message)),
             },
             None => None,
         };
@@ -384,12 +464,16 @@ impl Permission {
                         cancel.clone(),
                     ) =>
                         result,
-                    _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
+                    _ = cancel.cancelled() => {
+                        return Err(DecisionError::Cancelled {
+                            reason: CANCELLED.into(),
+                        });
+                    }
                 };
                 let facts = match facts {
                     Ok(facts) => facts,
                     Err(HostError::Cancelled(reason)) => {
-                        return Err(HostError::Cancelled(reason));
+                        return Err(DecisionError::Cancelled { reason });
                     }
                     Err(error) => {
                         return Ok(Decision::Deny {
@@ -398,7 +482,7 @@ impl Permission {
                     }
                 };
                 if self.state.get().version != dispatched.version {
-                    return Box::pin(self.decide_pinned(call, risk, cancel, pinned)).await;
+                    return Box::pin(self.judge_call_inner(call, risk, cancel, pinned)).await;
                 }
                 let scope = match access {
                     FileAccess::ReadOnly => "the read-only preset",
@@ -480,12 +564,16 @@ impl Permission {
                     cancel.clone(),
                 ) =>
                     result,
-                _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
+                _ = cancel.cancelled() => {
+                        return Err(DecisionError::Cancelled {
+                            reason: CANCELLED.into(),
+                        });
+                    }
             };
             let facts = match facts {
                 Ok(facts) => facts,
                 Err(HostError::Cancelled(reason)) => {
-                    return Err(HostError::Cancelled(reason));
+                    return Err(DecisionError::Cancelled { reason });
                 }
                 Err(error) => {
                     return Ok(Decision::Deny {
@@ -494,7 +582,7 @@ impl Permission {
                 }
             };
             if self.state.get().version != dispatched.version {
-                return Box::pin(self.decide_pinned(call, risk, cancel, pinned)).await;
+                return Box::pin(self.judge_call_inner(call, risk, cancel, pinned)).await;
             }
             if !(facts.workspace || facts.system || facts.owned || facts.grant) {
                 return Ok(Decision::Ask {
@@ -558,7 +646,7 @@ impl Permission {
         home: Option<PathBuf>,
         facts: bool,
         cancel: &CancellationToken,
-    ) -> Result<Option<Result<(PathBuf, PathBuf), String>>, HostError> {
+    ) -> Result<Option<Result<(PathBuf, PathBuf), String>>, DecisionError> {
         let resolvable = match category {
             PermissionRisk::WriteFilesystem => {
                 path.is_some_and(|path| home.is_some() || std::path::Path::new(path).is_absolute())
@@ -588,13 +676,19 @@ impl Permission {
             target.map(|target| (workspace, target))
         });
         let target = tokio::select! {
-            result = target => result.map_err(|error| HostError::failed(error.to_string()))?,
-            _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
+            result = target => match result {
+                Ok(resolved) => resolved,
+                Err(error) => Err(format!("Failed to resolve the target: {error}")),
+            },
+            _ = cancel.cancelled() => {
+                        return Err(DecisionError::Cancelled {
+                            reason: CANCELLED.into(),
+                        });
+                    }
         };
         Ok(Some(target))
     }
 
-    #[service(skip)]
     pub async fn update(
         &self,
         expected: u64,
@@ -721,10 +815,7 @@ impl Permission {
     }
 }
 
-async fn withdrawn(
-    advisors: &Registrations<Arc<dyn AdviseTool>>,
-    registration: &Arc<Registration<Arc<dyn AdviseTool>>>,
-) {
+async fn withdrawn(advisors: &Registrations<AdviceFn>, registration: &Arc<Registration<AdviceFn>>) {
     let mut changes = advisors.changes();
     loop {
         if !advisors
@@ -796,6 +887,8 @@ pub struct PermissionPlugin {
     rules: Key<PermissionRules>,
     facts: Key<FileAccessFacts>,
     identity: Key<SessionScope>,
+    branch_lifecycle: Key<BranchLifecycle>,
+    session_lifecycle: Key<SessionLifecycle>,
     platform: Key<HostPlatform>,
     binding: Key<ToolBinding>,
     timeline: Key<Timeline>,
@@ -810,6 +903,8 @@ impl PermissionPlugin {
             rules: names.key()?,
             facts: names.key()?,
             identity: names.key()?,
+            branch_lifecycle: names.key()?,
+            session_lifecycle: names.key()?,
             platform: names.key()?,
             binding: names.key()?,
             timeline: names.key()?,
@@ -826,6 +921,8 @@ impl DynPlugin for PermissionPlugin {
             self.config.erase(),
             self.rules.erase(),
             self.identity.erase(),
+            self.branch_lifecycle.erase(),
+            self.session_lifecycle.erase(),
             self.timeline.erase(),
             self.dispatcher.erase(),
         ]
@@ -842,6 +939,8 @@ impl DynPlugin for PermissionPlugin {
             );
             let rules = ctx.require_at(&self.rules)?;
             let identity = ctx.require_at(&self.identity)?;
+            let branch_lifecycle = ctx.require_at(&self.branch_lifecycle)?;
+            let session_lifecycle = ctx.require_at(&self.session_lifecycle)?;
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let service = Arc::new(Permission {
@@ -851,6 +950,9 @@ impl DynPlugin for PermissionPlugin {
                     policy: config.permission_policy.clone(),
                 })),
                 rules,
+                branch_lifecycle,
+                session_lifecycle,
+                closed: CancellationToken::new(),
                 ctx: ctx.clone(),
                 facts: self.facts.clone(),
                 platform: self.platform.clone(),
@@ -862,6 +964,7 @@ impl DynPlugin for PermissionPlugin {
             });
             let closing = service.clone();
             ctx.effect(move || async move {
+                closing.closed.cancel();
                 let mut inner = closing.inner.lock().unwrap();
                 inner.closed = true;
                 inner.waiters.clear();

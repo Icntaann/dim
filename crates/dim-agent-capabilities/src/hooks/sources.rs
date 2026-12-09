@@ -28,25 +28,43 @@ impl serde::Serialize for HookSourceId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum HookSourceState {
     Ok,
     Missing,
     Invalid(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HookSourceSnapshot {
     pub id: HookSourceId,
+    #[serde(with = "option_path")]
     pub path: Option<PathBuf>,
     pub enabled: bool,
     pub state: HookSourceState,
     pub document: Option<HooksDocument>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HookSourcesSnapshot {
     pub sources: Vec<HookSourceSnapshot>,
+}
+
+mod option_path {
+    use std::path::PathBuf;
+
+    pub fn serialize<S: serde::Serializer>(
+        path: &Option<PathBuf>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match path {
+            Some(path) => crate::os_string::serialize(path, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
 }
 
 pub trait ReadHookSources: Send + Sync + 'static {

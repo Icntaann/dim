@@ -5,9 +5,9 @@ use std::{
     time::Duration,
 };
 
-use aimux_core::{
+use aimux_core::parse_tool_call::parse_json_input;
+use aimux_provider::{
     AbortSignal, AiMuxError, ApiCallErrorOrigin, ErrorCause,
-    parse_tool_call::parse_json_input,
     result::{Source, StreamResult},
     shared::SharedProviderMetadata,
     stream_part::StreamPart,
@@ -1024,7 +1024,7 @@ struct CauseChain {
     innermost: Option<String>,
 }
 
-fn cause_chain(detail: &aimux_core::ApiCallError) -> CauseChain {
+fn cause_chain(detail: &aimux_provider::ApiCallError) -> CauseChain {
     let mut chain = CauseChain {
         frames: Vec::new(),
         innermost: None,
@@ -1053,7 +1053,7 @@ impl CauseChain {
         }
     }
 
-    fn push_source(&mut self, source: &aimux_core::SourceError) {
+    fn push_source(&mut self, source: &aimux_provider::SourceError) {
         self.push(&source.message);
         if let Some(cause) = &source.cause {
             self.push_source(cause);

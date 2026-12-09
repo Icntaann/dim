@@ -1,3 +1,4 @@
+pub mod account;
 mod agent_records;
 mod agents;
 mod approval;
@@ -56,11 +57,14 @@ mod worktrees;
 
 use agents::{AgentIndex, AgentsPlugin};
 pub use agents::{
-    LaunchModelRequest, LaunchOrigin, LaunchRequest, SessionDeleted, SessionPermissions,
-    SessionRef, SessionsError,
+    CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
+    LaunchOrigin, LaunchReply, LaunchRequest, SessionDeleted, SessionPermissions, SessionRef,
+    SessionRequest, Sessions, SessionsError, SessionsFailure, SessionsReply,
 };
 use collaboration::CollaborationPlugin;
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
+#[cfg(feature = "testing")]
+pub use control::AssemblyProbe;
 #[cfg(feature = "testing")]
 pub use control::PublicationHold;
 pub use control::{ProcessActivity, ProcessHold};
@@ -119,6 +123,8 @@ pub struct ServerConfig {
     pub plugin_tools: bool,
     #[cfg(feature = "testing")]
     pub publication_hold: Option<Arc<PublicationHold>>,
+    #[cfg(feature = "testing")]
+    pub assembly_probe: Option<Arc<AssemblyProbe>>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -154,6 +160,8 @@ impl Default for ServerConfig {
             plugin_tools: true,
             #[cfg(feature = "testing")]
             publication_hold: None,
+            #[cfg(feature = "testing")]
+            assembly_probe: None,
         }
     }
 }
@@ -302,6 +310,12 @@ impl RunningServer {
     }
     pub fn service<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.root.get::<T>()
+    }
+    pub fn host_dispatch(
+        &self,
+        name: &str,
+    ) -> Option<Arc<dyn rutis_bridge::session::HostDispatch>> {
+        self.root.get_at(&rutis_bridge::session::host_key(name))
     }
     #[cfg(feature = "testing")]
     pub fn managed_worktrees_face(&self) -> Option<Arc<dyn rutis_bridge::session::HostDispatch>> {
@@ -947,14 +961,16 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         .clone()
         .filter(|_| config.database_path.is_some())
     {
+        #[cfg(feature = "testing")]
+        let probe = config.assembly_probe.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(worktrees::ManagedWorktreesPlugin::new(
-                    names,
-                    home.clone(),
-                )?))
+                let plugin = worktrees::ManagedWorktreesPlugin::new(names, home.clone())?;
+                #[cfg(feature = "testing")]
+                let plugin = plugin.with_probe(probe.clone());
+                Ok(Box::new(plugin))
             },
         )?);
     }
@@ -1592,7 +1608,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
 }
 
 pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
-    use dim_agent_capabilities::host::SelectableModelsHost;
     use dim_agent_runtime::{SESSION_GROUP, names::register};
     register::<ServerControl>(catalog, None);
     register::<ProcessActivity>(catalog, None);
@@ -1603,23 +1618,21 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<worktrees::ManagedWorktrees>(catalog, None);
     catalog.register_shared("managedWorktrees");
     register::<AgentIndex>(catalog, None);
+    register::<Sessions>(catalog, None);
     register::<rutis_loader::Loader>(catalog, None);
-    catalog.register_shared(dim_agent_runtime::names::name_of::<
-        collaboration::CollaborationDirectory,
-    >());
     register::<ConnectionHub>(catalog, None);
     catalog.register_shared(dim_agent_runtime::names::name_of::<ListenAddresses>());
     register::<ui_host::UiHost>(catalog, None);
     register::<ui_extensions::UiExtensions>(catalog, None);
     register::<ui_extensions::UiResources>(catalog, Some(SESSION_GROUP));
     register::<settings::Settings>(catalog, None);
-    register::<managed_provider::ManagedSearch>(catalog, None);
     register::<dyn managed_provider::ManagedProvider>(catalog, None);
     register::<codex_oauth::OpenAICodexOAuthService>(catalog, None);
     register::<grok_oauth::GrokOAuthService>(catalog, None);
+    register::<account::DimAccount>(catalog, None);
+    catalog.register_shared("dimAccount");
     register::<provider::ProviderSecretHost>(catalog, None);
-    register::<provider::ProviderService>(catalog, None);
-    catalog.register_shared(dim_agent_runtime::names::name_of::<SelectableModelsHost>());
+    register::<mcp::McpService>(catalog, None);
     catalog.register_shared("mcpService");
     register::<hooks_settings::HooksService>(catalog, None);
     catalog.register_shared("hooksService");
@@ -1628,6 +1641,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         methods::ManagementMethods,
     >());
     register::<runtime_manager::RuntimeService>(catalog, None);
+    register::<collaboration::CollaborationSession>(catalog, Some(SESSION_GROUP));
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));
     register::<plugin_files::PluginFiles>(catalog, None);
@@ -1637,8 +1651,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         "processActivity",
         "sessions",
         "sessionFiles",
-        "managedSearch",
-        "auxiliaryModel",
         "settings",
         "ocrHelper",
     ] {
@@ -1648,11 +1660,9 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
 
 pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
     for (name, reason) in [
-        ("promptSourcesBranch", "hot-path"),
         ("agentIndex", "owner-api"),
         ("compactionStrategyHost", "hot-path"),
         ("configurationPublisher", "hot-path"),
-        ("configureControl", "hot-path"),
         ("connectionHub", "control"),
         ("contextModelHost", "hot-path"),
         ("contextPreparationOwner", "owner-api"),
@@ -1661,14 +1671,12 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("grokOAuthService", "secret"),
         ("historyRenderer", "hot-path"),
         ("loader", "owner-api"),
-        ("loopState", "hot-path"),
         ("mentionIndex", "host-resource"),
         ("modelHost", "owner-api"),
         ("openAICodexOAuthService", "secret"),
         ("prepareContextHost", "hot-path"),
         ("prepareModelHost", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
-        ("providerService", "secret"),
         ("serverControl", "control"),
         ("sessionStore", "owner-api"),
         ("timelineFactory", "control"),

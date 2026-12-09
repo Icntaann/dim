@@ -3032,3 +3032,98 @@ async fn an_every_job_keeps_its_first_window_across_a_restart() {
         "the restored job delivers its first window at the anchor + one interval"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_profile_with_prompt_sources_skills_and_scheduler_starts_and_recovers_cleanly() {
+    use dim_agent_capabilities::{defaults, history::HistoryRenderer, prompt_sources, skills};
+    use dim_agent_runtime::{AgentBuilder, AgentConfig};
+    use dim_app_server::{ServerConfig, serve};
+
+    let home = home();
+    let launch = |home: &std::path::Path| {
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::install(&mut builder);
+        prompt_sources::install(&mut builder);
+        skills::install(&mut builder);
+        defaults::mock_hosts_with_model(
+            &mut builder,
+            HistoryRenderer::default(),
+            Arc::new(Script::default()),
+        );
+        dim_agent_scheduler::install_with_testing(
+            &mut builder,
+            dim_agent_scheduler::SchedulerTexts::default(),
+            dim_agent_scheduler::testing::TestingOptions {
+                holds: Arc::new(dim_agent_scheduler::testing::Holds::default()),
+                clock: clock(home),
+                signals: signals(home),
+            },
+        )
+        .expect("the built-in texts are valid");
+        let home = home.to_owned();
+        async move {
+            serve(
+                builder,
+                ServerConfig {
+                    startup_timeout: std::time::Duration::from_secs(60),
+                    database_path: Some(home.join("dimcode.sqlite")),
+                    product_home: Some(home.clone()),
+                    unix_path: Some(home.join("native.sock")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    let server = launch(home.path()).await;
+    let mut client = support::connect(&server).await;
+    let session = create_session(&mut client, home.path(), true).await;
+    let live = server.agent().unwrap().get_session(&session).unwrap();
+    let sources = live
+        .session_service::<prompt_sources::PromptSources>()
+        .unwrap();
+    let source_names: Vec<String> = sources
+        .initial()
+        .expect("registry prompt sources return initial update")
+        .sources
+        .into_iter()
+        .map(|target| target.source)
+        .collect();
+    assert!(
+        source_names.iter().any(|name| name == "dim/skills/list"),
+        "skills registered on the single registry PromptSources: {source_names:?}"
+    );
+    let job_id = save_session_job(
+        &mut client,
+        "skills-recovery",
+        &session,
+        None,
+        json!({"at": "2030-01-01T00:00:00Z"}),
+    )
+    .await;
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let run_id = "seed-skills-recovery";
+    let submission = format!("scheduler:{run_id}");
+    edit_runs(home.path(), |runs| {
+        runs.push(seeded_delivery(
+            run_id,
+            &job_id,
+            &session,
+            &submission,
+            None,
+        ));
+    });
+
+    let server = launch(home.path()).await;
+    let mut client = support::connect(&server).await;
+    wait_attempts(home.path(), run_id, 1).await;
+    let _ = scheduled_inputs(&mut client, &session).await;
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

@@ -599,13 +599,13 @@ async fn adopt_model(
     effort: Option<&str>,
 ) {
     session
-        .configure(
-            dim_agent_runtime::ConfigureUpdate {
-                model: Some(selection(model, effort)),
-                ..Default::default()
-            },
-            branch,
-        )
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selection(model, effort)),
+            ..Default::default()
+        })
         .await
         .unwrap();
 }

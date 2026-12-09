@@ -2897,14 +2897,14 @@ async fn the_creation_replies_name_the_adopted_model_preferences() {
 
 struct ProgressCapture {
     cells: ProgressCells,
-    cell: rutis::host::Key<dim_agent_runtime::StateCell<dim_agent_runtime::ModelProgress>>,
+    provider: rutis::host::Key<dim_agent_capabilities::model_provider::ModelProvider>,
     identity: rutis::host::Key<dim_agent_runtime::SessionScope>,
 }
 impl ProgressCapture {
     fn new(names: &dim_agent_runtime::Names<'_>, cells: ProgressCells) -> rutis::Result<Self> {
         Ok(Self {
             cells,
-            cell: names.state_cell()?,
+            provider: names.key()?,
             identity: names.key()?,
         })
     }
@@ -2913,7 +2913,7 @@ type ProgressCells = Arc<
     std::sync::Mutex<
         std::collections::HashMap<
             String,
-            Arc<dim_agent_runtime::StateCell<dim_agent_runtime::ModelProgress>>,
+            Arc<dim_agent_capabilities::model_provider::ModelProvider>,
         >,
     >,
 >;
@@ -2922,17 +2922,17 @@ impl rutis::host::DynPlugin for ProgressCapture {
         "product-test.progress-capture"
     }
     fn injects(&self) -> Vec<rutis::host::TypeKey> {
-        vec![self.cell.erase(), self.identity.erase()]
+        vec![self.provider.erase(), self.identity.erase()]
     }
     fn apply<'a>(
         &'a self,
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
-            let cell = ctx.require_at(&self.cell)?;
+            let provider = ctx.require_at(&self.provider)?;
             let identity = ctx.require_at(&self.identity)?;
             let session = identity.session_id();
-            self.cells.lock().unwrap().insert(session, cell);
+            self.cells.lock().unwrap().insert(session, provider);
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -2940,7 +2940,9 @@ impl rutis::host::DynPlugin for ProgressCapture {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_progress_reaches_v3_subscribers_without_persisting() {
-    use dim_agent_runtime::{ModelProgress, ToolProgress};
+    use dim_agent_capabilities::model_provider::{
+        ModelProgress, RetryProgress, ToolProgress, set_progress_for_test,
+    };
     let cells = ProgressCells::default();
     let captured = cells.clone();
     let (server, agent) = launch_with(Arc::new(MockTools), ServerConfig::default(), |builder| {
@@ -2993,7 +2995,7 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
     };
     let updates = 200;
     for count in 1..=updates {
-        cell.set(progress(&"x".repeat(count)));
+        set_progress_for_test(&cell, progress(&"x".repeat(count)));
     }
     let mut notices = 0;
     let last = loop {
@@ -3020,18 +3022,21 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
         last["params"]
     );
 
-    cell.set(ModelProgress {
-        turn_id: Some("turn-1".into()),
-        request_id: Some("request-1".into()),
-        retry: Some(dim_agent_runtime::RetryProgress {
-            attempt: 2,
-            max_attempts: 8,
-            retry_at_ms: 1_700_000_000_000,
-            kind: dim_agent_types::ModelFailureKind::ServerError,
-            reason: Some("fixture rejection".into()),
-        }),
-        ..Default::default()
-    });
+    set_progress_for_test(
+        &cell,
+        ModelProgress {
+            turn_id: Some("turn-1".into()),
+            request_id: Some("request-1".into()),
+            retry: Some(RetryProgress {
+                attempt: 2,
+                max_attempts: 8,
+                retry_at_ms: 1_700_000_000_000,
+                kind: dim_agent_types::ModelFailureKind::ServerError,
+                reason: Some("fixture rejection".into()),
+            }),
+            ..Default::default()
+        },
+    );
     let retrying = json!({"attempt":2,"maxAttempts":8,"retryAtMs":1_700_000_000_000u64,
         "kind":"server_error","reason":"fixture rejection"});
     assert_eq!(
@@ -3042,7 +3047,7 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
         other.notice("session.model.progress").await["params"]["retry"],
         retrying
     );
-    cell.set(ModelProgress::default());
+    set_progress_for_test(&cell, ModelProgress::default());
     assert_eq!(
         client.notice("session.model.progress").await["params"],
         empty
@@ -3076,7 +3081,7 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
             .await,
     );
     let legacy_cell = cells.lock().unwrap().get(&legacy_sid).unwrap().clone();
-    legacy_cell.set(progress("unseen"));
+    set_progress_for_test(&legacy_cell, progress("unseen"));
     tokio::time::sleep(Duration::from_millis(200)).await;
     legacy.rpc("daemon.ping", json!({})).await;
     assert!(
@@ -3196,10 +3201,13 @@ async fn model_progress_follows_a_reloaded_provider() {
     })
     .await
     .expect("ModelProvider reloaded");
-    after.set(dim_agent_runtime::ModelProgress {
-        text: "after reload".into(),
-        ..Default::default()
-    });
+    dim_agent_capabilities::model_provider::set_progress_for_test(
+        &after,
+        dim_agent_capabilities::model_provider::ModelProgress {
+            text: "after reload".into(),
+            ..Default::default()
+        },
+    );
     let notice = client.notice("session.model.progress").await;
     assert_eq!(notice["params"]["text"], "after reload");
     server.shutdown();

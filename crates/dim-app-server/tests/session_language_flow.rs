@@ -647,6 +647,34 @@ async fn a_loaded_side_branch_adopts_an_update_without_a_wake() {
         "only the submission's turn runs"
     );
 
+    let main_turns = turn_starts(&events_on(&session, "main").await);
+    let side_turns = turn_starts(&events_on(&session, &side).await);
+    let cleared = client.update(&sid, json!({"action": "clear"})).await;
+    assert_eq!(cleared["result"]["outcome"], "adopted", "{cleared}");
+    assert_eq!(
+        turn_starts(&events_on(&session, "main").await),
+        main_turns,
+        "clearing language starts no turn on main"
+    );
+    assert_eq!(
+        turn_starts(&events_on(&session, &side).await),
+        side_turns,
+        "clearing language starts no turn on the loaded side branch"
+    );
+    for branch in ["main", side.as_str()] {
+        let blocks = language_blocks_on(&session, branch).await;
+        assert_eq!(
+            blocks
+                .last()
+                .map(|(text, retired)| (text.as_str(), *retired)),
+            Some((
+                "<dim-state source=\"dim/language\" cleared=\"true\"></dim-state>",
+                true
+            )),
+            "clearing language withdraws the old entry on {branch}: {blocks:?}"
+        );
+    }
+
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
@@ -868,6 +896,223 @@ async fn concurrent_updates_agree_on_one_value() {
     client.submit(&sid, "second").await;
     let text = last_request_text(&live).await;
     assert!(text.contains(&format!("{BLOCK}{name}.")), "{text}");
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_open_concurrent_with_language_update_converges_to_new_language() {
+    let home = Home::new();
+    let server = launch(&home, true).await;
+    let mut client = Client::connect(&server).await;
+    let sid = client
+        .create(&home, json!({"tools": ["branch"], "language": "en"}))
+        .await;
+    client.submit(&sid, "first").await;
+    let at = through(&mut client, &sid, "main").await;
+
+    let open = client
+        .send(
+            "session.branch_create",
+            json!({"sessionId": sid, "parentBranchId": "main", "at": at, "prompt": "concurrent side"}),
+        )
+        .await;
+    let update = client
+        .send(
+            "session.language.update",
+            json!({"sessionId": sid, "language": "ja"}),
+        )
+        .await;
+    let opened = client.reply(open).await;
+    let updated = client.reply(update).await;
+    assert!(opened.get("error").is_none(), "{opened}");
+    assert!(updated.get("error").is_none(), "{updated}");
+    let side = opened["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client.idle(&sid, &side).await;
+
+    let session = live_session(&server, &sid);
+    let side_prompt = session
+        .line(&side)
+        .unwrap()
+        .service::<dim_agent_capabilities::prompt::Prompt>()
+        .unwrap();
+    let target = prompt_sources::language_update().reload.pop().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if side_prompt.adopted_version(target.clone()) == Some(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("the newly opened side branch converges to language version 1");
+
+    let blocks = language_blocks_on(&session, &side).await;
+    let (last, retire) = blocks.last().expect("a language block on side branch");
+    assert!(!retire, "{blocks:?}");
+    assert!(last.contains(&format!("{BLOCK}Japanese.")), "{blocks:?}");
+
+    client.submit_on(&sid, &side, "check language").await;
+    let text = last_request_text_on(&session, &side).await;
+    assert!(text.contains(&format!("{BLOCK}Japanese.")), "{text}");
+    assert!(
+        text.rfind(&format!("{BLOCK}Japanese.")) > text.rfind(&format!("{BLOCK}English.")),
+        "{text}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_version_adoption_never_overwrites_newer_language_update() {
+    let home = Home::new();
+    let server = launch(&home, true).await;
+    let mut client = Client::connect(&server).await;
+    let sid = client.create(&home, json!({})).await;
+    client.submit(&sid, "first").await;
+
+    let first = client.update(&sid, json!("ja")).await;
+    assert_eq!(first["result"]["outcome"], "adopted", "{first}");
+    let second = client.update(&sid, json!("fr")).await;
+    assert_eq!(second["result"]["outcome"], "adopted", "{second}");
+
+    let session = live_session(&server, &sid);
+    let blocks_before = language_blocks(&session).await;
+    assert_eq!(blocks_before.len(), 2, "{blocks_before:?}");
+    let main_prompt = session
+        .line("main")
+        .unwrap()
+        .service::<dim_agent_capabilities::prompt::Prompt>()
+        .unwrap();
+    let target = prompt_sources::language_update().reload.pop().unwrap();
+    let stale_request = dim_agent_capabilities::prompt::PromptConfigure {
+        model: None,
+        sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+            target: target.clone(),
+            entry: prompt_sources::language_entry(
+                Some(dim_agent_runtime::ReplyLanguage::Japanese),
+                target.scope.clone(),
+            ),
+            version: Some(1),
+        }],
+        reload: Vec::new(),
+    };
+    let outcome = main_prompt.configure(stale_request).await.unwrap();
+    assert_eq!(outcome, dim_agent_runtime::ConfigureOutcome::Superseded);
+    assert_eq!(main_prompt.adopted_version(target), Some(2));
+    assert_eq!(language_blocks(&session).await, blocks_before);
+
+    client.submit(&sid, "second").await;
+    let text = last_request_text(&session).await;
+    assert_eq!(
+        text.matches(&format!("{BLOCK}Japanese.")).count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches(&format!("{BLOCK}French.")).count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.rfind(&format!("{BLOCK}French.")) > text.rfind(&format!("{BLOCK}Japanese.")),
+        "{text}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_language_adoption_is_retried_by_branch_fallback() {
+    let home = Home::new();
+    let server = launch(&home, true).await;
+    let mut client = Client::connect(&server).await;
+    let sid = client.create(&home, json!({"language": "en"})).await;
+    client.submit(&sid, "first").await;
+
+    let session = live_session(&server, &sid);
+    let language = session
+        .session_service::<prompt_sources::SessionLanguage>()
+        .unwrap();
+    let main_prompt = session
+        .line("main")
+        .unwrap()
+        .service::<dim_agent_capabilities::prompt::Prompt>()
+        .unwrap();
+    let target = prompt_sources::language_update().reload.pop().unwrap();
+
+    let bad_entry = dim_agent_types::PromptEntry {
+        source: "mismatched/source".into(),
+        version: "bad".into(),
+        body: "bad".into(),
+        scope: target.scope.clone(),
+        delivery: dim_agent_types::PromptDelivery::State,
+        order: 220,
+    };
+    let bad_request = dim_agent_capabilities::prompt::PromptConfigure {
+        model: None,
+        sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+            target: target.clone(),
+            entry: Some(bad_entry),
+            version: Some(1),
+        }],
+        reload: Vec::new(),
+    };
+    let failed = main_prompt.configure(bad_request).await;
+    assert!(failed.is_err(), "mismatched source adoption must fail");
+    assert_eq!(
+        main_prompt.adopted_version(target.clone()),
+        None,
+        "failed adoption must not advance adoptedVersion"
+    );
+
+    let change = language.set(Some(dim_agent_runtime::ReplyLanguage::German));
+    assert_eq!(
+        change.previous,
+        Some(dim_agent_runtime::ReplyLanguage::English)
+    );
+    assert_eq!(change.version, 1);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if main_prompt.adopted_version(target.clone()) == Some(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("branch fallback retries and converges to language version 1");
+
+    let blocks = language_blocks(&session).await;
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert!(!blocks[1].1, "{blocks:?}");
+    assert!(
+        blocks[1].0.contains(&format!("{BLOCK}German.")),
+        "{blocks:?}"
+    );
+
+    client.submit(&sid, "after retry").await;
+    let text = last_request_text(&session).await;
+    assert_eq!(
+        text.matches(&format!("{BLOCK}German.")).count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.rfind(&format!("{BLOCK}German.")) > text.rfind(&format!("{BLOCK}English.")),
+        "{text}"
+    );
 
     drop(client);
     server.shutdown();

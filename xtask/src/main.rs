@@ -191,7 +191,7 @@ async fn configured_agent()
         builder
             .session_value(Arc::new(HistoryRenderer::default()))
             .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
-            .session_value(Arc::new(ToolHost(Arc::new(MockTools))));
+            .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))));
         dim_agent_aimux::install(&mut builder);
         builder.plugin(|_| Ok(Box::new(AimuxPlugin::default())));
         builder.plugin(move |_| Ok(Box::new(ConfiguredModelsPlugin(models.clone()))));
@@ -822,8 +822,8 @@ fn instances(
         let status = session.state(&branch.id)?;
         let phase = session
             .line(&branch.id)
-            .map(|owner| owner.get::<LoopSnapshot>())?
-            .map_or(LoopPhase::Idle, |s| s.phase);
+            .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
+            .map_or(LoopPhase::Idle, |agent| agent.state().phase);
         let queued = session
             .line(&branch.id)
             .map(|owner| owner.get::<InputSnapshot>())?

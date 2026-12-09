@@ -163,20 +163,20 @@ async fn model_adoption_preserves_enabled_tools_on_initialization_and_refresh() 
             .await
             .unwrap();
         if !initial {
-            session.configure(update, "main").await.unwrap();
+            configure_update(&session, "main", update).await.unwrap();
         }
         for model in ["selected", "refreshed"] {
             if model == "refreshed" {
-                session
-                    .configure(
-                        ConfigureUpdate {
-                            sources: vec![],
-                            model: Some(configuration(model)),
-                        },
-                        "main",
-                    )
-                    .await
-                    .unwrap();
+                configure_update(
+                    &session,
+                    "main",
+                    ConfigureUpdate {
+                        sources: vec![],
+                        model: Some(configuration(model)),
+                    },
+                )
+                .await
+                .unwrap();
             }
             session
                 .submit(
@@ -258,21 +258,21 @@ async fn input_guide_survives_configuration_refresh_and_revocation_without_dupli
                     Reply::Entry(entry("rules", &version.to_string(), expected)),
                 );
             }
-            session
-                .configure(
-                    ConfigureUpdate {
-                        sources: vec![PromptSourceTarget {
-                            source: "rules".into(),
-                            scope: PromptScope::Branch {
-                                timeline: "main".into(),
-                            },
-                        }],
-                        model: Some(configuration("configured-model")),
-                    },
-                    "main",
-                )
-                .await
-                .unwrap();
+            configure_update(
+                &session,
+                "main",
+                ConfigureUpdate {
+                    sources: vec![PromptSourceTarget {
+                        source: "rules".into(),
+                        scope: PromptScope::Branch {
+                            timeline: "main".into(),
+                        },
+                    }],
+                    model: Some(configuration("configured-model")),
+                },
+            )
+            .await
+            .unwrap();
         }
         session
             .submit(format!("turn {version}"), InputMode::Queue, "main")
@@ -399,7 +399,7 @@ fn builder_with_context(host: Arc<Prompts>, prepare: Arc<dyn PrepareContext>) ->
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(prepare)))
         .session_value(Arc::new(ContextModelHost(None)))
         .session_value(Arc::new(CompactionStrategyHost(None)))
@@ -469,21 +469,21 @@ async fn configuration_publication_preserves_trusted_before_changes_atomically()
             .unwrap();
 
         assert_eq!(
-            session
-                .configure(
-                    ConfigureUpdate {
-                        sources: vec![PromptSourceTarget {
-                            source: "rules".into(),
-                            scope: PromptScope::Branch {
-                                timeline: "main".into(),
-                            },
-                        }],
-                        model: Some(configuration("one")),
-                    },
-                    "main",
-                )
-                .await
-                .unwrap(),
+            configure_update(
+                &session,
+                "main",
+                ConfigureUpdate {
+                    sources: vec![PromptSourceTarget {
+                        source: "rules".into(),
+                        scope: PromptScope::Branch {
+                            timeline: "main".into(),
+                        },
+                    }],
+                    model: Some(configuration("one")),
+                },
+            )
+            .await
+            .unwrap(),
             ConfigureOutcome::Adopted
         );
         let events = chain_events(&session, "main", ..).await.unwrap();
@@ -567,16 +567,16 @@ async fn prepared_model_call_keeps_its_configuration_while_later_turn_uses_refre
                 timeline: "main".into(),
             },
         };
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: vec![target.clone()],
-                    model: Some(configuration("one")),
-                },
-                "main",
-            )
-            .await
-            .unwrap();
+        configure_update(
+            &session,
+            "main",
+            ConfigureUpdate {
+                sources: vec![target.clone()],
+                model: Some(configuration("one")),
+            },
+        )
+        .await
+        .unwrap();
         let version_one = chain_events(&session, "main", ..)
             .await
             .unwrap()
@@ -615,27 +615,32 @@ async fn prepared_model_call_keeps_its_configuration_while_later_turn_uses_refre
             Reply::Entry(entry("rules", "2", "rules two")),
         );
         if frozen {
-            dim_agent_capabilities::prompt::configure_loaded(
-                session
-                    .line("main")
-                    .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-                    .unwrap(),
-                Some(configuration("two")),
-                vec![(target, Some(entry("rules", "2", "rules two")))],
+            session
+                .line("main")
+                .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+                .unwrap()
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    model: Some(configuration("two")),
+                    sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target,
+                        entry: Some(entry("rules", "2", "rules two")),
+                        version: None,
+                    }],
+                    reload: Vec::new(),
+                })
+                .await
+                .unwrap();
+        } else {
+            configure_update(
+                &session,
+                "main",
+                ConfigureUpdate {
+                    sources: vec![target],
+                    model: Some(configuration("two")),
+                },
             )
             .await
             .unwrap();
-        } else {
-            session
-                .configure(
-                    ConfigureUpdate {
-                        sources: vec![target],
-                        model: Some(configuration("two")),
-                    },
-                    "main",
-                )
-                .await
-                .unwrap();
         }
         release.notify_waiters();
         session.idle(&child).await.unwrap();
@@ -744,16 +749,16 @@ async fn a_line_records_the_system_it_sends_across_a_parent_block() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    session
-        .configure(
-            ConfigureUpdate {
-                sources: vec![],
-                model: Some(configuration("one")),
-            },
-            "main",
-        )
-        .await
-        .unwrap();
+    configure_update(
+        &session,
+        "main",
+        ConfigureUpdate {
+            sources: vec![],
+            model: Some(configuration("one")),
+        },
+    )
+    .await
+    .unwrap();
     session
         .submit("on main".into(), InputMode::Queue, "main")
         .await
@@ -886,43 +891,64 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
             Some(entry("rules", "1", "rules one")),
         )];
         let adopted = if frozen {
-            dim_agent_capabilities::prompt::configure_loaded(
-                session
-                    .line("main")
-                    .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-                    .unwrap(),
-                Some(configuration("one")),
-                frozen_sources.clone(),
+            session
+                .line("main")
+                .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+                .unwrap()
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    model: Some(configuration("one")),
+                    sources: frozen_sources
+                        .iter()
+                        .cloned()
+                        .map(|(target, entry)| {
+                            dim_agent_capabilities::prompt::PromptSourceAdoption {
+                                target,
+                                entry,
+                                version: None,
+                            }
+                        })
+                        .collect(),
+                    reload: Vec::new(),
+                })
+                .await
+                .unwrap()
+        } else {
+            configure_update(
+                &session,
+                "main",
+                ConfigureUpdate {
+                    sources: frozen_sources
+                        .iter()
+                        .map(|(target, _)| target.clone())
+                        .collect(),
+                    model: Some(configuration("one")),
+                },
             )
             .await
             .unwrap()
-        } else {
-            session
-                .configure(
-                    ConfigureUpdate {
-                        sources: frozen_sources
-                            .iter()
-                            .map(|(target, _)| target.clone())
-                            .collect(),
-                        model: Some(configuration("one")),
-                    },
-                    "main",
-                )
-                .await
-                .unwrap()
         };
         assert_eq!(adopted, ConfigureOutcome::Adopted);
         assert_eq!(
-            dim_agent_capabilities::prompt::configure_loaded(
-                session
-                    .line("main")
-                    .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-                    .unwrap(),
-                Some(configuration("one")),
-                frozen_sources
-            )
-            .await
-            .unwrap(),
+            session
+                .line("main")
+                .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+                .unwrap()
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    model: Some(configuration("one")),
+                    sources: frozen_sources
+                        .into_iter()
+                        .map(|(target, entry)| {
+                            dim_agent_capabilities::prompt::PromptSourceAdoption {
+                                target,
+                                entry,
+                                version: None,
+                            }
+                        })
+                        .collect(),
+                    reload: Vec::new(),
+                })
+                .await
+                .unwrap(),
             ConfigureOutcome::Unchanged
         );
         assert_eq!(
@@ -950,21 +976,21 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
             .filter(|event| matches!(event.kind, EventKind::ContextConfigured(_)))
             .count();
         assert!(
-            session
-                .configure(
-                    ConfigureUpdate {
-                        sources: vec![PromptSourceTarget {
-                            source: "broken".into(),
-                            scope: PromptScope::Branch {
-                                timeline: "main".into()
-                            }
-                        }],
-                        model: Some(configuration("broken")),
-                    },
-                    "main"
-                )
-                .await
-                .is_err()
+            configure_update(
+                &session,
+                "main",
+                ConfigureUpdate {
+                    sources: vec![PromptSourceTarget {
+                        source: "broken".into(),
+                        scope: PromptScope::Branch {
+                            timeline: "main".into()
+                        }
+                    }],
+                    model: Some(configuration("broken")),
+                },
+            )
+            .await
+            .is_err()
         );
         assert_eq!(
             chain_events(&session, "main", ..)
@@ -993,16 +1019,16 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
         let inherited = chain_events(&session, &child, ..).await.unwrap();
         assert!(inherited.iter().any(|event| matches!(&event.kind, EventKind::PromptChanged(data) if data.changes.iter().any(|change| matches!(change, PromptChange::Set { entry } if entry.version == "1")))));
         session.idle(&child).await.unwrap();
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: vec![],
-                    model: Some(configuration("two")),
-                },
-                "main",
-            )
-            .await
-            .unwrap();
+        configure_update(
+            &session,
+            "main",
+            ConfigureUpdate {
+                sources: vec![],
+                model: Some(configuration("two")),
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(
             session
                 .line(&child)
@@ -1027,21 +1053,21 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
         );
         host.0.lock().unwrap().remove("rules");
         assert_eq!(
-            session
-                .configure(
-                    ConfigureUpdate {
-                        sources: vec![PromptSourceTarget {
-                            source: "rules".into(),
-                            scope: PromptScope::Branch {
-                                timeline: "main".into()
-                            }
-                        }],
-                        model: None,
-                    },
-                    &child
-                )
-                .await
-                .unwrap(),
+            configure_update(
+                &session,
+                &child,
+                ConfigureUpdate {
+                    sources: vec![PromptSourceTarget {
+                        source: "rules".into(),
+                        scope: PromptScope::Branch {
+                            timeline: "main".into()
+                        }
+                    }],
+                    model: None,
+                },
+            )
+            .await
+            .unwrap(),
             ConfigureOutcome::Adopted
         );
         let child_state = session
@@ -1061,21 +1087,21 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
             Reply::Entry(entry("rules", "2", "child rules")),
         );
         assert_eq!(
-            session
-                .configure(
-                    ConfigureUpdate {
-                        sources: vec![PromptSourceTarget {
-                            source: "rules".into(),
-                            scope: PromptScope::Branch {
-                                timeline: "main".into()
-                            }
-                        }],
-                        model: None,
-                    },
-                    &child
-                )
-                .await
-                .unwrap(),
+            configure_update(
+                &session,
+                &child,
+                ConfigureUpdate {
+                    sources: vec![PromptSourceTarget {
+                        source: "rules".into(),
+                        scope: PromptScope::Branch {
+                            timeline: "main".into()
+                        }
+                    }],
+                    model: None,
+                },
+            )
+            .await
+            .unwrap(),
             ConfigureOutcome::Adopted
         );
         assert_eq!(
@@ -1128,16 +1154,16 @@ async fn overlapping_load_is_superseded_and_close_joins_cancellation() {
             let session = session.clone();
             let target = target.clone();
             async move {
-                session
-                    .configure(
-                        ConfigureUpdate {
-                            sources: vec![target],
-                            model: None,
-                        },
-                        "main",
-                    )
-                    .await
-                    .unwrap()
+                configure_update(
+                    &session,
+                    "main",
+                    ConfigureUpdate {
+                        sources: vec![target],
+                        model: None,
+                    },
+                )
+                .await
+                .unwrap()
             }
         });
         started.notified().await;
@@ -1149,29 +1175,32 @@ async fn overlapping_load_is_superseded_and_close_joins_cancellation() {
             let session = session.clone();
             async move {
                 if frozen {
-                    dim_agent_capabilities::prompt::configure_loaded(
-                        session
-                            .line("main")
-                            .and_then(|line| {
-                                line.service::<dim_agent_capabilities::prompt::Prompt>()
-                            })
-                            .unwrap(),
-                        Some(configuration("one")),
-                        vec![(target, Some(entry("rules", "new", "new")))],
+                    session
+                        .line("main")
+                        .and_then(|line| line.service::<dim_agent_capabilities::prompt::Prompt>())
+                        .unwrap()
+                        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                            model: Some(configuration("one")),
+                            sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                                target,
+                                entry: Some(entry("rules", "new", "new")),
+                                version: None,
+                            }],
+                            reload: Vec::new(),
+                        })
+                        .await
+                        .unwrap()
+                } else {
+                    configure_update(
+                        &session,
+                        "main",
+                        ConfigureUpdate {
+                            sources: vec![target],
+                            model: Some(configuration("one")),
+                        },
                     )
                     .await
                     .unwrap()
-                } else {
-                    session
-                        .configure(
-                            ConfigureUpdate {
-                                sources: vec![target],
-                                model: Some(configuration("one")),
-                            },
-                            "main",
-                        )
-                        .await
-                        .unwrap()
                 }
             }
         });
@@ -1208,20 +1237,20 @@ async fn overlapping_load_is_superseded_and_close_joins_cancellation() {
         let pending = tokio::spawn({
             let session = session.clone();
             async move {
-                session
-                    .configure(
-                        ConfigureUpdate {
-                            sources: vec![PromptSourceTarget {
-                                source: "rules".into(),
-                                scope: PromptScope::Branch {
-                                    timeline: "main".into(),
-                                },
-                            }],
-                            model: None,
-                        },
-                        "main",
-                    )
-                    .await
+                configure_update(
+                    &session,
+                    "main",
+                    ConfigureUpdate {
+                        sources: vec![PromptSourceTarget {
+                            source: "rules".into(),
+                            scope: PromptScope::Branch {
+                                timeline: "main".into(),
+                            },
+                        }],
+                        model: None,
+                    },
+                )
+                .await
             }
         });
         started.notified().await;
@@ -1243,7 +1272,8 @@ async fn overlapping_load_is_superseded_and_close_joins_cancellation() {
             .unwrap();
         assert!(matches!(
             pending.await.unwrap(),
-            Ok(ConfigureOutcome::Superseded) | Err(AgentError::Closed(_))
+            Ok(ConfigureOutcome::Superseded)
+                | Err(dim_agent_capabilities::prompt::PromptConfigureError::Closed { .. })
         ));
     }
 }
@@ -2269,7 +2299,7 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
     assert_eq!(
         session
             .line("main")
-            .and_then(|owner| owner.service::<dyn LoopState>())
+            .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
             .unwrap()
             .state()
             .phase,
@@ -2366,16 +2396,16 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
         configuration("identity-only-model"),
     ] {
         assert_eq!(
-            session
-                .configure(
-                    ConfigureUpdate {
-                        sources: Vec::new(),
-                        model: Some(selection.clone())
-                    },
-                    "main"
-                )
-                .await
-                .unwrap(),
+            configure_update(
+                &session,
+                "main",
+                ConfigureUpdate {
+                    sources: Vec::new(),
+                    model: Some(selection.clone())
+                },
+            )
+            .await
+            .unwrap(),
             ConfigureOutcome::Adopted
         );
         session
@@ -2678,11 +2708,13 @@ async fn same_body_new_version_reconfigures_but_identical_update_is_unchanged() 
         model: Some(configuration("one")),
     };
     assert_eq!(
-        session.configure(update.clone(), "main").await.unwrap(),
+        configure_update(&session, "main", update.clone())
+            .await
+            .unwrap(),
         ConfigureOutcome::Adopted
     );
     assert_eq!(
-        session.configure(update, "main").await.unwrap(),
+        configure_update(&session, "main", update).await.unwrap(),
         ConfigureOutcome::Unchanged
     );
     host.0.lock().unwrap().insert(
@@ -2690,16 +2722,16 @@ async fn same_body_new_version_reconfigures_but_identical_update_is_unchanged() 
         Reply::Entry(entry("rules", "2", "same body")),
     );
     assert_eq!(
-        session
-            .configure(
-                ConfigureUpdate {
-                    sources: vec![target],
-                    model: None,
-                },
-                "main",
-            )
-            .await
-            .unwrap(),
+        configure_update(
+            &session,
+            "main",
+            ConfigureUpdate {
+                sources: vec![target],
+                model: None,
+            },
+        )
+        .await
+        .unwrap(),
         ConfigureOutcome::Adopted
     );
     let configured = chain_events(&session, "main", ..)
@@ -2730,16 +2762,16 @@ async fn duplicate_targets_are_rejected_before_loading() {
             timeline: "main".into(),
         },
     };
-    let error = session
-        .configure(
-            ConfigureUpdate {
-                sources: vec![target.clone(), target],
-                model: Some(configuration("one")),
-            },
-            "main",
-        )
-        .await
-        .unwrap_err();
+    let error = configure_update(
+        &session,
+        "main",
+        ConfigureUpdate {
+            sources: vec![target.clone(), target],
+            model: Some(configuration("one")),
+        },
+    )
+    .await
+    .unwrap_err();
     assert!(error.to_string().contains("duplicate prompt target"));
     agent.close().await.unwrap();
 }
@@ -2769,40 +2801,40 @@ async fn large_request_can_supersede_a_consumed_load_without_a_history_byte_budg
     let first = tokio::spawn({
         let session = session.clone();
         async move {
-            session
-                .configure(
-                    ConfigureUpdate {
-                        sources: vec![PromptSourceTarget {
-                            source: "rules".into(),
-                            scope: PromptScope::Branch {
-                                timeline: "main".into(),
-                            },
-                        }],
-                        model: Some(configuration("one")),
-                    },
-                    "main",
-                )
-                .await
+            configure_update(
+                &session,
+                "main",
+                ConfigureUpdate {
+                    sources: vec![PromptSourceTarget {
+                        source: "rules".into(),
+                        scope: PromptScope::Branch {
+                            timeline: "main".into(),
+                        },
+                    }],
+                    model: Some(configuration("one")),
+                },
+            )
+            .await
         }
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
     let second = tokio::spawn({
         let session = session.clone();
         async move {
-            session
-                .configure(
-                    ConfigureUpdate {
-                        sources: vec![PromptSourceTarget {
-                            source: "rules".into(),
-                            scope: PromptScope::Branch {
-                                timeline: "main".into(),
-                            },
-                        }],
-                        model: Some(configuration("one")),
-                    },
-                    "main",
-                )
-                .await
+            configure_update(
+                &session,
+                "main",
+                ConfigureUpdate {
+                    sources: vec![PromptSourceTarget {
+                        source: "rules".into(),
+                        scope: PromptScope::Branch {
+                            timeline: "main".into(),
+                        },
+                    }],
+                    model: Some(configuration("one")),
+                },
+            )
+            .await
         }
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2823,30 +2855,35 @@ async fn loader_panic_is_reported_to_the_agent_supervisor() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    let error = session
-        .configure(
-            ConfigureUpdate {
-                sources: vec![PromptSourceTarget {
-                    source: "panic".into(),
-                    scope: PromptScope::Branch {
-                        timeline: "main".into(),
-                    },
-                }],
-                model: None,
-            },
-            "main",
-        )
+    let prompt = session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap();
+    let error = prompt
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            reload: vec![PromptSourceTarget {
+                source: "panic".into(),
+                scope: PromptScope::Branch {
+                    timeline: "main".into(),
+                },
+            }],
+            ..Default::default()
+        })
         .await
         .unwrap_err();
     assert!(error.to_string().contains("prompt host panicked"));
-    let supervised = session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(configuration("never")),
-            },
-            "main",
-        )
+    assert!(
+        session
+            .failure()
+            .expect("the loader panic reached the session supervisor")
+            .to_string()
+            .contains("prompt host panicked")
+    );
+    let supervised = prompt
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(configuration("never")),
+            ..Default::default()
+        })
         .await
         .unwrap_err();
     assert!(supervised.to_string().contains("prompt host panicked"));
@@ -3012,16 +3049,21 @@ async fn frozen_configuration_rejects_mismatched_identity_and_nonbranch_system_e
         ),
     ] {
         assert!(matches!(
-            dim_agent_capabilities::prompt::configure_loaded(
-                session
-                    .line("main")
-                    .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-                    .unwrap(),
-                Some(configuration("invalid")),
-                vec![(target, Some(value))]
-            )
-            .await,
-            Err(AgentError::InvalidInput(_))
+            session
+                .line("main")
+                .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+                .unwrap()
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    model: Some(configuration("invalid")),
+                    sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target,
+                        entry: Some(value),
+                        version: None,
+                    }],
+                    reload: Vec::new(),
+                })
+                .await,
+            Err(dim_agent_capabilities::prompt::PromptConfigureError::InvalidInput { .. })
         ));
         assert_eq!(session.sequence("main").unwrap(), before);
     }
@@ -3121,5 +3163,175 @@ async fn a_call_a_before_hook_removed_is_refused() {
         )
     });
     assert!(!executed, "the removed call never ran: {events:?}");
+    agent.close().await.unwrap();
+}
+
+async fn configure_update(
+    session: &Session,
+    branch: &str,
+    update: ConfigureUpdate,
+) -> std::result::Result<ConfigureOutcome, dim_agent_capabilities::prompt::PromptConfigureError> {
+    session
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: update.model,
+            sources: Vec::new(),
+            reload: update.sources,
+        })
+        .await
+}
+
+#[tokio::test]
+async fn one_configure_distinguishes_reload_adopt_and_withdraw_without_starting_a_turn() {
+    let host = Arc::new(Prompts(Mutex::new(BTreeMap::from([(
+        "loaded".into(),
+        Reply::Entry(entry("loaded", "1", "loaded one")),
+    )]))));
+    let agent = MinimalHost::start(&builder(host.clone())).await.unwrap();
+    let session = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let scope = PromptScope::Branch {
+        timeline: "main".into(),
+    };
+    let target = |source: &str| PromptSourceTarget {
+        source: source.into(),
+        scope: scope.clone(),
+    };
+    let prompt = session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap();
+    assert_eq!(
+        prompt
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(configuration("one")),
+                sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                    target: target("given"),
+                    entry: Some(entry("given", "1", "given one")),
+                    version: None,
+                }],
+                reload: vec![target("loaded")],
+            })
+            .await
+            .unwrap(),
+        ConfigureOutcome::Adopted
+    );
+    let adopted = |session: &Session| {
+        session
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
+            .unwrap()
+            .unwrap()
+            .entries
+    };
+    let entries = adopted(&session);
+    assert_eq!(
+        entries
+            .get(&("given".into(), scope.clone()))
+            .map(|entry| entry.body.as_str()),
+        Some("given one"),
+        "the value the caller read is adopted as given"
+    );
+    assert_eq!(
+        entries
+            .get(&("loaded".into(), scope.clone()))
+            .map(|entry| entry.body.as_str()),
+        Some("loaded one"),
+        "a reload target is read by the owner inside the operation"
+    );
+
+    host.0.lock().unwrap().insert(
+        "loaded".into(),
+        Reply::Entry(entry("loaded", "2", "loaded two")),
+    );
+    assert_eq!(
+        prompt
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                reload: vec![target("loaded")],
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        ConfigureOutcome::Adopted
+    );
+    assert_eq!(
+        adopted(&session)
+            .get(&("loaded".into(), scope.clone()))
+            .map(|entry| entry.body.as_str()),
+        Some("loaded two"),
+        "reload reads updated source content from PromptSources"
+    );
+
+    assert_eq!(
+        prompt
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                    target: target("given"),
+                    entry: None,
+                    version: None,
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        ConfigureOutcome::Adopted
+    );
+    let entries = adopted(&session);
+    assert!(
+        !entries.contains_key(&("given".into(), scope.clone())),
+        "an absent given value retires the source"
+    );
+    assert!(
+        entries.contains_key(&("loaded".into(), scope.clone())),
+        "a source this configure did not name keeps its entry"
+    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::TurnStart(_))),
+        "configure operations must not start a turn"
+    );
+
+    let duplicate = prompt
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                target: target("loaded"),
+                entry: None,
+                version: None,
+            }],
+            reload: vec![target("loaded")],
+            model: None,
+        })
+        .await
+        .expect_err("the same target in both sources and reload is rejected");
+    assert!(
+        matches!(
+            duplicate,
+            dim_agent_capabilities::prompt::PromptConfigureError::InvalidInput { .. }
+        ),
+        "{duplicate:?}"
+    );
+
+    host.0.lock().unwrap().insert("broken".into(), Reply::Fail);
+    let failed = prompt
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            reload: vec![target("broken")],
+            ..Default::default()
+        })
+        .await
+        .expect_err("a failing reload target reports source_failed");
+    assert!(
+        matches!(
+            failed,
+            dim_agent_capabilities::prompt::PromptConfigureError::SourceFailed { .. }
+        ),
+        "{failed:?}"
+    );
+
     agent.close().await.unwrap();
 }

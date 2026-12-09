@@ -3,6 +3,11 @@ use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
     host::*,
+    provider_service::{
+        CredentialReply, CredentialRequest, InvokeReply, InvokeRequest, MediaRouteReply,
+        MediaRouteRequest, PreferencesRequest, ProviderOperations, ProviderService, ResolveRequest,
+        RetainStartupRequest, SelectableReply, SelectableRequest, cancelled_on,
+    },
     tool_registry::{ToolContribution, ToolRegistry, definition},
 };
 use dim_agent_runtime::{BranchLifecycle, testing::branch_events, *};
@@ -273,24 +278,100 @@ impl DynPlugin for ObserveSelection {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let selection = ctx.require::<ModelSelectionHost>()?;
-            let script = self.script.clone();
-            let observed = ModelSelectionHost::new(Arc::new(move |request, cancel| {
-                let selection = selection.clone();
-                let script = script.clone();
-                Box::pin(async move {
-                    let result = selection.resolve(request, cancel).await;
-                    script.selections.fetch_add(1, Ordering::SeqCst);
-                    result.map_err(|error| HostError::failed(error.to_string()))
-                })
+            let inner = ctx.require::<ProviderService>()?;
+            let observed = ProviderService::new(Arc::new(Observed {
+                inner,
+                script: self.script.clone(),
             }));
-            let ctx = ctx.isolate(
-                TypeKey::of::<ModelSelectionHost>(),
-                "fixture-image-selection",
-            );
+            let ctx = ctx.isolate(TypeKey::of::<ProviderService>(), "fixture-image-selection");
             ctx.provide(observed)?;
             self.modality.apply(&ctx).await
         })
+    }
+}
+
+struct Observed {
+    inner: Arc<ProviderService>,
+    script: Arc<Script>,
+}
+
+fn unobserved(operation: &str) -> HostError {
+    HostError::failed(format!("the image test does not observe {operation}"))
+}
+
+impl ProviderOperations for Observed {
+    fn resolve(
+        &self,
+        request: ResolveRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelSelection> {
+        let inner = self.inner.clone();
+        let script = self.script.clone();
+        Box::pin(async move {
+            let result = inner.resolve(request).await;
+            script.selections.fetch_add(1, Ordering::SeqCst);
+            result.map_err(|error| HostError::failed(error.to_string()))
+        })
+    }
+
+    fn preferences(
+        &self,
+        _request: PreferencesRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelSelection> {
+        Box::pin(async { Err(unobserved("preferences")) })
+    }
+
+    fn selectable(
+        &self,
+        request: SelectableRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, SelectableReply> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            inner
+                .selectable(request)
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))
+        })
+    }
+
+    fn invoke(
+        &self,
+        request: InvokeRequest,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, InvokeReply> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            inner
+                .invoke(request, cancelled_on(&cancel))
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))
+        })
+    }
+
+    fn retain_startup(
+        &self,
+        _request: RetainStartupRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ()> {
+        Box::pin(async { Err(unobserved("retainStartup")) })
+    }
+
+    fn media_route(
+        &self,
+        _request: MediaRouteRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, MediaRouteReply> {
+        Box::pin(async { Err(unobserved("mediaRoute")) })
+    }
+
+    fn credential(
+        &self,
+        _request: CredentialRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, CredentialReply> {
+        Box::pin(async { Err(unobserved("credential")) })
     }
 }
 
@@ -336,6 +417,10 @@ impl Fixture {
         );
         defaults::tool_host(&mut builder, Arc::new(ReadImage));
         names::register::<dim_modality::ModalityAdapterService>(builder.catalog_mut(), None);
+        dim_agent_runtime::names::register::<dim_modality::ModalityTargets>(
+            builder.catalog_mut(),
+            None,
+        );
         builder.catalog_mut().register_shared("modalityTargets");
         let observed = script.clone();
         builder.optional_plugin(move |names| {
@@ -623,13 +708,13 @@ async fn attach_image(
         .await
         .unwrap();
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(model),
-                ..Default::default()
-            },
-            branch,
-        )
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(model),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let source = ImageSource {
@@ -679,13 +764,13 @@ fn selection(model_id: &str, vision: bool, session: &str) -> ModelSelection {
 }
 async fn configure_model(session: &Session, branch: &str, model_id: &str, vision: bool) {
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(selection(model_id, vision, session.id())),
-                ..Default::default()
-            },
-            branch,
-        )
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selection(model_id, vision, session.id())),
+            ..Default::default()
+        })
         .await
         .unwrap();
 }

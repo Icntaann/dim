@@ -1,41 +1,11 @@
 use crate::{Branch, Result};
-use dim_agent_types::{ModelFailureKind, ModelSelection, PromptScope};
+use dim_agent_types::{ModelSelection, PromptScope};
 use rutis::host::BoxFuture;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use tokio::sync::watch;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InputSnapshot {
     pub queued: usize,
-}
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ModelProgress {
-    pub turn_id: Option<String>,
-    pub request_id: Option<String>,
-    pub text_part_id: Option<String>,
-    pub thinking_part_id: Option<String>,
-    pub thinking_started_at: Option<u64>,
-    pub text: String,
-    pub text_offset: u64,
-    pub thinking: String,
-    pub thinking_offset: u64,
-    pub tools: Vec<ToolProgress>,
-    pub retry: Option<RetryProgress>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RetryProgress {
-    pub attempt: u8,
-    pub max_attempts: u8,
-    pub retry_at_ms: u64,
-    pub kind: ModelFailureKind,
-    pub reason: Option<String>,
-}
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ToolProgress {
-    pub call_id: String,
-    pub name: String,
-    pub arguments: String,
 }
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -46,14 +16,11 @@ pub enum LoopPhase {
     Stopping,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct LoopSnapshot {
     pub phase: LoopPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
-}
-
-pub trait LoopState: Send + Sync + 'static {
-    fn state(&self) -> LoopSnapshot;
-    fn watch(&self) -> watch::Receiver<LoopSnapshot>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,13 +43,6 @@ pub enum ConfigureOutcome {
     Unchanged,
     Adopted,
     Superseded,
-}
-
-pub trait ConfigureControl: Send + Sync + 'static {
-    fn configure(
-        self: Arc<Self>,
-        update: ConfigureUpdate,
-    ) -> BoxFuture<'static, Result<ConfigureOutcome>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

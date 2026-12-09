@@ -751,6 +751,14 @@ fn declarations(root: &Path) -> Result<String> {
             "dim_agent_capabilities::file_storage::Name",
             "import('./plugin.js').FsEntryName",
         )
+        .declared(
+            "dim_agent_capabilities::skills::SkillIssue",
+            "import('./plugin.js').SkillIssue",
+        )
+        .declared(
+            "dim_agent_capabilities::hooks::HookSourceSnapshot",
+            "import('./plugin.js').HookSourceSnapshot",
+        )
         .declared("serde_json::Value", "import('./plugin.js').BridgeJsonValue")
         .declared("dim_app_server::protocol::SessionIds", "string[]")
         .declared("dim_app_server::protocol::Workspaces", "string | string[]")
@@ -805,6 +813,11 @@ fn declarations(root: &Path) -> Result<String> {
         .declared(
             "dim_agent_types::TimelinePosition",
             "{ branch_id: string; sequence: number | bigint }",
+        )
+        .declared("dim_agent_types::Usage", "import('./plugin.js').ProviderUsage")
+        .declared(
+            "dim_agent_capabilities::provider_service::CompactPercent",
+            "string",
         )
         .declared(
             "dim_agent_types::RecoverySnapshot",

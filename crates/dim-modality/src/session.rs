@@ -8,9 +8,7 @@ use crate::task::TaskState;
 use crate::{ModalityTasks, TaskSubmit};
 use dim_agent_capabilities::file_access::{FileAccessFacts, FileFacts};
 use dim_agent_capabilities::host::{CancelledFn, HostFuture, ToolExecutionContext};
-use dim_agent_capabilities::permission::{
-    AdmissionDecision, AdviseTool, Permission, ToolAdviceReply, ToolAdviceRequest,
-};
+use dim_agent_capabilities::permission::{AdviceReply, AdviceRequest, Decision, Permission};
 use dim_agent_capabilities::tool_registry::{
     ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition,
 };
@@ -654,37 +652,27 @@ impl DynPlugin for ModalityApprovalPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.require_at(&self.permission)?.register_advice(
-                ctx,
-                TOOL,
-                Arc::new(ModalityAdvice),
-            )?;
+            ctx.require_at(&self.permission)?
+                .advise(ctx, TOOL.into(), modality_advice)?;
             Ok(Effect::Done)
         })
     }
 }
 
-struct ModalityAdvice;
-impl AdviseTool for ModalityAdvice {
-    fn advise(
-        &self,
-        request: ToolAdviceRequest,
-        _: CancellationToken,
-    ) -> HostFuture<'_, ToolAdviceReply> {
-        Box::pin(async move {
-            if request.call.name != TOOL
-                || request.risk.as_deref() != Some("network")
-                || request.decision != AdmissionDecision::Ask
-            {
-                return Ok(ToolAdviceReply::None);
-            }
-            Ok(ToolAdviceReply::Ask {
-                reason: format!(
-                    "Tool `{TOOL}` requires approval for network access; the provider bills each generation, and a submitted video job cannot be cancelled by the provider"
-                ),
-            })
+fn modality_advice(request: AdviceRequest) -> BoxFuture<'static, rutis::Result<AdviceReply>> {
+    Box::pin(async move {
+        if request.call.name != TOOL
+            || request.risk.as_deref() != Some("network")
+            || !matches!(request.decision, Decision::Ask { .. })
+        {
+            return Ok(AdviceReply::None);
+        }
+        Ok(AdviceReply::Ask {
+            reason: format!(
+                "Tool `{TOOL}` requires approval for network access; the provider bills each generation, and a submitted video job cannot be cancelled by the provider"
+            ),
         })
-    }
+    })
 }
 
 #[cfg(all(test, not(unix)))]

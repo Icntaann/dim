@@ -3340,7 +3340,7 @@ async fn four_native_apis_preserve_signed_blocks_and_tool_continuation() {
                 ));
             }
             if kind == "gemini" {
-                use aimux_core::{
+                use aimux_provider::{
                     language_model::LanguageModel,
                     language_model_message::{LanguageModelMessage, TextPart, UserPart},
                     options::CallOptions,
@@ -4140,32 +4140,32 @@ async fn native_model_switch_keeps_stored_thinking_for_its_protocol() {
         assert_eq!(claude.endpoint.requests.lock().unwrap().len(), 2);
         let selection = |provider_id: &str| {
             let provider_id = provider_id.to_owned();
-            let host = agent.root().get::<ModelSelectionHost>().unwrap();
+            let host = agent
+                .root()
+                .get::<dim_agent_capabilities::provider_service::ProviderService>()
+                .unwrap();
             async move {
-                host.resolve(
-                    ModelSelectionRequest::at(
-                        Some(ModelId {
-                            provider_id,
-                            model_id: "test-model".into(),
-                        }),
-                        None,
-                    )
-                    .unwrap(),
-                    CancellationToken::new(),
-                )
+                host.resolve(dim_agent_capabilities::provider_service::ResolveRequest {
+                    explicit: Some(ModelId {
+                        provider_id,
+                        model_id: "test-model".into(),
+                    }),
+                    cwd: None,
+                    reasoning_effort: None,
+                })
                 .await
-                    .unwrap()
+                .unwrap()
             }
         };
 
         session
-            .configure(
-                ConfigureUpdate {
-                    model: Some(selection("chat").await),
-                    ..Default::default()
-                },
-                "main",
-            )
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(selection("chat").await),
+                ..Default::default()
+            })
             .await
             .unwrap();
         session
@@ -4198,13 +4198,13 @@ async fn native_model_switch_keeps_stored_thinking_for_its_protocol() {
         assert!(sent.contains("after the switch"), "{sent}");
 
         session
-            .configure(
-                ConfigureUpdate {
-                    model: Some(selection("local").await),
-                    ..Default::default()
-                },
-                "main",
-            )
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(selection("local").await),
+                ..Default::default()
+            })
             .await
             .unwrap();
         session
@@ -5239,11 +5239,11 @@ async fn responses_refusal_deltas_are_visible_text() {
 
 #[tokio::test]
 async fn gemini_signed_text_parts_keep_their_blocks() {
-    use aimux_core::language_model::LanguageModel;
-    use aimux_core::language_model_message::convert_to_language_model_prompt;
-    use aimux_core::message::ModelMessage;
-    use aimux_core::options::CallOptions;
-    use aimux_core::stream_part::StreamPart;
+    use aimux_core::prompt::convert_to_language_model_prompt;
+    use aimux_provider::language_model::LanguageModel;
+    use aimux_provider::options::CallOptions;
+    use aimux_provider::stream_part::StreamPart;
+    use aimux_provider_utils::message::ModelMessage;
     use aimux_providers::google::{GoogleProviderSettings, create_google};
     use futures::StreamExt;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -5435,11 +5435,11 @@ async fn gemini_signature_after_unsigned_text_signs_that_text_and_replays() {
 
 #[tokio::test]
 async fn responses_output_text_parts_and_function_call_ids_are_kept() {
-    use aimux_core::language_model::LanguageModel;
-    use aimux_core::language_model_message::convert_to_language_model_prompt;
-    use aimux_core::message::ModelMessage;
-    use aimux_core::options::CallOptions;
-    use aimux_core::stream_part::StreamPart;
+    use aimux_core::prompt::convert_to_language_model_prompt;
+    use aimux_provider::language_model::LanguageModel;
+    use aimux_provider::options::CallOptions;
+    use aimux_provider::stream_part::StreamPart;
+    use aimux_provider_utils::message::ModelMessage;
     use aimux_providers::openai::{OpenAIProviderSettings, create_openai};
     use futures::StreamExt;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -5504,11 +5504,11 @@ async fn responses_output_text_parts_and_function_call_ids_are_kept() {
 
 #[tokio::test]
 async fn gemini_terminal_chunk_finishes_while_the_body_stays_open() {
-    use aimux_core::language_model::LanguageModel;
-    use aimux_core::language_model_message::convert_to_language_model_prompt;
-    use aimux_core::message::ModelMessage;
-    use aimux_core::options::CallOptions;
-    use aimux_core::stream_part::StreamPart;
+    use aimux_core::prompt::convert_to_language_model_prompt;
+    use aimux_provider::language_model::LanguageModel;
+    use aimux_provider::options::CallOptions;
+    use aimux_provider::stream_part::StreamPart;
+    use aimux_provider_utils::message::ModelMessage;
     use aimux_providers::google::{GoogleProviderSettings, create_google};
     use futures::StreamExt;
     use std::time::Duration;

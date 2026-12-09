@@ -68,75 +68,27 @@ impl Plugin for ConfiguredModelsPlugin {
             generation: ctx.cancellation_token(),
         });
         ctx.provide(ProviderConnectionResolver(resolver.clone()))?;
-        let selection = resolver.clone();
-        dim_agent_capabilities::host::provide_model_selection(
-            ctx,
-            &ModelSelectionHost::new(Arc::new(move |request, cancel| {
-                selection.resolve(request, cancel)
-            })),
-        )?;
         ctx.provide(ModalityConnectionHost(resolver.clone()))?;
-        let selectable = ConfiguredSelectable {
-            models: self.0.clone(),
-        };
-        let modalities = ConfiguredSelectable {
-            models: self.0.clone(),
-        };
-        dim_agent_capabilities::host::provide_selectable_models(
-            ctx,
-            &SelectableModelsHost::new(
-                Arc::new(move |cancel| selectable.selectable(cancel)),
-                Arc::new(move |cancel| modalities.selectable_for_modality(cancel)),
-            ),
-        )?;
-        let auxiliary = Arc::new(crate::auxiliary::ConfiguredAuxiliary {
-            models: self.0.clone(),
-            connection: resolver,
-            host,
-        });
-        dim_agent_capabilities::auxiliary_model::provide(ctx, auxiliary)?;
+        let face = dim_agent_capabilities::provider_service::ProviderService::new(Arc::new(
+            crate::face::ConfiguredFace {
+                models: self.0.clone(),
+                connection: resolver,
+                host,
+            },
+        ));
+        ctx.provide(face)?;
         Ok(())
     }
 }
-struct ConfiguredSelectable {
-    models: Arc<AimuxModels>,
-}
-impl ConfiguredSelectable {
-    fn selectable(
-        &self,
-        cancel: CancellationToken,
-    ) -> HostFuture<'static, Vec<dim_agent_types::ModelCapabilitySnapshot>> {
-        let models = self.models.selectable();
-        Box::pin(async move {
-            if cancel.is_cancelled() {
-                return Err(HostError::Cancelled("selectable models cancelled".into()));
-            }
-            Ok(models)
-        })
-    }
-    fn selectable_for_modality(
-        &self,
-        cancel: CancellationToken,
-    ) -> HostFuture<'static, Vec<dim_agent_types::ModalityModelSnapshot>> {
-        Box::pin(async move {
-            if cancel.is_cancelled() {
-                return Err(HostError::Cancelled(
-                    "selectable modality models cancelled".into(),
-                ));
-            }
-            Ok(Vec::new())
-        })
-    }
-}
 
-struct ConfiguredConnection {
-    models: Arc<AimuxModels>,
-    generation: CancellationToken,
+pub(crate) struct ConfiguredConnection {
+    pub(crate) models: Arc<AimuxModels>,
+    pub(crate) generation: CancellationToken,
 }
 impl ConfiguredConnection {
-    fn resolve(
+    pub(crate) fn resolve(
         &self,
-        request: ModelSelectionRequest,
+        request: dim_agent_capabilities::provider_service::ResolveRequest,
         cancel: CancellationToken,
     ) -> HostFuture<'static, dim_agent_types::ModelSelection> {
         let models = self.models.clone();

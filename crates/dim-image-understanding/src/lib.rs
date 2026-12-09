@@ -4,18 +4,18 @@ use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_capabilities::{
     auxiliary_model::require_sendable_image,
     host::{
-        AuxiliaryErrorCode, AuxiliaryModel, AuxiliaryRequest, HostError, HostFuture,
-        ModelPortError, ModelSelectionHost, ModelSelectionRequest, ModelStopReason, SessionFiles,
-        ToolExecutionContext,
+        HostError, HostFuture, ModelPortError, ModelStopReason, SessionFiles, ToolExecutionContext,
     },
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
+    provider_service::{InvokeMode, InvokeRequest, ProviderService, ResolveRequest, cancelled_on},
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
 };
 use dim_agent_runtime::{AgentBuilder, Feature, Names, SessionScope};
 use dim_agent_types::{
-    Message, MessageContent, MessagePart, ModelId, ModelProtocol, Role, ToolCall, ToolResult,
+    Message, MessageContent, MessagePart, ModelConfig, ModelId, ModelProtocol, ModelRequest, Role,
+    SystemPrompt, ToolCall, ToolResult,
 };
-use dim_modality::{ModalityTargets, TargetReply, TargetRequest};
+use dim_modality::{ModalityTargets, TargetError, TargetReply, TargetRequest};
 use futures_util::{
     FutureExt,
     future::{BoxFuture as Future, Shared},
@@ -83,8 +83,7 @@ struct ImageUnderstanding {
     files: Arc<SessionFiles>,
     identity: Arc<SessionScope>,
     targets: Arc<ModalityTargets>,
-    auxiliary: Arc<AuxiliaryModel>,
-    selection: Arc<ModelSelectionHost>,
+    provider: Arc<ProviderService>,
     indexes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<history::Index>>>>,
     flights: Mutex<HashMap<(String, ReuseKey), Weak<Flight>>>,
     stop: CancellationToken,
@@ -135,7 +134,7 @@ impl ImageUnderstanding {
                     operation: "understand".into(),
                     model: None,
                 },
-                cancel.clone(),
+                dim_agent_capabilities::host::cancelled_on(&cancel),
             )
             .await
         {
@@ -146,13 +145,11 @@ impl ImageUnderstanding {
                     serde_json::to_string(&reasons).expect("Modality reasons"),
                 ));
             }
-            Err(error)
-                if matches!(
-                    error.code.as_str(),
-                    "operation_interrupted" | "service_reloading"
-                ) =>
-            {
-                return Err(HostError::Cancelled(error.message));
+            Err(
+                TargetError::OperationInterrupted { message }
+                | TargetError::ServiceReloading { message },
+            ) => {
+                return Err(HostError::Cancelled(message));
             }
             Err(error) => return Ok(failed("image_understand_failed", error)),
         };
@@ -183,7 +180,7 @@ impl ImageUnderstanding {
             } else {
                 let cancel = self.stop.child_token();
                 let cancelled = cancel.clone();
-                let auxiliary = self.auxiliary.clone();
+                let provider = self.provider.clone();
                 let answer = async move {
                     let parts = vec![
                         MessagePart::Image { source },
@@ -194,21 +191,32 @@ impl ImageUnderstanding {
                             end_time: None,
                         },
                     ];
-                    let request = AuxiliaryRequest {
-                        system: Some(INSTRUCTION.into()),
-                        messages: vec![Message {
+                    let mut request = ModelRequest::new(
+                        target.provider_id.clone(),
+                        target.model_id.clone(),
+                        vec![Message {
                             role: Role::User,
                             content: MessageContent::Parts(parts),
                             response_output: None,
                         }],
-                        max_output_tokens: Some(2048),
-                    };
+                    );
+                    request.system = Some(Arc::new(SystemPrompt::Text(INSTRUCTION.into())));
+                    request.config = Some(ModelConfig {
+                        max_tokens: Some(2048.0),
+                        ..Default::default()
+                    });
                     let reply = tokio::select! {
                         biased;
                         _ = cancelled.cancelled() => {
                             return Err(HostError::Cancelled("Image request cancelled".into()));
                         }
-                        reply = auxiliary.0.complete(target.clone(), request, cancelled.clone()) =>
+                        reply = provider.invoke(
+                            InvokeRequest {
+                                request,
+                                mode: InvokeMode::Once,
+                            },
+                            cancelled_on(&cancelled),
+                        ) =>
                             reply,
                     };
                     match reply {
@@ -241,8 +249,9 @@ impl ImageUnderstanding {
                             }
                             Ok(result)
                         }
-                        Err(error) if error.code == AuxiliaryErrorCode::Cancelled => {
-                            Err(HostError::Cancelled(error.message))
+                        Err(ModelPortError::Cancelled { message })
+                        | Err(ModelPortError::OwnerClosed { message }) => {
+                            Err(HostError::Cancelled(message))
                         }
                         Err(error) => Ok(failed("image_understand_failed", error)),
                     }
@@ -283,18 +292,15 @@ impl ImageUnderstanding {
     async fn route_protocol(
         &self,
         target: &ModelId,
-        cancel: &CancellationToken,
+        _cancel: &CancellationToken,
     ) -> Result<Option<ModelProtocol>, HostError> {
         let selection = match self
-            .selection
-            .resolve(
-                ModelSelectionRequest {
-                    explicit: Some(target.clone()),
-                    cwd: None,
-                    reasoning_effort: None,
-                },
-                cancel.clone(),
-            )
+            .provider
+            .resolve(ResolveRequest {
+                explicit: Some(target.clone()),
+                cwd: None,
+                reasoning_effort: None,
+            })
             .await
         {
             Ok(selection) => selection,
@@ -343,8 +349,7 @@ pub struct ImageUnderstandingPlugin {
     files: Key<SessionFiles>,
     identity: Key<SessionScope>,
     targets: Key<ModalityTargets>,
-    auxiliary: Key<AuxiliaryModel>,
-    selection: Key<ModelSelectionHost>,
+    provider: Key<ProviderService>,
     guide: Key<GuideEntries>,
 }
 
@@ -356,8 +361,7 @@ impl ImageUnderstandingPlugin {
             files: names.key()?,
             identity: names.key()?,
             targets: names.key()?,
-            auxiliary: names.key()?,
-            selection: names.key()?,
+            provider: names.key()?,
             guide: names.key()?,
         })
     }
@@ -374,8 +378,7 @@ impl DynPlugin for ImageUnderstandingPlugin {
             self.files.erase(),
             self.identity.erase(),
             self.targets.erase(),
-            self.auxiliary.erase(),
-            self.selection.erase(),
+            self.provider.erase(),
             self.guide.erase(),
         ]
     }
@@ -392,8 +395,7 @@ impl DynPlugin for ImageUnderstandingPlugin {
                 files: ctx.require_at(&self.files)?,
                 identity: ctx.require_at(&self.identity)?,
                 targets: ctx.require_at(&self.targets)?,
-                auxiliary: ctx.require_at(&self.auxiliary)?,
-                selection: ctx.require_at(&self.selection)?,
+                provider: ctx.require_at(&self.provider)?,
                 indexes: Mutex::default(),
                 flights: Mutex::default(),
                 stop,
