@@ -877,11 +877,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc retour · ↑↓ PgUp PgDn défiler · Home/End aller"
         }
-        "Email text only · the purpose choice does not change the saved ZIP" => {
-            "Texte de l'e-mail uniquement · le choix ne change pas le ZIP enregistré"
-        }
-        "[x] Sensitive values are redacted" => "[x] Les valeurs sensibles sont masquées",
-        "[ ] Sensitive values are not redacted" => "[ ] Les valeurs sensibles ne sont pas masquées",
         "[x] Include chat context (redacted)" => "[x] Inclure le contexte du chat (masqué)",
         "[x] Include chat context (not redacted)" => "[x] Inclure le contexte du chat (non masqué)",
         "[ ] Include chat context" => "[ ] Inclure le contexte du chat",
@@ -891,10 +886,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] Omettre les codes d'erreur",
         "[x] Omit correlation IDs" => "[x] Omettre les IDs de corrélation",
         "[ ] Omit correlation IDs" => "[ ] Omettre les IDs de corrélation",
-        "Save the report ZIP locally" => "Enregistrer le ZIP du rapport localement",
-        "Open an email draft (saves the ZIP first)" => {
-            "Ouvrir un brouillon d'e-mail (enregistre le ZIP avant)"
-        }
+        "Save report ZIP locally" => "Enregistrer le ZIP",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "Inclut version de l'app, système, diagnostics de session et activité récente si disponible."
         }
@@ -966,6 +958,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Refresh report plan" => "Actualiser le plan du rapport",
         "Report ready" => "Rapport prêt",
         "Create an error report" => "Créer un rapport d'erreur",
+        "More options…" => "Plus d'options…",
+        "Collapse extra options" => "Replier les autres options",
+        "[x] Sensitive values are redacted (off = keep originals for evaluation)" => {
+            "[x] Les valeurs sensibles sont masquées (désactivé = conserver les originaux pour l'évaluation)"
+        }
+        "[ ] Not redacted — originals kept for evaluation" => {
+            "[ ] Non masqué — originaux conservés pour l'évaluation"
+        }
+        "Save ZIP + email draft" => "ZIP + brouillon",
+        "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
+            "Les valeurs sensibles sont masquées automatiquement ; le rapport est généré sur votre ordinateur et rien n'est envoyé avant que vous choisissiez de le partager."
+        }
+        "The email draft is for investigating this issue only." => {
+            "Le brouillon d'e-mail sert uniquement à investiguer ce problème."
+        }
+        "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
+            "Masquage désactivé — les originaux sont conservés pour l'évaluation ; rien n'est envoyé avant le partage."
+        }
         "Create a session report" => "Créer un rapport de session",
         "Resetting {field}; the old text is kept in {path}" => {
             "Réinitialisation de {field} ; l'ancien texte est conservé dans {path}"
@@ -1013,20 +1023,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Email unavailable without matching plan and ZIP previews." => {
             "L'e-mail n'est pas disponible sans aperçus concordants du plan et du ZIP."
         }
-        "(o) Investigation only" => "(o) Enquête uniquement",
-        "( ) Investigation only" => "( ) Enquête uniquement",
-        "(o) Allow team-internal regression testing" => {
-            "(o) Autoriser les tests de régression en interne"
-        }
-        "( ) Allow team-internal regression testing" => {
-            "( ) Autoriser les tests de régression en interne"
-        }
         "Preview report files" => "Aperçu des fichiers du rapport",
         "Email is for investigating this report only, not regression testing." => {
             "L'e-mail sert uniquement à examiner ce rapport, pas aux tests de régression."
-        }
-        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
-            "Ce ZIP peut servir aux tests de régression internes. Il ne sera pas transmis à des fournisseurs externes, utilisé pour l'entraînement ni publié."
         }
         "Open email draft" => "Ouvrir le brouillon d'e-mail",
         "Email details" => "Détails de l'e-mail",
