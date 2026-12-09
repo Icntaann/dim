@@ -421,6 +421,55 @@ async fn large_content_rows_compress_by_kind_and_read_back_like_memory() {
 }
 
 #[tokio::test]
+async fn text_rows_carry_their_references_only_in_their_bodies() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("text-refs", &SessionConfig::default())
+        .await
+        .unwrap();
+    let request = request(
+        vec![
+            Message::text(Role::User, "small"),
+            Message::text(Role::User, format!("large {}", "q".repeat(3000))),
+        ],
+        false,
+    );
+    append(&store, key("text-refs", "main"), vec![prepare(1, request)])
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    let connection = Connection::open(&database.0).unwrap();
+    let text_with_refs: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM timeline_content \
+             WHERE session_id='text-refs' AND encoding=0 AND refs IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        text_with_refs, 0,
+        "a text row keeps its references only in its body"
+    );
+    let compressed_with_refs: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM timeline_content \
+             WHERE session_id='text-refs' AND encoding=1 AND refs IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        compressed_with_refs > 0,
+        "a compressed row records its references"
+    );
+}
+
+#[tokio::test]
 async fn a_v62_store_upgrades_in_place_and_keeps_mixed_rows_reachable() {
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();

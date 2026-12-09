@@ -68,6 +68,11 @@ pub(super) struct Node<P = String, M = Arc<Message>> {
     pub response_output: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
+pub(super) struct ContentRefs {
+    pub parent: Option<String>,
+    pub response_output: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireDraft {
     event: Value,
@@ -462,16 +467,6 @@ fn stored_body<'a>(plain: &'a str, compressed: Option<Vec<u8>>) -> StoredBody<'a
 }
 
 pub(super) fn store_content<'a>(kind: &str, body: &'a str) -> Result<StoredContent<'a>> {
-    let refs = Some(if kind == "node" {
-        let value: Value = serde_json::from_str(body).map_err(error)?;
-        serde_json::json!({
-            "parent": value.get("parent"),
-            "response_output": value.get("response_output"),
-        })
-        .to_string()
-    } else {
-        "{}".into()
-    });
     let compressed = if body.len() > CONTENT_COMPRESSION_THRESHOLD_BYTES
         && body.len() <= CONTENT_DECODED_LIMIT_BYTES
     {
@@ -479,13 +474,26 @@ pub(super) fn store_content<'a>(kind: &str, body: &'a str) -> Result<StoredConte
     } else {
         None
     };
-    let body = stored_body(body, compressed);
+    let stored = stored_body(body, compressed);
+    let refs = match &stored {
+        StoredBody::Text(_) => None,
+        StoredBody::Zstd(_) => Some(if kind == "node" {
+            let node: Node<String, Value> = serde_json::from_str(body).map_err(error)?;
+            serde_json::to_string(&ContentRefs {
+                parent: node.parent,
+                response_output: node.response_output,
+            })
+            .map_err(error)?
+        } else {
+            "{}".into()
+        }),
+    };
     Ok(StoredContent {
-        encoding: match body {
+        encoding: match &stored {
             StoredBody::Text(_) => 0,
             StoredBody::Zstd(_) => CONTENT_ENCODING_ZSTD,
         },
-        body,
+        body: stored,
         refs,
     })
 }
