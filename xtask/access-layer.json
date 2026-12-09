@@ -21,11 +21,6 @@
       "item": "ToolSourcesView"
     },
     {
-      "kind": "branch-type",
-      "file": "crates/dim-agent-runtime/src/branch.rs",
-      "item": "Branch"
-    },
-    {
       "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/core/timeline.rs",
       "item": "Timeline::append_batch_registered"
@@ -54,26 +49,6 @@
       "kind": "host-dispatch",
       "file": "crates/dim-agent-scheduler/src/methods.rs",
       "item": "ScheduleJobsFace"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/connection.rs",
-      "item": "ForeignCallChannel"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/transport.rs",
-      "item": "ListenAddresses::pipe_name"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/transport.rs",
-      "item": "ListenAddresses::unix_path"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/transport.rs",
-      "item": "ListenAddresses::websocket_address"
     },
     {
       "kind": "rust-only-method",
@@ -245,6 +220,7 @@
     "agentConfig",
     "auxiliaryModel",
     "basePromptSettingsHost",
+    "codeModeRuns",
     "collaborationConfig",
     "collaborationDirectory",
     "commandRules",
@@ -261,6 +237,7 @@
     "promptSuggestionSettingsHost",
     "selectableModelsHost",
     "serverControl",
+    "sessionClientsHost",
     "sessionConfig",
     "sessionIdentity",
     "settingsService",

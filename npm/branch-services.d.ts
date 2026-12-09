@@ -115,7 +115,7 @@ export type SessionPresencesReply = {
   presences: ClientPresence[]
 }
 
-export interface SessionClientsHost {
+export interface Connection {
   presences(request: SessionPresenceRequest): Promise<SessionPresencesReply>
 }
 
@@ -2543,6 +2543,36 @@ export interface CollaborationSession {
   approvalDestination(request: DestinationRequest): Promise<ApprovalDestination | null>
 }
 
+export type NotifyRequest = {
+  connectionId: string
+  callId: string
+  method: string
+  params?: import('./plugin.js').BridgeJsonObject
+}
+
+export type CallChannelError =
+  | { code: "undeclared"; message: string }
+  | { code: "gone"; message: string }
+  | { code: "too_large"; message: string }
+
+export type ClosedRequest = {
+  connectionId: string
+}
+
+/** Process service `callChannel` for connection-bound notifications and close waiting. */
+export interface CallChannel {
+  /**
+   * Sends one notification to the calling row's connection after `request.callId`'s reply.
+   * @throws {CallChannelErrorThrown}
+   */
+  notify(request: NotifyRequest): Promise<void>
+  /**
+   * Resolves when the connection closes or its admitting RPC load unloads,
+   * or immediately if it is already closed.
+   */
+  closed(request: ClosedRequest): Promise<void>
+}
+
 export type ProcessActivityError =
   | { code: "paused"; message: string }
   | { code: "cancelled"; message: string }
@@ -3027,6 +3057,33 @@ export interface UiResources {
   withdraw(reference: ResourceRef): Promise<void>
 }
 
+export type RunProgram = {
+  outerCallId: string
+  code: string
+  context: ToolExecutionContext
+}
+
+export type CodeModeError =
+  | { code: "invalid_input"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "runtime"; message: string }
+
+export interface CodeModeLine {
+  /** @throws {CodeModeErrorThrown} */
+  run(request: RunProgram): Promise<import('./plugin.js').ToolResult>
+}
+
+export type CodeModeSlotsError =
+  | { code: "closed"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "work_failed"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
+
+export interface CodeModeSlots {
+  /** @throws {CodeModeSlotsErrorThrown} */
+  run(work: () => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
+}
+
 /** What a method returning `Err(AccountError)` throws. */
 export type AccountErrorThrown = RustError<"AccountError", "unavailable" | "search_failed" | "invalid_request" | "cancelled" | "reloading" | "failed", AccountError>
 
@@ -3038,6 +3095,15 @@ export type AdoptErrorThrown = RustError<"AdoptError", "closing" | "timeline", A
 
 /** What a method returning `Err(AgentError)` throws. */
 export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "InUse" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
+
+/** What a method returning `Err(CallChannelError)` throws. */
+export type CallChannelErrorThrown = RustError<"CallChannelError", "undeclared" | "gone" | "too_large", CallChannelError>
+
+/** What a method returning `Err(CodeModeError)` throws. */
+export type CodeModeErrorThrown = RustError<"CodeModeError", "invalid_input" | "closed" | "cancelled" | "runtime", CodeModeError>
+
+/** What a method returning `Err(CodeModeSlotsError)` throws. */
+export type CodeModeSlotsErrorThrown = RustError<"CodeModeSlotsError", "closed" | "cancelled" | "work_failed", CodeModeSlotsError>
 
 /** What a method returning `Err(ContextUsageError)` throws. */
 export type ContextUsageErrorThrown = RustError<"ContextUsageError", "not_configured" | "not_ready" | "model" | "read" | "closed" | "reloading", ContextUsageError>
@@ -3179,7 +3245,7 @@ export interface Services {
   agentLoop: AgentLoop
   approval: Approval
   contextPreparation: ContextPreparation
-  sessionClientsHost: SessionClientsHost
+  connection: Connection
   executionSettings: ExecutionSettings
   worktreeAssociations: WorktreeAssociations
   fsHost: FileStorage
@@ -3223,6 +3289,7 @@ export interface Services {
   sessionPermissions: SessionPermissions
   sessions: Sessions
   collaborationSession: CollaborationSession
+  callChannel: CallChannel
   processActivity: ProcessActivity
   hooksService: HooksService
   mcpService: McpService
@@ -3233,6 +3300,8 @@ export interface Services {
   store: SessionStore
   listenAddresses: ListenAddresses
   uiResources: UiResources
+  codeModeLine: CodeModeLine
+  codeModeSlots: CodeModeSlots
 }
 
 /** The data faces a line reaches. */
@@ -3241,6 +3310,7 @@ export type LineFaces = {
   approval: Omit<Approval, 'admit'>
   backgroundExec: BackgroundExec
   branchLine: BranchLine
+  codeModeLine: CodeModeLine
   contextPreparation: ContextPreparation
   dispatcher: Omit<Dispatcher, 'consume' | 'listen'>
   inputQueue: InputQueue
@@ -3318,6 +3388,11 @@ export interface SessionScope {
 export interface ProcessActivity {
   keep<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>): Promise<T>
   keep(work: () => void | Promise<void>): Promise<null>
+}
+
+export interface CodeModeSlots {
+  run<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>, cancelled: () => void | Promise<void>): Promise<T>
+  run(work: () => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<null>
 }
 
 export interface ManagementMethods {

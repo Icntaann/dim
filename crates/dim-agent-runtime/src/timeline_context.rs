@@ -232,10 +232,18 @@ impl BranchRuntime {
                                 observe_stop.cancel();
                                 return;
                             }
-                            _ = rx.changed() => {
-                                let _ = rx.borrow_and_update();
-                                true
-                            }
+                            result = rx.changed() => match result {
+                                Ok(()) => {
+                                    let _ = rx.borrow_and_update();
+                                    true
+                                }
+                                Err(_) => {
+                                    observe_stop.cancel();
+                                    observer = None;
+                                    backoff = true;
+                                    true
+                                }
+                            },
                             _ = future.as_mut() => {
                                 observer = None;
                                 backoff = true;
@@ -261,9 +269,6 @@ impl BranchRuntime {
         if !self.close.started() {
             self.lifecycle.advance(BranchPhase::Active);
         }
-    }
-    pub fn branch(self: &Arc<Self>) -> Branch {
-        Branch(self.clone())
     }
     pub fn face(self: &Arc<Self>) -> TimelineContext {
         TimelineContext { line: self.clone() }
@@ -327,7 +332,7 @@ impl BranchRuntime {
     pub(crate) fn watch(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
     }
-    pub(crate) fn dispatch(&self) -> crate::core::DispatchSnapshot {
+    pub fn dispatch(&self) -> crate::core::DispatchSnapshot {
         self.progress.snapshot()
     }
 
@@ -408,9 +413,6 @@ impl BranchRuntime {
     pub(crate) fn state_cell<S: Clone + Send + Sync + 'static>(&self) -> Option<Arc<StateCell<S>>> {
         self.ctx
             .get_at::<StateCell<S>>(&self.scope.key::<StateCell<S>>())
-    }
-    pub(crate) async fn input(&self, data: InputMessageData) -> Result<Arc<AgentEvent>> {
-        self.input_commit(data).await.map(|(event, _)| event)
     }
     fn check_input(&self, data: &InputMessageData) -> Result<()> {
         if let Some(error) = self.progress.failure() {
