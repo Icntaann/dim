@@ -879,7 +879,7 @@ async fn execute_rejects_an_invalid_title_before_starting_the_command() {
         )
         .await;
     let events = until(&session, "invalid titles", |events| {
-        tool_results(events) == 2
+        results(events).len() == 2
     })
     .await;
     let outcomes = results(&events);
