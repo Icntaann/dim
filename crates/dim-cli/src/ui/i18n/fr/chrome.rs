@@ -886,7 +886,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] Omettre les codes d'erreur",
         "[x] Omit correlation IDs" => "[x] Omettre les IDs de corrélation",
         "[ ] Omit correlation IDs" => "[ ] Omettre les IDs de corrélation",
-        "Save the report ZIP locally" => "Enregistrer le ZIP du rapport localement",
+        "Save report ZIP locally" => "Enregistrer le ZIP",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "Inclut version de l'app, système, diagnostics de session et activité récente si disponible."
         }
@@ -966,11 +966,12 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Not redacted — originals kept for evaluation" => {
             "[ ] Non masqué — originaux conservés pour l'évaluation"
         }
-        "Save the ZIP and open an email draft (investigation only)" => {
-            "Enregistrer le ZIP et ouvrir un brouillon d'e-mail (pour investiguer ce bug uniquement)"
-        }
+        "Save ZIP + email draft" => "ZIP + brouillon",
         "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
             "Les valeurs sensibles sont masquées automatiquement ; le rapport est généré sur votre ordinateur et rien n'est envoyé avant que vous choisissiez de le partager."
+        }
+        "The email draft is for investigating this issue only." => {
+            "Le brouillon d'e-mail sert uniquement à investiguer ce problème."
         }
         "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
             "Masquage désactivé — les originaux sont conservés pour l'évaluation ; rien n'est envoyé avant le partage."

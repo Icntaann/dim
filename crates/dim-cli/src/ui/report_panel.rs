@@ -666,10 +666,10 @@ impl Panel {
                         t("[x] Include chat context (not redacted)")
                     }
                     Conversation => t("[ ] Include chat context"),
-                    GenerateSave if self.has_plan_preview() => t("Save the report ZIP locally"),
+                    GenerateSave if self.has_plan_preview() => t("Save report ZIP locally"),
                     GenerateSave if self.draft.is_some() => t("Refresh report plan"),
                     GenerateSave => t("Prepare report again"),
-                    GenerateEmail => t("Save the ZIP and open an email draft (investigation only)"),
+                    GenerateEmail => t("Save ZIP + email draft"),
                     Cancel if self.target.is_none() => t("Close"),
                     Cancel => t("Cancel"),
                 })
@@ -861,6 +861,10 @@ impl Panel {
             } else {
                 t("Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it.")
             });
+            if self.has_plan_preview() {
+                body.push('\n');
+                body.push_str(t("The email draft is for investigating this issue only."));
+            }
             body.push('\n');
             if let Some(Target::Error(error)) = &self.target {
                 body.push_str(&crate::sanitize::safe_line(&error.message));

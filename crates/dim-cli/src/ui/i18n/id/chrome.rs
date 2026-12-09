@@ -866,7 +866,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] Tanpa kode galat",
         "[x] Omit correlation IDs" => "[x] Tanpa ID korelasi",
         "[ ] Omit correlation IDs" => "[ ] Tanpa ID korelasi",
-        "Save the report ZIP locally" => "Simpan ZIP laporan secara lokal",
+        "Save report ZIP locally" => "Simpan ZIP lokal",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "Berisi versi aplikasi, info sistem, diagnostik sesi, dan aktivitas terbaru jika tersedia."
         }
@@ -944,11 +944,12 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Not redacted — originals kept for evaluation" => {
             "[ ] Tidak disamarkan — original disimpan untuk evaluasi"
         }
-        "Save the ZIP and open an email draft (investigation only)" => {
-            "Simpan ZIP dan buka draf email (hanya untuk menganalisis masalah)"
-        }
+        "Save ZIP + email draft" => "Simpan ZIP + draf email",
         "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
             "Nilai sensitif otomatis disamarkan; laporan dibuat di komputer Anda dan tidak ada yang dikirim sampai Anda membagikannya."
+        }
+        "The email draft is for investigating this issue only." => {
+            "Draf email hanya untuk menganalisis masalah ini."
         }
         "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
             "Penyamaran mati — original disimpan untuk evaluasi; tidak ada yang dikirim sampai Anda membagikannya."

@@ -824,7 +824,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] 오류 코드 생략",
         "[x] Omit correlation IDs" => "[x] 상관 ID 생략",
         "[ ] Omit correlation IDs" => "[ ] 상관 ID 생략",
-        "Save the report ZIP locally" => "보고서 ZIP을 로컬에 저장",
+        "Save report ZIP locally" => "ZIP을 로컬에 저장",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "앱 버전, 시스템 정보, 세션 진단 정보를 포함합니다. 최근 활동은 캡처된 경우에 포함됩니다."
         }
@@ -896,11 +896,12 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Not redacted — originals kept for evaluation" => {
             "[ ] 가리지 않음 — 원본을 유지하여 평가에 사용"
         }
-        "Save the ZIP and open an email draft (investigation only)" => {
-            "ZIP을 저장하고 메일 초안 열기 (문제 원인 파악 전용)"
-        }
+        "Save ZIP + email draft" => "ZIP 저장 + 메일 초안",
         "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
             "민감한 값은 자동으로 가려집니다. 보고서는 이 컴퓨터에서 생성되며 공유를 선택하기 전까지는 아무것도 전송되지 않습니다."
+        }
+        "The email draft is for investigating this issue only." => {
+            "메일 초안은 이 문제 원인 파악에만 사용됩니다."
         }
         "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
             "가리기가 꺼져 있습니다 — 원본을 유지하여 평가에 사용합니다. 공유 전까지는 전송되지 않습니다."

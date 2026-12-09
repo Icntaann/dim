@@ -483,12 +483,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "[x] 信息已脱敏（关闭可保留原文，用于评测）"
         }
         "[ ] Not redacted — originals kept for evaluation" => "[ ] 未脱敏 — 保留原文，用于评测",
-        "Save the ZIP and open an email draft (investigation only)" => {
-            "保存 ZIP 并打开邮件草稿（仅用于排查这个问题）"
-        }
+        "Save ZIP + email draft" => "保存 ZIP 并打开邮件草稿",
         "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
             "敏感信息会自动脱敏；报告在你电脑上生成，在你选择分享之前不会发送给任何人。"
         }
+        "The email draft is for investigating this issue only." => "邮件草稿仅用于排查这个问题。",
         "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
             "未开启脱敏 — 保留原文用于评测；在你选择分享之前，不会发送给任何人。"
         }
@@ -548,7 +547,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] 不包含错误码",
         "[x] Omit correlation IDs" => "[x] 不包含关联 ID",
         "[ ] Omit correlation IDs" => "[ ] 不包含关联 ID",
-        "Save the report ZIP locally" => "保存报告 ZIP 到本地",
+        "Save report ZIP locally" => "生成报告并保存到本地",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "包含应用版本、系统信息和会话诊断信息，以及可用的最近活动记录。"
         }

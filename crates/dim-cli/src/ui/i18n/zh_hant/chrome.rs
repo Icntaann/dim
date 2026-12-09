@@ -784,7 +784,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] 不包含錯誤碼",
         "[x] Omit correlation IDs" => "[x] 不包含關聯 ID",
         "[ ] Omit correlation IDs" => "[ ] 不包含關聯 ID",
-        "Save the report ZIP locally" => "儲存報告 ZIP 到本機",
+        "Save report ZIP locally" => "產生報告並儲存到本機",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "包含應用程式版本、系統資訊和工作階段診斷資訊，以及可用的最近活動記錄。"
         }
@@ -850,12 +850,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "[x] 資訊已遮蔽（關閉可保留原文，用於評測）"
         }
         "[ ] Not redacted — originals kept for evaluation" => "[ ] 未遮蔽 — 保留原文，用於評測",
-        "Save the ZIP and open an email draft (investigation only)" => {
-            "儲存 ZIP 並開啟郵件草稿（僅用於排查問題）"
-        }
+        "Save ZIP + email draft" => "儲存 ZIP 並開啟郵件草稿",
         "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
             "敏感資訊會自動遮蔽；報告在你電腦上產生，分享之前不會傳送給任何人。"
         }
+        "The email draft is for investigating this issue only." => "郵件草稿僅用於排查這個問題。",
         "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
             "未開啟遮蔽 — 保留原文用於評測；分享之前不會傳送給任何人。"
         }

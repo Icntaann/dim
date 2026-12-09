@@ -26056,7 +26056,7 @@ mod tests {
                     .iter()
                     .all(|line| { crate::ui::render::panel::visible_width(line) <= 36 })
             );
-            assert!(compact.join("\n").contains(t("Save the report ZIP")));
+            assert!(compact.join("\n").contains(t("Save report ZIP locally")));
             press(&mut app, KeyCode::Down);
             press(&mut app, KeyCode::Down);
             press(&mut app, KeyCode::Enter);
@@ -26427,12 +26427,21 @@ mod tests {
             let Some(Prompt::Report(report)) = &app.prompt else {
                 panic!("expected report panel")
             };
+            // Both action rows must be complete at 32 columns (not just a
+            // recognizable prefix), in English and Chinese.
             let narrow = report.render(32, 34, &app.palette).join("\n");
-            assert!(narrow.contains(t("Save the ZIP and open")), "{narrow}");
+            assert!(narrow.contains(t("Save report ZIP locally")), "{narrow}");
+            assert!(narrow.contains(t("Save ZIP + email draft")), "{narrow}");
             crate::ui::i18n::set(crate::locale::Locale::ZhCn);
             let narrow_zh = report.render(32, 34, &app.palette).join("\n");
             crate::ui::i18n::set(crate::locale::Locale::En);
-            assert!(narrow_zh.contains("保存 ZIP"), "{narrow_zh}");
+            assert!(narrow_zh.contains("生成报告并保存到本地"), "{narrow_zh}");
+            assert!(narrow_zh.contains("保存 ZIP 并打开邮件草稿"), "{narrow_zh}");
+            // One longer translation must also stay complete (de).
+            crate::ui::i18n::set(crate::locale::Locale::De);
+            let narrow_de = report.render(32, 34, &app.palette).join("\n");
+            crate::ui::i18n::set(crate::locale::Locale::En);
+            assert!(narrow_de.contains("ZIP lokal speichern"), "{narrow_de}");
         }
         press(&mut app, KeyCode::Char(' '));
         assert!(matches!(
@@ -26681,9 +26690,7 @@ mod tests {
                     panic!("expected panel")
                 };
                 let screen = report.render(100, 26, &app.palette).join("\n");
-                assert!(screen.contains(t(
-                    "Save the ZIP and open an email draft (investigation only)"
-                )));
+                assert!(screen.contains(t("Save ZIP + email draft")));
                 if outcome == "match" {
                     assert!(
                         screen.contains("report.md: secret-session-marker")

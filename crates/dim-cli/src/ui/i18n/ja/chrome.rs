@@ -846,7 +846,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] エラーコードを省く",
         "[x] Omit correlation IDs" => "[x] 相関 ID を省く",
         "[ ] Omit correlation IDs" => "[ ] 相関 ID を省く",
-        "Save the report ZIP locally" => "レポートの ZIP をローカルに保存",
+        "Save report ZIP locally" => "ZIP をローカルに保存",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "アプリのバージョン、システム情報、セッション診断を含みます。最近のアクティビティは取得できた場合に含まれます。"
         }
@@ -926,11 +926,12 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Not redacted — originals kept for evaluation" => {
             "[ ] 未秘匿 — 原文を残して評価用にします"
         }
-        "Save the ZIP and open an email draft (investigation only)" => {
-            "ZIP を保存してメール下書きを開く（原因調査のみ）"
-        }
+        "Save ZIP + email draft" => "ZIP 保存 + メール下書き",
         "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
             "機密情報は自動的に秘匿されます。レポートはこのコンピューター上で生成され、共有を選ぶまで何も送信されません。"
+        }
+        "The email draft is for investigating this issue only." => {
+            "メール下書きはこの問題の調査のみに使用します。"
         }
         "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
             "秘匿はオフです — 原文を残して評価用になります。共有を選ぶまで何も送信されません。"
