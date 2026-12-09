@@ -428,7 +428,7 @@ pub(super) fn store_content<'a>(kind: &str, body: &'a str) -> Result<StoredConte
     let compressed = if body.len() > CONTENT_COMPRESSION_THRESHOLD_BYTES
         && body.len() <= CONTENT_DECODED_LIMIT_BYTES
     {
-        Some(zstd::stream::encode_all(std::io::Cursor::new(body.as_bytes()), 3).map_err(error)?)
+        Some(zstd::bulk::compress(body.as_bytes(), 3).map_err(error)?)
     } else {
         None
     };
@@ -506,11 +506,35 @@ pub(super) fn insert_content(
 }
 
 pub(super) fn decode_content(body: &[u8], encoding: i64) -> Result<String> {
+    decode_content_with(&mut None, body, encoding)
+}
+
+fn decode_content_with(
+    context: &mut Option<zstd::zstd_safe::DCtx<'static>>,
+    body: &[u8],
+    encoding: i64,
+) -> Result<String> {
     use std::io::Read;
     match encoding {
         0 => String::from_utf8(body.to_vec()).map_err(error),
         CONTENT_ENCODING_ZSTD => {
-            let mut decoder = zstd::stream::read::Decoder::new(body).map_err(error)?;
+            let declared = zstd::zstd_safe::get_frame_content_size(body)
+                .ok()
+                .flatten()
+                .and_then(|size| usize::try_from(size).ok())
+                .filter(|size| *size <= CONTENT_DECODED_LIMIT_BYTES);
+            if let Some(size) = declared {
+                let mut decoded = Vec::with_capacity(size);
+                context
+                    .get_or_insert_with(zstd::zstd_safe::DCtx::create)
+                    .decompress(&mut decoded, body)
+                    .map_err(error)?;
+                return String::from_utf8(decoded).map_err(error);
+            }
+            let mut decoder = zstd::stream::read::Decoder::with_context(
+                body,
+                context.get_or_insert_with(zstd::zstd_safe::DCtx::create),
+            );
             let mut decoded = Vec::new();
             decoder
                 .by_ref()
@@ -925,6 +949,11 @@ pub(super) fn encode(
     })
 }
 
+enum FetchedBody {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
 #[derive(Clone)]
 enum Content {
     Message(Arc<Message>),
@@ -942,6 +971,7 @@ struct ContentCache {
     budget: usize,
     binary_hashes: bool,
     encoded: bool,
+    decode_context: Option<zstd::zstd_safe::DCtx<'static>>,
 }
 impl ContentCache {
     fn new(budget: usize, binary_hashes: bool, encoded: bool) -> Self {
@@ -951,6 +981,7 @@ impl ContentCache {
             budget,
             binary_hashes,
             encoded,
+            decode_context: None,
         }
     }
     fn get(&self, reference: &str) -> Option<Content> {
@@ -968,12 +999,10 @@ impl ContentCache {
         session: &str,
         reference: &str,
     ) -> Result<Content> {
-        let lookup = if self.binary_hashes {
-            super::compact::decode_hex32(reference)
-                .ok()
-                .map(|hash_bytes| rusqlite::types::Value::Blob(hash_bytes.to_vec()))
+        let hash_bytes = if self.binary_hashes {
+            super::compact::decode_hex32(reference).ok()
         } else {
-            Some(rusqlite::types::Value::Text(reference.to_owned()))
+            None
         };
         let sql = if self.encoded {
             "SELECT kind, body, encoding FROM timeline_content WHERE session_id = ?1 AND hash = ?2"
@@ -981,21 +1010,34 @@ impl ContentCache {
             "SELECT kind, body FROM timeline_content WHERE session_id = ?1 AND hash = ?2"
         };
         let encoded = self.encoded;
-        let row: Option<(String, Vec<u8>, i64)> = match lookup {
-            Some(hash) => connection
-                .prepare_cached(sql)
-                .map_err(error)?
-                .query_row(params![session, hash], |row| {
-                    let encoding = if encoded { row.get(2)? } else { 0 };
-                    Ok((row.get(0)?, content_body(row, 1)?, encoding))
-                })
-                .optional()
-                .map_err(error)?,
-            None => None,
+        let mut statement = connection.prepare_cached(sql).map_err(error)?;
+        let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, FetchedBody, i64)> {
+            let encoding = if encoded { row.get(2)? } else { 0 };
+            let body = if encoding == 0 {
+                FetchedBody::Text(row.get(1)?)
+            } else {
+                FetchedBody::Bytes(content_body(row, 1)?)
+            };
+            Ok((row.get(0)?, body, encoding))
         };
+        let row = match (&hash_bytes, self.binary_hashes) {
+            (Some(hash_bytes), _) => statement
+                .query_row(params![session, &hash_bytes[..]], read)
+                .optional(),
+            (None, true) => Ok(None),
+            (None, false) => statement
+                .query_row(params![session, reference], read)
+                .optional(),
+        }
+        .map_err(error)?;
         let (kind, stored, encoding) =
             row.ok_or_else(|| error(format!("missing request content {reference}")))?;
-        let body = decode_content(&stored, encoding)?;
+        let body = match stored {
+            FetchedBody::Text(body) => body,
+            FetchedBody::Bytes(stored) => {
+                decode_content_with(&mut self.decode_context, &stored, encoding)?
+            }
+        };
         if hash(&kind, &body) != reference {
             return Err(error(format!("request content hash mismatch {reference}")));
         }

@@ -962,3 +962,157 @@ async fn content_past_the_decoded_limit_stays_text_and_reads_back() {
     store.close().await.unwrap();
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn new_content_frames_record_their_content_size() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("sized-frame", &SessionConfig::default())
+        .await
+        .unwrap();
+    append(
+        &store,
+        key("sized-frame", "main"),
+        vec![prepare(
+            1,
+            request(vec![Message::text(Role::User, "s".repeat(3000))], false),
+        )],
+    )
+    .await
+    .unwrap();
+
+    let connection = Connection::open(&database.0).unwrap();
+    let (stored, encoding): (Vec<u8>, i64) = connection
+        .query_row(
+            "SELECT body, encoding FROM timeline_content \
+             WHERE session_id='sized-frame' AND kind='node'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    drop(connection);
+    assert_eq!(encoding, 1);
+    let plain = zstd::stream::decode_all(stored.as_slice()).unwrap();
+    assert!(plain.len() > 1024);
+    assert_eq!(
+        zstd::zstd_safe::get_frame_content_size(&stored).unwrap(),
+        Some(plain.len() as u64)
+    );
+
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn content_frames_without_a_declared_size_read_through_the_fallback() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("streamed-frame", &SessionConfig::default())
+        .await
+        .unwrap();
+    let record = prepare(
+        1,
+        request(vec![Message::text(Role::User, "f".repeat(3000))], false),
+    );
+    append(&store, key("streamed-frame", "main"), vec![record.clone()])
+        .await
+        .unwrap();
+
+    let streamed = {
+        let connection = Connection::open(&database.0).unwrap();
+        let (stored, encoding): (Vec<u8>, i64) = connection
+            .query_row(
+                "SELECT body, encoding FROM timeline_content \
+                 WHERE session_id='streamed-frame' AND kind='node'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(encoding, 1);
+        let plain = zstd::stream::decode_all(stored.as_slice()).unwrap();
+        let streamed = zstd::stream::encode_all(plain.as_slice(), 3).unwrap();
+        connection
+            .execute(
+                "UPDATE timeline_content SET body=?1 \
+                 WHERE session_id='streamed-frame' AND kind='node'",
+                params![streamed],
+            )
+            .unwrap();
+        streamed
+    };
+    assert_eq!(
+        zstd::zstd_safe::get_frame_content_size(&streamed).unwrap(),
+        None
+    );
+
+    let reread = store_records(store.as_ref(), &key("streamed-frame", "main"), 1..=1)
+        .await
+        .unwrap();
+    assert_eq!(reread.len(), 1);
+    assert_eq!(reread[0].event, record.event);
+
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_frame_declaring_more_than_the_decoded_limit_is_not_trusted() {
+    const LIMIT: usize = 16 << 20;
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("past-size", &SessionConfig::default())
+        .await
+        .unwrap();
+    let pad = LIMIT - node_body_len("");
+    append(
+        &store,
+        key("past-size", "main"),
+        vec![prepare(
+            1,
+            request(vec![Message::text(Role::User, "a".repeat(pad + 1))], false),
+        )],
+    )
+    .await
+    .unwrap();
+
+    let compressed = {
+        let connection = Connection::open(&database.0).unwrap();
+        let (plain, encoding): (String, i64) = connection
+            .query_row(
+                "SELECT body, encoding FROM timeline_content \
+                 WHERE session_id='past-size' AND kind='node'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(encoding, 0);
+        assert_eq!(plain.len(), LIMIT + 1);
+        let compressed = zstd::bulk::compress(plain.as_bytes(), 3).unwrap();
+        connection
+            .execute(
+                "UPDATE timeline_content SET body=?1, encoding=1 \
+                 WHERE session_id='past-size' AND kind='node'",
+                params![compressed],
+            )
+            .unwrap();
+        compressed
+    };
+    assert_eq!(
+        zstd::zstd_safe::get_frame_content_size(&compressed).unwrap(),
+        Some((LIMIT + 1) as u64)
+    );
+
+    assert!(matches!(
+        store_records(store.as_ref(), &key("past-size", "main"), 1..=1).await,
+        Err(AgentError::Storage(message)) if message.contains("content body decodes past")
+    ));
+
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
