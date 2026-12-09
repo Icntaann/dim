@@ -788,10 +788,17 @@ impl PermissionPrompt {
     }
 
     fn target(&self) -> Vec<String> {
-        let description = if self.reason.trim().is_empty() {
-            tf("Run {tool}", &[("tool", &self.tool_name)])
-        } else {
-            collapse(&self.reason)
+        let title = self
+            .input
+            .get("title")
+            .and_then(Value::as_str)
+            .map(collapse)
+            .filter(|title| !title.trim().is_empty())
+            .map(|title| crate::sanitize::safe(&title).trim().to_owned());
+        let description = match title {
+            Some(title) if !title.is_empty() => title,
+            _ if self.reason.trim().is_empty() => tf("Run {tool}", &[("tool", &self.tool_name)]),
+            _ => collapse(&self.reason),
         };
         vec![
             format!("# {description}"),
@@ -2267,6 +2274,50 @@ mod tests {
             "five rows is the smallest full panel: {:#?}",
             rows(&p, 5)
         );
+    }
+
+    #[test]
+    fn an_approval_box_leads_with_a_sanitized_exec_title_and_falls_back_to_reason() {
+        let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
+        let render = |reason: &str, input: serde_json::Value| -> String {
+            PermissionPrompt::new(
+                "r1".into(),
+                "main".into(),
+                reason.into(),
+                "exec".into(),
+                input,
+                false,
+            )
+            .render_sized(80, 20, &theme.palette)
+            .iter()
+            .map(|row| strip(row))
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+
+        let titled = render(
+            "Run command?",
+            serde_json::json!({"command": "echo x", "title": "Deploy the site"}),
+        );
+        let title_at = titled.find("# Deploy the site").expect("the title leads");
+        let command_at = titled.find("$ echo x").expect("the command follows");
+        assert!(title_at < command_at, "{titled}");
+
+        let escaped = render(
+            "Run command?",
+            serde_json::json!({"command": "echo x", "title": "Deploy \u{1b}[31mnow\u{1b}[0m\nsecond line"}),
+        );
+        assert!(!escaped.contains('\u{1b}'), "{escaped}");
+        assert!(escaped.contains("# Deploy now second line"), "{escaped}");
+
+        let blank = render(
+            "Review this command",
+            serde_json::json!({"command": "echo x", "title": " \n\t "}),
+        );
+        assert!(blank.contains("# Review this command"), "{blank}");
+
+        let fallback = render("", serde_json::json!({"command": "echo x"}));
+        assert!(fallback.contains("# Run exec"), "{fallback}");
     }
 
     #[test]
